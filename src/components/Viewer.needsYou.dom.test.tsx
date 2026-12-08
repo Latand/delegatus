@@ -517,7 +517,7 @@ test("phone: a stopped lane draws no ⚠, before and after it is dismissed", asy
   expect(phoneBadge(again)).toBe(0);
 });
 
-test("phone: with a form waiting, the ⚠ sheet's funnel dims the cards that do not wait, the parked lane's among them", async () => {
+test("phone: with a form waiting, the ⚠ sheet offers no funnel beside a parked lane, and dims the cards that do not wait once a card here waits", async () => {
   phone = true;
   /* Another project's seat asks one form, so the ⚠ stands; the lane is on this board. */
   seatDecisions = [{ id: "prototype:pr_atlas_one", project: ATLAS, taskId: null, reviewId: "pr_atlas_one", title: "Atlas question", createdAt: iso(1_700),
@@ -530,26 +530,36 @@ test("phone: with a form waiting, the ⚠ sheet's funnel dims the cards that do 
 
   await click(host.querySelector("[data-mobile2-attention-count]")!.closest("button") ?? host.querySelector("[data-mobile2-attention-count]"));
   await until(() => Boolean(dom.document.querySelector("[data-mobile2-sheet='attention']")));
-  const funnel = dom.document.querySelector("[data-mobile2-sheet='attention'] [data-attention-filter]") as HTMLElement | null;
-  expect(funnel).not.toBeNull();
-  expect(funnel!.getAttribute("aria-pressed")).toBe("false");
-  expect(funnel!.getAttribute("aria-label")).toBe(en("attention.filterOnTouch"));
+  const funnel = () => dom.document.querySelector("[data-mobile2-sheet='attention'] [data-attention-filter]") as HTMLElement | null;
+  /* The form is another project's and the parked lane is its seat's, so no
+     card here would stay lit: the sheet offers nothing to dim. */
+  expect(funnel()).toBeNull();
 
-  await click(funnel);
-  const pressed = dom.document.querySelector("[data-mobile2-sheet='attention'] [data-attention-filter]") as unknown as HTMLElement;
-  expect(pressed.getAttribute("aria-pressed")).toBe("true");
+  /* A question in a session on this board lights its card, so the funnel is offered. */
+  const asking = "/sessions/ledger-asking.jsonl";
+  laterFiles = [conversation(asking, LEDGER, "Planner of the ledger cutover", {
+    activity: "idle", proc: null, lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 },
+    pendingQuestion: { kind: "question", toolUseId: "tool-ledger", transcriptPath: asking, pid: 1, askedAt: iso(540), questions: [{ question: "Which cutover date?", header: "Cutover", multiSelect: false, options: [] }] },
+  } as Partial<FileEntry>)];
+  await rescan();
+  await until(() => funnel() !== null);
+  expect(funnel()!.getAttribute("aria-pressed")).toBe("false");
+  expect(funnel()!.getAttribute("aria-label")).toBe(en("attention.filterOnTouch"));
+
+  await click(funnel());
+  expect(funnel()!.getAttribute("aria-pressed")).toBe("true");
   expect(filterOn(host)).toBe(true);
   /* The sheet stays open: the pressed funnel is what shows it took. */
   expect(dom.document.querySelector("[data-mobile2-sheet='attention']")).not.toBeNull();
 
-  /* The form is another project's; the parked lane is its seat's, so no card here stays lit. */
+  /* The question's card stays lit; the parked lane's card dims with the rest. */
   const lit = shells().filter((shell) => shell.getAttribute("data-attention") === "needs");
   const quiet = shells().filter((shell) => !shell.hasAttribute("data-attention"));
-  expect(lit).toHaveLength(0);
+  expect(lit.some((shell) => (shell.textContent ?? "").includes("Planner of the ledger cutover"))).toBe(true);
+  expect(lit.some((shell) => (shell.textContent ?? "").includes("Reconcile the ledger export"))).toBe(false);
   expect(quiet.some((shell) => (shell.textContent ?? "").includes("Reconcile the ledger export"))).toBe(true);
-  expect(quiet.some((shell) => (shell.textContent ?? "").includes("Tidy the ledger glossary"))).toBe(true);
 
-  await click(pressed);
+  await click(funnel());
   expect(filterOn(host)).toBe(false);
 });
 

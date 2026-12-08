@@ -1,0 +1,2774 @@
+{
+  "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+  "failures": [],
+  "readings": {
+    "forms-1440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1440-uk-light-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-uk-light-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-1440-uk-light-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1440-uk-dark-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-uk-dark-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-1440-uk-dark-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1440-en-light-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-en-light-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-1440-en-light-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1440-en-dark-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1440-en-dark-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-1440-en-dark-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            333,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1000-uk-light-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-uk-light-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-1000-uk-light-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1000-uk-dark-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-uk-dark-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-1000-uk-dark-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1000-en-light-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-en-light-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-1000-en-light-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-1000-en-dark-list": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-1000-en-dark-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-1000-en-dark-reloaded": {
+      "island": 3,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": 3,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 53,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            684,
+            51
+          ]
+        }
+      ]
+    },
+    "forms-440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-440-uk-light-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-uk-light-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-440-uk-light-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-440-uk-dark-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-uk-dark-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-440-uk-dark-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-440-en-light-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-en-light-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-440-en-light-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-440-en-dark-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-440-en-dark-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-440-en-dark-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            414,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-390-uk-light-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-uk-light-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-390-uk-light-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-390-uk-dark-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-uk-dark-secret-reason": {
+      "text": "Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині",
+      "cut": false
+    },
+    "forms-390-uk-dark-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Секрет · Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині shop-web Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Секрет · Токен тестового бота tg-bot Деталі",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-390-en-light-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-en-light-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-390-en-light-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "forms-390-en-dark-list": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "forms-390-en-dark-secret-reason": {
+      "text": "The payment service key, to check refunds on the test shop",
+      "cut": false
+    },
+    "forms-390-en-dark-reloaded": {
+      "island": 3,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(3) Delegatus",
+      "tab": 3,
+      "rail": null,
+      "listed": 3,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": [
+        {
+          "id": "sr_11111111111111111111111111111111",
+          "text": "Secret · The payment service key, to check refunds on the test shop shop-web Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        },
+        {
+          "id": "sr_22222222222222222222222222222222",
+          "text": "Secret · The test bot token tg-bot Details",
+          "height": 55,
+          "reasonLines": 1,
+          "projectCut": false,
+          "inside": true,
+          "target": [
+            364,
+            53
+          ]
+        }
+      ]
+    },
+    "one-1440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1440-uk-light-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-uk-light-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-uk-light-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1440-uk-dark-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-uk-dark-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-uk-dark-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1440-en-light-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-light-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-light-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1440-en-dark-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-dark-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1440-en-dark-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1000-uk-light-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-light-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-light-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1000-uk-dark-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-dark-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-uk-dark-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1000-en-light-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-light-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-light-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-1000-en-dark-closed": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": 1,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-dark-list": {
+      "island": 1,
+      "islandMuted": false,
+      "phoneEntry": null,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": 1,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-1000-en-dark-answered": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": 0,
+      "rail": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-440-uk-light-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-light-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-light-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-440-uk-dark-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-dark-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-uk-dark-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-440-en-light-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-light-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-light-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-440-en-dark-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-dark-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-440-en-dark-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-390-uk-light-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-light-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-light-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-390-uk-dark-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-dark-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-uk-dark-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-390-en-light-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-light-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-light-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "one-390-en-dark-closed": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-dark-list": {
+      "island": 1,
+      "islandMuted": null,
+      "phoneEntry": true,
+      "title": "(1) Delegatus",
+      "tab": 1,
+      "rail": null,
+      "listed": 1,
+      "empty": null,
+      "questions": 1,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "one-390-en-dark-answered": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1440-uk-light-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1440-uk-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1440-uk-dark-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1440-uk-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1440-en-light-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1440-en-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1440-en-dark-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1440-en-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1000-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1000-uk-light-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1000-uk-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1000-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1000-uk-dark-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1000-uk-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1000-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1000-en-light-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1000-en-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-1000-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-1000-en-dark-closed": {
+      "island": 0,
+      "islandMuted": true,
+      "phoneEntry": null,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": 0,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-1000-en-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-440-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-440-uk-light-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-440-uk-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-440-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-440-uk-dark-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-440-uk-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-440-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-440-en-light-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-440-en-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-440-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-440-en-dark-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-440-en-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-390-uk-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-390-uk-light-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-390-uk-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-390-uk-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-390-uk-dark-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-390-uk-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "Рішень, що чекають на вас, немає.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-390-en-light-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-390-en-light-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-390-en-light-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    },
+    "none-390-en-dark-board": {
+      "drawn": true,
+      "lit": 0,
+      "columnNeeds": 0,
+      "answers": 0,
+      "badges": 0,
+      "owes": [],
+      "held": 2
+    },
+    "none-390-en-dark-closed": {
+      "island": 0,
+      "islandMuted": null,
+      "phoneEntry": false,
+      "title": "Delegatus",
+      "tab": null,
+      "rail": null,
+      "listed": null,
+      "empty": null,
+      "questions": 0,
+      "hides": 0,
+      "laneWords": [],
+      "cards": []
+    },
+    "none-390-en-dark-column": {
+      "tab": 0,
+      "listed": 0,
+      "empty": "No decision is waiting for you.",
+      "inside": true,
+      "cut": false,
+      "stops": 0
+    }
+  }
+}

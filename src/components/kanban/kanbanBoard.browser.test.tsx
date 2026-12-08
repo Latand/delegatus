@@ -23739,7 +23739,9 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             if (listed.hides || listed.laneWords.length) fail(`a stopped lane or a hide control stands in the list ${JSON.stringify([listed.hides, listed.laneWords])}`);
             await shot("2-list");
             /* Answering the one form takes it away, and every counter with it. */
-            await page.locator(`${scope} [data-decision-row="pr_stops_form"]`).first().click();
+            /* A column holding one form opens it; a folded row is pressed first. */
+            const row = page.locator(`${scope} [data-decision-row="pr_stops_form"]`);
+            if (await row.count()) await row.first().click();
             const form = page.locator(`${scope} [data-decision-card="open"][data-decision-review="pr_stops_form"]`);
             await form.waitFor({ timeout: 10_000 });
             await form.locator('[data-prototype-option="choice:1"]').click();
