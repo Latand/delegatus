@@ -11,9 +11,15 @@ import { canonicalOrchestratorProject } from "./seats";
 
 export const DEPLOYER_GRANT_TTL_MS = 6 * 60 * 60 * 1_000;
 
-export interface DeployerLauncher {
+interface ConversationDeployerLauncher {
   kind: "seat" | "operator-session";
   conversationId: ViewerConversationId;
+}
+
+export type DeployerLauncher = ConversationDeployerLauncher | { kind: "update-panel"; updateId: string };
+
+export function validUpdateId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,96}$/.test(value);
 }
 
 export interface DeployerGrant {
@@ -37,7 +43,10 @@ export function viewerOwnProjects(): string[] {
 
 export function deployerLauncherFrom(value: unknown): DeployerLauncher | null {
   if (!value || typeof value !== "object") return null;
-  const launcher = value as Partial<DeployerLauncher>;
+  const launcher = value as Partial<ConversationDeployerLauncher> & { updateId?: unknown };
+  if ((value as { kind?: unknown }).kind === "update-panel") {
+    return validUpdateId(launcher.updateId) ? { kind: "update-panel", updateId: launcher.updateId } : null;
+  }
   if ((launcher.kind !== "seat" && launcher.kind !== "operator-session")
     || typeof launcher.conversationId !== "string"
     || !/^conversation_[A-Za-z0-9_-]{1,128}$/.test(launcher.conversationId)) return null;
@@ -65,26 +74,43 @@ export function attestDeployerGrant(
   explicitProject: string | null,
 ): DeployerGrantApproval | null {
   const grantedBy = deployerLauncherFrom(launcherClaim);
-  const sha = params?.sha;
-  if (!grantedBy || role !== "deployer" || params?.mode !== "deploy"
-    || typeof sha !== "string" || !/^[0-9a-f]{40}$/i.test(sha)) return null;
+  if (!grantedBy || grantedBy.kind === "update-panel") return null;
+  const target = deployerTarget(role, params, cwd, explicitProject);
+  if (!target) return null;
+  const { project } = target;
   try {
-    const cwdProject = projectForCwd(cwd);
-    if (!cwdProject) return null;
-    const project = canonicalOrchestratorProject(cwdProject);
-    if ((explicitProject && canonicalOrchestratorProject(explicitProject) !== project)
-      || !viewerOwnProjects().includes(project)) return null;
-
     const conversationId = registry.canonicalConversationId(grantedBy.conversationId);
     const authorized = grantedBy.kind === "seat"
       ? authorizedManagerSeats(productionManagerAuthoritySources(registry), conversationId)
         .some(seat => seat.project === project)
       : storedOperatorRoot(registry.conversation(conversationId), registry.conversationMemberships(conversationId));
-    return authorized ? { project, revision: sha.toLowerCase(), grantedBy: { kind: grantedBy.kind, conversationId } } : null;
+    return authorized ? { ...target, grantedBy: { kind: grantedBy.kind, conversationId } } : null;
   } catch {
     // Unavailable project or launcher evidence leaves the launch ungranted.
     return null;
   }
+}
+
+function deployerTarget(role: string | undefined, params: Readonly<Record<string, unknown>> | undefined,
+  cwd: string, explicitProject: string | null): Pick<DeployerGrantApproval, "project" | "revision"> | null {
+  const sha = params?.sha;
+  if (role !== "deployer" || params?.mode !== "deploy" || typeof sha !== "string" || !/^[0-9a-f]{40}$/i.test(sha)) return null;
+  try {
+    const cwdProject = projectForCwd(cwd);
+    if (!cwdProject) return null;
+    const project = canonicalOrchestratorProject(cwdProject);
+    if ((explicitProject && canonicalOrchestratorProject(explicitProject) !== project) || !viewerOwnProjects().includes(project)) return null;
+    return { project, revision: sha.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+export function attestUpdatePanelGrant(approval: DeployerGrantApproval | null, ...args: Parameters<typeof deployerTarget>): DeployerGrantApproval | null {
+  if (!approval || approval.grantedBy.kind !== "update-panel" || !validUpdateId(approval.grantedBy.updateId)) return null;
+  const target = deployerTarget(...args);
+  if (!target || target.revision !== approval.revision || target.project !== approval.project) return null;
+  return { ...target, grantedBy: approval.grantedBy };
 }
 
 export function deployerGrantForCapability(registry: AgentRegistry, capability: string | undefined, conversationId: string) {

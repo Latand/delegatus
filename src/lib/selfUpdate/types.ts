@@ -111,12 +111,16 @@ export interface UpdateState {
   /** Managed mode: the deployment this update is, and whether a failure was
       rolled back to the previous release. */
   deploymentId: string | null;
+  /** Checkout attempt identity when no exact-deploy receipt exists. */
+  attemptId?: string;
   rolledBack: boolean;
   steps: Step[];
   startedAt: string | null;
   finishedAt: string | null;
   /** Who initiated this checkout build. Older records default to operator. */
   trigger?: "operator" | "seat" | "auto" | null;
+  /** Managed host refusal cause used to keep a measurement-only failure neutral. */
+  retryReason?: "artifact-evidence" | "candidate-rehearsal" | null;
 }
 
 export type ProcessStateName = "stopped" | "stopping" | "starting" | "healthy" | "failed";
@@ -158,6 +162,7 @@ export type RefusalCode =
   | "busy-restart-web"
   | "busy-restart-runtime-host"
   | "no-update"
+  | "no-verified-update" | "use-update" | "stale-update" | "agent-unavailable"
   | "not-failed"
   | "cannot-check"
   | "updates-disabled"
@@ -173,6 +178,7 @@ export type RefusalCode =
 
 export const REFUSAL_CODES: readonly RefusalCode[] = [
   "busy-update", "busy-restart-web", "busy-restart-runtime-host", "no-update", "not-failed", "cannot-check",
+  "no-verified-update", "use-update", "stale-update", "agent-unavailable",
   "updates-disabled", "cannot-update", "cannot-restart", "managed-restart", "deployment-busy", "deployment-refused", "bad-key", "bad-role", "confirm-required", "auto-unavailable",
 ];
 
@@ -215,7 +221,21 @@ export interface WorkEvidence {
   phases: WorkPhases | null;
 }
 
+export type ManagedUpdateSelection =
+  | { state: "ready"; target: Revision; newer: { revision: Revision; state: "measuring" | "failed" } | null }
+  | { state: "measuring" | "none" | "up-to-date"; detail?: string }
+  /** `source` names where reading failed, for the client to word the reason; `detail` is machine output. */
+  | { state: "unavailable"; detail: string; nextAt?: string; source?: "github" };
+
+export interface UpdateAgentView {
+  updateId: string;
+  live: boolean;
+  conversationId?: string;
+}
+
 export interface Snapshot {
+  managedUpdate?: ManagedUpdateSelection & { delta: UpdateDelta | null; behind: number };
+  updateAgent?: UpdateAgentView;
   /** Installation policy, resolved at Viewer launch. Absent on older servers. */
   selfUpdateDisabled?: boolean;
   /** The dialog's earlier attempt when a newer external deployment supersedes it. */

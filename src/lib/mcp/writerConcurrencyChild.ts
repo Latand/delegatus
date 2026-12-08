@@ -1,4 +1,5 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -13,6 +14,61 @@ if (process.env.MCP_BENCH_CHILD) {
 }
 
 const { waitForFixtureFile } = await import("./fixtureBarrier");
+
+const interruptedAppendKey = process.env.LLV_TASK_EXECUTOR_INTERRUPT_APPEND;
+if (interruptedAppendKey) {
+  (globalThis as typeof globalThis & { AsyncLocalStorage?: typeof AsyncLocalStorage }).AsyncLocalStorage ??= AsyncLocalStorage;
+  const { SqliteMcpReceiptStore } = await import("./server");
+  const receipts = SqliteMcpReceiptStore.prototype;
+  const marker = process.env.LLV_WRITER_READY!;
+  const phase = process.env.LLV_TASK_EXECUTOR_INTERRUPT_PHASE;
+  const matches = (key: string) => key === `update_task:${interruptedAppendKey}` && !fs.existsSync(marker);
+  const stop = () => {
+    fs.writeFileSync(marker, phase!);
+    process.exit(0);
+  };
+  const mark = receipts.markDispatching;
+  receipts.markDispatching = function (...args) {
+    const marked = mark.apply(this, args);
+    if (marked && phase === "before-write" && matches(args[0])) stop();
+    return marked;
+  };
+  const complete = receipts.complete;
+  receipts.complete = function (...args) {
+    if (phase === "after-write" && matches(args[0])) stop();
+    return complete.apply(this, args);
+  };
+  const settle = receipts.settle;
+  receipts.settle = function (...args) {
+    if (phase === "after-write" && matches(args[0])) stop();
+    return settle.apply(this, args);
+  };
+  // The source worker shares these receipt store methods with the fixture.
+  await import("../mcpTask.worker");
+  await new Promise(() => {});
+}
+
+const interruptedReplyKey = process.env.LLV_TASK_EXECUTOR_INTERRUPT_REPLY;
+if (interruptedReplyKey) {
+  const marker = process.env.LLV_WRITER_READY!;
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding | ((error?: Error | null) => void),
+    callback?: (error?: Error | null) => void,
+  ) => {
+    if (typeof chunk === "string" && chunk.includes(interruptedReplyKey) && !fs.existsSync(marker)) {
+      fs.writeFileSync(marker, "interrupted");
+      const delimiter = chunk.indexOf("\t");
+      // Interrupt the real worker after its result was settled. If it sent
+      // a streaming frame, forward the header and only the first body byte.
+      return write(chunk.slice(0, delimiter >= 0 ? delimiter + 2 : Math.floor(chunk.length / 2)), () => process.exit(0));
+    }
+    return typeof encoding === "string" ? write(chunk, encoding, callback) : write(chunk, encoding);
+  };
+  await import(process.env.LLV_MCP_TASK_WORKER_BUNDLE ? path.resolve(process.env.LLV_MCP_TASK_WORKER_BUNDLE) : "../mcpTask.worker");
+  await new Promise(() => {});
+}
 
 if (process.env.LLV_TASK_EXECUTOR_HTTP_PARTIAL) {
   const { createInterface } = await import("node:readline");
