@@ -316,7 +316,8 @@ test.each([
   const restored = history.commits[0].commit;
   expect(history.commits.map(entry => entry.commit)).toEqual([restored, second.base!, first.base!]);
   expect(history.commits[0]).toMatchObject({ added: 0, changed: 1, removed: 0 });
-  expect((await recordChanges()).profile).toMatchObject({ base: idleApply ? first.base : restored, commitCount: 3, dirty: false });
+  const settled = idleApply ? await profilePanel() : await recordChanges();
+  expect(settled.profile).toMatchObject({ base: idleApply ? first.base : restored, commitCount: 3, dirty: false });
   expect((await getBinding()).localHead).toBe(restored);
   fs.writeFileSync(path.join(root, "saved.bundle"), Buffer.from(download ?? await (await exportProfile()).arrayBuffer()));
   git(root, "clone", "--bare", "saved.bundle", "saved.git");
@@ -324,9 +325,14 @@ test.each([
   expect(git(copy, "rev-list", "main").split("\n")).toEqual([restored, second.base!, first.base!]);
   expect(git(copy, "rev-parse", "main^{tree}")).toBe(git(copy, "rev-parse", first.base + "^{tree}"));
   expect(git(copy, "show", second.base + ":machine/" + rule.id + ".md")).toContain(edit.why);
-  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The third tray is violet." }));
-  expect((await recordChanges()).profile?.commitCount).toBe(4);
-  expect(git(bare, "rev-parse", "main^")).toBe(restored);
+  if (idleApply) {
+    await expect(recordChanges()).rejects.toThrow("shared_sync_required");
+    expect(git(bare, "rev-parse", "main")).toBe(restored);
+  } else {
+    roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The third tray is violet." }));
+    expect((await recordChanges()).profile?.commitCount).toBe(4);
+    expect(git(bare, "rev-parse", "main^")).toBe(restored);
+  }
 }), 30_000);
 
 test("a history reader delayed across a new commit cannot reconcile its stale binding", () => inProfileInstall(async () => {
