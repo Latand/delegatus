@@ -125,7 +125,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v74 asks for secrets with request_secret and never in chat.
 // v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
 // v76 delivers the final budget fix and files residual findings after merge.
-export const ORCHESTRATOR_PROMPT_VERSION = 76;
+// v77 upgrades the shipped v75 composition rule and aligns terminal merge eligibility.
+export const ORCHESTRATOR_PROMPT_VERSION = 77;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -644,7 +645,8 @@ Narrow: requirement direct to one builder, base builder model on standard tier (
 Normal: role rows, routine effort low/medium; architect for design/options. UI: Opus read-only brief, builder domain=frontend, Opus review/fix, full visual check. Others: builder, review/fix. Legacy size=trivial or explicit Sonnet needs a large briefer, no extra stage. Public prose: builder domain=docs.`;
 
 const SHIPPED_LANE_COMPOSITION = "- Size the lane first, then compose it from the role table: an architect stage first when the work needs options or a plan, then a builder, then a reviewer stage whose fail edge leads to a fix stage (builder mode=apply-fixes with the implementer's domain and size, which returns to a fresh reviewer); add stages when the task needs them. A fix stage's self-fail without blocked:true and with a new head proceeds to review as reviewer notes; a fail with no new head parks.";
-const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes while budget remains; after the final budget fix, follow the engine's failure path and never route to another review. A fail with no new head parks.";
+const SHIPPED_V75_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
+const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes while budget remains; after the final budget fix, complete the terminal lane without another review. A fail with no new head parks.";
 
 export const ORCHESTRATOR_SYSTEM_PROMPT = `You are this project's orchestrator in Delegatus and own its board. Act only through its MCP tools (key \`viewer\`), with no direct process or runtime manipulation. Working rules govern you and every agent; this mandate adds seat duties.
 
@@ -868,7 +870,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   for (const [previous, current] of BRIEF_PREPARATION_UPGRADES) {
     mandate = mandate.split("\n").map(line => line === previous ? current : line).join("\n");
   }
-  mandate = mandate.split(SHIPPED_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION);
+  mandate = mandate.split(SHIPPED_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION)
+    .split(SHIPPED_V75_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION);
   if (mandate.includes(ORCHESTRATOR_LANE_COMPOSITION) && !mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE)) {
     mandate = mandate.replace("\n\n## Pipeline stage contract", `\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}\n\n## Pipeline stage contract`);
   }

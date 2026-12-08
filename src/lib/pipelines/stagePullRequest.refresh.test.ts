@@ -68,7 +68,7 @@ for (const verdict of ["pass", "fail"] as const) for (const format of ["marked",
       const internal = format === "localized legacy" ? `Виправлено перевірки.\n\n${report}` : report;
       const head = await f.git(f.worktree, "rev-parse", "HEAD");
       await f.finish(internal, 3, "pass", "Checks corrected.");
-      seedLegacyTerminalRecheck();
+      seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
       expect(f.body()).toContain("Fix result: Checks corrected.");
       expect(f.body()).not.toContain(internal);
       if (format !== "marked") f.setBody(`## Latest pipeline result\n\nHead: \`${head}\`\n\n**Last fix was not re-reviewed: review budget spent.**\n\n`
@@ -120,7 +120,7 @@ test.each(["pass", "fail"] as const)("a refused terminal %s body refresh stays v
   const f = await finalBudgetFixFixture();
   try {
     await f.finish(fixSummary, 3);
-    seedLegacyTerminalRecheck();
+    seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
     await tickPipelines([], f.h.ports);
     f.setRefused();
     const lane = await f.finish("Internal review report.", 4, verdict);
@@ -836,7 +836,7 @@ test.each(["pass", "fail"] as const)("a deferred terminal %s is refreshed by the
   try {
     const afterFix = await f.finish(fixSummary, 3);
     expect(afterFix.state).toBe("completed");
-    seedLegacyTerminalRecheck();
+    seedLegacyTerminalRecheck({ alreadyStarted: true, attemptNumber: 4 });
     await tickPipelines([], f.h.ports);
     const head = afterFix.publishedCommit!;
     const externalPrefix = "Operator introduction.\n\n";

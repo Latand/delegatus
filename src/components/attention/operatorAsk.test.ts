@@ -63,6 +63,7 @@ for (const locale of ["en", "uk"] as const) {
     expect(ask.sentence).toContain("accept-head");
     expect(ask.sentence).toContain(locale === "en" ? "required checks" : "обов’язкових перевірок");
     expect(ask.sentence).toContain(locale === "en" ? "findings" : "зауваження");
+    expect(ask.sentence).toContain(locale === "en" ? "With automatic merging enabled" : "Якщо для проєкту ввімкнено автоматичне злиття");
     if (locale === "uk") expect(ask.sentence).not.toContain("stage failed its legacy terminal re-check");
   });
 

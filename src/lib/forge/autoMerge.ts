@@ -232,6 +232,12 @@ function terminalAdvanceFixPassed(pipeline: Pipeline, stage: PipelineStage, revi
 function gitOnlyReviewBindsHead(pipeline: Pipeline): boolean {
   const head = pipeline.lastPassedCommit;
   const newest = latestPassedReview(pipeline)?.attempt;
+  const terminalFixCoversHead = pipeline.stages.some(stage => {
+    if (stage.next !== null || !isReviewStage(pipeline, stage)) return false;
+    const latest = pipeline.runs.find(run => run.stageId === stage.id)?.attempts
+      .filter(attempt => !attempt.historical).at(-1);
+    return !!latest && terminalAdvanceFixPassed(pipeline, stage, latest);
+  });
   let evidence = false;
   for (const stage of pipeline.stages) {
     if (!isReviewStage(pipeline, stage)) continue;
@@ -242,7 +248,8 @@ function gitOnlyReviewBindsHead(pipeline: Pipeline): boolean {
     const captured = latest.reviewHeadSha ?? latest.outputBaseHead ?? latest.report?.provenance.head;
     if (latest.state === "passed" && captured) {
       const integration = latest.publicationIntegration;
-      if (captured !== head && !(integration?.passedSha === captured && integration.acceptedSha === head)) return false;
+      if (captured !== head && !(integration?.passedSha === captured && integration.acceptedSha === head)
+        && !terminalFixCoversHead) return false;
       evidence = true;
       continue;
     }

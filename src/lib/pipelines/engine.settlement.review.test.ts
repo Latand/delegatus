@@ -546,7 +546,7 @@ test.each([1, 3, 5])("terminal advance budget %s completes on the final fix and 
   expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(reviews);
 });
 
-test("upgrade completes an unstarted legacy terminal re-check cursor without launching a reviewer", async () => {
+test.each(["failed", "needs_decision"] as const)("upgrade completes the legacy terminal re-check cursor after a %s review without launching another reviewer", async status => {
   const h = movingHeadHarness();
   let launches = 0;
   const spawn = h.ports.spawnAgent;
@@ -559,11 +559,19 @@ test("upgrade completes an unstarted legacy terminal re-check cursor without lau
   expect(pipeline.state).toBe("completed");
   const launchesBeforeUpgrade = launches;
   seedLegacyTerminalRecheck();
+  if (status === "needs_decision") {
+    const stored = loadPipelines()[0]!;
+    const review = stored.runs.find(run => run.stageId === "critique")!.attempts[0]!;
+    review.state = "needs_decision";
+    review.verdict = { status: "needs_decision", findings: ["P2 — Retained finding"] };
+    savePipelines([stored]);
+  }
 
   await tickPipelines([], h.ports);
   const recovered = loadPipelines()[0]!;
   expect(recovered).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: REVIEW_HEADS[1] });
   expect(recovered.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(1);
+  expect(recovered.runs.find(run => run.stageId === "critique")!.attempts[0]!.verdict?.findings).toEqual(["P2 — Retained finding"]);
   expect(launches).toBe(launchesBeforeUpgrade);
   expect(pipelineCompletedUnreviewed(recovered)).toMatchObject({ stageId: "critique", findings: 1 });
 });

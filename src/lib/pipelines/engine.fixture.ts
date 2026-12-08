@@ -1093,7 +1093,7 @@ async function driveWithController(
 }
 
 /** Reconstruct the durable terminal re-check cursor written by older controllers. */
-function seedLegacyTerminalRecheck(): void {
+function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptNumber?: number } = {}): void {
   const lane = loadPipelines()[0]!;
   if (lane.cursor?.activatedBy?.budgetRecheck) return;
   expect(lane.state).toBe("completed");
@@ -1107,6 +1107,20 @@ function seedLegacyTerminalRecheck(): void {
   if (lane.delivery) { lane.delivery.active = true; lane.delivery.publish = "enabled"; }
   lane.cursor = { stageId: gateId!, state: "pending", input: fix!.output,
     activatedBy: { stageId: fixRun!.stageId, attempt: fix!.n, edge: "pass", budgetRecheck: true } };
+  if (options.alreadyStarted) {
+    const reviewRun = lane.runs.find(run => run.stageId === gateId)!;
+    const prior = reviewRun.attempts.at(-1)!;
+    const attempt = structuredClone(prior);
+    attempt.n = options.attemptNumber ?? prior.n + 1;
+    attempt.state = "running";
+    attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
+    attempt.verdict = undefined;
+    attempt.completedAt = null;
+    attempt.report = undefined;
+    if (attempt.agentPath) attempt.agentPath = `${attempt.agentPath}.legacy-terminal-recheck`;
+    reviewRun.attempts.push(attempt);
+    lane.cursor.state = "running";
+  }
   savePipelines([lane]);
 }
 

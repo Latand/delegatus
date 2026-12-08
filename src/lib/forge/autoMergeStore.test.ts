@@ -286,6 +286,12 @@ describe("global merge admission", () => {
       const reviewStage = fixture.lane.stages.find(stage => stage.id === "review")!;
       reviewStage.onFail = { to: "build", maxRounds: 1, onExhausted: "advance" };
       const review = fixture.lane.runs.find(run => run.stageId === "review")!.attempts[0]!;
+      const earlierStage = { ...reviewStage, id: "earlier-review", next: "review", onFail: null };
+      fixture.lane.stages.unshift(earlierStage);
+      fixture.lane.runs.unshift({ stageId: earlierStage.id, attempts: [{
+        ...structuredClone(review), state: "passed", reviewHeadSha: fixture.base,
+        budgetSpent: undefined, activatedBy: undefined,
+      }] } as unknown as Pipeline["runs"][number]);
       Object.assign(review, { state: "failed", budgetSpent: true, activatedBy: { stageId: "build", attempt: 1, edge: "pass" },
         verdict: { status: "fail", findings: ["P2 — Retained finding"] } });
       const fix = fixture.lane.runs.find(run => run.stageId === "build")!.attempts[0]!;

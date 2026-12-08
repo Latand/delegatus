@@ -5489,6 +5489,9 @@ async function reconcileDefaultAdvanceBudgetPark(pipeline: Pipeline, ports: Pipe
     const fixStage = pipeline.stages.find(stage => stage.id === activation.stageId);
     const fix = fixStage && runFor(pipeline, fixStage.id)?.attempts.find(attempt => attempt.n === activation.attempt && !attempt.historical);
     const reviewRun = reviewStage && runFor(pipeline, reviewStage.id);
+    const spentReview = reviewRun?.attempts.find(attempt => !attempt.historical && attempt.n === fix?.activatedBy?.attempt);
+    const routableReview = !!spentReview?.verdict && !spentReview.verdict.blocked
+      && verdictRoutesAsFail({ verdict: spentReview.verdict, output: spentReview.output ?? "" });
     const reviewerStarted = reviewRun?.attempts.some(attempt => !attempt.historical
       && attempt.activatedBy?.budgetRecheck === true
       && attempt.activatedBy.stageId === activation.stageId
@@ -5498,8 +5501,7 @@ async function reconcileDefaultAdvanceBudgetPark(pipeline: Pipeline, ports: Pipe
       && activation.edge === "pass" && fix?.state === "passed"
       && fix.n === activation.attempt && fix.activatedBy?.stageId === reviewStage.id
       && fix.activatedBy.edge === "fail" && fix.activatedBy.budgetSpent === true
-      && reviewRun?.attempts.some(attempt => !attempt.historical && attempt.n === fix.activatedBy!.attempt
-        && attempt.budgetSpent === true && attempt.state === "failed")
+      && spentReview?.budgetSpent === true && routableReview
       && !reviewerStarted && cursor.stageId === reviewStage.id && !pipelineSurvivorRefusal(pipeline)) {
       await advancePipeline(pipeline, fixStage!, ports, fix);
       await clearEngineTaskNote(pipeline);

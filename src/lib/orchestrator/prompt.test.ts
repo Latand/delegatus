@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(76);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(77);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -249,6 +249,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   74: "55908c77a019fa1c8083229bf8e0e945fb4fd172365a84ed4a341010ed644d94",
   75: "726f94f0d08ebdfed8cc5127e910f5b974898408b094be73c70ff36b05c99762",
   76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
+  77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -785,7 +786,11 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
 
 test("fresh and upgraded mandates deliver the spent review policy", () => {
-  for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate()]) {
+  const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes while budget remains; after the final budget fix, complete the terminal lane without another review. A fail with no new head parks.",
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.",
+  );
+  for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate(), v75Mandate]) {
     const delivered = orchestratorMandateForDelivery(source);
     expect(delivered).toContain("one final fix when the budget is spent");
     expect(delivered).toContain("a terminal lane completes without another review");

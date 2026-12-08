@@ -4870,7 +4870,7 @@ export const en = {
   "needs.ask.askNamed": "The agent asks «{ask}»; reply in its conversation and it continues with your answer.",
   "needs.ask.ask": "The agent's last message asks you something; reply in its conversation and it continues with your answer.",
   "needs.ask.laneQuestion": "Answer the question of the {stage} stage on its lane; the stage resumes with your answer.",
-  "needs.ask.legacyTerminalReview": "The {stage} stage failed its legacy terminal re-check and retained its findings. Open the lane to read them, then use pipeline_action accept-head to deliver the retained head; the lane merges after required checks are green.",
+  "needs.ask.legacyTerminalReview": "The {stage} stage failed its legacy terminal re-check and retained its findings. Open the lane to read them, then use pipeline_action accept-head to deliver the retained head. With automatic merging enabled for this project, required checks gate the merge; otherwise the delivered lane remains ready for the operator.",
   "needs.ask.laneStopped": "The {stage} stage stopped: {detail}. Retry the stage or close the lane; a retry starts a fresh attempt.",
   "needs.ask.laneUnstated": "The {stage} stage asked for a decision without stating it here; open the lane to read the question and answer it, and the stage resumes.",
   "needs.ask.laneReview": "Accept the last fix of the {stage} stage without another review, or leave the lane paused; accepting continues the lane on this head.",
