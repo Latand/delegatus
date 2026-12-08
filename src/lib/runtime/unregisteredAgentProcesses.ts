@@ -1,3 +1,5 @@
+import { runtimeIdleFence, idleFenceRevision, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "./contracts";
+import { readIdleJournalSession } from "./deploymentLedger";
 import fs from "node:fs";
 import { constants } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -133,6 +135,7 @@ function openPidfdLibrary() {
 let pidfds: ReturnType<typeof openPidfdLibrary> | undefined;
 
 interface OrphanSweepPorts {
+  readSignalSession?: typeof readIdleJournalSession;
   registry: AgentRegistry;
   ready(): boolean;
   noLocalWork(key: SessionKey, conversationId: string): boolean;
@@ -296,6 +299,7 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
     let retirementId = "";
     let retirementClaim: RuntimeRetirementClaim | null = null;
     let retirementClaimed = false;
+    let originalFence: RuntimeIdleKillFence | null = null;
     const operationIsClaimed = (result: Awaited<ReturnType<typeof ports.client.operationStatus>>) => !!result && !!retirementClaim
       && result.operationId === retirementId && result.receipt.operationId === retirementId
       && result.receipt.conversationId === launch.conversationId && result.receipt.status === "delivering"
@@ -330,19 +334,20 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
         const releasedSession = (session.host === "dead" || session.host === "unhosted")
           && session.turn === "unknown" && session.writerClaim === null;
         if (releasedSession !== (session.writerClaim === null) || (!releasedSession && !session.writerClaim)) return false;
-        if (attemptRevision !== session.revision) {
-          attemptRevision = session.revision;
-          const attempt = ports.attemptId?.(launch.launchId, session.revision) ?? randomUUID();
-          retirementId = `unregistered-retirement-${launch.launchId}-${session.revision}-${attempt}`;
+        const fence = runtimeIdleFence(session, releasedSession ? "released-session" : session.writerClaim!, releasedSession);
+        originalFence = fence;
+        const revision = idleFenceRevision(fence);
+        if (attemptRevision !== revision) {
+          attemptRevision = revision;
+          const attempt = ports.attemptId?.(launch.launchId, revision) ?? randomUUID();
+          retirementId = `unregistered-retirement-${launch.launchId}-${revision}-${attempt}`;
         }
         let admitted;
         try {
           admitted = await ports.client.command({
             kind: "kill", operationId: retirementId, idempotencyKey: retirementId,
             conversationId: launch.conversationId, sessionKey: launch.key,
-            onlyIfIdle: { revision: session.revision,
-              writerClaim: releasedSession ? "released-session" : session.writerClaim!,
-              ...(releasedSession ? { releasedSession: true as const } : {}) },
+            onlyIfIdle: fence,
           } satisfies RuntimeOperationCommand);
         } catch {
           await failUnclaimed("orphan retirement admission could not be confirmed");
@@ -389,7 +394,10 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
           // The delivering journal claim cannot be released by the queue while
           // this executor process remains alive. Recheck its local token and
           // all synchronous process/registry evidence at the signal boundary.
-          if (!retirementClaimed || !retirementClaim || !authorized()) return false;
+          const session = (ports.readSignalSession ?? readIdleJournalSession)(launch.conversationId);
+          if (!originalFence || !session || !idleRetirementSession(session, launch.conversationId, launch.key, launch.artifactPath)
+            || !runtimeIdleKillMatches(session, launch.key, originalFence)
+            || !retirementClaimed || !retirementClaim || !authorized()) return false;
           const fd = libc.symbols.pidfd_open(pid, 0);
           if (fd < 0) return false;
           try {

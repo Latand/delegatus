@@ -1,24 +1,26 @@
-import { cacheAgentObservation, clearAgentObservations } from "./projectionCache";
+import { matchesControlTransport } from "./control";
+import { registryHostWork } from "./work";
+import { cacheAgentObservation, cachedAgentObservation, clearAgentObservations } from "./projectionCache";
 import { listenForAgentStateInvalidation } from "./invalidation";
 import { statePath } from "@/lib/configDir";
 import { hotStateWriterRevision } from "@/lib/state/hotStateAuthority";
-import { hostTurnRecordIdentity, readCodexRetirementTurnLedger } from "@/lib/runtime/eventStore";
+import { durableRuntimeEventTailSeq, hostTurnRecordIdentity, readCodexRetirementTurnLedger } from "@/lib/runtime/eventStore";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
-import { observeAgentProcess } from "./process";
+import { observeAgentProcess, observeHostCustody } from "./process";
 import fs from "node:fs";
 import { dirname } from "node:path";
 import crypto from "node:crypto";
-import { agentRegistry, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
-import { registryCollectionPage, registryConversationsForEntryKey, registryKeysMatchingBounded } from "@/lib/agent/sqliteRegistryStore";
+import { agentRegistry, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
+import { registryCollectionPage } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { AGENT_STATE_POLICY, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
+import { AGENT_STATE_POLICY, cursorEvidenceMatches, evaluateAgentState, fact, hostMemoryTurn, unknown, type AgentFacts, type AgentProjection, type Evidence, type NativeTurn } from "./model";
 import { AgentTranscriptCache, fileSignature, transcriptVersionMatches } from "./transcript";
-import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, conversationRevision, entryRevision,
+import { acknowledgeAgentProjection, artifactRevision, commitAgentObservation, entryRevision,
   readAgentProjection, readAgentStateMetrics, readAgentStatesPage, subjectId, copyAgentStateRow, recordAgentProcessEnded, pruneTerminalAgentProjection } from "./store";
 
 const digest = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -38,38 +40,9 @@ export interface AgentStatePorts {
 function nativeBoundaryId(turn: NativeTurn | null): string | null {
   return turn?.nativeId ?? (turn?.promptOrdinal != null ? `ordinal:${turn.promptOrdinal}` : null);
 }
-function snapshotFacts(file: RegistryFile, entry: AgentRegistryEntry) {
-  const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
-  const conversation = conversations.find(row => row.generations.at(-1)?.id === entry.key.sessionId) ?? conversations[0];
-  const ids = conversations.map(row => row.id);
-  const receiptKeys = registryKeysMatchingBounded(file, "receipts", [
-    { field: "key.sessionId", value: entry.key.sessionId },
-    { field: "state", value: ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"] },
-  ], 33);
-  const receipts = receiptKeys.map(key => file.receipts[key]!).filter(row => row.key?.engine === entry.key.engine);
-  const deliveryKeys = ids.length ? registryKeysMatchingBounded(file, "heldDeliveries", [
-    { field: "conversationId", value: ids }, { field: "state", value: ["held", "assigned", "delivery-uncertain"] },
-  ], 33) : [];
-  const deliveries = deliveryKeys.map(key => file.heldDeliveries[key]!);
-  const ownerKeys = ids.length ? registryKeysMatchingBounded(file, "deliveryOperationOwners", [
-    { field: "conversationId", value: ids }, { field: "custodyState", value: "pending" },
-  ], 33) : [];
-  const owners = ownerKeys.map(key => file.deliveryOperationOwners[key]!);
-  const obligations = [
-    ...(entry.pendingAction ? [`pending-${entry.pendingAction}`] : []),
-    ...receipts.filter(row => !["completed", "failed", "conflicted"].includes(row.state)).map(row => `launch:${row.state}`),
-    ...deliveries.filter(row => row.state !== "delivered").map(row => `delivery:${row.state}`),
-    ...owners.filter(row => !row.terminalState).map(() => "delivery-owner"),
-    ...((entry.structuredTerminationSurvivors?.length ?? 0) ? ["retained-descendants"] : []),
-  ];
-  return { conversationId: conversation?.id ?? null, conversationRevision: conversationRevision(file, entry),
-    conversationCurrent: conversation?.generations.at(-1)?.id === entry.key.sessionId, conversationTurnState: conversation?.turn.state ?? null,
-    obligationsComplete: Math.max(receiptKeys.length, deliveryKeys.length, ownerKeys.length) < 33,
-    obligations, obligationsRevision: digest([receipts, deliveries, owners]),
-    artifactBound: Boolean(conversations.some(row => row.generations.some(g => g.id === entry.key.sessionId && g.path === entry.artifactPath))) };
-}
 export class AgentStateService {
   readonly cache = new AgentTranscriptCache();
+  private readonly effectReads = new Map<string, Promise<AgentProjection | null>>();
   private running: Promise<void> | null = null;
   private readonly rssSamples = new Map<string, { bytes: number; at: number }>();
   private generation = 0;
@@ -85,7 +58,7 @@ export class AgentStateService {
   start(schedule: typeof setInterval = setInterval): void {
     if (this.timer) return;
     this.stopped = false;
-    this.unlisten = listenForAgentStateInvalidation((filename, key) => {
+    this.unlisten = listenForAgentStateInvalidation(this.ports.registry.filename, (filename, key) => {
       if (filename === this.ports.registry.filename) this.invalidate(sessionKeyId(key));
     });
     this.timer = schedule(() => { void this.request().catch(error => console.error("[agent state] reconciliation failed", error)); }, AGENT_STATE_INTERVAL_MS);
@@ -239,12 +212,35 @@ export class AgentStateService {
     this.dueTimer = setTimeout(() => { this.dueTimer = null; void this.request().catch(error => console.error("[agent state] due refresh failed", error)); }, Math.max(1, next - this.ports.now()));
     this.dueTimer.unref?.();
   }
+  /** Coalesce immediate observations for the same original subject. The
+   * caller validates custody again after waiting, before its native effect. */
+  async refreshForEffect(entry: AgentRegistryEntry): Promise<AgentProjection | null> {
+    if (this.stopped || !this.ports.owns()) return null;
+    const subject = subjectId(entry);
+    const revision = entryRevision(entry);
+    const cached = cachedAgentObservation(subject, this.ports.registry.filename);
+    if (cached?.facts.revision === revision && cached.facts.process.evidence.validUntil !== undefined
+      && cached.facts.process.evidence.validUntil >= this.ports.now()
+      && cursorEvidenceMatches(cached.cursorEvidence, entry.structuredHost?.eventCursor ?? -1)) {
+      const source = this.ports.registry.agentStateRead(file => registryHostWork(file, entry));
+      if (cached.workRevision === source.obligationsRevision
+        && cached.conversationBinding === source.conversationBinding) return cached;
+    }
+    const key = subject + revision;
+    const pending = this.effectReads.get(key);
+    if (pending) return pending;
+    if (this.effectReads.size >= 32) return null;
+    const refresh = this.reconcile(entry);
+    this.effectReads.set(key, refresh);
+    try { return await refresh; } finally { this.effectReads.delete(key); }
+  }
+
   async reconcile(entry: AgentRegistryEntry, allowed = () => !this.stopped && this.ports.owns()): Promise<AgentProjection | null> {
     const { registry, now } = this.ports;
     const process = entry.structuredHost?.process;
     if (!process || !allowed()) return null;
     const revision = entryRevision(entry);
-    const source = registry.agentStateRead(file => snapshotFacts(file, entry));
+    const source = registry.agentStateRead(file => registryHostWork(file, entry));
     const previous = readAgentProjection(registry, subjectId(entry));
     if (previous?.facts.revision === revision) this.cache.seed({ engine: entry.key.engine, path: entry.artifactPath ?? "", revision: artifactRevision(entry), anchor: entry.structuredHost!.agentStateNativePromptAnchor },
       { turn: previous.facts.turn, transcript: previous.facts.transcript });
@@ -285,11 +281,9 @@ export class AgentStateService {
     const observedAt = now();
     const ev = (source: Evidence["source"], ref: string, volatile = false): Evidence => ({ source, observedAt, subjectRevision: revision, ref,
       ...(volatile ? { validUntil: observedAt + AGENT_STATE_POLICY.observationMs } : {}) });
-    const processStatus = this.ports.process(process);
+    const { process: processStatus, claim: claimIdentity, holder: claimStatus } = observeHostCustody(entry, this.ports.process);
     const processFact: AgentFacts["process"] = processStatus === "unverified" ? unknown("process identity unavailable", ev("proc", "process", true))
       : fact({ status: processStatus, identity: process }, ev("proc", "process", true));
-    const claimIdentity = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
-    const claimStatus = claimIdentity ? this.ports.process(claimIdentity) : "unverified";
     const candidateMemory = source.conversationCurrent ? this.ports.memory(entry, source.conversationId) : null;
     const memory = claimIdentity && claimStatus === "alive" && entry.structuredHost!.writerClaimEpoch === entry.claimEpoch
       && candidateMemory && candidateMemory.eventCursor >= entry.structuredHost!.eventCursor ? candidateMemory : null;
@@ -297,9 +291,7 @@ export class AgentStateService {
     if (memory && entry.structuredHost!.writerClaimEpoch === entry.claimEpoch) owner = fact("held", ev("host-memory", "writer", true));
     else if (entry.claimOwner === null) owner = fact("absent", ev("registry-cache", "released", true));
     else {
-      const identity = structuredClaimIdentity(entry.claimOwner);
-      const status = identity ? this.ports.process(identity) : "unverified";
-      owner = status === "dead" ? fact("absent", ev("proc", "writer-ended", true)) : unknown("holder binding cannot be verified", ev("proc", "writer", true));
+      owner = claimStatus === "dead" ? fact("absent", ev("proc", "writer-ended", true)) : unknown("holder binding cannot be verified", ev("proc", "writer", true));
     }
     let turn = native.turn;
     if (!source.artifactBound) turn = unknown("artifact-generation binding unverified", ev("registry-cache", "binding"));
@@ -313,7 +305,7 @@ export class AgentStateService {
       // memory remains an explicit divergence and cannot grant an effect.
       const startedAt = memory.startedAt ?? entry.structuredHost!.agentStateTurnStartedAt
         ?? (previous?.facts.turn.determined && previous.facts.turn.value.localRef === memory.activeTurnRef ? previous.facts.turn.value.at : null)
-        ?? Date.parse(entry.updatedAt);
+        ?? observedAt;
       const nativeOpening = native.turn.determined && native.turn.value.state === "open" && (entry.key.engine === "claude"
         ? native.turn.value.nativeId === memory.nativeTurnId
         : (entry.key.engine === "copilot" || entry.key.engine === "antigravity") ? native.turn.value.promptOrdinal === memory.promptOrdinal : true);
@@ -375,6 +367,9 @@ export class AgentStateService {
     const backgroundKnown = entry.key.engine !== "claude" || (priorBackground !== null && (background?.state === "read" || cachedBackground !== null));
     const backgroundObligations = background?.state === "read" ? background.names.map(name => `background:${name}`) : cachedBackground ?? [];
     const activityTurn = turn.evidence.source === "operation-ledger" ? turn : native.turn;
+    const obligations = [...source.obligations, ...backgroundObligations];
+    const truncated = !source.obligationsComplete || obligations.length > 32 || backgroundObligations.some(name => name.length > 256)
+      || Buffer.byteLength(JSON.stringify(obligations)) > 2048;
     const transcript = source.artifactBound ? native.transcript : unknown("artifact-generation binding unverified", ev("registry-cache", "binding"));
     const facts: AgentFacts = { subject: subjectId(entry), engine: entry.key.engine, revision, process: processFact, owner, turn,
       attention: attentionUnverified || entry.structuredHost!.attentionVerified === false || attention.length > 16 || attention.some(ref => ref.length > 128) ? unknown("attention evidence missing", ev("registry-cache", "attention"))
@@ -385,9 +380,12 @@ export class AgentStateService {
       : unknown("native activity boundary unavailable", ev("native-transcript", "activity")),
       transcript, obligations: !backgroundKnown
         ? unknown("background work coverage unavailable", ev("operation-ledger", "background-work"))
-        : !source.obligationsComplete || source.obligations.length + backgroundObligations.length > 32 ? unknown("obligation coverage truncated", ev("operation-ledger", "obligations"))
-        : fact([...source.obligations, ...backgroundObligations], ev("operation-ledger",
+        : truncated ? unknown("obligation coverage truncated", ev("operation-ledger", "obligations"))
+        : fact(obligations, ev("operation-ledger",
           entry.key.engine === "claude" && native.transcript.determined ? `background-ledger:${native.transcript.value.signature}` : "obligations")) };
+    if (facts.attention.determined && Buffer.byteLength(JSON.stringify(facts.attention.value)) > 1024) {
+      facts.attention = unknown("attention coverage truncated", facts.attention.evidence);
+    }
     if (repair && native.turn.determined) facts.turn = fact({ ...native.turn.value, localRef: null }, native.turn.evidence);
     const repairConversation = source.conversationCurrent && owner.determined && owner.value === "absent" && facts.turn.determined
       && facts.turn.evidence.source === "native-transcript" && (facts.turn.value.state === "open" ? source.conversationTurnState !== "busy"
@@ -395,7 +393,12 @@ export class AgentStateService {
     if (repairConversation && !divergence) divergence = "native-turn-conversation-cache";
     const rss = this.rssSamples.get(facts.subject);
     const measuredRss = rss && observedAt >= rss.at && observedAt - rss.at < AGENT_STATE_INTERVAL_MS ? rss : null;
+    const tail = durableRuntimeEventTailSeq(entry.key.sessionId);
+    const cursorEvidence = { durable: entry.structuredHost!.eventCursor, memory: candidateMemory?.eventCursor ?? null,
+      tail: tail.determined ? tail.value : null, exact: Boolean(codexLedger) || claimStatus === "dead" && tail.determined && tail.value > entry.structuredHost!.eventCursor };
+    if (!cursorEvidenceMatches(cursorEvidence, current.structuredHost?.eventCursor ?? -1)) return null;
     const projection: AgentProjection = { version: 1, subject: facts.subject, entryKey: sessionKeyId(entry.key), conversationId: source.conversationId,
+      cursorEvidence, workRevision: source.obligationsRevision,
       ...(memory && { observedEventCursor: memory.eventCursor }),
       facts, verdict: evaluateAgentState(facts, observedAt), revision: 0, pendingPublication: false, publishable: source.conversationCurrent && facts.process.determined && facts.owner.determined && facts.turn.determined, divergence,
       divergenceKey: divergence ? digest([facts.subject, revision, source.conversationRevision, native.transcript.determined ? native.transcript.value.signature : "unknown"]) : previous?.divergenceKey ?? null, rssBytes: measuredRss?.bytes ?? null, ...(measuredRss ? { rssCapturedAt: measuredRss.at } : {}) };
@@ -426,8 +429,8 @@ export class AgentStateService {
       if (!allowed() || this.ports.process(process) !== processStatus) return false;
       if (claimIdentity && this.ports.process(claimIdentity) !== claimStatus) return false;
       const latest = registry.hostEntry(entry.key);
-      if (!latest || entryRevision(latest) !== revision) return false;
-      if (registry.agentStateRead(file => snapshotFacts(file, latest).obligationsRevision) !== source.obligationsRevision) return false;
+      if (!latest || entryRevision(latest) !== revision || !cursorEvidenceMatches(cursorEvidence, latest.structuredHost!.eventCursor)) return false;
+      if (registry.agentStateRead(file => registryHostWork(file, latest).obligationsRevision) !== source.obligationsRevision) return false;
       if (digest(source.conversationCurrent ? this.ports.memory(latest, source.conversationId) : null) !== digest(candidateMemory)) return false;
       if (entry.claimOwner) {
         const identity = structuredClaimIdentity(entry.claimOwner);
@@ -463,9 +466,9 @@ export class AgentStateService {
       // Persist only semantic changes; renew volatile observations in this
       // bounded cache so no-op passes can still authorize a fresh idle check.
       if (entryRevision(registry.hostEntry(entry.key) ?? entry) === committed.facts.revision) cacheAgentObservation({
-        ...committed, facts: { ...facts, revision: committed.facts.revision },
+        ...committed, cursorEvidence, facts: { ...facts, revision: committed.facts.revision },
         verdict: { ...projection.verdict, projectionRevision: committed.revision },
-      });
+      }, registry.filename);
       const due = idleConflictDeadline !== null && !idleConflictExpired ? idleConflictDeadline
         : committed.facts.turn.determined && committed.facts.turn.value.state === "open" && committed.facts.transcript.determined
           ? committed.facts.transcript.value.mtimeMs + AGENT_STATE_POLICY.stuckMs : null;
@@ -475,7 +478,7 @@ export class AgentStateService {
     }
     if (committed && allowed() && committed.pendingPublication) {
       const publicationEntry = registry.hostEntry(entry.key);
-      const publicationSource = publicationEntry ? registry.agentStateRead(file => snapshotFacts(file, publicationEntry)) : null;
+      const publicationSource = publicationEntry ? registry.agentStateRead(file => registryHostWork(file, publicationEntry)) : null;
       const publicationMemory = digest(publicationEntry ? this.ports.memory(publicationEntry, committed.conversationId) : null);
       const stillCurrent = () => {
         if (!allowed() || !publicationSource) return false;
@@ -485,9 +488,9 @@ export class AgentStateService {
           const current = file.entries[committed.entryKey];
           const stored = file.agentStates[committed.subject] ?? antigravityStates.get(committed.subject);
           if (stored?.revision !== committed.revision || !current
-            || entryRevision(current) !== committed.facts.revision || this.ports.process(process) !== processStatus) return null;
+            || entryRevision(current) !== committed.facts.revision || !cursorEvidenceMatches(cursorEvidence, current.structuredHost!.eventCursor) || this.ports.process(process) !== processStatus) return null;
           if (claimIdentity && this.ports.process(claimIdentity) !== claimStatus) return null;
-          const source = snapshotFacts(file, current);
+          const source = registryHostWork(file, current);
           if (!source.conversationCurrent || source.conversationId !== committed.conversationId
             || source.conversationRevision !== publicationSource.conversationRevision
             || source.obligationsRevision !== publicationSource.obligationsRevision) return null;
@@ -531,6 +534,8 @@ export async function startAgentStateService(): Promise<void> {
       if (!conversationId) return null;
       const held = controller.structuredDeliveryHostForConversation(conversationId, registry);
       const owner = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+      const route = held?.agentControlState?.();
+      if (route && (route.sessionKey !== entry.key.sessionId || !matchesControlTransport(route, entry.structuredHost))) return null;
       return held && owner?.pid === process.pid && processIdentityStatus(owner) === "alive"
         && entry.structuredHost?.writerClaimEpoch === entry.claimEpoch ? held.agentStateMemory?.() ?? null : null;
     },

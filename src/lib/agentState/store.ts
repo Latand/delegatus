@@ -1,3 +1,5 @@
+import { conversationBinding, entryRevision } from "./binding";
+export { entryRevision, subjectId } from "./binding";
 import crypto from "node:crypto";
 import type { AgentRegistry, AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import {
@@ -10,7 +12,7 @@ import {
   type AntigravityAgentStatesView,
 } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
+import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, cursorEvidenceMatches, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
 
 export function copyAgentStateRow<T>(row: T): T {
   if (row === null || typeof row !== "object") return row;
@@ -23,13 +25,6 @@ export function copyAgentStateRow<T>(row: T): T {
   return copy as T;
 }
 const hash = (v: unknown) => crypto.createHash("sha256").update(JSON.stringify(v)).digest("hex");
-export function subjectId(entry: AgentRegistryEntry): string {
-  return hash([sessionKeyId(entry.key), entry.structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.hostExitProcess]).slice(0, 48);
-}
-/** All writers, copies, defaults and CAS inputs meet at this tuple. */
-export function entryRevision(entry: AgentRegistryEntry): string {
-  return hash(entry);
-}
 export function artifactRevision(entry: AgentRegistryEntry): string {
   return hash([entry.key, entry.artifactPath, entry.structuredHost?.process, entry.structuredHost?.agentStateNativePromptAnchor]);
 }
@@ -107,7 +102,7 @@ export interface StateObservation {
   repairConversation?: boolean;
 }
 export function conversationRevision(file: RegistryFile, entry: AgentRegistryEntry): string {
-  return hash(registryConversationsForEntryKey(file, sessionKeyId(entry.key)).map(row => [row.id, row.generations, row.turn]));
+  return hash(registryConversationsForEntryKey(file, sessionKeyId(entry.key)).map(conversationBinding).sort());
 }
 function contribution(row?: AgentProjection): Record<"unownedHosts" | "unownedRssMeasured" | "unownedRssUnknown" | "stuckTurns" | "subjectsObserved" | "subjectsUnverified" | "pendingProjectionPublications" | "registryTranscriptDivergencesCurrent", number> {
   const unowned = row?.verdict.state === "unowned";
@@ -276,7 +271,16 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
       }
       next.divergence = null;
     }
-    if (old && !observation.repair && !observation.repairConversation && semantic(old) === semantic(next)) return copyAgentStateRow(old);
+    next.conversationBinding = conversationBinding(next.conversationId ? file.conversations[next.conversationId] : null);
+    const cursorCurrent = old?.cursorEvidence && next.cursorEvidence
+      && cursorEvidenceMatches(old.cursorEvidence, next.cursorEvidence.durable)
+      && old.cursorEvidence.exact === next.cursorEvidence.exact
+      && (old.cursorEvidence.tail === null) === (next.cursorEvidence.tail === null)
+      && (old.cursorEvidence.tail !== null && old.cursorEvidence.durable >= old.cursorEvidence.tail)
+        === (next.cursorEvidence.tail !== null && next.cursorEvidence.durable >= next.cursorEvidence.tail);
+    if (old && cursorCurrent && old.workRevision === next.workRevision
+      && old.conversationBinding === next.conversationBinding && old.facts.revision === next.facts.revision
+      && !observation.repair && !observation.repairConversation && semantic(old) === semantic(next)) return copyAgentStateRow(old);
 
     // When a JSON-mode registry (`off` / `dual-write`) was rewritten by a prior
     // release that dropped top-level `antigravityAgentStates`, the journal and

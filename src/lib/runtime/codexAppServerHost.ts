@@ -1,3 +1,4 @@
+import type { HostReleaseGuard } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -1509,6 +1510,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private resolveTermination: (() => void) | null = null;
   private failureCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private releasePromise: Promise<void> | null = null;
+  private releaseGuard: HostReleaseGuard | null = null;
   private releaseFenceExit?: () => Promise<void> | undefined;
   private releaseCleanup: (() => void) | null;
   private openingAuthority: (() => void) | undefined;
@@ -3819,16 +3821,19 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   private async releaseTransportFenced(): Promise<void> {
     if (this.released) return;
-    this.gateCheckAbort.abort();
-    this.settleArmedTierCut("host-gone");
+    if (this.releaseGuard) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+    }
     if (this.reconnecting) {
+      this.gateCheckAbort.abort();
+      this.settleArmedTierCut("host-gone");
       this.disconnectSocketConnection();
       const cleanup = this.releaseCleanup;
       this.releaseCleanup = null;
       cleanup?.();
       return;
     }
-    this.nativeQueue?.queue.dispose();
     if (!this.releasePromise) {
       this.releaseFenceExit = this.exitProcess ? currentRecordedHostFenceExit() : undefined;
       const attempt = this.releaseAndReap();
@@ -3845,15 +3850,28 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   /** Ends this host only while its child still has the exact kernel identity
       carried by the operator's resource row. */
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, guard?: HostReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
       || pid !== expected.pid
       || this.childStartIdentity !== expected.startIdentity
       || this.childProcessOwnership() !== "owned") return false;
-    await this.release();
-    return true;
+    if (this.releaseGuard) return false;
+    const authorize: HostReleaseGuard = async () => {
+      const refusal = await guard?.();
+      if (refusal) return refusal;
+      return this.childProcessOwnership() === "owned" || this.reaped
+        ? null : { status: 409, error: "Codex child identity changed before release" };
+    };
+    this.releaseGuard = authorize;
+    try {
+      await this.release();
+      return true;
+    } finally {
+      this.releaseGuard = null;
+      if (!this.released) this.releasing = false;
+    }
   }
 
   private async releaseAndReap(): Promise<void> {
@@ -3868,9 +3886,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.realtimeSessionId) {
       const hangup = this.rpc("thread/realtime/stop", { threadId: this.identity.threadId }, REALTIME_HANGUP_TIMEOUT_MS);
       await hangup.catch(() => undefined);
+      const refusal = await this.releaseGuard?.();
+      if (refusal) throw new Error(refusal.error);
       this.realtimeSessionId = null;
-    this.realtimeTranscript.end();
+      this.realtimeTranscript.end();
     }
+    this.gateCheckAbort.abort();
+    this.settleArmedTierCut("host-gone");
+    this.nativeQueue?.queue.dispose();
     this.releasing = true;
     this.rejectRealtimeStart(new Error("Codex app-server host released"));
     this.rejectPendingAnswers(new Error("Codex app-server host released"));
@@ -3885,14 +3908,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       request.reject(new Error("Codex app-server host released"));
     }
     this.pending.clear();
-    let terminationStarted = this.startTermination();
+    let terminationStarted = await this.startTermination();
     const initialOwnership = this.childProcessOwnership();
     if (!this.reaped && (initialOwnership === "gone" || initialOwnership === "recycled")) {
       await this.finishReleaseAfterGroupCleanup();
       return;
     }
     if (!this.reaped && initialOwnership === "owned" && !terminationStarted) {
-      terminationStarted = this.startTermination();
+      terminationStarted = await this.startTermination();
     }
     if (!this.reaped && !terminationStarted) {
       throw new Error("Codex app-server child ownership is unknown");
@@ -3906,6 +3929,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (!this.reaped && ownership === "unknown") {
         throw new Error("Codex app-server child ownership is unknown");
       }
+      const refusal = await this.releaseGuard?.();
+      if (refusal) throw new Error(refusal.error);
       this.signalTermination("SIGKILL");
       if (!await this.waitForReap(this.shutdownGraceMs)) {
         const escalatedOwnership = this.childProcessOwnership();
@@ -3923,6 +3948,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private async finishReleaseAfterGroupCleanup(): Promise<void> {
+    if (this.releaseGuard && this.terminationStarted && (signalDomain(this.child) || this.childProcessOwnership() === "gone")) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+      this.signalTermination("SIGKILL");
+    }
     await this.terminationPromise;
     const domain = signalDomain(this.child);
     if (domain && domain.retired !== true) {
@@ -3972,7 +4002,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
   }
 
-  private startTermination(): boolean {
+  private async startTermination(): Promise<boolean> {
     if (this.memoryCell?.fatalMemoryExit) {
       if (this.terminationTimer) clearTimeout(this.terminationTimer);
       this.terminationTimer = null;
@@ -3986,11 +4016,19 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return true;
     }
     if (this.terminationStarted) return true;
+    if (this.releaseGuard) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+    }
     let withdrawEof: (() => void) | undefined;
     if (!this.reaped && this.childProcessOwnership() === "owned" && !procBackend.processExited(nativeProcessId(this.child)!)) {
       withdrawEof = recordHostStop(this.exitProcess, "EOF", this.dead ? "codex-host-fault" : "codex-host-release");
     }
     try { this.child.stdin.end(); } catch { withdrawEof?.(); }
+    if (this.releaseGuard) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+    }
     const ownership = this.childProcessOwnership();
     if (signalDomain(this.child) && ownership === "gone") {
       signalAgentDomain(this.child, "SIGKILL");
@@ -4000,6 +4038,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     if (ownership === "gone") {
       signalProcessGroup(nativeProcessId(this.child), "SIGTERM", this.signalProcess);
+      if (this.releaseGuard) {
+        const refusal = await this.releaseGuard();
+        if (refusal) throw new Error(refusal.error);
+        if (this.childProcessOwnership() !== "gone") return false;
+      }
       signalProcessGroup(nativeProcessId(this.child), "SIGKILL", this.signalProcess);
       this.terminationStarted = true;
       this.terminationPromise = Promise.resolve();
@@ -4008,6 +4051,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (ownership !== "owned") return false;
     if (this.signalTermination("SIGTERM") === "unsafe") return false;
     this.terminationStarted = true;
+    // The guarded release owns its escalation after the grace wait.
+    if (this.releaseGuard) return true;
     this.terminationPromise = new Promise((resolve) => { this.resolveTermination = resolve; });
     this.terminationTimer = setTimeout(() => {
       this.terminationTimer = null;
@@ -5388,6 +5433,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     // Socket failure and child close can arrive outside the active release's
     // async context. The admitted attempt owns every remaining signal. Keep
     // the observer's checkpoint on the same side of the outer retirement.
+    if (this.releaseGuard) return;
     const admitted = this.releasePromise;
     const fenceExit = this.releaseFenceExit;
     const releaseWithOwnTicket = () => outsideRecordedHostFence(() => this.release());

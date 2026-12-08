@@ -6,13 +6,17 @@ import { classifyProviderCondition } from "./providerConditions";
 import * as retirement from "./hostRetirement";
 import { buildPipeline, isStoredPipeline, pipelineIdentity, savePipelines } from "./store";
 import { pipelineRetirementReader } from "./retirementEvidence";
+import { checkpointHostHasWork } from "@/lib/agentState/work";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { checkpointControlFacts } from "@/lib/agentState/control";
+import { conversationBinding, entryRevision, terminationEntryRevision } from "@/lib/agentState/binding";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/runtime/agentScope";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { terminateStructuredHostTree } from "@/lib/runtime/structuredHostControl";
+import { settleKilledStructuredSpawnReceipts } from "@/lib/runtime/structuredDeliveryController";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
 const roots: string[] = [];
@@ -74,7 +78,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
   const authority = { operationId: "fixture-retire", claim };
   const idle = { revision: 1, writerClaim: "fixture:1" };
   const session = { conversationId, sessionKey: key, host: "hosted", turn: "idle", activeTurnId: null,
-    attentionIds: [], writerClaim: "fixture:1", revision: 1, retirementBlocked: false };
+    attentionIds: [], nativeTurnClaims: [], writerClaim: "fixture:1", revision: 1, retirementBlocked: false };
   const signals: number[] = [];
   const alive = new Set([processRef.pid, processRef.pid + 1]);
   let beforeSignal: (() => void) | undefined;
@@ -82,8 +86,13 @@ function fixture(engine: "codex" | "claude" = "codex") {
   const state = { activeQueue: queue };
   let pipelineReads = 0;
   const deps = {
-    ...retirement, runtimeIdleKillMatches, sameRecordedProcessIdentity, blockingHostActivityFlags, registryRowsMatching, checkpointControlFacts,
-    recordedAgentScope, recordedScopeProcess, sameAgentScope,
+    ...retirement, runtimeIdleKillMatches, sameRecordedProcessIdentity, blockingHostActivityFlags, registryRowsMatching,
+    recordedAgentScope, recordedScopeProcess, sameAgentScope, checkpointHostHasWork,
+    conversationBinding, entryRevision, terminationEntryRevision,
+    settleKilledStructuredSpawnReceipts, sessionKeyId,
+    readIdleJournalSession: () => session, prepareIdleWork: async () => true,
+    idleWorkCurrent: () => Object.keys(snapshot.heldDeliveries).length === 0,
+    checkpointControlFacts,
     stopped: false, state, queue, CONTROLLER_STOP_SOURCE: "controller-stop",
     client: { readSession: async () => session, operationStatus: async () => ({ receipt: { status: "delivering", retirementClaim: claim } }) },
     registry: { readOnlySnapshot: () => snapshot, conversation: () => conversation, hostEntry: () => entry,
@@ -114,7 +123,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
       return (...args: Parameters<typeof reader>) => { persist(); return reader(...args); };
     },
     handoffQueue: () => ({ rows: () => [] }),
-    sessionKeyId: () => `${engine}:session-fixture`, resolveConversationAlias: (_snapshot: unknown, id: string) => id,
+    resolveConversationAlias: (_snapshot: unknown, id: string) => id,
     readOrchestratorSeatRetirementEvidenceOrNull: () => ({ seats: {}, pending: {}, revocations: [] }),
     canonicalOrchestratorProject: (id: string) => id,
     branchSharesRootHost: () => false, BRANCH_SHARED_HOST_ERROR: "shared host",
@@ -231,6 +240,19 @@ test("provider recovery retires its own running cut through the production callb
   expect(await f.terminate()).toBe(true);
   expect(f.signals).toEqual([987001, 987002]);
   expect(f.reads()).toBeGreaterThan(2);
+});
+
+test("ordinary idle retirement rechecks live work inside registry writer admission", async () => {
+  const f = fixture();
+  f.deps.registry.deliveryWriteOrBusy = async (context: unknown, write: () => unknown) => {
+    if ((context as { label?: string }).label === "registry.terminateInactiveStructuredHost") {
+      (f.snapshot.heldDeliveries as Record<string, unknown>)["new-held-work"] = {};
+    }
+    return write();
+  };
+  f.deps.registry.terminateInactiveStructuredHost = () => true;
+  expect(await f.retire()).toBe(false);
+  expect(f.signals).toEqual([]);
 });
 
 test("provider recovery retires an unchanged parked quota retry", async () => {

@@ -1,7 +1,7 @@
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
-import { invalidateAgentState } from "@/lib/agentState/invalidation";
+import { collectHostEvidenceChange, hostEvidenceCollections, invalidateAgentState, observingHostEvidence } from "@/lib/agentState/invalidation";
 import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateMetricsRow } from "@/lib/agentState/model";
 import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
 import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
@@ -144,6 +144,7 @@ import {
 import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
+import { projectedIdleLoss } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
@@ -3663,7 +3664,8 @@ function heldDeliveryRequestDigest(
     command.kind,
     command.policy,
     turnFence,
-    ...(command.onlyIfIdle ? [["idle", command.onlyIfIdle.revision, command.onlyIfIdle.writerClaim]] : []),
+    ...(command.onlyIfIdle?.witness !== undefined ? [["idle-v2", command.onlyIfIdle.subject, command.onlyIfIdle.witness, command.onlyIfIdle.writerClaim]]
+      : command.onlyIfIdle ? [["idle", command.onlyIfIdle.revision, command.onlyIfIdle.writerClaim]] : []),
     ...(command.roleMemoryRevision ? [["role-memory-revision", command.roleMemoryRevision]] : []),
   ])).digest("hex");
 }
@@ -6118,6 +6120,8 @@ export class AgentRegistry {
       normalize: (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode),
       mcpGrantPolicy: storage.mcpGrantPolicy,
       onCreditGuardChange: () => this.invalidateAccountCreditGuard(),
+      observingHostEvidence: () => observingHostEvidence(this.filename),
+      onHostEvidenceChange: key => invalidateAgentState(this.filename, key),
       onWriterWait: (duration) => {
         this.recordMetric(this.writerWaits, duration);
         storage.onSqliteWriterWait?.(duration);
@@ -6998,6 +7002,20 @@ export class AgentRegistry {
           );
         }
         this.assertSqliteParity();
+      }
+      if (changed && observingHostEvidence(this.filename)) {
+        const prior = original.payload ? JSON.parse(original.payload) : {};
+        const next = JSON.parse(currentPayload);
+        const keys = new Map<string, SessionKey>();
+        for (const name of hostEvidenceCollections) {
+          const oldRows = prior[name] ?? {}, newRows = next[name] ?? {};
+          for (const id of new Set([...Object.keys(oldRows), ...Object.keys(newRows)])) {
+            if (JSON.stringify(oldRows[id]) !== JSON.stringify(newRows[id])) {
+              collectHostEvidenceChange(keys, file, name, id, oldRows[id] ?? null, newRows[id] ?? null);
+            }
+          }
+        }
+        for (const key of keys.values()) invalidateAgentState(this.filename, key);
       }
       // Keep an observed owner's proof view warm without forcing a first
       // read of a JSON registry that no reader has requested yet.
@@ -10655,7 +10673,6 @@ export class AgentRegistry {
     structuredHost: StructuredHostColumns | null,
     status?: AgentHostStatus,
   ): AgentRegistryEntry {
-    invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
       const entry = file.entries[keyId];
@@ -11013,7 +11030,6 @@ export class AgentRegistry {
     claimEpoch: number,
     releaseClaim = false,
   ): AgentRegistryEntry | null {
-    invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
       const entry = file.entries[keyId];
@@ -11063,7 +11079,6 @@ export class AgentRegistry {
       same session key concurrently. Publish any required cut after checking
       that fence and before committing the handoff marker. */
   markStructuredHostHandoff(key: SessionKey, expected: Readonly<ProcessIdentity>, publishCut?: () => void): boolean {
-    invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
       const structuredHost = entry?.structuredHost;
@@ -11126,7 +11141,6 @@ export class AgentRegistry {
       decision?: StructuredHostClaimDecision;
     } = {},
   ): AgentRegistryEntry | null {
-    invalidateAgentState(this.filename, key);
     if (options.decision) options.decision.refusal = null;
     const refuse = (reason: StructuredHostClaimRefusal): null => {
       if (options.decision) options.decision.refusal = reason;
@@ -11244,7 +11258,6 @@ export class AgentRegistry {
 
   /** Releases a structured writer only while both ownership fences still match. */
   releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
-    invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
       if (!entry?.structuredHost
@@ -14336,6 +14349,8 @@ export class AgentRegistry {
       disposition?: DeliveryTerminalDisposition;
       route?: DeliveryRoute | null;
       primaryFailure?: RuntimeDeliveryFailure;
+      /** The original journal operation was checked against this projected loss. */
+      reconcileIdleLoss?: string;
     }[],
   ): (HeldDelivery | null)[] {
     return this.mutate((file) => {
@@ -14358,8 +14373,19 @@ export class AgentRegistry {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
         const delivery = deliveries.get(keyFor(canonicalId, outcome.operationId));
         const discarded = outcome.state === "failed" && outcome.error === OPERATOR_DISCARDED_DELIVERY_REASON;
+        const owner = file.deliveryOperationOwners[outcome.operationId];
+        const correctIdleLoss = outcome.reconcileIdleLoss !== undefined;
+        if (correctIdleLoss && (!owner || owner.command.operationId !== outcome.operationId
+          || resolveConversationAlias(file, owner.conversationId) !== canonicalId
+          || projectedIdleLoss(owner) !== outcome.reconcileIdleLoss
+          || (delivery && (delivery.id !== owner.deliveryId || delivery.state !== "failed" || terminalDeliveryFailureIsAbsorbing(delivery))))) return null;
         if (!delivery) {
-          const owner = file.deliveryOperationOwners[outcome.operationId];
+          if (correctIdleLoss && outcome.state === "failed" && outcome.disposition === "unverified") {
+            owner.terminalDisposition = "unverified";
+            owner.terminalReason = outcome.error ?? null;
+            delete owner.primaryFailure;
+            recordIncomingDeliveryOwner(file, owner);
+          }
           if (discarded && owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && owner.terminalState === "failed"
             && discardableDeliveryFailure(owner.terminalReason, owner.terminalDisposition)) {
@@ -14369,7 +14395,7 @@ export class AgentRegistry {
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && outcome.state === "delivered" && outcome.disposition === "delivered"
-            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || correctIdleLoss)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
             && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) {
             owner.terminalState = "delivered";
@@ -14388,7 +14414,8 @@ export class AgentRegistry {
         const discardRecovered = discarded && (delivery.state === "held" || delivery.state === "assigned"
           || (delivery.state === "failed" && discardableDeliveryFailure(delivery.error,
             file.deliveryOperationOwners[outcome.operationId]?.terminalDisposition ?? null)));
-        if (delivery.state !== "delivery-uncertain" && !retryRecovered && !discardRecovered) return null;
+        if (delivery.state !== "delivery-uncertain" && !retryRecovered && !discardRecovered
+          && !(correctIdleLoss && outcome.disposition === "unverified")) return null;
         const conversation = file.conversations[canonicalId];
         const paths = new Set([conversation?.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
         const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";

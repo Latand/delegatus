@@ -492,7 +492,7 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       journal.executeOperation({ kind: "send", operationId: turnId, idempotencyKey: "native-input", conversationId: conversation.id, text: "fixture", policy: "queue" });
       journal.transitionOperation(turnId, "delivering");
       journal.transitionOperation(turnId, "delivered", { turnId });
-      const { producerKind, entryUpdatedAt: _updatedAt, ...released } = registrySessionProjection(registry, conversation.id)!;
+      const { producerKind, entryUpdatedAt: _updatedAt, ...released } = registrySessionProjection(registry, runtimeJournalClient(journal), conversation.id)!;
       journal.append({ scope, kind: "session-status", producer: { kind: producerKind, eventKey: "released-fixture" }, payload: released });
       const liveKey = { engine: "codex" as const, sessionId: uuid(20) };
       const livePath = path.join(directory, liveKey.sessionId + ".jsonl");

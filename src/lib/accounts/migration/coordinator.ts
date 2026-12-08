@@ -1221,6 +1221,7 @@ export async function advanceConversationMigration(
       return registry.conversation(publicationConversationId) ?? publishOwner ?? conversation;
     }
     await successorProvider.publishHost?.(publicationReceipt, {
+      migration: { conversationId: publicationConversationId, revision: publicationRevision, targetId: migration.targetId, receipt: publicationReceipt },
       engine,
       conversationId: publicationConversationId,
       targetAccountId: migration.targetId,

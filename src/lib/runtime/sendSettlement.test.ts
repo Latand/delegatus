@@ -31,6 +31,7 @@ const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/re
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
+const { idleContinuationPort } = await import("./fixtures/continuationExecutor");
 const failureNotices = await import("./sendFailureNotice");
 const {
   SEND_LOST_REASON,
@@ -226,11 +227,12 @@ function fixture(name: string, options: { now?: () => number; engine?: "codex" |
  */
 function acceptSend(
   active: Fixture,
-  options: { text?: string; clientMessageId?: string; operationId?: string; origin?: import("./messageOrigin").MessageOrigin } = {},
+  options: { text?: string; clientMessageId?: string; operationId?: string; origin?: import("./messageOrigin").MessageOrigin; onlyIfIdle?: import("./contracts").RuntimeIdleKillFence } = {},
 ): { operationId: string; deliveryId: string } {
   const clientMessageId = options.clientMessageId ?? "fixture-message-key";
   const operationId = options.operationId ?? `op_${clientMessageId}`;
   const text = options.text ?? "hold the cutover until I say go";
+  const idle = options.onlyIfIdle ? { onlyIfIdle: options.onlyIfIdle, turnId: null } : {};
   const reservation = active.registry.holdDelivery(
     active.conversationId,
     text,
@@ -238,7 +240,7 @@ function acceptSend(
     "text",
     [],
     null,
-    { operationId, kind: "send", policy: "queue", ...(options.origin ? { origin: options.origin } : {}) },
+    { operationId, kind: "send", policy: "queue", ...idle, ...(options.origin ? { origin: options.origin } : {}) },
   );
   if (reservation.state !== "assigned") throw new Error(`fixture reservation is ${reservation.state}`);
   const claimed = active.registry.beginDeliveryAttempt(reservation.id, active.generationId);
@@ -249,7 +251,7 @@ function acceptSend(
     conversationId: active.conversationId,
     idempotencyKey: clientMessageId,
     text,
-    policy: "queue",
+    policy: "queue", ...idle,
   });
   expect(admitted.receipt.status).toBe("queued");
   return { operationId, deliveryId: reservation.id };
@@ -404,6 +406,187 @@ for (const automatic of [true, false]) test(`busy launcher uncertainty keeps a f
       expect(started).toHaveLength(0);
     }
   } finally { active.registry.close(); active.close(); setSystemTime(); }
+});
+
+function acceptIdleContinuation(active: Fixture, key: string) {
+  const identity = { conversationId: active.conversationId };
+  const writerClaim = "fixture-writer";
+  active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status",
+    payload: { ...active.journal.readSession(identity), writerClaim } });
+  const onlyIfIdle = { writerClaim, revision: active.journal.readSession(identity)!.revision };
+  return acceptSend(active, { clientMessageId: key, onlyIfIdle });
+}
+
+test("a stale continuation executor cannot cancel the first native write awaiting its echo", async () => {
+  setSystemTime(new Date("2026-11-01T08:50:00Z"));
+  const active = fixture("continuation-claim-race");
+  const { operationId } = acceptIdleContinuation(active, "continuation-race");
+  const ready = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  const owner = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/continuationExecutor.ts"),
+    path.join(path.dirname(active.registryPath), "runtime.sqlite"), active.generationId], {
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    ipc(message) {
+      if (message === "ready") ready.resolve();
+      if (message === "written") written.resolve();
+    },
+  });
+  const output = new Response(owner.stdout).text();
+  const errors = new Response(owner.stderr).text();
+  const exited = owner.exited.then(async code => { throw new Error(`executor exited (${code}): ${await errors}`); });
+  const port = idleContinuationPort(active.journal);
+  const host = recordingHost(active.generationId).host;
+  host.health = async () => ({ ...idleState(active.generationId), status: "active", activeTurnRef: "accepted-turn" });
+  let cancellations = 0;
+  const stale = new StructuredDeliveryQueue({ ...port,
+    // The stale executor has read queued. Resume only after the other Viewer writes.
+    settled: async () => {
+      owner.send("start");
+      await Promise.race([written.promise, exited]);
+      return false;
+    },
+    transition: async (id, status, details, options) => {
+      if (status !== "failed") throw new Error("unexpected stale executor transition");
+      cancellations++;
+      await port.transition(id, status, details, options).catch(() => {});
+      throw new Error("cancellation reply lost");
+    },
+  }, () => host);
+  try {
+    await Promise.race([ready.promise, exited]);
+    await stale.drain().catch(error => expect(String(error)).toContain("cancellation reply lost"));
+    expect(cancellations).toBe(1);
+    expect(active.journal.operationResult(operationId)?.receipt.status).toBe("delivering");
+    expect(sendReceiptFor(active.registry.deliverySnapshotForOperation(operationId), operationId)?.state).toBe("in-flight");
+    await owner.stdin.end();
+    expect(await owner.exited, await errors).toBe(0);
+    expect(JSON.parse((await output).trim())).toEqual([operationId]);
+    expect(await resolveSendReceipt(operationId, { registry: active.registry, client: active.client }))
+      .toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
+  } finally {
+    if (owner.exitCode === null) owner.kill();
+    await owner.exited;
+    stale.retire(); active.registry.close(); active.close(); setSystemTime();
+  }
+}, 15_000);
+
+for (const marker of ["recorded", "missing"] as const)
+test.each(["unprojected", "startup", "compacted"] as const)(`a pre-upgrade idle refusal with ${marker} evidence keeps a timed-out write verifiable until its original echo (%s)`, async recovery => {
+  setSystemTime(new Date("2026-11-01T08:50:00Z"));
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  let clock = Date.now();
+  const active = fixture(`legacy-idle-refusal-${recovery}-${marker}`, { engine: "claude", now: () => clock });
+  const key = `legacy-continuation-${recovery}`;
+  const { operationId, deliveryId } = acceptIdleContinuation(active, key);
+  const reason = "idle-continuation-pre-execution-refused";
+  const ledger = new FileClaudeDeliveryLedger();
+  const { FakeEngineHost } = await import("./fixtures/fakeEngineHost");
+  const host = new FakeEngineHost(undefined, idleState(active.generationId));
+  const write = host.send.bind(host);
+  host.send = async entry => {
+    await write(entry);
+    ledger.recordQueued(active.generationId, entry, "turn-started");
+    throw new Error("thread/read timed out");
+  };
+  const queue = new StructuredDeliveryQueue(idleContinuationPort(active.journal), () => host);
+  let reopened: RuntimeJournal | undefined;
+  let registry: AgentRegistry | undefined;
+  try {
+    try {
+      await queue.drain();
+      expect(host.ledger.writes.map(entry => entry.id)).toEqual([operationId]);
+      expect(active.journal.operationResult(operationId)?.receipt).toMatchObject({ status: "queued", deliveryUnverified: true });
+      // Persist the failed receipt emitted by the earlier journal on a refused second claim.
+      active.journal.transitionOperation(operationId, "failed", { reason }, { awaitProjection: true, fromStatuses: ["queued"] });
+      // The old startup projector kept the raw refusal. Receipt queries kept
+      // the canonical loss reason and the same primary failure.
+      if (recovery !== "unprojected") {
+        active.registry.recordDeliveryOutcomeForOperation(active.conversationId, operationId, "failed",
+          recovery === "startup" ? reason : SEND_LOST_REASON, "lost", null, { status: "failed", reason });
+        expect(active.journal.acknowledgeTerminalProjection([operationId])).toBe(1);
+        expect(active.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId])
+          .toMatchObject({ terminalState: "failed", terminalDisposition: "lost" });
+      }
+      if (recovery === "compacted") {
+        clock += 8 * 24 * 60 * 60_000;
+        const later = acceptSend(active, { clientMessageId: "force-reservation-compaction" });
+        active.journal.transitionOperation(later.operationId, "failed");
+        active.registry.recordDeliveryOutcome(later.deliveryId, "failed");
+        expect(active.registry.readOnlySnapshot().heldDeliveries[deliveryId]).toBeUndefined();
+      }
+    } finally { queue.retire(); active.registry.close(); active.close(); }
+
+    const filename = path.join(path.dirname(active.registryPath), "runtime.sqlite");
+    if (marker === "missing") {
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(filename);
+      try {
+        expect(db.query("UPDATE operations SET receipt_json = json_remove(receipt_json, '$.deliveryUnverified') WHERE operation_id = ?")
+          .run(operationId).changes).toBe(1);
+      } finally { db.close(); }
+    }
+    reopened = new RuntimeJournal(filename, { structuredHosts: true });
+    registry = new AgentRegistry(active.registryPath);
+    const ports = { registry, client: runtimeClient(reopened), progress: null };
+    const refused = reopened.operationResult(operationId)?.receipt;
+    expect(refused).toMatchObject({ status: "failed", reason });
+    expect(refused?.deliveryUnverified).toBe(marker === "missing" ? undefined : true);
+    if (recovery !== "compacted") {
+      await bindStructuredDeliveryQueue([], { registry, client: ports.client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("unverified");
+    } else {
+      expect(await resolveSendReceipt(operationId, { ...ports, client: null })).toMatchObject({ resend: "verify-first" });
+      const mismatched = { ...ports.client, operationStatus: async () => {
+        const original = reopened!.operationResult(operationId)!;
+        return { ...original, receipt: { ...original.receipt, conversationId: "conversation_elsewhere" } };
+      } };
+      expect(await resolveSendReceipt(operationId, { ...ports, client: mismatched })).toMatchObject({ resend: "verify-first" });
+      expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("lost");
+    }
+    expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ operationId, state: "failed", resend: "verify-first" });
+    expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("unverified");
+    expect(sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId))
+      .toMatchObject({ operationId, state: "failed", duplicateRisk: true, resend: "verify-first" });
+    expect(ledger.confirmDelivered(active.generationId, operationId, "late-destination-echo")).toBe("accepted");
+    const { settleEchoedSend } = await import("./sendSettlement");
+    expect(await settleEchoedSend(operationId, { ...ports, delaysMs: [0] }))
+      .toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
+    expect(reopened.operationResult(operationId)?.receipt.status).toBe("delivered");
+    // A startup page that read the old loss before the echo cannot undo it.
+    registry.recordDeliveryOutcomesForOperations([{ conversationId: active.conversationId, operationId, state: "failed",
+      error: SEND_UNVERIFIED_REASON, disposition: "unverified", reconcileIdleLoss: reason }]);
+    expect(sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId))
+      .toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
+    expect(reopened.effectBatch(100, ["runtime.send"])).toEqual([]);
+    expect(ledger.load(active.generationId).map(row => row.entry.id)).toEqual([operationId]);
+    expect(host.ledger.writes.map(entry => entry.id)).toEqual([operationId]);
+  } finally {
+    if (registry && recovery !== "compacted") await bindStructuredDeliveryQueue([], { registry, client: null });
+    registry?.close(); reopened?.close(); setSystemTime();
+  }
+});
+
+test("a matching journal confirms safe resend for an idle refusal before the first write", async () => {
+  const active = fixture("pristine-idle-refusal");
+  try {
+    const key = "never-written-continuation";
+    const { operationId } = acceptIdleContinuation(active, key);
+    const reason = "idle-continuation-pre-execution-refused";
+    const session = active.journal.readSession({ conversationId: active.conversationId })!;
+    active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status",
+      payload: { ...session, writerClaim: "successor-writer" } });
+    const result = active.journal.transitionOperation(operationId, "delivering");
+    expect(result.receipt).toMatchObject({ status: "failed", reason });
+    expect(result.receipt.deliveryUnverified).toBe(false);
+    active.registry.recordDeliveryOutcomeForOperation(active.conversationId, operationId, "failed", reason, "lost", null, { status: "failed", reason });
+    const ports = { registry: active.registry, client: active.client, progress: null };
+    expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ operationId, duplicateRisk: false, resend: "safe" });
+    const { resolveOriginalSend } = await import("./sendSettlement");
+    expect(await resolveOriginalSend({ conversationId: active.conversationId, clientMessageId: key }, ports))
+      .toMatchObject({ kind: "found", current: { readable: true, value: { operationId, resend: "safe" } } });
+    expect(active.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("lost");
+    expect(active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { active.registry.close(); active.close(); }
 });
 
 for (const [echo, discard] of [[true, false], [false, false], [true, true]] as const)
@@ -897,6 +1080,70 @@ test("a send queued behind the recipient's own turn waits, and stops being exemp
     expect(pastCeiling?.reason).toBe(SEND_LOST_REASON);
     expect(receiptOf(active, operationId)?.state).toBe("failed");
   } finally {
+    active.close();
+  }
+});
+
+test("a stale predecessor turn cannot retain detached send settlement", async () => {
+  const active = fixture("detached-terminal");
+  const liveness = await import("./liveness");
+  const tailRead = spyOn(liveness, "readTranscriptCutEvidence");
+  try {
+    const { operationId } = acceptSend(active, { clientMessageId: "detached-terminal-key" });
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const entry = active.registry.hostEntry({ engine: "codex", sessionId: active.generationId })!;
+    active.registry.setStructuredHost(entry.key, { ...entry.structuredHost!,
+      process: captureProcessIdentity(process.pid), activeTurnRef: "recipient-turn" });
+    active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status", payload: {
+      conversationId: active.conversationId, sessionKey: { engine: "codex", sessionId: active.generationId },
+      hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "recipient-turn",
+      writerClaim: "stale-writer:1", writerEventCursor: 0, attentionIds: [],
+      capabilities: { steer: true, structuredAttention: true },
+    } });
+    const answer = await resolveSendReceipt(operationId, { registry: active.registry, client: active.client,
+      now: () => Date.now() + 61 * 60_000 });
+    expect(answer?.state).toBe("failed");
+    expect(receiptOf(active, operationId)?.state).toBe("failed");
+    expect(tailRead).not.toHaveBeenCalled();
+  } finally {
+    tailRead.mockRestore();
+    active.close();
+  }
+});
+
+test("the current recipient writer's active keyed turn retains settlement until it ends", async () => {
+  const active = fixture("detached-current-turn");
+  const liveness = await import("./liveness");
+  const tailRead = spyOn(liveness, "readTranscriptCutEvidence");
+  try {
+    const { operationId } = acceptSend(active, { clientMessageId: "detached-current-turn-key" });
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const entry = active.registry.hostEntry({ engine: "codex", sessionId: active.generationId })!;
+    const owner = "current-writer";
+    const epoch = 1;
+    active.registry.upsert({ ...entry, claimOwner: owner, claimEpoch: epoch,
+      structuredHost: { ...entry.structuredHost!, writerClaimEpoch: epoch,
+        process: captureProcessIdentity(process.pid), activeTurnRef: "recipient-turn" } });
+    const writerClaim = `${owner}:${epoch}`;
+    active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status", payload: {
+      conversationId: active.conversationId, sessionKey: { engine: "codex", sessionId: active.generationId },
+      hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "recipient-turn",
+      writerClaim, writerEventCursor: 1, attentionIds: [],
+      capabilities: { steer: true, structuredAttention: true },
+    } });
+    const activeAnswer = await resolveSendReceipt(operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
+    expect(activeAnswer?.state).toBe("in-flight");
+
+    const { projectEngineHostEvent } = await import("@/lib/runtime/engineHostEvents");
+    active.journal.append(projectEngineHostEvent(active.conversationId, `codex:${active.generationId}`,
+      { kind: "turn-ended", turnId: "recipient-turn", seq: 2, status: "completed" })!);
+    const settled = await resolveSendReceipt(operationId, { registry: active.registry, client: active.client,
+      now: () => Date.now() + 61 * 60_000 });
+    expect(settled?.state).toBe("failed");
+    expect(receiptOf(active, operationId)?.state).toBe("failed");
+    expect(tailRead).not.toHaveBeenCalled();
+  } finally {
+    tailRead.mockRestore();
     active.close();
   }
 });

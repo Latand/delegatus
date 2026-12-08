@@ -34,7 +34,7 @@ export function cancelDeliveryWakeForKick(wake: DeliveryWake, freshAdmission: bo
  * Each call probes at most limit hosts, including skipped/cooling hosts. */
 export class DeliveryHostPage<K, V> {
   private iterator: MapIterator<[K, V]> | null = null;
-  constructor(private readonly hosts: Map<K, V>, private readonly limit = 8) {}
+  constructor(private readonly hosts: Map<K, V>, private readonly limit = 8, private readonly visit?: () => void) {}
   get pending(): boolean { return this.iterator !== null; }
   reset(): void { this.iterator = null; }
   next(): Array<[K, V]> {
@@ -43,6 +43,7 @@ export class DeliveryHostPage<K, V> {
     for (let count = 0; count < this.limit; count++) {
       const item = this.iterator.next();
       if (item.done) { this.iterator = null; break; }
+      this.visit?.();
       const [key, host] = item.value;
       if (this.hosts.get(key) === host) page.push([key, host]);
     }

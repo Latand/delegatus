@@ -1,3 +1,8 @@
+import { registryHostWork } from "@/lib/agentState/work";
+import { centralIdleEligible } from "@/lib/agentState/model";
+import { conversationBinding, entryRevision, terminationEntryRevision } from "@/lib/agentState/binding";
+import { readIdleJournalSession } from "@/lib/runtime/deploymentLedger";
+import { idleFenceRevision, runtimeIdleFence } from "@/lib/runtime/contracts";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
@@ -445,7 +450,7 @@ export interface PipelinePorts {
   /** Read the journal for an admitted idle stop without consulting host eligibility. */
   stageStopReceipt?(operationId: string): Promise<RuntimeOperationResult | null>;
   /** Null means newer working-host evidence withdrew the automatic stop. */
-  stopInterruptedStageAgent?(target: PipelineStageHostRef, options?: { allowIdle?: boolean }): Promise<PipelineStageStopResult | null>;
+  stopInterruptedStageAgent?(target: PipelineStageHostRef, options?: { allowIdle?: boolean; pipelineId?: string }): Promise<PipelineStageStopResult | null>;
   /** Teardown of a pane an attempt stored by an older release names. No
       release hosts a pane, so production answers `not-running`. */
   stopStagePane(target: PipelineStageHostRef): Promise<
@@ -1564,7 +1569,7 @@ export async function stopPipelineStageAgent(
             outcome: "unconfirmed", operationId: previous.operationId, detail: "the earlier stage stop has no verified receipt",
           };
           if (!idleStopHadNoEffect(receipt, previous)) {
-            if (probes.onlyIfIdle.revision <= previous.revision) {
+            if (idleFenceRevision(probes.onlyIfIdle) <= previous.revision) {
               return await confirmStageStop(probe, previous.operationId, receipt.receipt.status, probes, previous, receiptDeadline);
             }
             return { outcome: "unconfirmed", operationId: previous.operationId, detail: "the earlier stage stop has no no-effect receipt" };
@@ -1572,13 +1577,16 @@ export async function stopPipelineStageAgent(
         }
       }
       if (!probes.onlyIfIdle) return { outcome: "deferred" };
+      if (previous && (previous.writerClaim !== probes.onlyIfIdle.writerClaim
+        || previous.subject && previous.subject !== probes.onlyIfIdle.subject)) return { outcome: "deferred" };
       const stopIdentities = strictLaunch ? probe.stopIdentities() : undefined;
       if (strictLaunch && (stageStopOwnershipRefusal(target, probe, probes) || probe.orphaned() || !stopIdentities?.length)) {
         return { outcome: "deferred", detail: "recorded host process ownership could not be verified" };
       }
       const owned = await claimIdleStop(ownerKey, {
         conversationId: probe.conversationId, sessionKey: probe.key, transcriptPath: probe.transcriptPath,
-        revision: probes.onlyIfIdle.revision, writerClaim: probes.onlyIfIdle.writerClaim,
+        revision: idleFenceRevision(probes.onlyIfIdle), ...(probes.onlyIfIdle.subject ? { subject: probes.onlyIfIdle.subject } : {}),
+        writerClaim: probes.onlyIfIdle.writerClaim,
         ...(stopIdentities ? { stopIdentities } : {}),
       }, previous ?? undefined, previous?.operationId);
       binding = owned.binding;
@@ -1716,7 +1724,7 @@ export async function retirePipelineStageAgent(
     if (session.retirementBlocked === true) return defer("recorded host has a queued or unsettled runtime operation");
     if (session.retirementBlocked !== false || session.host !== "hosted" || session.turn !== "idle" || !session.writerClaim) return await reconcile();
     return await stopPipelineStageAgent(target, { ...probes, client,
-      onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim },
+      onlyIfIdle: runtimeIdleFence(session, session.writerClaim),
     });
   } catch {
     return defer("recorded host idle state could not be verified");
@@ -1807,7 +1815,7 @@ export async function stopSettledPipelineStageWriter(
       return { outcome: "failed", error: `the runtime host holds the stage host but reads its turn as ${session.turn}, so no stop could be fenced on it` };
     }
     const stopped = settle(await stopPipelineStageAgent(target, { ...probes, client, automatic: true,
-      onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim }, observationGuard: guard }));
+      onlyIfIdle: runtimeIdleFence(session, session.writerClaim), observationGuard: guard }));
     if (stopped.outcome !== "deferred" || turnBegan) return stopped;
     /* The conditional kill was refused or did not answer. A turn that began
        explains it; a host still idle does not, and that try is spent. */
@@ -2697,10 +2705,21 @@ export function defaultPipelinePorts(
         ...(options?.recordedSurvivors ? { recordedSurvivors: options.recordedSurvivors } : {}) }),
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
-      const stamp = () => {
+      const originalEntry = probe ? registry.hostEntry(probe.key) : null;
+      const journalBoundary = () => {
+        if (!probe) return null;
+        const row = readIdleJournalSession(probe.conversationId);
+        if (!row || row.sessionKey.engine !== probe.key.engine || row.sessionKey.sessionId !== probe.key.sessionId
+          || row.retirementBlocked || row.pendingReconfigure || row.attentionIds.length || row.host === "conflict"
+          || !Array.isArray(row.nativeTurnClaims)) return null;
+        return { host: row.host, turn: row.turn, activeTurnId: row.activeTurnId, writer: row.writerClaim,
+          subject: row.idleSubject, witness: row.idleWitness ?? row.revision, claims: row.nativeTurnClaims };
+      };
+      const qualifiedBoundary = journalBoundary();
+      const stamp = (boundary = journalBoundary()) => {
         if (!probe) return null;
         const current = registry.readOnlySnapshot();
-        const generation = current.conversations[probe.conversationId]?.generations.at(-1);
+        const conversation = current.conversations[probe.conversationId];
         const entry = current.entries[sessionKeyId(probe.key)];
         let artifact: [number, number, number] | null = null;
         try {
@@ -2709,11 +2728,22 @@ export function defaultPipelinePorts(
         } catch { /* An unreadable or removed artifact withdraws its old stamp. */ }
         /* The stop's own tree capture moves the row's revision. It is the one
            registry write this stamp reads through; any other still withdraws. */
-        const revision = ownCapture && entry?.updatedAt === ownCapture.updatedAt ? ownCapture.previousUpdatedAt : entry?.updatedAt;
-        return JSON.stringify([generation?.id, revision, entry?.structuredHost?.process, artifact]);
+        if (!entry || !originalEntry) return null;
+        const revision = terminationEntryRevision(entry, originalEntry, ownCapture?.captureId, effectStarted);
+        if (!revision) return null;
+        const work = registryHostWork(current, entry);
+        if (!work.obligationsComplete || work.obligations.some(reason => reason !== "retained-descendants")) return null;
+        const pipeline = options?.pipelineId ? findPipelineRecord(options.pipelineId) : null;
+        const attempt = pipeline && currentAttempt(pipeline, target.stageId);
+        if (options?.pipelineId && (!pipeline || !attempt || attempt.n !== target.attempt || attempt.report
+          || attempt.launchId !== target.launchId || attempt.conversationId !== target.conversationId)) return null;
+        const receipt = target.launchId && current.receipts[target.launchId];
+        return JSON.stringify([conversationBinding(conversation), revision, artifact, work.obligationsRevision, boundary,
+          receipt && [receipt.state, receipt.key, receipt.conversationId], pipeline?.controlGeneration, attempt?.state]);
       };
       let ownCapture: StructuredTerminationCapture | null = null;
-      const observed = stamp();
+      let effectStarted = false;
+      const observed = stamp(qualifiedBoundary);
       // A new reader bypasses this sweep's cached runtime snapshot. Bind the
       // resulting stop to the registry revision captured before that await.
       const id = probe?.conversationId ?? target.conversationId;
@@ -2724,17 +2754,20 @@ export function defaultPipelinePorts(
       // captured host and artifact after that await before reporting it idle.
       if (stamp() !== observed) return null;
       if (!probe || !probe.resident()) return { outcome: "not-running" };
+      if (observed === null || !qualifiedBoundary) return null;
+      const gone = qualifiedBoundary.host === "dead" || qualifiedBoundary.host === "unhosted";
+      const open = qualifiedBoundary.turn === "running" || qualifiedBoundary.turn === "interrupt_requested";
+      if ((interrupted === "dead") !== gone) return null;
+      const writer = originalEntry?.claimOwner && originalEntry.structuredHost
+        ? `${originalEntry.claimOwner}:${originalEntry.structuredHost.writerClaimEpoch}` : null;
+      if (!gone && qualifiedBoundary.writer !== writer) return null;
+      if (interrupted === "stalled") {
+        if (!open) return null;
+      } else if (open || qualifiedBoundary.activeTurnId || qualifiedBoundary.claims.length
+        || interrupted === "idle" && (qualifiedBoundary.host !== "hosted" || qualifiedBoundary.turn !== "idle")) return null;
       let changed = false;
-      /* The stamp asks whether the host resumed work before this stop touched
-         it. Once the stop has released the host or signalled it, the row and
-         the claim move because of the stop itself: the host reports `unhosted`
-         and its binding gives the claim up. Reading that as somebody else's
-         change would leave a dead host's row behind with its captured tree and
-         its descendants unsignalled, so from the first effect on the ladder
-         runs to its end on the identity and row checks alone. */
-      let effectStarted = false;
       const guard = (): { status: 409; error: string } | null => {
-        if (effectStarted || stamp() === observed) return null;
+        if (stamp() === observed) return null;
         changed = true;
         return { status: 409, error: "stage host evidence changed before automatic termination" };
       };
@@ -2858,7 +2891,21 @@ export function defaultPipelinePorts(
           }
           return "dead";
         }
-        if (session.turn === "idle") return "idle";
+        if (session.turn === "idle") {
+          const conversation = registry.conversation(conversationId as ViewerConversationId);
+          const generation = conversation?.generations.at(-1);
+          if (!conversation || !generation) return null;
+          const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+          if (!entry) return null;
+          const { servingAgentStateService } = await import("@/lib/agentState/service");
+          const service = servingAgentStateService();
+          const { readControlProjection } = await import("@/lib/agentState/controlStore");
+          if (service?.ports.registry === registry) await service.refreshForEffect(entry);
+          const current = registry.hostEntry(entry.key);
+          if (!current || entryRevision(current) !== entryRevision(entry)) return null;
+          const projection = readControlProjection(registry, current, conversationId);
+          return projection && centralIdleEligible(projection.facts, Date.now(), 0) ? "idle" : null;
+        }
         const liveness = await conversationTurnLiveness(registry, conversationId as ViewerConversationId, dependencies.liveness);
         return liveness?.state === "severed" ? "stalled" : null;
       } catch { return null; }
@@ -7952,11 +7999,11 @@ async function stopInterruptedStageAttempt(stage: PipelineStage, attempt: Pipeli
   return stopped;
 }
 
-async function stopAutomaticInterruptedStageAttempt(stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, allowIdle = false): Promise<PipelineStageStopResult | null> {
+async function stopAutomaticInterruptedStageAttempt(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, allowIdle = false): Promise<PipelineStageStopResult | null> {
   if (!ports.stopInterruptedStageAgent) return stopInterruptedStageAttempt(stage, attempt, ports);
   const stopped = await ports.stopInterruptedStageAgent({ stageId: stage.id, attempt: attempt.n,
     launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId,
-    ...(attempt.historical && !attempt.legacyReview ? { adopted: true as const } : {}) }, { allowIdle });
+    ...(attempt.historical && !attempt.legacyReview ? { adopted: true as const } : {}) }, { allowIdle, pipelineId: pipeline.id });
   if (stopped?.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, ports.now());
   return stopped;
 }
@@ -8082,7 +8129,7 @@ async function replaceInterruptedStageAttempt(
   /* Capture the existing cause, then refresh the retained exit receipt once
      teardown has settled and supplied its final status and stop sender. */
   const hostEnded = attempt.conversationId ? ports.conversationHostEnded?.(attempt.conversationId, attempt.launchId) ?? null : null;
-  const stopped = await stopAutomaticInterruptedStageAttempt(stage, attempt, ports, true);
+  const stopped = await stopAutomaticInterruptedStageAttempt(pipeline, stage, attempt, ports, true);
   /* A withdrawn stop did nothing, so it leaves no reservation behind either;
      whatever the transcript holds by now is read by the ordinary paths. */
   if (stopped === null) {
@@ -19226,7 +19273,7 @@ async function applyPipelinePatch(
           return { error: "the stage host resumed work before its stalled retry", status: 409 };
         }
         const stopped = hostExited ? { outcome: "not-running" as const }
-          : await stopAutomaticInterruptedStageAttempt(stage, attempt, ports, true);
+          : await stopAutomaticInterruptedStageAttempt(pipeline, stage, attempt, ports, true);
         if (stopped === null) return { error: "the stage host resumed work before its stalled retry", status: 409 };
         if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
           await persist();

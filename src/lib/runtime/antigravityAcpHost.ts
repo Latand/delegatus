@@ -1,3 +1,4 @@
+import type { HostReleaseGuard } from "./engineHost";
 import type { Database } from "bun:sqlite";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
@@ -1058,6 +1059,7 @@ export class AntigravityAcpHost implements EngineHost {
   private releaseCleanup: (() => void) | null;
   private terminationTimer: ReturnType<typeof setTimeout> | null = null;
   private terminationStarted = false;
+  private releaseGuard: HostReleaseGuard | null = null;
   private releaseFence: Readonly<ProcessIdentity> | null = null;
   private readonly reapedPromise: Promise<void>;
   private resolveReaped!: () => void;
@@ -2027,7 +2029,7 @@ export class AntigravityAcpHost implements EngineHost {
     return this.releasePromise;
   }
 
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, guard?: HostReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
@@ -2035,10 +2037,13 @@ export class AntigravityAcpHost implements EngineHost {
       || this.childStartIdentity !== expected.startIdentity
       || this.processIdentity(pid) !== expected.startIdentity) return false;
     this.releaseFence = expected;
+    this.releaseGuard = guard ?? null;
     try {
       await this.release();
       return true;
     } finally {
+      this.releaseGuard = null;
+      if (!this.released) this.releasing = false;
       if (this.releaseFence === expected) this.releaseFence = null;
     }
   }
@@ -2528,6 +2533,13 @@ export class AntigravityAcpHost implements EngineHost {
   }
 
   private async releaseAndReap(): Promise<void> {
+    if (this.releaseGuard) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+    }
+    if (!this.reaped && this.releaseFence && this.processIdentity(this.releaseFence.pid) !== this.releaseFence.startIdentity) {
+      throw new Error("Native child changed before session close");
+    }
     if (!this.dead && !this.reaped && this.identity.sessionId !== "pending") {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -2535,13 +2547,27 @@ export class AntigravityAcpHost implements EngineHost {
         new Promise<void>((resolve) => { timer = setTimeout(resolve, SESSION_CLOSE_TIMEOUT_MS); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
     }
+    if (this.releaseGuard) {
+      const refusal = await this.releaseGuard();
+      if (refusal) throw new Error(refusal.error);
+    }
+    if (!this.reaped && this.releaseFence && this.processIdentity(this.releaseFence.pid) !== this.releaseFence.startIdentity) {
+      throw new Error("Native child changed during session close");
+    }
     this.releasing = true;
     this.rejectPending(new Error("Antigravity ACP host released"));
-    if (!this.startTermination() && this.releaseFence) {
+    if (!await this.startTermination() && this.releaseFence) {
       this.releasing = false;
       throw new Error("Antigravity child identity changed before signalling");
     }
-    if (!await this.waitForReap(this.shutdownGraceMs * 2)) {
+    if (!await this.waitForReap(this.releaseGuard ? this.shutdownGraceMs : this.shutdownGraceMs * 2)) {
+      if (this.releaseGuard) {
+        const refusal = await this.releaseGuard();
+        if (refusal) {
+          this.releasing = false;
+          throw new Error(refusal.error);
+        }
+      }
       if (!this.signalReleaseGroup("SIGKILL") && this.releaseFence) {
         this.releasing = false;
         throw new Error("Antigravity child identity changed before signalling");
@@ -2675,7 +2701,7 @@ export class AntigravityAcpHost implements EngineHost {
     this.emit({ kind: "session-status", status: "dead" });
     this.notifyStateListeners();
     this.closeSubscribers();
-    this.startTermination();
+    if (!this.releaseGuard) void this.startTermination();
   }
 
   private signalReleaseGroup(signal: NodeJS.Signals): boolean {
@@ -2698,7 +2724,7 @@ export class AntigravityAcpHost implements EngineHost {
     return signalled;
   }
 
-  private startTermination(): boolean {
+  private async startTermination(): Promise<boolean> {
     if (this.memoryCell?.fatalMemoryExit) {
       if (this.terminationTimer) clearTimeout(this.terminationTimer);
       this.terminationTimer = null;
@@ -2716,8 +2742,10 @@ export class AntigravityAcpHost implements EngineHost {
       withdrawEof = recordHostStop(this.exitProcess, "EOF", "antigravity-host-release");
     }
     try { this.child.stdin.end(); } catch { withdrawEof?.(); }
+    if (this.releaseGuard && await this.releaseGuard()) return false;
     if (!this.signalReleaseGroup("SIGTERM")) return false;
     this.terminationStarted = true;
+    if (this.releaseGuard) return true;
     this.terminationTimer = setTimeout(() => {
       this.terminationTimer = null;
       if (this.reaped) return;

@@ -63,7 +63,7 @@ test("retirement and startup membership payload reads stay flat across tenfold r
         try {
           while (store.archiveInactive(1000)) { /* Archive the generated history. */ }
           const snapshot = store.readOnlySnapshot().file; reads = 0;
-          const report = await runStructuredHostRetirementSweep({ now: () => NOW, snapshot: () => snapshot,
+          const report = await runStructuredHostRetirementSweep({ journalWork: () => false, now: () => NOW, snapshot: () => snapshot,
             publicationState: () => "ready", handoffRows: () => determined([]), orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
             durableEventTail: () => determined(0), realtimeBound: () => determined(false), transcriptStat: () => determined({ mtimeMs: NOW - 24 * 3_600_000 }),
             processIdentity: () => determined("fixture"), bootEpoch: () => determined("fixture"), owned: () => false, record: () => {} });

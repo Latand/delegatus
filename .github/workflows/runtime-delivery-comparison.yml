@@ -1,0 +1,127 @@
+name: Compare runtime delivery evidence
+
+on:
+  pull_request:
+    paths:
+      - scripts/runtime-delivery-benchmark.ts
+      - scripts/runtime-delivery-fixture*.ts
+      - .github/benchmarks/delivery-counters.patch
+      - .github/workflows/runtime-delivery-comparison.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-comparison-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fleet: [56, 4096]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pin
+        run: |
+          version=$(sed -nE 's/^RUN npm install -g bun@([0-9.]+)$/\1/p' Dockerfile | head -1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ steps.pin.outputs.version }}
+      - name: Exercise the reviewed lifecycle boundaries
+        if: matrix.fleet == 56
+        env:
+          DELEGATUS_AGENT_CPU: "off"
+          LLV_GATE_RUNNER: "off"
+        run: |
+          set -eu
+          bun install --frozen-lockfile
+          check() {
+            run=$(mktemp -d "$RUNNER_TEMP/check.XXXXXX")
+            mkdir -p "$run"/{home,config,tmp,state}
+            HOME="$run/home" XDG_CONFIG_HOME="$run/config" TMPDIR="$run/tmp" LLV_STATE_DIR="$run/state" \
+              LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 bash scripts/gate-slot.sh bun scripts/ci-test.ts "$1" -- -t "$2"
+            rm -rf "$run"
+          }
+          check scripts/runtime-delivery-fixture.test.ts 'paired trials require'
+          check src/runtime-host/journal.test.ts 'late terminal from|native custody survives|pre-upgrade idle .* cannot claim'
+          check src/lib/runtime/structuredMessageDelivery.test.ts 'timed-out native write'
+          check src/lib/runtime/sendSettlement.test.ts 'stale continuation executor|pre-upgrade idle refusal|idle refusal before the first write'
+          check src/lib/monitor/seatTickController.delivery.test.ts 'grace-turn|grace-delivery'
+          check src/lib/pipelines/engine.routing.test.ts 'writer taking the same process'
+          check src/lib/monitor/seatTickSources.test.ts 'retirement refusals and failures disclose'
+          check src/lib/runtime/structuredHostControl.test.ts 'resource idle stop requires|conversation-bound launch'
+          check src/lib/runtime/structuredHostRetirement.test.ts 'registered sweep reads generation-bound'
+          check src/lib/runtime/structuredDeliveryRebind.test.ts 'bound controller checks|delayed publication|idle retirement rechecks'
+          check src/lib/runtime/claudeStreamBrokerHost.test.ts 'persistent broker releases'
+          check src/lib/runtime/codexAppServerHost.test.ts 'guarded Codex stop'
+          check src/lib/runtime/copilotAcpHost.test.ts 'changed writer after ACP'
+          check src/lib/runtime/antigravityAcpHost.test.ts 'handshakes, sets model'
+          check src/lib/runtime/unregisteredAgentProcesses.lifecycle.test.ts 'late-before-|ignores-sigterm'
+          check src/lib/agentState/service.test.ts 'unreported Claude background|idle.*conflict|reconciliation publication keeps'
+      - name: Measure both revisions with the same driver
+        if: '${{ !cancelled() }}'
+        env:
+          DELEGATUS_AGENT_CPU: "off"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          FLEET: ${{ matrix.fleet }}
+        run: |
+          set -eu
+          base=$(git merge-base HEAD "$BASE")
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          cp scripts/runtime-delivery-benchmark.ts scripts/runtime-delivery-fixture.ts "$RUNNER_TEMP/base/scripts/"
+          cp src/lib/runtime/structuredHostRetirement.paging.fixture.ts "$RUNNER_TEMP/base/src/lib/runtime/"
+          patch="$GITHUB_WORKSPACE/.github/benchmarks/delivery-counters.patch"
+          if ! grep -Fq 'measure?.("wakeCallbacks")' "$RUNNER_TEMP/base/src/lib/runtime/structuredDeliveryController.ts"; then
+            git -C "$RUNNER_TEMP/base" apply "$patch"
+          fi
+          out="$RUNNER_TEMP/delivery"
+          mkdir -p "$out"
+          sha256sum scripts/runtime-delivery-benchmark.ts .github/benchmarks/delivery-counters.patch > "$out/instrumentation.sha256"
+          for directory in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base"; do
+            (cd "$directory" && bun install --frozen-lockfile)
+          done
+          for trial in 1 2 3 4 5; do
+            order="base head"
+            if (( trial % 2 == 0 )); then order="head base"; fi
+            for revision in $order; do
+              directory="$GITHUB_WORKSPACE"
+              if [[ $revision == base ]]; then directory="$RUNNER_TEMP/base"; fi
+              run=$(mktemp -d "$RUNNER_TEMP/d.XXXXXX")
+              mkdir -p "$run"/{home,config,tmp,cache,state}
+              (
+                cd "$directory"
+                git rev-parse HEAD > "$out/$revision.sha"
+                env HOME="$run/home" XDG_CONFIG_HOME="$run/config" XDG_CACHE_HOME="$run/cache" TMPDIR="$run/tmp" \
+                  CODEX_HOME="$run/home/.codex" CLAUDE_CONFIG_DIR="$run/home/.claude" LLV_STATE_DIR="$run/state" \
+                  LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 NODE_ENV=test LLV_GATE_RUNNER=off \
+                  bash scripts/gate-slot.sh bun scripts/runtime-delivery-benchmark.ts --actuate-trial "$FLEET" > "$out/$revision-$trial.log"
+              )
+              tail -1 "$out/$revision-$trial.log" | jq -c . > "$out/$revision-$trial.json"
+              rm -rf "$run"
+            done
+            bun scripts/runtime-delivery-fixture.ts "$out/base-$trial.json" "$out/head-$trial.json"
+          done
+          jq -s 'group_by(.fleet) | map({
+            fleet: .[0].fleet, repetitions: length,
+            peakAgeMs: (map(.sparse.maxUndeliveredAgeMs) | sort | {min:first, median:.[2], max:last})
+          })' "$out"/head-*.json > "$out/head-summary.json"
+          jq -s 'map(.sparse.maxUndeliveredAgeMs) | sort | {min:first, median:.[2], max:last}' "$out"/base-*.json > "$out/base-summary.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: delivery-comparison-${{ matrix.fleet }}
+          path: |
+            ${{ runner.temp }}/delivery/*.json
+            ${{ runner.temp }}/delivery/*.sha
+            ${{ runner.temp }}/delivery/*.sha256
+          if-no-files-found: error

@@ -472,6 +472,14 @@ export class VerifiedBackgroundWorkCache {
   private readonly rows = new Map<string, VerifiedBackgroundRow>();
   private readonly pending = new Map<string, Promise<void>>();
   constructor(private readonly capacity = 64, private readonly budget = 4 * 1024 * 1024) {}
+  idleAtCurrentVersion(transcriptPath: string, nowMs: number): boolean {
+    const row = this.rows.get(transcriptPath);
+    if (!row || row.refusal || row.offset !== Number(row.version.size) || this.pending.has(transcriptPath)) return false;
+    try {
+      return verifiedVersion(fs.statSync(transcriptPath, { bigint: true })) === verifiedVersion(row.version)
+        && pendingBackgroundTasks(row.ledger, nowMs).length === 0;
+    } catch { return false; }
+  }
   async acquire(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
     // Serialize a file's incremental cursor, while unrelated files progress.
     while (this.pending.has(transcriptPath)) await this.pending.get(transcriptPath);
@@ -586,6 +594,9 @@ export class VerifiedBackgroundWorkCache {
   }
 }
 const verifiedCache = new VerifiedBackgroundWorkCache();
+export function backgroundWorkStillIdle(transcriptPath: string, nowMs: number): boolean {
+  return verifiedCache.idleAtCurrentVersion(transcriptPath, nowMs);
+}
 export async function verifiedBackgroundWork(transcriptPath: string, nowMs: number, previous?: PreviousBackgroundObservation): Promise<VerifiedBackgroundWork> {
   return verifiedCache.acquire(transcriptPath, nowMs, previous);
 }

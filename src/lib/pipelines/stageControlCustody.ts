@@ -6,6 +6,7 @@ import type { PipelineStageHostRef } from "./types";
 
 const idleStopBinding = z.object({
   kind: z.literal("idle-stop"),
+  subject: z.string().length(48).optional(),
   operationId: z.string().min(1),
   conversationId: z.string().min(1),
   sessionKey: z.object({ engine: z.enum(["claude", "codex", "copilot", "antigravity"]), sessionId: z.string().min(1) }),
@@ -52,7 +53,7 @@ export async function markIdleStopDispatchSkipped(key: string, binding: IdleStop
  * dispatch rights. Recovery can read the same operation across a restart. */
 export async function claimIdleStop(key: string, identity: IdleStopIdentity, replaces?: IdleStopBinding, retryAfter?: string) {
   const authority = digest([identity.conversationId, identity.sessionKey.engine, identity.sessionKey.sessionId,
-    identity.transcriptPath, identity.revision, identity.writerClaim]);
+    identity.transcriptPath, identity.revision, identity.writerClaim, ...(identity.subject ? [identity.subject] : [])]);
   // A receipt that proves a previous idle stop had no effect permits a fresh
   // operation after the caller has observed idle state and the current writer.
   // Chain the new key to that exact receipt so replay remains idempotent.

@@ -1,3 +1,7 @@
+import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
+import { evaluateAgentState, fact, type AgentFacts } from "@/lib/agentState/model";
+import { subjectId } from "@/lib/agentState/store";
+import { registryHostWork } from "@/lib/agentState/work";
 import { readHostExit } from "./hostExit";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -728,6 +732,28 @@ test("termination refuses to act when the captured tree was not durably recorded
   expect(effects).toEqual(["persist:6050,6051"]);
 });
 
+test("native release carries the persisted capture receipt into the host callback", async () => {
+  const { currentTerminationCaptureId } = await import("./hostExit");
+  let captureId: string | undefined;
+  let alive = true;
+  const outcome = await terminateStructuredHostTree(
+    ref({ pid: 6_055, startIdentity: "6055:start", sessionId: CLAUDE_SESSION }),
+    {
+      processIdentity: pid => alive ? `${pid}:start` : null,
+      pidAlive: () => alive,
+      ppidMap: () => new Map(),
+      processGroupId: () => null,
+      protectedPids: () => new Set(),
+      persistCapturedTree: () => true,
+      capturedTreeId: () => "capture-receipt",
+      terminateOwnedHost: async () => { captureId = currentTerminationCaptureId(); alive = false; return true; },
+      retireRegistryEntry: () => true,
+    },
+  );
+  expect(outcome.ok).toBe(true);
+  expect(captureId).toBe("capture-receipt");
+});
+
 test("a termination refused before its first effect withdraws its capture, and one that began does not", async () => {
   const run = async (refuseAt: number, released = true) => {
     const effects: string[] = [];
@@ -965,7 +991,7 @@ test("a ref with no observed identity grants no authority at all", async () => {
    re-read here, one step before the signal. These drive that gate with a
    snapshot the ref does not agree with — the state that changed in between. */
 function gateSnapshot(over: { turn?: string; seat?: boolean } = {}): RegistryFile {
-  return snapshot({
+  const file = snapshot({
     entries: { [`claude:${CLAUDE_SESSION}`]: entry({}) },
     conversations: {
       [LANE_CONVERSATION]: conversation({
@@ -982,6 +1008,23 @@ function gateSnapshot(over: { turn?: string; seat?: boolean } = {}): RegistryFil
       }
       : {},
   });
+  const host = file.entries[`claude:${CLAUDE_SESSION}`]!;
+  const subject = subjectId(host);
+  const evidence = { source: "registry-cache" as const, observedAt: NOW_MS, subjectRevision: entryRevision(host), ref: "fixture" };
+  const transcript = fact({ artifact: "fixture", signature: "fixture", size: 0, coveredFrom: 0, bytesRead: 0, mtimeMs: NOW_MS - 6 * 3_600_000 }, evidence);
+  const facts: AgentFacts = { subject, engine: "claude", revision: evidence.subjectRevision,
+    process: fact({ status: "alive", identity: host.structuredHost!.process! }, evidence), owner: fact("absent", evidence),
+    turn: fact({ state: over.turn === "busy" ? "open" : "closed", nativeId: null, localRef: null, opening: null,
+      closing: null, tools: 0, at: NOW_MS }, evidence),
+    activity: fact({ tools: 0, flags: [], providerRetry: false }, evidence), attention: fact([], evidence), obligations: fact([], evidence),
+    transcript };
+  file.receipts = {}; file.heldDeliveries = {}; file.deliveryOperationOwners = {};
+  file.agentStates = { [subject]: { version: 1, subject, conversationId: LANE_CONVERSATION,
+    cursorEvidence: { durable: 3, memory: null, tail: 3, exact: false },
+    conversationBinding: conversationBinding(file.conversations[LANE_CONVERSATION]), workRevision: registryHostWork(file, host).obligationsRevision,
+    entryKey: `claude:${CLAUDE_SESSION}`, facts, verdict: evaluateAgentState(facts, NOW_MS), revision: 1,
+    pendingPublication: false, rssBytes: null, divergence: null } };
+  return file;
 }
 
 const NOW_MS = Date.parse("2026-08-26T12:00:00.000Z");
@@ -1026,8 +1069,123 @@ test("kill idle checks the current conversation turn without reading projections
   expect(projectionReads).toBe(0);
 });
 
+test("unfinished delivery protects a quiet resource target whose native turn already closed", () => {
+  const file = gateSnapshot();
+  file.heldDeliveries = { pending: { id: "pending", state: "held", conversationId: LANE_CONVERSATION,
+    runtimeConversationId: LANE_CONVERSATION, command: { operationId: "reserved" } } } as unknown as RegistryFile["heldDeliveries"];
+  expect(structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => file, now: () => NOW_MS, transcriptSignature: () => "fixture", transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000,
+  })?.status).toBe(409);
+});
+
+test.each(["capture", "grace", "republication"] as const)("resource idle stop requires the original journal turn through %s", async change => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { journalHostWorkReader } = await import("./deploymentLedger");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "resource-idle-"));
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  const filename = process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  const scope = { type: "session" as const, id: LANE_CONVERSATION };
+  const publish = () => journal.append({ scope, kind: "session-status", payload: {
+    sessionKey: { engine: "claude", sessionId: CLAUDE_SESSION }, idleSubject: "a".repeat(48),
+    hostKind: "claude-broker", host: "hosted", writerClaim: "fixture:1", turn: "idle", activeTurnId: null } });
+  const open = () => journal.append({ scope, kind: "turn-started", payload: { turnId: "new-work" } });
+  const journalWork = journalHostWorkReader();
+  const authorize = () => structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => gateSnapshot(), journalWork, now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000 });
+  try {
+    publish();
+    journal.append({ scope, kind: "delta", payload: { turnId: "closed", text: "late tail" } });
+    expect(authorize()).toBeNull();
+    let alive = true;
+    const signals: string[] = [];
+    const outcome = await terminateStructuredHostTree(quiet, { authorize, protectedPids: () => new Set(),
+      processIdentity: () => alive ? quiet.startIdentity : null, pidAlive: () => alive,
+      ppidMap: () => new Map(), processGroupId: () => null, graceMs: 0, terminateOwnedHost: async () => false,
+      persistCapturedTree: () => { if (change === "capture") open(); return true; },
+      signal: (_pid, signal) => {
+        signals.push(signal);
+        if (signal === "SIGKILL") alive = false;
+        else if (change === "grace") open();
+        else publish();
+      }, retireRegistryEntry: () => true });
+    expect(signals).toEqual(change === "capture" ? [] : change === "grace" ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"]);
+    expect(outcome.ok).toBe(change === "republication");
+  } finally {
+    journal.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("journal work evidence permits ownerless settled and abandoned hosts but fences changed custody", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { journalHostWorkReader } = await import("./deploymentLedger");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "resource-ownerless-journal-"));
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  const filename = process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  const scope = { type: "session" as const, id: LANE_CONVERSATION };
+  const publish = (turn: "idle" | "running", writerClaim: string | null = null, host: "hosted" | "unhosted" = "unhosted") => journal.append({ scope, kind: "session-status", payload: {
+    sessionKey: { engine: "claude", sessionId: CLAUDE_SESSION }, idleSubject: "a".repeat(48),
+    hostKind: "claude-broker", host, writerClaim, turn,
+    activeTurnId: turn === "running" ? "abandoned-turn" : null,
+  } });
+  try {
+    publish("idle");
+    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+
+    publish("running");
+    const runningFence = journalHostWorkReader();
+    expect(runningFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+    expect(runningFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION }, true)).toBe(false);
+
+    const changedFence = journalHostWorkReader();
+    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION }, true)).toBe(false);
+    publish("idle", "replacement:2");
+    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+
+    publish("idle", "replacement:2", "hosted");
+    const newWorkFence = journalHostWorkReader();
+    expect(newWorkFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+    const admitted = journal.executeOperation({ kind: "send", conversationId: LANE_CONVERSATION, operationId: "new-work",
+      idempotencyKey: "new-work", text: "continue", policy: "queue" });
+    expect(admitted.receipt.status).toBe("queued");
+    expect(newWorkFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+  } finally {
+    journal.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a conversation-bound launch awaiting its key protects the resource and exact launch lookup", () => {
+  const file = gateSnapshot();
+  const entry = file.entries[`claude:${CLAUDE_SESSION}`]!;
+  file.receipts = { launch: { launchId: "launch", engine: "claude", state: "starting", key: null,
+    conversationId: LANE_CONVERSATION, createdAt: new Date(NOW_MS).toISOString() } } as unknown as RegistryFile["receipts"];
+  const check = () => structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => file, now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000, journalWork: () => false });
+  const work = () => registryHostWork(file, entry, { kind: "launch", sourceId: "launch" }, NOW_MS);
+  expect(work()).toMatchObject({ actionPresent: true, obligations: ["launch:starting"] });
+  expect(check()?.status).toBe(409);
+  file.receipts.launch!.state = "completed";
+  expect(work()).toMatchObject({ actionPresent: false, obligations: [] });
+  expect(check()).toBeNull();
+});
+
+test.each([true, null, false])("resource idle stop requires a drained generation-bound journal (%s)", blocked => {
+  const refusal = structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => gateSnapshot(), now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000, journalWork: () => blocked,
+  });
+  expect(refusal?.status ?? 200).toBe(blocked === false ? 200 : 409);
+});
+
 test("kill idle refuses a host whose transcript moved since the list was taken", () => {
-  const dependencies = { snapshot: () => gateSnapshot(), now: () => NOW_MS };
+  const dependencies = { journalWork: () => false, snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
     ...dependencies,
@@ -1042,7 +1200,9 @@ test("kill idle refuses a host whose transcript moved since the list was taken",
 
 test("a seat taken since the list was taken survives both bulk kills until ticked", () => {
   const dependencies = {
+    journalWork: () => false,
     snapshot: () => gateSnapshot({ seat: true }),
+    transcriptSignature: () => "fixture",
     transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000,
     now: () => NOW_MS,
   };
@@ -1086,7 +1246,7 @@ test("kill all takes a live host, and a row kill takes a mid-turn one", () => {
 
 test("a host no registry record covers has no idle age to prove", () => {
   const orphan = ref({ pid: 4_100, startIdentity: "4100:start", lastActiveAt: new Date(NOW_MS - 6 * 3_600_000).toISOString() });
-  const dependencies = { snapshot: () => gateSnapshot(), now: () => NOW_MS };
+  const dependencies = { journalWork: () => false, snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(orphan, { kind: "idle", hours: 2 }, false, dependencies))
     .toMatchObject({ status: 409, error: expect.stringContaining("own row") });
@@ -1122,7 +1282,7 @@ test("a complete row yields a ref bound to its conversation, with the owner gene
       sessionId: CLAUDE_SESSION,
       conversationId: LANE_CONVERSATION,
       seat: false,
-      turnBusy: false,
+      turnBusy: null,
       owned: false,
     },
     owner: { identity: { pid: process.pid }, status: "alive" },

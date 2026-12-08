@@ -24,7 +24,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 
 // Terminal inbound failures survive fresh controller instances and enter the
 // same recovery record that ordinary composer revival and lost-seat rotation use.
-test.each(["direct", "partial", "admitted", "busy-revival", "gone-before-nudge"] as const)("consecutive incoming failures recover through nudge, cleanup and rotation (%s)", async mode => {
+test.each(["direct", "partial", "admitted", "busy-revival", "gone-before-nudge", "grace-turn", "grace-delivery"] as const)("consecutive incoming failures recover through nudge, cleanup and rotation (%s)", async mode => {
   const partial = mode === "partial";
   const { setSystemTime } = await import("bun:test");
   setSystemTime(new Date(NOW));
@@ -61,6 +61,25 @@ test.each(["direct", "partial", "admitted", "busy-revival", "gone-before-nudge"]
     rig.deps.sources!.registry = () => fixture.registry;
     rig.deps.seatRecovery = { client, cleanup: async (_id, guard, idle) => {
       expect(guard()).toBe(true); expect(await idle()).toBe(true); cleaned++;
+      if (mode === "grace-turn" || mode === "grace-delivery") {
+        setAgentRegistryForTests(fixture.registry);
+        const { cleanupFailedSeatHost } = await import("./seatHostRecovery");
+        const signals: string[] = [];
+        const cleared = await cleanupFailedSeatHost(_id, guard, idle, {
+          pidAlive: pid => pid === writer.pid && !signals.includes("SIGKILL"), processIdentity: () => writer.startIdentity,
+          bootEpoch: () => writer.bootEpoch ?? null, ppidMap: () => new Map([[writer.pid, 1]]),
+          protectedPids: () => new Set(), processGroupId: () => null, graceMs: 0,
+          signal: (_pid, signal) => {
+            signals.push(signal);
+            if (mode === "grace-turn") fixture.registry.upsert({ ...fixture.registry.hostEntry(key)!,
+              structuredHost: { ...fixture.registry.hostEntry(key)!.structuredHost!, activeTurnRef: "new-seat-turn" } });
+            else fixture.registry.holdDelivery(fixture.seat.conversationId as never, "ordinary input", "grace-reservation");
+          },
+        });
+        expect(cleared).toBe(false);
+        expect(signals).toEqual(["SIGTERM"]);
+        return false;
+      }
       if (partial && cleaned === 1) {
         fixture.registry.upsert({ ...fixture.registry.hostEntry(key)!, structuredTerminationSurvivors: [{ pid: 4101, startIdentity: "fixture-child", bootEpoch: "fixture-boot" }] });
         return false;
@@ -90,6 +109,11 @@ test.each(["direct", "partial", "admitted", "busy-revival", "gone-before-nudge"]
     expect(nudge.record?.detail).toContain("boundMs=900000");
     expect(nudge.rig.cards.some(({ card }) => card.kind === "host-recovery" && card.record?.includes("claude-native-broker"))).toBe(true);
     await step(mode === "admitted" ? 27 : 16); expect(cleaned).toBe(1);
+    if (mode === "grace-turn" || mode === "grace-delivery") {
+      expect(fixture.row().hostRecovery?.incoming?.phase).toBe("cleanup");
+      expect(rotated).toBe(0);
+      return;
+    }
     if (mode === "busy-revival") {
       fixture.registry.upsert({ ...fixture.registry.hostEntry(key)!, structuredHost: { ...entry.structuredHost!, activeTurnRef: "new-owner-turn",
         process: { pid: 4200, startIdentity: "fixture-new-writer", bootEpoch: "fixture-boot" } }, claimEpoch: 1 });

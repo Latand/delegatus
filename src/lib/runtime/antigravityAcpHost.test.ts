@@ -412,6 +412,10 @@ describe("AntigravityAcpHost", () => {
     // Live reconfigure when idle
     await host.reconfigure({ model: "gemini-3.8-flash", effort: "low" });
 
+    await expect(host.releaseIfOwned({ pid: fake.child.pid!, startIdentity: "start-id-1" },
+      async () => closeSent ? { status: 409, error: "writer changed" } : null)).rejects.toThrow("writer changed");
+    expect(fake.child.stdin.writableEnded).toBe(false);
+    expect(fake.signals).toEqual([]);
     // Release -> session/close + session.shutdown
     await host.release();
     expect(closeSent).toBe(true);
