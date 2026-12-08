@@ -844,10 +844,16 @@ export class RuntimeJournal {
     }
   }
 
-  executeOperation(command: RuntimeOperationCommand, options: { admissionDeadline?: number; retirementReservation?: RuntimeRetirementClaim } = {}): RuntimeOperationResult {
+  executeOperation(command: RuntimeOperationCommand, options: { admissionDeadline?: number } = {}): RuntimeOperationResult {
     return this.executeOperationWithLineage(command, undefined, options.admissionDeadline === undefined ? undefined : () => {
       if (this.now() >= options.admissionDeadline!) throw new RuntimeJournalAdmissionDeadlineError();
-    }, options.retirementReservation);
+    });
+  }
+
+  reserveIdleRetirement(command: RuntimeOperationCommand, claim: RuntimeRetirementClaim, deadline: number, signal?: AbortSignal) {
+    return this.deliveryWrite("runtime.idle-retirement-reservation", begin => this.executeOperationWithLineage(command, undefined, () => {
+      if (this.now() >= deadline) throw new RuntimeJournalAdmissionDeadlineError();
+    }, claim, begin), signal, Math.max(0, Math.min(RUNTIME_JOURNAL_BUSY_TIMEOUT_MS, deadline - this.now())));
   }
 
   private executeOperationWithLineage(
@@ -855,6 +861,7 @@ export class RuntimeJournal {
     retryOfOperationId?: string,
     beforeAdmission?: () => void,
     retirementReservation?: RuntimeRetirementClaim,
+    begin: () => void = () => { this.db.exec("BEGIN IMMEDIATE"); },
   ): RuntimeOperationResult {
     this.assertHealthy();
     command = this.normalizeOperation(command);
@@ -879,7 +886,7 @@ export class RuntimeJournal {
     if (command.kind === "answer") requestValue.resolution = { sha256: createHash("sha256").update(stableJson(command.resolution)).digest("hex") };
     const requestJson = stableJson(requestValue);
     const requestHash = createHash("sha256").update(requestJson).digest("hex");
-    this.db.exec("BEGIN IMMEDIATE");
+    begin();
     try {
       const existing = this.db.query<{ operation_id: string; request_hash: string; request_json: string; receipt_json: string }, [string, string]>("SELECT operation_id, request_hash, request_json, receipt_json FROM operations WHERE conversation_id = ? AND idempotency_key = ?").get(command.conversationId, command.idempotencyKey);
       if (existing) {
@@ -1085,16 +1092,23 @@ export class RuntimeJournal {
 
   /** Only admission retries. Once BEGIN succeeds, the callback commits or
       rolls back synchronously, before another request can use this connection. */
-  private async deliveryTransaction<T>(label: string, write: () => T, signal?: AbortSignal): Promise<T> {
+  private deliveryTransaction<T>(label: string, write: () => T, signal?: AbortSignal): Promise<T> {
+    return this.deliveryWrite(label, begin => {
+      begin();
+      return write();
+    }, signal);
+  }
+
+  private deliveryWrite<T>(label: string, write: (begin: () => void) => T, signal?: AbortSignal,
+    waitMs = RUNTIME_JOURNAL_BUSY_TIMEOUT_MS): Promise<T> {
     return waitForStateLock(label, () => {
       this.db.exec("PRAGMA busy_timeout = 0");
       try {
-        stateLockAttempt(label, () => this.db.exec("BEGIN IMMEDIATE"), "runtime delivery journal");
-        return write();
+        return write(() => stateLockAttempt(label, () => this.db.exec("BEGIN IMMEDIATE"), "runtime delivery journal"));
       } finally {
         this.db.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
       }
-    }, { waitMs: RUNTIME_JOURNAL_BUSY_TIMEOUT_MS, subject: "runtime delivery journal", signal });
+    }, { waitMs, subject: "runtime delivery journal", signal });
   }
 
   private claimDeliveryActionInTransaction(operationId: string, action: RuntimeDeliveryAction): RuntimeDeliveryActionClaim {

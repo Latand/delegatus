@@ -248,8 +248,8 @@ export class RuntimeHost {
           || typeof deadline !== "number" || !Number.isSafeInteger(deadline)) {
           throw new Error("idle retirement reservation is invalid");
         }
-        result = this.journal.executeOperation(command, { admissionDeadline: deadline,
-          retirementReservation: parseRetirementClaim(request.params?.claim) });
+        const claim = parseRetirementClaim(request.params?.claim);
+        result = await withViewerOperation("runtime.rpc", () => this.journal.reserveIdleRetirement(command, claim, deadline, options.signal));
       } else if (request.method === "command" || request.method === "guarded-command" || request.method === "staged-launch-command") {
         const command = request.params?.command as RuntimeOperationCommand;
         const guarded = (command?.kind === "send" && command.onlyIfIdle)
