@@ -66,14 +66,24 @@
                 <div class="scene-copy"><h2>Звіт про роботу</h2><p>У звіті є посилання на перевірений пул-реквест. Ви вирішуєте, коли зливати зміни.</p></div>
               </div>
             <div class="scene" hidden>
-              <div class="lesson-art">
-                <ol class="record">
-                  <li><h3>Знахідка Рев’юера</h3><p>Пошук «Лампа» не знайшов товар.</p></li>
-                  <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
-                  <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник починає з цього правила.</p></li>
-                </ol>
+              <div class="map lesson-map">
+                <svg class="wires" viewBox="0 0 800 360" preserveAspectRatio="none" aria-hidden="true">
+                  <defs><marker id="lesson-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z"/></marker></defs>
+                  <g fill="none" stroke-width="2" marker-end="url(#lesson-arrow)">
+                    <path d="M200 165H344"/>
+                    <path d="M456 165H600"/>
+                  </g>
+                </svg>
+                <div class="node reviewer"><i aria-hidden="true"></i><span>Рев’юер</span></div>
+                <div class="node saved-rule">
+                  <svg width="68" height="68" viewBox="0 0 68 68" aria-hidden="true">
+                    <path d="M18 9h24l8 8v42H18z M42 9v9h8 M26 30h16 M26 39h16 M26 48h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+                  </svg>
+                  <span>Збережене правило</span>
+                </div>
+                <div class="node builder"><i aria-hidden="true"></i><span>Наступний Розробник</span></div>
               </div>
-              <div class="scene-copy"><h2>Правило для наступної задачі</h2></div>
+              <div class="scene-copy"><h2>Правило для наступної задачі</h2><p>Після виправлення перевірка стає одним із правил для Розробників.</p></div>
             </div>
             <div class="transport"><span>Анімована схема</span><div>
               <button type="button" data-back aria-label="Попередня сцена">←</button>
@@ -86,7 +96,7 @@
       <div class="lesson-intro"><h2>Як агенти вчаться на рев’ю</h2><p>Куратор об’єднує дублікати й архівує застарілі правила. Так кожен Розробник починає нову задачу з чинними правилами своєї ролі.</p></div>
       <ol class="record">
         <li><h3>Знахідка Рев’юера</h3><p>За запитом «Лампа» пошук пропустив лампу через велику літеру.</p></li>
-        <li class="rule"><h3>Правило для всієї ролі</h3><p>Розробник зберігає перевірку, щоб нею могли скористатися інші Розробники.</p></li>
+        <li class="rule"><h3>Правило Розробника після виправлення</h3><p>Перевіряй пошук запитами з великими й малими літерами</p></li>
         <li><h3>Наступна задача · фільтр звітів</h3><p>Інший Розробник отримує це правило й перевіряє, що «Чернетка» і «чернетка» знаходять ті самі звіти.</p></li>
       </ol>
     </section>

@@ -64,36 +64,25 @@ button { cursor: pointer }
 .hero { padding-block: 48px 54px }
 .intro > p, .section-head p, .lesson-intro p { color: var(--muted); font-size: 21px; line-height: 1.45 }
 .scheme .intro, .section-head { display: grid; grid-template-columns: 1.6fr 1fr; align-items: end; gap: 7% }
-.scheme .hero { padding-bottom: 14px }
+.scheme .hero { padding-bottom: 44px }
 .scheme .intro { margin-bottom: 32px }
 .scheme .intro p { max-width: 32ch; padding-bottom: 4px }
 .guide, .cinema { overflow: hidden; border-radius: 12px }
 .guide { background: var(--stage-panel); color: var(--stage-ink); border: 1px solid var(--stage-line) }
 .scene { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); align-items: center }
-.art { padding: 16px; background: var(--stage) }
+.art, .map { aspect-ratio: 2.42; background: var(--stage) }
+.art { display: grid; grid-template-rows: minmax(0, 1fr); padding: 8px 16px }
 .art img, .poster img, video, .board { display: block; width: 100%; height: auto }
+.art img { height: 100%; object-fit: contain }
 .project-art { position: relative }
 .project-art svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
 .scene-copy { padding: 26px 34px }
 .scene-copy h2 { font-size: clamp(22px, 2.1vw, 32px) }
 .scene-copy p { margin-top: 16px; color: var(--stage-muted) }
-.lesson-art {
-  display: grid; align-items: center; min-height: 100%; aspect-ratio: 2.09;
-  background: var(--stage); padding: 24px 9%;
-}
-.guide .record {
-  --edge: var(--stage-line);
-  --muted: var(--stage-muted);
-  --accent: var(--stage-accent);
-}
 @keyframes assemble { from { opacity: .25; clip-path: inset(0 92% 0 0) } to { opacity: 1; clip-path: inset(0) } }
 @media (prefers-reduced-motion: no-preference) {
   .guide.playing .scene:not([hidden]) .art > :first-child { animation: assemble 1s ease-out both }
-  .scene:not([hidden]) .lesson-art li { animation: reveal-rule .35s ease-out both }
-  .lesson-art li:nth-child(2) { animation-delay: .25s }
-  .lesson-art li:nth-child(3) { animation-delay: .5s }
 }
-@keyframes reveal-rule { from { opacity: 0; translate: 0 6px } }
 .transport, .cinema figcaption { min-height: 58px; padding: 6px 20px; justify-content: space-between; gap: 16px; border-top: 1px solid var(--line) }
 .transport { border-color: var(--stage-line) }
 .transport > span { font-size: 14px }
@@ -124,7 +113,6 @@ button { cursor: pointer }
   .board { border-color: #cbc3b7; background: #f4f1ec }
 }
 .lesson { border-top: 1px solid var(--edge); padding-block: 42px 60px; display: grid; grid-template-columns: 1fr 1.25fr; gap: 9% }
-.scheme .lesson { padding-top: 14px }
 .lesson-intro p { margin-top: 24px; font-size: 19px; max-width: 42ch }
 .record { list-style: none; padding: 0; border-top: 1px solid var(--edge) }
 .record li { padding: 18px 2px; border-bottom: 1px solid var(--edge) }
@@ -149,7 +137,7 @@ h1 span { display: block; color: var(--accent) }
 }
 .map {
   --atlas: url("../../../../../public/brand/schemes/en/06-orchestrator-map.svg");
-  position: relative; aspect-ratio: 2.09; background: var(--stage);
+  position: relative;
 }
 :lang(uk) .map { --atlas: url("../../../../../public/brand/schemes/uk/06-orchestrator-map.svg") }
 .wires { width: 100%; height: 100%; position: absolute; inset: 0 }
@@ -169,9 +157,15 @@ h1 span { display: block; color: var(--accent) }
 .builder i, .reviewer i { width: 68px; height: 68px; border-radius: 50%; background-size: 920px auto }
 .builder i { background-position: -700px -112px }
 .reviewer i { background-position: -700px -265px }
+.lesson-map .node { top: 50%; width: 30%; text-align: center }
+.lesson-map .reviewer { left: 18% }
+.saved-rule { left: 50% }
+.saved-rule svg { color: var(--stage-accent) }
 @media (prefers-reduced-motion: no-preference) {
-  .playing .wires g path { stroke-dasharray: 210; animation: draw .8s ease-out backwards }
-  .playing .wires g path:nth-child(2) { animation-delay: .6s }
+  .playing .wires g path, .scene:not([hidden]) .lesson-map .wires g path {
+    stroke-dasharray: 210; animation: draw .8s ease-out backwards;
+  }
+  .playing .wires g path:nth-child(2), .scene:not([hidden]) .lesson-map .wires g path:nth-child(2) { animation-delay: .6s }
   .playing .wires g path:nth-child(3) { animation-delay: 1.2s }
   .playing .wires g path:nth-child(4) { animation-delay: 1.8s }
 }
