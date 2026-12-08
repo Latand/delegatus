@@ -8191,7 +8191,11 @@ async function agentActivity(
   // Live-only reads resolve retained rows by key under the 800ms answer budget.
   // Full inventories include gone rows and prepare the global view cooperatively.
   const liveOnly = args.liveOnly === true && args.includeGone !== true;
-  const fullInventory = !liveOnly && fullAnswer(args) && !text(args.conversationId) && !text(args.transcriptPath) && !text(args.path);
+  const conversationId = text(args.conversationId) || undefined;
+  const transcriptPath = text(args.transcriptPath) || text(args.path) || undefined;
+  const inventory = !conversationId && !transcriptPath;
+  const fullInventory = inventory && !liveOnly && fullAnswer(args);
+  const allowPendingHeadlessFlows = inventory && liveOnly && !fullAnswer(args);
   const readBudgetMs = fullInventory ? Math.min(MCP_ACTIVITY_FULL_INVENTORY_BUDGET_MS, remainingMs) : remainingMs;
   const deadline = deadlineSignal(readBudgetMs, {
     signal: context.signal,
@@ -8205,8 +8209,8 @@ async function agentActivity(
       catalogBudgetMs: MCP_ACTIVITY_CATALOG_BUDGET_MS,
     });
     const snapshot = await agentLivenessSnapshot({
-      conversationId: text(args.conversationId) || undefined,
-      transcriptPath: (text(args.transcriptPath) || text(args.path)) || undefined,
+      conversationId,
+      transcriptPath,
       project: text(args.project) || undefined,
       liveOnly,
       stallAfterMs: typeof args.stallAfterMs === "number" ? args.stallAfterMs : undefined,
@@ -8214,6 +8218,7 @@ async function agentActivity(
       signal: deadline.signal,
       answerBudgetMs: fullInventory ? readBudgetMs : MCP_ACTIVITY_ANSWER_BUDGET_MS,
       prepareRegistrySnapshot: fullInventory,
+      allowPendingHeadlessFlows,
       /* A call with less time left than the standard evidence budget degrades
          the remaining rows to the scan projection rather than spending a budget
          its caller will not be there to receive. */
@@ -8252,7 +8257,8 @@ async function agentActivity(
          registry names. `stale`: the rows are an earlier generation's while a
          newer one is still being read. */
       ...(catalog === "pending" || catalog === "stale" ? { catalog } : {}),
-      ...(unverifiedCount > 0 || snapshot.selection.recoveryPending > 0
+      ...(unverifiedCount > 0 || snapshot.selection.recoveryPending > 0 ||
+        (allowPendingHeadlessFlows && snapshot.selection.budget === "projection_pending")
         ? { evidence: "pending", unverifiedCount, ...undescribed }
         : {}),
       ...answerHint(args, "includeGone:true includes dead hosts; compact:false or full:true returns evidence fields. Narrow by conversationId or project when unselectedCount is positive.") });
