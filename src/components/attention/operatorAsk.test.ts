@@ -95,7 +95,7 @@ for (const locale of ["en", "uk"] as const) {
 
   test(`${locale}: a parked question remains in the language supplied by its author`, () => {
     const question = "Чи залишити очищені рядки на панелі?";
-    expect(laneOperatorAsk(tr, diagnose({ verdict, summary: question })).question).toBe(question);
+    expect(laneOperatorAsk(tr, diagnose(verdictReport(verdict, question))).question).toBe(question);
   });
 
   test(`${locale}: a mechanical stop says what stopped it, and an unstated decision says where to read it`, () => {
