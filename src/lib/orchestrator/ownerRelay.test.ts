@@ -671,7 +671,9 @@ for (const finalText of ["[ignore]", "", "   ", null])
     const sender = actor(); const source = actor("project-b"); actor("project-a"); ownerRun(sender);
     const report = { project: "project-b", sourceSeat: source.id, reportId: "report", reportText: "Proceed with the requested change?" };
     changeRun("owner-request", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, bridgeReport: report } }));
+    // The missing-outcome notice is posted only in the owner's private chat.
     const ownerRequest = requestSchema.parse({ ...contextRequest, request_id: "owner-request", answer: { ...contextRequest.answer, max_chars: 4000 },
+      chat: { key: "fixture_private_owner_chat", type: "private" },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true },
         conversation: contextRequest.input.conversation.map(message => ({ ...message, text: ownerWords })),
       },
@@ -1399,10 +1401,12 @@ test("a guest owner's project answer hands the earlier request over once, with i
     expect(launches).toBe(1);
     expect(directives.sent).toEqual([]);
 
-    // An unrelated owner message while the question is open is answered the ordinary way.
+    // An unrelated owner message while the question is open is answered the ordinary way,
+    // here by the turn's own final message.
     const unrelated = questionWire("unrelated-chat", [...asked, { id: "unrelated", text: "Що там із погодою?", reply_to: null }], "unrelated");
     expect(await runClaimedRequest(relay(), unrelated, undefined, { leaseWorker: false, ownerIntentCommand: ownerIntentDecisionFixture(root, true),
-      ownerPorts: { ...ports, observe: async () => ({ state: "ended" as const, finalText: null }) } })).toMatchObject({ outcome: "answered" });
+      ownerPorts: { ...ports, observe: async () => ({ state: "ended" as const, finalText: "Сонячно.", finalTextTurnBound: true as const }) } }))
+      .toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Сонячно.", reply_to: null } });
     expect(launches).toBe(2);
     expect(directives.sent).toEqual([]);
     expect(openProjectQuestion(relay(), unrelated)).not.toBeNull();
@@ -1430,9 +1434,11 @@ test("a guest owner's project answer hands the earlier request over once, with i
   } finally { directives.restore(); selection.mockRestore(); await server.close(); }
 }, 30_000);
 
-test("an unconfirmed project handover retries under the same key and then never again", async () => {
+for (const negotiated of [false, true]) test(`an unconfirmed project handover retries under the same key (service status ${negotiated})`, async () => {
   const { answerProjectFollowUp } = await import("@/lib/externalRelay/ownerProjectQuestion");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { RELAY_SERVICE_STATUS } = await import("@/lib/externalRelay/protocol");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
   await questionProjects();
   const sender = actor(undefined, "builder", "claude", true); actor("project-b"); actor("project-a");
   await refusedForProject(sender);
@@ -1446,8 +1452,16 @@ test("an unconfirmed project handover retries under the same key and then never 
   };
   const wire = questionWire("restart-answer", [{ id: "answer", text: "Atlas", reply_to: null }], "answer");
   const relay = readRelayStore().relays[0]!;
+  if (negotiated) {
+    relay.features = [RELAY_SERVICE_STATUS];
+    wire.features = [RELAY_SERVICE_STATUS];
+    expect(updateOperatorSettings({ locale: "en", source: "chosen" }, "2026-10-06T12:00:00Z")?.locale?.value).toBe("en");
+  }
   expect(await answerProjectFollowUp(relay, wire, caps, () => true, { deliver }))
-    .toMatchObject({ text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` });
+    .toEqual({ action: "reply", reply_to: null, ...(negotiated ? {
+      text: `The request "${questionWork}" was sent to the Atlas project's orchestrator; delivery is not confirmed yet.`,
+      service: { code: "handoff_uncertain", language: "en" },
+    } : { text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` }) });
   // While the send is unknown, the owner's other messages are ordinary chat: a
   // different project name offers no second destination, and a question is answered normally.
   const other = questionWire("restart-other", [{ id: "other", text: "Beacon", reply_to: null }], "other");

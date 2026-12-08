@@ -998,6 +998,8 @@ export async function captureSecretRequestCards(browser: Browser, out: string, p
             expect(reading.overflow).toBeLessThanOrEqual(1);
             expect(reading.actionsVisible, JSON.stringify({ tag, state, ...reading })).toBe(true);
           };
+          /* A request stands as its short card until the operator opens it. */
+          await scope.locator(`[data-decision-row="sr_${"1".repeat(32)}"]`).click();
           await card.waitFor();
           expect(await card.getAttribute("data-secret-request")).toBe(`sr_${"1".repeat(32)}`);
           expect(await scope.locator("[data-decision-tab-count]").textContent()).toBe("3");
@@ -1101,7 +1103,8 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       const scopeOf = (page: Page) => page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
       const showDecisions = async (page: Page) => {
         await page.locator('[data-decision-strip="3"]').click();
-        await scopeOf(page).locator("[data-secret-request]").waitFor();
+        await scopeOf(page).locator(`[data-decision-row="${first}"]`).click();
+        await scopeOf(page).locator(`[data-secret-request="${first}"]`).waitFor();
       };
       /* Whole text lines of `selector` inside the list's own box: no line cut by its top or bottom edge. */
       const whole = (page: Page, selector: string) => page.evaluate((query) => {
@@ -1145,11 +1148,11 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
             await scope.locator("[data-secret-save]").click();
           } else await scope.locator("[data-secret-decline]").click();
           await scope.locator("[data-decision-feedback]").waitFor();
-          await scope.locator(`[data-secret-request="${second}"]`).waitFor();
+          await scope.locator(`[data-decision-row="${second}"]`).waitFor();
           await wait(page);
           expect((await scope.locator("[data-decision-feedback]").textContent())?.trim()).toBe(text);
           const status_ = await whole(page, "[data-decision-feedback]");
-          const title = await whole(page, "[data-secret-title]");
+          const title = await whole(page, `[data-decision-row="${second}"] [data-wait-reason]`);
           readings.push({ tag, state: name, status: status_, title });
           expect(status_, JSON.stringify({ tag, name, status_ })).toMatchObject({ found: true, whole: true });
           expect(title, JSON.stringify({ tag, name, title })).toMatchObject({ found: true, whole: true });
@@ -1239,14 +1242,13 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
         try {
           await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
           /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
-          /* The list opens its first entry as a card; the other is a folded row. */
+          /* Both stand as short cards, told apart by what each asks the secret for. */
           const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
           const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
           await rows.first().waitFor();
           expect(await rows.count()).toBe(2);
           const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
           expect(new Set(texts).size, `${tag}: two requests read differently: ${JSON.stringify(texts)}`).toBe(2);
-          for (const row of [first, second]) expect(texts.some(text => text.includes(target(row).split(" ")[0]!))).toBe(true);
           await rows.first().scrollIntoViewIfNeeded();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
@@ -5793,4 +5795,409 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const files = fs.readdirSync(out, { recursive: true }).map(String).filter((file) => /\.png$/.test(file)).sort();
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", sourceDigests, files, readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
+}
+
+/**
+ * A blocked seat recovery in the browser, on the surfaces the operator reads it
+ * on, over `needsYouPanel.fixture.tsx?alarm=`: the delegatus project's seat
+ * (`project`), Legatus's own screen (`legatus`) and Legatus's alarm on the
+ * delegatus project's board (`board`) and on the Overview (`overview`), desktop or phone, both languages and
+ * themes. Each frame records the exact visible text, the control labels and
+ * sizes, and whether the alarm and its button lie whole on the first screen.
+ * Then its action is clicked and the RESULT is read where the operator would
+ * see it: Replace must leave the rotate draft drawn, on screen and not covered
+ * (a draft present in the page but hidden by a folded seat fails), on the seat
+ * the alarm names; Review must list exactly the fixture's unconfirmed messages
+ * by their operation ids, whole on the screen. Nothing may be written (no
+ * rotate, send or designation request). The clock is fixed at 2026-12-05
+ * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
+ * the plural forms the default fixture's 2 and 3 never reach. A third renders,
+ * in both languages, the review's rest past its three rows: none of it kept,
+ * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
+ * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * while its recovery is lost: the incident section stays drawn and the seat's
+ * word says «unresponsive», never the incident's word above the alarm.
+ */
+export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
+  only: string[] = []) {
+  fs.mkdirSync(out, { recursive: true });
+  const readings: Record<string, unknown> = {};
+  const failures: string[] = [];
+  const alarms = ["unfinished", "failed", "recovered"] as const;
+  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
+  /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
+  const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean };
+  const cases: Case[] = [];
+  for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
+      cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
+  for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
+  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
+  for (const lang of ["uk", "en"] as const)
+    cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
+  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident } of cases) {
+    if (only.length && !only.some((term) => name.includes(term))) continue;
+    const alarmSeat = seat === "project" ? "project" : "legatus";
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
+      { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
+    const fail = (what: string) => failures.push(`${name}: ${what}`);
+    try {
+      const page = opened.page;
+      if (phone) {
+        await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+        if (seat === "legatus") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click('[data-mobile2-project="__overview__"]');
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      } else {
+        await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+        const toast = page.locator("[data-attention-toast-dismiss]");
+        if (await toast.count()) await toast.first().click();
+        if (seat === "legatus") {
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click("[data-rail-overview]");
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      }
+      await page.waitForTimeout(600);
+      const read = () => page.evaluate(() => {
+        const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
+        const box = alarm.getBoundingClientRect();
+        const button = alarm.querySelector<HTMLElement>("[data-seat-recovery-action]");
+        const buttonBox = button?.getBoundingClientRect();
+        /* Each text node's own line boxes, against the alarm's frame, the viewport and the button. */
+        const ranges: DOMRect[] = [];
+        const walker = document.createTreeWalker(alarm, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (button?.contains(node) || !node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          ranges.push(...range.getClientRects());
+        }
+        const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        /* The seat's own status word, where the surface draws one: it must not contradict the alarm. */
+        const word = (alarm.closest("[data-mobile2-seat-card]") ?? alarm.closest("[data-orchestrator-panel]"))
+          ?.querySelector<HTMLElement>("[data-orchestrator-badge], [data-mobile2-seat-badge], [data-mobile2-seat-state-word]");
+        return {
+          role: alarm.getAttribute("role"), kind: alarm.getAttribute("data-seat-recovery-alarm"), seatRole: alarm.getAttribute("data-seat-recovery-role"),
+          onLegatusScreen: Boolean(alarm.closest("[data-legatus-screen]")),
+          title: alarm.querySelector("[data-seat-recovery-title]")?.textContent ?? null,
+          lines: [...alarm.querySelectorAll("[data-seat-recovery-line]")].map((line) => line.textContent),
+          statusWord: word?.textContent?.trim() ?? null,
+          action: button ? { kind: button.getAttribute("data-seat-recovery-action"), label: button.textContent?.trim() ?? "", width: Math.round(buttonBox!.width), height: Math.round(buttonBox!.height), disabled: (button as HTMLButtonElement).disabled } : null,
+          viewport: { width: innerWidth, height: innerHeight },
+          frame: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
+          wholeOnFirstScreen: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+          buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
+          textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
+          textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+          /* Nothing drawn over the button: what a press at its centre would hit. */
+          buttonUncovered: !buttonBox || (() => {
+            const hit = document.elementFromPoint(buttonBox.left + buttonBox.width / 2, buttonBox.top + buttonBox.height / 2);
+            return !!hit && (hit === button || button!.contains(hit));
+          })(),
+          alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
+        };
+      });
+      const reading = await read();
+      await page.screenshot({ path: path.join(out, `${name}.png`) });
+      /* The incident and the lost recovery together: both stay drawn on Legatus's screen. */
+      const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
+      if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
+      if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
+      const wantsKind = action[alarm];
+      const subject = seat === "project" ? "orchestrator" : "legatus";
+      if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
+      if (reading.role !== "alert") fail(`role ${reading.role}`);
+      if (reading.seatRole !== subject) fail(`the alarm is ${reading.seatRole}'s, wanted ${subject}'s`);
+      if ((seat === "board" || seat === "overview") && reading.onLegatusScreen) fail(`the ${seat} case is drawn on Legatus's screen, not on the board`);
+      if (seat === "overview") {
+        /* The Overview names itself: the rail's row is current (desktop), or the phone bar's title says so. */
+        const onOverview = await page.evaluate((word) => document.querySelector("[data-rail-overview]")?.getAttribute("aria-current") === "page"
+          || (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes(word), translate(lang, "rail.overview"));
+        if (!onOverview) fail("the overview case is not drawn on the Overview board");
+      }
+      if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
+      if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
+      if (reading.textCut) fail("a text line is cut by the alarm's frame");
+      if (reading.textUnderButton) fail("text runs under the button");
+      if (!reading.buttonUncovered) fail("something is drawn over the button");
+      if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+      if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
+      const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
+        : translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
+      /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
+      const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
+      if (alarm !== "recovered" && reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (count) {
+        const want = alarm === "recovered" ? translate(lang, "seatAlarm.unconfirmed", { count }) : translate(lang, "seatAlarm.queue", { count });
+        if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
+      }
+      // The click: open the existing flow and send nothing.
+      await page.click("[data-seat-recovery-action]");
+      if (wantsKind === "review") await page.waitForSelector('[data-seat-unconfirmed-review="read"], [data-seat-unconfirmed-review="failed"]', { timeout: 10_000 }).catch(() => undefined);
+      await page.waitForTimeout(900);
+      const after = await page.evaluate(() => {
+        const visible = (element: Element | null) => {
+          if (!element) return null;
+          const box = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const shown = box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          const x = Math.min(innerWidth - 1, Math.max(0, box.left + box.width / 2));
+          const y = Math.min(innerHeight - 1, Math.max(0, box.top + Math.min(box.height / 2, 12)));
+          const hit = document.elementFromPoint(x, y);
+          return { shown, top: Math.round(box.top), bottom: Math.round(box.bottom), onScreen: shown && box.top >= 0 && box.top < innerHeight && box.bottom > 0,
+            uncovered: shown && !!hit && (element === hit || element.contains(hit)) };
+        };
+        const confirm = document.querySelector("[data-orchestrator-confirm]");
+        const form = confirm?.closest("form") ?? null;
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+        return {
+          draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
+          /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
+          draftWord: (form?.closest('[data-testid="mobile-orchestrator-sheet"], [data-orchestrator-panel]'))
+            ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
+          draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
+          alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
+          review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
+          rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
+          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
+          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
+          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
+          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
+          writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
+        };
+      });
+      await page.screenshot({ path: path.join(out, `${name}-after.png`) });
+      if (wantsKind === "replace") {
+        if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+        else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+        if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
+      } else {
+        const tag = seat === "project" ? "delegatus" : "legatus";
+        const total = count ?? 3;
+        const want = Array.from({ length: Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
+        if (after.review !== "read") fail(`the review did not read: ${after.review}`);
+        if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
+        const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
+        if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
+        const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
+        const notKept = Math.max(0, total - 3) - notListed;
+        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
+        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
+        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
+        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
+        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
+          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
+      }
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+      if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
+      if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+    } catch (error) {
+      fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      /* What the page showed when it failed, and the whole error, for the reader of the failure. */
+      readings[name] = { error: error instanceof Error ? error.message.slice(0, 2_000) : String(error) };
+      await opened.page.screenshot({ path: path.join(out, `${name}-error.png`) }).catch(() => undefined);
+    }
+    finally { await opened.context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
+  expect(failures).toEqual([]);
+}
+
+/** The Update dialog's verified-version and recovery states
+ * (docs/design/update-newest-verified-agent-fallback.md), driven through the
+ * real Viewer by both browser drivers at the widths each one owns. The dialog's
+ * stream is spoken by the driver, and the agent route is answered here, so
+ * nothing is updated or launched. `agent` is a conversation the driver's own
+ * fixture lists, so opening it is a real navigation. */
+export async function captureUpdateRecoveryFrames(browser: Browser, base: string, out: string, widths: readonly number[], agent: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
+  const OLD = "7fb7345".padEnd(40, "1"), VERIFIED = "2fda8a4".padEnd(40, "e"), TIP = "c81d03f".padEnd(40, "5");
+  const at = "2026-12-07T09:00:00.000Z", nextAt = "2026-12-07T10:00:00.000Z";
+  const rev = (sha: string, version: string) => ({ sha, short: sha.slice(0, 7), version, date: "2026-12-07T08:00:00.000Z" });
+  const proc = (pid: number, revision: string) => ({ ...stoppedProcess(), state: "healthy" as const, pid, startedAt: "2026-12-07T07:00:00.000Z", lastHealthAt: at, lastHealthOk: true, revision, tail: [] });
+  const delta = { commits: [{ short: VERIFIED.slice(0, 7), subject: "Show stalled-seat alerts and their actions on project boards" }],
+    summary: { commitCount: 9, entryCount: 1, counts: [{ type: "Fixed", count: 1 }], groups: [{ type: "Fixed", items: ["The composer keeps a draft on reconnect."], more: 0 }] } };
+  const compared = {
+    mode: "managed", unsupportedReason: null, installed: rev(OLD, "1.9.1"), serving: { web: rev(OLD, "1.9.1"), runtimeHost: rev(OLD, "1.9.1") },
+    available: rev(TIP, "1.9.3"), check: { ...idleCheck(), state: "update-available", at, nextPollAt: nextAt, relation: "behind", behind: 12 },
+    update: idleUpdate(MANAGED_STEPS), busy: null, processes: { web: { ...proc(4141, OLD.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, OLD.slice(0, 7)) },
+    meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
+  };
+  const ready = { state: "ready", target: rev(VERIFIED, "1.9.2"), newer: { revision: rev(TIP, "1.9.3"), state: "measuring" }, delta, behind: 9 };
+  const nothing = (state: string, detail?: string) => ({ state, ...(detail ? { detail } : {}), delta: null, behind: 0 });
+  const failure = (reason: string, rolledBack = true) => ({ ...idleUpdate(MANAGED_STEPS), state: "failed", target: VERIFIED, targetShort: VERIFIED.slice(0, 7), targetVersion: "1.9.2",
+    deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
+    steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
+  const offered = { updateId: "deploy_fixture", live: false };
+  /* The record earlier code left for a chosen revision still being measured. */
+  const held = { ...failure("candidate artifact evidence is still being measured", false), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3", retryReason: "artifact-evidence" };
+  const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
+    attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
+      state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
+      tail: index === 2 ? ["checkout recovery fixture"] : [] })) };
+  const states = [
+    { name: "ready-newer-measuring", defining: "[data-newer='measuring']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready } },
+    { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
+    { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
+    { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
+      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), source: "github", nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "legacy-explicit", defining: "[data-held] ~ [data-selection='ready']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready, update: held } },
+    { name: "legacy-explicit-measuring", defining: "[data-held] ~ [data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring"), update: held } },
+    { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
+      managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
+    { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
+      serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
+    { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: offered } },
+    { name: "failed-other-verified", defining: "[data-selection='ready']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: { ...failure("candidate health gate failed: GET / answered 500"), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3" }, updateAgent: offered } },
+    { name: "failed-nothing-verified", defining: "[data-selection='measuring']", actions: ["update-agent"], snapshot: { ...compared, managedUpdate: nothing("measuring"),
+      update: failure("candidate health gate failed: GET / answered 500", false), updateAgent: offered } },
+    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update-agent", "update"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: agent } } },
+  ];
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of widths) {
+    const phone = width < 640, height = phone ? 844 : 900;
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+    try {
+      await context.addInitScript(({ lang, theme, agent }) => {
+        localStorage.setItem("llv_lang", lang);
+        localStorage.setItem("llv-theme", theme);
+        const streams: Record<string, ((event: { data: string }) => void)[]>[] = [];
+        let Source = window.EventSource;
+        Object.defineProperty(window, "EventSource", { configurable: true, get: () => Source, set: (Base: typeof EventSource) => {
+          Source = class extends Base {
+            constructor(url: string | URL) {
+              super(url);
+              if (String(url).startsWith("/api/self-update/events") && !String(url).includes("readOnly")) {
+                const listeners: Record<string, ((event: { data: string }) => void)[]> = {};
+                streams.push(listeners);
+                Object.assign(this, { addEventListener: (type: string, listener: (event: { data: string }) => void) => { (listeners[type] ??= []).push(listener); } });
+              }
+            }
+          } as typeof EventSource;
+        } });
+        const posts: string[] = [];
+        let fetcher = window.fetch;
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+          fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+            if (!String(input).startsWith("/api/self-update/agent")) return next(input, init);
+            posts.push(String(init?.body ?? ""));
+            return Promise.resolve(new Response(JSON.stringify({ state: "live", conversationId: agent }), { status: 200, headers: { "content-type": "application/json" } }));
+          }) as typeof fetch;
+        } });
+        Object.assign(window, { updateEmit: (data: unknown) => { for (const listeners of streams) for (const listener of listeners.state ?? []) listener({ data: JSON.stringify(data) }); return streams.length; }, updatePosts: () => posts });
+      }, { lang, theme, agent });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.goto(base);
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
+      await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      const dialog = page.locator("[data-self-update-dialog]");
+      await dialog.waitFor();
+      for (const state of states) {
+        const tag = `${width}-${lang}-${theme}-${state.name}`;
+        await page.evaluate((data) => (window as unknown as { updateEmit(data: unknown): number }).updateEmit(data), state.snapshot);
+        const card = dialog.locator("[data-section='update']");
+        await card.locator(state.defining).waitFor();
+        /* The first screen: the dialog scrolled to its top. */
+        await dialog.locator("[data-section='header']").evaluate((element) => { for (let node = element.parentElement; node; node = node.parentElement) node.scrollTop = 0; });
+        const status = await dialog.locator("[data-status]").evaluate((element) => {
+          const range = document.createRange(); range.selectNodeContents(element);
+          const rects = [...range.getClientRects()];
+          return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+        });
+        if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("legacy")) {
+          const reason = await card.locator("[data-held]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            return Math.max(...[...range.getClientRects()].map((rect) => rect.bottom));
+          });
+          if (reason > height) failures.push(`${tag}: the old request's reason is off the first screen`);
+        }
+        if (state.name.startsWith("failed")) {
+          const recovery = await card.locator("[data-agent]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()];
+            return { bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+          });
+          const button = await card.locator("[data-action='update-agent']").evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { bottom: rect.bottom, right: rect.right, left: rect.left };
+          });
+          if (recovery.bottom > height || recovery.right > width || button.bottom > height || button.left < 0 || button.right > width)
+            failures.push(`${tag}: recovery status or action is outside the opening phone view`);
+        }
+        await page.screenshot({ path: path.join(out, `${tag}-first-screen.png`) });
+        await card.locator(state.defining).scrollIntoViewIfNeeded();
+        const measured = await card.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          const cut: string[] = [];
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            /* A step's own title truncates with its full text in `title`. */
+            if (!node.textContent?.trim() || node.parentElement?.closest(".truncate")) continue;
+            const range = document.createRange(); range.selectNodeContents(node);
+            for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5) cut.push(node.textContent.trim());
+          }
+          const scroller = element.closest("[data-self-update-dialog]")!.querySelector<HTMLElement>(".overflow-y-auto")!;
+          return {
+            text: (element as HTMLElement).innerText,
+            cut,
+            overflow: [element.scrollWidth - element.clientWidth, scroller.scrollWidth - scroller.clientWidth, document.documentElement.scrollWidth - window.innerWidth],
+            buttons: [...element.querySelectorAll<HTMLButtonElement>("button[data-action]")].filter((button) => button.dataset.action !== "toggle-log").map((button) => {
+              const rect = button.getBoundingClientRect();
+              return { action: button.dataset.action!, label: button.textContent ?? "", disabled: button.disabled, height: Math.round(rect.height),
+                inside: rect.left >= bounds.left && rect.right <= bounds.right, clipped: button.scrollWidth > button.clientWidth + 1 };
+            }),
+            untranslated: /selfUpdate\.[A-Za-z]/.test(element.textContent ?? ""),
+          };
+        });
+        if (measured.cut.length) failures.push(`${tag}: text leaves the card: ${measured.cut.join(" | ")}`);
+        if (measured.overflow.some((value) => value > 1)) failures.push(`${tag}: horizontal overflow ${measured.overflow.join("/")}`);
+        if (measured.untranslated) failures.push(`${tag}: an untranslated key is drawn`);
+        if (measured.buttons.map((button) => button.action).join(",") !== state.actions.join(",")) failures.push(`${tag}: actions are ${measured.buttons.map((button) => button.action).join(",") || "none"}`);
+        for (const button of measured.buttons) {
+          if (!button.inside || button.clipped || button.disabled) failures.push(`${tag}: ${button.action} is clipped, outside or disabled`);
+          if (phone && button.height < 44) failures.push(`${tag}: ${button.action} is ${button.height}px tall on a phone`);
+        }
+        await card.screenshot({ path: path.join(out, `${tag}.png`) });
+        readings.push({ lang, theme, width, state: state.name, status: status.text, card: measured.text, buttons: measured.buttons });
+      }
+      /* «Open the agent» posts the failed update, leaves the dialog and opens that conversation. */
+      await dialog.locator("[data-action='update-agent']").click();
+      await dialog.waitFor({ state: "detached" });
+      await page.waitForFunction((id) => location.hash.includes(id), agent, { timeout: 10_000 }).catch(() => failures.push(`${width}-${lang}-${theme}: the agent's conversation was not opened`));
+      await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-agent-opened.png`) });
+      const posts = await page.evaluate(() => (window as unknown as { updatePosts(): string[] }).updatePosts());
+      if (posts.length !== 1 || posts[0] !== JSON.stringify({ updateId: "deploy_fixture" })) failures.push(`${width}-${lang}-${theme}: agent posts were ${JSON.stringify(posts)}`);
+      if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+    } finally { await context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
 }

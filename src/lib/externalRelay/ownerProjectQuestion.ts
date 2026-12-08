@@ -14,6 +14,7 @@ import { elevatedRequesterFor, ownerBindingRefusal, ownerHandoffFor } from "./pr
 import { ownerRequesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { labelInWords, messageWords, ownerSpelling, relayLanguage, spokenProjectMatches, type RelayLanguage } from "./spokenProjects";
 import { readRelayStore, withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
+import { markRelayServiceReply, relayServiceLanguage } from "./serviceStatus";
 
 /**
  * An owner handoff that failed only because the project was missing or not
@@ -396,6 +397,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     const name = shownName(current.project, current.label, current.followUp);
     const excerpt = requestExcerpt(current.question);
     if (current.state === "delivered") return reply(copy.handed(name, excerpt));
+    const serviceLanguage = relayServiceLanguage(relay, request);
     const quoted = current.question.quoted.length ? `Owner messages this request replied to: ${JSON.stringify(current.question.quoted)}\n\n` : "";
     const text = bridgeDirectiveBody(`${OWNER_RELAY_DIRECTIVE}\n\nOwner request: ${JSON.stringify(current.question.request)}\n\n${quoted}`
       + `The relay asked which project should receive this request. The owner answered: ${JSON.stringify(current.followUp)}\n\n`
@@ -425,6 +427,7 @@ export async function answerProjectFollowUp(relay: PairedRelay, request: Externa
     }
     // Unknown: the handover stays in flight under its key. Only a redelivery
     // of this same follow-up resends it; no other project is offered.
-    return reply(copy.unconfirmed(name, excerpt));
+    return markRelayServiceReply(reply(COPY[serviceLanguage ?? language].unconfirmed(name, excerpt)),
+      "handoff_uncertain", serviceLanguage);
   }, now() + LOCK_MS);
 }

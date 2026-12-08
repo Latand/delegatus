@@ -16,7 +16,7 @@ import { deadlineSignal, isAbortError } from "@/lib/deadline";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { pipelineSelectionSource, loadPipelines } from "@/lib/pipelines/store";
 import { flowSelectionSource, loadFlows } from "@/lib/flows/store";
-import { readHistoryProjection, readHistoryPipelineRefs, historyHeadlessFlows, historyHeadlessFlowsForTarget, pruneHistoryHeadlessRounds, canPruneHistoryHeadlessRounds, historyHeadlessDeadRounds } from "@/lib/state/historyProjection";
+import { readHistoryProjection, readHistoryPipelineRefs, readHistoryHeadlessFlows, historyHeadlessFlowsForTarget, pruneHistoryHeadlessRounds, canPruneHistoryHeadlessRounds, historyHeadlessDeadRounds } from "@/lib/state/historyProjection";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { Flow } from "@/lib/flows/types";
 import { completedFileScan } from "@/lib/scanner/scanCache";
@@ -278,6 +278,8 @@ export interface AgentLivenessRequest {
   /** Explicit full inventories prepare the global registry cooperatively.
       Targeted reads retain their existing keyed snapshot path. */
   prepareRegistrySnapshot?: boolean;
+  /** Compact live activity can answer from the registry while flows are pending. */
+  allowPendingHeadlessFlows?: boolean;
 }
 
 /** Tail reads in flight at once. Small on purpose: a `limit: 10` read is ten
@@ -312,6 +314,10 @@ export type LivenessRegistrySnapshot = Pick<RegistryFile, "entries" | "conversat
 export type LivenessFlow = Pick<Flow, "reviewerMode"> & {
   rounds: Pick<Flow["rounds"][number], "reviewerPid" | "reviewerIdentity" | "reviewerPath" | "reviewerConversationId">[];
 };
+export type PendingHeadlessFlows = {
+  pending: true;
+  flows: (LivenessFlow & { project: string; engine: Flow["roles"]["reviewer"]["engine"] })[];
+};
 
 export interface LivenessProjectionOptions { signal?: AbortSignal; deadlineMs?: number }
 
@@ -328,7 +334,7 @@ export interface AgentLivenessSources {
    */
   selectInventory?(
     request: ConversationSelectionRequest,
-    options?: { signal?: AbortSignal | null },
+    options?: { signal?: AbortSignal | null; deadlineMs?: number },
   ): Promise<ConversationSelection>;
   /**
    * The legacy whole-inventory adapter, kept for injected callers that predate
@@ -351,7 +357,7 @@ export interface AgentLivenessSources {
   };
   /** Active review-loop ownership, read only to resolve detached reviewers that
       intentionally have no structured-host registry entry. */
-  flows?: { (): Flow[]; forLiveness?: (options?: LivenessProjectionOptions) => Promise<LivenessFlow[]>;
+  flows?: { (): Flow[]; forLiveness?: (options?: LivenessProjectionOptions & { allowPendingFlows?: boolean }) => Promise<LivenessFlow[] | PendingHeadlessFlows>;
     forTarget?: (conversationIds: readonly string[], paths: readonly string[], options?: LivenessProjectionOptions) => Promise<LivenessFlow[]> };
   /** Turn state and newest-record freshness from ONE tail read. `strict`
       throws an I/O failure other than a missing file, which otherwise reads
@@ -381,7 +387,8 @@ export function productionLivenessSources(
     selectInventory: (request, options) => completedGenerationSelection(request, {
       completedFileScan: read,
       signal: options?.signal ?? null,
-      ...(dependencies.catalogBudgetMs === undefined ? {} : { budgetMs: dependencies.catalogBudgetMs }),
+      budgetMs: options?.deadlineMs === undefined ? dependencies.catalogBudgetMs
+        : Math.min(dependencies.catalogBudgetMs ?? Infinity, Math.max(0, options.deadlineMs - performance.now())),
     }),
     describeTranscript: describeTranscriptPath,
     registrySnapshot: () => agentRegistry().readOnlySnapshot(),
@@ -390,9 +397,9 @@ export function productionLivenessSources(
     pipelines: Object.assign(() => loadPipelines(), { forLiveness: (targets: { conversationId: string | null; path: string }[], options: LivenessProjectionOptions = {}) =>
       readHistoryPipelineRefs(targets, options) }),
     flows: Object.assign(() => loadFlows(), {
-      forLiveness: (options: LivenessProjectionOptions = {}) => {
+      forLiveness: (options: LivenessProjectionOptions & { allowPendingFlows?: boolean } = {}) => {
         pipelineSelectionSource(); flowSelectionSource();
-        return readHistoryProjection(historyHeadlessFlows, { ...options, collections: ["flows"] });
+        return readHistoryHeadlessFlows(options);
       },
       forTarget: (conversationIds: readonly string[], paths: readonly string[], options: LivenessProjectionOptions = {}) => {
         pipelineSelectionSource(); flowSelectionSource();
@@ -1247,17 +1254,40 @@ async function livenessSnapshotWithin(
   };
   const pipelines = performanceSpans.sync("liveness.snapshot", () => pipelineIndex(targeted ? [] : sources.pipelines.forLiveness ? [] : sources.pipelines()));
   const projectionOptions = { ...(request.signal ? { signal: request.signal } : {}), deadlineMs: answer.deadlineMs };
-  const flows = targeted
+  const flowProjection = targeted
     ? request.conversationId && sources.flows?.forTarget
       ? await sources.flows.forTarget(conversationIdsResolvingTo(registry as RegistryFile,
         canonicalConversationId(registry, request.conversationId) as `conversation_${string}`),
       [...(canonicalConversation(registry, request.conversationId)?.generations.map(g => g.path) ?? []), ...(canonicalConversation(registry, request.conversationId)?.continuityPaths ?? [])], projectionOptions)
       : sources.flows?.() ?? []
-    : await (sources.flows?.forLiveness ? sources.flows.forLiveness(projectionOptions) : sources.flows?.() ?? []);
+    : await (sources.flows?.forLiveness
+      ? sources.flows.forLiveness({ ...projectionOptions, allowPendingFlows: request.allowPendingHeadlessFlows })
+      : sources.flows?.() ?? []);
+  if (signal?.aborted) throw livenessAbortError(signal.reason);
+  const flows = Array.isArray(flowProjection) ? flowProjection : flowProjection.flows;
+  const flowsPending = !Array.isArray(flowProjection);
   const hostedPaths = performanceSpans.sync("liveness.snapshot", () => targeted ? new Set<string>() : new Set([
     ...hostedTranscriptPaths(registry, sources.probe, ownerRows()),
     ...activeHeadlessTranscriptPaths(flows, registry, sources.probe, Boolean(sources.flows?.forLiveness && canPruneHistoryHeadlessRounds(flows))),
   ]));
+  // A stored reviewer can be visible while transcript description is blocked
+  // on state admission. Give the row the recorded scope and leave its turn
+  // and freshness pending until a prepared read can describe the transcript.
+  const pendingReviewers = new Map<string, LivenessTranscript>();
+  if (!Array.isArray(flowProjection)) {
+    for (const flow of flowProjection.flows) {
+      for (const round of flow.rounds) {
+        const path = round.reviewerPath;
+        if (!path || !hostedPaths.has(path) || headlessRoundProcess(round, sources.probe) === "gone") continue;
+        const conversationId = conversationForPath(path) ?? round.reviewerConversationId ?? null;
+        const project = conversationId ? canonicalConversation(registry, conversationId)?.projectOwnership?.project : undefined;
+        pendingReviewers.set(path, {
+          path, project: project ?? flow.project, engine: flow.engine, title: "Headless reviewer",
+          conversationId, mtimeMs: 0, activity: null, activityReason: null,
+        });
+      }
+    }
+  }
   const indexProjectionMs = phaseClock() - projectionStartedAt;
 
   const identityOf = sources.transcriptIdentity ?? transcriptFileIdentity;
@@ -1314,7 +1344,7 @@ async function livenessSnapshotWithin(
   // Hosted descriptions are independent of catalog membership. Project-scoped
   // evidence waits for scope resolution, then uses the shared hydration budget.
   const hostedEvidence = new Map<string, LivenessTranscriptEvidence | null | typeof ANSWER_SPENT>();
-  const hostedDescriptions = new Map<string, LivenessTranscript>();
+  const hostedDescriptions = new Map(pendingReviewers);
 
   /* Stat known generations together: a resumed writer can precede its host
      registry update, so generation order alone cannot choose it. */
@@ -1343,7 +1373,8 @@ async function livenessSnapshotWithin(
     [...candidatePaths.values()].filter(paths => answer.bounded || paths.size > 1).slice(0, limit),
     () => EVIDENCE_TAIL_BYTES,
     async (paths, readSignal) => {
-      const descriptions = await Promise.all([...paths].map(path => describeWithin(path, sources.describeTranscript, answer).catch(() => null)));
+      const descriptions = await Promise.all([...paths].map(path =>
+        pendingReviewers.get(path) ?? describeWithin(path, sources.describeTranscript, answer).catch(() => null)));
       const describedPaths = new Set(descriptions.flatMap((entry, index) => entry && entry !== ANSWER_SPENT ? [[...paths][index]] : []));
       const currentWriterPaths = new Set<string>();
       for (const path of paths) {
@@ -1361,7 +1392,7 @@ async function livenessSnapshotWithin(
       previousPaths.set(entry.path, [...paths].filter(path => path !== entry.path));
       if (!targeted && [...paths].some(path => hostedPaths.has(path))) hostedPaths.add(entry.path);
       if (!targeted && request.project) return;
-      hostedEvidence.set(entry.path, await readEntry(entry, readSignal));
+      if (!flowsPending) hostedEvidence.set(entry.path, await readEntry(entry, readSignal));
     },
     { concurrency: request.evidenceConcurrency ?? DEFAULT_EVIDENCE_CONCURRENCY,
       maxBytes: request.evidenceByteBudget ?? defaultEvidenceByteBudget(limit),
@@ -1433,7 +1464,9 @@ async function livenessSnapshotWithin(
     };
     let hostedSeen: ReadonlySet<string>;
     if (sources.selectInventory) {
-      const selected = await sources.selectInventory(selectionRequest, { signal });
+      const selected = await sources.selectInventory(selectionRequest, {
+        signal, ...(request.allowPendingHeadlessFlows ? { deadlineMs: answer.deadlineMs } : {}),
+      });
       if (request.project && !prepared) await prepareProjectMatches({ files: selected.entries, projectCatalog: [] });
       entries = selected.entries.map(transcriptFromEntry);
       hostedSeen = selected.hostedSeen ?? new Set(selected.entries.map((entry) => entry.path));
@@ -1553,6 +1586,7 @@ async function livenessSnapshotWithin(
     hydratable,
     (entry) => Math.min(Number.isFinite(entry.sizeBytes) ? entry.sizeBytes as number : EVIDENCE_TAIL_BYTES, EVIDENCE_TAIL_BYTES),
     async (entry, hydrationSignal) => {
+      if (flowsPending) return ANSWER_SPENT;
       const conversationId = conversationForPath(entry.path) ?? entry.conversationId;
       if (unresolvedCurrentWriters.has(conversationId ?? entry.path)) return null;
       if (hostedEvidence.has(entry.path)) return hostedEvidence.get(entry.path)!;
@@ -1733,7 +1767,7 @@ async function livenessSnapshotWithin(
       unreadable,
       projected: hydratable.length - answered,
       evidenceBytes: hydration.bytes,
-      budget: hydration.stopped === "complete" && answered < hydration.hydrated
+      budget: flowsPending ? "projection_pending" : hydration.stopped === "complete" && answered < hydration.hydrated
         ? answer.spent() ? "deadline" : narrowRefs?.some(ref => ref === undefined) ? "projection_pending" : "deadline"
         : hydration.stopped,
     },

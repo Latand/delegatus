@@ -7,6 +7,7 @@ import { restoreReportHints, type StoredReportHint } from "@/lib/issueReports/sc
 import { ISSUE_REPORT_RESPONSE_RULE } from "@/lib/issueReports/approvalForm";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
 import { telegramReactionMessageIdSchema, telegramReactionSchema } from "@/lib/telegram/bot/reactions";
+import { documentSecret } from "@/lib/telegram/bot/documents";
 import { captureProcessIdentity, processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
 import { trackMcpClaim, installMcpLifecycle, logMcpLifecycle, drainMcpClaims } from "../../../bin/mcp-lifecycle.mjs";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
@@ -36,6 +37,7 @@ import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
+import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
@@ -428,16 +430,22 @@ export interface McpToolCallContext {
   curatorResponse?: { assertCurrent?: () => void };
   /** Trusted read projection; never accepted from serialized tool arguments. */
   redactText?: (text: string) => string;
+  /** Resolve the actual history source before reading or clipping its text. */
+  workspaceTranscript?: (path: string) => { project: string; projectText?: LegatusHistoryProjection };
   signal?: AbortSignal;
   deadlineAt?: number;
   /** An earlier attempt of this logical deploy may have reached admission. */
   priorAttemptUncertain?: boolean;
+  /** Server-issued generation for the task transaction's append receipt. */
+  taskAppendGeneration?: string;
   /** Durable MCP receipt proving a prior attempt was accepted. */
   priorAcceptedDeployment?: { deploymentId: string; revision: string };
   /** Numeric transport subphases, supplied by the service, never tool arguments. */
   recordTiming?: (phase: "http", milliseconds: number) => void;
   /** Encoded HTTP-validated prototype identity; the effect endpoint rechecks it. */
   prototypeReceiptScope?: string;
+  /** Call-local media projection from an already authorized exact form read. */
+  refreshPrototypeFormReceipt?: (result: McpToolSuccess) => McpToolSuccess;
   /** #1490: the durable binding this call's dispatch must use. Present only on
       a recoverable mutation's single dispatch; the binding reads its downstream
       idempotency key from here rather than deriving one of its own. */
@@ -552,6 +560,8 @@ export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) 
   /** Fresh admission checks, after authority and existing-receipt lookup,
       before any claim. Mutable names must not conceal a recorded result. */
   prepareAdmission?: (args: McpToolArgs) => void | Promise<void>;
+  /** Identity whose attribution the atomic task append uses. */
+  taskAppendCaller?: () => string;
   /** Who the receipt belongs to, as the Viewer decides it for this call (the
       caller and the target it is allowed to reach). Asked before every receipt
       read, claim or in-process join, and part of the receipt's key, so one
@@ -740,6 +750,9 @@ export class McpToolRefusal extends Error {
   }
 }
 
+/** A task command refusal read from, or committed with, the append receipt. */
+export class McpTaskAppendRefusal extends McpToolRefusal {}
+
 /**
  * A refusal that happened BEFORE the operation was admitted (#1766).
  *
@@ -854,6 +867,8 @@ export interface McpRequestBinding extends McpRequestBindingInput {
   /** Local bindings use only process custody; this grants no caller authority. */
   localDispatch?: true;
   claimGeneration?: string;
+  /** Caller digest on dispatches backed by an atomic task append receipt. */
+  taskAppendCaller?: string;
   /** Original arguments beneath a seat retry's nonce-bound storage digest. */
   seatMessageDigest?: string;
   claimedAt: string;
@@ -1211,6 +1226,8 @@ export function validRequestBinding(value: unknown, toolName?: McpToolName, requ
   if (!isRecord(owner) || typeof owner.pid !== "number" || !nullableString(owner.startIdentity)
     || (owner.bootEpoch !== undefined && !nullableString(owner.bootEpoch))) return false;
   if (value.localDispatch !== undefined && value.localDispatch !== true) return false;
+  if (value.taskAppendCaller !== undefined && (typeof value.taskAppendCaller !== "string" || !/^[0-9a-f]{64}$/.test(value.taskAppendCaller)
+    || value.toolName !== "update_task" || value.localDispatch !== true || !value.claimGeneration)) return false;
   if (value.seatMessageFence !== undefined && (typeof value.seatMessageFence !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value.seatMessageFence)
     || value.toolName !== "send_message_to_orchestrator" || !target.identity?.startsWith("machine:"))) return false;
   if (value.seatMessageDigest !== undefined && (typeof value.seatMessageDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.seatMessageDigest)
@@ -2572,6 +2589,17 @@ function failure(
   return { ok: false, toolName, clientRequestId: requestId, replayed, error, code, retryable, ...(details ? { details } : {}) };
 }
 
+function telegramFileRequestIdRefusal(toolName: string, args: McpToolArgs): McpToolFailure | null {
+  if ((toolName !== "telegram_bot_send_document" && toolName !== "telegram_bot_send_media")
+    || typeof args.clientRequestId !== "string") return null;
+  const canonical = clientRequestId(args);
+  const hit = documentSecret(args.clientRequestId)
+    ?? (canonical && canonical !== args.clientRequestId ? documentSecret(canonical) : null);
+  return hit ? failure(toolName, null, "document_secret",
+    `The request ID contains a detected secret (${hit.secretClass}) at clientRequestId, line ${hit.line}. Remove it before sending.`,
+    false, false, { ...hit, location: "clientRequestId" }) : null;
+}
+
 function receiptConflict(toolName: string, requestId: string): McpToolFailure {
   return failure(toolName, requestId, "idempotency_conflict", "clientRequestId does not match the original call", false, true);
 }
@@ -2993,6 +3021,8 @@ export function createMcpToolService(
         }
         return failure(toolName, clientRequestId(args), "unknown_tool", `Unknown viewer tool: ${toolName}`, false);
       }
+      const typedTool = toolName as McpToolName;
+      const fileSend = typedTool === "telegram_bot_send_document" || typedTool === "telegram_bot_send_media";
       if (args && typeof args === "object" && "nativeCallerProof" in args) {
         const { nativeCallerProof, ...logicalArgs } = args;
         if (nativeCallerProof !== undefined && (typeof nativeCallerProof !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(nativeCallerProof))) {
@@ -3001,7 +3031,6 @@ export function createMcpToolService(
         return runWithNativeCallProof(typeof nativeCallerProof === "string" ? nativeCallerProof : undefined, toolName, logicalArgs,
           () => callTool(toolName, logicalArgs, context));
       }
-      const typedTool = toolName as McpToolName;
       const binding = bindings[typedTool];
       const recoverable = options.recovery?.[typedTool] ?? null;
       const pageCaller = mcpPageCursorCaller();
@@ -3009,7 +3038,9 @@ export function createMcpToolService(
       let effectiveArgs = normalized.args;
       // Receipt pages depend on current project access and retry authority on every call.
       const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
-      const bypassReceipt = RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+      const liveHistory = Boolean(context.workspaceTranscript)
+        && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
+      const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
         || recordedRead
@@ -3041,6 +3072,7 @@ export function createMcpToolService(
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
+        if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can
         // supply the draft bytes to render those locations, including on replay.
         if (typedTool === "issue_report" && effectiveArgs.action === "hints" && result.ok && Array.isArray(result.hintLocations)
@@ -3105,7 +3137,7 @@ export function createMcpToolService(
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
       if (bypassReceipt) {
-        const responseRequestId = recordedRead ? requestId : null;
+        const responseRequestId = recordedRead || liveHistory ? requestId : null;
         if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
         if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
@@ -3763,9 +3795,13 @@ export function createMcpToolService(
           }
         }
         const localStore = retention === "durable" && supportsMcpRecovery(receipts) && !interruptedCallIsRecoverable(typedTool, effectiveArgs) ? receipts : null;
+        const appendCaller = localStore && typedTool === "update_task" && binding.taskAppendCaller
+          && typeof effectiveArgs.appendLine === "string" && effectiveArgs.refine === undefined
+          ? crypto.createHash("sha256").update(binding.taskAppendCaller()).digest("hex") : undefined;
         const localBinding: McpRequestBinding | undefined = localStore ? {
           version: 1, toolName: typedTool, clientRequestId: requestId, localDispatch: true,
           claimGeneration: crypto.randomUUID(),
+          ...(appendCaller ? { taskAppendCaller: appendCaller } : {}),
           caller: { kind: "unidentified", conversationId: null, project: null },
           target: { project: null, identity: null }, downstreamKey: key,
           owner: captureProcessIdentity(process.pid), claimedAt: new Date().toISOString(),
@@ -3844,7 +3880,12 @@ export function createMcpToolService(
           if (claim.record?.digest === argumentDigest && !claim.record.result) return interruptedAnswer();
           return receiptConflict(toolName, requestId);
         }
-        if (claim.kind === "pending" && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
+        // An older worker may already have written an unmarked append. Only
+        // dispatches that promised an atomic task receipt can re-enter safely.
+        const appendBinding = claim.kind === "fresh" ? localBinding
+          : claim.kind === "pending" && claim.record?.stage === "dispatching" ? claim.record.binding : undefined;
+        const appendGeneration = appendCaller && appendBinding?.taskAppendCaller === appendCaller ? appendBinding.claimGeneration : undefined;
+        if (claim.kind === "pending" && !appendGeneration && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
           unfinishedAgeMs = claim.unfinishedAgeMs;
           return interruptedAnswer();
@@ -3878,6 +3919,14 @@ export function createMcpToolService(
         const retryBridgeReport = bridgeTelegram && (bridgeTelegram.state === "pending"
           || bridgeTelegram.state === "failed" && bridgeTelegram.retryable === true
           || isRecord(bridgeTelegram.bookkeeping));
+        const legacyFileConfirmation = claim.kind === "replay" && fileSend
+          && !claim.result.ok && isRecord(claim.result.details) && Object.hasOwn(claim.result.details, "confirmation");
+        if (legacyFileConfirmation) {
+          outcome = "replay";
+          return failure(typedTool, null, "send_uncertain",
+            "This legacy file-send approval receipt is retired. Inspect the destination before starting a new send; this replay will not send the file.",
+            false, true, { outcome: "unknown", nextAction: "inspect-destination" });
+        }
         if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport) {
           const replayStartedAt = performance.now();
           const replayed = { ...claim.result, replayed: true };
@@ -3886,7 +3935,7 @@ export function createMcpToolService(
           return replayed;
         }
         // A settled row asked again holds no claim to mark; completion replaces it.
-        if (localStore && claim.kind !== "replay") {
+        if (localStore && claim.kind === "fresh") {
           let dispatchMarked: boolean;
           try {
             dispatchMarked = await localStore.markDispatching(key, digest);
@@ -3896,9 +3945,17 @@ export function createMcpToolService(
                Release only its owner-bound claim; an unreadable or retained
                row remains uncertain and cannot invite a retry. */
             let released = false;
-            try { released = await localStore.release?.(key, digest, localBinding) ?? false; }
-            catch { /* Confirm below before offering a retry. */ }
-            if (!released && localBinding) pendingLocalReleases.set(key, { digest, binding: localBinding, store: localStore });
+            let canRelease = !appendGeneration;
+            try {
+              // A competing retry can enter the task transaction as soon as an
+              // atomic append's marker commits, even if its await rejected.
+              if (appendGeneration) {
+                const current = await localStore.lookup(key);
+                canRelease = current?.stage === "claimed" && current.binding?.claimGeneration === appendGeneration;
+              }
+              if (canRelease) released = await localStore.release?.(key, digest, localBinding) ?? false;
+            } catch { /* Confirm below before offering a retry. */ }
+            if (canRelease && !released && localBinding) pendingLocalReleases.set(key, { digest, binding: localBinding, store: localStore });
             if (released) {
               return failure(typedTool, requestId, "not_executed",
                 "The local dispatch marker could not be recorded; no binding ran. Retry with the same clientRequestId.",
@@ -3953,7 +4010,7 @@ export function createMcpToolService(
           catch (error) {
             // Only a fresh claim belongs to this invocation. Existing claims
             // may describe work already performed by the original caller.
-            if (claim.kind === "fresh") {
+            if (claim.kind === "fresh" && !appendGeneration) {
               let released = false;
               try { released = await receipts.release?.(key, digest, localBinding) ?? false; }
               catch { /* Retain the pre-dispatch proof for the original caller. */ }
@@ -3966,7 +4023,7 @@ export function createMcpToolService(
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
                 && typeof claim.result.deploymentId === "string" && typeof claim.result.revision === "string"
                 ? { priorAcceptedDeployment: { deploymentId: claim.result.deploymentId, revision: claim.result.revision } } : {}) }
-            : context);
+            : appendGeneration ? { ...context, taskAppendGeneration: appendGeneration } : context);
           unadmitted = typedTool === "deploy_exact_sha" && payload.state === "busy" && payload.outcome === "not-executed";
           settled = {
             ...payload,
@@ -3989,6 +4046,14 @@ export function createMcpToolService(
             : context.signal?.aborted
               ? "cancelled"
               : "failure";
+          if (appendGeneration && !(error instanceof McpTaskAppendRefusal)) {
+            // A timeout or store error can arrive after the task commit.
+            // Leave the dispatch open for the original key to read or finish.
+            if (error instanceof McpToolRefusal) return boardReadFailure(typedTool, effectiveArgs, error);
+            return recoveryAnswer(typedTool, requestId, {
+              outcome: "unknown", evidence: "task-append-receipt", reason: "the task transaction did not return its receipt; retry with the same clientRequestId", ids: {},
+            }, claim.kind === "pending");
+          }
           if (typedTool === "publish_prototype_review" && error instanceof McpPrototypePublicationPendingError) {
             return failure(typedTool, requestId, "publication_in_progress",
               `${error.message}; publication may still be running. Retry with the same clientRequestId to obtain its reviewId`,
@@ -4096,7 +4161,21 @@ export function createMcpToolService(
         curatorApply?.assertCurrent();
         context.boardRead?.assert();
         settled = bindMcpPageCursorResult(typedTool, settled, pageCaller);
-        await measure("completion", () => receipts.complete(key, digest, settled, retention));
+        if (appendGeneration && localStore) {
+          const answer = settled;
+          try {
+            settled = await measure("completion", () => localStore.settle(key, digest, answer, answer.ok ? "settled" : "not-executed", false, appendBinding ?? undefined));
+          } catch {
+            // The task transaction already saved this answer. The next caller
+            // can recover it even if the outer MCP receipt is still pending.
+          }
+          if (claim.kind === "pending" || settled !== answer) {
+            outcome = "replay";
+            settled = { ...settled, replayed: true };
+          }
+        } else {
+          await measure("completion", () => receipts.complete(key, digest, settled, retention));
+        }
         context.boardRead?.assert();
         curatorApply?.assertCurrent();
         try {
@@ -4151,6 +4230,8 @@ export function createMcpToolService(
     } finally { finish(); }
   } });
   return { replayTool: (tool, args, context) => service.replayTool!(tool, args, context), callTool: async function callTool(tool: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
+    const fileRefusal = telegramFileRequestIdRefusal(tool, args);
+    if (fileRefusal) return fileRefusal;
     const board = BOARD_READ_TOOLS.has(tool);
     // Establish native proof and the canonical board before cursor filter matching.
     if (board && "nativeCallerProof" in args) {
@@ -4334,7 +4415,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Read ordinary forms with read_prototype_review using the full reviewId from the wake. Pass the same reviewId with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. For a Delegatus issue-report form, review the exact preview and explicitly select the first option to approve. The operator must have enabled the separate issue-report policy. Leave hinted reports for the operator. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
   dismiss_attention: [
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
-    "Omit target to read exactly this project's Waiting-for-you panel, with each row's clear target and server evidence as hints. project defaults to your seat or maintenance run; the operator names one. Compact by default: 40 rows, 24 KB, nextCursor for more; kinds selects sources before reading; counts describe matching kinds. Reads use a 3.5-second gathering budget within the caller's deadline. partial:true names omissions, and countIsLowerBound means missing sources may add rows. Full evidence is available. Use a fresh clientRequestId for each observation.",
+    "Omit target to read exactly this project's Waiting-for-you panel, with each row's clear target and server evidence as hints. project defaults to your seat or maintenance run; the operator names one. Compact by default: 40 rows, 24 KB, nextCursor for more; kinds selects sources before reading; count is the open forms waiting on the operator and rowCount every matching row. Reads use a 3.5-second gathering budget within the caller's deadline. partial:true names omissions, and countIsLowerBound means missing sources may add rows. Full evidence is available. Use a fresh clientRequestId for each observation.",
     "With target, clear one conversation reason, parked lane, report question or waiting prototype round, including taskless forms and saved answers whose delivery needs attention; task targets include the waiting round. Only the operator's root/gateway session and this project's designated seat may clear. Its maintainer may read and cannot clear; workers and unidentified callers are refused. Update decisions stay answer-only.",
     'Targets: {kind:"conversation",conversationId|path,reasonId}, {kind:"pipeline",pipelineId,laneMovedAt}, {kind:"report",seq}, {kind:"prototype",taskId,reviewId} (taskId:null for a seat form), {kind:"task",taskId}. Optional reason is one line up to 200 characters, retained beside server attribution in the read\'s cleared list. undo:true restores the mark. New reasons and rounds ask again. Dismissal resolves a report question in its log and leaves prototype choices open. pipeline_action dismiss/undismiss is the same lane write.',
     "A worker's ask, question, plan, memory kill or permission request and a parked lane in a project with a seat wait on that seat first and are off the operator's list; your wakes name them. Answer each where it asked (send_message to the conversation, conversation_action answer or permission, pipeline_action resolve-decision or accept-head). Only when the operator alone can decide, ask them in a decision form (publish_prototype_review with questions, in their language), then pass escalate {reviewId} with a conversation target and its reasonId, or a pipeline target: the form's row stands for the wait until they answer, and their answer comes to you to carry back. undo:true withdraws it.",
@@ -4423,15 +4504,16 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_media: [
-    "Post a JPEG or PNG photo or a 2–10 photo album to an allowlisted chat. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home), dot-directories require per-send owner confirmation, and the Delegatus state directory is always refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Refusals: photo_invalid, document_outside_roots, document_forbidden_path.",
-    "A detector refusal offers `details.confirmation` with an expiring Delegatus URL. Owner approval sends the verified files to the specified chat and topic once. Agents cannot approve, and this creates no standing permission. A changed file, destination, expired request or replay is refused. `format` is plain (default) or html for captions. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send. Success returns ordered messageIds, sentBy and refusals. Replay returns the receipt or send_uncertain for an unconfirmed send. Sent images appear in telegram_bot_messages with direction out and kind photo.",
+    "Post a JPEG or PNG photo or a 2–10 photo album to an allowlisted chat. `images` is an array of {path, caption}; each path is absolute on the Viewer host and must resolve, symlinks followed, under the same document roots as telegram_bot_send_document (by default `handoff/` in the Viewer host's home). Hidden paths and the Delegatus state directory are refused. Every file is checked and loaded before Telegram is called; photos are limited to 10 MB and captions to 1024 characters. Captions, requested paths and resolved aliases are screened for credentials before upload; document_secret gives the class and safe field location.",
+    "`format` is plain (default) or html for captions. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send. Success returns ordered messageIds, sentBy and refusals. Replay returns the receipt or send_uncertain for an unconfirmed send. Sent images appear in telegram_bot_messages with direction out and kind photo.",
     telegramPlainFormat,
   ].join(" "),
   telegram_bot_send_document: [
     "Post a file or long report as a Telegram document (sendDocument) to an allowlisted chat.",
-    "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Paths through a dot-directory are refused pending owner confirmation; the Delegatus state directory is always refused.",
-    "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx, non-empty, at most 20 MB. Text and Office files are scanned for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with the class in details.secretClass. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
-    "A flagged file can return `details.confirmation` with an expiring Delegatus URL. The paired owner signs in there to approve the send. For a content-secret warning, approval also allows this sender to resend the exact file to the same destination with the same options after the link expires. Path-only approval permits a single send. Secret-bearing metadata is refused without a confirmation link. Show the owner the link and detector reasons. Agents cannot approve, and ordinary retries still run all detectors. The confirmation expires after ten minutes and becomes unavailable after Viewer restart. `document.filename` is the shown name (default the file's own name) and must keep the file's type class (for example, a .md may be shown as .txt). Office filenames keep their extension. `document.caption` accepts up to 1024 characters, as plain text or HTML according to `format`. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send: a completed send replays its receipt, an unconfirmed one answers send_uncertain instead of sending twice. Success includes sentBy; per-bot refusals and selection follow telegram_bot_send. The post appears in telegram_bot_messages with kind document and its filename.",
+    "The file is sent directly after the server checks it; an owner confirmation is never requested. Office formulas and computed content do not require approval.",
+    "`document.path` is absolute on the Viewer host and must resolve, symlinks followed, under a document root the operator set in the Telegram panel (by default `handoff/` in the Viewer host's home), so write reports there first. Hidden paths and the Delegatus state directory are refused.",
+    "Types are .md .markdown .txt .log .json .csv .pdf .png .jpg .jpeg .html .xlsx .docx .pptx, non-empty, at most 20 MB. Text and Office files, captions, paths and send metadata are screened for private keys, tokens and credentials (including `password: word` assignments). A match returns document_secret with its class, line and safe field or Office package-member location. Remove the credential before sending. Excel formulas, calculated text, conditional formatting, defined names, number formats and recalculation settings are supported. Office inspection includes expanded ZIP members, decoded XML and embedded Office packages up to two levels deep, with a 20 MB total expanded limit and at most 4096 entries across all levels. An Office package that cannot be fully inspected, including one that embeds an OLE object or nests packages deeper, returns document_invalid. Other refusals include document_outside_roots, document_forbidden_path, document_type and document_too_large.",
+    "`document.filename` is the shown name (default the file's own name) and must keep the file's type class (for example, a .md may be shown as .txt). Office filenames keep their extension. `document.caption` accepts up to 1024 characters, as plain text or HTML according to `format`. `replyToMessageId`, `topicId`, `silent`, chat links, attribution and clientRequestId work like telegram_bot_send: a completed send replays its receipt, an unconfirmed one answers send_uncertain instead of sending twice. Success includes sentBy; per-bot refusals and selection follow telegram_bot_send. The post appears in telegram_bot_messages with kind document and its filename.",
     telegramPlainFormat,
   ].join(" "),
   relay_answer: relayAnswerDescription,
@@ -4950,7 +5032,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
     link: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
       .describe("attach-link and detach-link (#2059): a PR or issue as \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, or a list. A bare number means the pipeline's delivery repository. Attach what discovery cannot see: the pipeline's lane and delivery branches, its delivery.pr and the PR its stages reported are found without it. Allowed in every state; detach removes only links attached by hand. The answer carries workLinks, the resolved links."),
-    part: z.boolean().optional().describe("attach-link only: true marks partial issue delivery; false clears it. Omission preserves the marker."),
+    part: z.boolean().optional().describe("attach-link only. True marks partial issue delivery. False authorizes closure when the lane lands. Omission preserves the stored intent."),
     kind: z.enum(["pr", "issue"]).optional().describe("attach-link only: whether link names a pull request or an issue, when the number alone leaves it open."),
     taskId: z.string().min(1).optional().describe("link-task and unlink-task: the board task. unlink-task also clears finishes for it."),
     finishes: z.boolean().optional().describe("link-task only (#2187): whether this pipeline finishes the task. An upsert: on a task already linked it only sets or clears the flag; absent leaves it as it is. A marked lane's task moves to Done when the lane completes (merge setting off) or its PR merges (on), once no other started pipeline on the task is open."),
@@ -5134,12 +5216,12 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     project: z.string().optional().describe("Project key, display name or repository folder, case-insensitive. Omission uses the designated seat or workspace project; unrestricted readers retain all projects."),
     state: z.unknown().optional()
       .describe("A pipeline state or array of states; open includes every state except completed and closed. Unknown values are ignored."),
-    includeClosed: z.boolean().optional(),
+    includeClosed: z.boolean().optional().describe("Include closed and hidden records. Defaults to true for explicit ids and false for general lists."),
     limit: boundedNumericInput("list_pipelines", "limit"),
     compact: z.boolean().optional()
       .describe("Compact by default; false restores the previous board-card projection. Each row is id, task (first line), state, cursor, stateDetail and per stage {id, latestAttempt: {n, state, verdict}}."),
     cursor: z.unknown().optional().describe("Pass nextCursor unchanged with the same filters and a fresh clientRequestId. Invalid cursors restart with cursorReset:true."),
-    ids: z.unknown().optional().describe("Only these durable ids (array or comma-separated string). Unknown ids match no records."),
+    ids: z.unknown().optional().describe("Only these durable ids (array or comma-separated string), including archived records. Unknown ids match no records."),
     query: z.string().optional().describe("Case-insensitive text query, or whole PR reference (2800, #2800, PR 2800, pull request 2800). PR references match stored links and linked pipelines on tasks. A designated seat reads only its own project; omission uses its designation."),
     updatedSince: z.unknown().optional().describe("Inclusive ISO timestamp. Invalid timestamps are ignored. Tasks use updatedAt; pipelines use createdAt."),
   }).passthrough(),
@@ -5413,8 +5495,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   seat_tick_settings: z.object({
     pipelineStageRuntime: z.enum(["local", "codex-cloud"]).nullable().optional().describe("Default runtime for new eligible Codex stages. Send null to read, local or codex-cloud to set, separately from tick changes. Only the operator or this project's designated seat may read or set it. Existing pipelines keep their runtime."),
-    turbo: z.object({ enabled: z.boolean().optional(), hours: z.number().nullable().optional(), credits: z.boolean().optional(), creditAccounts: z.array(z.string()).optional(), why: z.string().max(500).nullable().optional() }).optional()
-      .describe("Turbo: this project's live Codex conversations run their account's fastest tier. Operator enables/extends (1, 2, 4 or 8 hours, default 2; null until off). The seat may only shorten, turn off or withdraw credits (credits:false), with why. credits:true (paid-credit approval) is operator-only, from the panel."),
+    turbo: z.object({ enabled: z.boolean().optional(), hours: z.union([z.number(), z.literal("episode")]).nullable().optional(), credits: z.boolean().optional(), creditAccounts: z.array(z.string()).optional(), why: z.string().max(500).nullable().optional() }).optional()
+      .describe("Turbo: this project's live Codex conversations run their account's fastest tier. Operator enables/extends (1, 2, 4 or 8 hours, null until off, or 'episode' for active full autonomy). Omit hours on enable to follow an active episode or use 2 hours standalone. The seat may only shorten, turn off or withdraw credits (credits:false), with why. credits:true (paid-credit approval) is operator-only, from the panel."),
     autonomy: z.object({ enabled: z.boolean().optional(), hours: z.number().nullable().optional(), why: z.string().max(500).nullable().optional(), proactive: z.object({ enabled: z.boolean() }).strict().optional() }).optional()
       .describe("Full autonomy: operator enables/extends, default 8 hours, null unlimited. The seat may only shorten or turn off, with why. Other agents are refused. Wakes must be on. proactive.enabled is an episode-local, operator-enabled permission, off for old/imported and new episodes; the seat may turn it off with why. This flag alone does not start discovery or tasks."),
     autonomyDecision: z.object({ startedAt: z.string(), id: z.string().min(1).max(2000), decision: z.string().min(1).max(2000), why: z.string().min(1).max(2000), undo: z.string().min(1).max(2000), taskId: z.string().optional(), review: z.object({ reviewId: z.string(), chosen: z.array(z.number()), comment: z.string(), skip: z.literal(true).optional(), reject: z.literal(true).optional(), answers: z.array(z.object({ questionId: z.string(), options: z.array(z.number()), other: z.boolean().optional(), customText: z.string().optional(), skipped: z.literal(true).optional() })).optional() }).optional() }).optional()
@@ -5726,6 +5808,10 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
       description: TOOL_DESCRIPTIONS[toolName] + (MCP_PAGE_CURSOR_TOOLS.has(toolName) ? ` ${MCP_PAGE_CURSOR_DESCRIPTION}` : ""),
       inputSchema: shortenSchemaDescriptions(TOOL_TRANSPORT_SCHEMAS[toolName]).meta(TOOL_TRANSPORT_SCHEMAS[toolName].meta() ?? {}),
     }, async (args, extra) => {
+      // The stdio adapter can refuse before it forwards a call to the Viewer.
+      // Screen the key before either transport can track or echo it.
+      const fileRefusal = telegramFileRequestIdRefusal(toolName, args as McpToolArgs);
+      if (fileRefusal) return response(fileRefusal);
       if (taskMutation || toolName === "voice_tools") {
         const parsed = schema.safeParse(args);
         if (!parsed.success) {

@@ -227,6 +227,7 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.
@@ -499,12 +500,17 @@ export const offersHandoff = (request: ExternalRelayRequest) =>
 export type RelayMention = { author_key: string; offset: number; length: number };
 export type RelayUrlButton = { text: string; url: string };
 export type RelayAttachment = { attachment_id: string; kind: RelayMediaKind; caption?: string };
+export type RelayServiceStatus = {
+  code: "handoff_no_receipt" | "handoff_uncertain" | "no_answer" | "missing_outcome";
+  language: "en" | "uk" | null;
+};
 export type ExternalRelayAnswer = {
   format?: "plain" | "rich_markdown";
   buttons?: RelayUrlButton[][];
   choice_buttons?: z.infer<typeof relayChoiceButtonsSchema>;
   mentions?: RelayMention[];
   attachments?: RelayAttachment[];
+  service?: RelayServiceStatus;
   action: "reply" | "ignore";
   text: string;
   reply_to: string | null;

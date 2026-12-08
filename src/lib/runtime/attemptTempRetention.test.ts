@@ -2234,6 +2234,31 @@ for (const source of ["manifest", "active", "history"] as const) {
   });
 }
 
+test("manifest recovered quarantine honors the ledger permission retry time while another due root retires", async () => {
+  const f = await lostTrashFixture("manifest");
+  const retryAt = NOW + EXPIRED_HOLD_RETRY_MS;
+  const other = path.join(path.dirname(f.directory), "llv-stage-due-after-eacces");
+  try {
+    fs.renameSync(f.trash, f.directory);
+    f.store.register({ directory: f.directory, pipelineId: f.pipeline.id, launchId: "retention-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.defer(f.directory, retryAt);
+    f.store.queueTrashIntent(f.directory, f.identity);
+    fs.renameSync(f.directory, f.trash);
+    fs.mkdirSync(other); fs.writeFileSync(path.join(other, "payload"), "due root");
+    f.store.register({ directory: other, pipelineId: f.pipeline.id, launchId: "other-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.release(other); f.store.retainRoot(other, NOW - 1);
+
+    const report = await f.tick({ scheduledOnly: true });
+    expect(report).toMatchObject({ removed: 1 });
+    expect(report.outcomes).toContainEqual(expect.objectContaining({ directory: other, disposition: "removed" }));
+    expect(report.checked).toBe(1);
+    expect(f.store.owner(f.directory)?.checkedAt).toBe(retryAt);
+    expect(fs.readFileSync(path.join(f.trash, "capture.png"), "utf8")).toBe("retained payload");
+  } finally { f.close(); }
+});
+
 test.each(["nonmatching", "absent"] as const)("lost trash watches a %s manifest through the synchronous dispatch fence", async kind => {
   const f = await lostTrashFixture("manifest");
   try {
@@ -2608,6 +2633,24 @@ test("lost trash accepts agreeing manifest and recorded-check bindings", async (
     expect(report).toMatchObject({ removed: 1, errors: 0 });
     expect(fs.existsSync(f.journal)).toBeFalse(); expect(fs.existsSync(f.trash)).toBeFalse();
   } finally { f.close(); }
+});
+
+test("checkout progress above the old per-checkout cap reloads after a store restart", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "checkout-progress-chunks-")); roots.push(root);
+  const filename = path.join(root, "owners.sqlite"), repository = path.join(root, "checkout");
+  const reads = new Map<string, { version: { path: string; identity: string; mtimeMs: number; ctimeMs: number };
+    birthtimeMs: number; children: string[]; links: string[] }>();
+  for (let index = 0; index < 18_000; index++) {
+    const directory = path.join(repository, `${String(index).padStart(5, "0")}-${"p".repeat(1_800)}`);
+    reads.set(directory, { version: { path: directory, identity: "1:1", mtimeMs: 1, ctimeMs: 1 }, birthtimeMs: 1, children: [], links: [] });
+  }
+  let store = new AttemptTempStore(filename);
+  try {
+    expect(Buffer.byteLength(JSON.stringify([...reads]))).toBeGreaterThan(32 * 1024 ** 2);
+    store.saveCheckoutLinks(repository, NOW, reads);
+    store.close(); store = new AttemptTempStore(filename);
+    expect(store.loadCheckoutLinks(repository, NOW).size).toBe(reads.size);
+  } finally { store.close(); }
 });
 
 

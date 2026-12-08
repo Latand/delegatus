@@ -41,15 +41,15 @@ export class GreenReader {
   private readonly required = new Map<string, { at: number; checks: RequiredCheck[] }>();
   constructor(private readonly ports: GreenPorts = defaultPorts) {}
 
-  async readArtifact(remote: string, target: string, checkout: string): Promise<GreenVerdict> {
+  async readArtifact(remote: string, target: string, checkout: string, options?: { required?: boolean }): Promise<GreenVerdict> {
     if (!/^[a-f0-9]{40}$/.test(target)) return { state: "unknown", detail: "artifact revision is not an exact commit" };
     try {
       const contains = this.ports.containsArtifactWorkflow ?? defaultPorts.containsArtifactWorkflow!;
       const repository = await expectedCandidateArtifactRepository(remote, () => contains(checkout, target));
-      if (!repository) return { state: "green" };
+      if (!repository) return options?.required ? { state: "red", detail: "This revision has no supported artifact workflow" } : { state: "green" };
       const verdict = await readCandidateArtifactEvidence(repository, {
         revision: target, tree: await this.ports.treeOf(checkout, target),
-      }, this.ports.fetch, { pendingLookup: false });
+      }, this.ports.fetch, { pendingLookup: options?.required === true });
       return verdict.state === "pass" ? { state: "green" } : {
         state: verdict.state === "refused" ? "red" : verdict.state === "unavailable" ? "unknown" : "pending",
         detail: verdict.detail, ...(verdict.retryAfter ? { nextAt: verdict.retryAfter } : {}),
@@ -62,9 +62,14 @@ export class GreenReader {
   private async page(url: string): Promise<{ body: unknown; next: string | null }> {
     const response = await this.ports.fetch(url, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!response.ok) {
-      const reset = response.headers.get("x-ratelimit-reset");
-      const nextAt = reset && /^\d+$/.test(reset) ? new Date(Number(reset) * 1000).toISOString() : "";
-      throw new GitHubReadError(`GitHub HTTP ${response.status}${nextAt ? `; retry after ${nextAt}` : ""}`, nextAt || undefined);
+      const reset = Number(response.headers.get("x-ratelimit-reset"));
+      const retryAfter = response.headers.get("retry-after");
+      const rateLimited = response.status === 429 || response.status === 403
+        && (response.headers.get("x-ratelimit-remaining") === "0" || retryAfter !== null);
+      const nextAt = rateLimited && retryAfter && /^\d{1,6}$/.test(retryAfter)
+        ? new Date(this.ports.now() + Number(retryAfter) * 1_000).toISOString()
+        : reset > 0 && reset < 8.64e12 ? new Date(reset * 1_000).toISOString() : undefined;
+      throw new GitHubReadError(`GitHub HTTP ${response.status}${nextAt ? `; retry after ${nextAt}` : ""}`, nextAt);
     }
     const match = /<([^>]+)>;\s*rel="next"/.exec(response.headers.get("link") ?? "");
     return { body: await response.json(), next: match?.[1] ?? null };
@@ -121,42 +126,48 @@ export class GreenReader {
     return checks;
   }
   async read(remote: string, branch: string, target: string, checkout: string, firstReadAt?: string, fresh = false,
-    policy: "automatic" | "manual-update" | "exact-deploy" = "automatic"): Promise<GreenVerdict> {
+    policy: "automatic" | "manual-update" | "exact-deploy" | "managed-update" = "automatic"): Promise<GreenVerdict> {
     const repository = githubRepositoryOfRemote(remote);
     if (!repository) return { state: "unavailable" };
     const exactDeploy = policy === "exact-deploy";
-    const manualUpdate = policy === "manual-update";
+    const managedUpdate = policy === "managed-update";
+    const manualUpdate = policy === "manual-update" || managedUpdate;
     const requiredPolicy = exactDeploy || manualUpdate;
     const cacheKey = requiredPolicy ? `${target}:${policy}` : target;
     const cached = this.final.get(cacheKey);
     if (cached && !fresh) return cached;
+    if (cached && managedUpdate) this.final.delete(cacheKey);
     const finish = (verdict: GreenVerdict) => {
       // A failed run can be rerun. The next deployment must read its result,
       // including when this fresh failure replaced a previously cached green.
-      if (verdict.state === "red") this.final.delete(cacheKey);
+      if (verdict.state === "red" || (managedUpdate && verdict.state !== "green")) this.final.delete(cacheKey);
       else if (!["pending", "unknown"].includes(verdict.state)) {
         this.final.set(cacheKey, verdict);
-        if (this.final.size > 8) this.final.delete(this.final.keys().next().value!);
+        if (this.final.size > 32) this.final.delete(this.final.keys().next().value!);
       }
       return verdict;
     };
     try {
       const api = `https://api.github.com/repos/${repository}`;
-      const pulls = await this.list(`${api}/commits/${target}/pulls?per_page=100`);
-      const pull = pulls.find((item) => {
-        const value = item as { merged_at?: string | null; merge_commit_sha?: string; base?: { ref?: string } };
-        return value.merged_at && value.merge_commit_sha === target && value.base?.ref === branch;
-      }) as { head?: { sha?: string } } | undefined;
-      const head = pull?.head?.sha;
-      if (!head || !/^[a-f0-9]{40}$/.test(head)) return finish({ state: "no-pull-request" });
-      const commit = (await this.page(`${api}/commits/${head}`)).body as { commit?: { tree?: { sha?: string } } };
-      const headTree = commit?.commit?.tree?.sha;
-      if (!headTree) throw new Error("GitHub returned no head tree");
-      const exactTarget = headTree !== await this.ports.treeOf(checkout, target);
-      // Delegatus runs its runtime gate on main as well as PRs. Only that
-      // app-bound required gate can certify a different, post-merge tree.
-      if (exactTarget && !["latand/delegatus", "latand/live-log-viewer-next"].includes(repository.toLowerCase())) return { state: "untested-tree" };
-      const evidence = exactDeploy || exactTarget ? target : head;
+      let evidence = target;
+      let exactTarget = false;
+      if (!managedUpdate) {
+        const pulls = await this.list(`${api}/commits/${target}/pulls?per_page=100`);
+        const pull = pulls.find((item) => {
+          const value = item as { merged_at?: string | null; merge_commit_sha?: string; base?: { ref?: string } };
+          return value.merged_at && value.merge_commit_sha === target && value.base?.ref === branch;
+        }) as { head?: { sha?: string } } | undefined;
+        const head = pull?.head?.sha;
+        if (!head || !/^[a-f0-9]{40}$/.test(head)) return finish({ state: "no-pull-request" });
+        const commit = (await this.page(`${api}/commits/${head}`)).body as { commit?: { tree?: { sha?: string } } };
+        const headTree = commit?.commit?.tree?.sha;
+        if (!headTree) throw new Error("GitHub returned no head tree");
+        exactTarget = headTree !== await this.ports.treeOf(checkout, target);
+        // Delegatus runs its runtime gate on main as well as PRs. Only that
+        // app-bound required gate can certify a different, post-merge tree.
+        if (exactTarget && !["latand/delegatus", "latand/live-log-viewer-next"].includes(repository.toLowerCase())) return { state: "untested-tree" };
+        evidence = exactDeploy || exactTarget ? target : head;
+      }
       const [runs, statuses, required] = await Promise.all([
         this.checkRuns(`${api}/commits/${evidence}/check-runs?per_page=100`),
         this.list(`${api}/commits/${evidence}/statuses?per_page=100`),
@@ -264,7 +275,8 @@ export class GreenReader {
       if (this.ports.now() - first >= WAIT_MS) return finish({ state: "checks-timeout", detail: missing?.name, checks: notGreen });
       return { state: "pending", done, total, detail: missing?.name, checks: notGreen, firstReadAt: new Date(first).toISOString() };
     } catch (error) {
-      return { state: "unknown", detail: error instanceof Error ? error.message : String(error), ...(error instanceof GitHubReadError && error.nextAt ? { nextAt: error.nextAt } : {}) };
+      return { state: "unknown", detail: error instanceof Error ? error.message : String(error),
+        ...(error instanceof GitHubReadError && error.nextAt ? { nextAt: error.nextAt } : {}) };
     }
   }
 }

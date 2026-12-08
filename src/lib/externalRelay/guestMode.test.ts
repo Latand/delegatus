@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { accountManager } from "@/lib/accounts/manager";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, type ExternalRelayRequest } from "./protocol";
+import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETAIL, offersHandoff, RELAY_SERVICE_STATUS, type ExternalRelayAnswer, type ExternalRelayRequest, type RelayServiceStatus } from "./protocol";
 import { relayClaimBody } from "./poller";
 import { relayCall } from "./client";
 import { effectiveRequester, ownerTierFor, ownerHandoffFor, elevatedRequesterFor } from "./profile";
@@ -19,8 +20,9 @@ import { validateMediaInput } from "./mediaInputValidation";
 import { prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { newTargetSettings, updateRelayStore, readRunLedger, type PairedRelay } from "./store";
 import { readAnswerRecord } from "./answers";
-import { ownerIntentFixture, startTestRelay } from "./testRelay";
+import { ownerAnswerFixture, ownerIntentFixture, startTestRelay } from "./testRelay";
 import { readConversations } from "./conversations";
+import { markGuestOwnerHandoffAttempt, recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { CloudFailure } from "./cloud";
 import { richRequest } from "./rich.fixture";
 import { ownerRunRoot } from "./runDirectory";
@@ -75,6 +77,102 @@ function paired(origin: string, ownerTier = true): PairedRelay {
     targets: [{ ...newTargetSettings({ target_id: guest().target_id, name: "Fixture", answered_by: "install", fallback: "service" }),
       engine: "claude", model: "fixture", ownerTier, memberLimitPerHour: null }] };
 }
+
+const missingOutcome = "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
+const missingReceipt = "The handoff attempt ended without a receipt from Delegatus.";
+// A missing-outcome notice reaches only the owner's private chat. Elsewhere it
+// is withheld: a group gets a silent ignore, a guest claim carries no answer.
+const serviceCases: { id: string; guest: boolean; locale: string; code?: RelayServiceStatus["code"]; text: string;
+  attempted?: boolean; uncertain?: boolean; silent?: boolean; failed?: boolean; private?: boolean; withheld?: "ignore" | "no_answer" }[] = [
+  { id: "missing_receipt", guest: true, locale: "uk", attempted: true, code: "handoff_no_receipt", text: "Спроба передачі завершилася без квитанції від Delegatus." },
+  { id: "detected_fallback", guest: true, locale: "detected", attempted: true, code: "handoff_no_receipt", text: missingReceipt },
+  { id: "uncertain", guest: true, locale: "missing", attempted: true, uncertain: true, code: "handoff_uncertain", text: "Delivery to the project seat could not be confirmed." },
+  { id: "guest_silent", guest: true, locale: "missing", silent: true, withheld: "no_answer", text: "" },
+  { id: "owner_uncertain", guest: false, locale: "uk", uncertain: true, silent: true, code: "handoff_uncertain",
+    text: "Не вдалося підтвердити доставку запиту оркестратору." },
+  { id: "missing_outcome", guest: false, private: true, locale: "unsupported", silent: true, code: "missing_outcome", text: missingOutcome },
+  { id: "group_missing_outcome", guest: false, locale: "uk", silent: true, withheld: "ignore", text: "" },
+  { id: "failed_run", guest: false, locale: "uk", failed: true, code: "no_answer", text: "Не вдалося завершити запит. Спробуйте ще раз." },
+  { id: "failed_run_after_uncertain_handoff", guest: false, locale: "uk", failed: true, uncertain: true, code: "handoff_uncertain",
+    text: "Не вдалося підтвердити доставку запиту оркестратору." },
+  { id: "clarification", guest: true, locale: "uk", text: "Which project should receive this request?" },
+  { id: "same_text", guest: false, locale: "uk", text: "Спроба передачі завершилася без квитанції від Delegatus." },
+  { id: "legacy_claim", guest: true, locale: "uk", attempted: true, text: missingReceipt },
+  { id: "legacy_descriptor", guest: true, locale: "uk", attempted: true, text: missingReceipt },
+  { id: "forged_marker", guest: true, locale: "uk", text: missingReceipt },
+];
+
+for (const scenario of serviceCases) test(`owner service status on ${scenario.id}`, async () => {
+  const request = guest();
+  request.request_id = `service_${scenario.id}`;
+  request.input.request_text = "Please send this to Delegatus";
+  request.input.conversation.find(message => message.id === request.input.respond_to)!.text = "Please send this to Delegatus";
+  if (!scenario.guest) delete request.delivery;
+  if (scenario.private) request.chat = { ...request.chat!, type: "private" };
+  if (scenario.id !== "legacy_claim") request.features = [...request.features ?? [], RELAY_SERVICE_STATUS];
+  if (scenario.id === "forged_marker") setGuestRequester(request, false);
+  const at = "2026-10-06T12:00:01.000Z";
+  if (scenario.locale === "uk") expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, at)?.locale?.value).toBe("uk");
+  if (scenario.locale === "detected") {
+    expect(updateOperatorSettings({ locale: "en", source: "detected" }, at)?.locale).toMatchObject({ value: "en", source: "detected" });
+  }
+  if (scenario.locale === "unsupported") {
+    fs.mkdirSync(process.env.LLV_STATE_DIR!, { recursive: true });
+    fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "operator-settings.json"),
+      JSON.stringify({ schemaVersion: 1, locale: { value: "fr", source: "chosen", changedAt: at } }));
+  }
+  const sent: unknown[] = [];
+  const retainedFailures: (ExternalRelayAnswer | undefined)[] = [];
+  const server = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) {
+      sent.push(body);
+      if (scenario.failed) retainedFailures.push(readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn?.failureReply?.answer);
+    }
+    return { body: { status: "ok" } };
+  });
+  const relay = paired(server.origin);
+  if (scenario.id !== "legacy_descriptor") relay.features!.push(RELAY_SERVICE_STATUS);
+  updateRelayStore(state => ({ ...state, relays: [relay] }));
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse(at));
+  const conversationId = `conversation_service_${scenario.id}`;
+  const replyTo = scenario.guest ? null : request.input.respond_to;
+  const service: RelayServiceStatus | undefined = scenario.code ? { code: scenario.code, language: scenario.locale === "uk" ? "uk" : null } : undefined;
+  const answer: ExternalRelayAnswer = scenario.withheld === "ignore" ? { action: "ignore", text: "", reply_to: null }
+    : { action: "reply", text: scenario.text, reply_to: replyTo, ...(service ? { service } : {}) };
+  const info = spyOn(console, "info");
+  try {
+    const features = relayClaimBody(relay).features;
+    expect(features.includes(RELAY_SERVICE_STATUS)).toBe(scenario.id !== "legacy_descriptor");
+    const completion = await runClaimedRequest(relay, request, undefined, {
+      ...(scenario.id === "forged_marker" ? { command: ownerAnswerFixture(root, { ...answer, service: { code: "handoff_no_receipt", language: "uk" } }) } : {}),
+      ownerPorts: {
+        launch: async () => {
+          expect(scenario.id).not.toBe("forged_marker");
+          if (scenario.id === "missing_receipt") updateOperatorSettings({ locale: "en", source: "chosen" }, at);
+          return { status: 202, body: { conversationId } };
+        },
+        observe: async () => {
+          if (scenario.attempted) expect(await markGuestOwnerHandoffAttempt(conversationId)).toBe(true);
+          if (scenario.uncertain) expect(await recordOwnerRelayHandoffOutcome(conversationId,
+            { status: "uncertain", project: null, code: null })).toBe(true);
+          if (scenario.failed) return { state: "failed", failure: { kind: "host-died", detail: "Fixture observation failed" } };
+          return { state: "ended", finalText: scenario.silent ? null : relayReply(scenario.text) };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+    });
+    expect(completion).toMatchObject(scenario.withheld === "no_answer" ? { outcome: "failed", reason: "invalid_answer" } : { outcome: "answered", answer });
+    expect(sent).toEqual([completion]);
+    if (!scenario.private) expect(JSON.stringify(sent)).not.toContain(missingOutcome);
+    if (scenario.failed) expect(retainedFailures).toEqual([answer]);
+    const restored = readAnswerRecord(relay.id, request.target_id, request.request_id);
+    expect(restored?.answer ?? null).toEqual(scenario.withheld === "no_answer" ? null : answer);
+    if (!service && completion?.outcome === "answered") expect(completion.answer).not.toHaveProperty("service");
+    const journal = info.mock.calls.flatMap(call => typeof call[1] === "string" && call[1].includes("relay_owner_notice_withheld") ? [JSON.parse(call[1])] : []);
+    expect(journal).toEqual(scenario.withheld ? [{ event: "relay_owner_notice_withheld", requestId: request.request_id,
+      code: "missing_outcome", chatType: null, guest: scenario.guest }] : []);
+  } finally { info.mockRestore(); clock.mockRestore(); await server.close(); }
+}, 10_000);
 
 test("service guest bytes preserve delivery and use the restricted authority selector", () => {
   expect(source.length).toBe(4721);
