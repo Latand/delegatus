@@ -15,6 +15,7 @@ import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipa
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -60,6 +61,10 @@ export async function workspaceConversationResolver(options?: { skipColdKeyIniti
     import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
   ]);
   return identity => {
+    if (openCodeSessionId(identity)) {
+      const entry = conversationCatalogEntry(identity);
+      return entry?.engine === "opencode" ? entry.project : null;
+    }
     const registry = agentRegistry();
     if (identity.startsWith("spawn:")) {
       const receipt = registry.spawnReceipt(identity.slice(6));
