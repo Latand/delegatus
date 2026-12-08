@@ -123,7 +123,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
       return (...args: Parameters<typeof reader>) => { persist(); return reader(...args); };
     },
     handoffQueue: () => ({ rows: () => [] }),
-    sessionKeyId: () => `${engine}:session-fixture`, resolveConversationAlias: (_snapshot: unknown, id: string) => id,
+    resolveConversationAlias: (_snapshot: unknown, id: string) => id,
     readOrchestratorSeatRetirementEvidenceOrNull: () => ({ seats: {}, pending: {}, revocations: [] }),
     canonicalOrchestratorProject: (id: string) => id,
     branchSharesRootHost: () => false, BRANCH_SHARED_HOST_ERROR: "shared host",
