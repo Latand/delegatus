@@ -46,7 +46,7 @@ import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
 import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
-import { LegatusNeedsSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
+import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
 import { requestNewAgent } from "./legatus/newAgentRequest";
@@ -1452,8 +1452,9 @@ function ViewerApp() {
     if (!needsOnlyAvailable) setNeedsOnly(false);
   }, [needsOnlyAvailable]);
   /* An agent's request_attention on the phone (docs/design/needs-attention.md
-     §6): a dot on the ⚠ badge and a row in its sheet, never a move. Each row
-     names where it points, in the words the board uses for it. */
+     §6): the bar's notices button with a dot and a row in its own sheet, never
+     a move and never «Needs you». Each row names where it points, in the words
+     the board uses for it. */
   const phoneNotices = usePhoneNotices();
   const noticeRows = useMemo<MobileNoticeRow[]>(() => phoneNotices.notices.map((notice) => {
     const target = notice.target;
@@ -1698,20 +1699,28 @@ function ViewerApp() {
     }
     if (name === "attention") {
       /* The ⚠ opens the Legatus column as a sheet (docs/design/legatus/build-plan.md,
-         slice 4): every project's forms in one list, with the agents' notices on top. */
+         slice 4): every project's forms in one list, and nothing else. */
       return (
         <LegatusNeedsSheet
           legatusProject={legatus.read?.project ?? null}
           count={waitingCount}
           projectDisplayNames={projectDisplayNames}
+          onClose={close}
+          filterActive={needsOnly}
+          onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
+        />
+      );
+    }
+    if (name === "notices") {
+      /* The agents' notices: their own sheet, never «Needs you». */
+      return (
+        <MobileNoticesSheet
           now={clock}
           onClose={close}
           notices={noticeRows}
           onOpenNotice={openNotice}
           onClearNotice={clearNotice}
           onNoticesSeen={markNoticesSeen}
-          filterActive={needsOnly}
-          onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
         />
       );
     }
@@ -1727,9 +1736,9 @@ function ViewerApp() {
   ) : null, [isMobile, toastFile, project, openOverOverview, openFile]);
   const filterActive = needsOnly && needsOnlyAvailable;
   const mobileShell = useMemo<MobileShellHost | null>(() => isMobile ? {
-    attentionCount: waitingCount, noticeDot: phoneNotices.unseen, filterActive, arrival: mobileArrival, workspaceEyebrow,
+    attentionCount: waitingCount, noticeDot: phoneNotices.unseen, noticeCount: phoneNotices.notices.length, filterActive, arrival: mobileArrival, workspaceEyebrow,
     renderSheet: renderViewerSheet,
-  } : null, [isMobile, waitingCount, phoneNotices.unseen, filterActive, mobileArrival, workspaceEyebrow]);
+  } : null, [isMobile, waitingCount, phoneNotices.unseen, phoneNotices.notices.length, filterActive, mobileArrival, workspaceEyebrow]);
 
   const shell = (
     <div className="flex h-full">

@@ -5,7 +5,7 @@ import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react"
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
+import { AnsweredForYou, DecisionList, DecisionTabs, SavedAnswers, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
@@ -80,9 +80,12 @@ export function LegatusColumn({ project, tab, onTab, focus, count, touch = false
         ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} />
         : tab === "answered"
           ? <AnsweredForYou touch={touch} />
-          : project
-            ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
-            : <ReportsNone touch={touch} />}
+          : <>
+            <SavedAnswers project={ALL_DECISIONS} touch={touch} />
+            {project
+              ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
+              : <ReportsNone touch={touch} />}
+          </>}
     </div>
   );
 }

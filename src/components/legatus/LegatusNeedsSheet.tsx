@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { ChevronRight, X } from "@/components/icons";
 import type { DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider } from "@/components/decisions/decisionOrigin";
-import { MobileSheet, MobileSheetSection } from "@/components/mobile/MobileSheet";
+import { MobileSheet } from "@/components/mobile/MobileSheet";
 import { BAR_PRESSED } from "@/components/ProjectBar";
 import { fmtAgeSeconds } from "@/components/utils";
 import type { AttentionNotice } from "@/lib/attention/types";
@@ -17,9 +17,10 @@ import { LegatusColumn, useLegatusOrigin } from "./LegatusScreen";
 /*
  * The phone's ⚠ (docs/design/legatus/build-plan.md, slice 4, variant 2): the
  * Legatus column as a sheet, «Needs you N» over every project's forms, its
- * reports and «Answered for you». An agent's notices to the operator stay at
- * its top, as they stood in the sheet this replaces; the board's «only who
- * waits for me» filter keeps its switch in the sheet's head.
+ * reports and «Answered for you»; the board's «only who waits for me» filter
+ * keeps its switch in the sheet's head. «Needs you» holds forms alone
+ * (operator, 2026-12-04): an agent's notices to the operator have their own
+ * bar button and their own sheet (`MobileNoticesSheet`).
  */
 
 /** One notice as the sheet draws it: the host names its target. */
@@ -76,12 +77,7 @@ export function NoticeRow({ row, now, onOpen, onClear }: { row: MobileNoticeRow;
   );
 }
 
-export interface LegatusNeedsSheetProps {
-  /** The Legatus service project, for its reports; null before Legatus has an identity. */
-  legatusProject: string | null;
-  /** The header's «Needs you» number. */
-  count: number;
-  projectDisplayNames: Readonly<Record<string, string>>;
+export interface MobileNoticesSheetProps {
   /** Epoch seconds the notice ages are measured from. */
   now: number;
   onClose: () => void;
@@ -90,18 +86,49 @@ export interface LegatusNeedsSheetProps {
   onClearNotice?: (id: string) => void;
   /** Called with the notices the sheet showed, so the bar's dot goes out. */
   onNoticesSeen?: (ids: readonly string[]) => void;
-  filterActive?: boolean;
-  onToggleFilter?: () => void;
 }
 
-export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, now, onClose, notices = NO_NOTICES, onOpenNotice, onClearNotice, onNoticesSeen, filterActive = false, onToggleFilter }: LegatusNeedsSheetProps) {
+/** The agents' notices on the phone (docs/design/needs-attention.md §6): a
+    sheet of their own, opened from the bar's notices button. A tap goes where
+    a notice points; × clears it on this phone. */
+export function MobileNoticesSheet({ now, onClose, notices = NO_NOTICES, onOpenNotice, onClearNotice, onNoticesSeen }: MobileNoticesSheetProps) {
   const { t } = useLocale();
-  const origin = useLegatusOrigin(projectDisplayNames);
-  const [tab, setTab] = useState<DecisionTab>("decisions");
   const shownNotices = notices.map((row) => row.notice.id).join("\n");
   useEffect(() => {
     if (shownNotices) onNoticesSeen?.(shownNotices.split("\n"));
   }, [shownNotices, onNoticesSeen]);
+  return (
+    <MobileSheet name="notices" title={t("notices.title")} onClose={onClose}>
+      <div className="flex flex-col" data-mobile2-notices={notices.length}>
+        {notices.length ? notices.map((row) => (
+          <NoticeRow
+            key={row.notice.id}
+            row={row}
+            now={now}
+            onOpen={onOpenNotice ? () => onOpenNotice(row.notice) : undefined}
+            onClear={onClearNotice ? () => onClearNotice(row.notice.id) : undefined}
+          />
+        )) : <p data-mobile2-notices-empty="" className="m-0 px-4 py-3 text-body text-muted">{t("notices.empty")}</p>}
+      </div>
+    </MobileSheet>
+  );
+}
+
+export interface LegatusNeedsSheetProps {
+  /** The Legatus service project, for its reports; null before Legatus has an identity. */
+  legatusProject: string | null;
+  /** The header's «Needs you» number. */
+  count: number;
+  projectDisplayNames: Readonly<Record<string, string>>;
+  onClose: () => void;
+  filterActive?: boolean;
+  onToggleFilter?: () => void;
+}
+
+export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, onClose, filterActive = false, onToggleFilter }: LegatusNeedsSheetProps) {
+  const { t } = useLocale();
+  const origin = useLegatusOrigin(projectDisplayNames);
+  const [tab, setTab] = useState<DecisionTab>("decisions");
   return (
     <MobileSheet
       name="attention"
@@ -122,20 +149,6 @@ export function LegatusNeedsSheet({ legatusProject, count, projectDisplayNames, 
         </button>
       ) : undefined}
     >
-      {notices.length ? (
-        <div className="flex flex-col" data-mobile2-notices={notices.length}>
-          <MobileSheetSection>{t("notices.title")}</MobileSheetSection>
-          {notices.map((row) => (
-            <NoticeRow
-              key={row.notice.id}
-              row={row}
-              now={now}
-              onOpen={onOpenNotice ? () => onOpenNotice(row.notice) : undefined}
-              onClear={onClearNotice ? () => onClearNotice(row.notice.id) : undefined}
-            />
-          ))}
-        </div>
-      ) : null}
       <DecisionOriginProvider value={origin}>
         <div data-legatus-sheet="" className="flex min-h-[50dvh] flex-col">
           <LegatusColumn project={legatusProject} tab={tab} onTab={setTab} count={count} touch />

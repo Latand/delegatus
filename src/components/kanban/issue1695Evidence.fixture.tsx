@@ -62,7 +62,7 @@ import { reconnectEvidence } from "@/components/voiceCompanion/reconnectEvidence
 import { cancelArrivalPulse, startArrivalPulse } from "@/components/attention/arrivalPulse";
 import { focusHandoffBus } from "@/components/attention/focusHandoffBus";
 import { runFocusTransaction } from "@/components/attention/navigate";
-import { asksYouFixtureLines, reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
+import { reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
 import { writeProfile } from "@/components/runtimeProfile";
 import { Viewer } from "@/components/Viewer";
 import { orchestratorLinks } from "./orchestratorArrows";
@@ -5232,10 +5232,6 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     /* A seat created a moment ago (the walk's scene) has filed nothing yet. */
     const page = reportLogFixturePage(url, {
       project: PROJECT, github: "acme/atlas", enabled: BRIDGE_SETTING.enabled, knownCards: known, empty: REPORTS_EMPTY || ORCH_WALK,
-      asks: ASKS_YOU ? asksYouFixtureLines(now * 1_000, [
-        { conversationId: exportExplore.conversationId!, path: exportExplore.path, role: "architect", title: exportExplore.title, gist: EXPORT_ASK_GIST, minutesAgo: 7 },
-        { conversationId: searchImpl1.conversationId!, path: searchImpl1.path, role: "builder", title: searchImpl1.title, gist: "Лишити старий індекс ще на добу чи прибрати його одразу після перемикання?", minutesAgo: 170 },
-      ]) : [],
     });
     if (REPORT_AUTHOR_LONG_ROLE && page.entries[0]) {
       page.entries[0].author = { kind: "agent", conversationId: searchImpl1.conversationId!, role: "LongCustomRole".repeat(12) };

@@ -399,11 +399,11 @@ shows the Back chip. The phone gets a notice and never a move:
   `superseded`, each as `{ id, reason, target, raisedBy.role, createdAt }`.
   That includes ones a desktop followed, because presence cannot tell which
   screen the operator is looking at. No new poll is added.
-- **Phone UI.** There is no banner and nothing in flow. The bar's ⚠ badge gets
-  a small accent dot while an unseen notice exists, and the badge shows the dot
-  alone when nothing needs the operator. Its count stays the needs count. The ⚠
-  sheet (`MobileAttentionSheet`) lists notices in a "From your agents" section
-  above the queue: the reason, the target's title, the age and who asked. A tap
+- **Phone UI.** There is no banner and nothing in flow. «Needs you» holds open
+  question forms only (operator, 2026-12-04), so a notice never lights the ⚠
+  badge. While an uncleared notice exists the bar shows a notices button, with
+  a small accent dot while one is unseen; it opens its own "From your agents"
+  sheet (`MobileNoticesSheet`): the reason, the target's title, the age and who asked. A tap
   goes there through the handlers the sheet's rows already use
   (`Viewer.tsx:1190-1203`: `openOverOverview`, `jumpToItem`,
   `mobileNav.push({ kind: "pipeline" })`, plus the task screen). × clears a

@@ -22,10 +22,13 @@ import { WaitCard } from "./WaitCard";
  * project and «Звіти» with the report log as it was. The newest decision is
  * listed first. One decision stands open as its form; the rest are folded to
  * their titles and open on a press, and a press on the open form's header folds
- * it too, until the operator opens one again or a request names one. A saved
- * answer returns as a record while delivery needs attention; confirmed
- * delivery leaves the column, and the seat's feed keeps its record. A secret
- * request stands as its short card until the operator opens it (`WaitCard`).
+ * it too, until the operator opens one again or a request names one. «Needs
+ * you» holds only the forms that wait for an answer (operator, 2026-12-04): a
+ * saved answer whose delivery needs attention, and an access grant still
+ * revocable, are records, listed with Retry and Revoke above the «Reports» log
+ * (`SavedAnswers`); confirmed delivery leaves both, and the seat's feed keeps
+ * its record. A secret request stands as its short card until the operator
+ * opens it (`WaitCard`).
  */
 
 /** «Answered for you» exists only in the Legatus column (docs/design/legatus/build-plan.md, slice 4). */
@@ -44,18 +47,21 @@ export function newestDecisionsFirst(decisions: readonly OperatorDecisionView[])
 }
 
 /** How many decisions wait in a project: the page's one poll already counts
-    them. An answered form whose delivery needs attention waits on nobody: it
-    stays in the list as its record with Retry and leaves this count, the same
-    rule as `needsYouHolds` (needs-you-restructure.md §3), so the tab, the strip
-    and the seat chip agree with the header. */
+    them. An answered form whose delivery needs attention waits on nobody: its
+    record, with Retry, stands in «Reports» (`SavedAnswers`) and leaves both this
+    count and the «Needs you» list, the same rule as `needsYouHolds`, so the
+    tab, the strip and the seat chip agree with the header and the rows. */
 export function useOpenDecisionCount(project: string): number {
   const awaitingAnswers = usePrototypeNoticesFor(project).filter((notice) => !notice.undelivered).length;
   return awaitingAnswers + useSecretRequestCount(project);
 }
 
-export function DecisionList({ project, active = true, focus, touch = false, initial }: {
+export function DecisionList({ project, active = true, focus, touch = false, initial, records = false }: {
   project: string;
   active?: boolean;
+  /** The saved answers instead of the open forms: the records «Reports» lists
+      above its log. Draws nothing while none is held. */
+  records?: boolean;
   /** The decision a request asked to open; its nonce opens it again. */
   focus?: { reviewId?: string; nonce: number } | null;
   /** The phone's sheet: 44 px rows and the frames drawn small. */
@@ -102,10 +108,12 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The form last shown stays open while reads add newer ones above it; the
      newest is the default only on the first draw and once the shown form leaves. */
   const [held, setHeld] = useState<string | null>(null);
-  const decisions = newestDecisionsFirst(read.decisions ?? []);
+  /* The same set the header, the tab and the badge count: a form without an
+     answer, and a secret request. A saved answer is a record, listed apart. */
+  const decisions = newestDecisionsFirst(read.decisions ?? []).filter(decision => records === Boolean(decision.decision));
   const rows = [
     ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, decision })),
-    ...(read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
+    ...(records ? [] : read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
   ].sort((a, b) => b.at - a.at);
   const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows.find(row => "decision" in row) ?? null;
   if (expanded && expanded.id !== held) setHeld(expanded.id);
@@ -152,6 +160,8 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   const withdraw = (decision: OperatorDecisionView) => (
     <WithdrawDecision busy={read.withdrawing === decision.id} failed={read.withdrawError === decision.id} onWithdraw={() => void read.withdraw(decision)} />
   );
+  /* The records section stands only while it holds one. */
+  if (records && (!read.loaded || !rows.length) && !feedback) return null;
   let body: ReactNode;
   if (!read.loaded) {
     body = <p role="status" data-decision-list-state={read.failed ? "failed" : "loading"} className="m-0 px-1 py-2 text-body text-muted">{t(read.failed ? "decisions.failed" : "decisions.loading")}</p>;
@@ -188,11 +198,13 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
     <div
       ref={listRef}
       role="region"
-      aria-label={t("decisions.listAria")}
-      data-decision-list={rows.length}
+      aria-label={t(records ? "decisions.recordsTitle" : "decisions.listAria")}
+      data-decision-list={records ? undefined : rows.length}
+      data-decision-records={records ? rows.length : undefined}
       data-decision-expanded={expandedId ?? ""}
-      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}
+      className={`flex min-h-0 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${records ? "max-h-[50%] shrink-0 border-b border-border px-3 pb-3 pt-3" : `flex-1 ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}`}
     >
+      {records ? <h3 className="m-0 px-1 text-label font-semibold uppercase tracking-wide text-muted">{t("decisions.recordsTitle")}</h3> : null}
       {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
     </div>
@@ -252,9 +264,16 @@ export function DecisionColumn({ project, tab, onTab, focus }: {
       <DecisionTabs tab={tab} onTab={onTab} count={count} />
       {tab === "decisions"
         ? <DecisionList key={project} project={project} focus={focus} />
-        : <ReportLog key={project} project={project} variant="column" headless />}
+        : <><SavedAnswers project={project} /><ReportLog key={project} project={project} variant="column" headless /></>}
     </div>
   );
+}
+
+/** The saved answers that still need the operator's hand (a delivery to
+    retry, an access grant to revoke): records, so outside «Needs you», above
+    the «Reports» log of the same column or sheet. Nothing while none is held. */
+export function SavedAnswers({ project, touch = false }: { project: string; touch?: boolean }) {
+  return <DecisionList key={`records:${project}`} project={project} touch={touch} records />;
 }
 
 /** One line under the seat's header while decisions wait and the column is

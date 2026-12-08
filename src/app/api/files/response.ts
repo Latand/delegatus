@@ -4,6 +4,7 @@ import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { stateWriteHealth } from "@/lib/state/diskFull";
 import { filesReadSummary } from "@/lib/filesReadSummary";
 import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices, withNoticeTimers } from "@/lib/prototypeReview/read";
+import { runsElsewhere } from "@/lib/links/linked";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -1069,7 +1070,8 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
        without them; the route keeps that answer in a scope of its own. */
     ...(agentRead
       ? { tasks: withoutPrototypeReviews(boardTasks) }
-      : { tasks: summarizedTasks, prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks, seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
+      /* The notices hold the forms this installation answers, as the decisions read does. */
+      : { tasks: summarizedTasks, prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
     ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */

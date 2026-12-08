@@ -16,7 +16,7 @@ import { setLogFeedDependenciesForTests } from "@/components/logFeedDependencies
 import type { LogTailState } from "@/hooks/useLogTail";
 import { createRoot } from "react-dom/client";
 
-import { asksYouFixtureLines, reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
+import { reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
 import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
@@ -720,7 +720,6 @@ const ICONS_SCENE = new URLSearchParams(location.search).has("icons");
    operator (one in English, one in Ukrainian) and their lines in the seat's
    report log. Every other scene answers the switch off. */
 const ASKS_SCENE = new URLSearchParams(location.search).has("asks");
-const asksLines: Array<{ conversationId: string; path: string; role: string | null; title: string; gist: string; minutesAgo: number }> = [];
 const STAGE_AGENT = new URLSearchParams(location.search).get("stage-agent");
 /* `?stage-place=1`: «lane-decision» ran «implement» in the cloud, and «review» moved to this machine with its cause. */
 const STAGE_PLACE = new URLSearchParams(location.search).has("stage-place");
@@ -995,7 +994,6 @@ if (KANBAN) {
         operatorAsk: { id: `ask:${conversationId}:fixture`, messageAt, gist },
         durableLineage: { kind: "spawn", role, parentConversationId: null, reviewsConversationId: null, memberships: [] },
       });
-      asksLines.push({ conversationId, path, role, title, gist, minutesAgo });
       return path;
     };
     const cache = asked("Choose the cache eviction policy", "builder", "Evict by size or by age? Say which and I finish the migration.", 4);
@@ -1741,7 +1739,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(kanbanTasks as Array<{ id: string }>).map((task) => [task.id, "task"] as const),
       ...kanbanPipelines.map((pipeline) => [pipeline.id, "pipeline"] as const),
     ]);
-    return json(reportLogFixturePage(url, { project: PROJECT, github: "example/atlas", enabled: bridgeSetting.enabled, knownCards: known, asks: asksYouFixtureLines(now * 1_000, asksLines) }));
+    return json(reportLogFixturePage(url, { project: PROJECT, github: "example/atlas", enabled: bridgeSetting.enabled, knownCards: known }));
   }
   if (KANBAN && url.pathname === "/api/tasks" && method === "GET") return json({ tasks: kanbanTasks });
   /* #2166 §3.8 (`&walk=1`): an install whose onboarding marker has never run

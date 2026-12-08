@@ -288,9 +288,6 @@ function reportPage(): ReportLogPage {
     ok: true, project: D, bridgeReports: true, github: "example/delegatus",
     revision: `fixture:${open.join(",")}:${[...resolvedQuestions.keys()].join(",")}`,
     entries: REPORTS.map((entry) => ({ ...entry, cards: reportCardRefs(entry.body, knownCards) })), nextBefore: null,
-    /* The Viewer's own line for the architect's ask, by time among the reports. */
-    asks: proseFile.attentionDismissal ? [] : [{ id: proseFile.operatorAsk!.id, at: iso(14 * MIN), conversationId: proseFile.conversationId ?? null, path: prose, role: "architect", title: proseFile.title, gist: EXPORT_ASK_GIST }],
-    nextAsksBefore: null,
     questions: { open, resolved: [...resolvedQuestions].map(([seq, at]) => ({ seq, at })) },
   };
 }
@@ -536,7 +533,7 @@ function legatusReportPage(): ReportLogPage {
       { seq: 1_301, at: iso(5 * MIN), class: "question", body: asks[0]?.body ?? "", author, cards: [] },
       { seq: 1_300, at: iso(40 * MIN), class: "status", body: say("Чергу розподілено між трьома машинами.", "The queue is spread across three machines."), author, cards: [] },
     ],
-    nextBefore: null, asks: [], nextAsksBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
+    nextBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
   };
 }
 if (legatusSeat && LEGATUS_STATE !== "empty") {

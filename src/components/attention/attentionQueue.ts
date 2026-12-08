@@ -89,8 +89,8 @@ export function buildNeedsYouQueue(
  * that stopped and a failed launch wake their project's seat, a worker's
  * question goes to its seat or stays on its card, and the update decision has
  * its own dialog. An answered form whose delivery needs attention waits on
- * nobody: it stays as its record, where Retry lives, and leaves the count
- * (needs-you-restructure.md §3).
+ * nobody: its record, where Retry lives, stands in «Reports» and leaves both the
+ * count and the list. A round another installation answers is no form here.
  */
 export function needsYouHolds(entry: MobileAttentionEntry): boolean {
   if (entry.kind === "prototype") return !entry.notice.undelivered;

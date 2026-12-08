@@ -405,7 +405,11 @@ Other levers:
 > OpenRouter key stays for memory (`src/lib/keys/openRouter.ts`), and so does
 > the spend cap memory shared (`src/lib/memory/spendCap.ts`). A saved
 > `asks` provider choice is dropped when `openai-services.json` is read.
-> What follows records the design as it was built.
+> Stored «Asks you» rows no longer reach the report log (§7.4), and the
+> classifier call with its statements and the memory script's paid `probe`
+> command are gone; memory keeps the shared Jev model, price, error and
+> redaction in `src/lib/asks/jev.ts`. What follows records the design as it
+> was built.
 
 Validated against the quoted requirement. The existing needs-you model
 (`docs/design/needs-attention.md` §2) raises a card for structured asks:
