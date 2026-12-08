@@ -311,6 +311,18 @@ export class ViewerDeploymentCoordinator {
     await this.adapter.reconcile();
     const active = this.journal.activeViewerDeployment();
     if (!active) return null;
+    if ((active.phase as string) === "waiting-for-artifact") {
+      // Explicit-SHA artifact waits were retired. Keep their recorded reason
+      // and close the journal row without ever entering the deployment runner.
+      const legacy = active as unknown as { artifactWait?: { detail?: unknown; since?: unknown } };
+      const reason = typeof legacy.artifactWait?.detail === "string" ? legacy.artifactWait.detail
+        : active.error && !active.error.startsWith("unsupported deployment phase:") ? active.error
+        : "This explicit update was waiting for artifact verification";
+      return this.recoveryUpdate(active, {
+        phase: "failed", terminal: true,
+        error: reason,
+      });
+    }
     const sameOwner = active.owner.pid === this.owner.pid && active.owner.startIdentity === this.owner.startIdentity;
     if (!sameOwner && this.ownerAlive(active.owner)) return active;
     if (!sameOwner) {
