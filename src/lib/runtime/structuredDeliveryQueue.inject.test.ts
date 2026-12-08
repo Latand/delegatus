@@ -358,6 +358,24 @@ test("a writer replacement during the delivery claim refuses the bound injection
   expect(transitions.at(-1)?.reason).toBe("stale-generation");
 });
 
+test("a fresh injection admission waits for the bound writer's delayed refusal", async () => {
+  let refuse!: (error: Error) => void;
+  let inserted = 0;
+  let settled = false;
+  const delayed = new Promise<RuntimeInjectOutcome>((_resolve, reject) => { refuse = reject; });
+  const probe = probeHost({ activeTurnRef: "turn-live", inject: async () => delayed.then(outcome => { inserted += 1; return outcome; }) });
+  const { queue, transitions } = injectQueue(probe, { turnId: "turn-live" });
+  const admission = queue.drainFreshAdmission("conversation-one", "inject-one").then(() => { settled = true; });
+  for (let turn = 0; turn < 20 && !transitions.some(row => row.status === "delivering"); turn += 1) await Promise.resolve();
+  expect(transitions.map(row => row.status)).toEqual(["delivering"]);
+  expect(settled).toBe(false);
+  refuse(new StructuredInjectError("stale-turn", "refused"));
+  await admission;
+  expect(settled).toBe(true);
+  expect(inserted).toBe(0);
+  expect(transitions.at(-1)).toMatchObject({ status: "failed", reason: "stale-turn" });
+});
+
 
 for (const denied of [false, true]) test(`context injection rechecks the durable wake origin before writing (denied=${denied})`, async () => {
   const probe = probeHost({ activeTurnRef: "turn-live" });
