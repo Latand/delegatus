@@ -162,7 +162,7 @@ async function observePassedStage(h: ReturnType<typeof fixture>, at: string, exe
 }
 
 if (group === "controls") {
-for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (const shape of ["old-publication", "no-publication"] as const) test(`a passed unsettled committing stage settles (${shape}, ${recovery})`, async () => {
+for (const recovery of ["automatic", "retry-stage", "publish", "retained-capacity-park"] as const) for (const shape of ["old-publication", "no-publication"] as const) test(`a passed unsettled committing stage settles (${shape}, ${recovery})`, async () => {
   const h = fixture();
   const saturated = recovery !== "automatic";
   const { settlePipelineControllerJobs, startPipelineControllerJob, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
@@ -207,10 +207,13 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
       expect(h.current().state).toBe("running");
       expect(h.current().stateDetail).toContain("settlement pool since");
       expect(h.current().delivery?.operation).toEqual(queued.delivery?.operation);
-      // Exercise manual recovery from a decision written by an older controller.
+      // Exercise recovery from a decision written by an older controller.
       const legacy = h.current();
       legacy.state = "needs_decision";
       legacy.stateDetail = "settling the stage push: no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
+      if (recovery === "retained-capacity-park") {
+        legacy.stateDetail += "\nTo accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD (the lane's creator, its project's seat or the operator); resolve-decision instead continues in a fresh attempt.";
+      }
       const parked = legacy.runs[0]!.attempts[0]!;
       parked.state = "needs_decision";
       parked.error = legacy.stateDetail;
@@ -238,16 +241,19 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
       expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, ports, stranger)).status).toBe(403);
       expect((await patchPipeline(h.lane.id, { action: "retry-stage", expectedStageId: "other" }, ports)).code).toBe("STAGE_CHANGED");
       expect((await patchPipeline(h.lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: attempt.n + 1 }, ports)).code).toBe("STAGE_CHANGED");
-      const request = recovery === "retry-stage"
-        ? { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: attempt.n }
-        : { action: "publish" as const, acceptedSha: head };
-      expect((await patchPipeline(h.lane.id, request, ports)).error).toBeUndefined();
+      if (recovery !== "retained-capacity-park") {
+        const request = recovery === "retry-stage"
+          ? { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: attempt.n }
+          : { action: "publish" as const, acceptedSha: head };
+        expect((await patchPipeline(h.lane.id, request, ports)).error).toBeUndefined();
+      }
     }
     for (let n = 0; n < 4; n++) {
       await tickPipelinesController([], ports);
       await settlePipelineControllerJobs();
     }
     expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: head, publishedCommit: head });
+    expect(h.current().runs[0]!.attempts).toMatchObject([{ n: attempt.n, launchId: attempt.launchId, state: "passed" }]);
     expect(h.current().delivery!.operation).toMatchObject({ state: "settled", sha: head });
     expect(h.pushes()).toBe(1);
   } finally { release(); await settlePipelineControllerJobs(); h.cleanup(); }
@@ -450,16 +456,22 @@ test("publish acceptedSha accepts a custody-parked head equal to the passed comm
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
-test.each(["stage author", "stage committer", "topic branch author", "publication author"] as const)("a refused %s can be repaired in place with the same tree", async mode => {
+test.each(["stage author", "stage committer", "partially committed stage author", "topic branch author", "publication author"] as const)("a refused %s can be repaired in place with the same tree", async mode => {
   const h = fixture();
   const launchId = `mailbox-refusal-${mode.replaceAll(" ", "-")}`;
   try {
     const started = "2026-10-20T10:00:00.000Z";
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     const early = mode !== "publication author";
+    const partial = mode === "partially committed stage author";
     const topic = mode === "topic branch author" ? "topic/stage-output" : null;
     const deliveryRef = topic ? "refs/heads/delivery/stage-output" : `refs/heads/${h.lane.branch}`;
     h.git("reset", "--hard", h.passed);
+    if (partial) {
+      fs.writeFileSync(path.join(h.repo, "extra.txt"), "before the stage\n");
+      h.git("add", "extra.txt"); h.git("commit", "-qm", "start with a tracked file");
+    }
+    const start = h.git("rev-parse", "HEAD");
     h.lane.delivery!.target.branch = deliveryRef;
     h.git("push", "-q", "origin", `HEAD:${deliveryRef}`);
     if (topic) h.git("switch", "-c", topic);
@@ -476,9 +488,10 @@ test.each(["stage author", "stage committer", "topic branch author", "publicatio
       GIT_AUTHOR_DATE: started, GIT_COMMITTER_DATE: started,
     });
     expect(committed.code, committed.stderr).toBe(0);
-    const refused = h.git("rev-parse", "HEAD");
-    h.lane.lastPassedCommit = early ? h.passed : refused;
-    h.lane.publishedCommit = h.passed;
+    const wrongIdentity = h.git("rev-parse", "HEAD");
+    if (partial) fs.writeFileSync(path.join(h.repo, "extra.txt"), "remaining stage output\n");
+    h.lane.lastPassedCommit = early ? start : wrongIdentity;
+    h.lane.publishedCommit = start;
     h.lane.createdAt = started;
     h.lane.state = "running"; h.lane.stateDetail = null;
     const attempt = h.lane.runs[0]!.attempts[0]!;
@@ -490,11 +503,17 @@ test.each(["stage author", "stage committer", "topic branch author", "publicatio
     for (let n = 0; n < 3; n++) await tickPipelines([], ports);
 
     const parked = h.current();
+    const refused = h.git("rev-parse", "HEAD");
     expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.lane.lastPassedCommit });
     expect(parked.stateDetail?.split("\n")[0]).toMatch(early ? /^settling the stage push:/ : /^publishing the passed stage:/);
     expect(parked.stateDetail).toContain(`${mode.endsWith("author") ? "author" : "committer"} identity`);
     expect(parked.stateDetail).toContain("pipeline_action publish with acceptedSha");
     expect(parked.stateDetail).not.toContain(refusedMailbox);
+    if (partial) {
+      expect(refused).not.toBe(wrongIdentity);
+      expect(h.git("status", "--porcelain")).toBe("");
+      expect(h.git("show", `${refused}:extra.txt`)).toBe("remaining stage output");
+    }
     if (early) {
       expect(parked.delivery!.operation).toBeUndefined();
       expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: refused }, ports)).toMatchObject({ status: 409,
@@ -516,7 +535,10 @@ test.each(["stage author", "stage committer", "topic branch author", "publicatio
     expect(h.current().lastPassedCommit).toBe(parked.lastPassedCommit);
 
     h.git("reset", "--hard", refused);
-    h.git("commit", "--amend", "--no-edit", "--reset-author");
+    if (partial) {
+      h.git("reset", "--soft", start);
+      h.git("commit", "-qm", "repair stage attribution and retain its complete output");
+    } else h.git("commit", "--amend", "--no-edit", "--reset-author");
     const repaired = h.git("rev-parse", "HEAD");
     expect(repaired).not.toBe(refused);
     expect(h.git("rev-parse", `${repaired}^{tree}`)).toBe(h.git("rev-parse", `${refused}^{tree}`));
@@ -527,18 +549,29 @@ test.each(["stage author", "stage committer", "topic branch author", "publicatio
     expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
     expect(h.pushes()).toBe(1);
     expect(h.git("ls-remote", "origin", deliveryRef)).toBe(`${repaired}\t${deliveryRef}`);
+    if (partial) {
+      expect(h.git("show", `${repaired}:output.txt`)).toBe("reviewed stage work");
+      expect(h.git("show", `${repaired}:extra.txt`)).toBe("remaining stage output");
+    }
     if (topic) expect(h.git("rev-parse", topic)).toBe(refused);
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
-test.each(["timeout", "error", "missing HEAD"] as const)("custody acceptance uses the exact stage tree (provenance: %s)", async evidence => {
+test.each(["timeout", "error", "missing HEAD", "dirty settlement"] as const)("custody acceptance uses the exact stage tree (%s)", async evidence => {
   const h = fixture();
+  const parentLaunch = `custody-parent-${evidence}`;
+  const childLaunch = `custody-child-${evidence}`;
   try {
     const base = h.lane.baseRef;
     h.git("push", "-q", "origin", `${base}:refs/heads/${h.lane.branch}`);
+    const parentStarted = "2026-10-20T09:00:00.000Z";
+    const childStarted = "2026-10-20T10:00:00.000Z";
+    h.git("reset", "--hard", h.passed);
+    await prepareStageGitGuard(parentLaunch, h.repo, realExec, parentStarted, async () => {});
     const predecessorTree = h.git("rev-parse", `${h.passed}^{tree}`);
     const recreated = h.git("commit-tree", predecessorTree, "-p", base, "-m", "recreate the unpublished base");
     h.git("reset", "--hard", recreated);
+    await prepareStageGitGuard(childLaunch, h.repo, realExec, childStarted, async () => {});
     fs.writeFileSync(path.join(h.repo, "reviewed.txt"), "legitimate stage output\n");
     h.git("add", "reviewed.txt");
     h.git("commit", "-qm", "stage output");
@@ -547,9 +580,13 @@ test.each(["timeout", "error", "missing HEAD"] as const)("custody acceptance use
     expect(reviewedTree).not.toBe(predecessorTree);
     h.lane.baseRef = h.passed;
     h.lane.publishedCommit = base;
-    h.lane.stateDetail = "settling the stage push: the replacement dropped its starting history";
+    h.lane.state = "running"; h.lane.stateDetail = null; h.lane.createdAt = parentStarted;
     const attempt = h.lane.runs[0]!.attempts[0]!;
-    attempt.state = "needs_decision"; attempt.completedAt = null;
+    const parent = { ...attempt, n: 1, state: "failed" as const, startedAt: parentStarted,
+      completedAt: "2026-10-20T09:30:00.000Z", launchId: parentLaunch, verdict: null };
+    attempt.n = 2; attempt.state = "committing"; attempt.completedAt = null;
+    attempt.startedAt = childStarted; attempt.launchId = childLaunch;
+    attempt.restartContext = { previousAttempt: parent.n, transcriptPath: parent.agentPath, cause: "host-lost" };
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     const report = await observePassedStage(h, ports.now(), async (...args) => {
       if (args[0] === "git" && args[1][0] === "rev-parse" && evidence === "missing HEAD") {
@@ -560,25 +597,37 @@ test.each(["timeout", "error", "missing HEAD"] as const)("custody acceptance use
       return { code: 137, signal: "SIGKILL", stdout: "", stderr: "" };
     });
     expect(report.provenance).toMatchObject({ state: "unknown", head: evidence === "missing HEAD" ? null : reviewed, pullRequestState: "unknown" });
+    h.lane.runs[0]!.attempts.unshift(parent);
+    const dirty = path.join(h.repo, "unsaved.txt");
+    if (evidence === "dirty settlement") fs.writeFileSync(dirty, "leftover stage output\n");
+    savePipelines([h.lane]);
+    await tickPipelines([], ports);
+    const parked = h.current();
+    expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.passed,
+      stateDetail: expect.stringContaining("settling the stage push: the replacement dropped its starting history; both tips are preserved") });
+    expect(parked.delivery!.operation).toBeUndefined();
+    expect(parked.runs[0]!.attempts.at(-1)?.report?.provenance.head).toBe(report.provenance.head);
+    if (evidence === "dirty settlement") {
+      expect(parked.runs[0]!.attempts.at(-1)?.custodyRefusedHead).toBeNull();
+      expect(fs.readFileSync(dirty, "utf8")).toBe("leftover stage output\n");
+      fs.rmSync(dirty);
+    }
     const head = h.git("commit-tree", reviewedTree, "-p", recreated, "-m", "same-tree amendment");
     h.git("reset", "--hard", head);
-    savePipelines([h.lane]);
 
-    if (evidence === "missing HEAD") {
+    if (evidence === "dirty settlement") {
       expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, ports)).toMatchObject({ status: 409,
         error: expect.stringContaining("use resolve-decision for a fresh attempt and review") });
-      const parked = h.current();
-      expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.passed });
-      expect((await patchPipeline(h.lane.id, { action: "resolve-decision", clientRequestId: "missing-custody-head",
+      expect((await patchPipeline(h.lane.id, { action: "resolve-decision", clientRequestId: "dirty-custody-head",
         answer: "Review the stage output in a fresh attempt.", expectedStageId: "build", expectedAttempt: attempt.n,
         expectedRevision: pipelineRevision(parked) }, ports, OPERATOR_PAUSE_RESUME_ACTOR)).error).toBeUndefined();
-      expect(h.current().runs[0]!.attempts).toHaveLength(2);
+      expect(h.current().runs[0]!.attempts).toHaveLength(3);
       expect(h.current().lastPassedCommit).toBe(h.passed);
       expect(h.git("rev-parse", "HEAD")).toBe(head);
       expect(h.pushes()).toBe(0);
       return;
     }
-    expect(h.current().runs[0]!.attempts[0]!.report?.provenance.head).toBe(reviewed);
+    expect(parked.runs[0]!.attempts.at(-1)?.custodyRefusedHead).toBe(reviewed);
 
     const changed = h.git("commit-tree", predecessorTree, "-p", base, "-m", "drop the stage output");
     h.git("reset", "--hard", changed);
@@ -610,10 +659,14 @@ test.each(["timeout", "error", "missing HEAD"] as const)("custody acceptance use
     expect((await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, ports)).error).toBeUndefined();
     for (let n = 0; n < 3; n++) await tickPipelines([], ports);
     expect(h.current()).toMatchObject({ state: "completed", lastPassedCommit: head, publishedCommit: head });
-    expect(h.current().runs[0]!.attempts).toHaveLength(1);
-    expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
+    expect(h.current().runs[0]!.attempts).toHaveLength(2);
+    expect(h.current().runs[0]!.attempts.at(-1)).toMatchObject({ n: attempt.n, launchId: childLaunch, state: "passed", verdict: { status: "pass" } });
     expect(h.pushes()).toBe(1);
-  } finally { h.cleanup(); }
+    expect(h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`).split(/\s+/)[0]).toBe(head);
+  } finally {
+    h.cleanup();
+    for (const launch of [parentLaunch, childLaunch]) fs.rmSync(stageGitReceiptDirectory(launch), { recursive: true, force: true });
+  }
 });
 
 for (const alreadyRemote of [false, true]) test(`parked publication accepts a clean merge descendant and advances (already remote: ${alreadyRemote})`, async () => {

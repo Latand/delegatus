@@ -8,7 +8,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import path from "node:path";
 
-import { checkStageCommitMailboxes, commitPipelineStage, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
+import { checkStageCommitMailboxes, commitPipelineStage, currentPipelineBranchHead, isPublicationMailboxRefusal, reconcilePipelineStageHead, type PipelineGitResult, type ProvisionExecPort, type StageCommitControl } from "./git";
 import { pipelinePublishesRemoteBranch } from "./publication";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -250,24 +250,55 @@ export async function commitAndAdoptStageBranch(
     : other.branch === name && !pipelineTerminal(other));
   const sourceOwner = ownerOf(source);
   if (sourceOwner) return refused(`another pipeline owns the stage branch (pipeline ${sourceOwner.id})`);
-  const checkMailboxes = async (head: string): Promise<PipelineGitResult | null> => {
+  const checkMailboxes = async (head: string): Promise<string | null> => {
     if (!attempt || !pipelinePublishesRemoteBranch(pipeline)) return null;
-    const error = await checkStageCommitMailboxes(pipeline, head, exec);
-    return error ? { ok: false, error: `settling the stage push: stage head ${head}: ${error}` } : null;
+    return checkStageCommitMailboxes(pipeline, head, exec);
   };
+  const retainCustodyHead = async (error: string, expected: string): Promise<PipelineGitResult> => {
+    const current = await currentPipelineBranchHead(pipeline, exec);
+    return { ok: false, error, custodyRefusedHead: current.ok && current.sha === expected ? expected : null };
+  };
+  const refuseMailbox = (head: string, error: string) => retainCustodyHead(`settling the stage push: stage head ${head}: ${error}`, head);
+  if (!adoption && source === deliveryBranch && source !== pipeline.branch
+    && (!pipeline.delivery?.active || pipeline.delivery.publish !== "enabled" || pipeline.delivery.ownerId !== pipeline.id)) {
+    return refused("the delivery branch claim was released");
+  }
+  // The proof and ordinary committer share one parent. Its existing head guard
+  // also applies to clean worktrees, which otherwise accept a late foreign tip.
   let custodyHead: string | null = null;
+  const commitOwned = async (commitControl = control): Promise<PipelineGitResult> => {
+    const result = await commitPipelineStage(pipeline, stageId, true, exec, undefined, custodyHead, receiptFile, commitControl);
+    if (!result.ok && custodyHead !== null && result.error === `read-only stage ${stageId} created a commit`) {
+      return { ...result, error: "settling the stage push: the lane head raced the attempt proof; both tips are preserved", custodyRefusedHead: null };
+    }
+    return result;
+  };
   if (!adoption && attempt && now && (source === pipeline.branch || source === deliveryBranch)) {
-    const pushed = await performanceSpans.wait("pipeline.attempt-push-proof", async () => {
+    const pushed = await performanceSpans.wait("pipeline.attempt-push-proof", async (): Promise<PipelineGitResult | null> => {
       const head = await exec("git", ["rev-parse", "HEAD"], cwd);
-      if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) return { ok: false as const,
-        error: "settling the stage push: the lane head cannot be read; both tips are preserved" };
+      if (head.code !== 0 || !/^[0-9a-f]{40}$/.test(head.stdout.trim())) return { ok: false,
+        error: "settling the stage push: the lane head cannot be read; both tips are preserved", custodyRefusedHead: null };
       custodyHead = head.stdout.trim();
       const mailboxRefusal = await checkMailboxes(custodyHead);
-      if (mailboxRefusal) return mailboxRefusal;
+      if (mailboxRefusal) {
+        if (!isPublicationMailboxRefusal(mailboxRefusal)) return refuseMailbox(custodyHead, mailboxRefusal);
+        // Preserve eligible uncommitted output in the ordinary controller
+        // commit before pinning the complete tree for attribution repair.
+        const currentBranch = await exec("git", ["branch", "--show-current"], cwd);
+        if (currentBranch.code !== 0 || currentBranch.stdout.trim() !== source) {
+          return { ok: false, error: `settling the stage push: ${mailboxRefusal}; the lane branch changed during settlement`, custodyRefusedHead: null };
+        }
+        const committed = await commitOwned({ ...control, expectedBranch: source });
+        return committed.ok ? refuseMailbox(committed.sha, mailboxRefusal) : committed;
+      }
       const settled = await settleStageAttemptPush(pipeline, attempt, exec, now);
+      if (settled && !settled.ok && !settled.deferred) return retainCustodyHead(settled.error, custodyHead);
       // A proved push can fast-forward the checkout. Check the resulting SHA
       // before handing it to the controller as the accepted stage head.
-      if (settled?.ok && settled.sha !== custodyHead) return await checkMailboxes(settled.sha) ?? settled;
+      if (settled?.ok && settled.sha !== custodyHead) {
+        const error = await checkMailboxes(settled.sha);
+        if (error) return refuseMailbox(settled.sha, error);
+      }
       return settled;
     });
     if (pushed) {
@@ -276,20 +307,7 @@ export async function commitAndAdoptStageBranch(
       return pushed;
     }
   }
-  // The proof and ordinary committer share one parent. Its existing head guard
-  // also applies to clean worktrees, which otherwise accept a late foreign tip.
-  const commitOwned = async (): Promise<PipelineGitResult> => {
-    const result = await commitPipelineStage(pipeline, stageId, true, exec, undefined, custodyHead, receiptFile, control);
-    if (!result.ok && custodyHead !== null && result.error === `read-only stage ${stageId} created a commit`) {
-      return { ...result, error: "settling the stage push: the lane head raced the attempt proof; both tips are preserved" };
-    }
-    return result;
-  };
-  if (!adoption && source === pipeline.branch) return commitOwned();
-  if (!adoption && source === deliveryBranch) {
-    if (!pipeline.delivery?.active || pipeline.delivery.publish !== "enabled" || pipeline.delivery.ownerId !== pipeline.id) return refused("the delivery branch claim was released");
-    return commitOwned();
-  }
+  if (!adoption && (source === pipeline.branch || source === deliveryBranch)) return commitOwned();
   if (!source) return refused("the stage left a detached head");
   if (adoption && checkedOut !== source && checkedOut !== adoption.target) return refused("the checkout moved away from its recorded adoption");
   const defaultBranch = (await exec("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd));
@@ -371,5 +389,5 @@ export async function commitAndAdoptStageBranch(
   if (finalHead.code !== 0 || finalHead.stdout.trim() !== committed.sha || finalBranch.code !== 0 || finalBranch.stdout.trim() !== destination) {
     return refused("the adopted checkout moved before acceptance");
   }
-  return mailboxRefusal ?? committed;
+  return mailboxRefusal ? refuseMailbox(committed.sha, mailboxRefusal) : committed;
 }

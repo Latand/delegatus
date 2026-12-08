@@ -53,6 +53,8 @@ import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_EN
 export type PreservedProvisionRef = { ref: string; sha: string; unpublishedCommits: number };
 export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } | { ok: false; error: string }) & {
   preservedLocalRef?: PreservedProvisionRef;
+  /** Clean owned HEAD at custody refusal, or null if settlement could not verify it. */
+  custodyRefusedHead?: string | null;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
   /** The controller deadline expired before Git could commit; no file refusal. */
@@ -69,7 +71,7 @@ export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } 
 export type StageCommitRefusal = { paths: string[] };
 /** A spent commit retry may recover existing work, but cannot write another
     commit. The intent is flushed immediately before the hook can run. */
-export type StageCommitControl = { recoveryHead?: string; beforeCommit: (head: string) => void | Promise<void> };
+export type StageCommitControl = { recoveryHead?: string; expectedBranch?: string; beforeCommit?: (head: string) => void | Promise<void> };
 /** Repository hooks may take longer than ordinary Git probes. Expiry is
     retried by the controller while retaining the passed verdict and index. */
 export const STAGE_COMMIT_TIMEOUT_MS = 15 * 60_000;
@@ -997,11 +999,12 @@ function dependencyEnvironmentError(error: unknown): string {
     commit against the validated parent and tree before accepting it. A raced
     commit is rolled back by CAS, retaining the index and worktree for repair. */
 async function commitStageTree(pipeline: Pipeline, parent: string, tree: string, messages: string[], exec: ExecPort,
-  outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
+  outputPaths?: readonly string[], control?: StageCommitControl): Promise<PipelineGitResult> {
   const cwd = pipeline.worktreeDir;
   const changed = (): PipelineGitResult => ({ ok: false, deferred: true, error: "stage index custody changed during validation; retrying with fresh evidence" });
   const branch = await exec("git", ["symbolic-ref", "HEAD"], cwd);
   if (branch.code !== 0 || !branch.stdout.trim().startsWith("refs/heads/")) return failure("pinning the stage commit branch", branch);
+  if (control?.expectedBranch && branch.stdout.trim() !== `refs/heads/${control.expectedBranch}`) return changed();
   const locations = await exec("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"], cwd);
   if (locations.code !== 0 || !path.isAbsolute(locations.stdout.trim())) return failure("locating stage index custody", locations);
   // An observed foreign claim is never ours to remove or to spend a retry on.
@@ -1019,7 +1022,7 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
-  await beforeCommit?.();
+  await control?.beforeCommit?.(parent);
   const commit = await exec("git", ["commit", ...[...messages, marker, ...(identity.coauthor ? [identity.coauthor] : [])].flatMap(message => ["-m", message])], cwd,
     pipelineLiteralGitEnv({ ...identity.env, ...cpuPriorityEnv(instanceCpuPrioritySource(pipeline.taskIds)) }), { timeoutMs: STAGE_COMMIT_TIMEOUT_MS });
   if (commit.code !== 0) {
@@ -1179,8 +1182,7 @@ export async function commitPipelineStage(
     return { ok: false, error: `committing the passed stage: preparing repository hook toolchain: ${error instanceof Error ? error.message : "unknown failure"}` };
   }
   const commit = await commitStageTree(pipeline, sha, custodyTree, [`pipeline(${pipeline.id}): complete ${stageId}`,
-      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
-      () => control?.beforeCommit(sha));
+      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths, control);
   if (!commit.ok) {
     if (commit.deferred) return commit;
     return { ...commit,

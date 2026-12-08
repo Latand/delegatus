@@ -5667,10 +5667,11 @@ function stageMailboxRefusedHead(detail: string | null): string | undefined {
 }
 
 function custodyReviewedHead(pipeline: Pipeline, attempt: PipelineStageAttempt | null): string | undefined {
+  if (attempt?.custodyRefusedHead === null) return undefined;
   const report = attempt?.report;
   const observed = report?.verdict.status === "pass" && report.provenance.state !== "pending"
     && report.provenance.uncommitted?.length === 0 ? report.provenance.head : null;
-  return attempt?.reviewHeadSha ?? stageMailboxRefusedHead(pipeline.stateDetail) ?? observed ?? undefined;
+  return attempt?.reviewHeadSha ?? attempt?.custodyRefusedHead ?? stageMailboxRefusedHead(pipeline.stateDetail) ?? observed ?? undefined;
 }
 
 /** Custody can refuse a pass before its head is accepted or completedAt is
@@ -5732,7 +5733,7 @@ function restoreParkedPublishedPass(pipeline: Pipeline): boolean {
 function passedPublicationEvidence(pipeline: Pipeline): string {
   const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
   return JSON.stringify([attempt?.verdict, attempt?.reviewHeadSha, attempt?.expectedReviewHeadSha,
-    attempt?.publicationIntegration, attempt?.reviewFlowSync?.generation]);
+    attempt?.publicationIntegration, attempt?.reviewFlowSync?.generation, { custodyRefusedHead: attempt?.custodyRefusedHead }]);
 }
 
 function stageHeadAccepted(attempt: PipelineStageAttempt | null): boolean {
@@ -7302,9 +7303,15 @@ async function commitPassedStage(
   if (!(await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist))) return;
   /* Every park after a requested repair keeps the refusal it was about. A
      custody refusal also names its in-place recovery. */
-  const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
-    stageMailboxRefusedHead(reason) ? `${reason}\n${MAILBOX_ACCEPTANCE_RECOVERY}`
-      : /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
+  const parkStage = (reason: string, custodyRefusedHead?: string | null) => {
+    if (custodyRefusedHead === undefined) delete attempt.custodyRefusedHead;
+    else attempt.custodyRefusedHead = custodyRefusedHead;
+    const recovery = custodyRefusedHead === null
+      ? "Preserve the worktree and use resolve-decision for a fresh attempt and review."
+      : stageMailboxRefusedHead(reason) ? MAILBOX_ACCEPTANCE_RECOVERY
+        : /^(?:settling the stage push:|stage push refused:)/.test(reason) ? CUSTODY_ACCEPTANCE_RECOVERY : null;
+    return park(pipeline, afterCommitRepair(attempt, recovery ? `${reason}\n${recovery}` : reason), attempt);
+  };
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
@@ -7355,9 +7362,10 @@ async function commitPassedStage(
       attempt.commitRepair.outcome = { status: "rejected", reason: afterCommitRepair(attempt, result.error) };
       await persist();
     }
-    await parkStage(result.error);
+    await parkStage(result.error, result.custodyRefusedHead);
     return;
   }
+  delete attempt.custodyRefusedHead;
   if (attempt.stageCommitWait) {
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
     delete attempt.stageCommitWait;
@@ -14822,8 +14830,9 @@ function resumeLegacyCapacityPark(pipeline: Pipeline): boolean {
     || pipeline.cursor?.state !== "committing" || attempt?.verdict?.status !== "pass"
     || attempt.settlementAdmissionRetry?.failures !== 3 || pipeline.remoteAction?.state === "pending"
     || (operation && (operation.state !== "settled" || operation.epoch !== pipeline.delivery?.epoch))) return false;
+  // Retained controllers appended different operator instructions to this reason.
   const custody = attempt.state === "needs_decision" && pipeline.stateDetail === attempt.error
-    && attempt.error === `settling the stage push: ${legacyCapacityPark}\n${CUSTODY_ACCEPTANCE_RECOVERY}`;
+    && attempt.error?.split("\n", 1)[0] === `settling the stage push: ${legacyCapacityPark}`;
   if (!custody && !(attempt.state === "passed" && pipeline.stateDetail === `publishing the passed stage: ${legacyCapacityPark}`)) return false;
   if (operation && supersededAdmission(operation)) operation.result!.outcome = "superseded";
   attempt.state = custody ? "committing" : "passed";
@@ -18272,6 +18281,7 @@ async function applyPipelinePatch(
         if (custodyAcceptance) {
           // Custody parks before completedAt; the acceptance completes the pass.
           acceptedAttempt.completedAt ??= ports.now();
+          delete acceptedAttempt.custodyRefusedHead;
           if (current.delivery) deliveryJournal(current, "recovery", `accepted reviewed head ${accepted} after commit custody was refused: ${
             redactBounded((current.stateDetail ?? "").split("\n")[0]!, 300)}`, actor?.kind === "agent" ? actor.conversationId : null);
         } else if (mailboxAcceptance) {
