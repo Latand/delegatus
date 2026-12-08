@@ -108,7 +108,7 @@ import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
 import { machinePassAuthority } from "@/lib/memory/curation/store";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { attestDeployerGrant } from "@/lib/orchestrator/deployerGrant";
+import { attestDeployerGrant, attestUpdatePanelGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 
 const SUGGEST_SCAN_LIMIT = 80;
 const SUGGEST_MAX = 10;
@@ -212,6 +212,9 @@ export interface SpawnCommandDependencies {
    * through the origin classifier.
    */
   internalGrant?(): { sessionClass: McpSessionClass; mcpServers: readonly string[] } | null;
+
+  /** One verified SHA authorized by the server for an Update panel launch. */
+  deployerGrant?(): DeployerGrantApproval | null;
 
   /** The activity dashboard's request ledger; never throws. */
   recordOperatorRequest?: typeof recordOperatorRequest;
@@ -926,6 +929,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        the same durable launch identity. Keep the request assembled at this
        seam so the terminal receipt retains the lineage, origin, grants and
        pipeline evidence a runnable receipt would carry. */
+    const deployerTarget = [role.value?.role, role.value?.params, cwd, explicitProject] as const;
+    const updatePanelGrant = dependencies.deployerGrant
+      ? attestUpdatePanelGrant(dependencies.deployerGrant(), ...deployerTarget) : null;
+    if (dependencies.deployerGrant && !updatePanelGrant) {
+      return NextResponse.json({ error: "The Update panel deploy grant does not match this launch" }, { status: 409 });
+    }
     const canonicalSpawnRequest = (
       accountId: string,
       launchProfile: ReturnType<typeof emptyLaunchProfile>,
@@ -940,9 +949,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       parentSource,
       telegramSeatGrant,
-      deployGrant: deployerService?.claim === "valid" && deployerService.service === "mcp"
-        ? attestDeployerGrant(registry, body.deployerLauncher, role.value?.role, role.value?.params, cwd, explicitProject)
-        : null,
+      deployGrant: updatePanelGrant ?? (deployerService?.claim === "valid" && deployerService.service === "mcp"
+        ? attestDeployerGrant(registry, body.deployerLauncher, ...deployerTarget) : null),
       parentSessionKey,
       parentArtifactPath,
       role: role.value?.role ?? null,

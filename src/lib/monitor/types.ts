@@ -1223,6 +1223,7 @@ export interface SeatTickProjectState {
   /** Last confirmed wake bounding the backlog held for that host loss. */
   unreachableBacklogSince?: string | null;
   hostRecovery?: import("./seatHostRecovery").SeatHostRecovery;
+  hostRecoveryAlarm?: import("./seatHostRecovery").SeatHostRecoveryAlarm;
   autoRotation?: import("./seatAutoRotation").SeatAutoRotationState;
   authIncident?: SeatAuthIncident;
   /** Recovered credential scopes still owe their original operator notice. */

@@ -241,6 +241,7 @@ function deadSendAlternative(file: FileEntry): Capability {
     never mark a live card because the registry refuses edges over actively
     hosted chain ends. */
 export function surfaceFor(file: FileEntry, rv: RuntimeSessionView | null, opts: HostOptions = {}): StripSurface {
+  if (file.engine === "opencode") return "inert";
   if (file.engine === "shell") return "shell";
   if (file.supersededBy) return "superseded";
   const host = resolveHost(rv, opts);

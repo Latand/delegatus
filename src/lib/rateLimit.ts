@@ -239,7 +239,7 @@ export function rateLimitFromQuotaObservation(
 ): RateLimitState | null {
   if (!observation) return null;
   const observedAt = Date.parse(observation.observedAt);
-  const authCheckedAt = Date.parse(observation.authCheckedAt);
+  const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
   const remaining = effectiveRemaining({
     engine: observation.engine,
     accountId: observation.accountId,
