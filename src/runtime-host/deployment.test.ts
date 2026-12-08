@@ -39,6 +39,28 @@ function journal(name: string): RuntimeJournal {
   return new RuntimeJournal(path.join(dir, "runtime.sqlite"), { now: () => 1_000 });
 }
 
+test("recovery retires a legacy artifact wait while preserving its reason", async () => {
+  const reason = "Artifact evidence remained pending in the retired explicit revision flow";
+  let row = {
+    deploymentId: "legacy-artifact-wait", idempotencyKey: "legacy-wait-key", requestedRevision: "a".repeat(40), revision: "a".repeat(40),
+    phase: "waiting-for-artifact", terminal: false, candidate: null, previous: null,
+    mcpRuntime: { candidate: null, previous: null, publications: [], health: [] }, health: [], error: reason,
+    owner: { pid: 10, startIdentity: "old" }, createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z", revisionNumber: 1,
+  } as unknown as ViewerDeploymentStatus;
+  const fakeJournal = {
+    activeViewerDeployment: () => row,
+    updateViewerDeployment: (_id: string, update: Partial<ViewerDeploymentStatus>) => {
+      row = { ...row, ...update, revisionNumber: row.revisionNumber + 1 } as ViewerDeploymentStatus;
+      return row;
+    },
+  } as unknown as RuntimeJournal;
+  const adapter = new FakeDeploymentAdapter();
+  const coordinator = new ViewerDeploymentCoordinator(fakeJournal, adapter, { pid: 11, startIdentity: "new" });
+  const recovered = await coordinator.recover();
+  expect(recovered).toMatchObject({ phase: "failed", terminal: true, error: reason });
+  expect(adapter.calls.some(call => call.startsWith("build:"))).toBe(false);
+});
+
 test("reconciliation fences a deployment while resolution is held, across host restart", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-deploy-fenced-"));
   sandboxes.push(dir);

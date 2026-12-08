@@ -1,5 +1,6 @@
 import { snapshotSpawnsFromRegistry, type RegistryFile, type SnapshotSpawnProjection } from "@/lib/agent/registry";
-import type { FileEntry, TranscriptEngine } from "@/lib/types";
+import { readOpenCodeSnapshot } from "@/lib/scanner/opencodeSessions";
+import type { FileEntry } from "@/lib/types";
 
 import { compactText } from "./compactText";
 import { freshness, listPresence, sessionSummary } from "./presenceStore";
@@ -57,19 +58,21 @@ function validateExplicitMembership(session: StoredViewSession, explicit: readon
     reports. The return type carries the narrowing so the engine reaches
     `SnapshotConversation` without a cast: a widened filter over a cast field is
     exactly how an OpenClaw entry would have been published as Claude. */
-function isTranscriptEntry(entry: FileEntry | undefined): entry is FileEntry & { engine: TranscriptEngine } {
-  return entry?.engine === "claude" || entry?.engine === "codex" || entry?.engine === "openclaw" || entry?.engine === "copilot" || entry?.engine === "antigravity";
+type SnapshotEntry = FileEntry & { engine: SnapshotConversation["engine"] };
+
+function isTranscriptEntry(entry: FileEntry | undefined): entry is SnapshotEntry {
+  return entry?.engine === "claude" || entry?.engine === "codex" || entry?.engine === "openclaw" || entry?.engine === "copilot" || entry?.engine === "antigravity" || entry?.engine === "opencode";
 }
 
 function transcriptEntry(
   byPath: ReadonlyMap<string, FileEntry>,
   pathname: string,
-): (FileEntry & { engine: TranscriptEngine }) | undefined {
+): SnapshotEntry | undefined {
   const entry = byPath.get(pathname);
   return isTranscriptEntry(entry) ? entry : undefined;
 }
 
-function conversation(entry: FileEntry & { engine: TranscriptEngine }): SnapshotConversation {
+function conversation(entry: SnapshotEntry): SnapshotConversation {
   const attention = entry.pendingQuestion ? { state: "question" as const, since: entry.pendingQuestion.askedAt } : entry.waitingInput ? { state: "terminal" as const, since: new Date(entry.waitingInput.since * 1000).toISOString() } : entry.activity === "stalled" ? { state: "stalled" as const, since: new Date(entry.mtime * 1000).toISOString() } : null;
   return { path: entry.path, project: entry.project, title: entry.title, engine: entry.engine, model: entry.model, activity: entry.activity, proc: entry.proc, attention };
 }
@@ -95,7 +98,7 @@ export async function composeSnapshot(input: { request: SnapshotRequestV1; files
       ? snapshotSpawnsFromRegistry(input.registry, launchIds)
       : input.snapshotSpawns?.(launchIds) ?? {};
   const stubs: SnapshotSpawnStub[] = [];
-  const resolvedEntries: Array<{ entry: FileEntry & { engine: TranscriptEngine }; resolvedFrom?: string }> = [];
+  const resolvedEntries: Array<{ entry: SnapshotEntry; resolvedFrom?: string }> = [];
   const seenPaths = new Set<string>();
   for (const pathname of scope.all) {
     if (resolvedEntries.length + stubs.length >= MAX_SCOPE_PATHS) break;
@@ -134,16 +137,18 @@ export async function composeSnapshot(input: { request: SnapshotRequestV1; files
   }
   const returnedPaths = resolvedEntries.map(({ entry }) => entry.path);
   let textRemaining = MAX_TEXT_BYTES;
-  const conversations = resolvedEntries.map(({ entry, resolvedFrom }) => {
+  const conversations: SnapshotConversation[] = [];
+  for (const { entry, resolvedFrom } of resolvedEntries) {
     const card = conversation(entry);
     if (resolvedFrom) card.resolvedFrom = resolvedFrom;
     if (input.request.text?.include !== false) {
-      const text = compactText(entry, input.request.text?.lastMessages ?? 6, input.request.text?.maxCharsPerConversation ?? 3000, textRemaining);
+      const openCode = entry.engine === "opencode" ? await readOpenCodeSnapshot(entry.path) : null;
+      const text = compactText(entry, input.request.text?.lastMessages ?? 6, input.request.text?.maxCharsPerConversation ?? 3000, textRemaining, openCode?.data);
       textRemaining -= text.messages.reduce((total, message) => total + Buffer.byteLength(message.text, "utf8"), 0);
       card.text = text;
     }
-    return card;
-  });
+    conversations.push(card);
+  }
   const omittedCount = scope.all.length - returnedPaths.length - stubs.length;
   const snapshot: ViewerSnapshotV1 = {
     ok: true, schemaVersion: 1, capability: "viewer.snapshot", generatedAt: new Date(now).toISOString(),
