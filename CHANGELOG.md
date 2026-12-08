@@ -232,8 +232,8 @@ compatibility raises the major version.
   ([#4638]).
 - **Dependencies.** `ws` moves to 8.23.0. The Sigstore provenance libraries are
   pinned to `@sigstore/bundle` 4.0.0, `@sigstore/tuf` 4.0.2 and `@sigstore/verify`
-  3.1.1. Their dependency graph drops `tar` and resolves `cross-spawn` 7.1.2
-  without an override. The new pins preserve the production cut's Node support.
+  3.1.1. These pins remove `tar` and preserve the production cut's Node support.
+  The package dependency graph resolves `cross-spawn` 7.1.2 without an override.
 
 ### Maintainer notes
 - **Synthetic candidate performance.** CI measures each release artifact once
