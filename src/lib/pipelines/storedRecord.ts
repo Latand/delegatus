@@ -141,6 +141,7 @@ function isProviderWait(value: unknown): boolean {
     && (wait.receiptWaitStartedAt === undefined || dated(wait.receiptWaitStartedAt))
     && (wait.capacityProbes === undefined || Number.isSafeInteger(wait.capacityProbes) && Number(wait.capacityProbes) >= 0)
     && (wait.retryCancelled === undefined || typeof wait.retryCancelled === "boolean")
+    && (wait.hostRetirementBlockedBy === undefined || typeof wait.hostRetirementBlockedBy === "string" && wait.hostRetirementBlockedBy.length <= 300)
     && (wait.stageRetry === undefined || (
       wait.stageRetry !== null && typeof wait.stageRetry === "object" && !Array.isArray(wait.stageRetry)
       && isNullableString((wait.stageRetry as Record<string, unknown>).controlGeneration)
@@ -649,6 +650,8 @@ function isUnconfirmedHost(value: unknown): value is PipelineUnconfirmedHost {
     && isNullableString(host.conversationId)
     && isNullableString(host.agentPath)
     && (host.paneId === undefined || isNullableString(host.paneId))
+    && (host.launchId === undefined || isNullableString(host.launchId))
+    && (host.parkedRefusal === undefined || host.parkedRefusal === true)
     && isNullableString(host.operationId)
     && typeof host.detail === "string"
     && typeof host.at === "string";

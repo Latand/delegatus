@@ -22,8 +22,6 @@ import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFen
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { previewAgentMemoryCap, PIPELINE_MEMORY_DEFAULT_ROLE } from "@/lib/runtime/agentMemorySettings";
-import { readSelf } from "@/lib/links/self";
-import { readFileConfirmationLink } from "@/lib/telegram/bot/fileConfirmationContract";
 import { STAGE_RETIREMENT } from "@/lib/flows/retirement";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { readCurationPanel } from "@/lib/memory/curation/answer";
@@ -44,7 +42,7 @@ import { PrototypeError } from "@/lib/prototypeReview/input";
 import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
-import type { DecidePrototypeInput, PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
@@ -133,11 +131,12 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, readExistingPrototypeDismissals, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, existingPrototypeDismissal, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
-import { seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import { refreshFormReceiptMedia, seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import { legatusHistoryTailLine, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import {
   CONVERSATION_PATH_EXAMPLE,
@@ -925,8 +924,9 @@ async function dispatchViewerControl(
       ...(typeof result.retryAfterSeconds === "number" ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
       ...(pathname === "/api/external-relay/clone-requests" && result.code === "clone_request_open" && objectRecord(result.open) ? { open: result.open } : {}),
       ...(Array.isArray(result.sentMessageIds) && result.sentMessageIds.every((id) => typeof id === "number") ? { sentMessageIds: result.sentMessageIds } : {}),
-      ...(readFileConfirmationLink(result.confirmation) ? { confirmation: readFileConfirmationLink(result.confirmation) } : {}),
       ...(text(result.secretClass) ? { secretClass: text(result.secretClass) } : {}),
+      ...(result.code === "document_secret" && typeof result.line === "number" && Number.isSafeInteger(result.line) && result.line > 0 ? { line: result.line } : {}),
+      ...(pathname === "/api/telegram/bot/agent" && result.code === "document_secret" && text(result.location) ? { location: text(result.location) } : {}),
       ...(refusals.length ? { refusals } : {}),
     });
   }
@@ -2467,7 +2467,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     const reportTarget = repository.toLowerCase() === delegatedIssueRepository;
     const legatusPublisher = reportTarget && (initialLegatus || caller.role === "legatus" || currentLegatusSeat(seat));
     if (delegated || legatusPublisher || current.priorDelegatedReport) {
-      if (readExistingPrototypeDismissals().get(`prototype:${current.id}`)?.taskId === current.taskId) throw operatorRequired();
+      if (existingPrototypeDismissal(current.id)?.taskId === current.taskId) throw operatorRequired();
       const publisher = runWithMcpCallerResolution(() => attributionOf(dependencies));
       const active = project && orchestratorSeatFor(project).active;
       if (!active || active.conversationId !== seat || active.seatEpoch !== held[0]?.seatEpoch
@@ -3036,7 +3036,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   /* Clearing a lane off the operator's queue is the dismissal service's write
      (docs/design/needs-attention.md §5): the same gate and the same attributed
      record `dismiss_attention` writes. */
-  if (action === "dismiss" || action === "undismiss") return pipelineDismissal(pipelineId, action, args, dependencies);
+  if (action === "dismiss" || action === "undismiss") return pipelineDismissal(pipelineId, action, args, dependencies, context);
   const assertSource = action === "set-src" ? pipelineSourceAuthority(dependencies, context) : assertWorkspaceMcpCall;
   const request = action === "set-src" ? pipelineSourceRequest(args) : withoutKeys(args, ["pipelineId", ...(PIPELINE_RECEIPT_ACTIONS.has(action) ? [] : ["clientRequestId"]), "full", "compact", "includeHints"]);
   /* A guard field stated on an action it does not guard is refused from the
@@ -3044,11 +3044,9 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
      released, so the corrected call may keep its clientRequestId (#3741). */
   const guardShape = stageGuardShapeError(request as PatchPipelineRequest);
   if (guardShape) throw new McpUnadmittedRefusal(guardShape.error ?? "invalid guard field", { field: guardShape.field, status: guardShape.status });
-  const before = dependencies.readPipelineRecord
-    ? dependencies.readPipelineRecord(pipelineId)
-    : dependencies.getPipelines?.().pipelines.find(pipeline => pipeline.id === pipelineId);
+  const before = readPipelineById(dependencies, pipelineId);
   const beforeFields = fieldValues(before);
-  if (action === "retry-stage") retryStageLaunch(request, before ?? null);
+  if (action === "retry-stage") retryStageLaunch(request, before);
   /* Decisions, pause/resume and graph edits carry the server-attributed actor. */
   const result = action === "skip-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, pauseResumeActorOf(dependencies), assertWorkspaceMcpCall)
@@ -3056,6 +3054,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
     if (result.code === STAGE_RETIREMENT.code) throw new McpToolRefusal(message, { ...STAGE_RETIREMENT, retryable: false });
+    if (result.code === "PIPELINE_ARCHIVED") throw new McpToolRefusal(message, { code: result.code, status: result.status, retryable: false });
     // Invalid arguments require a corrected call; an unchanged automatic retry
     // cannot fix them. Preserve diagnostics without asserting that no effect ran.
     if (result.status === 400) throw new McpToolRefusal(message, {
@@ -3159,14 +3158,16 @@ function retryStageLaunch(request: Record<string, unknown>, pipeline: Pipeline |
   delete request.stageId;
 }
 
-async function pipelineDismissal(pipelineId: string, action: "dismiss" | "undismiss", args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
-  const read = () => dependencies.readPipelineRecord
-    ? dependencies.readPipelineRecord(pipelineId)
-    : dependencies.getPipelines?.().pipelines.find((pipeline) => pipeline.id === pipelineId) ?? null;
-  const beforeFields = fieldValues(read());
-  const outcome = await dismissThroughService({ kind: "pipeline", pipelineId }, action === "undismiss", mcpOperationId("pipeline_action", requestId(args)), dependencies);
-  const after = read();
-  if (!after) throw new Error("pipeline not found");
+async function pipelineDismissal(pipelineId: string, action: "dismiss" | "undismiss", args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const beforeFields = fieldValues(readPipelineById(dependencies, pipelineId));
+  const outcome = await dismissThroughService({ kind: "pipeline", pipelineId }, action === "undismiss",
+    mcpOperationId("pipeline_action", requestId(args)), dependencies, undefined, () => {
+      context?.assertCaller?.();
+      assertWorkspaceMcpCall();
+      assertPipelineSeatAuthority(dependencies);
+    });
+  const after = readPipelineById(dependencies, pipelineId);
+  if (!after) throw new McpToolRefusal("pipeline not found", { code: "PIPELINE_NOT_FOUND", status: 404, retryable: false });
   return redactPayload({
     ...pipelineActionAcknowledgement(after, fullAnswer(args)),
     revision: recordRevision(after),
@@ -3816,7 +3817,12 @@ function boundedTailLines(lines: readonly string[], maxChars: number): { lines: 
 function conversationTailAnswer(
   tail: { lines: string[]; bytes: number; truncated: boolean },
   args: McpToolArgs,
+  project?: LegatusHistoryProjection,
 ) {
+  if (project) {
+    const lines = tail.lines.map(line => legatusHistoryTailLine(line, project)).filter(Boolean);
+    tail = { ...tail, lines, bytes: Buffer.byteLength(lines.join("\n")) };
+  }
   if (fullAnswer(args)) return { lines: tail.lines, bytes: tail.bytes, truncated: tail.truncated };
   const bounded = boundedTailLines(tail.lines, Math.max(1, Math.min(16_000, integer(args.maxChars, CONVERSATION_TAIL_LINE_CHARS))));
   return {
@@ -3893,13 +3899,14 @@ async function getConversation(
       throw error;
     }
     throwIfCallEnded(context);
+    const workspace = context.workspaceTranscript?.(answer.tail.path);
     return redactPayload({
       conversationId: answer.record.conversationId,
       transcriptPath: answer.tail.path,
-      project: answer.record.project,
+      project: workspace?.project ?? answer.record.project,
       engine: answer.record.engine,
       scanned: false,
-      tail: conversationTailAnswer(answer.tail, args),
+      tail: conversationTailAnswer(answer.tail, args, workspace?.projectText),
       ...selectedContextEcho(selected.target),
     });
   }
@@ -3929,16 +3936,18 @@ async function getConversation(
     }
   }
   if (!entry || (entry.engine !== "claude" && entry.engine !== "codex")) throw new Error("conversation not found");
+  const workspace = context.workspaceTranscript?.(entry.path);
+  const projectText = workspace?.projectText;
   if (pathTailLines !== undefined) {
     if (!targeted?.tail) throw new Error("conversation tail is unavailable");
     return redactPayload({
       conversationId: (conversation?.id ?? entry.conversationId) || null,
       transcriptPath: entry.path,
-      project: entry.project,
-      title: entry.title,
+      project: workspace?.project ?? entry.project,
+      title: projectText ? "Legatus" : entry.title,
       engine: entry.engine,
       scanned: false,
-      tail: conversationTailAnswer(targeted.tail, args),
+      tail: conversationTailAnswer(targeted.tail, args, projectText),
       ...(targeted.truncated === true ? {
         truncated: true,
         hint: targeted.hint ?? PARTIAL_CONVERSATION_DEADLINE_HINT,
@@ -3947,7 +3956,12 @@ async function getConversation(
     });
   }
   if (!targeted?.session) throwIfCallEnded(context);
-  const session = targeted.session ?? readSession(entry.path, entry.engine);
+  const source = targeted.session ?? readSession(entry.path, entry.engine);
+  const projectRecords = (records: SessionRecord[]) => projectText ? records.flatMap(record => {
+    const text = projectText(record.text, record.role);
+    return text ? [{ ...record, text }] : [];
+  }) : records;
+  const session = { messages: projectRecords(source.messages), tools: projectRecords(source.tools) };
   const partialAtDeadline = targeted.truncated === true || callDeadlineExceeded(context);
   if (!partialAtDeadline) throwIfCallEnded(context);
   const maxRecords = Math.max(1, Math.min(500, integer(args.maxRecords, 100)));
@@ -3977,8 +3991,8 @@ async function getConversation(
   return redactPayload({
     conversationId: (conversation?.id ?? entry.conversationId ?? requestedId) || null,
     transcriptPath: entry.path,
-    project: entry.project,
-    title: entry.title,
+    project: workspace?.project ?? entry.project,
+    title: projectText ? "Legatus" : entry.title,
     engine: entry.engine,
     messages: messages.records,
     tools: tools.records,
@@ -4085,6 +4099,7 @@ async function conversationMessages(
     });
   }
   try {
+    const projectText = context.workspaceTranscript?.(transcriptPath).projectText;
     if (!engine) {
       engine = conversationEngineForRoot(pinned.rootName);
       if (!engine) {
@@ -4127,7 +4142,13 @@ async function conversationMessages(
         descriptor: pinned.descriptor,
         size: pinned.stat.size,
         engine,
-      }, { kinds, roles, since, limit, maxChars, cursor, redactText: context.redactText });
+      }, { kinds, roles, since, limit, maxChars, cursor,
+      redactText: projectText
+        ? (value, record) => {
+          const visible = projectText(value, record.role);
+          return context.redactText && visible ? context.redactText(visible) : visible;
+        }
+        : context.redactText });
     } catch (error) {
       if (error instanceof StaleMessagesCursorError) {
         throw new McpToolRefusal(error.message, { code: "conversation_messages_cursor_stale" });
@@ -4141,7 +4162,9 @@ async function conversationMessages(
       });
     }
     /* sign-in-and-team §7.1: a human message names its member. */
-    const authored = withRecordAuthors(conversationId, transcriptPath, page.records, {
+    const projectedRecords = projectText ? page.records.filter(record => record.text) : page.records;
+    const authored = projectText ? { records: projectedRecords, scannedBytes: 0 }
+      : withRecordAuthors(conversationId, transcriptPath, page.records, {
       descriptor: pinned.descriptor, size: pinned.stat.size, engine, redactText: context.redactText,
     });
     const scanned = authored.scannedBytes > 0
@@ -6484,20 +6507,6 @@ async function telegramBotSend(args: McpToolArgs, control: ViewerControlDependen
   return redactPayload(result);
 }
 
-function telegramFileConfirmation(value: unknown) {
-  const link = readFileConfirmationLink(value);
-  if (!link) return null;
-  const published = readSelf()?.publicUrl;
-  let origin = viewerControlOrigin();
-  if (published) {
-    try {
-      const url = new URL(published);
-      if ((url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password) origin = url.origin;
-    } catch { /* An invalid saved address keeps the local control origin. */ }
-  }
-  return { ...link, url: new URL(link.url, origin).href };
-}
-
 async function telegramBotSendMedia(args: McpToolArgs, control: ViewerControlDependencies): Promise<McpToolPayload> {
   const result = await dispatchControl(control)("/api/telegram/bot/agent", {
     op: "send_media",
@@ -6510,10 +6519,11 @@ async function telegramBotSendMedia(args: McpToolArgs, control: ViewerControlDep
     ...(args.silent === true ? { silent: true } : {}),
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
-      const code = error.details.code;
-      const confirmation = telegramFileConfirmation(error.details.confirmation);
-      throw new McpToolRefusal(confirmation ? error.message.replace(readFileConfirmationLink(error.details.confirmation)!.url, confirmation.url) : error.message, { code, retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
-        ...(confirmation ? { confirmation } : {}),
+      const { code, secretClass, line, location } = error.details;
+      throw new McpToolRefusal(error.message, { code, retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
+        ...(typeof secretClass === "string" ? { secretClass } : {}),
+        ...(typeof line === "number" ? { line } : {}),
+        ...(typeof location === "string" ? { location } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals) } : {}) });
     }
     throw error;
@@ -6536,15 +6546,15 @@ async function telegramBotSendDocument(args: McpToolArgs, control: ViewerControl
   }, callerCapabilityHeaders()).catch((error: unknown) => {
     if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
       const code = error.details.code;
-      const confirmation = telegramFileConfirmation(error.details.confirmation);
-      const { retryAfterSeconds, secretClass } = error.details;
-      throw new McpToolRefusal(confirmation ? error.message.replace(readFileConfirmationLink(error.details.confirmation)!.url, confirmation.url) : error.message, {
+      const { retryAfterSeconds, secretClass, line, location } = error.details;
+      throw new McpToolRefusal(error.message, {
         code,
         retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
-        ...(confirmation ? { confirmation } : {}),
         ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals) } : {}),
         ...(typeof retryAfterSeconds === "number" ? { retryAfterSeconds } : {}),
         ...(typeof secretClass === "string" ? { secretClass } : {}),
+        ...(typeof line === "number" ? { line } : {}),
+        ...(typeof location === "string" ? { location } : {}),
       });
     }
     throw error;
@@ -6817,9 +6827,14 @@ function mergeFields(pipeline: Pipeline): { mergeOnReview: boolean; bridgeReport
   };
 }
 
+function readPipelineById(dependencies: ViewerMcpDomainDependencies, pipelineId: string): Pipeline | null {
+  return dependencies.readPipelineRecord ? dependencies.readPipelineRecord(pipelineId)
+    : dependencies.getPipelines?.().pipelines.find(row => row.id === pipelineId) ?? null;
+}
+
 async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies = productionDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
   const pipelineId = required(args, "pipelineId");
-  const pipeline = dependencies.readPipelineRecord ? dependencies.readPipelineRecord(pipelineId) : dependencies.getPipelines().pipelines.find(row => row.id === pipelineId);
+  const pipeline = readPipelineById(dependencies, pipelineId);
   if (!pipeline) {
     /* #1835: a create queued during a handover was answered with this id. */
     const queued = queuedPipelineCreationStatus(pipelineId);
@@ -7179,22 +7194,24 @@ async function listPipelines(
   board.assert();
   throwIfCallEnded(context);
   const states = stringSet(args.state, ["open", "draft", "provisioning", "running", "paused", "needs_decision", "needs_review", "completed", "closed"]);
-  const scope = { project: board.project, states, includeClosed: args.includeClosed === true,
-    ids: stringSet(args.ids), query: normalizedBoardQuery(text(args.query)), updatedSince: sinceTime(args.updatedSince),
+  const ids = stringSet(args.ids);
+  const scope = { project: board.project, states, includeClosed: args.includeClosed === true || (ids.length > 0 && args.includeClosed !== false),
+    ids, query: normalizedBoardQuery(text(args.query)), updatedSince: sinceTime(args.updatedSince),
     queryIds: undefined as string[] | undefined };
   const includeArchived = scope.includeClosed && !scope.ids.length;
+  const selection = dependencies.pipelineSelectionSource?.(includeArchived || ids.length > 0);
+  const read = dependencies.readPipelineRecord ?? selection?.read;
   // Resolve explicit ids once so PR matching and paging share the same
   // hot-or-archive records without traversing either collection.
-  const requested = scope.ids.length && dependencies.readPipelineRecord
-    ? new Map(scope.ids.flatMap(id => {
-      const row = dependencies.readPipelineRecord!(id);
+  const requested = ids.length && read
+    ? new Map(ids.flatMap(id => {
+      const row = read(id);
       return row ? [[id, row] as const] : [];
     }))
     : undefined;
   const number = pullRequestQuery(scope.query);
   if (number !== null) scope.queryIds = (requested ? [...requested.values()] : pipelineReferenceRows(dependencies, scope.project, includeArchived))
     .filter(row => (!scope.project || canonicalProject(row.project) === scope.project) && pipelineMatchesPr(row, number)).map(row => row.id).sort();
-  const selection = dependencies.pipelineSelectionSource?.(includeArchived);
   // Explicit ids share get_pipeline's hot-or-archive lookup. Keep ordinary
   // lists on their scalar selection index and materialize only requested rows.
   const source = selection && requested
@@ -8722,6 +8739,10 @@ async function dismissThroughService(
     const task = target.taskId === null ? null : dependencies.loadTasks().find(t => t.id === target.taskId);
     if (!round && !task) throw new McpToolRefusal("prototype review not found", { code: "REVIEW_NOT_FOUND" });
     rawProject = (round ?? task)!.project;
+  } else if (target.kind === "pipeline") {
+    const lane = readPipelineById(dependencies, target.pipelineId);
+    if (!lane) throw new McpToolRefusal("pipeline not found", { code: "PIPELINE_NOT_FOUND", status: 404, retryable: false });
+    rawProject = lane.project;
   } else if (target.kind === "conversation" && target.path?.startsWith("spawn:")) {
     const snapshot = dependencies.registrySnapshot();
     const receipt = snapshot.receipts?.[target.path.slice(6)];
@@ -8739,7 +8760,8 @@ async function dismissThroughService(
   const project = canonicalOrchestratorProject(rawProject);
   const verdict = permitAttentionDismissal(authority, seats, project);
   if (!verdict.allowed) {
-    throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: verdict.refusedAs });
+    throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: verdict.refusedAs,
+      ...(target.kind === "pipeline" ? { retryable: false } : {}) });
   }
   const attribution = attributionOf(dependencies);
   const by: DismissedBy = {
@@ -8757,7 +8779,8 @@ async function dismissThroughService(
       { undo, operationKey, project, reason, assertCurrent, ...(dependencies.dismissalPorts ? { ports: dependencies.dismissalPorts } : {}) },
     );
   } catch (error) {
-    if (error instanceof DismissalError) throw new McpToolRefusal(error.message, { code: error.code, status: error.status });
+    if (error instanceof DismissalError) throw new McpToolRefusal(error.message, { code: error.code, status: error.status,
+      ...(error.code === "PIPELINE_NOT_FOUND" || error.code === "DISMISS_NOT_PERMITTED" ? { retryable: false } : {}) });
     throw error;
   }
 }
@@ -9280,7 +9303,7 @@ function legatusReadTarget(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     retainResponseAuthority(context ?? {}, () => {
       runWithMcpCallerResolution(() => assert(target.project));
       const current = legatusFormTarget(conversationId, reviewId, target.taskId);
-      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch)
+      if (current.project !== target.project || current.seatEpoch !== target.seatEpoch || current.mediaAuthority !== target.mediaAuthority)
         throw new McpToolRefusal("form access changed", { code: "workspace_forbidden", retryable: false });
     });
     return { scope, caller: () => runWithMcpCallerResolution(() => { assert(target.project); return conversationId; }) };
@@ -10131,8 +10154,14 @@ export function viewerMcpBindings(
       if (!capability) throw new Error("prototype reads require an identified caller");
       return viewerControlForCall(controlDependencies,context).post("/api/prototype-reviews/read",withoutKeys(args,["clientRequestId"]),{ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability,
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
-    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => args.reviewId !== undefined
-        ? (await readLegatusForm(args, domainDependencies, controlDependencies, context)).scope : prototypeReceiptScope("read",args,controlDependencies,context),
+    },{ receiptScope: async (args: McpToolArgs,context?: McpToolCallContext) => {
+      if (args.reviewId === undefined) return prototypeReceiptScope("read", args, controlDependencies, context);
+      const { payload, scope } = await readLegatusForm(args, domainDependencies, controlDependencies, context);
+      if (context && Array.isArray(payload.rounds)) context.refreshPrototypeFormReceipt = saved => Array.isArray(saved.rounds)
+        ? { ...saved, rounds: refreshFormReceiptMedia(saved.rounds as PrototypeRoundRead[], payload.rounds as PrototypeRoundRead[]) }
+        : saved;
+      return scope;
+    },
       replayReceiptScope: (args: McpToolArgs) => args.reviewId === undefined ? prototypeSeatReceiptScope("read", args, domainDependencies) : null }),
     legatus_decide: legatusDecideBinding(domainDependencies, controlDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
