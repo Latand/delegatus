@@ -1,0 +1,43 @@
+{
+  "stage": "visual",
+  "pipeline": "ddc7bf86",
+  "head": "ccb91ac7566d125f34892753d440cedb3a691ea3",
+  "procedure": "git archive of the head into stage scratch, node_modules linked; isolated HOME/XDG/LLV_STATE_DIR/TMPDIR, LLV_VIEWER_CONTROL_URL on a closed port, LLV_GATE_RUNNER=off, Chrome via a wrapper with a short mktemp TMPDIR; taskset -c 16-19 bash scripts/gate-slot.sh bun test <driver> -t <filter>; one run at a time under go/visual.json (valid to 15:13:34Z)",
+  "runs": [
+    {
+      "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+      "filter": "needs-you forms only",
+      "attempt": 1,
+      "result": "Chrome refused to start: socket path too long (TMPDIR under stage scratch); no frames",
+      "at": "2026-12-08T14:42Z"
+    },
+    {
+      "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+      "filter": "needs-you forms only",
+      "attempt": 2,
+      "result": "1 pass, 0 fail, 76.5 s",
+      "frames": "desktop-stops/ (1440, 1000, 440, 390; uk, en; light, dark)",
+      "at": "2026-12-08T14:43Z"
+    },
+    {
+      "driver": "src/components/mobile/issue1671Evidence.browser.test.tsx",
+      "filter": "counts the forms that wait",
+      "result": "1 pass, 0 fail, 86.0 s",
+      "frames": "phone-forms/ (560, 475, 390; forms 9/0/27; uk, en; light, dark)",
+      "at": "2026-12-08T14:45Z"
+    },
+    {
+      "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+      "filter": "header button holds only waiting forms",
+      "result": "1 pass, 0 fail, 116.3 s",
+      "frames": "desktop-forms/ (1440-664; forms 9/0/27; uk, en; light, dark)",
+      "at": "2026-12-08T14:47Z"
+    }
+  ],
+  "cases": {
+    "0 forms + 5 stopped lanes": "framed (desktop-stops/none-*): island 0 and muted, rail 0, tab title without a number, phone draws no ⚠, empty column; the project board still marks the stopped lanes (finding 1)",
+    "1 form + 5 stopped lanes, answering removes it": "not framed: no existing Needs-you block renders exactly one form beside stops or answers a form; the stops scene holds 1 form + 2 secret requests + 6 stops (counters 3)",
+    "2 forms": "not framed: the forms blocks render 9, 0 and 27"
+  },
+  "verdict": "fail"
+}
