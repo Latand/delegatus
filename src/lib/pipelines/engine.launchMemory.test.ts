@@ -1,5 +1,7 @@
 import "./engineEnvironment.fixture";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { BUILD_ONLY, create, expect, harness, loadPipelines, patchPipeline, test, tickPipelines } from "./engine.fixture";
 
 const START = Date.parse("2026-11-26T10:00:00Z");
@@ -44,9 +46,37 @@ test("a memory-starved stage waits before launch admission, then starts the same
   expect((await patchPipeline(current().id, { action: "resume" }, h.ports)).pipeline?.state).toBe("running");
   await tickPipelines([], h.ports);
   expect(h.spawnInputs).toHaveLength(1);
-  expect(current()).toMatchObject({ state: "running", cursor: { state: "running" }, stateDetail: null });
+  expect(current()).toMatchObject({ state: "running", cursor: { state: "running" }, stateDetail: "resumed by operator" });
   expect(current().runs[0]!.attempts).toHaveLength(1);
   expect(attempt().launchMemoryWait).toBeUndefined();
+});
+
+test("a healthy sample ends the RAM wait while CPU admission holds the launch", async () => {
+  const h = harness();
+  let now = START;
+  let availableMiB: number | null = 1536;
+  h.ports.now = () => stamp(now);
+  h.ports.launchMemoryShortage = () => availableMiB;
+  await create(h.ports, BUILD_ONLY as never);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(attempt().launchMemoryWait?.startedAt).toBe(stamp(START));
+
+  const recovered = START + 5_000;
+  now = recovered;
+  availableMiB = null;
+  h.ports.cpuPressureHold = () => ({ since: recovered, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY });
+  await tickPipelines([], h.ports);
+  expect(current().stateDetail).toContain("held for CPU pressure");
+  expect(attempt().launchMemoryWait).toBeUndefined();
+  now = DEADLINE + 1;
+  availableMiB = 1664;
+  await tickPipelines([], h.ports);
+
+  expect(current()).toMatchObject({ state: "running", cursor: { state: "pending" },
+    stateDetail: "waiting for launch memory: 1664 MiB RAM available, 2048 MiB required" });
+  expect(attempt().launchMemoryWait).toMatchObject({ startedAt: stamp(now), rounds: 1, retryAfter: stamp(now + 5_000) });
+  expect(h.spawnInputs).toHaveLength(0);
 });
 
 test("a launch-memory deadline survives a controller process restart", async () => {
@@ -58,34 +88,18 @@ test("a launch-memory deadline survives a controller process restart", async () 
   await tickPipelines([], h.ports);
   expect(attempt().launchMemoryWait?.startedAt).toBe(stamp(START));
 
-  const result = spawnSync(process.execPath, ["test", import.meta.path, "-t", "resume saved launch memory wait"], {
+  const result = spawnSync(process.execPath, ["--no-env-file", fileURLToPath(new URL("./fixtures/launchMemoryRestart.ts", import.meta.url)),
+    current().id, stamp(DEADLINE)], {
     cwd: process.cwd(), encoding: "utf8", timeout: 20_000,
-    env: { ...process.env, LLV_TEST_LAUNCH_MEMORY_RESTART_STATE: process.env.LLV_STATE_DIR },
+    env: { ...process.env, NODE_ENV: "test", LLV_TEST_LAUNCH_MEMORY_RESTART: "1" },
   });
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stderr).toContain("1 pass");
+  expect(result.status, result.stderr || result.error?.message).toBe(0);
+  const report = JSON.parse(result.stdout.trimEnd().split("\n").at(-1)!);
+  expect(report).toMatchObject({ beforeDeadline: { state: "running", retryAfter: stamp(DEADLINE) }, starts: 0 });
   expect(current().state).toBe("needs_decision");
+  expect(current().stateDetail).toContain("Launch memory did not recover within 30 minutes (1664 MiB RAM available, 2048 MiB required)");
   expect(attempt().launchMemoryWait?.startedAt).toBe(stamp(START));
 }, 25_000);
-
-test.skipIf(!process.env.LLV_TEST_LAUNCH_MEMORY_RESTART_STATE)("resume saved launch memory wait", async () => {
-  const ownState = process.env.LLV_STATE_DIR!;
-  process.env.LLV_STATE_DIR = process.env.LLV_TEST_LAUNCH_MEMORY_RESTART_STATE!;
-  try {
-    const h = harness();
-    let now = DEADLINE - 1;
-    h.ports.now = () => stamp(now);
-    h.ports.launchMemoryShortage = () => 1664;
-    await tickPipelines([], h.ports);
-    expect(current().state).toBe("running");
-    expect(attempt().launchMemoryWait?.retryAfter).toBe(stamp(DEADLINE));
-    now = DEADLINE;
-    await tickPipelines([], h.ports);
-    expect(current().state).toBe("needs_decision");
-    expect(current().stateDetail).toContain("Launch memory did not recover within 30 minutes (1664 MiB RAM available, 2048 MiB required)");
-    expect(h.spawnInputs).toHaveLength(0);
-  } finally { process.env.LLV_STATE_DIR = ownState; }
-});
 
 test.each([true, false])("a memory refusal after reservation requires proof of non-execution (proof=%s)", async neverBegan => {
   const h = harness();

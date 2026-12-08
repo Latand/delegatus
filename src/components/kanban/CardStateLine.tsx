@@ -8,6 +8,7 @@ import { TooltipBubble, type BubblePosition } from "@/components/TooltipBubble";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fmtAgeSeconds } from "@/components/utils";
 import { useLocale } from "@/lib/i18n";
+import { currentLaunchMemoryWait } from "@/lib/pipelines/stageChip";
 import type { TaskPriority } from "@/lib/tasks/types";
 
 import { cardStatePopover, cardStateText, type CardState } from "./cardState";
@@ -199,11 +200,13 @@ export function CardStateLine({ state, nowMs, title, motion, priority, spend, on
   const { t, locale } = useLocale();
   const clock = (ms: number) => clockText(ms, locale, browserZone());
   const text = cardStateText(t, state, clock);
-  const timed = state.subject.kind === "lane" && state.subject.lane.retryAtMs !== null;
+  const lane = state.subject.kind === "lane" ? state.subject.lane : null;
+  const timed = lane !== null && lane.retryAtMs !== null;
+  const memoryWait = state.owner === "waiting" && lane && timed && currentLaunchMemoryWait(lane.pipeline);
   const age = text && !timed && state.sinceMs !== null ? fmtAgeSeconds(Math.max(0, (nowMs - state.sinceMs) / 1000)) : "";
   const prio = priority ? <PriorityMark priority={priority} /> : null;
   const sentence = text ? (
-    <span className="card-state-words" data-card-state-text="">
+    <span className="card-state-words" data-card-state-text="" data-card-memory-wait={memoryWait ? "" : undefined}>
       {text}
       {age ? <span className="card-state-age"> · {age}</span> : null}
     </span>

@@ -13,6 +13,7 @@ import { STDERR_READ_BYTES, startupStderrText, withoutUnterminatedSecret } from 
 import { bindHostExitWriter } from "./hostExit";
 import { spawnNativeWaitOwner } from "./nativeWaitOwner";
 import { beforeStructuredSetupExecOffLoop, retainStructuredSetupProcessOffLoop } from "./structuredSetupCustody";
+import { admitNativeLaunchMemory, SpawnMemoryRefused } from "@/lib/agent/spawnMemory";
 
 export interface AgentSignalDomain {
   policyVersion: 1;
@@ -61,6 +62,8 @@ export async function spawnManagedEngine(command: string, args: string[], option
   await beforeStructuredSetupExecOffLoop();
   assertCurrent?.();
   if (injected) {
+    const admission = admitNativeLaunchMemory();
+    if (admission) { await admission; assertCurrent?.(); }
     const child = (memory?.wrapSpawn(injected) ?? injected)(command, args, options);
     await retainStructuredSetupProcessOffLoop(child.pid);
     return child;
@@ -76,7 +79,7 @@ export async function spawnManagedEngine(command: string, args: string[], option
   const scope = memory && (memory.plan.mechanism === "scope" || memory.plan.cpu) ? memory.plan.unit : null;
   const capabilityEnv = sourceEnv.LLV_GATE_SLOT_LEASE ? { ...(options.env ?? process.env), LLV_GATE_SLOT_LEASE: sourceEnv.LLV_GATE_SLOT_LEASE } : undefined;
   try {
-    const child = await spawnSignalSandbox(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }, base as typeof spawn, scope, capabilityEnv, assertCurrent) as ChildProcessWithoutNullStreams;
+    const child = await spawnSignalSandbox(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }, base as typeof spawn, scope, capabilityEnv, assertCurrent, admitNativeLaunchMemory) as ChildProcessWithoutNullStreams;
     for (const waiter of waiters) waiter.retainExit(!signalDomain(child));
     return child;
   } catch (error) {
@@ -471,13 +474,16 @@ function cacheSignalTooling(parent: string, files: ReadonlyMap<string, Buffer>):
 /** The resource wrapper remains outside the namespace. An injected spawn is
  * the host tests' protocol seam; production callers always use this adapter. */
 export async function spawnSignalSandbox(command: string, args: string[], options: SpawnOptions,
-  start: typeof spawn = spawn, scope?: string | null, capabilityEnv = options.env ?? process.env, assertCurrent?: () => void): Promise<ChildProcess> {
+  start: typeof spawn = spawn, scope?: string | null, capabilityEnv = options.env ?? process.env, assertCurrent?: () => void,
+  admitMemory?: () => void | Promise<void>): Promise<ChildProcess> {
   assertCurrent?.();
   const launch = managedLaunch(command, args, options);
   const { bridged, routedOptions } = launch;
   const prepared = prepareLaunch(capabilityEnv, routedOptions.env, bridged);
   if ("off" in prepared) {
     // Main's launch path: the engine under its memory and CPU wrapper only.
+    const admission = admitMemory?.();
+    if (admission) { await admission; assertCurrent?.(); }
     const child = start(launch.command, launch.args, routedOptions);
     await (child as ChildProcess & { spawnReady?: Promise<void> }).spawnReady;
     await retainStructuredSetupProcessOffLoop(child.pid);
@@ -485,14 +491,16 @@ export async function spawnSignalSandbox(command: string, args: string[], option
     return child;
   }
   const { launcher, directory } = prepared;
+  const requiresExecAck = Boolean(assertCurrent || admitMemory);
   const receipt = path.join(directory, "ready.json");
   const diagnosticFile = options.env?.LLV_SIGNAL_IGNORE_NATIVE_STDIO === "1" ? `${directory}.stderr` : undefined;
   const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt,
-    LLV_SIGNAL_EXEC_ACK: assertCurrent ? "1" : undefined,
+    LLV_SIGNAL_EXEC_ACK: requiresExecAck ? "1" : undefined,
     ...(diagnosticFile ? { LLV_SIGNAL_DIAGNOSTIC: diagnosticFile } : {}) };
   const child = bridged ? start(launch.command, launch.args, { ...routedOptions, env })
     : start("python3", [launcher, "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   let stderr = "", failure: Error | undefined, closed = false;
+  let waitingDomain: AgentSignalDomain | undefined;
   // The head of the output keeps a secret's opening marker with its payload;
   // a clipped tail could start inside one and defeat redaction.
   const diagnostic = (chunk: unknown) => { if (stderr.length < STDERR_READ_BYTES) stderr = (stderr + String(chunk)).slice(0, STDERR_READ_BYTES); };
@@ -513,9 +521,11 @@ export async function spawnSignalSandbox(command: string, args: string[], option
         if ("off" in parsed) {
           await retainStructuredSetupProcessOffLoop(child.pid);
           recordSignalBoundaryOff(child, parsed.off, "managed");
-          if (assertCurrent) {
+          if (requiresExecAck) {
             if (!parsed.execAck) throw new Error("agent signal sandbox unavailable: fallback exec acknowledgement is unavailable");
-            assertCurrent();
+            assertCurrent?.();
+            const admission = admitMemory?.();
+            if (admission) { await admission; assertCurrent?.(); }
             fs.writeFileSync(path.join(directory, "exec.json"), "true", { mode: 0o600 });
             // The launcher removes its scratch after consuming the approval.
           } else {
@@ -526,11 +536,14 @@ export async function spawnSignalSandbox(command: string, args: string[], option
         }
         const domain = parsed.domain;
         if (parsed.handle !== child.pid || domain.directory !== directory || !agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
+        waitingDomain = domain;
         domains.set(child, domain);
         await retainStructuredSetupProcessOffLoop(domain.native.pid);
         if (!agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
-        if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         assertCurrent?.();
+        const admission = admitMemory?.();
+        if (admission) { await admission; assertCurrent?.(); }
+        if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         fs.writeFileSync(path.join(directory, "exec.json"), "true", { mode: 0o600 });
         return child;
       }
@@ -552,6 +565,14 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
       child.kill("SIGKILL");
       await Promise.race([closed, pause(3_000).then(() => { throw new Error("agent signal sandbox setup cleanup did not settle"); })]);
+    }
+    if (error instanceof SpawnMemoryRefused && waitingDomain) {
+      const roots = [waitingDomain.monitor, waitingDomain.bubblewrap, waitingDomain.init, waitingDomain.native];
+      const deadline = performance.now() + 3_000;
+      while (roots.some(root => processIdentityStatus(root) !== "dead")) {
+        if (performance.now() >= deadline) throw new Error("agent signal sandbox setup cleanup did not settle");
+        await pause(10);
+      }
     }
     fs.rmSync(directory, { recursive: true, force: true });
     throw error;

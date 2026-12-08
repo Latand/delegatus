@@ -8,6 +8,7 @@ import path from "node:path";
 import net from "node:net";
 import { resolveCopilotBinary } from "@/lib/agent/cli";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns } from "./registry";
 import { headlessFixtureTransport, setHeadlessSpawnForTests, normalizeAgentSignalDomain, normalizeSignalBoundaryOff, signalBoundaryOff, signalDomain, spawnHeadlessSignalSandbox, spawnManagedEngine,
@@ -139,20 +140,23 @@ async function exited(child: ChildProcess): Promise<number | null> {
   return code;
 }
 
-test.skipIf(process.platform !== "linux").each(
-  (["managed", "adoption", "bridge"] as const).flatMap(kind =>
+test.skipIf(process.platform !== "linux").each([
+  ...(["managed", "adoption", "bridge"] as const).flatMap(kind =>
     (["version", "probe", "request"] as const).flatMap(boundary =>
       (["current", "revoked"] as const).map(authority => [kind, boundary, authority] as const))),
-)("%s fallback rechecks authority after %s waits (%s)", async (kind, boundary, authority) => {
+  ["managed", "request", "low-memory"] as const,
+])("%s fallback rechecks exec admission after %s waits (%s)", async (kind, boundary, authority) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-fallback-authority-"));
   const bin = path.join(root, "bin"), marker = path.join(root, "engine.json");
   fs.mkdirSync(bin);
   let current = true, reached = 0;
+  let ramAvailable = 4 * GIB;
   let launcher: ProcessIdentity | undefined;
   const server = net.createServer(socket => socket.once("data", data => {
     launcher = captureProcessIdentity(Number(data.toString()));
     reached++;
     if (authority === "revoked") current = false;
+    if (authority === "low-memory") ramAvailable = 1536 * 1024 ** 2;
     socket.end("continue");
   }));
   server.listen(0, "127.0.0.1");
@@ -196,6 +200,7 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
     ...(kind === "bridge" ? { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: recordingEnter(root).enter } : {}) });
   const command = kind === "bridge" ? bridgeShim(root, python, binary) : binary;
   const restoreFeatures = setCodexFeatureReaderForTest(() => []);
+  const memory = spyOn(procBackend, "systemMemory").mockImplementation(() => ({ ramTotal: 16 * GIB, ramAvailable, swapTotal: 0, swapUsed: 0 }));
   const assertCurrent = () => {
     if (!current) throw new Error("launch authority revoked");
   };
@@ -219,6 +224,9 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
       expect(fs.existsSync(marker)).toBe(false);
       expect(error).toBeInstanceOf(Error);
       expect((error as Error).message).toBe("launch authority revoked");
+    } else if (authority === "low-memory") {
+      expect(fs.existsSync(marker)).toBe(false);
+      expect((error as Error).message).toContain("1536 MiB RAM available; at least 2048 MiB required");
     } else {
       expect(error).toBeUndefined();
       expect(JSON.parse(fs.readFileSync(marker, "utf8"))).toEqual({ ack: null });
@@ -230,6 +238,7 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
     await host?.release();
     if (child && child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited(child); }
     restoreFeatures();
+    memory.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     fs.rmSync(root, { recursive: true, force: true });
   }

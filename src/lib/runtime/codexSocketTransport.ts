@@ -13,6 +13,7 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import type { ProcessIdentity, StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
+import { SpawnMemoryRefused } from "@/lib/agent/spawnMemory";
 import { startupStderrText } from "./startupStderr";
 import { bindSignalDomain, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
 
@@ -349,7 +350,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
         const reason = error instanceof Error ? error.message : String(error);
         const message = failureMessage(reason, detail);
         fs.rmSync(directory, { recursive: true, force: true });
-        throw new Error(message);
+        throw error instanceof SpawnMemoryRefused ? error : new Error(message);
       }
       // A custody refusal can arrive after the wrapper started the engine.
       // The socket transport still owns its waiter and native process.
@@ -427,7 +428,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       // orphan children before structuredSpawn gets to inspect the root. Take
       // the available snapshot first so detached descendants remain addressable
       // after the process-group signal kills or reparents their root.
-      if (launchFailure && engineExecPermitted && !signalDomain(child)) {
+      if (launchFailure && engineExecPermitted && !signalDomain(child) && !(error instanceof SpawnMemoryRefused)) {
         setupCleanupEvidence = pid && identity && procBackend.processIdentity(pid) === identity
           ? captureCodexSocketSetupCleanupEvidence(pid)
           : { cleanupIncomplete: true, cleanupTreeUnverified: true };
@@ -473,7 +474,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       // does not describe how that earlier refusal happened.
       const complete = failureMessage(reason, detail, child, !!launchFailure && stoppedDuringCleanup);
       fs.rmSync(directory, { recursive: true, force: true });
-      throw failureError(complete, error);
+      throw error instanceof SpawnMemoryRefused ? error : failureError(complete, error);
     } finally {
       closeDiagnostic();
     }

@@ -20,7 +20,7 @@ import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnv
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
-import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
+import { admitNativeLaunchMemory, assertSpawnMemoryAvailable, SpawnMemoryRefused } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
@@ -3840,6 +3840,8 @@ export async function spawnStructuredConversation(
             assertAdmissionCurrent();
             await input.authorize?.();
             assertAdmissionCurrent();
+            const admission = admitNativeLaunchMemory();
+            if (admission) { await admission; assertAdmissionCurrent(); }
           }
           if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
             || admissionDeadline !== null && now() >= admissionDeadline))
@@ -4264,7 +4266,13 @@ export async function spawnStructuredConversation(
             .structuredSetupCleanupEvidence;
           if (evidence) mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, evidence);
         }
-        if (foregroundAdmissionOwner) captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+        if (foregroundAdmissionOwner) {
+          if (error instanceof SpawnMemoryRefused && hostStartRequested && !host && !key && !nativeSetupPending) {
+            // Adapters return this refusal after withholding native exec and
+            // settling any launch helpers they started.
+            setupCleanupEvidence.memoryExecWithheld = true;
+          } else captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
+        }
         try {
           await cleanupHost(host, binding, input.receipt.launchId);
         } catch (failure) {

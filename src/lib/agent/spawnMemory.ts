@@ -23,6 +23,12 @@ function spawnMemoryRefusal(availableMiB: number): string {
   return `Agent launch refused: ${availableMiB} MiB RAM available; at least ${LAUNCH_MEMORY_FLOOR_MIB} MiB required. Retry after memory is freed.`;
 }
 
+export class SpawnMemoryRefused extends Error {
+  constructor(availableMiB: number) {
+    super(spawnMemoryRefusal(availableMiB));
+  }
+}
+
 /** Match the launch guard's diagnostic exactly when reading a failed receipt. */
 export function spawnMemoryRefusalMiB(detail?: string | null): number | null {
   const available = Number(detail?.match(/^Agent launch refused: (\d{1,4}) MiB RAM available; at least /)?.[1]);
@@ -33,5 +39,15 @@ export function spawnMemoryRefusalMiB(detail?: string | null): number | null {
     mode. An unavailable measurement supplies no evidence for a refusal. */
 export function assertSpawnMemoryAvailable(): void {
   const availableMiB = launchMemoryShortage(procBackend.systemMemory());
-  if (availableMiB !== null) throw new Error(spawnMemoryRefusal(availableMiB));
+  if (availableMiB !== null) throw new SpawnMemoryRefused(availableMiB);
+}
+
+/** Keep the Linux check adjacent to exec and sample portable hosts off-loop. */
+export function admitNativeLaunchMemory(): void | Promise<void> {
+  const check = (availableMiB: number | null) => {
+    if (availableMiB !== null) throw new SpawnMemoryRefused(availableMiB);
+  };
+  const shortage = readLaunchMemoryShortage();
+  if (shortage instanceof Promise) return shortage.then(check);
+  check(shortage);
 }

@@ -447,6 +447,8 @@ export interface SpawnReceipt {
     cleanupCovered?: ProcessIdentity[];
     execPermitGranted?: true;
     execProcessRecorded?: true;
+    /** The launch owner withheld native exec after measuring low RAM. */
+    memoryExecWithheld?: true;
     /** Reaped waiters whose owner never published permission to start. */
     startWithheld?: ProcessIdentity[];
     adoptionClaimEpoch?: number;
@@ -530,6 +532,7 @@ interface StructuredSpawnFailureOptions {
 export interface StructuredSetupCleanupEvidence {
   refused?: { identity: ProcessIdentity; engine: boolean }[];
   startWithheld?: ProcessIdentity[];
+  memoryExecWithheld?: true;
   cleanupIncomplete?: true;
   cleanupTreeUnverified?: true;
   cleanupSurvivors?: ProcessIdentity[];
@@ -2408,7 +2411,7 @@ export function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
 }
 
 export function missingSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
-  return (setup.phase === "executing" || setup.execPermitGranted === true)
+  return !setup.memoryExecWithheld && (setup.phase === "executing" || setup.execPermitGranted === true)
     && (setup.processes.length === 0 || !setupHasExecProcessEvidence(setup));
 }
 
@@ -2495,7 +2498,7 @@ function sameCoveredProcess(left: ProcessIdentity, right: ProcessIdentity): bool
     descendants may have been reparented away from every later census. */
 function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
   setup: NonNullable<SpawnReceipt["hostSetup"]>): ProcessIdentity[] {
-  if (receipt.key || setup.adoptionClaimEpoch !== undefined || setup.execPermitGranted !== true) return [];
+  if (receipt.key || setup.adoptionClaimEpoch !== undefined || setup.execPermitGranted !== true || setup.memoryExecWithheld) return [];
   return setup.processes.filter(root => !setup.startWithheld?.some(waiter => sameCoveredProcess(waiter, root))
     && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root)));
 }
@@ -2521,6 +2524,7 @@ export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
 function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key">, setup: NonNullable<SpawnReceipt["hostSetup"]>,
   evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean): boolean {
   if (evidence) recordSetupCleanupEvidence(setup, evidence);
+  if (owner && evidence?.memoryExecWithheld) setup.memoryExecWithheld = true;
   if (owner) {
     const unproven = unprovenSetupRoots(receipt, setup).filter(root => !setupProcessMayOwn(root));
     if (unproven.length) {
@@ -5251,6 +5255,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     || value.hostSetup.cleanupTreeUnverified !== undefined && value.hostSetup.cleanupTreeUnverified !== true
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
+    || value.hostSetup.memoryExecWithheld !== undefined && value.hostSetup.memoryExecWithheld !== true
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
       || value.hostSetup.adoptionClaimEpoch < 1))) throw new Error("structured setup custody is malformed");
   if (value.proactiveTaskIds !== undefined && (!Array.isArray(value.proactiveTaskIds)
@@ -5271,6 +5276,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
       ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
+      ...(value.hostSetup.memoryExecWithheld === true ? { memoryExecWithheld: true } : {}),
       ...(value.hostSetup.startWithheld === undefined ? {} : {
         startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
       }),

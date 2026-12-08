@@ -3466,6 +3466,67 @@ describe("Cloud check execution choices", () => {
 
 });
 
+describe("launch memory rendering", () => {
+  browserTest("shows both RAM values on the card and stage screen across locales and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "launch-memory");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
+      sockets.close(); throw error;
+    });
+    const id = "lane-launch-memory";
+    const words = {
+      en: "Waiting for launch memory · 1536 MiB available, 2048 MiB required",
+      uk: "Очікування пам’яті для запуску · доступно 1536 МіБ, потрібно 2048 МіБ",
+    };
+    const whole = async (line: Locator, expected: string) => {
+      await line.waitFor({ timeout: 15_000 });
+      await line.scrollIntoViewIfNeeded();
+      expect((await line.innerText()).replace(/\s+/g, " ").trim()).toBe(expected);
+      const visible = await line.evaluate(element => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = element.getBoundingClientRect();
+        return Array.from(range.getClientRects()).every(rect => rect.left >= Math.max(box.left, 0) - 1
+          && rect.right <= Math.min(box.right, innerWidth) + 1 && rect.top >= Math.max(box.top, 0) - 1
+          && rect.bottom <= Math.min(box.bottom, innerHeight) + 1)
+          && element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1;
+      });
+      expect(visible, expected).toBe(true);
+    };
+    try {
+      for (const phone of [false, true]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${phone ? "phone" : "desktop"}-${lang}-${theme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=launch-memory`,
+          phone ? { width: 390, height: 844 } : { width: 1440, height: 900 }, theme, lang, "reduce", phone);
+        try {
+          const taskCard = page.locator(phone ? '[data-phone-card="task:t-launch-memory"]' : card("t-launch-memory"));
+          if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          await whole(taskCard.locator('[data-card-state="waiting"] [data-card-state-text]'), words[lang]);
+          await page.screenshot({ path: path.join(out, `${tag}-card.png`) });
+          if (phone) {
+            await taskCard.locator("[data-phone-card-title]").click();
+            const lane = page.locator(`[data-phone-task-lane="${id}"]`);
+            await whole(lane.locator('[data-stage-now="build"]'), words[lang]);
+            await page.screenshot({ path: path.join(out, `${tag}-task.png`) });
+            await lane.locator(`[data-open-stages="${id}"]`).click();
+          } else {
+            const graph = taskCard.locator(`[data-graph-toggle="${id}"]`);
+            if (!(await graph.isVisible())) await taskCard.locator("[data-card-state-toggle]").click();
+            await graph.click();
+          }
+          const sheet = page.locator(`[data-stages-sheet="${id}"]`);
+          await whole(sheet.locator('[data-waits-on="waiting"] .gs-waits-words'), words[lang]);
+          await page.screenshot({ path: path.join(out, `${tag}-stages.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+  }, 180_000);
+});
+
 describe("where a stage ran", () => {
   /* What each surface draws with no hover: the stage's place, its word and mark,
      and whether every word stays inside the box that holds it and the window. */

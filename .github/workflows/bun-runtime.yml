@@ -296,6 +296,50 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
           bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
 
+      - name: Verify launch and provisioning capacity recovery
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          LLV_GATE_TEST_RUNNERS: "1"
+          LLV_GATE_RUNNER: "off"
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/launch-capacity.XXXXXXXX")"
+          export HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state"
+          mkdir -p "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR"
+          if ! git cat-file -e "$BASE_SHA^{commit}"; then git fetch --depth=1 origin "$BASE_SHA"; fi
+          bun scripts/local-gate-tests.ts --admitted --base "$BASE_SHA" src/lib/pipelines/engine.launchMemory.test.ts 2>&1 | tee "$scratch/one-runner.log"
+          grep -F 'test runner cap: 1 ' "$scratch/one-runner.log"
+          grep -F 'green head; no baseline checkout or sample needed' "$scratch/one-runner.log"
+          bun scripts/ci-test.ts src/lib/runtime/structuredSpawn.memory.test.ts src/components/kanban/cardState.test.ts
+          bun scripts/ci-test.ts src/lib/pipelines/provisioningJob.integration.test.ts -- -t 'concurrent lanes retry exhausted state patches'
+          bun scripts/ci-test.ts src/lib/runtime/agentSignalSandbox.test.ts -- -t 'fallback rechecks exec admission'
+
+      - name: Render the launch memory wait on desktop and phone
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/launch-ui/home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/launch-ui/config
+          LLV_STATE_DIR: ${{ runner.temp }}/launch-ui/state
+          TMPDIR: ${{ runner.temp }}/launch-ui/tmp
+          LLV_EVIDENCE_DIR: ${{ runner.temp }}/launch-ui-evidence
+          LLV_VIEWER_CONTROL_URL: http://127.0.0.1:1
+          LLV_KANBAN_BROWSER_TEST: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          CHROME_BIN="$(command -v google-chrome)"
+          export CHROME_BIN
+          bun scripts/ci-test.ts src/components/kanban/kanbanBoard.browser.test.tsx -- -t 'launch memory rendering'
+
+      - name: Retain the launch memory screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-memory-rendering
+          path: ${{ runner.temp }}/launch-ui-evidence/launch-memory/*.png
+          if-no-files-found: error
+
       # Cache compiler work only; every run still builds and verifies its own
       # output. Dependency, interpreter and build-config changes fence reuse.
       - name: Verify cleaner filesystem isolation on the current Codex pin

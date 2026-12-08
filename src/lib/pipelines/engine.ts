@@ -2327,8 +2327,9 @@ export function defaultPipelinePorts(
         staged: receipt.key !== null,
         neverBegan: receipt.state === "failed" && !receipt.rejection
           && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error)
-            || spawnMemoryRefusalMiB(receipt.error) !== null && receipt.hostSetup?.phase !== "executing"
-              && receipt.hostSetup?.execPermitGranted !== true && !receipt.hostSetup?.processes.length && failedUnstagedLaunchSetup(receipt))
+            || spawnMemoryRefusalMiB(receipt.error) !== null && failedUnstagedLaunchSetup(receipt)
+              && (receipt.hostSetup?.memoryExecWithheld === true || receipt.hostSetup?.phase !== "executing"
+                && receipt.hostSetup?.execPermitGranted !== true && !receipt.hostSetup?.processes.length))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
@@ -7798,7 +7799,7 @@ async function holdForLaunchMemory(pipeline: Pipeline, attempt: PipelineStageAtt
   const availableMiB = memory instanceof Promise ? await memory : memory;
   if (memory instanceof Promise) now = ports.now();
   if (availableMiB === null) {
-    if (attempt.launchMemoryWait) attempt.launchMemoryWait.availableMiB = null;
+    delete attempt.launchMemoryWait;
     if (pipeline.stateDetail?.startsWith(LAUNCH_MEMORY_DETAIL)) pipeline.stateDetail = null;
     return false;
   }

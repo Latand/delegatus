@@ -1914,6 +1914,12 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
     { stageId: "review", attempts: [attempt(1, "running", null, { definition: { runtime: "claude-cloud" }, cloud: { phase: "failed", fallback: { at: iso(5 * MIN), reason: "Claude Cloud session can write to GitHub; read-only access was not proven, so no assignment was sent. Connect GitHub read-only for this account (docs/design/claude-code-cloud.md, setup step 2)" } } })] },
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
+const LAUNCH_MEMORY = SCENARIO === "launch-memory";
+const launchMemoryTitle = L("Verify archive recovery", "Перевірити відновлення архіву");
+const launchMemoryPipelines = LAUNCH_MEMORY ? [pipeline("lane-launch-memory", launchMemoryTitle, "t-launch-memory", "running",
+  [stage("build", "builder", null)], [{ stageId: "build", attempts: [attempt(1, "pending", null, {
+    startedAt: null, launchMemoryWait: { startedAt: iso(45), retryAfter: iso(-15), rounds: 3, availableMiB: 1536, requiredMiB: 2048 },
+  })] }], { stageId: "build", state: "pending", input: null, activatedBy: null })] : [];
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
    controller moved the stage to Claude Opus; its third attempt runs there and the card says why. */
 const CODEX_REFUSAL_MOVE = SCENARIO === "codex-refusal-move";
@@ -1951,6 +1957,7 @@ const shapeTasks = (): BoardTask[] => stageShapeLanes.map((entry, index) => task
 const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
+  ...launchMemoryPipelines,
   ...codexRefusalPipelines,
   ...cloudChecksPipelines,
   ...wallPipelines,
@@ -2336,6 +2343,7 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
+  ...(LAUNCH_MEMORY ? [task("t-launch-memory", "assigned", launchMemoryTitle, "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
 ];
