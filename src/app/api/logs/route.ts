@@ -21,6 +21,7 @@ interface BatchReq {
   id: string;
   path: string;
   offset: number;
+  revision?: string;
 }
 
 function parseReqs(body: unknown): BatchReq[] {
@@ -30,9 +31,9 @@ function parseReqs(body: unknown): BatchReq[] {
   const reqs: BatchReq[] = [];
   for (const entry of raw.slice(0, MAX_REQS)) {
     if (!entry || typeof entry !== "object") continue;
-    const { id, path, offset } = entry as Record<string, unknown>;
+    const { id, path, offset, revision } = entry as Record<string, unknown>;
     if (typeof id !== "string" || typeof path !== "string") continue;
-    reqs.push({ id, path, offset: typeof offset === "number" ? offset : 0 });
+    reqs.push({ id, path, offset: typeof offset === "number" ? offset : 0, revision: typeof revision === "string" ? revision : undefined });
   }
   return reqs;
 }
@@ -54,8 +55,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ chunks: R
   const allowed = feedPathAllowed(req);
   /* Sequential on purpose: the byte budget is spent in request order, and a
      dozen warm stat+read pairs cost far less than the parallelism would win. */
-  for (const { id, path, offset } of parseReqs(body)) {
-    const chunk = await readTailChunk(path, offset, budget, allowed);
+  for (const { id, path, offset, revision } of parseReqs(body)) {
+    const chunk = await readTailChunk(path, offset, budget, allowed, revision);
     if (!chunk) {
       chunks[id] = { error: "path not allowed" };
       continue;

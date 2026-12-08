@@ -9,6 +9,10 @@ compatibility raises the major version.
 ## [Unreleased]
 
 ### Added
+- **Let an agent finish a failed update.** The Update panel offers it beside
+  the reason an update failed. A deployer starts with that failure and the
+  verified revision, and asks you before every step that changes the running
+  Delegatus; pressing again while it works opens it.
 - **The disk cleaner has a switch in Settings, and the System panel shows the
   background work.** Settings → General turns the automatic disk cleaner off and
   on while Delegatus runs (`LLV_CLEANER=off` still overrides it). The System
@@ -17,6 +21,13 @@ compatibility raises the major version.
   ([#4558]).
 
 ### Changed
+- **Update installs the newest version that passed every check.** A newer
+  version that is still being measured is named as such and blocks nothing.
+  Managed installs no longer deploy a failed revision again by hand.
+- **Agents send Telegram files directly to allowlisted chats.** Excel
+  workbooks with formulas and other calculated content go through regular
+  inspection. A detected credential blocks the send and tells the agent the
+  class and line.
 - **Disk cleanup stays out of your way.** One sweep worker per install does
   every filesystem walk, at low CPU and disk priority, under memory and time
   caps. A cleanup pass that removed nothing and failed waits 1 h, then 4 h,
