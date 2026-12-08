@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { feedDiff, renderFeed, taskEntity } from "@/lib/monitor/seatFeed";
 import { taskRevision } from "@/lib/tasks/revision";
 import type { TaskWithRevision } from "@/lib/tasks/revision";
 import { randomUUID } from "node:crypto";
@@ -88,6 +89,27 @@ function peerRow(base: Partial<WireTask> & { id: string }, stampMs: number, pref
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     s: { text: stamp, status: stamp, look: stamp, place: stamp, links: stamp, machine: stamp, handover: stamp }, ...base };
 }
+
+test("a peer winning priority after the project seat is urgent in the shadow diff", () => {
+  const at = Date.UTC(2026, 9, 1, 12);
+  setSystemTime(at);
+  const { file } = linkedInstall();
+  const task = create(file, "Priority fixture");
+  const seat = { conversationId: "seat-fixture", seatEpoch: 2 };
+  mutateTasks(tasks => {
+    const changed = patchTask(tasks, task.id, { priority: "low" }, new Date(at).toISOString(), { actor: "agent", ...seat });
+    if (!changed.ok) throw new Error(changed.error);
+    return { tasks: changed.tasks, result: null };
+  }, file);
+  const own = find(file, task.id)!;
+  const remote = peerRow({ ...wire(own), priority: "high" }, at + 1000);
+  remote.s.look = nextStamp(own.sync?.s.look ?? null, at + 1000, installPrefix(PEER));
+  expect(applyTaskRows([remote], peerLink, { filePath: file, now: at + 1000 }).changed).toBe(1);
+  const current = find(file, task.id)!;
+  const units = feedDiff(taskEntity(own, 0), taskEntity(current, 0), [], at, () => 1);
+  expect(units.find(unit => unit.field === "priority")?.edit?.by).toBe("linked");
+  expect(renderFeed(units, seat)).toMatchObject({ self: 0, text: expect.stringContaining("another machine") });
+});
 
 test("finding identity and occurrence history stay local across linked task exchange", () => {
   const { file } = linkedInstall();

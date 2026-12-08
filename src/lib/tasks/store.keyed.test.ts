@@ -723,10 +723,17 @@ test("mixed identity replay matches all 45 whole-state writer checkpoints", () =
     const at = () => new Date(instant).toISOString();
     const freeze = () => setSystemTime(new Date(instant));
     freeze();
+    // The reference writer predates per-field provenance. Keep its input
+    // rows and revision guards in the format it originally read.
+    const legacyTask = (task: BoardTask): BoardTask => {
+      const row = { ...task };
+      delete row.fieldEdits;
+      return row;
+    };
     const make = (id: string, project: string): BoardTask => {
       const result = commands.createTask([], { project, text: `Task ${id}`, placement: "unplaced" }, [], { now: at, id: () => id });
       if (!result.ok) throw new Error(result.error);
-      return result.task;
+      return legacyTask(result.task);
     };
     const a = make("finding-a", "dir-before"), b = make("finding-b", "dir-after");
     for (const task of [a, b]) { task.findingKey = "incident"; task.finding = { count: 2, lastSeenAt: at() }; }
@@ -744,14 +751,30 @@ test("mixed identity replay matches all 45 whole-state writer checkpoints", () =
     const db = new Database(path.join(root, "state.sqlite"), { readonly: true });
     try {
       const snapshots: unknown[] = [];
-      const checkpoint = (result: unknown) => snapshots.push({ result, state: store.loadTasksFile(file), rows: db.query("SELECT row_key,value_json,row_order,row_revision FROM state_rows WHERE collection='tasks' ORDER BY row_order,row_key").all() });
+      const checkpoint = (result: unknown) => {
+        const state = store.loadTasksFile(file);
+        const rows = db.query("SELECT row_key,value_json,row_order,row_revision FROM state_rows WHERE collection='tasks' ORDER BY row_order,row_key").all();
+        // Compare both read projections and stored JSON against the same 45
+        // historical digests. Preserve key order in the serialized row.
+        const snapshot = JSON.stringify({ result, state, rows }, (key, value: unknown) => {
+          if (key === "value_json" && typeof value === "string") {
+            const row = JSON.parse(value) as BoardTask;
+            return row.fieldEdits ? JSON.stringify(legacyTask(row)) : value;
+          }
+          if (value && typeof value === "object" && "assignments" in value && "fieldEdits" in value) {
+            return legacyTask(value as BoardTask);
+          }
+          return value;
+        });
+        snapshots.push(JSON.parse(snapshot));
+      };
       const patch = (id: string, input: Parameters<typeof commands.patchTask>[2]) => {
         instant += 1000; freeze();
         const result = store.mutateTasks(tasks => {
           const outcome = commands.patchTask(tasks, id, input, at());
           return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
         }, file);
-        checkpoint(result.ok ? { ok: true, id: result.task.id, revision: taskRevision(result.task), notes: result.notes } : result);
+        checkpoint(result.ok ? { ok: true, id: result.task.id, revision: taskRevision(legacyTask(result.task)), notes: result.notes } : result);
       };
       const create = (id: string, request: string, extra: Parameters<typeof commands.createTask>[1] = {}) => {
         instant += 1000; freeze();
@@ -759,11 +782,12 @@ test("mixed identity replay matches all 45 whole-state writer checkpoints", () =
           const outcome = commands.createTask(state.tasks, { project: "dir-after", text: `Created ${id}`, placement: "unplaced", clientRequestId: request, ...extra }, state.recentCreates, { now: at, id: () => id });
           return { state: outcome.ok && !outcome.replay ? { tasks: outcome.tasks, recentCreates: outcome.recentCreates } : undefined, result: outcome };
         }, file);
-        checkpoint(result.ok ? { ok: true, id: result.task.id, revision: taskRevision(result.task), replay: result.replay, matched: result.matched } : result);
+        checkpoint(result.ok ? { ok: true, id: result.task.id, revision: taskRevision(legacyTask(result.task)), replay: result.replay, matched: result.matched } : result);
       };
       checkpoint({ prepared: true });
       const initial = taskRevision(store.loadTasks(file).find(task => task.id === "plain")!);
       patch("plain", { text: "Edited", expectedProject: "dir-after", expectedRevision: initial });
+      expect(store.loadTasks(file).find(task => task.id === "plain")?.fieldEdits?.title).toMatchObject({ by: "system", revision: 1 });
       patch("plain", { note: "A note" });
       patch("plain", { text: "Stale", expectedProject: "dir-after", expectedRevision: initial });
       create("created", "first", { findingKey: "new-occurrence" });

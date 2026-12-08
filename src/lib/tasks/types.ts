@@ -188,6 +188,7 @@ export interface TaskSyncStamps {
 }
 
 export interface BoardTask {
+  fieldEdits?: import("./fieldEdits").FieldEdits;
   /** Creation declaration and explicit acceptance, local to this installation. */
   accounting?: import("./accounting").TaskAccounting;
   /** Installation-local invention identity. Only atomic admission creates it;

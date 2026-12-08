@@ -69,8 +69,7 @@ gap opening or closing in the feed's own sources, a deadline under a shared
 hourly cap. One per-project switch turns on that reason and selects, wake by
 wake, the contract that drops the routine board pass, so added wakes never
 coexist with the old polling instruction and turning the switch off restores
-it. Legatus receives the feed only while its seat holds installation-wide
-authority.
+it. Legatus receives changes for the projects within its seat's workspace reach.
 
 ## 1. Evidence base
 
@@ -348,8 +347,8 @@ account admitted under a binding that can be removed between preparation and
 delivery (`src/lib/monitor/seatTickController.ts:2777-2802` re-reads the seat,
 and the retry at `:1289-1310` resends `wake.text`). The capacity row above
 removes that exception, so a revocation after preparation finds no withdrawn
-detail in the frozen text. Legatus receives the feed only under
-installation-wide authority, which transport admission checks again (§6).
+detail in the frozen text. Legatus receives only the projects within its workspace reach, which
+transport admission checks again (§6).
 
 **A task that moves to another machine.** Which machine runs a task is a
 routing rule, not a read boundary: the tick's own comment says «the guard is
@@ -768,8 +767,7 @@ A differing field is classified from its provenance:
 
 Settings actor kind `manager` is the seat: self when the conversation and the
 epoch match the wake's seat, otherwise an earlier seat. Slice 1 measures the
-share of «author unknown» changes in shadow; above one per day per project it
-names the writer that bypasses the recording as a defect to fix.
+share of changes with unknown authors in the shadow journal.
 
 ### 4.5 What a change is; credit units
 
@@ -778,9 +776,8 @@ fact or a snapshot yields one unit per differing field; a captured transition
 yields one unit for its identity. An entity that entered the scope yields one
 `present` unit. An entity that left a project seat's scope through its own
 record (a task moved to another project or to another machine, a lane
-re-keyed) yields one `absent` unit that names no destination project. When a
-Legatus seat stops holding installation-wide authority, every Legatus row is
-deleted before any comparison and nothing renders (§6). A unit carries the
+re-keyed) yields one `absent` unit that names no destination project. When Legatus loses access to a project, its rows for that project are
+deleted before comparison (§6). A unit carries the
 author and source time from §4.3–4.4.
 
 **One order for every unit.** The feed allocates sequence numbers from one
@@ -1017,58 +1014,20 @@ only when no key in `projectAliasKeys(P)` holds a meta row (§4.8).
 
 ### 4.9 Size, order and guaranteed progress
 
-- **Allowance.** The section has its own allowance of 2,400 UTF-8 bytes, added
-  to the dynamic budget the way the task and form pages add theirs
-  (`src/lib/monitor/report.ts:334-335`). The 2,400 bytes count every byte the
-  section adds to the wake: each line's terminator and the blank line that
-  separates it from the section before. A byte bound is also a character
-  bound, since no character is shorter than one byte. The section sits right
-  after «Why you were woken», ahead of every section the length bound can cut.
-  Each line kind has a fixed bound that includes its terminator: heading 100
-  bytes (with the separating blank line), overflow 140, self count 80, coverage
-  220, together 540. Item lines get the remaining 1,860 bytes: 8 lines of 230
-  bytes when identifiers have their usual lengths, at least the 5 reserved
-  lines whatever their lengths (below).
-- **Lines and identifiers.** An item line has a head and segments. The head is
-  `- `, the kind word, the entity's **exact identifier** as the read tools take
-  it (§5.4: a task id, usually 36 bytes; a lane id, 8 bytes in all 4,396
-  measured; a round id of 35 with its task id when it has one; a deployment id,
-  45 bytes for a checkout deployment; an issue or pull request number), then,
-  for tasks, issues and pull requests, a title through the text policy (§4.10)
-  cut at a code-point boundary, and a colon. Identifiers are never cut. Task
-  ids are not all 36 bytes (2 of 6,225 are 51), and the store accepts any
-  string (§1.5); stage ids are at most 64 bytes by the
-  engine's own check (§1.5). Two rules make every length fit. The title is cut
-  so the head stays within the larger of 110 bytes and the head's length
-  without a title. Segments are appended while the line stays within the
-  larger of 230 bytes and the head plus 120 bytes. Each segment is at most 119
-  bytes with its separator (a label list at most 6 names, then «+N»; a stage
-  segment with a 64-byte stage id and its verdict stays under 110). So every
-  line carries at least one unit. With usual identifiers a line stays within
-  230 bytes; the longest possible head the guarantee covers, a task round's
-  form line with a 200-byte task id, is 251 bytes, its line at most 371, and
-  five such lines take 1,855 of the 1,860 item bytes. Further segments of the
-  same entity are appended in a fixed order; segments that do not fit stay
-  pending, and the plan names only printed segments. The bounds are in bytes,
-  so a Ukrainian title (two bytes per Cyrillic letter) and an ASCII one obey
-  the same arithmetic.
-- **An identifier longer than 200 bytes.** None exists today (§1.5), but the
-  task store does not forbid one. Such a line prints «(id longer than 200
-  bytes; find it by this title with list_tasks query)» in place of the
-  identifier, keeps the title (cut to 60 bytes), and credits normally;
-  `list_tasks` with `query` matches the task's text literally
-  (`src/lib/mcp/bindings.ts:7040`). For a deployment the line says «read
-  deployment_status without an id», which lists the newest first. The line
-  stays within the bounds above, since the replacement is shorter than a
-  200-byte identifier.
+- **Allowance.** The section has room for about 15,000 tokens. The renderer
+  counts up to 33,000 UTF-8 bytes including separators and terminators, using
+  the observed ratio in §7.5 as an estimate. It follows «Why you were woken».
+- **Pointers.** Every shortened or omitted item retains its read tool and the
+  exact identifier accepted by that tool (§5.4). Reserve space for pointers
+  before adding optional descriptions. If the pointers themselves span pages,
+  keep each one in the continuation. A pointer alone leaves its detail pending.
 - **Order and the reserve, by unit.** Pending units are ordered by their
   sequence number (§4.5), then by entity key and field. The first 5 item
   lines of a page are reserved: reserved line *k* starts with the oldest pending
   unit that no earlier line on the page prints, and may append further units of
   the same entity in the fixed order. Two reserved lines can therefore serve the
   same entity; a lane with 16 old attempts gets one reserved line per page for
-  each of its oldest attempts that no earlier line printed. The remaining (at
-  most 3) lines take urgent units, oldest first, then the oldest of the rest.
+  each of its oldest attempts that no earlier line printed. The remaining lines take urgent units, oldest first, then the oldest of the rest.
   Each landed page whose reserved lines are visible therefore credits at least
   the min(5, pending) oldest units, whatever arrives meanwhile and however those
   units are spread over entities. A unit with N older pending units is credited
@@ -1076,7 +1035,7 @@ only when no key in `projectAliasKeys(P)` holds a meta row (§4.8).
   whatever the clock says, so they sort after it and can never take its place
   in the reserve.
 - **Overflow.** One line counts the rest by kind with the oldest pending time.
-  It credits nothing. While pending units older than the landed wake remain,
+  The omitted items retain their exact read pointers. The count credits nothing. While pending units older than the landed wake remain,
   `changes` is due again under the caps of §5.2. A catch-up wake carries compact
   feed lines within the manifest's own budget, which drains an outage's backlog
   in fewer wakes.
@@ -1145,12 +1104,12 @@ only when no key in `projectAliasKeys(P)` holds a meta row (§4.8).
   A value that cannot be bounded is stored as its hash and rendered as
   «changed». A version row holds a row id, an instant, a hash and a flag,
   under 100 bytes, one per row updated inside the overlap window. A plan row
-  holds at most 8 line hashes plus their unit keys and proofs: under 8 KB. The
+  holds the hashes, unit keys and proofs for its bounded page. The
   installation row `i/deploy/checkout` holds one entry per deployment in the
   ledger, about 55 bytes each (about 14 KB at the measured 252 rows), never
   more entries than the ledger file it mirrors, and is rewritten only when a
   row changed.
-- **Budget of a landing.** A landing writes at most 8 lines' units plus at most
+- **Budget of a landing.** A landing writes the units shown on its page plus at most
   200 self units, their pending trims and forge marker rewrites, captured
   deletions, the meta row and the plan deletion; further self units wait for
   the next landing. The bounded patch allows 4,096 rows
@@ -1327,7 +1286,7 @@ first. No new tool is needed.
 
 | Line kind | Read | Argument copied from the line |
 |---|---|---|
-| task | `get_task` | `taskId`, printed whole up to 200 bytes (36 for all but 2 measured, which are 51); the read takes the exact key (`src/lib/mcp/bindings.ts:7077-7083`, `src/lib/tasks/store.ts:706-710`). A longer id is replaced by «(id longer than 200 bytes)» and the task is found with `list_tasks` `query` set to the printed title (§4.9) |
+| task | `get_task` | `taskId`, printed whole (36 for all but 2 measured, which are 51); the read takes the exact key (`src/lib/mcp/bindings.ts:7077-7083`, `src/lib/tasks/store.ts:706-710`). |
 | lane, attempt | `get_pipeline` | the 8-character lane id and `stageId`, printed whole (at most 64 bytes) |
 | form | `read_prototype_review` | `taskId` for a task's round; none for a seat's own round, which the tool reads as the seat's taskless questions; the round id picks the round in the returned history |
 | deploy | `deployment_status` | `deploymentId`, which the read takes exactly (`bindings.ts:7271-7286`); two deployments of one revision carry two ids |
@@ -1383,7 +1342,7 @@ pointer is chosen by testing the mandate for the current clauses
 and the clause, about 650 bytes on each wake while the switch is on, where a
 seat whose mandate carries the contract receives one pointer line today
 (`report.ts:162`), so about 290 tokens per wake at the ratio of §7.5
-(**inferred**). The trial of §7.5 counts it. §9 S records the alternative.
+(**inferred**). §9 S records the alternative.
 
 The new clause: «Every change in this project since your last landed wake is
 listed under Changes. Read detail by the identifier each line gives. Read
@@ -1401,8 +1360,7 @@ wording (AGENTS.md).
 `changes` wakes and selects the board pass on the next wake rendered. Added
 `changes` wakes therefore never run beside the board-pass clause, and a source
 in a gap under the switch is read by the seat as the coverage line directs,
-which costs what reading that source costs today. The switch's enablement and
-stop rules are in §7.5.
+which costs what reading that source costs today. The switch is enabled after slice 5 (§7.5).
 
 ## 6. Legatus
 
@@ -1434,7 +1392,7 @@ decide how the feed serves it:
   project to `decideLegatus` (`seatTick.ts:1139-1140`), which wakes only for
   agenda entries or when its interval elapsed (`:1187-1199`).
 
-**Authority: the seat's own reach, installation-wide only.** The round-3
+**Authority follows the seat's workspace reach.** The round-3
 revision took Legatus's scope from a cross-project read that exists only as a
 plan (`docs/design/legatus/build-plan.md:312-318`): the decisions route in the
 code requires one project (`src/app/api/projects/decisions/route.ts:7-12`,
@@ -1458,21 +1416,14 @@ three answers:
    every project of the installation.
 2. **A member's reach**: a principal, whose live access is
    `workspacePrincipalAccess` (`:134-139`), one workspace's projects at most,
-   none once the member is revoked. The feed serves no such seat: it computes
-   nothing for it, holds no Legatus row, and its wakes carry the coverage line
-   «the change feed serves an installation-wide Legatus seat only». A
-   member-scoped Legatus feed is deferred (§10): the requirement names the
-   operator's own seats, and this cut removes the scope sets, scope hashes and
-   per-project authority transitions the round-3 revision needed.
+   none once the member is revoked. The feed admits only those projects.
 3. **Unknown**: the resolution throws, as it does when the seat map cannot be
    read for an unbound conversation (`:51-56`). The check computes, renders and
    credits nothing for Legatus and names the gap; the rows stay, since nothing
    was revoked.
 
-When an answer moves from 1 to 2, which happens when the owner who designated
-the seat is no longer an active owner (`:63-66`), the first check that sees it
-deletes every Legatus feed row (baselines, markers, captures and plans) in one
-bounded transaction before anything renders.
+When the permitted projects change, prune departed projects' rows and invalidate
+plans containing them before the next comparison or delivery.
 
 **At transport.** The plan records the authority kind it was rendered under.
 The initial send already passes an admission guard into delivery
@@ -1481,15 +1432,14 @@ recovery and again when it reserves the recovered or structured message
 (`src/lib/delivery.ts:325-347`); the retry path passes none today
 (`seatTickController.ts:1308-1310`) and gains the same guard. For Legatus the
 guard also resolves the reach again and throws `DeliveryAdmissionRefusedError`
-when it is no longer installation-wide. That is an ordinary refusal before
+when the plan exceeds the current reach. That is an ordinary refusal before
 reservation and **not** a permanent one: `SEAT_TICK_PERMANENT_REFUSALS` holds
 two delivery errors matched by their text (`src/lib/monitor/seatTickRefusal.ts:22-44`,
 `:68-73`), so no refusal run starts (`:93-108`) and the three-refusal circuit
 (`:50`) that blocks preparation (`seatTickController.ts:2739-2741`) cannot
 open. The wake stays outstanding as refused; the next check takes the
 same-key refresh (`seatTickController.ts:1266-1282`), which renders the wake
-again under the reach it then resolves, without a feed section under answers
-2 and 3. When nothing else remains to say, the refreshed payload is empty and
+again under the reach it then resolves, with only admitted projects under answer 2 and no feed section under answer 3. When nothing else remains to say, the refreshed payload is empty and
 the wake is released as proven non-delivery (`settleAbsent` or
 `cancelUndispatched`, `:1274-1277`). A reach that changes three times in a row
 therefore costs three re-renders, and the first stable reach is delivered
@@ -1500,13 +1450,7 @@ dispatch whose holder keeps nothing); slice 6 drives it end to end.
 **Rollback.** A release without slice 6 has no Legatus feed: it settles an
 outstanding Legatus wake without a companion, which leaves an orphaned plan
 (§4.6), and refreshes it with its own renderer, which has no feed section.
-Every Legatus row was admitted under installation reach, so an older release
-can disclose nothing through the feed that the reach did not admit. What an
-older release does with PR #4535's own agenda for a seat of answer 2 is PR
-#4535's behaviour, not the feed's: at `283350e0` the agenda read selects
-`target = ''` with no source-project predicate (`src/lib/monitor/seatAgenda.ts:48-56`),
-so a member-bound Legatus seat would receive every project's questions with
-or without the feed. §11 states that open question.
+Pending text remains subject to the live workspace admission guard.
 
 **The agenda path: withdrawn entries are retired before the page is taken.**
 PR #4535 takes the Legatus agenda page with a limit of six
@@ -1553,7 +1497,7 @@ the roll-up rides the agenda and interval wakes (30 minutes).
 
 | | Project seat | Legatus |
 |---|---|---|
-| Scope | one project (§4.1) | every project of the installation, only while the seat holds installation reach; otherwise none, and its rows are deleted |
+| Scope | one project (§4.1) | projects admitted by the seat's live workspace reach |
 | Entities | §4.3 | the roll-up above |
 | Per-form notification | — | PR #4535's agenda, with entries whose round no longer waits retired before each page; the feed lists no per-form entity, so a form is announced once |
 | Left out | — | single task edits, routine lane progress, pull requests and issues: the project seats own them |
@@ -1616,12 +1560,11 @@ form fact; settings: the operator changes the wake interval, then the seat
 changes only its monitor note, and the shadow lists the interval change
 attributed to the operator, urgent, and counts only the note as self; with the
 clock stepped back between two edits, the later edit still sorts after the
-earlier one; journal records carry no titles. Live shadow numbers for 48 h,
-read read-only, per project: the admitted entity count per kind against its
+earlier one; journal records carry no titles. The shadow journal records per-project observations: the admitted entity count per kind against its
 cap (§4.9), pending rows (p50, p90, maximum), pending units and bytes per wake
 (p50, p90), the self share, the «author unknown» share, the `changes` wakes the
 §5.2 rules would have added by cause (urgent, routine, ride, backlog) after the
-cap, and the `seat-tick.feed` phase time with p90 at or under 50 ms.
+cap, and the `seat-tick.feed` phase time. A focused test measures the 50 ms p90 bound on a large synthetic board.
 
 **Slice 2: deliver.** The store change (§4.6: the companion `prepare` receives
 the operation's result and a transactional reader; `settle` receives the
@@ -1692,14 +1635,13 @@ Acceptance (controller tests over the real source paths):
   check: each landed page credits the 5 oldest units and the 16th oldest is
   credited by the fourth landed page; 16 entities with maximal lines and
   Cyrillic titles: the bytes the section adds to the wake, counting every
-  terminator and the separating blank line, stay within 2,400 on every page;
+  terminator and the separating blank line, stay within 33,000 bytes on every page;
   five pending tasks with 51-byte and 200-byte ids: all five reserved lines
-  are printed whole and the section stays within 2,400;
+  are printed whole and the section stays within 33,000 bytes;
 - identifiers: a 36-byte and a 51-byte task id, and a lane id with a 64-byte
   stage id, rendered in a delivered line and copied verbatim, resolve the
   record through `get_task` and `get_pipeline` with no list or search before;
-  a task with a 240-byte id renders «(id longer than 200 bytes)» and its
-  printed title finds it through `list_tasks` `query`;
+  a shortened entry with a 240-byte id retains the complete id and read tool;
 - privacy: task titles holding a plain `@handle`, an email, a token-shaped
   string and a path, with private text in the task's details: the delivered
   section shows `@…`, `[redacted-email]` and the redacted token and path, and
@@ -1786,13 +1728,6 @@ Acceptance per source:
   tail a rowid range, the pass the primary key with no temporary sort) and
   repeated latency with the cursor near the head and with an empty result,
   against §1.4 and §1.5;
-- the whole slice-3 check, before the switch is enabled anywhere: on identical
-  recorded state with and without the feed, the check's elapsed time and CPU
-  (p50, p90, at least 20 checks each) including the checkout parse, the journal
-  tail with payload decode, the capture and marker writes and the check's
-  existing reads, with two concurrent writers on `state.sqlite` and the same
-  current work; the feed's share stays within slice 1's 50 ms p90, or the
-  switch waits for the reason to be fixed;
 - deployments, checkout: after a row settled at 10:05 is credited, the clock
   steps back to 10:02 and a deployment starts and settles between two checks
   without ever being seen running; another settles with `updatedAt` exactly
@@ -1891,8 +1826,7 @@ back: the rolled-back release's wakes carry today's contract and the
 rolled-forward wakes the one the switch selects; a wake whose coverage line
 names a gap tells the seat to read that source.
 
-**Switch rollout** (§7.5): this project first, as a bounded trial, then the
-others.
+**Switch rollout.** Enable the switch on this project after slice 5. Slice 6 follows.
 
 **Slice 6: Legatus** (§6), after PR #4535 merges: the reach resolution and
 its three answers, the Legatus roll-up, the admission guard on both send
@@ -1909,10 +1843,8 @@ entry is retired, the gap is named, and the next check with a readable index
 delivers the live question and not the withdrawn ones; a saved answer whose
 delivery needs attention is not counted as waiting; one agenda notification
 per waiting episode, and a reopened task's form is a new episode; authority:
-a Legatus seat designated by a member holds no feed row and its wakes carry
-the «installation-wide only» coverage line; an installation seat whose
-designating owner is demoted, with pending and shown facts, loses every
-Legatus row at the next check, also across a restart; with the seat map
+a member-bound Legatus receives only its workspace projects; demotion removes
+rows outside the narrowed reach, including across restart; with the seat map
 unreadable, the check renders nothing for Legatus and names the gap; the reach
 changes between preparation and admission, on the first send and on a retry,
 three times in a row: each is refused before reservation, no refusal run
@@ -2010,21 +1942,10 @@ changes.
 
 Measured inputs, inferred results unless stated.
 
-- **Tokens per wake.** The section is at most 2,400 UTF-8 bytes including its
-  terminators. At the measured ratio of wake characters to provider-reported
-  tokens (about 2.2, 4,250 chars for 1,935 tokens median, which includes
-  harness attachments) a full section of ASCII text adds about 1,090 tokens to
-  a wake that carries changes: an **estimate**; a typical section is shorter,
-  and full identifiers make a line longer than round 2's abbreviated ones, which
-  is why the page holds 8 item lines instead of 9. The only bound the system can
-  state is the byte allowance; a byte-level tokenizer emits at most one token
-  per byte, which would bound the section at 2,400 tokens, and that property of
-  the provider's tokenizer is an inference this design could not verify. Slice
-  2 measures the provider-reported prompt delta of wakes with and without the
-  section. Under the switch every wake also carries the change-feed contract,
-  about 650 bytes, so about 290 tokens (**inferred**, §5.5), where a seat whose
-  mandate states the contract receives one pointer line today; the trial below
-  counts it with the rest.
+- **Tokens per wake.** The section targets about 15,000 tokens. At the observed
+  ratio of about 2.2 ASCII characters per token, 33,000 bytes is a practical
+  allowance. The actual count depends on the text and the tokenizer. The
+  per-wake contract adds an estimated 290 tokens (§5.5).
 - **Wakes added.** Measured rates today: this project 117 landed wakes in
   22.4 h, three other seated projects 60, 14 and 7, ten seated projects none
   (§1.2). Under the switch the feed adds urgent, routine, ride and backlog wakes,
@@ -2040,32 +1961,8 @@ Measured inputs, inferred results unless stated.
   over 9.6 days, about 16 M a day, mostly cache reads. A 75 % drop saves about
   12 M a day, the cost of about 7 added wakes a day on this project at the
   median.
-- **The switch, enabled per project, both parts together** (§5.5). Before the
-  switch the feed only rides wakes the existing reasons raise, and its cost is
-  the section's bytes on those wakes. The switch is enabled for a project when
-  slices 2–5 are live and its shadow and delivered coverage lines named no gap
-  other than the declared ones for 72 hours. Persistent gaps do not hold the
-  switch off: under the switch the seat reads exactly the gap sources, which is
-  less than today's whole-board pass.
-- **Bounded trial on this project first.** Baseline: the 7 days before the
-  switch, from recorded wakes, per day: `changes`-free wakes, model calls,
-  prompt tokens split into cache read and uncached, sweep-only calls, and
-  `seat-tick.feed` CPU. After 72 hours on, the same figures, read by the
-  trial's owner (the project seat) with the slice 1 probe. Stop rule: if
-  wake-turn prompt tokens per day rose against the baseline mean, the seat turns
-  the switch off for this project, which restores today's contract and wakes
-  while the section keeps riding them. The sweep ratio (sweep-only calls per
-  wake from 0.36 to at most 0.1) is reported beside the totals and decides
-  nothing alone.
-- **Projects with no recorded wakes.** They have no baseline to save against,
-  so the trial cannot use one; the requirement itself is what makes these wakes
-  worth having, since a quiet board otherwise hides new issues and outside
-  deployments indefinitely. Their bound is deterministic and needs no sample:
-  the tick enforces the daily ceiling of six non-urgent `changes` wakes, and
-  urgent wakes happen only when someone other than the seat edits that board.
-  Their first 72 hours under the switch are measured per project (wakes, calls,
-  tokens per wake turn) and reported. §11 item 2 leaves the ceiling to the
-  operator.
+- **Enablement.** After slice 5, enable the switch for this project and proceed
+  to slice 6. Wake caps apply to all enabled projects, including quiet boards.
 - **CPU per check, added by the feed.** The feed hashes the facts of the
   covered entities (tasks not done 323 at most, lanes 75 for this project,
   §4.9) from objects the check holds, reads the project's pending rows (at most
@@ -2079,8 +1976,7 @@ Measured inputs, inferred results unless stated.
   most 50 archived lanes by id after a lane leaves the hot store, and writes
   markers and captured rows for new changes and the credited rows at landing.
   The sum is **inferred** to stay well under 50 ms per check, against 48 s p50
-  per check for this project; slice 1 measures the phase, and slice 3's
-  acceptance benchmarks the whole check before any switch is enabled (§7.1).
+  per check for this project; slice 1 measures the phase in a focused synthetic test (§7.1).
   The check's own existing reads are not the feed's and are not counted here:
   its all-history deployment read alone grows to about 1 s per check at
   100,000 journal deployments (§1.5).
@@ -2150,14 +2046,14 @@ files read in full by paging):
 | The plan does not describe the text that went out | The plan carries the text's hash and is rewritten with every rewrite of the text; a mismatch credits nothing (§4.6) |
 | An ending without proof erases what may have been shown | Endings classified by outcome; uncertain ones leave «may have shown» marks (§4.6) |
 | Backlog starves old changes | Five reserved oldest units per page within a byte budget that counts terminators (§4.9) |
-| Added wakes cost more than the sweeps saved | One switch ties added wakes to the contract that drops the sweeps; a capped rate; a measured trial with a stop rule (§7.5) |
+| Added wakes cost more than the sweeps saved | One switch ties added wakes to the contract that drops the sweeps; a capped rate (§7.5) |
 | A withdrawn binding or authority disclosed by a frozen wake | Project lines carry no account identity; Legatus is served only under installation reach, re-checked at transport admission, where a change re-renders the wake rather than opening a refusal circuit, and a lost reach deletes every Legatus row (§4.1, §6) |
 | Free text carries an identity | `feedText` on the four free-text inputs; plans hold hashes only; the promise is stated at what the policy can enforce (§4.10) |
 | A project changes key with rows on both keys | Alias fold on read, canonical writes, merged capture records, an ordering shared by every key (§4.5, §4.8) |
 | Two instructions for one seat, or no way back | The switch selects the contract wake by wake; the mandate is never changed; a return line follows the first off wake (§5.5) |
 | Concurrent work in the same files (PR #4535 and others) | Sequencing in §7.6 |
 | Rollback | A separate collection that older releases never open; orphaned and mismatched plans are uncertain endings |
-| Hot path cost | The feed adds no network call or subprocess to a check; row reads cached by revision and bounded; the journal read scales with events since the last check, the pass is paged; writes scale with changes; the whole check is benchmarked before any switch is enabled (§7.1) |
+| Hot path cost | The feed adds no network call or subprocess to a check; row reads cached by revision and bounded; the journal read scales with events since the last check, the pass is paged; writes scale with changes (§7.1) |
 
 ## 9. Alternatives considered
 
@@ -2182,7 +2078,7 @@ files read in full by paging):
 | Q. Lines with identifiers and enums only | No free text at all, which enforces any identity promise structurally | Nothing in privacy; but the seat would have to read every task and issue to learn what a line is about, which is the polling the requirement removes | Rejected; titles pass `feedText` |
 | R. Carry the feed on the urgent Legatus message wake | Render the section inside that message | Nothing: the message arrives under the Legatus agent origin with the `queue` policy, so feed lines there would be attributed to Legatus, and the next check carries them anyway | Rejected; exempt (§5.3) |
 | S. Put both contracts in the mandate and select one with a short line per wake | A new mandate version stating the board pass and the change-feed contract, each wake naming the one in force | About 600 bytes per wake while the switch is on; but it needs a mandate delivery to every seat, a rule for a wake that names neither (every wake of a release without the feature, or after a rollback), and a seat with a reworded section would not get it at all | Rejected; the per-wake contract needs none of that (§5.5) |
-| T. Legatus scoped to a member's workspace: scope set, scope hash, per-project authority transitions, a permanent refusal on mismatch | The round-3 Legatus design | A Legatus seat bound to a member could receive the feed for that member's projects; but the requirement names the operator's own seats, the cross-project read it relied on exists only as a plan, the permanent refusal could close the circuit on three races, and PR #4535's own agenda is unscoped for such a seat anyway | Cut: installation reach only; member reach deferred (§6, §10) |
+| T. Legatus scoped to a member's workspace: scope set, scope hash, per-project authority transitions, a permanent refusal on mismatch | The round-3 Legatus design | A Legatus seat bound to a member could receive the feed for that member's projects; but the requirement names the operator's own seats, the cross-project read it relied on exists only as a plan, the permanent refusal could close the circuit on three races, and PR #4535's own agenda is unscoped for such a seat anyway | Use the current workspace reach (§6). A scope mismatch at admission is retryable. |
 | U. Keyset cursor with rows at or below it dropped (round 3) | Resume from GitHub's (update time, id) key and drop anything not above it | Nothing the overlap and version rows lack: REST timestamps have whole seconds, so a lower-id row updated within the second of a row already read sorts below the key and was dropped, and a late-visible write behind the position was lost | Replaced by the frontier, overlap and version rows (§4.3) |
 | V. Bind task provenance to a write version without a store hook | Each entry records a row version and counts only while the row's version matches | Nothing: if the version is the row's store revision, any later write to any field invalidates the entry, so every recording writer must re-certify the other fields' entries and an unrecording write to an unrelated field still turns the seat's own edit into «author unknown»; if it is a version the writers keep, an unrecording writer never moves it, and an A→B→A sequence passes | Replaced by the store hook (§4.4) |
 
@@ -2226,11 +2122,6 @@ without it). The terminal re-check cut two more: the Legatus scope machinery
 - **Legatus roll-ups across linked machines, the voice call's spoken digest,
   shadow-answer signals, a machine load band, a count of answers awaiting
   delivery** (§6).
-- **A Legatus feed for a seat bound to a member's workspace** (option T). The
-  feed serves a Legatus seat only while it holds installation reach (§6). A
-  member-bound Legatus seat needs the cross-project decisions read the Legatus
-  build plan describes, which does not exist yet, and a scoped agenda in PR
-  #4535 first (§11).
 - **The check's own all-history deployment read.** `ledgerDeployments(20)`
   grows to about 1 s per check at 100,000 journal deployments (§1.5); it is
   today's read, not the feed's, and this machine's journal holds none.
@@ -2244,9 +2135,8 @@ without it). The terminal re-check cut two more: the Legatus scope machinery
 
 ## 11. Decisions taken here, open to the operator
 
-None blocks the design. Four defaults follow the requirement and stay easy to
-change, and three questions stay open because no evidence available here can
-settle them:
+The rollout and workspace decisions below govern implementation. Two empirical
+questions remain open.
 
 1. Operator-attributed and unattributed board edits wake the seat at the next
    check (up to five minutes). The alternative is to batch them into the next
@@ -2262,24 +2152,9 @@ settle them:
    hour for all causes. The alternative is one page per interval, which is
    cheaper and slower. Recommended as stated, because a backlog follows an
    outage or an activation and ends after a few pages.
-4. The switch goes on for this project first, as a 72-hour trial against its
-   own 7-day baseline, then for the others. Recommended, because this project
-   has the measured sweep cost the switch is meant to remove.
+4. Enable the switch for this project after slice 5, then build slice 6.
 
-Open questions, each with the decision it needs and what the design does
-until then:
-
-5. **PR #4535's agenda for a member-bound Legatus seat.** At `283350e0` the
-   agenda read takes every project's questions with no source-project
-   predicate (`src/lib/monitor/seatAgenda.ts:48-56` at that head), and a
-   Legatus seat can be designated with a member's workspace (§6). That
-   exposure is PR #4535's, with or without this feed, and only that pull
-   request's owner can decide it. The decision needed: before PR #4535 merges,
-   either refuse to designate a Legatus seat without installation reach, or
-   filter its agenda by the seat's live reach. Recommended: refuse the
-   designation, the smaller change, consistent with this design serving
-   installation reach only. Until it is decided, slice 6 serves no member-bound
-   seat and adds no scope machinery.
+5. A member-bound Legatus seat receives changes only for its workspace projects.
 6. **How late GitHub can make a write visible.** GitHub documents no bound,
    and none could be measured from outside. The decision needed: the overlap
    M. The design starts at 10 minutes, measures late arrivals in slice 1's
@@ -2321,7 +2196,7 @@ replaced.
 | P2: shadow acknowledgements suppress changes | Shadow in its own namespace; delivery seals at activation and declares the boundary | §4.6, slice 1, slice 2 | — |
 | P2: contract slice misses paths; panel evidence | Three contract paths and five wake paths mapped; supersession for incumbents; one switch; panel evidence through the existing drivers | §5.3, §5.5, slices 4 and 5 | `report.ts:162-178`; `seatTickController.ts:1723-1779`, `:2538-2552`; `prompt.ts:282-291`, `:932-936`; `seatTickView.ts:57-79`, `:140-142` |
 | P2: Legatus lacks a source and acceptance | Agenda kept as the episode notification, filtered by one scope; roll-ups from named adapters; independent cursors; acceptance added | §6, slice 6 | PR #4535 at `283350e0`: `seatAgenda.ts:48-73`, `seatAgendaSchema.ts:5-54`, `seatTickSources.ts:3491-3497`; `read.ts:121-142`; `seats.ts:1026` |
-| P2: cost gate can pass while total cost rises | Gate on totals per project; in round 2 replaced by one switch, a cap and a measured trial | §7.5 | §1.1, §1.2 |
+| P2: cost gate can pass while total cost rises | One switch enables the contract and capped wakes together | §7.5 | §1.1, §1.2 |
 
 ## 13. Review round 2: findings and resolutions
 
@@ -2333,7 +2208,7 @@ replaced.
 | P1: an observed transition can disappear before acknowledgement; readmission seals silently | Captured transition rows (`t/`) hold their renderable facts until credited; retention 1,000 per project with a dropped counter the coverage line reports; an entity entering coverage renders «new» or «now covered; earlier changes not tracked» | §4.2, §4.6, §4.9, slice 2 acceptance | the scenario as reviewed; `deploymentLedger.ts:128-143` |
 | P1: the acknowledgement does not survive an in-flight rollback | The plan is a `seat-feed` row written with the wake's preparation; a plan whose wake an older release ended is an orphan whose units become «maybe shown» hashes, so a return to the old value renders once | §4.6, §4.8, slice 2 acceptance | `seatTickAccounting.ts:139-148`, `:652-666`, `:831-867` |
 | P1: the companion write is not fenced by settle's key check | The store's companion `prepare` receives the operation result and a transactional reader; the feed writes nothing unless `settle` returned true; every comparison reads inside the transaction; the other wake-ending methods delete only the plan | §3, §4.6, §4.7, slice 2 acceptance | `sqliteStateStore.ts:290-293`, `:3201-3206`, `:4287-4318`; `seatTickAccounting.ts:738-757`, `:817-836` |
-| P1: the guaranteed drain rate does not fit the payload | Byte budget of 2,400 with fixed bounds per line kind; 9 item lines of 200 bytes; 5 reserved oldest lines; bound ⌈(N + 1) / 5⌉ landed pages; arithmetic holds for Cyrillic text and continuous urgent arrivals | §4.9, §7.5, slice 2 acceptance | `report.ts:334-335`; the counterexample as reviewed |
+| P1: the guaranteed drain rate does not fit the payload | Reserve the five oldest units and count all bytes on the page, including read pointers | §4.9, §7.5, slice 2 acceptance | `report.ts:334-335`; the counterexample as reviewed |
 | P1 WRONG-PREMISE: quiet projects can miss issue news | `changes` is its own reason and needs no open work; ride units (labels, «updated», capacity) are due after 4 hours; deadlines stated per kind; the cost rule can no longer silence them, only the operator's ceiling in §11 | §5.2, §7.5, §11, slice 4 acceptance | `seatTick.ts:307-325`, `:1550-1563` |
 | P1: a settings edit can acknowledge an operator's unrelated edit | The row-wide `setBy` is never a field's author; nested settings and instruction lines keep their own authors; the four top-level fields gain `fieldEdits` in the one writer; slice 1 acceptance reproduces the case | §4.4, slice 1 acceptance | `seatTickSettings.ts:95-109`, `:277-304`, `:555`, `:798-816`; `seatTickInstructions.ts:5-9`; `autonomy.ts:16-25`; `turbo.ts:65-73`; `release/settings.ts:3-5` |
 | P1: the recipient policy misses transport admission | Project lines carry no account identity, so nothing a binding withdraws is in a frozen wake; Legatus freezes a scope hash checked by the admission guard on the first send and the retry, refusing with a permanent reason released as proven non-actuation | §4.1, §4.10, §6, slices 3 and 6 acceptance | `seatTickController.ts:1289-1310`, `:2777-2808`; `seatTickRefusal.ts:68-73` |
@@ -2342,7 +2217,7 @@ replaced.
 | P2: the deployment-priority gather bypasses the feed's sources | The priority path computes nothing and prints only captured transitions with a skipped-read coverage line; unobserved edits stay unobserved; the refresh does not recompute the feed | §5.3, slice 2 acceptance | `seatTickController.ts:2538-2552`; `seatTickSources.ts:3451-3465` |
 | P2: the Legatus slice has no path for two promised behaviours | Waiting predicate `!round.decision` named; adapters per roll-up fact named, two facts cut; `decideLegatus` gains `changes` for failed deployments and credential incidents | §6, slice 6 acceptance | `read.ts:118-142`; PR #4535 at `283350e0`: `seatTick.ts:1139-1140`, `:1187-1199`; `types.ts:1194` |
 | P2: succession into an initialised key skips old feed state | Copying replaced by a fold on read over every alias key with a per-row precedence rule; writes go to the canonical key and delete alias rows in the same transaction; nothing is batched | §4.8, slice 2 acceptance | `seatTickController.ts:3044-3062`; `aliases.ts:92-96` |
-| P2: the cost gate can ship added cost before savings exist | One per-project switch turns on the `changes` reason and the new contract together; caps of four `changes` wakes an hour and six non-urgent ones a day, enforced by the tick; a 72-hour trial on this project against its 7-day baseline with a stop rule; projects with no recorded wakes bounded by the caps without needing a cost sample, measured and reported | §5.5, §7.5, §11 | §1.1, §1.2 |
+| P2: the cost gate can ship added cost before savings exist | One per-project switch turns on the `changes` reason and the new contract together; caps of four `changes` wakes an hour and six non-urgent ones a day, enforced by the tick; enable the switch for this project after slice 5 | §5.5, §7.5, §11 | §1.1, §1.2 |
 | P2: inventory misstates the prototype publication push | Row 3 separates the three receipt cases: failed or uncertain (pushed by signal), configuration refusal (nothing), success (nothing); the feed records all three as a form fact and keeps the signal as the obligation | §2 row 3, §4.3, slice 3 acceptance | `telegramPostSignals.ts:10-33`; `seatTickSources.ts:1646` |
 
 ## 14. Review round 3: findings and resolutions
@@ -2355,7 +2230,7 @@ replaced.
 | P1: deleting a credited capture removed the deduplication record while the source could replay it | Credited and dropped identities stay in the entity's `done` list; capture and source position commit together; source positions are installation rows that no fold touches; folds union `done` | §4.2 «Done identities», §4.6, §4.7, §4.8, slice 2 | the alias fold of §4.8 (round 2) was the replay path |
 | P1: the stored plan could diverge from the retried text | The plan carries the hash of the exact text and is rewritten as the companion of every write of that text, including the same-key refresh; landing credits only on a matching hash; the self proof is bound to the written value | §4.4, §4.6, §5.3 (refresh row), slice 2 | `seatTickController.ts:1266-1282`, `:2466-2481`, `:1310`; `seatTickAccounting.ts:420-425` |
 | P1: an unverified clear erased the only record that a value may have been shown | Every ending is classified by the settlement's own outcome; `terminal-unverified`, same-epoch `unresolved-age` retirement, a text-hash mismatch and an orphan all leave «may have shown» marks; `settle` gains the outcome and `retire` the companion | §4.6 «Every ending of a wake», slice 2 | `seatTickController.ts:1206-1254`, `:1338-1344`, `:1458-1462`, `:901-912`; `seatTickAccounting.ts:49`, `:738-824` |
-| P1: the oldest-first guarantee failed when old units shared an entity | The reserve is by unit: each reserved line starts with the oldest unit not yet printed, so two reserved lines may serve one entity; the budget counts every terminator and the separating blank line (8 lines of 230 bytes, fixed lines 560) | §4.9, §5.1, slice 2 | `pipelines/types.ts:920-923` (attempts per lane); the example measures 1,041 bytes |
+| P1: the oldest-first guarantee failed when old units shared an entity | The reserve is by unit: each reserved line starts with the oldest unit not yet printed, so two reserved lines may serve one entity; the budget counts every terminator and the separating blank line | §4.9, §5.1, slice 2 | `pipelines/types.ts:920-923` (attempts per lane); the example measures 1,041 bytes |
 | P1: third-party task edits had no due rule | Routine is now every unit that is neither urgent nor ride, named explicitly for agents, earlier seats, the deputy and `system`; the routine deadline counts from the last landed wake that carried the section | §5.2, slice 4 | `seatTick.ts:123`, `:307-325` |
 | P1: feed text could carry account identities | The promise is restated at what can be enforced: no structured account fact; four free-text inputs through `feedText`, which adds a handle mask to the redactor; plans hold line hashes, never text; slices 2 and 3 test handles, emails, tokens, paths and private details text across delivered text, plan JSON and the journal | §4.10, §9 Q, slices 2 and 3 | `redact.ts:38-54` and `hardenedRedact` (`src/lib/view/compactText.ts:47-66`): secrets, tokens, emails and paths, no handle rule |
 | P1: Legatus could render a revoked project's departure under a valid narrowed hash | Authority transitions fail closed: rows of every project that left S are deleted in one transaction before any comparison; authority departures yield no unit; slice 6 tests revocation with pending and shown facts across a restart | §4.5, §6, slice 6 | PR #4535 at `283350e0` as reviewed |
@@ -2382,18 +2257,18 @@ evidence settles, the open question and the decision it needs are in §11.
 | P1: a forge reversion during a queued wake left the seat permanently stale | A forge marker keeps the latest snapshot read; pending fields are derived from it against the baseline, again inside the landing transaction | §4.2, §4.6 (landing step 6), slice 3 (i) | the reviewed sequence, worked through in §4.2 |
 | P1: a linked pull request merged by hand lost its only merge notification | A linked pull request's state is rendered unless the lane's own merge fact says merged, in which case it is credited with the lane's merge segment | §4.2, §7.4, slice 3 (j) | `autoMerge.ts:1513-1524`, `:1692-1696`; `projector.ts:115-125` |
 | P1: the task and round scope tested `runsOn`, which raw rows lack, and could go stale before sending | `runsHere` on the raw row's `machine` field for tasks and their rounds; a transfer is a routing rule enforced by the launch guard, so the prepared wake goes out as it stood and the next check renders one «now runs on another machine» unit and deletes the task's rows | §4.1, §4.3 Forms, §4.5, slices 1 and 3 | `linked.ts:69-71`, `:84-94`; `seatTickSources.ts:3537-3538`; `bindings.ts:7077-7089` |
-| P1: Legatus had no concrete authority source or rollback boundary | Authority is the Legatus seat conversation's workspace reach; the feed serves installation reach only, treats an unreadable reach as a gap, and deletes every Legatus row when the reach is lost; a rollback can disclose nothing the feed admitted; PR #4535's own unscoped agenda for a member-bound seat is an open question for that pull request | §6, §10, §11 item 5, slice 6 | `workspacePrincipal.ts:38-139`; `decisions/route.ts:7-12`; `http.ts:231-238`; `legatusSeat.ts:5-21`, `seatCommand.ts:136-153`, `seatAgenda.ts:48-56` at `283350e0` |
+| P1: Legatus had no concrete authority source or rollback boundary | The feed and agenda are scoped to the Legatus seat conversation's live workspace reach. An unreadable reach opens a gap. Revocation removes rows for the affected projects. | §6, §10, §11 item 5, slice 6 | `workspacePrincipal.ts:38-139`; `decisions/route.ts:7-12`; `http.ts:231-238`; `legatusSeat.ts:5-21`, `seatCommand.ts:136-153`, `seatAgenda.ts:48-56` at `283350e0` |
 | P1: a scope change treated as a permanent refusal could disable Legatus wakes after access stabilised | No permanent reason is added: a reach mismatch at admission is an ordinary refusal before reservation, the next check's same-key refresh renders under the current reach, and the retry path gains the guard | §6 «At transport», slice 6 | `seatTickRefusal.ts:22-50`, `:68-108`; `seatTickController.ts:1258-1282`, `:1308-1310`, `:2739-2741`, `:2797-2801`; `delivery.ts:325-347` |
 | P1: withdrawn rows could starve live Legatus questions, and a failed dismissal read could show a withdrawn form | Non-waiting entries are retired before the page is taken, in one agenda transaction, over a dismissal read that throws; a failed read retires nothing and renders no agenda line | §6 agenda path, slice 6 | `seatTickController.ts:1841-1846` and `seatTick.ts:152` at `283350e0`; `read.ts:117-141`, `:174-176`; `dismissals.ts:248-250` |
 | P1: coverage gaps stayed invisible on a quiet project, and the guard could silence its own report | A `coverage` entity per project whose gap opening and closing are routine units, after two failed checks; the fruitless guard backs off (1, 4, 24 hours), shows the existing `retry-guard` card and leads each allowed wake with its own unit | §4.9, §5.2, slice 4 | `seatTick.ts:151`, `:307-325`, `:1529-1533` |
 | P1: the five-oldest guarantee rested on wall time | Units are ordered by one installation-wide sequence allocated in the writing transaction; clocks set deadlines only | §4.5, §4.9, slice 1 and slice 2 (order) | the reviewed counterexample |
 | P2: the stale-plan comparison had no ordering domain across a fold | `creditedBy` and `planSeq` come from the same installation sequence; a fold keeps the baseline with the greater `creditedBy` | §4.6 (landing step 5), §4.8, slice 2 (order) | per-project accounting revisions start at zero (`seatTickAccounting.ts:326-342`, `:652-663`) |
-| P2: exact identifiers and the fixed line bound could not both hold | Head and line bounds grow with the identifier up to 200 bytes; the coverage line shrinks to 220 bytes so five worst-case reserved lines (1,855 bytes) fit the 1,860 item bytes; a longer id prints «(id longer than 200 bytes)» and is found through `list_tasks` `query` | §4.9, §5.4, slice 2 | 2 of 6,225 task ids longer than 36 bytes, longest 51; request rows of the same collection reach 166 (§1.5); `store.ts:243-250`; `engine.ts:15189`; `bindings.ts:7040` |
+| P2: exact identifiers and the fixed line bound could not both hold | Every shortened or omitted item keeps its read tool and exact identifier | §4.9, §5.4, slice 2 | 2 of 6,225 task ids longer than 36 bytes, longest 51; request rows of the same collection reach 166 (§1.5); `store.ts:243-250`; `engine.ts:15189`; `bindings.ts:7040` |
 | P2: storage and per-check reads excluded the data that grows | Capture records bounded by stages and phases replace identity lists; forge markers capped at 2,000 per project with an overflow window that is itself a unit; pending reads bounded at about 5,000 rows; slice 1 reports pending rows | §4.2, §4.9, slices 1–3 | `engine.ts:4767`, `:4806`; at most 19 attempts per stage and 45 per lane measured (§1.5) |
 | P2: the writer seams were incomplete, and an A→B→A write could pass as the seat's | `decideProactiveTask` records the operator; a store hook on every upsert path marks a field changed without its entry as `unknown`, so A→B→A reads «edited and restored (author unknown)»; the rollback-window residual is stated | §2 row 10, §4.4, §9 V, §11 item 7, slice 1 | `proactive.ts:250-289`; `proactive/route.ts:47`; `store.ts:427-444`, `:603-616`; `sqliteStateStore.ts:1089`, `:1304`, `:1389`, `:3452`, `:4142`, `:4246`, `:4287-4307` |
 | P2: the switch had no reverse mandate transition | No mandate text changes; the switch selects the contract for each wake as it is rendered; the first off wake carries a return line; a rolled-back release renders today's contract | §5.5, §9 S, slice 5 | `prompt.ts:270-291`, `:932-936`; `report.ts:162-178` |
 | P2: slice 2's acceptance relied on capabilities that ship later | Slice 2 accepts only tasks, lanes without merge facts, the top-level settings and today's reasons; merge, form, forge, label and check cases moved to slice 3, the quiet-project `changes` wake after an exempt message to slice 4 | §7.1 | slices 2–4 as revised |
-| P2: the cost claim and the zero-process acceptance were wider than what was measured | The claim covers the feed's projection only; the acceptance installs a failing runner for the feed's phase alone; the tail is measured with its payload decode; the existing all-history read is measured and named as today's; the whole check is benchmarked before any switch | §3, §4.3 Deployments, §7.5, slice 3 | `seatTickSources.ts:887`, `:2271`; `githubEvidence.ts:302-314`; `deploymentLedger.ts:128-143`, `:151-175`; §1.5 |
+| P2: the cost claim and the zero-process acceptance were wider than what was measured | The claim covers the feed's projection only; the acceptance installs a failing runner for the feed's phase alone; the tail is measured with its payload decode; the existing all-history read is measured and named as today's | §3, §4.3 Deployments, §7.5, slice 3 | `seatTickSources.ts:887`, `:2271`; `githubEvidence.ts:302-314`; `deploymentLedger.ts:128-143`, `:151-175`; §1.5 |
 
 ## 15. Conclusions and the slice plan
 
@@ -2405,7 +2280,7 @@ transaction and gap reporting. What it lacks is coverage of what *changed*.
 The design adds one projection on the tick:
 
 - **What the seat gets.** A «Changes since your last wake» section on every
-  wake, up to 2,400 bytes, oldest first and at least five changes per landed
+  wake, about 15,000 tokens, oldest first and at least five changes per landed
   page. It covers task edits with their authors, lane and attempt outcomes,
   decision forms (answered, withdrawn, stale, critic and Telegram receipt),
   deployments of the Viewer, new and changed issues and pull requests, the
@@ -2425,32 +2300,25 @@ The design adds one projection on the tick:
   pass over the whole board" instruction, wake by wake; turning it off
   restores today's behaviour on the next wake. The mandate is not edited.
 - **Legatus** gets a per-project roll-up, with failed deployments and seat
-  credential incidents waking it at once, while its seat holds
-  installation-wide authority.
-- **Cost.** The section costs about 1,090 tokens at most on a wake that
+  credential incidents waking it at once, within its workspace reach.
+- **Cost.** The section costs up to about 15,000 tokens on a wake that
   carries changes, and the per-wake contract about 290 more, both
   **estimates**. The feed adds an **inferred** under 50 ms per check, and one
   GitHub identity read plus usually one listing page per repository per sweep.
   The saving to beat is this project's sweep-only calls: 6.7 % of wake-turn
-  prompt tokens, about 16 M a day (§1.1, §7.5). A 72-hour trial on this
-  project with a stop rule decides whether the switch stays on.
+  prompt tokens, about 16 M a day (§1.1, §7.5).
 
 **Slice plan.** Slices 1–5 start after PR #4535 merges, or rebase onto it
 before review (§7.6).
 
-| Slice | What ships | What the seat sees | Gate before the next |
+| Slice | What ships | What the seat sees | Verification or rollout |
 |---|---|---|---|
-| 1 | Facts, per-field provenance at every task writer and the store hook, the sequence, a shadow diff | nothing | 48 h of shadow numbers per project: «author unknown» at most one a day, the feed phase's p90 at most 50 ms, pending rows, would-be wakes |
+| 1 | Facts, per-field provenance at every task writer and the store hook, the sequence, a shadow diff | nothing | focused provenance, restart, landing and large-board phase timing tests |
 | 2 | Delivery: plans bound to the text, credit inside the landing, every wake ending, rollback and alias fold; tasks, lanes and top-level settings | the section on wakes today's reasons raise | slice 2's controller tests (§7.1) |
-| 3 | The repository walk, deployments, archived lanes, capacity, forms, merge facts | the full section | per-source tests, and the whole check benchmarked with and without the feed |
+| 3 | The repository walk, deployments, archived lanes, capacity, forms, merge facts | the full section | per-source tests |
 | 4 | The `changes` reason, shipped dark | nothing until the switch | panel evidence in en and uk, light and dark |
 | 5 | The per-wake contract and the switch, shipped dark | nothing until the switch | on → off → on and rollback tests |
-| switch | This project first: 72 hours against its 7-day baseline, stop rule on wake-turn prompt tokens; then the other projects | changes pushed; no board pass | the trial's figures (§7.5) |
-| 6 | Legatus, after PR #4535 merges | the roll-up and urgent wakes for an installation-wide Legatus seat | slice 6's tests |
+| switch | Enable directly on this project after slice 5 | changes pushed; no board pass | slice 6 follows |
+| 6 | Legatus, after PR #4535 merges | the roll-up and urgent wakes within the Legatus workspace | slice 6's tests |
 
-**Open before slice 6.** PR #4535 lets a Legatus seat be designated with a
-member's workspace, and its agenda then serves every project's questions.
-That pull request's owner should decide this before it merges; recommended:
-refuse to designate a Legatus seat without installation-wide authority
-(§11 item 5). Two other open items are measured rather than decided (§11
-items 6 and 7).
+Slice 6 includes member-workspace coverage and revocation tests (§6).

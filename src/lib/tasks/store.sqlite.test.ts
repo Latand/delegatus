@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "@/lib/state/hotStateAuthority";
-import { stateImportIncidents } from "@/lib/state/legacyImport";
+import { importLegacyCollection, stateImportIncidents } from "@/lib/state/legacyImport";
 import { readStateCollectionRevision, readStateImport, StateImportVerificationError, stateRowDigest } from "@/lib/state/sqliteStateStore";
 
 import { createTask, patchTask } from "./commands";
@@ -21,6 +21,7 @@ import {
   mutateTasks,
   mutateTasksFile,
   saveTasks,
+  taskLegacyCollection,
 } from "./store";
 import type { BoardTask } from "./types";
 import { taskRevision } from "./revision";
@@ -317,6 +318,20 @@ describe("first-boot import of tasks.json", () => {
     expect(readStateImport(db, "tasks")).toBeNull();
     expect(readStateCollectionRevision(db, "tasks")).toBeNull();
     expect(fs.readFileSync(file, "utf8")).toBe(text);
+  });
+
+  test("a hook that alters a first-import row fails source verification and leaves the file retryable", () => {
+    const { file, db } = sandbox();
+    const row = task("existing");
+    const source = writeLegacy(file, { tasks: [row] });
+    const spec = taskLegacyCollection(file);
+    expect(() => importLegacyCollection({
+      ...spec,
+      beforeUpsert: (_previous, next) => { (next as BoardTask).priority = "high"; },
+    }, { reconcile: true })).toThrow(StateImportVerificationError);
+    expect(readStateImport(db, "tasks")).toBeNull();
+    expect(fs.readFileSync(file, "utf8")).toBe(source);
+    expect(importLegacyTasks(file).record.rowDigest).toBe(stateRowDigest([JSON.stringify(row)]));
   });
 });
 

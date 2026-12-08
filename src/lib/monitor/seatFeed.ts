@@ -1,0 +1,141 @@
+import { createHash } from "node:crypto";
+import { fieldHash, readFieldEdits, taskFields, type FieldEdit, type FieldEdits, type FieldValues } from "@/lib/tasks/fieldEdits";
+import type { BoardTask } from "@/lib/tasks/types";
+import type { Pipeline } from "@/lib/pipelines/types";
+import type { SeatTickSettings } from "./seatTickSettings";
+import { settingFields } from "./seatFeedSettings";
+import { redactMonitorText } from "./redact";
+
+export const feedCaps = { task: 1000, lane: 500, settings: 1 };
+// The measured wake text averages about 2.2 bytes per token.
+export const feedSectionBytes = 33_000;
+export type FeedSeat = { conversationId: string; seatEpoch: number };
+export type FeedEntity = { kind: keyof typeof feedCaps; id: string; values: FieldValues; edits?: FieldEdits };
+export type FeedUnit = { kind: FeedEntity["kind"]; id: string; field: string; value: FieldValues[string];
+  restored: boolean; edit?: FieldEdit; sequence: number; since: number };
+export const feedKey = (entity: Pick<FeedEntity, "id" | "kind">) => entity.kind + "/" + encodeURIComponent(entity.id);
+export const compareKeys = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+
+export function feedText(value: string, bytes: number) {
+  const clean = redactMonitorText(value).replace(/(?<![a-zA-Z0-9])@[a-zA-Z0-9-]{1,39}/g, "@…")
+    .replace(new RegExp("[\\p{Cc}\\p{Zl}\\p{Zp}]", "gu"), " ").trim();
+  const buffer = Buffer.from(clean);
+  let end = bytes;
+  if (buffer.length <= end) return clean;
+  while (end && (buffer[end]! & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString();
+}
+
+export function taskEntity(task: BoardTask, openLanes: number): FeedEntity {
+  const fields = taskFields(task);
+  return { kind: "task", id: task.id, values: { ...fields, openLanes }, edits: readFieldEdits(task.fieldEdits, Object.keys(fields)) };
+}
+
+export function laneEntity(lane: Pipeline): FeedEntity {
+  const pause = lane.state === "paused" ? lane.pause : null;
+  const values: FieldValues = { state: lane.state, stage: lane.cursor?.stageId ?? null,
+    pauseAuthor: pause?.actor?.kind === "agent" ? pause.actor.via?.deputy ?? pause.actor.conversationId : pause?.actor?.kind ?? null,
+    condition: pause?.resumeCondition?.kind ?? null, pr: lane.delivery?.target.pr ?? null };
+  for (const run of lane.runs ?? []) for (const attempt of run.attempts) {
+    if (attempt.completedAt) values[`attempt/${encodeURIComponent(run.stageId)}/${attempt.n}`] = attempt.verdict?.status ?? attempt.state;
+  }
+  return { kind: "lane", id: lane.id, values };
+}
+
+export function settingsEntity(settings: SeatTickSettings): FeedEntity {
+  return { kind: "settings", id: settings.project, values: settingFields(settings), edits: settings.fieldEdits && structuredClone(settings.fieldEdits) };
+}
+
+export function feedDiff(base: FeedEntity | null, current: FeedEntity | null, previous: readonly FeedUnit[], now: number,
+  nextSequence: () => number): FeedUnit[] {
+  const entity = (current ?? base)!;
+  const pending = new Map(previous.map(unit => [unit.field, unit]));
+  const result: FeedUnit[] = [];
+  function add(field: string, value: FieldValues[string], restored: boolean, edit?: FieldEdit) {
+    const held = pending.get(field);
+    result.push({ kind: entity.kind, id: entity.id, field, value, restored, ...(edit ? { edit } : {}),
+      sequence: held?.sequence ?? nextSequence(), since: held?.since ?? now });
+  }
+  if (!base || !current) {
+    const edit = current?.edits?.status;
+    add(current ? "present" : "absent", true, false, edit?.valueHash === fieldHash(current?.values.status ?? null) ? edit : undefined);
+  } else {
+    for (const field of Object.keys(current.values).sort(compareKeys)) {
+      const value = current.values[field]!;
+      const entry = current.edits?.[field];
+      const prior = base.edits?.[field];
+      const restored = value === base.values[field];
+      if (restored && (!entry || (entry.revision === prior?.revision && entry.at === prior?.at))) continue;
+      const edit = entry && entry.valueHash === fieldHash(value) && (!prior || entry.revision > prior.revision) ? entry : undefined;
+      add(field, value, restored, edit);
+    }
+  }
+  return result;
+}
+
+export function feedAuthor(unit: FeedUnit, seat: FeedSeat) {
+  const edit = unit.edit;
+  if (!edit) return unit.kind === "lane" || unit.field === "openLanes" ? "system" : "unknown";
+  if (edit.by === "agent" && edit.conversationId === seat.conversationId && edit.seatEpoch === seat.seatEpoch) return "self";
+  return edit.by;
+}
+
+export function feedPointer(unit: FeedUnit) {
+  if (unit.kind === "task") return `get_task ${JSON.stringify({ taskId: unit.id })}`;
+  if (unit.kind === "settings") return `seat_tick_settings ${JSON.stringify({ project: unit.id, verbose: true })}`;
+  const parts = unit.field.startsWith("attempt/") ? unit.field.split("/") : undefined;
+  return `get_pipeline ${JSON.stringify({ pipelineId: unit.id,
+    ...(parts ? { stageId: decodeURIComponent(parts[1]!), attempt: Number(parts[2]) } : {}) })}`;
+}
+
+export function orderUnits(units: FeedUnit[]) {
+  return units.sort((a, b) => a.sequence - b.sequence || compareKeys(feedKey(a), feedKey(b)) || compareKeys(a.field, b.field));
+}
+
+/** The delivery adapter consumes only the visible units of a page. Omitted
+ * details retain their exact read in the pointer list, including overflow. */
+export function renderFeed(units: readonly FeedUnit[], seat: FeedSeat, budget = feedSectionBytes, title?: (id: string) => string | undefined) {
+  const ordered = orderUnits([...units]);
+  const visible: { sequence: number; lineHash: string }[] = [];
+  const pointers: string[] = [];
+  const overflow: string[] = [];
+  let text = "\nChanges since your last wake\n";
+  let bytes = Buffer.byteLength(text);
+  const listed = ordered.filter(unit => feedAuthor(unit, seat) !== "self");
+  const self = ordered.length - listed.length;
+  const first = listed.slice(0, 5);
+  const rest = listed.slice(first.length);
+  const urgent = (unit: FeedUnit) => ["operator", "unknown", "linked"].includes(feedAuthor(unit, seat));
+  const rows = [...first, ...rest.filter(urgent), ...rest.filter(unit => !urgent(unit))].map(unit => {
+    const pointer = feedPointer(unit);
+    return { unit, pointer, short: "- " + pointer + "\n" };
+  });
+  let reserved = rows.reduce((total, row) => total + Buffer.byteLength(row.short), 0);
+  const allPointersFit = bytes + reserved <= budget;
+  for (const { unit, pointer, short } of rows) {
+    reserved -= Buffer.byteLength(short);
+    const author = feedAuthor(unit, seat);
+    const name = unit.kind === "task" ? title?.(unit.id) : undefined;
+    const caption = name ? " " + feedText(name.split("\n", 1)[0]!, 80) : "";
+    const label = author === "linked" ? "another machine" : author === "unknown" ? "author unknown"
+      : author === "agent" ? unit.edit?.conversationId ?? "agent" : author;
+    const value = unit.field === "title" || unit.field === "monitorPrompt" ? "edited"
+      : unit.field === "hold" ? unit.value === null ? "cleared" : "changed" : JSON.stringify(unit.value);
+    const line = `- ${pointer}${caption} · ${unit.field} ${unit.restored ? "edited and restored" : value} (${label})\n`;
+    const size = Buffer.byteLength(line);
+    if (bytes + size + reserved <= budget || !allPointersFit && first.includes(unit) && bytes + size <= budget) {
+      text += line;
+      bytes += size;
+      visible.push({ sequence: unit.sequence, lineHash: createHash("sha256").update(line).digest("hex") });
+    } else {
+      pointers.push(pointer);
+      if (bytes + Buffer.byteLength(short) <= budget) { text += short; bytes += Buffer.byteLength(short); }
+      else overflow.push(pointer);
+    }
+  }
+  if (self) {
+    const line = `(${self} changes you made.)\n`;
+    if (bytes + Buffer.byteLength(line) <= budget) { text += line; bytes += Buffer.byteLength(line); }
+  }
+  return { text, bytes, self, visible, pointers, overflow };
+}
