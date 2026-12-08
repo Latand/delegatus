@@ -1122,12 +1122,12 @@ function provisioningExcerpt(text: string): string {
     // Replace complete JSON quoted path values, including escaped quotes,
     // without consuming the surrounding JSON delimiters.
     .replace(/"((?:\\.|[^"\\])*)"/g, (quoted, value: string) =>
-      /^\/(?:home|Users|tmp|var|private|opt)\//.test(value.replace(/\\(["\\])/g, "$1"))
+      /^\/(?:home|Users|root|tmp|var|private|opt)\//.test(value.replace(/\\(["\\])/g, "$1"))
         ? '"[redacted-path]"' : quoted)
     // Log paths commonly contain spaces and are not quoted. Consume the
     // remainder of that path token before clipping the diagnostic.
-    .replace(/\/(?:home|Users|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
-    .replace(/\b(?:getaddrinfo\s+)?ENOTFOUND\s+[^\s,;]+/gi, "ENOTFOUND [redacted-host]")
+    .replace(/\/(?:home|Users|root|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
+    .replace(/\b(?:getaddrinfo\s+)?(?:ENOTFOUND|EAI_AGAIN)\s+[^\s,;]+/gi, match => `${match.slice(0, match.lastIndexOf(" "))} [redacted-host]`)
     .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]");
   const safe = redactMonitorText(redacted);
   return safe.length <= PROVISIONING_OUTPUT_CHARS
@@ -1144,18 +1144,21 @@ function provisioningOutputTail(output: string): string {
 }
 
 function provisioningMismatch(field: string, expected: string, actual: unknown, timedOut = false): Extract<ProvisioningRehearsal, { ok: false }> {
-  let serialized: string;
+  let observed: string;
   try {
-    const clean = (value: unknown): unknown => {
+    const clean = (value: unknown, depth = 0): unknown => {
       if (typeof value === "string") return provisioningExcerpt(value);
-      if (Array.isArray(value)) return value.map(clean);
-      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clean(item)]));
+      if (depth > 8) return "[depth limited]";
+      if (Array.isArray(value)) return value.slice(0, 40).map(item => clean(item, depth + 1));
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).slice(0, 40)
+        .map(([key, item]) => [provisioningExcerpt(key), clean(item, depth + 1)]));
       return value;
     };
-    serialized = JSON.stringify(clean(actual)) ?? String(actual);
+    const serialized = JSON.stringify(clean(actual)) ?? String(actual);
+    observed = serialized.length <= PROVISIONING_OUTPUT_CHARS
+      ? serialized : `${serialized.slice(0, PROVISIONING_OUTPUT_CHARS - 1)}…`;
   }
-  catch { serialized = String(actual); }
-  const observed = provisioningExcerpt(serialized);
+  catch { observed = provisioningExcerpt(String(actual)); }
   const timeout = timedOut ? `timed out after ${PROVISIONING_TIMEOUT_MS / 1_000}s | ` : "";
   return provisioningFailure(`${timeout}${field} expected ${expected}, got ${observed}`);
 }

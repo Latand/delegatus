@@ -322,7 +322,7 @@ test("a refused candidate keeps its diagnosis and health evidence when retiremen
   let throwOnRetirement = true;
   adapter.retire = async (candidate) => {
     adapter.calls.push(`retire:${candidate.container}`);
-    if (throwOnRetirement) throw new Error("cleanup failed ENOTFOUND cachebox at /home/fixture owner/candidate");
+    if (throwOnRetirement) throw new Error("cleanup failed getaddrinfo EAI_AGAIN cachebox at /root/fixture owner/candidate");
   };
   const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
   const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "candidate-retirement-refused" });
@@ -336,11 +336,11 @@ test("a refused candidate keeps its diagnosis and health evidence when retiremen
     expect(record).toMatchObject({
       phase: "failed",
       terminal: true,
-      error: `${refusal}; candidate cleanup failed: cleanup failed ENOTFOUND [redacted-host] at [redacted-path]`,
+      error: `${refusal}; candidate cleanup failed: cleanup failed getaddrinfo EAI_AGAIN [redacted-host] at [redacted-path]`,
       health: [{ ok: false, detail: refusal }],
     });
     expect(record?.error).toContain(refusal);
-    expect(record?.error).not.toContain("/home/fixture owner");
+    expect(record?.error).not.toContain("/root/fixture owner");
     expect(record?.error).not.toContain("cachebox");
     expect(adapter.calls.filter(call => call.startsWith("retire:"))).toHaveLength(1);
 
@@ -362,6 +362,35 @@ test("a refused candidate keeps its diagnosis and health evidence when retiremen
   } finally {
     store.close();
   }
+});
+
+test.each(["refusal", "terminal"] as const)("a transient %s journal refusal retries without generic candidate cleanup", async transition => {
+  const filename = journalFile(`refusal-journal-retry-${transition}`);
+  const store = new RuntimeJournal(filename, { now: () => 1_000 });
+  const adapter = new FakeDeploymentAdapter();
+  const refusal = "candidate provisioning rehearsal exited with code 23";
+  adapter.candidateHealth = { ...healthy("http://127.0.0.1/candidate"), ok: false, detail: refusal };
+  const update = store.updateViewerDeployment.bind(store);
+  let refused = false;
+  store.updateViewerDeployment = ((id, patch, guard) => {
+    const target = transition === "refusal"
+      ? patch.error === refusal && patch.phase === undefined
+      : patch.phase === "failed" && patch.terminal === true;
+    if (target && !refused) { refused = true; throw new Error("database busy"); }
+    return update(id, patch, guard);
+  }) as typeof store.updateViewerDeployment;
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: `refusal-journal-retry-${transition}` });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  const status = await coordinator.waitForDeployment(receipt.deploymentId);
+
+  expect(refused).toBe(true);
+  expect(status).toMatchObject({ phase: "failed", terminal: true, error: refusal, health: [{ ok: false, detail: refusal }] });
+  expect(adapter.calls.filter(call => call.startsWith("retire:"))).toHaveLength(1);
+  store.close();
+  const reader = new RuntimeJournal(filename, { now: () => 1_000 });
+  try { expect(reader.viewerDeployment(receipt.deploymentId)).toMatchObject({ phase: "failed", error: refusal }); }
+  finally { reader.close(); }
 });
 
 test("deployment status exposes exact MCP runtime staging and atomic publication evidence", async () => {
