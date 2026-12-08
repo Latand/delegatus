@@ -19,7 +19,7 @@ import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion } from "@/lib/pipelines/failEdgeBudget";
 import { isReviewGate } from "@/lib/roles/sizing";
-import { loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
+import { hasLaterArchivedDeliveryOwner, loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
@@ -2572,6 +2572,7 @@ export function scheduleAutoMerge(overrides: Partial<AutoMergePorts> & Pick<Auto
     const issueRun = sweepIssueDelivery({
       now: ports.now, since: () => issueDeliverySince(ports.now()),
       loadPipelines: ports.loadPipelines, loadTasks: ids => loadTasksByIds(ids),
+      loadTaskHistory: loadPipelinesForTasks, hasArchivedOwner: hasLaterArchivedDeliveryOwner,
       repositoryOf: pipelineRepository, pullRequestOf: ports.pullRequestOf,
       cache: () => ({ data: readForgeCache().data, view: forgeCacheView() }),
       run: issueRead, readLanding: landingRead,
