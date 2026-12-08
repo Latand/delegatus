@@ -516,8 +516,8 @@ test.each(["registered", "preexisting", "later pass"])("a failed first journal r
       await reconcileAutomaticDiskCleaner(pressure(), ports({
         releases: async id => {
           const audit = cleanerJournal(id, "release");
-          audit("intent", "fixture/removed", 4096, "verified release");
-          audit("removed", "fixture/removed", 4096, "verified release");
+          audit("intent", "fixture/removed", 4 * 1024 ** 3, "verified release");
+          audit("removed", "fixture/removed", 4 * 1024 ** 3, "verified release");
           return { kept: [], errors: 1, errorDetails: [{ path: "fixture/held", reason: "fixture release failure" }] };
         },
       }));
@@ -527,7 +527,7 @@ test.each(["registered", "preexisting", "later pass"])("a failed first journal r
     `, NOW);
     expect(first.archived.finished).toMatchObject({ errors: 2, missingErrorDetails: 1, removed: { release: 0 }, journalReadFailed: true });
     expect(first.label).toContain("disk-cleaner/reports.json");
-    expect(first.label).not.toContain(".ndjson");
+    expect(first.label).toContain(`Журнал disk-cleaner/${first.pass.id}.ndjson`);
     expect(first.signals).toEqual([]);
     const id = JSON.stringify(first.pass.id);
     if (scenario === "later pass") {
@@ -560,9 +560,11 @@ test.each(["registered", "preexisting", "later pass"])("a failed first journal r
     `, retryAt);
     expect(recovered.calls).toEqual([]);
     expect(recovered.archived.finished).toMatchObject({ errors: 1, missingErrorDetails: 0, uncertain: 0,
-      removedCount: 1, removed: { release: 4096 }, journalHasErrorDetails: true });
+      removedCount: 1, removed: { release: 4 * 1024 ** 3 }, journalHasErrorDetails: true });
     expect(recovered.archived.finished.journalReadFailed).toBeUndefined();
     expect(recovered.signal.label).toContain(`Журнал disk-cleaner/${first.pass.id}.ndjson`);
+    expect(recovered.signal.label).not.toEqual(first.label);
+    expect(recovered.signal.label).toContain("релізи 4.00 GiB");
     expect(recovered.errors).toEqual([{ phase: "error", number: 1, operation: "release retention", path: "fixture/held",
       reason: "fixture release failure", at: new Date(NOW).toISOString() }]);
     const settled = await run(reportFixture + `

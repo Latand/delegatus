@@ -86,14 +86,17 @@ export async function recordDiskCleanerReport(pass: DiskCleanerPass): Promise<Di
     const pending = readPending();
     const prior = readReports(), recorded = prior.find(row => row.id === pass.id);
     if (recorded) return recorded;
-    if (needsJournalRetry(pass)) {
-      const retries = await readJournalRetries() ?? archivedJournalRetries(prior);
-      // Persist the retry before publication so acknowledgement and pass
-      // replacement cannot lose it.
-      retries[pass.id] = 0;
-      writeJsonDurably(journalRetriesFile(), retries);
-    }
     publishReport(pass, pending, prior);
+    if (needsJournalRetry(pass)) {
+      try {
+        const retries = await readJournalRetries() ?? archivedJournalRetries(prior);
+        retries[pass.id] = 0;
+        writeJsonDurably(journalRetriesFile(), retries);
+      } catch {
+        // The archived report is the source for rebuilding retry metadata.
+        // Keep completion delivery independent from this auxiliary file.
+      }
+    }
     return pass;
   }, { waitMs: STATE_LOCK_WAIT_MS });
 }
@@ -197,7 +200,8 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",
-    !result.journalReadFailed || result.journalHasErrorDetails ? `Журнал disk-cleaner/${pass.id}.ndjson` : "",
+    !result.journalReadFailed || result.journalHasErrorDetails || !pass.journalUnavailable
+      ? `Журнал disk-cleaner/${pass.id}.ndjson` : "",
     result.journalReadFailed && !pass.journalUnavailable
       ? `Діагностика помилки читання журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.`
       : pass.errorFallback?.length || result.journalIssues?.length
