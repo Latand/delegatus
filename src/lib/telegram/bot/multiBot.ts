@@ -3,17 +3,19 @@ import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { TelegramBotRefusal, TelegramChatBot, TelegramLastDelivery, TelegramPostingBot } from "./contracts";
 import { scrubTelegramDiagnostic } from "./diagnostics";
+import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
 import { outboundState, releaseUnsentClaim, type PublicationTarget } from "./outbound";
 import type { ChatRow, TelegramBotStore } from "./store";
 import type { BotCallResult, BotTransport } from "./transport";
 import { cloneChatView, cloneSupportRefusal, cloneTransport, type ClonePostingPort } from "./clone";
 import { cloneSenderIdentity, type CloneRoute } from "@/lib/externalRelay/cloneDirectory";
+import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 
 export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
+  publicationKind?: ClonePublicationKind;
   beforeBot?: (bot: PostingBot) => Promise<void>;
-  file?: (bot?: PostingBot) => void;
   senderId?: string;
 }
 
@@ -268,7 +270,6 @@ export class BotSelector {
     const assignedBot = () => this.assignedBot(chat.chatId);
     const authorize = (bot?: PostingBot, destination?: unknown) => {
       authorizePosting(bot, destination === undefined ? undefined : String(destination));
-      authority?.file?.(bot);
     };
     const fields = () => ({ ...(selected ? { sentBy: publicBot(selected) } : {}), ...(attempts.length ? { refusals: publicRefusals(attempts) } : {}) });
     const delivery = async (state: TelegramLastDelivery["state"]) => {
@@ -309,6 +310,16 @@ export class BotSelector {
         }
       }
     };
+    const dispatch = async <T,>(bot: PostingBot, method: string, params: Record<string, unknown>, options: Parameters<BotTransport["call"]>[2]) => {
+      const result = await bot.transport.call<T>(method, params, options);
+      if (bot.clone || result.ok || result.kind !== "http" || result.status !== 400
+        || !/mention|user[_ ]id[_ ]invalid|user (?:not found|is inaccessible)|no access to the user|invalid user (?:id|identifier)|can't find (?:the )?user|can't parse entities/i.test(result.description ?? "")) return result;
+      const readable = adaptTelegramLinks(params, "omitMentions");
+      if (readable === params) return result;
+      if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
+      authorize(bot, params.chat_id);
+      return bot.transport.call<T>(method, readable, options);
+    };
     const transport: BotTransport = { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]): Promise<BotCallResult<T>> => {
       try {
       if (method === "sendRichMessage") capability = (params.rich_message as { media?: unknown[] } | undefined)?.media?.length ? "canSendPhotos" : "canPost";
@@ -316,8 +327,7 @@ export class BotSelector {
         throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
       if (pinned && selected) {
         authorize(selected, params.chat_id);
-        if (!available(selected)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
-        const result = await selected.transport.call<T>(method, params, options);
+        const result = await dispatch<T>(selected, method, params, options);
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
@@ -333,6 +343,7 @@ export class BotSelector {
       const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id);
       const candidates: Array<{ bot: PostingBot; checked?: boolean; membership?: Membership | null }> = bots.map(bot => ({ bot }));
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
+        const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
         const route = authority?.cloneRoute === undefined
           ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage" }) : authority.cloneRoute;
         authorize(undefined, chat.chatId);
@@ -360,7 +371,7 @@ export class BotSelector {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }) };
+            }, publicationKind) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;
@@ -426,8 +437,7 @@ export class BotSelector {
         authorize(bot, params.chat_id);
         if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
         retryBot = null;
-        authorize(bot, params.chat_id);
-        const result = await bot.transport.call<T>(method, params, options);
+        const result = await dispatch<T>(bot, method, params, options);
         if (result.ok) {
           pinned = true;
           const messages = Array.isArray(result.result) ? result.result : [result.result];
@@ -466,7 +476,6 @@ export class BotSelector {
       // Surface the clone's file refusal after local file senders are exhausted.
       if (capability !== "canPost" && chat.type !== "private" && this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const route = await this.clones.route(chat.chatId, { discoverFileCapabilities: true });
-        authority?.file?.();
         if (route && this.clones.valid(route, chat.chatId)) {
           try {
             authorize(undefined, chat.chatId);
@@ -504,7 +513,7 @@ export class BotSelector {
       });
       throw new TelegramBotError(first?.code ?? "bot_not_in_chat", first?.reason ?? "no connected bot can post here", { refusals: publicRefusals(attempts) });
       } catch (error) {
-        if (!pinned && error instanceof TelegramBotError && ["confirmation_invalid", "chat_not_allowed"].includes(error.code)) {
+        if (!pinned && error instanceof TelegramBotError && error.code === "chat_not_allowed") {
           await outboundState(this.store.filename, true, db => {
             db.query("UPDATE sends SET state='failed', error_code=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
               .run(error.code, caller, key);

@@ -22,8 +22,9 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationCheckpoints } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, PRIVACY_SLOT_UNAVAILABLE, consumePublicationCheckReceipt, installedPrivacyAdmission, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature, type PublicationPrivacySlot } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { procBackend } from "@/lib/proc";
 import { tryLockFenceExclusive } from "@/runtime-host/fenceLock";
@@ -51,6 +52,8 @@ import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_EN
 
 export type PreservedProvisionRef = { ref: string; sha: string; unpublishedCommits: number };
 export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } | { ok: false; error: string }) & {
+  /** A bounded privacy metadata rewrite was proven from the published ancestor. */
+  metadataRewrite?: true;
   preservedLocalRef?: PreservedProvisionRef;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
@@ -1244,20 +1247,21 @@ export async function pipelineWorktreeChanges(
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
-async function compareStageTrees(pipeline: Pipeline, head: string, accepted: string, exec: ExecPort,
+async function compareStageTrees(pipeline: Pick<Pipeline, "worktreeDir">, head: string, accepted: string, exec: ExecPort,
   options: { parents?: string[]; resolvedTree?: string; resolvedCommit?: string; candidate?: string } = {}): Promise<ExecResult & { resolutionPaths?: string[]; resolutionPreserved?: boolean }> {
   const objects = (await exec("git", ["rev-parse", "--git-path", "objects"], pipeline.worktreeDir));
   if (objects.code !== 0) return objects;
   let proof: string | undefined;
   try {
-    proof = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
-    fs.mkdirSync(path.join(proof, "objects", "info"), { recursive: true });
-    fs.mkdirSync(path.join(proof, "refs"));
-    fs.mkdirSync(path.join(proof, "info"));
-    fs.writeFileSync(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
-    fs.writeFileSync(path.join(proof, "config"), "[core]\n\tbare = true\n");
-    fs.writeFileSync(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
-    fs.writeFileSync(path.join(proof, "info", "attributes"), "* merge=text\n");
+    proof = await fs.promises.mkdtemp(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
+    await fs.promises.mkdir(path.join(proof, "objects", "info"), { recursive: true });
+    await fs.promises.mkdir(path.join(proof, "refs"));
+    await fs.promises.mkdir(path.join(proof, "info"));
+    await fs.promises.writeFile(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
+    const format = head.length === 64 ? "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" : "";
+    await fs.promises.writeFile(path.join(proof, "config"), `[core]\n\tbare = true\n${format}`);
+    await fs.promises.writeFile(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
+    await fs.promises.writeFile(path.join(proof, "info", "attributes"), "* merge=text\n");
     const env = {
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_PARAMETERS: undefined,
@@ -1334,8 +1338,20 @@ async function compareStageTrees(pipeline: Pipeline, head: string, accepted: str
   } catch (error) {
     return { code: 128, stdout: "", stderr: `isolating the accepted content comparison: ${String(error)}` };
   } finally {
-    if (proof) fs.rmSync(proof, { recursive: true, force: true });
+    if (proof) await fs.promises.rm(proof, { recursive: true, force: true });
   }
+}
+
+/** The lane's final content is present when merging it into the base tip
+ * succeeds and leaves the base tip's tree unchanged. */
+export async function pipelineTreeContainsWork(repoDir: string, tip: string, laneHead: string, exec: ExecPort): Promise<boolean> {
+  const literalExec = withLiteralGitObjects(exec);
+  const result = await compareStageTrees({ worktreeDir: repoDir }, tip, laneHead, literalExec);
+  if (result.code === 1) return false;
+  if (result.code !== 0) throw new Error("local Git tree comparison unavailable");
+  const tree = await literalExec("git", ["rev-parse", `${tip}^{tree}`], repoDir);
+  if (tree.code !== 0) throw new Error("local Git base tree unavailable");
+  return result.stdout.split("\0")[0].trim() === tree.stdout.trim();
 }
 
 /** Transfer a pass only across clean main integrations. Ancestry alone also
@@ -1831,7 +1847,7 @@ export function publicationFailureCause(failure: PipelinePublicationFailure): st
   const lines = failure.outputTail.split("\n").map((line) => line.trim());
   const transport = publicationTransportLine(failure.outputTail);
   if (transport) return `git push was refused (${status}): ${transport.slice(0, 160)}`;
-  if (failure.admissionDeadline && failure.retryableDeadline) return "the pre-push hook's CPU admission lock-wait budget expired before checks started";
+  if (failure.admissionDeadline && failure.retryableDeadline) return "waiting for CPU admission for publication checks";
   const phase = publicationFailurePhase(failure);
   const failed = [...new Set(lines.filter((line) => line.startsWith("(fail) ") || (line.startsWith("NEW ") && !line.includes("<runner error>")))
     .map((line) => line.slice(line.startsWith("NEW ") ? 4 : 7).replace(/ \[[\d.]+m?s\]$/, "")))];
@@ -2381,7 +2397,12 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           failureEvidence = expiredFailure(deadline);
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
-        if (command === "git" && args[0] === "push") writeStarted = true;
+        if (command === "git" && args[0] === "push") {
+          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
+            return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
+          }
+          writeStarted = true;
+        }
         // The machine's CPU queue tells a preparer's cleanup runner from a
         // legacy holder by this record, whatever the checkout's gate bytes.
         // Only the process spawned here carries the launch's secret in its
@@ -2452,7 +2473,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
     };
     let result: PipelinePublishResult;
     try {
-      result = (await executePipelinePublication(reservation.pipeline, fencedExec, { acceptedSha: request.acceptedSha,
+      result = (await executePipelinePublication(reservation.pipeline, fencedExec, abort.signal, { acceptedSha: request.acceptedSha,
         publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }));
       // A refusal of a head that changes nothing cannot be the stage's doing.
       if (failureEvidence && !result.ok) {
@@ -2665,7 +2686,7 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
   return null;
 }
 
-async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
+async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
@@ -2735,13 +2756,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
+  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
   // fenced executor retains setup failures and cancels them on supersession.
   // Verify even an existing installation: an interrupted install may have
   // left node_modules incomplete, or a merged lockfile may have moved on.
-  if (fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
+  if (!ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
     && ["bun.lock", "bun.lockb"].some((file) => fs.existsSync(path.join(pipeline.worktreeDir, file)))) {
     try {
       // The shared graph installer calls Bun through the same fenced executor.
@@ -2789,8 +2811,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   // import.meta.dir here, and the image copies the gate into that root.
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
-  const checkpoints = hasCandidateGate && supportsPublicationCheckpoints(pipeline.worktreeDir);
-  const canonicalTools = hasCandidateGate && !checkpoints && fs.existsSync(canonicalGate);
+  const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
+  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
+  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
+    return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
+  }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");
   const gateRuntime = canonicalTools ? canonicalRuntime : runtime;
   const forgeEnv = engineForgeWriteEnv();
@@ -2798,6 +2826,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ...installedGateAdmissionEnv({ ...process.env, ...forgeEnv }, gateRuntime === "bun" ? undefined : gateRuntime),
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
+    LLV_GATE_PUBLICATION_PRIVACY_ADMITTED: undefined,
+    LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
+    // On a cold checkout Bun can resolve the privacy scanner's imports
+    // from the publisher's installed tools without installing the project.
+    ...(ciDecides ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",
@@ -2810,6 +2843,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ? path.join(pipelineArtifactsDir(pipeline.id), `publication-checks-${pipeline.delivery!.operation!.id}.json`) : undefined;
   let phaseTimings: NonNullable<PipelinePublishResult["phaseTimings"]> = { preparationMs: 0, checksMs: 0, transportMs: 0 };
   let push: ExecResult;
+  let privacySlot: PublicationPrivacySlot | undefined;
   try {
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
@@ -2844,19 +2878,41 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
           Math.ceil(2 * elapsed)) + PUBLICATION_PACK_MARGIN_MS);
       }
       // An older or failed gate cannot turn an exit code into a check receipt.
-      const checkReceipt = readPublicationCheckReceipt(receiptFile, publicationCheckBinding(pushEnv));
+      const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission")
+        ? installedPrivacyAdmission() : undefined;
+      const binding = publicationCheckBinding(pushEnv);
+      // Claim preparation's single-use result while fresh. Only an admitted
+      // operation issues a transport receipt, with its own 60-second lifetime.
+      const checkReceipt = reservePrivacy ? consumePublicationCheckReceipt(receiptFile, binding) : readPublicationCheckReceipt(receiptFile, binding);
+      if (reservePrivacy) {
+        const queued = performance.now();
+        try { privacySlot = await reservePrivacy(process.env, signal); }
+        catch {
+          signal.throwIfAborted();
+          return { ok: false, outcome: "not-landed", error: PRIVACY_SLOT_UNAVAILABLE,
+            failure: { step: "privacy admission before transport", code: 75, signal: null,
+              durationMs: Math.round(performance.now() - queued), outputTail: PRIVACY_SLOT_UNAVAILABLE, retryableDeadline: true } };
+        }
+      }
       phaseTimings = { preparationMs: Math.max(0, preparationElapsed - (checkReceipt.checksMs ?? preparationElapsed)),
         checksMs: checkReceipt.checksMs ?? preparationElapsed, transportMs: 0,
         ...(checkReceipt.peakRssBytes === undefined ? {} : { peakRssBytes: checkReceipt.peakRssBytes }) };
       const current = await currentPipelineBranchHead(pipeline, exec);
       if (!current.ok) return current;
       if (current.sha !== acceptedSha) return { ok: false, error: "the accepted revision changed after publication checks; nothing was published" };
+      if (privacySlot) {
+        writePublicationCheckReceipt(receiptFile, binding, checkReceipt.inputs, checkReceipt.components, checkReceipt.checksMs,
+          checkReceipt.peakRssBytes, checkReceipt.incompleteTestFiles);
+        pushEnv.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED = "1";
+      }
       pushEnv.LLV_GATE_PUSH_DEADLINE = String(publicationHookDeadline(transportBudgetMs, Date.now()));
     }
     const transportStarted = performance.now();
-    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms });
+    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms,
+      ...(privacySlot ? { additionalInheritedFds: [privacySlot.fd] } : {}) });
     phaseTimings.transportMs = Math.max(0, Math.round(performance.now() - transportStarted));
   } finally {
+    privacySlot?.release();
     if (receiptFile) {
       fs.rmSync(receiptFile, { force: true });
       fs.rmSync(`${receiptFile}.consuming`, { force: true });

@@ -16,17 +16,18 @@ import type { OnboardingMarker } from "@/lib/onboarding/marker";
 import { onboardingStepLists, ONBOARDING_OPTIONAL_STEP_IDS, ONBOARDING_STEP_IDS, type OnboardingGuideStepId, type OnboardingStepId, type OnboardingStepState } from "@/lib/onboarding/steps";
 import type { RoleEngine } from "@/lib/roles/types";
 
-import { AgentMappingTable, type EngineStatus } from "./AgentMappingTable";
+import { AgentMappingTable, engineAbsent, type EngineStatus } from "./AgentMappingTable";
 import { useAntigravityAccount } from "./AntigravityAccount";
 import { CheckStep } from "./CheckStep";
-import { engineAccount, engineReady, EnginesStep, type CliPresence } from "./EnginesStep";
+import { antigravityEngineStatus, EnginesStep, engineStatus } from "./EnginesStep";
 import { MemoryStep } from "./MemoryStep";
 import { OrchestratorStep } from "./OrchestratorStep";
 import { PhoneStep, type PhoneStepOutcome } from "./PhoneStep";
-import { programInstalls, type ProgramInstalls } from "./ProgramRowParts";
+import { useCliPresence, useNow } from "./programPresence";
 import type { CreateDraft } from "@/components/ProjectRail";
 import { ProjectStep, type GuideProject } from "./ProjectStep";
 import { RelayStep } from "./RelayStep";
+import { EMPTY_ROLES_SESSION, RolesStep, type RolesSession } from "./RolesStep";
 import { TelegramReportsStep } from "./TelegramReportsStep";
 import type { MemorySourceState } from "@/components/memory/MemorySourceRow";
 import { TelemetryNoticeSlot } from "@/components/telemetry/TelemetrySettings";
@@ -37,16 +38,18 @@ import { WelcomeStep } from "./WelcomeStep";
 
 /**
  * The setup guide (#1876, design §2–§3; #2166 §2.1): numbered steps, Accounts
- * (stored id `engines`), Project, Reports to Telegram (optional,
+ * (stored id `engines`), Roles (stored id `agents`, docs/design/onboarding-v2.md
+ * §5), Project, Reports to Telegram (optional,
  * docs/design/orchestrator-reports.md §5.6) and Orchestrator, that end on a
  * running orchestrator. A guide that opens by itself with no step settled
  * shows its welcome first (docs/design/onboarding-v2.md §3.1): a cover that is
  * no step and stores nothing.
- * Agents, Phone, Voice and Check stay in the same dialog under "Later, any
+ * Memory, Phone, Voice and Check stay in the same dialog under "Later, any
  * time": unnumbered, opened from the list, never part of Back or Continue.
  * Nothing is gated: every step closes by Escape, ✕ or "Close, finish later",
  * and nothing in the app waits on it. The "Agent mapping" and "Dictation"
- * menu rows open the Agents table or the Voice step alone in the same shell.
+ * menu rows open the mapping's whole table or the Voice step alone in the
+ * same shell.
  */
 
 /* Until the bot read answers there is no bot: Telegram sits under "Later" (docs: install-and-onboarding §5.4). */
@@ -79,13 +82,14 @@ const HEADING_KEY: Record<OnboardingStepId, Parameters<TFunction>[0]> = {
 };
 
 /* The Check step writes its own lead: it names the model the run will use.
+   So does the Roles step, whose first paragraph says what the accounts gave.
    The orchestrator's lead is the one sentence its draft opens with. */
 const LEAD_KEY: Record<OnboardingStepId, Parameters<TFunction>[0] | null> = {
   engines: "onboarding.engines.lead",
   project: "onboarding.project.lead",
   telegram: "onboarding.telegram.lead",
   orchestrator: "orchPanel.intro",
-  agents: "onboarding.agents.lead",
+  agents: null,
   memory: "onboarding.memory.lead",
   phone: "onboarding.phone.lead",
   voice: "onboarding.voice.lead",
@@ -95,44 +99,6 @@ const LEAD_KEY: Record<OnboardingStepId, Parameters<TFunction>[0] | null> = {
 
 /* The seat tick's shipped check interval, until the server says otherwise. */
 const DEFAULT_CHECK_MINUTES = 5;
-
-/** `/api/accounts` also says whether each engine's command resolves; the
-    engine stores parse the accounts, so the step reads that one fact itself. */
-function useCliPresence(): { cli: Record<RoleEngine, CliPresence>; installs: ProgramInstalls; answered: boolean; recheck: () => Promise<void> } {
-  const [cli, setCli] = useState<Record<RoleEngine, CliPresence>>({ claude: null, codex: null, antigravity: null });
-  /* What the same check learned of each program: where its command was found and its version. */
-  const [installs, setInstalls] = useState<ProgramInstalls>({});
-  /* The first read has ended, with an answer or without one: the welcome waits for it before it says what is installed. */
-  const [answered, setAnswered] = useState(false);
-  const read = useCallback((fresh: boolean) => {
-    const presence = (value: unknown): CliPresence => value === "found" || value === "missing" ? value : null;
-    return fetch(fresh ? "/api/accounts/cli" : "/api/accounts")
-      .then(async (response) => response.ok ? (await response.json()) as Record<RoleEngine, unknown> : null)
-      .catch(() => null)
-      .then((body) => {
-        if (!body) return;
-        /* The accounts read nests the fact per engine; the re-probe answers it flat. */
-        const read = (engine: RoleEngine) => {
-          const value = body[engine];
-          return presence(value && typeof value === "object" ? (value as { cli?: unknown }).cli : value);
-        };
-        setCli({ claude: read("claude"), codex: read("codex"), antigravity: read("antigravity") });
-        setInstalls(programInstalls((body as { cliInstalls?: unknown }).cliInstalls));
-      })
-      .finally(() => setAnswered(true));
-  }, []);
-  useEffect(() => { void read(false); }, [read]);
-  return { cli, installs, answered, recheck: () => read(true) };
-}
-
-function useNow(): number {
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
-  useEffect(() => {
-    const id = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 30_000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
-}
 
 const OPTIONAL: readonly OnboardingStepId[] = ONBOARDING_OPTIONAL_STEP_IDS;
 
@@ -212,10 +178,20 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   const projectAction = useRef<(() => Promise<boolean>) | null>(null);
   /* The Telegram step's save, for the footer's Continue. */
   const telegramAction = useRef<(() => Promise<boolean> | null) | null>(null);
+  /* The Roles step's write, for the footer's Continue, and what the step keeps while the guide is open: the person's
+     picks, and what each row was before the step first wrote it. */
+  const rolesAction = useRef<(() => Promise<boolean>) | null>(null);
+  const [rolesSession, setRolesSession] = useState<RolesSession>(EMPTY_ROLES_SESSION);
+  /* Continue waits for the step to know what it would write, and for a write that is out. */
+  const [rolesReady, setRolesReady] = useState(false);
+  const [rolesSaving, setRolesSaving] = useState(false);
   const [memoryState, setMemoryState] = useState<MemorySourceState>("loading");
   /* The orchestrator step's create action, which the footer carries; null while the step has its own action in the body. */
   const [createAction, setCreateAction] = useState<{ disabled: boolean; run: () => void } | null>(null);
   const [projectDraft, setProjectDraft] = useState<CreateDraft>("none");
+  /* The orchestrator's show plays by itself once per opening of the guide, however often the step is left and opened. */
+  const [showPlayed, setShowPlayed] = useState(false);
+  const markShowPlayed = useCallback(() => setShowPlayed(true), []);
   /* The notice rides on the first guide step and on the step the guide opened
      on, so a later step opens on its own heading. A guide that opens on its
      welcome shows it there: that is the first thing a person with inherited
@@ -297,21 +273,29 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   }, []);
   useEffect(() => { bodyRef.current?.scrollTo?.({ top: 0 }); }, [current, view]);
 
+  /* Each engine connected, not connected or not known yet, decided in one place (`engineStatus`): a read that is out or
+     failed leaves an engine unknown, and nothing warns about it. The command's presence comes from the guide's own
+     check when it has answered, else from the accounts read. Signed in, for Antigravity, is what a check or a launch
+     observed; `agy` being installed proves nothing about its Google sign-in. */
   const statuses: Record<RoleEngine, EngineStatus> = {
-    claude: { connected: engineReady(claude, cli.claude), missing: cli.claude === "missing", account: engineAccount(claude) },
-    codex: { connected: engineReady(codex, cli.codex), missing: cli.codex === "missing", account: engineAccount(codex) },
-    /* Signed in is what a check or a launch observed; `agy` being installed proves nothing about its Google sign-in. */
-    antigravity: { connected: agyCli === "found" && antigravity.auth === "signed_in", missing: agyCli === "missing", account: null },
+    claude: engineStatus(claude, cli.claude ?? claude.cli ?? null),
+    codex: engineStatus(codex, cli.codex ?? codex.cli ?? null),
+    antigravity: antigravityEngineStatus(antigravity, agyCli),
   };
   /* A visited Engines step earns its check only when an engine can run; with
-     none it carries the warning its own screen shows. */
+     none confirmed it carries the warning its own screen shows. */
   const enginesSettled = claude.status !== "loading" && codex.status !== "loading";
-  const noEngine = enginesSettled && !statuses.claude.connected && !statuses.codex.connected;
+  const noEngine = engineAbsent(statuses.claude) && engineAbsent(statuses.codex);
   /* An agent account is signed in: Claude Code, Codex or Antigravity. The Accounts step's footer and its mark in the list read it. */
   const anyAgent = statuses.claude.connected || statuses.codex.connected || statuses.antigravity.connected;
-  const noAgent = enginesSettled && !anyAgent;
+  const noAgent = engineAbsent(statuses.claude) && engineAbsent(statuses.codex) && engineAbsent(statuses.antigravity);
+  /* Every account read has answered, Antigravity's among them: the Roles step fits the mapping to all three or to none. */
+  const accountsSettled = enginesSettled && antigravity.loaded;
   const guideStep = isGuideStep(current);
   const guideIndex = GUIDE.indexOf(guideStep ? current : lastGuide);
+  /* The step on screen, for a write that answers after the person has moved on. */
+  const currentRef = useRef(current);
+  useLayoutEffect(() => { currentRef.current = current; });
   useEffect(() => {
     if (view === "guide" && !welcome) visited.current.add(current);
   }, [view, current, welcome]);
@@ -370,6 +354,21 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       goTo("orchestrator");
       return;
     }
+    if (current === "agents") {
+      /* The rows the accounts moved and the rows the person changed are written first, and the guide moves on once the
+         write is kept; a refused write keeps the step open with its reason. With a mapping that could not be read
+         there is nothing to write, and Continue moves on as on any step. */
+      const write = rolesAction.current;
+      if (write) {
+        const onward = GUIDE[Math.min(GUIDE.length - 1, guideIndex + 1)]!;
+        void write().then((kept) => {
+          if (!kept) return;
+          markDone("agents");
+          if (currentRef.current === "agents") goTo(onward);
+        });
+        return;
+      }
+    }
     if (current === "telegram") {
       /* A chosen chat or a pasted link is saved first and the dialog moves on once the write is kept; with nothing chosen
          Continue writes nothing and the step reads as skipped. */
@@ -411,7 +410,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   };
   const recheckAll = () => Promise.all([recheck(), claude.refresh(), codex.refresh()]);
   /* The welcome's two ways on. "Continue with these" carries the accounts found on as they are: the Accounts step is
-     settled and the guide opens on the step after it. */
+     settled and the guide opens on the step after it, Roles. */
   const leaveWelcome = (withThese: boolean) => {
     setWelcome(false);
     if (!withThese) { goTo("engines"); return; }
@@ -449,13 +448,18 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       {LEAD_KEY[current] ? <p className="mt-2 text-body leading-[1.45] text-secondary">{t(LEAD_KEY[current]!)}</p> : null}
     </>
   );
+  /* Under the heading a step's body keeps 16 px; the Roles step opens with its own lead, which stands 8 px under the
+     heading as every other step's lead does. */
+  const below = !heading ? "" : view === "guide" && current === "agents" ? "mt-2" : "mt-4";
   const content = cover ? (
     <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
-  ) : view === "mapping" || current === "agents" ? (
+  ) : view === "mapping" ? (
     <>
-      {view === "mapping" ? <p className="mb-4 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p> : null}
-      <AgentMappingTable statuses={statuses} layout={isMobile ? "card" : "table"} onConnect={onConnect} />
+      <p className="mb-4 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
+      <AgentMappingTable statuses={statuses} layout={isMobile ? "card" : "table"} onConnect={onConnect} onRetry={() => Promise.all([claude.refresh(), codex.refresh(), antigravity.reload()])} />
     </>
+  ) : current === "agents" ? (
+    <RolesStep statuses={statuses} settled={accountsSettled} phone={isMobile} session={rolesSession} onSession={setRolesSession} actionRef={rolesAction} onReady={setRolesReady} onSaving={setRolesSaving} />
   ) : view === "voice" ? (
     <VoiceStep />
   ) : current === "check" ? (
@@ -490,8 +494,9 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       onReadFirst={readFirst}
       onOpenSeat={openSeat}
       onCreateAction={setCreateAction}
-      onGoAgents={() => goTo("agents")}
       newcomer={unfinishedFirstRun(marker, markerStatus)}
+      showPlayed={showPlayed}
+      onShowPlayed={markShowPlayed}
     />
   ) : (
     <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} onRecheck={recheckAll} />
@@ -583,7 +588,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
           ) : null}
         </>
       ) : (
-        <button type="button" data-onboarding-primary="" onClick={next} className={`${footerButton} ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
+        <button type="button" data-onboarding-primary="" onClick={next} disabled={current === "agents" && (!rolesReady || rolesSaving)} className={`${footerButton} disabled:opacity-50 ${stepOwnsPrimary || (current === "engines" && !anyAgent) ? bordered : filled}`}>
           {t(withoutAgent ? "onboarding.continueNoAgent" : "onboarding.continue")}
         </button>
       )}
@@ -633,7 +638,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
         <div ref={bodyRef} data-onboarding-body="" className="min-h-0 flex-1 overflow-y-auto scroll-pb-6 px-4 pb-6 pt-4">
           {stateNotice}
           {heading}
-          <div className={heading ? "mt-4" : ""}>{content}</div>
+          <div className={below}>{content}</div>
         </div>
         <TelemetryNoticeSlot />
         {footerButtons ? (
@@ -679,7 +684,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
             {stateNotice}
             {heading}
             {/* The cover stands in the middle of the window's height. */}
-            <div className={cover ? "my-auto" : heading ? "mt-4" : ""}>{content}</div>
+            <div className={cover ? "my-auto" : below}>{content}</div>
           </div>
         </div>
         {/* The install notice, while it is undismissed: drawn here, it leaves the footer's buttons whole. */}

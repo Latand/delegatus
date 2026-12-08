@@ -8,6 +8,7 @@ import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
+import { seatKey } from "@/lib/seatWords";
 
 import { X } from "./icons";
 import { LINE_EDGE, MeterLine, type RailFooterDensity } from "./railFooterDensity";
@@ -64,13 +65,13 @@ export function ServicePriorityLines({ priority }: { priority: NonNullable<Resou
   const { t } = useLocale();
   const weights = (values: typeof priority.viewer) => t("resources.priorityWeights", {
     cpu: values.cpu ?? t("resources.priorityMissing"),
-    io: values.io ?? t("resources.priorityMissing"),
+    io: values.ioUnit === "bfq" ? `BFQ ${values.io}` : values.io ?? t("resources.priorityMissing"),
   });
   return (
     <div className="space-y-0.5 text-[11px] leading-[14px] tabular-nums" data-service-priority>
-      <div>{t("resources.priorityViewer")} · {weights(priority.viewer)}</div>
-      <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>
-      {priority.warning ? <div role="status" className="text-warning">{t("resources.priorityWarning")}</div> : null}
+      <div>{t(priority.agents ? "resources.priorityViewer" : "resources.priorityContainer")} · {weights(priority.viewer)}</div>
+      {priority.agents && <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>}
+      {priority.warning ? <div role="status" className="text-warning">{t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning")}</div> : null}
     </div>
   );
 }
@@ -534,15 +535,16 @@ export function DiskPressureNotice({ pressure, density = "full" }: { pressure: D
       >
         {volumes.map((volume, index) => {
           const critical = volume.level === "critical";
-          const share = volume.totalBytes ? (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
+          /* The bar fills by the share used, as RAM and swap do, so a fuller disk draws a longer bar; the reading beside it still names what is free. */
+          const usedShare = volume.totalBytes ? 100 - (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
           return (
             <span key={`${index}:${volume.roles.join("/")}`} className="block" data-disk-level={volume.level} title={[t("resources.diskLow"), volumeText(volume), ...(notes ? [] : [rest])].join(" · ")}>
               <MeterLine
                 label={t("resources.disk")}
                 value={<span className={critical ? "text-danger" : "text-warning"}>{t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}</span>}
-                percent={share}
+                percent={usedShare}
                 color={critical ? "var(--color-danger)" : "var(--color-warning)"}
-                bar={share !== null}
+                bar={usedShare !== null}
               />
             </span>
           );
@@ -1000,15 +1002,15 @@ function SessionRow({
           </span>
         ) : null}
         {session.seat === true ? (
-          <label className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold text-muted" title={t("resources.hostSeatTick")}>
+          <label className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold text-muted" title={t(seatKey(session.project, "resources.hostSeatTick"))}>
             <input
               type="checkbox"
               checked={seatTicked}
               onChange={onToggleSeat}
-              aria-label={t("resources.hostSeatTick")}
+              aria-label={t(seatKey(session.project, "resources.hostSeatTick"))}
               className="h-3 w-3 accent-[var(--color-danger)]"
             />
-            {t("resources.hostSeat")}
+            {t(seatKey(session.project, "resources.hostSeat"))}
           </label>
         ) : structured && (session.seat === null || session.seat === undefined) ? (
           <span

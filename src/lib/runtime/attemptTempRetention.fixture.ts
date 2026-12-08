@@ -1,4 +1,5 @@
 import { attemptReferencesClear } from "./attemptTempFilesystem";
+import * as attemptTempFilesystem from "./attemptTempFilesystem";
 import fs from "node:fs";
 import path from "node:path";
 import { discoverAttemptCopies } from "./attemptCopyDiscovery";
@@ -44,6 +45,21 @@ import { runTemporaryDataSweep } from "./temporaryDataProduction";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import * as mutationFence from "./attemptMutationFence";
 
+// Charge a real directory listing to the checkout walk's clock.
+function chargeDirectoryReads(costMs: number, directory?: string) {
+  let elapsed = 0;
+  Object.defineProperty(performance, "now", { value: () => elapsed });
+  const reads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = reads.readdir.bind(reads);
+  reads.readdir = async (target, options) => {
+    const entries = await readdir(target, options);
+    if (directory === undefined || target === directory) elapsed += costMs;
+    return entries;
+  };
+}
+
 if (process.argv[2] === "--legacy-copy-tick") {
   Date.now = () => Number(process.argv[3]);
   const live = process.argv[4];
@@ -57,8 +73,40 @@ if (process.argv[2] === "--legacy-copy-tick") {
 
 if (process.argv[2] === "--production-report") {
   Date.now = () => Number(process.argv[3]);
+  const slowCheckout = process.argv.find(arg => arg.startsWith("--slow-checkout="))?.slice("--slow-checkout=".length);
+  if (slowCheckout) chargeDirectoryReads(16_000, slowCheckout);
   const resourceRefused = process.argv.find(arg => arg.startsWith("--checkout-budget-root="))?.split("=")[1];
   const live = process.argv.find(arg => arg.startsWith("--live-root="))?.slice("--live-root=".length);
+  const heldPid = Number(process.argv.find(arg => arg.startsWith("--held-pid="))?.slice("--held-pid=".length));
+  const budgetCheckout = process.argv.find(arg => arg.startsWith("--checkout-window="))?.slice("--checkout-window=".length);
+  const fixtureCheckoutListings: string[] = [];
+  if (budgetCheckout) {
+    const reads = fs.promises as unknown as {
+      readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+    };
+    const list = reads.readdir.bind(reads);
+    reads.readdir = async (target, options) => {
+      const file = String(target);
+      if (file === budgetCheckout || file.startsWith(budgetCheckout + path.sep)) {
+        if (fixtureCheckoutListings.length === 2) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
+        fixtureCheckoutListings.push(path.relative(budgetCheckout, file) || ".");
+      }
+      return list(target, options);
+    };
+  }
+  const deniedRoot = process.argv.find(arg => arg.startsWith("--deny-quarantine="))?.slice("--deny-quarantine=".length);
+  if (deniedRoot) {
+    const { spyOn } = await import("bun:test");
+    const remove = attemptTempFilesystem.removeAttemptTree;
+    spyOn(attemptTempFilesystem, "removeAttemptTree").mockImplementation(async (...args) => {
+      const [quarantine, original, , , , , , , settings] = args;
+      if (original && quarantine !== original && path.basename(original) === deniedRoot) {
+        settings?.mutationStarted?.();
+        throw Object.assign(new Error("EACCES: fixture refused a quarantined removal"), { code: "EACCES" });
+      }
+      return remove(...args);
+    });
+  }
   const fenceMode = process.argv.find(arg => arg.startsWith("--fixture-mutation-fence="))?.split("=")[1];
   let fixtureMutationFences = 0;
   if (fenceMode) {
@@ -69,15 +117,35 @@ if (process.argv[2] === "--production-report") {
       return fence(watches, validate, fenceMode === "timeout" ? 0 : budget, authority);
     });
   }
-  const report = await runAttemptTempSweep({ scan: () => ({ ownNamespace: null, processes:
-    live ? [{ pid: 41, namespace: null, stamped: false, paths: [live] }] : [] }),
+  const report = await runAttemptTempSweep({ scan: () => {
+    const processes = live ? [{ pid: 41, namespace: null, stamped: false, paths: [live] }] : [];
+    if (Number.isSafeInteger(heldPid) && heldPid > 0) {
+      const base = `/proc/${heldPid}`;
+      const fd = fs.readdirSync(path.join(base, "fd")).flatMap(name => {
+        try { const file = fs.readlinkSync(path.join(base, "fd", name)); return path.isAbsolute(file) ? [file] : []; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return []; }
+      });
+      processes.push({ pid: heldPid, namespace: null, stamped: false, paths: [fs.readlinkSync(path.join(base, "cwd")), ...fd] });
+    }
+    return { ownNamespace: null, processes };
+  },
     ...(process.argv.includes("--fixture-container-inventory")
       ? { availableBytes: () => 412e9, references: (original, current, scan) => {
         if (path.basename(original) === resourceRefused) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
         return attemptReferencesClear(original, current, scan, async () => true);
       } } : {}) },
     { ...process.env, LLV_TEMP_SWEEP: "on" });
-  process.stdout.write(JSON.stringify(fenceMode ? { ...report, fixtureMutationFences } : report) + "\n");
+  process.stdout.write(JSON.stringify(budgetCheckout ? { ...report, fixtureCheckoutListings }
+    : fenceMode ? { ...report, fixtureMutationFences } : report) + "\n");
+  process.exit(0);
+}
+
+if (process.argv[2] === "--hold-open") {
+  const descriptor = fs.openSync(process.argv[3]!, "r");
+  try {
+    process.stdout.write("ready\n");
+    for await (const chunk of process.stdin) { void chunk; }
+  } finally { fs.closeSync(descriptor); }
   process.exit(0);
 }
 
@@ -142,19 +210,7 @@ if (process.argv[4] === "copies") {
 }
 try {
   const budgetMode = process.argv[4] === "budget-run" || process.argv[4] === "budget-inventory" || process.argv[4] === "budget-read";
-  if (process.argv[4] === "budget-read") {
-    let monotonic = 0;
-    Object.defineProperty(performance, "now", { value: () => monotonic });
-    const directoryReads = fs.promises as unknown as {
-      readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
-    };
-    const readdir = directoryReads.readdir.bind(directoryReads);
-    directoryReads.readdir = async (target, options) => {
-      const entries = await readdir(target, options);
-      monotonic += 15_000;
-      return entries;
-    };
-  }
+  if (process.argv[4] === "budget-read") chargeDirectoryReads(15_000);
   let now = Number(process.argv[3]);
   const retired = () => {
     if (!budgetMode) return;

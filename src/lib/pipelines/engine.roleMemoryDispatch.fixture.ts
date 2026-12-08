@@ -4,10 +4,11 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { Database } from "bun:sqlite";
 import { expect, setSystemTime, spyOn } from "bun:test";
-import { AgentRegistry, defaultPipelinePorts, loadPipelines, reserveActivationOnly,
+import { AgentRegistry, create, defaultPipelinePorts, harness, loadPipelines,
   setAgentRegistryForTests, tickPipelines } from "./engine.fixture";
 import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { findPipelineRecord } from "./store";
 
 export const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -43,9 +44,17 @@ export async function fixture(name: string, sqliteWriterDeadlineMs?: number, eng
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
   cleanups.push(() => ids.mockRestore());
-  const h = await reserveActivationOnly([{ id: "plan", kind: "run", role: { roleId: "builder" }, engine,
+  const h = harness();
+  const lane = await create(h.ports, [{ id: "plan", kind: "run", role: { roleId: "builder" }, engine,
     ...(engine === "claude" ? { model: "fable" } : {}),
     access: "read-only", prompt: "Build safely", next: null }] as never);
+  // Hold dispatch when the reservation appears, even on the provisioning tick.
+  const activation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
+  h.ports.structuredDeliveryPublication = () => activation() ? "unbound" : "ready";
+  for (let tick = 0; tick < 2 && !activation(); tick++) await tickPipelines([], h.ports);
+  expect(activation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
+  h.ports.structuredDeliveryPublication = () => "ready";
   h.advanceWallClock(Date.parse("2026-11-03T12:00:00Z") - Date.parse(h.ports.now()));
   const registryFile = path.join(process.env.LLV_STATE_DIR!, `memory-dispatch-${name}.json`);
   const registry = new AgentRegistry(registryFile, undefined, undefined, sqliteWriterDeadlineMs === undefined ? {} : {

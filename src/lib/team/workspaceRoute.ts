@@ -9,12 +9,13 @@ import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
-import { workspaceScope } from "./workspaceAccess";
+import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
-import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -60,6 +61,10 @@ export async function workspaceConversationResolver(options?: { skipColdKeyIniti
     import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
   ]);
   return identity => {
+    if (openCodeSessionId(identity)) {
+      const entry = conversationCatalogEntry(identity);
+      return entry?.engine === "opencode" ? entry.project : null;
+    }
     const registry = agentRegistry();
     if (identity.startsWith("spawn:")) {
       const receipt = registry.spawnReceipt(identity.slice(6));
@@ -272,13 +277,30 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     for (const id of (url.searchParams.get("ids") ?? "").split(",").filter(Boolean)) projects.push(await taskProject(id));
   }
   const supplied = (key: string) => typeof input[key] === "string" && Boolean((input[key] as string).trim()) || Boolean(url.searchParams.get(key)?.trim());
-  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
+  /* «Needs you» across projects (docs/design/legatus/build-plan.md, slice 4)
+     names no project: its handler keeps only the rows of the projects the
+     caller reaches, so it passes as the collection read its route declares. */
+  const crossProjectDecisions = route === "/api/projects/decisions" && ["GET", "HEAD"].includes(request.method)
+    && url.searchParams.get("scope") === "all";
+  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !crossProjectDecisions && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];
   if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
+  const review = route === "/api/prototype-reviews/read" ? input.reviewId
+    : route === "/api/image" ? url.searchParams.get("prototype") : null;
+  if (typeof review === "string" && agentCapabilityClaim(request) === "valid"
+    && (route === "/api/prototype-reviews/read" || !supplied("taskId"))) {
+    const caller = callerConversationId(request);
+    if (currentLegatusSeat(caller)) {
+      const { legatusFormTarget } = await import("@/lib/prototypeReview/legatusRead");
+      try { projects.push(legatusFormTarget(caller, review, route === "/api/image" ? null : undefined).project); }
+      catch { projects.push(null); }
+      return projects;
+    }
+  }
   // Taskless forms address the authenticated seat's project. The route has no
   // explicit task/project argument in this case; absence is not a global read.
   if (["/api/prototype-reviews", "/api/prototype-reviews/scope", "/api/prototype-reviews/read"].includes(route)
@@ -348,7 +370,8 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
+      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session"].includes(route);
+      const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
           && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));

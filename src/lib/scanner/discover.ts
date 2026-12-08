@@ -15,6 +15,8 @@ import { isOpenclawTranscript } from "./openclawNative";
 import { isAntigravityTranscriptPath } from "./antigravityNative";
 import { isCopilotTranscriptPath } from "./copilotNative";
 import { describe } from "./describe";
+import { discoverOpenCodeSessions, type OpenCodeRawEntry } from "./opencodeSessions";
+import { isOpenCodeSourcePath, openCodeSessionId } from "./opencodeNative";
 import type { ConversationCatalogEntry } from "./conversationCatalog";
 import {
   beginProjectCatalogScan,
@@ -41,19 +43,18 @@ export function taskParts(root: string, pathname: string): [string, string, stri
   return null;
 }
 
-export interface RawEntry {
+type RawPath = {
   rootName: RootKey;
   root: string;
   path: string;
-  st: fs.Stats;
-}
+};
 
-type RawPath = Omit<RawEntry, "st">;
+export type RawEntry = (RawPath & { st: fs.Stats }) | OpenCodeRawEntry;
 
 type Roots = Record<RootKey, string>;
 type RootEntries = [RootKey, string][];
 type Limit = <T>(work: () => Promise<T>) => Promise<T>;
-type Discovery = { raw: RawEntry[]; complete: boolean };
+type Discovery = { raw: RawEntry[]; complete: boolean; openCodeMembership?: string | null };
 type PathDiscovery = { paths: RawPath[]; complete: boolean };
 type ResourceScopeSnapshot = {
   files: FileEntry[];
@@ -108,6 +109,7 @@ async function walkPaths(rootName: RootKey, root: string, dir: string, limit: Li
       return walkPaths(rootName, root, path.join(dir, entry.name), limit);
     }
     if (!entry.isFile() || !EXTS.some((ext) => entry.name.endsWith(ext))) return { paths: [], complete: true };
+    if (process.env.OPENCODE_DB && isOpenCodeSourcePath(path.join(dir, entry.name))) return { paths: [], complete: true };
     /* An OpenClaw sessions directory holds far more sidecars than transcripts
        (trajectories, ACP streams, checkpoint forks, prompt caches, dated
        backups). Filtering here rather than at hydration keeps them out of the
@@ -158,7 +160,7 @@ async function hydrateRawPath(entry: RawPath, roots: Roots, limit: Limit): Promi
   return { raw: [{ ...entry, st }], complete: true };
 }
 
-function deduplicateCodexRollouts<T extends RawPath>(entries: T[]): T[] {
+function deduplicateCodexRollouts<T extends Pick<RawEntry, "rootName" | "root" | "path">>(entries: T[]): T[] {
   const codexRollouts = new Map<string, T>();
   for (const entry of entries) {
     const filename = path.basename(entry.path);
@@ -205,7 +207,7 @@ export function transcriptIndexFeed(
     /* The full-text transcript index parses per-engine record shapes. OpenClaw
        is excluded because its body parser is not implemented; Copilot user and
        assistant message records are indexed by the Copilot parser. */
-    sources: catalog.flatMap((entry) => (entry.engine === "openclaw" ? [] : [{
+    sources: catalog.flatMap((entry) => (entry.engine === "openclaw" || entry.engine === "opencode" ? [] : [{
       path: entry.path,
       project: projectByPath?.get(entry.path) ?? entry.project,
       engine: entry.engine,
@@ -238,6 +240,7 @@ export function publishTranscriptIndexFeed(
 async function discoverRaw(
   roots: Roots | RootEntries,
   limit: Limit,
+  includeOpenCode: boolean,
   onResourcePaths?: (paths: RawPath[]) => void,
 ): Promise<Discovery> {
   const inventory = await discoverPathInventory(roots, limit);
@@ -248,11 +251,14 @@ async function discoverRaw(
   }
   const hydrated = await Promise.all(inventory.paths.map((entry) => hydrateRawPath(entry, staticRoots, limit)));
   const raw = hydrated.flatMap((result) => result.raw);
+  const native = includeOpenCode ? await discoverOpenCodeSessions() : undefined;
+  if (native) raw.push(...native.entries);
   /* Codex account roots follow the legacy root in registry order. A copied
      rollout therefore resolves to its managed-account copy before ranking. */
   return {
     raw: deduplicateCodexRollouts(raw),
     complete: inventory.complete && hydrated.every((result) => result.complete),
+    openCodeMembership: native?.membership,
   };
 }
 
@@ -300,6 +306,7 @@ function schemeBucket(entry: RawEntry, projectByPath: ReadonlyMap<string, string
  * discovered transcript.
  */
 function isLiveEntry(entry: RawEntry, hosted: ReadonlySet<string> | undefined): boolean {
+  if (entry.rootName === "opencode-sessions") return false;
   if (hosted?.has(entry.path)) return true;
   if (!entry.path.endsWith(".jsonl")) return false;
   const turn = cachedTranscriptTurn(entry.path, entry.st.size, entry.st.mtimeMs, transcriptEngineForRoot(entry.rootName));
@@ -314,10 +321,10 @@ function isLiveEntry(entry: RawEntry, hosted: ReadonlySet<string> | undefined): 
  */
 async function primeElidedOpenTurns(ranked: readonly RawEntry[], selected: ReadonlySet<string>): Promise<boolean> {
   const horizon = Date.now() - OPEN_TURN_PROBE_WINDOW_MS;
-  const candidates: RawEntry[] = [];
+  const candidates: Exclude<RawEntry, OpenCodeRawEntry>[] = [];
   for (const entry of ranked) {
     if (candidates.length >= OPEN_TURN_PROBE_LIMIT) break;
-    if (selected.has(entry.path) || !entry.path.endsWith(".jsonl") || entry.st.mtimeMs <= horizon) continue;
+    if (entry.rootName === "opencode-sessions" || selected.has(entry.path) || !entry.path.endsWith(".jsonl") || entry.st.mtimeMs <= horizon) continue;
     const engine = transcriptEngineForRoot(entry.rootName);
     if (!cachedTranscriptTurn(entry.path, entry.st.size, entry.st.mtimeMs, engine)) candidates.push(entry);
   }
@@ -435,7 +442,7 @@ async function canonicalProjectCatalog(
      conversation whose account home symlinks into the shared store. */
   await forEachCooperatively([...registryProjection.projectByPath], ([pathname, project]) => {
     const canonical = canonicalizePath(pathname);
-    if (canonicalByPath.has(canonical)) canonicalByPath.set(canonical, project);
+    if (canonicalByPath.has(canonical) && !openCodeSessionId(canonical)) canonicalByPath.set(canonical, project);
   });
   const groups = new Map<string, ProjectCatalogEntry>();
   const sourceMetadata = new Map<string, Pick<ProjectCatalogEntry, "projectRoot" | "displayName">>();
@@ -535,7 +542,8 @@ async function entriesFromRaw(
   }
   await includeNativeParents(selected, selectedPaths);
   const files = await mapCooperatively<RawEntry, FileEntry>(selected, (entry) => {
-    const meta = summaryByPath?.get(entry.path) ?? describe(entry.rootName, entry.root, entry.path, entry.st, stateKey);
+    const meta = summaryByPath?.get(entry.path) ?? (entry.rootName === "opencode-sessions"
+      ? entry.description : describe(entry.rootName, entry.root, entry.path, entry.st, stateKey));
     return {
       path: entry.path,
       root: entry.rootName,
@@ -571,7 +579,7 @@ async function entriesFromRaw(
 }
 
 export async function discoverFilesWithProjectCatalog(
-  roots: Roots | RootEntries = scanRootEntries(),
+  roots?: Roots | RootEntries,
   _selectedProject?: string,
   options: {
     persist?: boolean;
@@ -594,18 +602,21 @@ export async function discoverFilesWithProjectCatalog(
   projectCatalog: ProjectCatalogEntry[];
   conversationCatalog?: ConversationCatalogEntry[];
   pinOverlayPaths?: string[];
+  openCodeMembership?: string | null;
   complete: boolean;
 }> {
   const scanToken = beginProjectCatalogScan(options.persist !== false || options.persistIndex === true);
   const limit = createLimiter(48);
+  const scanRoots = roots ?? scanRootEntries();
   const discovery = await discoverRaw(
-    roots,
+    scanRoots,
     limit,
+    roots === undefined,
     options.onResourceSnapshot
       ? (paths) => options.onResourceSnapshot!(resourceScopeFromPaths(paths, options.resourceBaseline))
       : undefined,
   );
-  const canonicalizePath = canonicalizerFor(roots);
+  const canonicalizePath = canonicalizerFor(scanRoots);
   const demote = canonicalizeTranscriptPaths(options.demote ?? options.loadDemote?.(), canonicalizePath);
   const snapshot = await projectCatalogSnapshotFromRaw(discovery.raw, {
     persist: options.persist,
@@ -649,19 +660,21 @@ export async function discoverFilesWithProjectCatalog(
         }
       : {}),
     complete: snapshot.complete,
+    openCodeMembership: discovery.openCodeMembership,
   };
 }
 
 export async function discoverFiles(
-  roots: Roots | RootEntries = scanRootEntries(),
+  roots?: Roots | RootEntries,
   demote?: ReadonlySet<string>,
   pin?: ReadonlySet<string>,
   hosted?: ReadonlySet<string>,
 ): Promise<FileEntry[]> {
   const scanToken = beginProjectCatalogScan(false);
   const limit = createLimiter(48);
-  const discovery = await discoverRaw(roots, limit);
-  const canonicalizePath = canonicalizerFor(roots);
+  const scanRoots = roots ?? scanRootEntries();
+  const discovery = await discoverRaw(scanRoots, limit, roots === undefined);
+  const canonicalizePath = canonicalizerFor(scanRoots);
   const snapshot = await projectCatalogSnapshotFromRaw(discovery.raw, { persist: false, scanToken, complete: discovery.complete });
   const { projectByPath } = await canonicalProjectCatalog(
     snapshot.projectByPath,
@@ -685,9 +698,9 @@ export async function discoverFiles(
 
 /** Cold-start fallback for the list/search route. It builds only lightweight
  * catalog metadata and leaves the scheme processing pipeline untouched. */
-export async function refreshConversationCatalog(roots: Roots | RootEntries = scanRootEntries()): Promise<void> {
+export async function refreshConversationCatalog(roots?: Roots | RootEntries): Promise<void> {
   const scanToken = beginProjectCatalogScan(false);
-  const discovery = await discoverRaw(roots, createLimiter(48));
+  const discovery = await discoverRaw(roots ?? scanRootEntries(), createLimiter(48), roots === undefined);
   const snapshot = await projectCatalogSnapshotFromRaw(discovery.raw, { persist: false, scanToken, complete: discovery.complete });
   publishTranscriptIndexFeed(snapshot.conversationCatalog, snapshot.complete, scanToken, snapshot.projectByPath);
 }

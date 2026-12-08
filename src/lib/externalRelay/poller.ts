@@ -3,7 +3,7 @@ import { ownerTierFor } from "./profile";
 import { removeOwnerRunDirectory } from "./runDirectory";
 import { ownerTurnDiagnostic } from "./diagnostic";
 import { deliverOwnerLateAnswer, expireOwnerLateAnswer, ownerLateAnswerTerminal, ownerLateAnswerUndeliverable, ownerRecoveryRequest } from "./ownerLateDelivery";
-import { ownerFailureAnswer, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
+import { ownerFailureAnswer, ownerFailureHandoffStatus, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
 import { effectiveOwnerRunTier, ownerRelayFailureReplyAuthorized, ownerRunIsRequester } from "./ownerAuthority";
 import { changeRun, changeRunAsync, OWNER_RELEASED_CUSTODY_RETENTION_MS, ownerStopPending } from "./store";
 import { sweepConversationsAsync } from "./conversations";
@@ -24,10 +24,12 @@ import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
 import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { cloneDirectory } from "./cloneDirectory";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
-import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT } from "./mediaInputValidation";
+import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
+import { offersRelayServiceStatus } from "./serviceStatus";
+import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -265,7 +267,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
       const owner = held.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request);
       const diagnostic = { ...ownerTurnDiagnostic("exception", held.ownerTurn.continuation?.failureReason ?? "The owner retry was interrupted by another install restart. Resend the request.", [recoveryRelay.credential], held.ownerTurn.continuation?.primaryFailure),
         ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const } : {}) };
-      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential]);
+      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential], ownerFailureHandoffStatus(held.ownerTurn));
       if (answer) {
         changeRun(run.requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic,
           lateAnswer: { body: { lease_id: run.leaseId, outcome: "answered", answer, duration_ms: Math.max(0, Date.now() - Date.parse(run.startedAt)) }, files: [] } } }));
@@ -285,7 +287,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     const request = relay && saved && recoveryRequest ? requestSchema.parse(recoveryRequest) : null;
     const failureOwner = request && (held.ownerTurn?.context ?? ownerTierFor({ ownerTier: true }, request));
     const failureAnswer = request && failureOwner && saved
-      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay!.credential])
+      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"),
+        [relay!.credential], ownerFailureHandoffStatus(held.ownerTurn))
       : null;
     if (relay && saved && failureAnswer && canRecoverAsOwner && Date.now() >= Date.parse(saved.until)
       && ownerRelayFailureReplyAuthorized(run.relayId, run.targetId, run.requestId)) {
@@ -489,10 +492,13 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
   const rich = switches.rich_media && relay?.features?.includes("relay_rich_messages");
   const features = [...CLAIM_FEATURES,
     ...(relay?.features?.includes(RELAY_DM_TASK_CHOICES) ? [RELAY_DM_TASK_CHOICES] : []),
+    ...(offersRelayServiceStatus(relay) ? [RELAY_SERVICE_STATUS] : []),
     ...(relay?.features?.includes(RELAY_TOOLS_ON_DEMAND) ? [RELAY_TOOLS_ON_DEMAND] : []),
     ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
     ...(rich ? ["relay_rich_messages", ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : [])] : [])];
   return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
     features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)
@@ -539,8 +545,11 @@ export function refreshRelayDescriptorFeatures(id: string, minIntervalMs = 0, op
 async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: boolean }): Promise<TargetRefreshOutcome> {
   const relay = readRelayStore().relays.find((item) => item.id === id);
   if (!relay) { descriptorRefreshes.delete(id); forcedDescriptorRefreshes.delete(id); return "gone"; }
+  const startedAt = Date.now();
+  let observed: Awaited<ReturnType<typeof discoverRelay>>["descriptor"] | undefined;
   try {
     const { descriptor } = await discoverRelay(relay.origin);
+    observed = descriptor;
     const features = descriptor.features ?? [];
     let changed = false;
     await updateRelayStoreAsync((store) => ({ ...store, relays: store.relays.map((item) => {
@@ -552,6 +561,9 @@ async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: 
   } catch {
     if (!options.quiet) noteRelayOutcome(id, "descriptor:unreachable");
     return "failed";
+  } finally {
+    try { await cloneDirectory().recordPublicationDescriptor(relay, startedAt, observed); }
+    catch { console.info('[relay clone-capabilities] {"outcome":"publication_cache_unavailable"}'); }
   }
 }
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;

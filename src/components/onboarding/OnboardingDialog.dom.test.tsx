@@ -62,7 +62,8 @@ Object.assign(globalThis, {
       return json({ ok: true, legatus: legatusSetting });
     }
     if (url.includes("/api/external-relay")) return json(relayBody);
-    if (url.includes("/api/roles")) return init?.method === "PUT" && rolesPut ? rolesPut(JSON.parse(String(init.body))) : json(rolesBody);
+    /* A case may hold the mapping's read open by answering with a promise of the catalog. */
+    if (url.includes("/api/roles")) return init?.method === "PUT" && rolesPut ? rolesPut(JSON.parse(String(init.body))) : Promise.resolve(rolesBody).then((body) => json(body));
     if (url.includes("/api/transcribe/backend")) return json({ backend: "local", lockedByEnv: false, options: [] });
     if (url.includes("/api/access")) return json({ tailnetUrl: null, phone: { state: "missing", dnsName: null, viewerPort: 8898, servingPort: null, persisted: false }, phoneError: null });
     if (url.includes("/api/orchestrator/seat")) return Promise.resolve(new Response("{}", { status: 404 }));
@@ -245,8 +246,68 @@ test("a saved role memory cap survives model and engine edits and the bulk move,
   }
 });
 
+/* The operator's case (2026-12-02): the accounts read took five seconds, and while it was out the mapping said Codex
+   was not connected and offered to move its roles. While the read is out, and after it fails, nothing is blamed and
+   nothing is offered; the answer, with every Codex account signed in, warns about nothing either. */
+test("the mapping blames no engine while the accounts read is out or after it failed, and the answer warns about nothing", async () => {
+  const { mergeRoleDefinitions } = await import("@/lib/roles/store");
+  const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
+  expect(roles.some((role) => role.config.engine === "codex")).toBe(true);
+  rolesBody = { roles };
+  agyBody = AGY_MISSING;
+  /* One held answer serves every read of it: the two engine stores and the guide's command check. */
+  const reusable = (body: unknown) => { const response = new Response("{}"); response.json = async () => body; return response; };
+  let land!: (response: Response) => void;
+  answerAccounts(new Promise<Response>((resolve) => { land = resolve; }));
+  requests.length = 0;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  /* Antigravity's `agy` is missing here, a confirmed absence that keeps its own dot; Claude and Codex are what the read holds. */
+  const blamed = () => ["[data-mapping-banner]", "[data-mapping-blocked]", "[data-mapping-connect]", "[data-engine-segment='codex'] [data-engine-state-dot]", "[data-engine-segment='claude'] [data-engine-state-dot]", "[data-mapping-neither]"].filter((selector) => host.querySelector(selector));
+  try {
+    flushSync(() => root.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
+    await until(() => Boolean(host.querySelector("[data-mapping-row='reviewer']")));
+    expect(host.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts")).toBe("loading");
+    expect(blamed()).toEqual([]);
+    expect(host.textContent).not.toContain("is not connected");
+    const signedIn = (id: string) => ({ id, label: id, kind: "managed", authPresent: true, loginPending: false, loginState: "idle", deviceAuth: null, limits: { state: "stale", session: { usedPercent: 100 }, weekly: { usedPercent: 99 } } });
+    land(reusable({ claude: { active: "a", cli: "found", accounts: [signedIn("a")] }, codex: { active: "a", cli: "found", accounts: ["a", "b", "c", "d"].map(signedIn) } }));
+    await until(() => !host.querySelector("[data-mapping-accounts]"));
+    /* Claude and Codex are signed in; only Antigravity, whose `agy` is missing, is confirmed absent, and no shipped row runs on it. */
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+    expect(host.querySelector("[data-mapping-neither]")).toBeNull();
+    expect(host.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(host.querySelector("[data-mapping-row='reviewer'] [data-engine-segment='codex'] [data-engine-state-dot]")).toBeNull();
+    expect(requests.some((request) => request.method === "PUT")).toBe(false);
+  } finally {
+    flushSync(() => root.unmount());
+    host.remove();
+  }
+  /* A read that fails: one line with a retry, and still nothing blamed or moved. */
+  answerAccounts(Promise.resolve(new Response("{}", { status: 503 })));
+  const failedHost = document.createElement("div");
+  document.body.appendChild(failedHost);
+  const failedRoot = createRoot(failedHost);
+  try {
+    flushSync(() => failedRoot.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
+    await until(() => failedHost.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts") === "failed");
+    expect(failedHost.querySelector("[data-mapping-banner]")).toBeNull();
+    expect(failedHost.querySelector("[data-mapping-row='reviewer']")!.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(failedHost.querySelector("[data-mapping-accounts-retry]")?.textContent).toBe("Try again");
+    expect(requests.some((request) => request.method === "PUT")).toBe(false);
+  } finally {
+    flushSync(() => failedRoot.unmount());
+    failedHost.remove();
+    rolesBody = { roles: [] };
+    agyBody = null;
+    answerAccounts({ claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } });
+  }
+});
+
 /* Visual judgement runs on Claude, never Codex: its row offers no Codex segment
-   to click, and with Claude out the banner moves every other Claude row. */
+   to click, and with Claude out the banner moves every other Claude row, the
+   orchestrator's own among them (docs/design/onboarding-v2.md §5). */
 test("the visual critic's row cannot move to Codex, alone or with the banner's bulk move", async () => {
   const { mergeRoleDefinitions } = await import("@/lib/roles/store");
   const { AgentMappingTable } = await import("./AgentMappingTable");
@@ -274,9 +335,7 @@ test("the visual critic's row cannot move to Codex, alone or with the banner's b
     await until(() => requests.some((request) => request.method === "PUT"));
     const overrides = (requests.find((request) => request.method === "PUT")!.body as { overrides: Record<string, unknown> }).overrides;
     expect(Object.keys(overrides)).not.toContain("visual-critic");
-    /* The orchestrator's own row stays where it is: the step starts it on the connected engine itself. */
-    expect(Object.keys(overrides)).not.toContain("orchestrator");
-    for (const roleId of claudeRows.filter((id) => id !== "orchestrator")) expect(Object.keys(overrides)).toContain(roleId);
+    for (const roleId of claudeRows) expect(Object.keys(overrides)).toContain(roleId);
   } finally {
     flushSync(() => root.unmount());
     host.remove();
@@ -358,18 +417,20 @@ test("an engine whose command is missing reads Not installed even with a credent
   host.remove();
 });
 
-test("without a bot the guide numbers Accounts, Project and Orchestrator, and Telegram sits under Later after Memory, counted to three", () => {
+test("without a bot the guide numbers Accounts, Roles, Project and Orchestrator, and Telegram sits under Later after Memory, counted to four", () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   botStatus = { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] };
   flushSync(() => root.render(<OnboardingDialog mode="guide" marker={null} onClose={() => {}} />));
   const steps = Array.from(host.querySelectorAll("[data-onboarding-step]")).map((element) => element.getAttribute("data-onboarding-step"));
-  expect(steps).toEqual(["engines", "project", "orchestrator", "agents", "memory", "telegram", "phone", "voice", "check", "relay"]);
-  expect(Array.from(host.querySelectorAll("[data-step-mark=later]")).length).toBe(7);
+  expect(steps).toEqual(["engines", "agents", "project", "orchestrator", "memory", "telegram", "phone", "voice", "check", "relay"]);
+  expect(Array.from(host.querySelectorAll("[data-step-mark=later]")).length).toBe(6);
   expect(host.textContent).toContain("Later, any time");
   expect(host.querySelector("[data-onboarding-step=engines]")?.getAttribute("aria-current")).toBe("step");
-  expect(host.textContent).toContain("Step 1 of 3");
+  expect(host.textContent).toContain("Step 1 of 4");
+  /* Roles kept its stored id `agents` and is the second numbered step. */
+  expect(host.querySelector("[data-onboarding-step=agents]")?.textContent).toBe("2Roles");
   expect(host.querySelector("[data-onboarding-step=telegram]")?.textContent).toBe("·Telegram");
   /* The step kept its stored id and reads Accounts; a guide opened by hand starts on it with no welcome. */
   expect(host.querySelector("[data-onboarding-step=engines]")?.textContent).toBe("1Accounts");
@@ -382,18 +443,18 @@ test("without a bot the guide numbers Accounts, Project and Orchestrator, and Te
   host.remove();
 });
 
-test("with a bot already connected Telegram is the third numbered step, before the orchestrator, counted to four; Memory stays under Later", async () => {
+test("with a bot already connected Telegram is the fourth numbered step, before the orchestrator, counted to five; Memory stays under Later", async () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   botStatus = connectedBot([chatView({})]);
   try {
     flushSync(() => root.render(<OnboardingDialog mode="guide" marker={null} onClose={() => {}} />));
-    await until(() => (host.textContent ?? "").includes("Step 1 of 4"));
+    await until(() => (host.textContent ?? "").includes("Step 1 of 5"));
     const steps = Array.from(host.querySelectorAll("[data-onboarding-step]")).map((element) => element.getAttribute("data-onboarding-step"));
-    expect(steps).toEqual(["engines", "project", "telegram", "orchestrator", "agents", "memory", "phone", "voice", "check", "relay"]);
-    expect(Array.from(host.querySelectorAll("[data-step-mark=later]")).length).toBe(6);
-    expect(host.querySelector("[data-onboarding-step=telegram]")?.textContent).toBe("3Telegram");
+    expect(steps).toEqual(["engines", "agents", "project", "telegram", "orchestrator", "memory", "phone", "voice", "check", "relay"]);
+    expect(Array.from(host.querySelectorAll("[data-step-mark=later]")).length).toBe(5);
+    expect(host.querySelector("[data-onboarding-step=telegram]")?.textContent).toBe("4Telegram");
     expect(host.querySelector("[data-onboarding-step=engines]")?.textContent).toBe("1Accounts");
   } finally {
     flushSync(() => root.unmount());
@@ -481,16 +542,32 @@ test("the relay service step left without pairing is done, never skipped, when a
   }
 });
 
-test("#2166: a six-step marker with Accounts done lands on Project; the Tour is gone", () => {
+test("#2166: a six-step marker with Accounts and Agents done lands on Project; the Tour is gone", () => {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   const marker = { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: null, telegram: null, orchestrator: null, agents: "done", memory: null, phone: null, voice: null, check: null, relay: null } } as const;
   flushSync(() => root.render(<OnboardingDialog mode="guide" marker={marker} onClose={() => {}} />));
   expect(host.querySelector("[data-onboarding-step=project]")?.getAttribute("aria-current")).toBe("step");
-  expect(host.textContent).toContain("Step 2 of 3");
+  expect(host.textContent).toContain("Step 3 of 4");
   expect(host.textContent).toContain("Pick the project it will work on");
   expect(host.querySelector("[data-onboarding-step=tour]")).toBeNull();
+  /* What the marker stored for `agents` while it sat under Later is the Roles step's state now. */
+  expect(host.querySelector("[data-onboarding-step=agents] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("done");
+  flushSync(() => root.unmount());
+  host.remove();
+});
+
+test("a marker written before Roles was numbered, with Accounts done and Agents never opened, lands on Roles as step 2", () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const marker = { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: "done", telegram: null, orchestrator: null, agents: null, memory: null, phone: null, voice: null, check: null, relay: null } } as const;
+  flushSync(() => root.render(<OnboardingDialog mode="guide" marker={marker} onClose={() => {}} />));
+  expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("agents");
+  expect(host.textContent).toContain("Step 2 of 4");
+  expect(host.querySelector("h2")?.textContent).toBe("Who does what");
+  expect(host.querySelector("[data-onboarding-step=project] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("done");
   flushSync(() => root.unmount());
   host.remove();
 });
@@ -550,7 +627,7 @@ async function typeName(host: HTMLElement, value: string): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
-const onProjectStep = (host: HTMLElement) => (host.textContent ?? "").includes("Step 2 of 3");
+const onProjectStep = (host: HTMLElement) => (host.textContent ?? "").includes("Step 3 of 4");
 
 test("the Project step: Continue with a name typed creates the project and moves on", async () => {
   const host = document.createElement("div");
@@ -762,13 +839,19 @@ test("the orchestrator step with no engine claims no runtime: the Runs on row na
   const named = () => host.querySelector("[data-onboarding-orchestrator-no-engine]");
   const occurrences = (text: string) => (step().textContent ?? "").split(text).length - 1;
 
-  /* Nothing installed, nothing chosen: the walk a newcomer makes by pressing Continue twice. */
+  /* Nothing installed, nothing chosen: the walk a newcomer makes by pressing Continue three times. With nobody signed
+     in the Roles step has nothing to write, and its Continue waits only for the mapping to be read. */
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] } });
   let root = createRoot(host);
   flushSync(() => root.render(<OnboardingDialog mode="guide" marker={null} markerStatus="read" projects={projects} onClose={() => {}} />));
   await until(() => host.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") === "missing");
+  requests.length = 0;
   flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
-  expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("project");
+  expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("agents");
+  await until(() => !(host.querySelector("[data-onboarding-primary]") as HTMLButtonElement).disabled);
+  flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
+  await until(() => host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current") === "project");
+  expect(requests.filter((request) => request.method === "PUT" && request.url.includes("/api/roles"))).toEqual([]);
   flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
   expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("orchestrator");
   await until(() => Boolean(named()));
@@ -1061,27 +1144,27 @@ function renderFirstOpen(marker: unknown) {
   flushSync(() => root.render(<OnboardingDialog mode="guide" marker={marker as never} markerStatus="read" projects={PROJECTS} currentProject="repo-widgets" onClose={() => {}} />));
   return { host, done: () => { flushSync(() => root.unmount()); host.remove(); } };
 }
-const settledMarker = () => ({ schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: "done", telegram: null, orchestrator: null, agents: null, memory: null, phone: null, voice: null, check: null, relay: null } });
+const settledMarker = () => ({ schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: "done", telegram: null, orchestrator: null, agents: "done", memory: null, phone: null, voice: null, check: null, relay: null } });
 
 test("a guide reopened with a bot connected lands on the unresolved Telegram step once the first bot answer is in, not on the orchestrator", async () => {
   botStatus = connectedBot([chatView({})]);
   const { host, done } = renderFirstOpen(settledMarker());
   try {
-    await until(() => (host.textContent ?? "").includes("Step 3 of 4"));
+    await until(() => (host.textContent ?? "").includes("Step 4 of 5"));
     expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("telegram");
     expect(host.querySelector("[data-onboarding-step=telegram]")?.getAttribute("aria-current")).toBe("step");
-    expect(host.textContent).not.toContain("Step 4 of 4");
+    expect(host.textContent).not.toContain("Step 5 of 5");
   } finally {
     done();
     botStatus = { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] };
   }
 });
 
-test("the same reopened guide without a bot opens on the orchestrator as step 3 of 3", async () => {
+test("the same reopened guide without a bot opens on the orchestrator as step 4 of 4", async () => {
   botStatus = { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] };
   const { host, done } = renderFirstOpen(settledMarker());
   try {
-    await until(() => (host.textContent ?? "").includes("Step 3 of 3"));
+    await until(() => (host.textContent ?? "").includes("Step 4 of 4"));
     expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("orchestrator");
   } finally {
     done();
@@ -1309,7 +1392,7 @@ test("a skipped Telegram step is settled: the guide never reopens on it", () => 
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
-  const marker = { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: "done", telegram: "skipped", orchestrator: null, agents: null, memory: null, phone: null, voice: null, check: null, relay: null } } as const;
+  const marker = { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, lastHealth: null, walk: null, steps: { engines: "done", project: "done", telegram: "skipped", orchestrator: null, agents: "done", memory: null, phone: null, voice: null, check: null, relay: null } } as const;
   flushSync(() => root.render(<OnboardingDialog mode="guide" marker={marker} onClose={() => {}} />));
   expect(host.querySelector("[data-onboarding-step=orchestrator]")?.getAttribute("aria-current")).toBe("step");
   flushSync(() => root.unmount());
@@ -1787,9 +1870,10 @@ for (const [label, orchestrator] of [["without an orchestrator", false], ["with 
   });
 }
 
-/* Part 2, one engine: the orchestrator step says how many roles move to the engine that is connected, moves them
-   once, with Create, through the roles endpoint, and leaves Undo in the roles table. The factory catalog is
-   what a fresh install reads: 10 roles default to Codex and 7 to Claude... the other way round per case. */
+/* Onboarding v2, slice 4 (docs/design/onboarding-v2.md §5, §12.5): the Roles step is numbered, fits the mapping to
+   the signed-in accounts and writes it on Continue; the orchestrator step no longer moves a row. The factory catalog is
+   what a fresh install reads, and `statefulRoles` answers a write the way the server does: the catalog with the
+   written rows applied, under a new revision. */
 async function factoryCatalog() {
   const { mergeRoleDefinitions } = await import("@/lib/roles/store");
   const { ROLE_VARIANT_DEFAULTS } = await import("@/lib/roles/paramConfig");
@@ -1799,179 +1883,286 @@ async function factoryCatalog() {
   }));
   return { schemaVersion: 2, revision: "rev-factory", roles };
 }
+type RolePatch = { expectedRevision?: string; overrides: Record<string, { config?: Record<string, unknown> | null; variants?: Record<string, Record<string, unknown> | null> }> };
+async function statefulRoles() {
+  const factory = await factoryCatalog();
+  let writes = 0;
+  rolesBody = factory;
+  rolesPut = async (raw) => {
+    const patch = raw as RolePatch;
+    const held = rolesBody as typeof factory;
+    writes += 1;
+    rolesBody = {
+      ...held,
+      revision: `rev-${writes}`,
+      roles: held.roles.map((role) => {
+        const entry = patch.overrides[role.id];
+        if (!entry) return role;
+        const variants = { ...role.variants } as Record<string, unknown>;
+        for (const [variant, config] of Object.entries(entry.variants ?? {})) variants[variant] = config ?? (role.shipped.variants as Record<string, unknown> | undefined)?.[variant];
+        return { ...role, ...("config" in entry ? { config: entry.config ?? role.shipped.config } : {}), ...(role.variants ? { variants } : {}) } as typeof role;
+      }),
+    };
+    return json(rolesBody);
+  };
+}
+/** The rows a write names, as row ids. */
+const writtenRows = (body: unknown) => Object.entries((body as RolePatch).overrides)
+  .flatMap(([id, entry]) => [...("config" in entry ? [id] : []), ...Object.keys(entry.variants ?? {}).map((variant) => `${id}:${variant}`)]).sort();
+/** The factory rows on `engine`, as row ids, counted from the catalogue. The curator and Legatus are roles the mapping does not list. */
+async function factoryRowsOn(engine: "claude" | "codex"): Promise<string[]> {
+  const { roles } = await factoryCatalog();
+  return roles.flatMap((role) => [
+    ...(role.config.engine === engine ? [role.id as string] : []),
+    ...Object.entries(role.variants ?? {}).filter(([, config]) => config.engine === engine).map(([variant]) => `${role.id}:${variant}`),
+  ]).filter((id) => id !== "curator" && id !== "legatus").sort();
+}
 const ONE_PROJECT = [{ project: "repo-todo", name: "todo-cli", cwd: "projects/todo-cli", conversations: 0 }];
 const claudeOnly = () => answerAccounts({ claude: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, codex: { active: "", cli: "found", accounts: [] }, copilot: { active: "", accounts: [] } });
 const codexOnly = () => answerAccounts({ claude: { active: "", cli: "found", accounts: [] }, codex: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, copilot: { active: "", accounts: [] } });
 const rolesWrites = () => requests.filter((request) => request.method === "PUT" && request.url.includes("/api/roles"));
+const primaryOf = (host: HTMLElement) => host.querySelector("[data-onboarding-primary]") as HTMLButtonElement;
 
-async function openOrchestrator() {
+function openOn(step: "engines" | "agents" | "orchestrator", props: Partial<Parameters<typeof OnboardingDialog>[0]> = {}) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
-  flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="orchestrator" marker={null} markerStatus="read" projects={ONE_PROJECT} onClose={() => {}} />));
-  chooseProject(host, "orchestrator");
-  await until(() => Boolean(host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")));
-  const done = () => { flushSync(() => root.unmount()); host.remove(); rolesBody = { roles: [] }; rolesPut = null; answerAccounts({ claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } }); };
+  requests.length = 0;
+  flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep={step} marker={null} markerStatus="read" projects={ONE_PROJECT} onClose={() => {}} {...props} />));
+  const done = () => { flushSync(() => root.unmount()); host.remove(); rolesBody = { roles: [] }; rolesPut = null; agyBody = null; answerAccounts({ claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } }); };
   return { host, root, done };
 }
 
-test("one engine: the step names the roles that move, opening it and the table behind Change write nothing, and Create writes the move once before the draft", async () => {
-  rolesBody = await factoryCatalog();
-  claudeOnly();
-  const { onOrchestratorDraftRequest, takePendingSeatConfirm } = await import("@/components/orchestrator/draftPrefill");
-  const drafts: unknown[] = [];
-  const off = onOrchestratorDraftRequest((request) => drafts.push(request));
-  requests.length = 0;
-  const { host, done } = await openOrchestrator();
-  try {
-    await until(() => Boolean(host.querySelector("[data-onboarding-orchestrator-roles]")));
-    expect(host.querySelector("[data-onboarding-orchestrator-roles]")!.textContent).toBe("10 that default to Codex will also run on Claude");
-    /* Roles is the third fact, with the existing Change. */
-    const change = host.querySelector("[data-onboarding-orchestrator-change=roles]") as HTMLElement;
-    expect(change.textContent).toBe("Change");
-    /* Change opens the table under Later and Back returns to the step; neither writes the mapping. */
-    flushSync(() => change.click());
-    expect(host.querySelector("[data-onboarding-step=agents]")?.getAttribute("aria-current")).toBe("step");
-    await until(() => Boolean(host.querySelector("[data-agent-mapping]")));
-    flushSync(() => (host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
-    await until(() => Boolean(host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")));
-    expect(rolesWrites()).toEqual([]);
-    expect(drafts).toEqual([]);
+async function openOrchestrator() {
+  const opened = openOn("orchestrator");
+  chooseProject(opened.host, "orchestrator");
+  await until(() => Boolean(opened.host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")));
+  return opened;
+}
 
-    /* Create is held until the write answers: the draft follows the response, never precedes it. */
-    let answer!: (response: Response) => void;
-    rolesPut = () => new Promise<Response>((resolve) => { answer = resolve; });
-    const create = host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement;
-    expect(create.closest("footer")).not.toBeNull();
-    flushSync(() => create.click());
-    await until(() => rolesWrites().length === 1);
+test("one engine: Continue on Roles writes the rows the accounts moved, once, against the revision it read, marks the step done and opens Project", async () => {
+  await statefulRoles();
+  claudeOnly();
+  agyBody = AGY_MISSING;
+  const moved = await factoryRowsOn("codex");
+  const { host, done } = openOn("engines");
+  try {
+    /* Accounts → Roles by Continue: reading the step writes nothing. */
+    await until(() => primaryOf(host).textContent === "Continue" && primaryOf(host).className.includes("bg-brand"));
+    flushSync(() => primaryOf(host).click());
+    expect(currentOf(host)).toBe("agents");
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")));
+    expect(host.querySelector("[data-onboarding-roles-lead]")!.textContent).toBe(`Only Claude is signed in. ${moved.length} roles that would run on another engine start on Claude.`);
+    /* One row per role, the rest under More. */
+    expect([...host.querySelectorAll("[data-roles-row]")].map((row) => row.getAttribute("data-roles-row"))).toEqual(["builder", "reviewer", "verifier", "architect", "visual-critic", "orchestrator"]);
+    expect(host.querySelector("[data-roles-more-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(host.textContent).toMatch(/Step 2 of \d/);
+    expect(filledIn(host)).toEqual(["Continue"]);
+    expect(rolesWrites()).toEqual([]);
+
+    /* Continue is held while the write is out, and the guide moves only once it is kept. */
+    const kept = rolesPut!;
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    rolesPut = async (body) => { await held; return kept(body); };
+    flushSync(() => primaryOf(host).click());
+    await until(() => rolesWrites().length === 1 && primaryOf(host).disabled);
+    expect(primaryOf(host).disabled).toBe(true);
+    expect(currentOf(host)).toBe("agents");
+    flushSync(() => primaryOf(host).click());
     expect(rolesWrites()).toHaveLength(1);
-    const body = rolesWrites()[0]!.body as { expectedRevision: string; overrides: Record<string, unknown> };
+    const body = rolesWrites()[0]!.body as RolePatch;
     expect(body.expectedRevision).toBe("rev-factory");
-    expect(Object.keys(body.overrides).sort()).toEqual(["builder", "cleaner", "deployer", "maintainer", "merger", "prod-auditor", "reviewer", "verifier"]);
-    expect(Object.keys(body.overrides)).not.toContain("orchestrator");
-    expect(Object.keys(body.overrides)).not.toContain("visual-critic");
-    /* 10 rows: builder and reviewer carry two variants each. */
-    const rows = Object.entries(body.overrides).flatMap(([id, value]) => [...("config" in (value as object) ? [id] : []), ...Object.keys((value as { variants?: object }).variants ?? {}).map((variant) => `${id}:${variant}`)]);
-    expect(rows).toHaveLength(10);
-    expect(drafts).toEqual([]);
-    /* While the write is out the footer's Create is held, so a second press cannot write twice. */
-    await until(() => (host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement).disabled);
-    expect((host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement).disabled).toBe(true);
-    answer(new Response(JSON.stringify(rolesBody), { status: 200, headers: { "content-type": "application/json" } }));
-    await until(() => drafts.length === 1);
-    expect(drafts).toEqual([{ project: "repo-todo", launch: { engine: "claude", model: "opus", effort: "high", account: "default" }, confirm: true }]);
+    expect(writtenRows(body)).toEqual(moved);
+    expect(stepWrites()).toEqual([{ engines: "done" }]);
+    answer();
+    await until(() => currentOf(host) === "project");
+    expect(currentOf(host)).toBe("project");
+    expect(stepWrites()).toEqual([{ engines: "done" }, { agents: "done" }]);
+    expect(host.querySelector("[data-onboarding-step=agents] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("done");
+
+    /* Back to Roles: the rows are written, so nothing is left to write and a second Continue sends nothing. */
+    flushSync(() => (host.querySelector("[data-onboarding-back]") as HTMLElement).click());
+    expect(currentOf(host)).toBe("agents");
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
+    expect(host.querySelector("[data-onboarding-roles-note]")!.textContent).toBe("You can change the roles later: Settings\u00a0→ Roles and workers.");
+    flushSync(() => primaryOf(host).click());
+    await until(() => currentOf(host) === "project");
     expect(rolesWrites()).toHaveLength(1);
-    takePendingSeatConfirm("repo-todo");
   } finally {
-    off();
     done();
   }
 });
 
-test("one engine, Undo: the table shows the receipt for the move made at creation and Undo resets every moved row", async () => {
-  rolesBody = await factoryCatalog();
+test("Undo after the guide: the table opened from the menu shows the receipt for what Roles wrote and Undo resets every moved row", async () => {
+  await statefulRoles();
   claudeOnly();
-  requests.length = 0;
-  const { onOrchestratorDraftRequest, takePendingSeatConfirm } = await import("@/components/orchestrator/draftPrefill");
-  const off = onOrchestratorDraftRequest(() => {});
-  const first = await openOrchestrator();
-  rolesPut = async () => json(rolesBody);
+  agyBody = AGY_MISSING;
+  const moved = await factoryRowsOn("codex");
+  const guide = openOn("agents");
   try {
-    await until(() => Boolean(first.host.querySelector("[data-onboarding-orchestrator-roles]")));
-    flushSync(() => (first.host.querySelector("[data-onboarding-orchestrator-create]") as HTMLElement).click());
-    await until(() => rolesWrites().length === 1);
-    takePendingSeatConfirm("repo-todo");
+    await until(() => Boolean(guide.host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(guide.host).disabled);
+    flushSync(() => primaryOf(guide.host).click());
+    await until(() => currentOf(guide.host) === "project");
   } finally {
-    off();
-    first.done();
+    const kept = { body: rolesBody, put: rolesPut };
+    guide.done();
+    rolesBody = kept.body;
+    rolesPut = kept.put;
   }
-  rolesBody = await factoryCatalog();
-  const { host, done } = (() => {
-    const element = document.createElement("div");
-    document.body.appendChild(element);
-    const root = createRoot(element);
-    flushSync(() => root.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
-    return { host: element, done: () => { flushSync(() => root.unmount()); element.remove(); } };
-  })();
+  claudeOnly();
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  flushSync(() => root.render(<OnboardingDialog mode="mapping" marker={null} onClose={() => {}} />));
   try {
     await until(() => Boolean(host.querySelector("[data-mapping-receipt]")));
-    expect(host.querySelector("[data-mapping-receipt]")!.textContent).toContain("Moved 10 roles to Claude.");
-    rolesPut = async () => json(rolesBody);
+    expect(host.querySelector("[data-mapping-receipt]")!.textContent).toContain(`Moved ${moved.length} roles to Claude.`);
     const before = rolesWrites().length;
-    flushSync(() => (host.querySelector("[data-mapping-receipt] button") as HTMLElement).click());
+    flushSync(() => (host.querySelector("[data-mapping-undo]") as HTMLElement).click());
     await until(() => rolesWrites().length === before + 1);
-    const undo = rolesWrites().at(-1)!.body as { overrides: Record<string, { config?: unknown; variants?: Record<string, unknown> }> };
-    const configs = Object.values(undo.overrides).flatMap((entry) => ["config" in entry ? [entry.config] : [], ...Object.values(entry.variants ?? {})].flat());
-    expect(configs).toHaveLength(10);
+    const undo = rolesWrites().at(-1)!.body as RolePatch;
+    expect(writtenRows(undo)).toEqual(moved);
+    const configs = Object.values(undo.overrides).flatMap((entry) => [...("config" in entry ? [entry.config] : []), ...Object.values(entry.variants ?? {})]);
+    expect(configs).toHaveLength(moved.length);
     expect(configs.every((config) => config === null)).toBe(true);
   } finally {
-    done();
+    flushSync(() => root.unmount());
+    host.remove();
     rolesPut = null;
     rolesBody = { roles: [] };
     answerAccounts({ claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } });
   }
 });
 
-test("only Codex: 7 roles move, the orchestrator runs on Codex Sol, and the advice to use Claude sends to Accounts", async () => {
-  rolesBody = await factoryCatalog();
-  codexOnly();
-  requests.length = 0;
-  const { host, done } = await openOrchestrator();
+test("a refused write keeps the guide on Roles with the reason and marks nothing; the next press writes and moves on", async () => {
+  await statefulRoles();
+  claudeOnly();
+  agyBody = AGY_MISSING;
+  const { host, done } = openOn("agents");
   try {
-    await until(() => Boolean(host.querySelector("[data-onboarding-orchestrator-roles]")));
-    expect(host.querySelector("[data-onboarding-orchestrator-roles]")!.textContent).toBe("7 that default to Claude will also run on Codex");
-    expect(host.querySelector("[data-onboarding-orchestrator-runs-on]")!.textContent).toContain("Codex · GPT-6.1-Sol · high effort");
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
+    const kept = rolesPut!;
+    rolesPut = async () => json({ error: "the roles file is read-only" }, 500);
+    flushSync(() => primaryOf(host).click());
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-error]")));
+    expect(host.querySelector("[role=alert]")!.textContent).toBe("Could not save the mapping: the roles file is read-only. Nothing changed.");
+    expect(currentOf(host)).toBe("agents");
+    expect(stepWrites()).toEqual([]);
+    await until(() => !primaryOf(host).disabled);
+    rolesPut = kept;
+    flushSync(() => primaryOf(host).click());
+    await until(() => currentOf(host) === "project");
+    expect(rolesWrites()).toHaveLength(2);
+    expect(stepWrites()).toEqual([{ agents: "done" }]);
+  } finally {
+    done();
+  }
+});
+
+test("Continue on Roles is held until the mapping has been read, so a second quick press on Accounts cannot pass the step unwritten", async () => {
+  await statefulRoles();
+  claudeOnly();
+  agyBody = AGY_MISSING;
+  /* The mapping's read is held: the step shows its place and the footer's button takes no press. */
+  const catalog = rolesBody;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  rolesBody = held.then(() => catalog);
+  const { host, done } = openOn("engines");
+  try {
+    await until(() => primaryOf(host).textContent === "Continue" && primaryOf(host).className.includes("bg-brand"));
+    flushSync(() => primaryOf(host).click());
+    expect(currentOf(host)).toBe("agents");
+    expect(primaryOf(host).disabled).toBe(true);
+    flushSync(() => primaryOf(host).click());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(currentOf(host)).toBe("agents");
+    expect(host.querySelector("[data-onboarding-roles]")?.getAttribute("data-onboarding-roles")).toBe("loading");
+    expect(stepWrites()).toEqual([{ engines: "done" }]);
+    rolesBody = catalog;
+    release();
+    await until(() => !primaryOf(host).disabled);
+    expect(host.querySelectorAll("[data-roles-row]")).toHaveLength(6);
+    flushSync(() => primaryOf(host).click());
+    await until(() => currentOf(host) === "project");
+    expect(rolesWrites()).toHaveLength(1);
+  } finally {
+    done();
+  }
+});
+
+test("a person who leaves Roles while its write is out is not pulled to Project when it answers", async () => {
+  await statefulRoles();
+  claudeOnly();
+  agyBody = AGY_MISSING;
+  const { host, done } = openOn("agents");
+  try {
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
+    const kept = rolesPut!;
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    rolesPut = async (body) => { await held; return kept(body); };
+    flushSync(() => primaryOf(host).click());
+    await until(() => rolesWrites().length === 1);
+    flushSync(() => (host.querySelector("[data-onboarding-step=voice]") as HTMLElement).click());
+    expect(currentOf(host)).toBe("voice");
+    answer();
+    await until(() => stepWrites().some((steps) => (steps as Record<string, unknown>).agents === "done"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(currentOf(host)).toBe("voice");
+    expect(host.querySelector("[data-onboarding-step=agents] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("done");
+  } finally {
+    done();
+  }
+});
+
+test("only Codex: Roles moves every Claude row but the visual critic, the orchestrator's own among them, and the orchestrator step then starts on that row", async () => {
+  await statefulRoles();
+  codexOnly();
+  agyBody = AGY_MISSING;
+  const moved = (await factoryRowsOn("claude")).filter((id) => id !== "visual-critic");
+  expect(moved).toContain("orchestrator");
+  const { host, done } = openOn("agents");
+  try {
+    await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
+    expect(host.querySelector("[data-onboarding-roles-lead]")!.textContent).toBe(`Only Codex is signed in. ${moved.length} roles that would run on another engine start on Codex. Still needs Claude: Visual critic.`);
+    flushSync(() => primaryOf(host).click());
+    await until(() => currentOf(host) === "project");
+    expect(writtenRows(rolesWrites()[0]!.body)).toEqual(moved);
+    chooseProject(host, "orchestrator");
+    await until(() => Boolean(host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")));
+    expect(host.querySelector("[data-onboarding-orchestrator-runs-on]")!.textContent).toContain("Codex · GPT-6.1-Sol · medium effort");
     const advice = host.querySelector("[data-onboarding-orchestrator-advice]")!;
     expect(advice.textContent).toContain("Claude is recommended for the orchestrator.");
     expect(advice.querySelector("button")!.textContent).toBe("Connect Claude");
     /* The advice sits under "Runs on", inside its block. */
     expect(advice.previousElementSibling?.querySelector("[data-onboarding-orchestrator-runs-on]")).not.toBeNull();
-    let answered: unknown = null;
-    rolesPut = async (body) => { answered = body; return json(rolesBody); };
-    const { onOrchestratorDraftRequest, takePendingSeatConfirm } = await import("@/components/orchestrator/draftPrefill");
-    const off = onOrchestratorDraftRequest(() => {});
-    flushSync(() => (host.querySelector("[data-onboarding-orchestrator-create]") as HTMLElement).click());
-    await until(() => answered !== null);
-    off();
-    takePendingSeatConfirm("repo-todo");
-    const overrides = (answered as { overrides: Record<string, unknown> }).overrides;
-    expect(Object.keys(overrides)).not.toContain("orchestrator");
-    expect(Object.keys(overrides).sort()).toEqual(["architect", "builder", "issue-reporter"]);
-    flushSync(() => (host.querySelector("[data-onboarding-orchestrator-advice] button") as HTMLElement).click());
+    flushSync(() => (advice.querySelector("button") as HTMLElement).click());
     expect(host.querySelector("[data-onboarding-step=engines]")?.getAttribute("aria-current")).toBe("step");
   } finally {
     done();
   }
 });
 
-test("a refused move keeps the step open with the reason, sends no draft, and Create can be pressed again", async () => {
+test("the orchestrator step moves no role: with one engine it names no roles, Create sends the draft at once and nothing is written to the mapping", async () => {
   rolesBody = await factoryCatalog();
   claudeOnly();
-  requests.length = 0;
-  const { onOrchestratorDraftRequest } = await import("@/components/orchestrator/draftPrefill");
+  const { onOrchestratorDraftRequest, takePendingSeatConfirm } = await import("@/components/orchestrator/draftPrefill");
   const drafts: unknown[] = [];
   const off = onOrchestratorDraftRequest((request) => drafts.push(request));
   const { host, done } = await openOrchestrator();
   try {
-    await until(() => Boolean(host.querySelector("[data-onboarding-orchestrator-roles]")));
-    rolesPut = async () => json({ error: "the roles file is read-only" }, 500);
-    flushSync(() => (host.querySelector("[data-onboarding-orchestrator-create]") as HTMLElement).click());
-    await until(() => Boolean(host.querySelector("[data-onboarding-orchestrator-move-error]")));
-    expect(host.querySelector("[role=alert]")!.textContent).toBe("Could not save the mapping: the roles file is read-only. Nothing changed.");
-    expect(drafts).toEqual([]);
-    expect(host.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current")).toBe("orchestrator");
-    await until(() => !(host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement).disabled);
-    expect((host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement).disabled).toBe(false);
-    /* A changed revision (409) answers the server's catalog: the step reads it and the next press carries the new revision. */
-    rolesPut = async () => json({ ...(rolesBody as object), revision: "rev-newer" }, 409);
-    flushSync(() => (host.querySelector("[data-onboarding-orchestrator-create]") as HTMLElement).click());
-    await until(() => (host.querySelector("[role=alert]")?.textContent ?? "").includes("HTTP 409"));
-    await until(() => !(host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement).disabled);
-    rolesPut = async () => json(rolesBody);
-    flushSync(() => (host.querySelector("[data-onboarding-orchestrator-create]") as HTMLElement).click());
-    await until(() => rolesWrites().length === 3);
-    expect((rolesWrites()[2]!.body as { expectedRevision: string }).expectedRevision).toBe("rev-newer");
+    /* Project and Runs on are the step's two facts; the Roles row and its Change are gone. */
+    expect(Array.from(host.querySelectorAll("[data-onboarding-orchestrator-change]")).map((button) => button.getAttribute("data-onboarding-orchestrator-change"))).toEqual(["project", "runs-on"]);
+    expect(host.querySelector("[data-onboarding-orchestrator]")!.textContent).not.toContain("will also run on");
+    const create = host.querySelector("[data-onboarding-orchestrator-create]") as HTMLButtonElement;
+    expect(create.closest("footer")).not.toBeNull();
+    flushSync(() => create.click());
+    expect(drafts).toEqual([{ project: "repo-todo", launch: { engine: "claude", model: "opus", effort: "high", account: "default" }, confirm: true }]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(rolesWrites()).toEqual([]);
+    takePendingSeatConfirm("repo-todo");
   } finally {
     off();
     done();
@@ -2012,7 +2203,35 @@ async function openMappingOnAntigravity() {
   return { host, done: () => { flushSync(() => root.unmount()); host.remove(); agyBody = null; rolesBody = { roles: [] }; } };
 }
 
-test("Antigravity is not connected just because the accounts read has no section for it", async () => {
+test("Antigravity is not connected just because the accounts read has no section for it, and an answer that says nothing of it blames it for nothing", async () => {
+  const { host, done } = await openMappingOnAntigravity();
+  try {
+    /* Neither read names `agy` or its sign-in: the engine is not known yet. It is not connected, and nothing claims it is not. */
+    await until(() => host.querySelector("[data-mapping-accounts]")?.getAttribute("data-mapping-accounts") === "failed");
+    const row = host.querySelector("[data-mapping-row='builder']")!;
+    expect(row.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(row.querySelector("[data-mapping-connect]")).toBeNull();
+    expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
+    expect(row.querySelector("[data-mapping-headroom]")).toBeNull();
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+    /* The same answer with its section: `agy` found and no sign-in recorded. No check has answered, and a launch counts
+       that record as signed in, so nothing is confirmed absent: no row is blocked, no dot and no banner, after the
+       mapping's one automatic check has also come back without an answer. */
+    requests.length = 0;
+    agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] };
+    flushSync(() => (host.querySelector("[data-mapping-accounts-retry]") as HTMLElement).click());
+    await until(() => requests.some((request) => request.url.includes("/api/accounts/antigravity") && request.method === "POST") && !host.querySelector("[data-mapping-accounts]"));
+    expect(row.getAttribute("data-mapping-blocked")).toBeNull();
+    expect(row.querySelector("[data-mapping-connect]")).toBeNull();
+    expect(row.querySelector("[data-engine-segment=antigravity] [data-engine-state-dot]")).toBeNull();
+    expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  } finally {
+    done();
+  }
+});
+
+test("an Antigravity recorded signed out is not connected, with its dot and Sign in", async () => {
+  agyBody = { cli: "found", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "signed_out", plan: null, checkedAt: null, authPresent: false }] };
   const { host, done } = await openMappingOnAntigravity();
   try {
     await until(() => Boolean(host.querySelector("[data-mapping-row='builder'] [data-mapping-connect=antigravity]")));
@@ -2116,15 +2335,15 @@ test("a guide that opened by itself with nothing settled opens on its welcome: w
   }
 });
 
-test("Continue with these settles Accounts, opens Project, and the welcome does not come back", async () => {
+test("Continue with these settles Accounts, opens Roles, and the welcome does not come back", async () => {
   claudeSignedIn();
   const { host, done } = openGuide({ selfOpened: true });
   try {
     await until(() => welcomeOf(host) === "found");
     flushSync(() => (host.querySelector("[data-onboarding-welcome-continue]") as HTMLElement).click());
     expect(welcomeOf(host)).toBeNull();
-    expect(currentOf(host)).toBe("project");
-    expect(host.querySelector("[data-onboarding-step=project]")?.getAttribute("aria-current")).toBe("step");
+    expect(currentOf(host)).toBe("agents");
+    expect(host.querySelector("[data-onboarding-step=agents]")?.getAttribute("aria-current")).toBe("step");
     expect(host.textContent).toMatch(/Step 2 of \d/);
     expect(stepWrites()).toEqual([{ engines: "done" }]);
     expect(host.querySelector("[data-onboarding-step=engines] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("done");
@@ -2291,7 +2510,7 @@ test("the Accounts footer says what continuing means: without an agent it is bor
     expect((none.host.querySelector("[data-onboarding-primary]") as HTMLElement).className).not.toContain("bg-brand");
     /* Nothing forces an account: it still moves on, and the step it leaves carries its warning in the list. */
     flushSync(() => (none.host.querySelector("[data-onboarding-primary]") as HTMLElement).click());
-    expect(currentOf(none.host)).toBe("project");
+    expect(currentOf(none.host)).toBe("agents");
     expect(none.host.querySelector("[data-onboarding-step=engines] [data-step-mark]")?.getAttribute("data-step-mark")).toBe("warn");
   } finally {
     none.done();

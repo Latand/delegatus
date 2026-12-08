@@ -1,4 +1,3 @@
-import { fileConfirmationText, typesetFileConfirmation } from "@/lib/telegram/bot/fileConfirmationContract";
 import { afterAll, describe, expect } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -7164,609 +7163,6 @@ describe("streamed composer attachments", () => {
 });
 
 
-describe("owner confirmation of one Telegram file send", () => {
-  /* Variant 2 of docs/design/telegram-file-confirmation/prototype: the strongest warning is the heading,
-     «Don't send» is the primary answer and the send carries the warning tone. Each case frames one width
-     and language in both themes and records its readings once all of its frames pass; geometry.json is
-     written after the describe, and only when every case's frames are recorded. */
-  const output = path.resolve(".artifacts/telegram-file-confirmation");
-  const recorded = new Map<string, Record<string, unknown>>();
-  /* `gap-*`: the owner has not met a step this page needs yet, and the page says which and offers it (the server's `missing`). */
-  const GAPS = ["team", "owner", "pairing", "telegram_link", "telegram_account", "telegram_session"] as const;
-  /* `step-*`: a gap's Telegram step driven to one stage, with the gap that offers it: waiting for Start, the code form,
-     the name shown before the cookie is taken, and each way the step can end in an alert. */
-  const STEPS = { waiting: "telegram_link", code: "telegram_link", confirmed: "telegram_session", notLinked: "telegram_session", taken: "telegram_link", expired: "telegram_link", unavailable: "telegram_link" } as const;
-  type StepName = keyof typeof STEPS;
-  const STEP_NAMES = Object.keys(STEPS) as StepName[];
-  const STATES = ["pending", "details", "status", "sending", "sent", "rejected", "expired", "uncertain", "failed", "unavailable", "owner", ...GAPS.map(gap => `gap-${gap}` as const), ...STEP_NAMES.map(step => `step-${step}` as const)] as const;
-  const gapOf = (state: string) => GAPS.find(gap => state === `gap-${gap}`);
-  const stepOf = (state: string) => STEP_NAMES.find(step => state === `step-${step}`);
-  type Frame = { width: 390 | 600 | 820 | 1000 | 1440; lang: "en" | "uk"; theme: "light" | "dark"; state: (typeof STATES)[number]; data?: "media" | "long" };
-  const LONG_FILE = `quarterly-${"revenue-".repeat(5)}export-final-v2.json`;
-  const LONG_CHAT = "Fixture reports for the regional and international operations office";
-  /* Names, captions and code tokens a Ukrainian frame may carry in Latin letters; any other Latin word is an English fallback. */
-  const LATIN_ALLOWED = /^(?:Telegram|Delegatus|HTML|SHA-256|JWT|API|handoff|codex)$/;
-  const POSTED = { id: "fixture-confirmation", digest: "a".repeat(64) };
-  const frameName = ({ width, lang, theme, state, data }: Frame) => `${width}-${lang}-${theme}-${state}${data ? `-${data}` : ""}`;
-  async function frames(list: Frame[]) {
-    fs.mkdirSync(output, { recursive: true });
-    const served = await serveEvidenceFixture(output, FIXTURE);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
-    const failures: string[] = [];
-    const readings: Array<Record<string, unknown>> = [];
-    try {
-      for (const frame of list) {
-        const { width, lang, theme, state, data } = frame;
-        const name = frameName(frame);
-        const words = fileConfirmationText[lang];
-        const phone = width === 390;
-        const viewport = { width, height: phone ? 844 : 900 };
-        const chat = data === "long" ? LONG_CHAT : "Fixture reports";
-        const step = stepOf(state);
-        const opened = ["pending", "details", "status", "sending", "sent", "rejected"].includes(state) ? "pending" : step ? `gap-${STEPS[step]}` : state;
-        const query = `case=file-confirmation&state=${opened}${step ? `&step=${step}` : ""}&lang=${lang}&id=fixture-confirmation${data ? `&data=${data}` : ""}${state === "sending" ? "&post=hold" : ""}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?${query}`, viewport, theme, lang, "reduce", phone);
-        try {
-          await page.locator("[data-file-confirmation-heading]").waitFor();
-          await page.evaluate(() => document.fonts.ready);
-          /* The decision's own words, from the stored view: the strongest reason leads. Ukrainian binds one-letter words to the next. */
-          const pendingHeading = typesetFileConfirmation(data === "media"
-            ? (lang === "uk" ? "Обидва зображення поза теками, з яких дозволено надсилати (handoff)" : "Both images are outside the folders files may be sent from (handoff)")
-            : (lang === "uk" ? "Схоже, у цьому файлі приватний ключ" : "This file looks like it holds a private key"), lang);
-          const gapHeadings = Object.fromEntries(GAPS.map(gap => [`gap-${gap}`, typesetFileConfirmation(words.missing[gap].title, lang)])) as Record<`gap-${(typeof GAPS)[number]}`, string>;
-          const heading = { pending: pendingHeading, details: pendingHeading, status: pendingHeading, sending: pendingHeading, sent: typesetFileConfirmation(words.sentTitle(chat), lang), rejected: typesetFileConfirmation(words.rejectedTitle(chat), lang), expired: words.expiredTitle, uncertain: words.uncertainTitle, failed: words.failedTitle, unavailable: words.unavailableTitle, owner: words.ownerTitle,
-            ...gapHeadings, ...Object.fromEntries(STEP_NAMES.map(name => [`step-${name}`, gapHeadings[`gap-${STEPS[name]}`]])) as Record<`step-${StepName}`, string> }[state];
-          const asking = ["pending", "details", "status", "sending"].includes(state);
-          if (step) {
-            /* The person presses the step, and what the bot answers is the fixture's; the page stays where it is and leads nowhere else. */
-            await page.click(`[data-telegram-step="${STEPS[step] === "telegram_session" ? "sign-in" : "link"}"]`);
-            const alert = { notLinked: words.notLinked, taken: translate(lang, "team.error.telegramTaken"), expired: translate(lang, "team.signIn.expired"), unavailable: translate(lang, "team.telegram.unavailable") } as Partial<Record<StepName, string>>;
-            if (step === "waiting") {
-              await page.locator('[data-telegram-step-stage="waiting"]').waitFor();
-              if (await page.locator("[data-telegram-step-open]").getAttribute("href") !== "https://t.me/fixture_bot?start=one-time") failures.push(`${name}: the Open Telegram link is missing`);
-            } else if (step !== "unavailable") {
-              await page.locator("[data-telegram-code]").waitFor();
-              if (step !== "code") { await page.fill("[data-telegram-code]", "123456"); await page.press("[data-telegram-code]", "Enter"); }
-            }
-            if (step === "confirmed") {
-              await page.locator('[data-telegram-step-stage="confirmed"]').waitFor();
-              if (!(await page.locator("[data-file-confirmation-card]").innerText()).includes(translate(lang, "team.signIn.signingInAs", { name: "Owner" }))) failures.push(`${name}: «Signing in as» is missing`);
-              if (await page.locator("[data-telegram-step-not-me]").count() !== 1) failures.push(`${name}: «Not me» is missing`);
-            } else if (alert[step]) {
-              await page.locator('[role="alert"]').waitFor();
-              if ((await page.locator('[role="alert"]').innerText()).trim() !== alert[step]) failures.push(`${name}: the alert reads «${await page.locator('[role="alert"]').innerText()}», expected «${alert[step]}»`);
-            }
-            if (await page.locator('a[href*="/sign-in"]').count() !== 0) failures.push(`${name}: a link leads to sign-in`);
-            if (await page.evaluate(() => location.pathname + location.search) !== `/?${query}`) failures.push(`${name}: the page navigated away`);
-          }
-          /* Before any press or scroll: the heading, and while the decision is open both answers and the real file, are whole on the first screen. */
-          const firstScreen = await page.evaluate((media) => {
-            const whole = (box: DOMRect | undefined) => box ? box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth : null;
-            /* A name in the intro, measured from its own text range. */
-            const inIntro = (token: string) => {
-              const intro = document.querySelector("[data-file-confirmation-intro]");
-              if (!intro) return undefined;
-              const walker = document.createTreeWalker(intro, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const at = walker.currentNode.textContent?.indexOf(token) ?? -1;
-                if (at < 0) continue;
-                const range = document.createRange();
-                range.setStart(walker.currentNode, at);
-                range.setEnd(walker.currentNode, at + token.length);
-                return range.getBoundingClientRect();
-              }
-              return undefined;
-            };
-            const real = inIntro(media ? "board-before.png" : "auth.json");
-            return {
-              secondImage: media ? whole(inIntro("board-after.png")) : null,
-              scrollTop: document.querySelector("main")!.scrollTop,
-              heading: whole(document.querySelector("[data-file-confirmation-heading]")?.getBoundingClientRect()),
-              headingText: document.querySelector("[data-file-confirmation-heading]")?.textContent ?? "",
-              refuse: whole(document.querySelector("[data-file-confirmation-refuse]")?.getBoundingClientRect()),
-              send: whole(document.querySelector("[data-file-confirmation-send]")?.getBoundingClientRect()),
-              realFile: whole(real),
-            };
-          }, data === "media");
-          if (firstScreen.scrollTop !== 0) failures.push(`${name}: opened scrolled`);
-          if (!firstScreen.heading) failures.push(`${name}: the heading is not whole on the first screen`);
-          if (opened === "pending") {
-            if (firstScreen.headingText !== pendingHeading) failures.push(`${name}: heading «${firstScreen.headingText}»`);
-            if (!firstScreen.refuse || !firstScreen.send) failures.push(`${name}: an answer is off the first screen (${JSON.stringify(firstScreen)})`);
-            if (!firstScreen.realFile) failures.push(`${name}: ${data === "media" ? "board-before.png" : "the real file"} is not whole on the first screen`);
-            if (data === "media" && !firstScreen.secondImage) failures.push(`${name}: board-after.png is not whole on the first screen`);
-            /* Both images share one reason: the heading says it for both, and no list repeats it. */
-            if (data === "media" && await page.locator("[data-file-confirmation-reasons]").count() !== 0) failures.push(`${name}: a reason the heading already says is listed again`);
-            if (await page.getByRole("button", { name: words.refuse, exact: true }).count() !== 1 || await page.getByRole("button", { name: words.approve, exact: true }).count() !== 1) failures.push(`${name}: the two answers are not «${words.refuse}» and «${words.approve}»`);
-          } else if (firstScreen.refuse !== null || firstScreen.send !== null) failures.push(`${name}: a closed request still offers a decision`);
-          if (state === "details") {
-            await page.click("[data-file-confirmation-details] button");
-            await page.locator("[data-mobile2-menu-body]").waitFor();
-            /* The whole fold in one frame: the window grows to the page instead of scrolling it. */
-            const height = await page.evaluate(() => document.querySelector("main")!.scrollHeight);
-            await page.setViewportSize({ width, height: Math.max(viewport.height, height) });
-            const details = await page.locator("[data-mobile2-menu-body]").innerText();
-            for (const value of data === "media" ? ["/sandbox/shots/board-after.png", "1".repeat(64), "/sandbox/handoff"] : ["/sandbox/.codex/auth.json", "b".repeat(64), "a".repeat(64), "-1000000000101", "/sandbox/handoff", "document_secret (private_key"]) {
-              if (!details.includes(value)) failures.push(`${name}: Details omit ${value}`);
-            }
-            const codes = await page.locator("[data-mobile2-menu-body] dl > div", { has: page.locator("dt", { hasText: words.codes }) }).locator("dd").innerText();
-            if (data === "media" && codes !== "document_outside_roots") failures.push(`${name}: detector codes «${codes}»`);
-            /* Each image's group and the fields they share open on a hairline, so no field reads as the image above. */
-            if (data === "media") {
-              const groups = await page.evaluate(() => [...document.querySelectorAll("[data-mobile2-menu-body] [data-file-confirmation-group]")].map((group) => ({
-                head: (group.querySelector("h2") ?? group.querySelector("dt"))?.textContent ?? "",
-                rule: parseFloat(getComputedStyle(group).borderTopWidth),
-              })));
-              const heads = groups.map((group) => group.head);
-              if (heads.join("|") !== `board-before.png|board-after.png|${words.chat}`) failures.push(`${name}: Details groups «${heads.join(" | ")}»`);
-              if (groups.slice(1).some((group) => group.rule < 1)) failures.push(`${name}: a Details group opens without a hairline: ${JSON.stringify(groups)}`);
-            }
-          }
-          if (state === "status") {
-            await page.click("[data-file-confirmation-status]");
-            await page.locator("[data-file-confirmation-popover]").waitFor();
-            const popover = await page.locator("[data-file-confirmation-popover]").innerText();
-            const until = await page.evaluate(() => new Intl.DateTimeFormat(document.documentElement.lang === "uk" || localStorage.getItem("llv_lang") === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date("2026-10-22T12:10:00.000Z")));
-            if (!popover.includes(words.status.pending) || !popover.includes(words.minutesLeft(10, until))) failures.push(`${name}: popover «${popover}»`);
-          }
-          if (state === "sending") {
-            await page.click("[data-file-confirmation-send]");
-            await page.locator("[data-file-confirmation-send][aria-busy=true]").waitFor();
-            if (await page.locator("[data-file-confirmation-send]").innerText() !== words.sending) failures.push(`${name}: the pressed answer does not say ${words.sending}`);
-            if (!await page.locator("[data-file-confirmation-refuse]").isDisabled() || !await page.locator("[data-file-confirmation-send]").isDisabled()) failures.push(`${name}: an answer stays pressable while the send is in flight`);
-          }
-          if (state === "sent" || state === "rejected") {
-            await page.click(state === "sent" ? "[data-file-confirmation-send]" : "[data-file-confirmation-refuse]");
-            await page.getByRole("status").filter({ hasText: heading }).waitFor();
-            const posts = await page.evaluate(() => (window as unknown as { fileConfirmationPosts(): unknown[] }).fileConfirmationPosts());
-            expect(posts).toEqual([{ ...POSTED, approve: state === "sent" }]);
-            expect(await page.evaluate(() => (window as unknown as { fileConfirmationSends(): number }).fileConfirmationSends())).toBe(state === "sent" ? 1 : 0);
-            expect(await page.locator("[data-file-confirmation-send], [data-file-confirmation-refuse]").count()).toBe(0);
-            /* The time of the press (the fixture's clock), in the browser's own zone. */
-            const at = await page.evaluate(() => new Intl.DateTimeFormat(localStorage.getItem("llv_lang") === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date(Date.now())));
-            const body = await page.locator("[data-file-confirmation-card]").innerText();
-            const expected = state === "sent"
-              ? words.sentBody(at, data === "media" ? (lang === "uk" ? "два зображення" : "two images") : words.linkSubject(".codex/auth.json", data === "long" ? LONG_FILE : "weekly-report.json"), lang === "uk" ? (data === "media" ? "два застереження" : "три застереження") : (data === "media" ? "two warnings" : "three warnings"))
-              : words.rejectedBody(at, data === "media" ? (lang === "uk" ? "два зображення" : "two images") : data === "long" ? LONG_FILE : "weekly-report.json");
-            if (!body.replace(/\s+/g, " ").includes(expected)) failures.push(`${name}: body lacks «${expected}»: ${body}`);
-            if (!body.includes(words.usedUp)) failures.push(`${name}: the used-up line is missing`);
-          }
-          if (!asking) {
-            const shown = await page.locator("[data-file-confirmation-heading]").innerText();
-            if (shown.trim() !== heading) failures.push(`${name}: heading «${shown}», expected «${heading}»`);
-          }
-          if (state === "owner") {
-            const href = await page.getByRole("link", { name: words.signIn, exact: true }).getAttribute("href");
-            if (href !== `/sign-in?next=${encodeURIComponent(`/?${query}`)}`) failures.push(`${name}: sign-in link ${href}`);
-          }
-          const gap = gapOf(state);
-          if (gap) {
-            /* The body says why, the one action is the step itself, and no link on the page leads to sign-in unless it is the owner's own. */
-            const body = await page.locator("[data-file-confirmation-card]").innerText();
-            const reason = typesetFileConfirmation(words.missing[gap].body, lang);
-            if (!body.includes(reason)) failures.push(`${name}: the reason «${reason}» is missing`);
-            const actions = await page.locator("[data-file-confirmation-card] a, [data-file-confirmation-card] button:not([data-file-confirmation-status])").evaluateAll(nodes => nodes.map(node => ({ tag: node.tagName, text: (node.textContent ?? "").trim(), href: node.getAttribute("href") })));
-            const expected = {
-              team: [{ tag: "A", text: "action", href: "/team" }], owner: [{ tag: "A", text: "action", href: `/sign-in?next=${encodeURIComponent(`/?${query}`)}` }], pairing: [],
-              telegram_link: [{ tag: "BUTTON", text: translate(lang, "team.telegram.link"), href: null }], telegram_account: [{ tag: "BUTTON", text: translate(lang, "team.telegram.link"), href: null }],
-              telegram_session: [{ tag: "BUTTON", text: translate(lang, "team.signIn.telegram"), href: null }],
-            }[gap].map(action => action.text === "action" ? { ...action, text: (words.missing as Record<string, { action?: string }>)[gap]!.action! } : action);
-            if (JSON.stringify(actions) !== JSON.stringify(expected)) failures.push(`${name}: actions ${JSON.stringify(actions)}, expected ${JSON.stringify(expected)}`);
-            if (await page.evaluate(() => location.pathname + location.search) !== `/?${query}`) failures.push(`${name}: the page navigated away`);
-          }
-          await page.waitForTimeout(150);
-          const reading = await page.evaluate(({ coarse, uk, strip }) => {
-            const within = (rect: DOMRect, box: DOMRect, slack = 1) => rect.left >= box.left - slack && rect.right <= box.right + slack && rect.top >= box.top - slack && rect.bottom <= box.bottom + slack;
-            const screen = new DOMRect(0, 0, innerWidth, innerHeight);
-            const main = document.querySelector("main")!;
-            const card = document.querySelector("[data-file-confirmation-card]")!;
-            const popover = document.querySelector("[data-file-confirmation-popover]");
-            const offscreen: string[] = [], clipped: string[] = [], covered: string[] = [], cut: string[] = [], small: string[] = [], latin: string[] = [], orphans: string[] = [], danglers: string[] = [];
-            const clippers: DOMRect[] = [];
-            for (let node = card.parentElement; node && node !== document.body; node = node.parentElement) {
-              const style = getComputedStyle(node);
-              if (style.overflowX !== "visible" || style.overflowY !== "visible") clippers.push(node.getBoundingClientRect());
-            }
-            const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-            while (walker.nextNode()) {
-              const node = walker.currentNode;
-              const text = node.textContent?.trim();
-              if (!text) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              for (const rect of range.getClientRects()) {
-                if (rect.width === 0 || rect.height === 0) continue;
-                if (!within(rect, screen)) offscreen.push(text);
-                else if (clippers.some((box) => !within(rect, box))) clipped.push(text);
-                /* The popover stands beside the words, never on them. */
-                if (popover && !popover.contains(node)) {
-                  for (const x of [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1]) {
-                    const hit = document.elementFromPoint(x, (rect.top + rect.bottom) / 2);
-                    if (hit && popover.contains(hit)) covered.push(text);
-                  }
-                }
-              }
-              /* Code tokens (paths, hashes, detector codes) stay as they are in every language. */
-              if (!node.parentElement?.closest("[data-file-confirmation-code]")) {
-                let words = text;
-                for (const value of strip) words = words.split(value).join(" ");
-                latin.push(...words.split(/[\s·,;:()?!«»"/…]+/).filter((word) => /^[A-Za-z][A-Za-z-]*$/.test(word)));
-              }
-            }
-            for (const node of card.querySelectorAll<HTMLElement>(".truncate")) if (node.scrollWidth > node.clientWidth + 1) cut.push(node.textContent?.trim() ?? "");
-            /* Every control is reachable: 44 px under a finger, 24 under a pointer. */
-            for (const control of card.querySelectorAll<HTMLElement>("button, a")) {
-              const box = control.getBoundingClientRect();
-              if (box.width === 0 || box.height === 0) continue;
-              if (Math.min(box.width, box.height) < (coarse ? 44 : 24)) small.push(`${(control.textContent || control.getAttribute("aria-label") || "").trim()} ${Math.round(box.width)}×${Math.round(box.height)}`);
-            }
-            /* A paragraph never ends on a lone short word, and a short name never breaks. */
-            for (const block of card.querySelectorAll<HTMLElement>("h1, p, li")) {
-              const words: Array<{ text: string; top: number }> = [];
-              const inner = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-              while (inner.nextNode()) {
-                const node = inner.currentNode;
-                for (const match of (node.textContent ?? "").matchAll(/\S+/g)) {
-                  const range = document.createRange();
-                  range.setStart(node, match.index!);
-                  range.setEnd(node, match.index! + match[0].length);
-                  const rect = range.getClientRects()[0];
-                  if (rect) words.push({ text: match[0], top: Math.round(rect.top) });
-                }
-              }
-              const lines = [...new Set(words.map((word) => word.top))];
-              if (lines.length < 2) continue;
-              /* Ukrainian typesetting: no line ends on a one-letter preposition or conjunction. */
-              if (uk) for (const top of lines.slice(0, -1)) {
-                const end = words.filter((word) => word.top === top).at(-1)!.text;
-                if (/^[звуіаоЗВУІАО]$/.test(end)) danglers.push(`«${end}» ends a line (${block.textContent?.trim().slice(0, 40)}…)`);
-              }
-              const last = words.filter((word) => word.top === lines.at(-1));
-              const tail = last.map((word) => word.text).join(" ");
-              if (last.length === 1 && tail.length < 10 || last.length === 2 && tail.length < 11) orphans.push(`${tail} (${block.textContent?.trim().slice(0, 40)}…)`);
-            }
-            for (const name of card.querySelectorAll(".whitespace-nowrap[data-file-confirmation-name]")) if (name.getClientRects().length > 1) orphans.push(`${name.textContent} broken across lines`);
-            /* Both answers read against their own fill: 4.5:1 or more. */
-            const channel = (value: number) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
-            const luminance = (css: string) => { const [r, g, b] = (css.match(/[\d.]+/g) ?? []).map(Number); return 0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!); };
-            const fill = (element: Element) => {
-              for (let node: Element | null = element; node; node = node.parentElement) {
-                const value = getComputedStyle(node).backgroundColor;
-                if (!/^rgba\(.*,\s*0\)$/.test(value) && value !== "transparent") return value;
-              }
-              return "rgb(255, 255, 255)";
-            };
-            const contrast: Record<string, number> = {};
-            for (const control of card.querySelectorAll<HTMLButtonElement>("[data-file-confirmation-send]:enabled, [data-file-confirmation-refuse]:enabled, a")) {
-              const [a, b] = [luminance(getComputedStyle(control).color), luminance(fill(control))].sort((x, y) => y - x);
-              contrast[(control.textContent ?? "").trim()] = Math.round(((a! + 0.05) / (b! + 0.05)) * 100) / 100;
-            }
-            const cardBox = card.getBoundingClientRect();
-            const popoverBox = popover?.getBoundingClientRect();
-            const dot = document.querySelector("[data-file-confirmation-status] > span")?.getBoundingClientRect();
-            const chevron = document.querySelector("[data-file-confirmation-details] button svg")?.getBoundingClientRect();
-            return {
-              offscreen, clipped, covered, cut, small, latin, orphans, danglers, contrast,
-              popover: popoverBox ? { inCard: popoverBox.top >= cardBox.top + 4 && popoverBox.bottom <= cardBox.bottom - 4 && popoverBox.left >= cardBox.left + 4 && popoverBox.right <= cardBox.right - 4, text: popover!.textContent } : null,
-              dotOffChevron: dot && chevron ? Math.round(((dot.left + dot.right) / 2 - (chevron.left + chevron.right) / 2) * 10) / 10 : null,
-              detailsRow: document.querySelector("[data-file-confirmation-details] button")?.textContent?.trim() ?? null,
-              detailsOpen: Boolean(document.querySelector("[data-mobile2-menu-body]")),
-              iso: (main.innerText.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/g) ?? []),
-              overflow: main.scrollWidth - main.clientWidth,
-              cardWidth: Math.round(cardBox.width),
-              background: getComputedStyle(main).backgroundColor,
-            };
-          }, { coarse: phone, uk: lang === "uk", strip: [chat, "Fixture reports", data === "long" ? LONG_FILE : "weekly-report.json", "Requested file", "Before", "After", "Owner", "Stranger"] });
-          if (reading.offscreen.length) failures.push(`${name}: outside the window: ${reading.offscreen.join(" | ")}`);
-          if (reading.clipped.length) failures.push(`${name}: clipped: ${reading.clipped.join(" | ")}`);
-          if (reading.covered.length) failures.push(`${name}: the popover covers: ${reading.covered.join(" | ")}`);
-          if (reading.cut.length) failures.push(`${name}: ellipsis: ${reading.cut.join(" | ")}`);
-          if (reading.small.length) failures.push(`${name}: small controls: ${reading.small.join(" | ")}`);
-          if (reading.orphans.length) failures.push(`${name}: ${reading.orphans.join(" | ")}`);
-          if (reading.danglers.length) failures.push(`${name}: ${reading.danglers.join(" | ")}`);
-          if (reading.overflow > 1) failures.push(`${name}: sideways overflow ${reading.overflow}`);
-          if (reading.iso.length) failures.push(`${name}: ISO timestamps on the page: ${reading.iso.join(", ")}`);
-          for (const [label, ratio] of Object.entries(reading.contrast)) if (ratio < 4.5) failures.push(`${name}: «${label}» reads at ${ratio}:1`);
-          const latin = lang === "uk" ? reading.latin.filter((word) => !LATIN_ALLOWED.test(word)) : [];
-          if (latin.length) failures.push(`${name}: Latin words in a Ukrainian frame: ${[...new Set(latin)].join(", ")}`);
-          if (state === "status" && !reading.popover) failures.push(`${name}: no popover`);
-          if (reading.popover && !reading.popover.inCard) failures.push(`${name}: the popover crosses or touches the card's edge`);
-          if (state !== "owner" && !gap && !step) {
-            if (reading.dotOffChevron === null || Math.abs(reading.dotOffChevron) > 1) failures.push(`${name}: the status dot's centre is ${reading.dotOffChevron} px off the Details chevron's`);
-            if (!reading.detailsRow || /\d/.test(reading.detailsRow)) failures.push(`${name}: the Details row reads «${reading.detailsRow}»`);
-          }
-          if ((state === "details") !== reading.detailsOpen) failures.push(`${name}: Details open: ${reading.detailsOpen}`);
-          if (reading.background === "rgba(0, 0, 0, 0)") failures.push(`${name}: transparent page`);
-          if (pageErrors.length) failures.push(`${name}: page errors: ${pageErrors.join(" | ")}`);
-          await page.screenshot({ path: path.join(output, `${name}.png`) });
-          if (state === "sending") {
-            await page.evaluate(() => (window as unknown as { releaseFileConfirmation(): void }).releaseFileConfirmation());
-            await page.getByRole("status").filter({ hasText: words.sentTitle(chat) }).waitFor();
-            expect(await page.evaluate(() => (window as unknown as { fileConfirmationPosts(): unknown[] }).fileConfirmationPosts())).toEqual([{ ...POSTED, approve: true }]);
-          }
-          readings.push({ frame: name, firstScreen, ...reading, latin: undefined });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); served.stop(); }
-    expect(failures).toEqual([]);
-    for (const reading of readings) recorded.set(reading.frame as string, reading);
-  }
-  const themed = (width: Frame["width"], lang: Frame["lang"]) => (["light", "dark"] as const).flatMap((theme) => STATES.map((state): Frame => ({ width, lang, theme, state })));
-  const CASES: Array<[title: string, list: Frame[]]> = [
-    ...([390, 1440] as const).flatMap((width) => (["en", "uk"] as const).map((lang): [string, Frame[]] => [`${width} px, ${lang}: every state in light and dark`, themed(width, lang)])),
-    /* One width between the phone and the desktop for every missing step and for each stage of the Telegram step. */
-    ["820 px: the missing steps and the Telegram step's stages in both languages and themes", (["en", "uk"] as const).flatMap(lang => (["light", "dark"] as const).flatMap(theme => STATES.filter(state => state.startsWith("gap-") || state.startsWith("step-")).map((state): Frame => ({ width: 820, lang, theme, state })))) ],
-    ["820 px pending in both languages; long names at 390 px", [
-      { width: 820, lang: "en", theme: "light", state: "pending" },
-      { width: 820, lang: "uk", theme: "light", state: "pending" },
-      { width: 390, lang: "uk", theme: "light", state: "pending", data: "long" },
-    ]],
-    /* Two images that share one reason: the intro names both, the heading says the reason for both, and Details
-       list its code once, under a hairline apart from each image. One width between each pair the prototype draws. */
-    ...([390, 600, 820, 1000, 1440] as const).map((width): [string, Frame[]] => [`two images at ${width} px: pending and Details in both languages and themes`, (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => (["pending", "details"] as const).map((state): Frame => ({ width, lang, theme, state, data: "media" }))))]),
-  ];
-  for (const [title, list] of CASES) browserTest(title, () => frames(list), 300_000);
-  /* The record covers every frame or is left as committed: a filtered or failed run writes nothing. */
-  afterAll(async () => {
-    const expected = CASES.flatMap(([, list]) => list.map(frameName));
-    if (!expected.every((name) => recorded.has(name))) return;
-    fs.mkdirSync("evidence/telegram-file-confirmation", { recursive: true });
-    const { createHash } = await import("node:crypto");
-    const sources = ["src/components/telegram/TelegramFileConfirmation.tsx", "src/lib/telegram/bot/fileConfirmationContract.ts", "src/components/conversation/conversationWindowEvidence.fixture.tsx", "src/components/conversation/conversationWindow.browser.test.tsx"].map(file => ({ path: file, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex") }));
-    fs.writeFileSync("evidence/telegram-file-confirmation/geometry.json", JSON.stringify({ sources, frames: expected.map((name) => recorded.get(name)) }, null, 2) + "\n");
-  });
-});
-
-/* docs/design/telegram-file-confirmation/prototype: three numbered variants of
-   the owner's file-send confirmation, redrawn on the product's components after
-   the visual audit ranked the page worst. The fixture lives beside the design
-   doc with a stylesheet of its own (the product's plus that directory as a
-   Tailwind source), which this block compiles and serves in place of
-   globals.css. Each frame is one variant, width, language, theme and state;
-   the opened states press the page's own controls. Frames and readings go to
-   .artifacts/telegram-file-confirmation-prototype/. Gated by
-   LLV_TELEGRAM_FILE_PROTOTYPE=1 beside the driver's own gate, so a plain driver
-   run skips it. */
-describe("telegram file confirmation prototype (docs/design/telegram-file-confirmation/prototype)", () => {
-  const prototypeTest = browserCase(process.env.LLV_CONVERSATION_BROWSER_TEST === "1" && process.env.LLV_TELEGRAM_FILE_PROTOTYPE === "1");
-  prototypeTest("three variants at 390, 820 and 1440, en and uk, light and dark, pending, details, status and sent", async () => {
-    const out = path.resolve(".artifacts/telegram-file-confirmation-prototype");
-    /* LLV_PROTO_FRAMES=variant-2-390-uk,sent renders only the frames whose
-       name contains one of the terms (a fix round's re-look). */
-    const only = (process.env.LLV_PROTO_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
-    const wanted = (name: string) => !only.length || only.some((term) => name.includes(term));
-    if (!only.length) fs.rmSync(out, { recursive: true, force: true });
-    fs.mkdirSync(out, { recursive: true });
-    const dir = "docs/design/telegram-file-confirmation/prototype";
-    const postcss = (await import("postcss")).default;
-    const tailwind = (await import("@tailwindcss/postcss")).default;
-    const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
-    const served = await serveEvidenceFixture(out, `${dir}/prototype.fixture.tsx`, {
-      "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
-    });
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown>[] = [];
-    const failures: string[] = [];
-    /* The card text that tells the variants apart, per language and state. */
-    const headings = new Map<string, Set<string>>();
-    /* Latin words a Ukrainian frame may carry: names, code tokens and units; everything else is a fallback to English. */
-    const LATIN_ALLOWED = /^(?:Telegram|Delegatus|Orbit|Reports|HTML|SHA-256|handoff|codex|json)$/;
-    const frames: Array<{ variant: 1 | 2 | 3; width: number; lang: "uk" | "en"; theme: "light" | "dark"; state: "pending" | "details" | "status" | "sent" }> = [];
-    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) for (const variant of [1, 2, 3] as const) {
-      for (const state of ["pending", "details", "status", "sent"] as const) frames.push({ variant, width, lang, theme, state });
-    }
-    for (const lang of ["uk", "en"] as const) for (const variant of [1, 2, 3] as const) frames.push({ variant, width: 820, lang, theme: "light", state: "pending" });
-    try {
-      for (const { variant, width, lang, theme, state } of frames) {
-        const name = `variant-${variant}-${width}-${lang}-${theme}-${state}`;
-        if (!wanted(name)) continue;
-        const phone = width === 390;
-        const viewport = { width, height: phone ? 844 : 900 };
-        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?variant=${variant}&lang=${lang}&theme=${theme}&state=${state === "sent" ? "sent" : "pending"}`, viewport, theme, lang, "reduce", phone);
-        try {
-          await page.waitForSelector("body[data-proto-ready]", { timeout: 180_000, state: "attached" });
-          await page.evaluate(() => document.fonts.ready);
-          /* Before any press or scroll: the decision and both of its answers are on the first screen. */
-          const firstScreen = await page.evaluate(() => {
-            const inside = (element: Element | null) => {
-              if (!element) return null;
-              const box = element.getBoundingClientRect();
-              return { top: Math.round(box.top), bottom: Math.round(box.bottom), whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth };
-            };
-            return {
-              scrollTop: document.querySelector("main")!.scrollTop,
-              heading: inside(document.querySelector("[data-proto-heading]")),
-              headingText: document.querySelector("[data-proto-heading]")?.textContent?.trim() ?? "",
-              send: inside(document.querySelector("[data-proto-send]")),
-              refuse: inside(document.querySelector("[data-proto-refuse]")),
-              caption: document.querySelector("[data-proto-caption]")?.textContent?.trim() ?? "",
-              /* The file that would really go (the requested name is a link to it), whole on the first screen. */
-              realFile: (() => {
-                for (const element of document.querySelectorAll("[data-proto-real-file]")) {
-                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-                  while (walker.nextNode()) {
-                    const at = walker.currentNode.textContent?.indexOf("auth.json") ?? -1;
-                    if (at < 0) continue;
-                    const range = document.createRange();
-                    range.setStart(walker.currentNode, at);
-                    range.setEnd(walker.currentNode, at + "auth.json".length);
-                    const box = range.getBoundingClientRect();
-                    return { top: Math.round(box.top), bottom: Math.round(box.bottom), whole: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth };
-                  }
-                }
-                return null;
-              })(),
-              cardText: (document.querySelector("[data-proto-card]") as HTMLElement | null)?.innerText ?? "",
-            };
-          });
-          if (firstScreen.scrollTop !== 0) failures.push(`${name}: opened scrolled`);
-          if (!firstScreen.heading?.whole) failures.push(`${name}: the heading is not on the first screen`);
-          if (state !== "sent") {
-            if (!firstScreen.send?.whole || !firstScreen.refuse?.whole) failures.push(`${name}: a decision button is off the first screen (${JSON.stringify([firstScreen.send, firstScreen.refuse])})`);
-          } else if (firstScreen.send || firstScreen.refuse) failures.push(`${name}: a used-up confirmation still offers a decision`);
-          if (!firstScreen.caption.includes(String(variant))) failures.push(`${name}: the caption does not number the variant`);
-          if (!firstScreen.realFile?.whole) failures.push(`${name}: the real file (auth.json) is not named on the first screen (${JSON.stringify(firstScreen.realFile)})`);
-          /* One fact, one sentence: no sentence of the card is said twice. */
-          const sentences = firstScreen.cardText.split(/(?<=[.?!:])\s+|\n+/).map((text) => text.trim().toLowerCase()).filter((text) => text.length > 12);
-          const repeated = sentences.filter((text, index) => sentences.indexOf(text) !== index);
-          const privateKey = (firstScreen.cardText.match(lang === "uk" ? /приватний ключ/gi : /private key/gi) ?? []).length;
-          if (repeated.length || privateKey > 1) failures.push(`${name}: a fact is said twice: ${repeated.join(" | ") || `private key ×${privateKey}`}`);
-          const key = `${lang}-${state === "sent" ? "sent" : "pending"}`;
-          if (!headings.has(key)) headings.set(key, new Set());
-          headings.get(key)!.add(firstScreen.cardText);
-          if (state === "details") {
-            await page.click("[data-proto-details] button", { timeout: 60_000 });
-            await page.waitForSelector("[data-mobile2-menu-body]", { timeout: 60_000 });
-            /* The whole fold in one frame: the window grows to the page instead of scrolling it. */
-            const height = await page.evaluate(() => document.querySelector("main")!.scrollHeight);
-            await page.setViewportSize({ width, height: Math.max(viewport.height, height) });
-          }
-          if (state === "status") {
-            await page.click("[data-proto-status]", { timeout: 60_000 });
-            await page.waitForSelector("[data-proto-popover]", { timeout: 60_000 });
-          }
-          await page.waitForTimeout(250);
-          const reading = await page.evaluate((coarse) => {
-            const within = (rect: DOMRect, box: DOMRect, slack = 1) => rect.left >= box.left - slack && rect.right <= box.right + slack && rect.top >= box.top - slack && rect.bottom <= box.bottom + slack;
-            const screen = new DOMRect(0, 0, innerWidth, innerHeight);
-            const clipped: string[] = [];
-            const offscreen: string[] = [];
-            const cut: string[] = [];
-            const small: string[] = [];
-            const covered: string[] = [];
-            const texts: string[] = [];
-            const popover = document.querySelector("[data-proto-popover]");
-            for (const element of document.querySelectorAll<HTMLElement>("[data-proto-card], [data-proto-caption]")) {
-              const clippers: DOMRect[] = [];
-              for (let node = element.parentElement; node && node !== document.body; node = node.parentElement) {
-                const style = getComputedStyle(node);
-                if (style.overflowX !== "visible" || style.overflowY !== "visible") clippers.push(node.getBoundingClientRect());
-              }
-              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const node = walker.currentNode;
-                const text = node.textContent?.trim();
-                if (!text) continue;
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                for (const rect of range.getClientRects()) {
-                  if (rect.width === 0 || rect.height === 0) continue;
-                  texts.push(text);
-                  if (!within(rect, screen)) offscreen.push(text);
-                  else if (clippers.some((box) => !within(rect, box))) clipped.push(text);
-                  /* The popover stands beside the words, never on them. */
-                  if (popover && !popover.contains(node)) {
-                    for (const x of [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1]) {
-                      const hit = document.elementFromPoint(x, (rect.top + rect.bottom) / 2);
-                      if (hit && popover.contains(hit)) covered.push(text);
-                    }
-                  }
-                }
-              }
-              /* No line ends in an ellipsis. */
-              for (const node of element.querySelectorAll<HTMLElement>(".truncate")) if (node.scrollWidth > node.clientWidth + 1) cut.push(node.textContent?.trim() ?? "");
-              /* Every control is reachable: 44 px under a finger, 24 under a pointer. */
-              for (const control of element.querySelectorAll<HTMLElement>("button")) {
-                const box = control.getBoundingClientRect();
-                if (box.width === 0 || box.height === 0) continue;
-                if (Math.min(box.width, box.height) < (coarse ? 44 : 24)) small.push(`${(control.textContent ?? control.getAttribute("aria-label") ?? "").trim()} ${Math.round(box.width)}×${Math.round(box.height)}`);
-              }
-            }
-            /* A paragraph never ends on a lone short word. */
-            const orphans: string[] = [];
-            for (const block of document.querySelectorAll<HTMLElement>("[data-proto-caption], [data-proto-card] :is(h1, p, li, dd)")) {
-              const words: Array<{ text: string; top: number }> = [];
-              const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-              while (walker.nextNode()) {
-                const node = walker.currentNode;
-                for (const match of (node.textContent ?? "").matchAll(/\S+/g)) {
-                  const range = document.createRange();
-                  range.setStart(node, match.index!);
-                  range.setEnd(node, match.index! + match[0].length);
-                  const rect = range.getClientRects()[0];
-                  if (rect) words.push({ text: match[0], top: Math.round(rect.top) });
-                }
-              }
-              const lines = [...new Set(words.map((word) => word.top))];
-              if (lines.length < 2) continue;
-              const last = words.filter((word) => word.top === lines.at(-1));
-              const tail = last.map((word) => word.text).join(" ");
-              if (last.length === 1 && tail.length < 10 || last.length === 2 && tail.length < 11) orphans.push(`${tail} (${block.textContent?.trim().slice(0, 40)}…)`);
-            }
-            /* A file name in a sentence stays on one line. */
-            for (const name of document.querySelectorAll("[data-proto-name]")) if (name.getClientRects().length > 1) orphans.push(`${name.textContent} broken across lines`);
-            /* Both decision labels read against their own fill: 4.5:1 or more. */
-            const channel = (value: number) => { const c = value / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
-            const luminance = (css: string) => { const [r, g, b] = (css.match(/[\d.]+/g) ?? []).map(Number); return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b); };
-            const fill = (element: Element) => {
-              for (let node: Element | null = element; node; node = node.parentElement) {
-                const value = getComputedStyle(node).backgroundColor;
-                if (!/^rgba\(.*,\s*0\)$/.test(value) && value !== "transparent") return value;
-              }
-              return "rgb(255, 255, 255)";
-            };
-            const contrast: Record<string, number> = {};
-            for (const control of document.querySelectorAll("[data-proto-send], [data-proto-refuse]")) {
-              const [a, b] = [luminance(getComputedStyle(control).color), luminance(fill(control))].sort((x, y) => y - x);
-              contrast[(control.textContent ?? "").trim()] = Math.round(((a + 0.05) / (b + 0.05)) * 100) / 100;
-            }
-            const main = document.querySelector("main")!;
-            const card = document.querySelector("[data-proto-card]")!.getBoundingClientRect();
-            const caption = document.querySelector("[data-proto-caption]")!.getBoundingClientRect();
-            const popoverBox = popover?.getBoundingClientRect();
-            return {
-              texts, offscreen, clipped, cut, small, covered, orphans, contrast,
-              gap: Math.round(card.top - caption.bottom),
-              popoverInCard: popoverBox ? popoverBox.top >= card.top + 4 && popoverBox.bottom <= card.bottom - 4 && popoverBox.left >= card.left + 4 && popoverBox.right <= card.right - 4 : null,
-              /* The status dot and the Details chevron share one centre line on the right. */
-              dotOffChevron: (() => {
-                const dot = document.querySelector("[data-proto-status] > span")?.getBoundingClientRect();
-                const chevron = document.querySelector("[data-proto-details] button svg")?.getBoundingClientRect();
-                return dot && chevron ? Math.round(((dot.left + dot.right) / 2 - (chevron.left + chevron.right) / 2) * 10) / 10 : null;
-              })(),
-              detailsRow: document.querySelector("[data-proto-details] button")?.textContent?.trim() ?? "",
-              overflow: main.scrollWidth - main.clientWidth,
-              cardWidth: Math.round(card.width),
-              viewport: { width: innerWidth, height: innerHeight },
-              popover: popoverBox ? { top: Math.round(popoverBox.top), bottom: Math.round(popoverBox.bottom), left: Math.round(popoverBox.left), right: Math.round(popoverBox.right), text: popover!.textContent } : null,
-              detailsOpen: Boolean(document.querySelector("[data-mobile2-menu-body]")),
-              background: getComputedStyle(main).backgroundColor,
-            };
-          }, phone);
-          if (reading.offscreen.length) failures.push(`${name}: outside the window: ${reading.offscreen.join(" | ")}`);
-          if (reading.clipped.length) failures.push(`${name}: clipped: ${reading.clipped.join(" | ")}`);
-          if (reading.cut.length) failures.push(`${name}: ellipsis: ${reading.cut.join(" | ")}`);
-          if (reading.small.length) failures.push(`${name}: small controls: ${reading.small.join(" | ")}`);
-          if (reading.covered.length) failures.push(`${name}: the popover covers: ${reading.covered.join(" | ")}`);
-          if (reading.overflow > 1) failures.push(`${name}: sideways overflow ${reading.overflow}`);
-          if (state === "status" && !reading.popover) failures.push(`${name}: no popover`);
-          if (reading.popoverInCard === false) failures.push(`${name}: the popover crosses or touches the card's edge (${JSON.stringify(reading.popover)})`);
-          if (reading.dotOffChevron === null || Math.abs(reading.dotOffChevron) > 1) failures.push(`${name}: the status dot's centre is ${reading.dotOffChevron} px off the Details chevron's`);
-          if (reading.gap > 16) failures.push(`${name}: ${reading.gap} px of empty band between the caption and the card`);
-          if (/\d/.test(reading.detailsRow)) failures.push(`${name}: the Details row carries a number: ${reading.detailsRow}`);
-          if (reading.orphans.length) failures.push(`${name}: a line ends on a lone word: ${reading.orphans.join(" | ")}`);
-          for (const [label, ratio] of Object.entries(reading.contrast)) if (ratio < 4.5) failures.push(`${name}: «${label}» reads at ${ratio}:1`);
-          if (state === "details" && !reading.detailsOpen) failures.push(`${name}: the fold did not open`);
-          if (state === "pending" && reading.detailsOpen) failures.push(`${name}: the fold opened by itself`);
-          if (reading.background === "rgba(0, 0, 0, 0)") failures.push(`${name}: transparent page`);
-          /* A Ukrainian frame says everything in Ukrainian: a Latin word outside the names and code tokens is a silent English fallback. */
-          const latin = lang === "uk"
-            ? reading.texts.flatMap((text) => text.split(/[\s·,;:()?!«»"]+/)).filter((word) => /^[A-Za-z][A-Za-z-]*$/.test(word) && !LATIN_ALLOWED.test(word))
-            : [];
-          if (latin.length) failures.push(`${name}: Latin words in a Ukrainian frame: ${[...new Set(latin)].join(", ")}`);
-          if (pageErrors.length) failures.push(`${name}: page errors: ${pageErrors.join(" | ")}`);
-          await page.screenshot({ path: path.join(out, `${name}.png`) });
-          readings.push({ frame: name, variant, width, lang, theme, state, firstScreen, ...reading, texts: undefined, pageErrors });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); served.stop(); }
-    for (const [key, texts] of headings) if (texts.size < 3 && !only.length) failures.push(`${key}: two variants read the same: ${[...texts].join(" | ")}`);
-    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ frames: readings, failures }, null, 2) + "\n");
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
-
 describe("message document links", () => {
   browserTest("evidence HTML opens a sandboxed report only after a message link is activated", async () => {
     const { NextRequest } = await import("next/server");
@@ -8293,4 +7689,453 @@ describe("dictation recovery status", () => {
       }
     } finally { await browser?.close(); sockets.close(); served.stop(); }
   });
+});
+
+describe("finished agent", () => {
+  /*
+   * A finished agent reads as an outcome, not a fault (operator, 2026-12-01).
+   * The recovery banner and its buttons are gone; on the desktop the header's
+   * age carries the state, «done · 16 min ago», or «stopped · …» for a host
+   * lost over an open turn, in the age's own quiet tone. The phone has no
+   * pane header: its bar's state line says it once, in the same quiet tone,
+   * and the composer under it is the ordinary one, with the ordinary send and
+   * placeholder and no restart. Both surfaces — the conversation pane and the
+   * seat's conversation — every language, theme and width, with one width
+   * between the named pair.
+   */
+  const NOW = new Date("2026-12-01T10:00:00.000Z");
+  browserTest("the pane says done quietly, keeps the composer, and shows no recovery banner", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "finished-agent");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const surface of ["pane", "orchestrator"] as const) for (const turn of ["settled", "open"] as const) for (const lang of ["en", "uk"] as const)
+        for (const theme of ["light", "dark"] as const) for (const width of [390, 900, 1440]) {
+          const tag = `${surface}-${turn}-${lang}-${theme}-${width}`;
+          const phone = width === 390;
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=finished-agent&lang=${lang}&turn=${turn}&surface=${surface}`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+          try {
+            const textarea = page.locator("textarea").first();
+            await textarea.waitFor();
+            expect(await textarea.isEditable()).toBe(true);
+            expect(await page.locator("[data-dead-host-banner]").count()).toBe(0);
+            /* Nothing on the screen wears the danger tone or raises an alert. */
+            const alarming = await page.evaluate(() => [...document.querySelectorAll(".text-danger, .bg-danger, .bg-danger-soft, .border-danger, [role=alert]")]
+              .filter((node) => (node as HTMLElement).offsetParent !== null).map((node) => (node as HTMLElement).outerHTML.slice(0, 120)));
+            expect(alarming).toEqual([]);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+            const ended = page.locator("[data-host-ended]");
+            const age = translate(lang, "time.agoMin", { n: 16 });
+            const statePhrase = turn === "settled" ? translate(lang, "mobile2.chat.stateDone", { age }) : translate(lang, "mobile2.chat.stateKilledAge", { age });
+            /* No restart anywhere, in either language: a message brings the agent back. */
+            const visible = await page.evaluate(() => document.body.innerText);
+            const labels = await page.evaluate(() => [...document.querySelectorAll("[aria-label], [title], [placeholder]")]
+              .map((node) => [node.getAttribute("aria-label"), node.getAttribute("title"), node.getAttribute("placeholder")].filter(Boolean).join(" ")).join("\n"));
+            for (const text of [visible, labels]) expect(text).not.toMatch(/respawn|restart|перезапуст|відновити розмову|хост зупинено|host stopped/i);
+            if (phone) {
+              expect(await ended.count()).toBe(0);
+              /* The bar says the state once, in the quiet tone the done state wears. */
+              const bar = page.locator("[data-mobile2-chat-state]");
+              expect(await bar.count()).toBe(1);
+              expect(await bar.innerText()).toBe(statePhrase);
+              expect(await bar.evaluate((node) => node.className.includes("text-secondary"))).toBe(true);
+              expect(visible.split(statePhrase).length - 1).toBe(1);
+              /* The composer is the ordinary one: Send in the slot, its own placeholder. */
+              expect(await page.locator("[data-mobile2-send]").getAttribute("data-mobile2-send")).toBe("send");
+              expect(await textarea.getAttribute("placeholder")).toBe(surface === "orchestrator"
+                ? translate(lang, "composer.placeholderOrchestrator", { project: "delegatus" })
+                : translate(lang, "composer.placeholderSend"));
+            } else {
+              if (surface === "orchestrator") {
+                /* The seat's dock has no pane header and no state line: transcript and composer. */
+                expect(await ended.count()).toBe(0);
+                expect(await textarea.getAttribute("placeholder")).toBe(translate(lang, "composer.placeholderOrchestrator", { project: "delegatus" }));
+                await page.screenshot({ path: path.join(out, `${tag}.png`) });
+                expect(pageErrors).toEqual([]);
+                continue;
+              }
+              expect(await ended.getAttribute("data-host-ended")).toBe(turn === "settled" ? "done" : "killed");
+              expect(await ended.innerText()).toBe(statePhrase);
+              expect(await ended.locator("button").count()).toBe(0);
+              /* Measured from the text range: whole, inside the window and its header, and readable. */
+              const reading = await ended.evaluate((node) => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const text = range.getBoundingClientRect();
+                const header = node.closest("header")!.getBoundingClientRect();
+                const parse = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+                const luminance = ([r, g, b]: number[]) => {
+                  const channel = (c: number) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+                  return 0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!);
+                };
+                let surface: Element | null = node;
+                let background = "rgba(0, 0, 0, 0)";
+                while (surface) {
+                  const fill = getComputedStyle(surface).backgroundColor;
+                  if (parse(fill)[3] !== 0 && fill !== "rgba(0, 0, 0, 0)" && fill !== "transparent") { background = fill; break; }
+                  surface = surface.parentElement;
+                }
+                const fg = luminance(parse(getComputedStyle(node).color));
+                const bg = luminance(parse(background));
+                return {
+                  text: { left: text.left, right: text.right, top: text.top, bottom: text.bottom },
+                  header: { left: header.left, right: header.right, top: header.top, bottom: header.bottom },
+                  clipped: (node as HTMLElement).scrollWidth > (node as HTMLElement).clientWidth + 0.5,
+                  color: getComputedStyle(node).color, background,
+                  contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+                  fontSize: getComputedStyle(node).fontSize,
+                  viewport: window.innerWidth,
+                };
+              });
+              readings[tag] = reading;
+              expect(reading.clipped).toBe(false);
+              expect(reading.text.left).toBeGreaterThanOrEqual(reading.header.left);
+              expect(reading.text.right).toBeLessThanOrEqual(Math.min(reading.header.right, reading.viewport));
+              expect(reading.text.top).toBeGreaterThanOrEqual(reading.header.top);
+              expect(reading.text.bottom).toBeLessThanOrEqual(reading.header.bottom);
+              expect(reading.contrast).toBeGreaterThanOrEqual(4.5);
+            }
+            await page.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  });
+});
+
+/*
+ * Pictures attached on the phone (operator report, 2026-12-01: three
+ * screenshots attached, and the composer showed only the draft, the model
+ * chip, the paperclip, the mic and Send). The production window in a
+ * viewport-tall column (`frame=bounded`), so the composer's box is measured and
+ * capped as it is on a phone: a several-line draft with one and then three
+ * staged pictures, and the message those three go out with. Frames and readings
+ * go to `$LLV_EVIDENCE_DIR/composer-attachments/<LLV_EVIDENCE_PHASE>`.
+ */
+describe("attached pictures on the phone", () => {
+  const VIEWPORTS = [
+    { name: "phone-320x568", width: 320, height: 568, touch: true },
+    { name: "phone-390x844", width: 390, height: 844, touch: true },
+    /* The strip a phone keyboard leaves above itself. */
+    { name: "phone-390x500", width: 390, height: 500, touch: true },
+    { name: "between-600x900", width: 600, height: 900, touch: true },
+    { name: "desktop-1280x900", width: 1280, height: 900, touch: false },
+  ] as const;
+  const DRAFT = {
+    uk: "Подивись на ці три скріншоти з телефона.\nНа першому — композер без мініатюр.\nНа другому — надіслане повідомлення.\nНа третьому — як воно виглядає на комп'ютері.\nЩо з цим можна зробити?",
+    en: "Look at these three screenshots from the phone.\nThe first is the composer without thumbnails.\nThe second is the sent message.\nThe third is how it looks on the computer.\nWhat can be done about it?",
+  } as const;
+
+  /** A phone-screenshot-shaped PNG (portrait, 9:19.5): a bar, rows of text-like strokes, one accent block. */
+  function screenshotPng(hue: number): Buffer {
+    const chunk = (type: string, data: Buffer) => {
+      const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length);
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(Bun.hash.crc32(body) >>> 0);
+      return Buffer.concat([length, body, crc]);
+    };
+    const width = 360, height = 780;
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+    const accent = [[214, 72, 64], [44, 132, 92], [52, 98, 196]][hue % 3]!;
+    const rows = Buffer.alloc((width * 3 + 1) * height);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const offset = y * (width * 3 + 1) + 1 + x * 3;
+      const line = Math.floor((y - 90) / 26);
+      const stroke = y >= 90 && y < 560 && (y - 90) % 26 < 12 && x >= 24 && x < 24 + 300 - ((line * 67) % 140);
+      const block = y >= 600 && y < 720 && x >= 24 && x < 336;
+      const [r, g, b] = y < 64 ? accent : block ? accent.map((c) => Math.round(c * 0.35 + 255 * 0.65)) : stroke ? [70, 74, 82] : [246, 247, 249];
+      rows[offset] = r!; rows[offset + 1] = g!; rows[offset + 2] = b!;
+    }
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0)),
+    ]);
+  }
+  const SHOTS = [0, 1, 2].map(screenshotPng);
+
+  interface ComposerReading {
+    tiles: { width: number; height: number; visibleHeight: number; visibleWidth: number; removeHit: boolean; removeTarget: { width: number; height: number; corners: number; whollyAcross: boolean; misses: string[] } | null }[];
+    tray: { clientWidth: number; scrollWidth: number; overflowX: string } | null;
+    fieldVisibleHeight: number;
+    /** How much of the field an ancestor's edge cuts away, and how far its
+        text window is from a whole number of lines: either cuts a line. */
+    fieldCut: number;
+    fieldLineRemainder: number;
+    /** The part of a scrolled draft's line that shows above its first whole
+        line, in the field's top padding: a cut line at the field's top edge. */
+    fieldTopSliver: number;
+    fieldScroll: { top: number; height: number; client: number; lineHeight: number; padTop: number; clipTop: number };
+    sendHit: boolean;
+    trayAboveField: boolean;
+    overflowX: number;
+    touch: boolean;
+    /** The desktop's remove shows on hover: whether the first one can then be clicked. */
+    hoverRemoveHit?: boolean;
+  }
+  interface SentReading {
+    images: { width: number; height: number; right: number }[];
+    /** The bound the operator's picture is drawn to: half the phone's screen up to 420 px, 360 px on the desktop. */
+    bound: number;
+    /** The right edge of the operator's bubble, which their pictures line up with. */
+    bubbleRight: number | null;
+    lightbox: boolean;
+    overflowX: number;
+  }
+
+  const readComposer = (page: import("playwright-core").Page, mobile: boolean, touch: boolean) => page.evaluate(([phone, coarse]): ComposerReading => {
+    /* What of an element is on screen: its box, cut by every ancestor that clips and by the window. */
+    const visible = (element: Element) => {
+      const own = element.getBoundingClientRect();
+      let box = { left: own.left, top: own.top, right: own.right, bottom: own.bottom };
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const clip = parent.getBoundingClientRect();
+        box = { left: Math.max(box.left, clip.left), top: Math.max(box.top, clip.top), right: Math.min(box.right, clip.right), bottom: Math.min(box.bottom, clip.bottom) };
+      }
+      box = { left: Math.max(box.left, 0), top: Math.max(box.top, 0), right: Math.min(box.right, innerWidth), bottom: Math.min(box.bottom, innerHeight) };
+      return { width: Math.max(0, box.right - box.left), height: Math.max(0, box.bottom - box.top), box };
+    };
+    const hit = (element: Element | null) => {
+      if (!element) return false;
+      const { box, width, height } = visible(element);
+      if (width < 1 || height < 1) return false;
+      const target = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+      return Boolean(target && (target === element || element.contains(target)));
+    };
+    const tray = document.querySelector<HTMLElement>('[data-testid="attachment-tray"]');
+    const field = document.querySelector("textarea")!;
+    const send = phone ? document.querySelector("[data-mobile2-send]") : document.querySelector('button[type="submit"]');
+    /* The remove's whole target, its button grown by the `::before` it draws,
+       probed 1 px inside each corner: four corners that reach the button are
+       a target the strip clips nowhere and no neighbour covers. */
+    const target = (button: HTMLElement | null) => {
+      if (!button) return null;
+      const rect = button.getBoundingClientRect();
+      /* Its insets count from the button's padding box, inside its border. */
+      const before = getComputedStyle(button, "::before");
+      const own = getComputedStyle(button);
+      const px = (value: string) => (value.endsWith("px") ? parseFloat(value) : 0);
+      const box = {
+        left: rect.left + px(own.borderLeftWidth) + px(before.left),
+        top: rect.top + px(own.borderTopWidth) + px(before.top),
+        right: rect.right - px(own.borderRightWidth) - px(before.right),
+        bottom: rect.bottom - px(own.borderBottomWidth) - px(before.bottom),
+      };
+      /* What answers at each corner the button does not: the reason a probe fails. */
+      const misses: string[] = [];
+      const corners = [[box.left + 1, box.top + 1], [box.right - 1, box.top + 1], [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]]
+        .filter(([x, y]) => {
+          const found = document.elementFromPoint(x!, y!);
+          const reached = Boolean(found && (found === button || button.contains(found)));
+          if (!reached) misses.push(`${Math.round(x! - rect.left)},${Math.round(y! - rect.top)}:${found ? `${found.tagName.toLowerCase()}${found.getAttribute("data-testid") ? `[${found.getAttribute("data-testid")}]` : ""}` : "none"}`);
+          return reached;
+        }).length;
+      /* A target the strip has scrolled partly out of view sideways is judged once scrolled to. */
+      const strip = button.closest('[data-testid="attachment-tray"]')?.getBoundingClientRect();
+      const whollyAcross = !strip || (box.left >= strip.left - 0.5 && box.right <= strip.right + 0.5);
+      return { width: box.right - box.left, height: box.bottom - box.top, corners, whollyAcross, misses };
+    };
+    const tiles = [...document.querySelectorAll('[data-testid="attachment-tile"]')].map((tile) => {
+      const rect = tile.getBoundingClientRect();
+      const seen = visible(tile);
+      const button = tile.querySelector<HTMLElement>("button");
+      return { width: rect.width, height: rect.height, visibleHeight: seen.height, visibleWidth: seen.width, removeHit: hit(button), removeTarget: coarse ? target(button) : null };
+    });
+    const fieldStyle = getComputedStyle(field);
+    const lineHeight = parseFloat(fieldStyle.lineHeight);
+    const textWindow = field.clientHeight - parseFloat(fieldStyle.paddingTop) - parseFloat(fieldStyle.paddingBottom);
+    const lines = textWindow / lineHeight;
+    const padTop = parseFloat(fieldStyle.paddingTop);
+    const clipTop = Number(/^inset\(([\d.]+)px/.exec(fieldStyle.clipPath)?.[1] ?? 0);
+    const straddle = field.scrollTop > padTop + 0.5 && lineHeight > 0 ? (field.scrollTop - padTop) % lineHeight : 0;
+    const fieldTopSliver = straddle > 0.5 && lineHeight - straddle > 0.5 ? Math.max(0, lineHeight - straddle - clipTop) : 0;
+    return {
+      tiles,
+      tray: tray ? { clientWidth: tray.clientWidth, scrollWidth: tray.scrollWidth, overflowX: getComputedStyle(tray).overflowX } : null,
+      fieldVisibleHeight: visible(field).height,
+      fieldCut: Math.max(0, field.getBoundingClientRect().height - visible(field).height),
+      /* Only a field that scrolls can cut a line inside it. */
+      fieldLineRemainder: field.scrollHeight > field.clientHeight + 0.5 && lineHeight > 0 ? Math.abs(lines - Math.round(lines)) * lineHeight : 0,
+      fieldTopSliver,
+      fieldScroll: { top: field.scrollTop, height: field.scrollHeight, client: field.clientHeight, lineHeight, padTop, clipTop },
+      sendHit: hit(send),
+      trayAboveField: tray ? tray.getBoundingClientRect().bottom <= field.getBoundingClientRect().top + 0.5 : false,
+      overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+      touch: coarse,
+    };
+  }, [mobile, touch] as const);
+  const hoverRemove = async (page: import("playwright-core").Page) => {
+    await page.hover('[data-testid="attachment-tile"]');
+    return page.evaluate(() => {
+      const button = document.querySelector('[data-testid="attachment-tile"] button')!;
+      const box = button.getBoundingClientRect();
+      const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return box.width > 0 && Boolean(target && (target === button || button.contains(target)));
+    });
+  };
+
+  browserTest("staged pictures stay visible and removable; sent ones are readable and open full size", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "composer-attachments", process.env.LLV_EVIDENCE_PHASE ?? "current");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, ComposerReading | SentReading> = {};
+    try {
+      for (const engine of ["codex", "claude"] as const) for (const viewport of VIEWPORTS) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) {
+        const mobile = viewport.width < 640 || viewport.height < 600;
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=lifecycle&frame=bounded&lang=${lang}`,
+          { width: viewport.width, height: viewport.height }, theme, lang, "no-preference", viewport.touch);
+        /* The conversation's own copy of each picture, served as the inbox route would. */
+        await context.route("**/api/inbox*", (route) => {
+          const name = new URL(route.request().url()).searchParams.get("name") ?? "";
+          const index = /-(\d)\.png$/.exec(name)?.[1];
+          return route.fulfill({ status: 200, contentType: "image/png", body: SHOTS[index ? Number(index) - 1 : 0] });
+        });
+        const tag = `${engine}-${viewport.name}-${theme}-${lang}`;
+        try {
+          await page.waitForSelector("textarea");
+          await page.evaluate(([scenario, image]) => {
+            const host = (window as unknown as { llvHost: { reset(): void; scenario(id: string): void; inlineImage(base64: string): void } }).llvHost;
+            host.reset();
+            host.scenario(scenario);
+            host.inlineImage(image);
+          }, [engine === "claude" ? "claude-canonical" : "success", SHOTS[1]!.toString("base64")] as const);
+          await page.fill("textarea", DRAFT[lang]);
+          /* The same draft with nothing staged: the height the field keeps once pictures are. */
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-0`] = await readComposer(page, mobile, viewport.touch);
+          const stage = async (files: number[]) => {
+            await page.setInputFiles('input[type="file"]', files.map((index) => ({
+              name: `screenshot-${index + 1}.png`, mimeType: "image/png", buffer: SHOTS[index % 3]!,
+            })));
+          };
+          await stage([0]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 1);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-1`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-1.png`) });
+          await stage([1, 2]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 3);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-3`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-3.png`) });
+          if (!viewport.touch) {
+            (readings[`${tag}-composer-3`] as ComposerReading).hoverRemoveHit = await hoverRemove(page);
+            await page.mouse.move(0, 0);
+          }
+          /* Six: more than a phone row holds, so the strip scrolls sideways. Then the three extra are removed again. */
+          await stage([3, 4, 5]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 6);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-6`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-6.png`) });
+          for (const n of [6, 5, 4]) {
+            await page.evaluate((label) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(), translate(lang, "img.removeAria", { n }));
+          }
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"]').length === 3);
+
+          await page.click('button[type="submit"]');
+          await page.evaluate(() => (window as unknown as { llvHost: { settle(status: string): void } }).llvHost.settle("delivered"));
+          await page.evaluate(() => (window as unknown as { llvHost: { echo(): void } }).llvHost.echo());
+          const pictures = '[data-log-feed-scroller] img[src^="/api/inbox"], [data-log-feed-scroller] img[src^="data:image"]';
+          await page.waitForFunction((selector) => [...document.querySelectorAll<HTMLImageElement>(selector)].filter((img) => img.complete && img.naturalWidth > 0).length === 3, pictures, { timeout: 10_000 });
+          await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]"); if (feed) feed.scrollTop = feed.scrollHeight; });
+          await page.waitForTimeout(200);
+          const sent = await page.evaluate(([selector, phone]) => {
+            const bubbles = [...document.querySelectorAll("[data-user-bubble]")];
+            return {
+              images: [...document.querySelectorAll(selector)].map((img) => {
+                const rect = img.getBoundingClientRect();
+                return { width: rect.width, height: rect.height, right: rect.right };
+              }),
+              bound: phone ? Math.min(innerHeight * 0.5, 420) : 360,
+              bubbleRight: bubbles.length ? bubbles.at(-1)!.getBoundingClientRect().right : null,
+              overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+            };
+          }, [pictures, mobile] as const);
+          await page.screenshot({ path: path.join(out, `${tag}-sent-3-end.png`) });
+          /* The message from its first line: the bubble at the top of the feed, its pictures under it. */
+          /* Wheeled there, as a person would: the feed follows its newest row until it is scrolled away from it. */
+          const feedBox = (await page.locator("[data-log-feed-scroller]").boundingBox())!;
+          await page.mouse.move(feedBox.x + feedBox.width / 2, feedBox.y + feedBox.height / 2);
+          for (let step = 0; step < 20; step += 1) {
+            const offset = await page.evaluate(() => {
+              const feed = document.querySelector("[data-log-feed-scroller]")!;
+              const bubbles = document.querySelectorAll("[data-user-bubble]");
+              const bubble = bubbles[bubbles.length - 1];
+              return bubble ? bubble.getBoundingClientRect().top - feed.getBoundingClientRect().top - 8 : 0;
+            });
+            if (Math.abs(offset) < 2) break;
+            await page.mouse.wheel(0, Math.max(-400, Math.min(400, offset)));
+            await page.waitForTimeout(120);
+          }
+          await page.waitForTimeout(200);
+          await page.screenshot({ path: path.join(out, `${tag}-sent-3.png`) });
+          await page.locator(pictures).first().click();
+          const lightbox = await page.locator('[role="dialog"][aria-modal="true"] img').first()
+            .waitFor({ state: "visible", timeout: 3_000 }).then(() => true, () => false);
+          if (lightbox) await page.screenshot({ path: path.join(out, `${tag}-sent-open.png`) });
+          readings[`${tag}-sent-3`] = { ...sent, lightbox };
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); served.stop(); sockets.close(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+
+    /* Judged after every frame is written, so a failing revision still leaves its frames. */
+    const failures: string[] = [];
+    for (const [key, reading] of Object.entries(readings)) {
+      if ("tiles" in reading) {
+        const staged = key.endsWith("composer-6") ? 6 : key.endsWith("composer-3") ? 3 : key.endsWith("composer-0") ? 0 : 1;
+        /* The draft keeps the room it had without pictures, and no line of it is cut. */
+        const alone = readings[key.replace(/composer-\d$/, "composer-0")] as ComposerReading | undefined;
+        if (staged && alone && /phone-/.test(key) && reading.fieldVisibleHeight < alone.fieldVisibleHeight - 0.5) failures.push(`${key}: field ${reading.fieldVisibleHeight}px, ${alone.fieldVisibleHeight}px without pictures`);
+        if (/phone-/.test(key) && reading.fieldCut > 0.5) failures.push(`${key}: ${reading.fieldCut}px of the field cut by its box`);
+        if (/phone-/.test(key) && reading.fieldLineRemainder > 1) failures.push(`${key}: the field's window cuts a line by ${reading.fieldLineRemainder}px`);
+        if (/phone-/.test(key) && reading.fieldTopSliver > 0.5) failures.push(`${key}: ${reading.fieldTopSliver}px of a cut line above the field's first whole line`);
+        if (reading.tiles.length !== staged) failures.push(`${key}: ${reading.tiles.length} tiles`);
+        /* A touch tile is a 48 px thumbnail with a remove that is always
+           there; the desktop's 40 px tile shows its remove under the pointer. */
+        const floor = reading.touch ? 44 : 40;
+        reading.tiles.forEach((tile, index) => {
+          /* A thumbnail keeps its size and is whole top to bottom; sideways the strip scrolls. */
+          if (tile.width < floor || tile.height < floor) failures.push(`${key}: tile ${index + 1} squeezed to ${tile.width}x${tile.height}`);
+          if (tile.visibleHeight < tile.height - 0.5) failures.push(`${key}: tile ${index + 1} shows ${tile.visibleHeight}px of ${tile.height}px`);
+          if (reading.touch && tile.visibleWidth >= tile.width - 0.5 && !tile.removeHit) failures.push(`${key}: tile ${index + 1} remove is covered`);
+          /* A whole tile's remove is a 44 px target reachable at every corner. */
+          if (tile.removeTarget?.whollyAcross) {
+            if (tile.removeTarget.width < 44 - 0.5 || tile.removeTarget.height < 44 - 0.5) failures.push(`${key}: tile ${index + 1} remove target ${tile.removeTarget.width}x${tile.removeTarget.height}`);
+            if (tile.removeTarget.corners < 4) failures.push(`${key}: tile ${index + 1} remove target reached at ${tile.removeTarget.corners} of 4 corners (${tile.removeTarget.misses.join(" ")})`);
+          }
+        });
+        if (reading.hoverRemoveHit === false) failures.push(`${key}: remove under the pointer is covered`);
+        if (reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5 && !/auto|scroll/.test(reading.tray.overflowX)) failures.push(`${key}: strip squeezes instead of scrolling`);
+        /* Six tiles are wider than a phone: the strip has to be scrolling there, its tiles at full size. */
+        if (staged === 6 && /phone-(320|390)/.test(key) && !(reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5)) failures.push(`${key}: six tiles do not scroll`);
+        if (reading.fieldVisibleHeight < 30) failures.push(`${key}: field ${reading.fieldVisibleHeight}px`);
+        if (!reading.sendHit) failures.push(`${key}: Send not reachable`);
+        if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
+      } else {
+        if (reading.images.length !== 3) failures.push(`${key}: ${reading.images.length} sent pictures`);
+        for (const [index, image] of reading.images.entries()) {
+          /* Each screenshot is taller than the bound, so a readable picture reaches it. */
+          if (image.height < reading.bound - 1) failures.push(`${key}: picture ${index + 1} drawn ${Math.round(image.width)}x${Math.round(image.height)} under its ${Math.round(reading.bound)} px bound`);
+          /* On the operator's side: its right edge is their bubble's. */
+          if (reading.bubbleRight !== null && Math.abs(image.right - reading.bubbleRight) > 1) failures.push(`${key}: picture ${index + 1} ends at ${Math.round(image.right)}, the bubble at ${Math.round(reading.bubbleRight)}`);
+        }
+        if (!reading.lightbox) failures.push(`${key}: tapping a picture opens nothing`);
+        if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
+      }
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
 });

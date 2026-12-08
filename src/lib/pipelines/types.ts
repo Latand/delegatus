@@ -530,6 +530,8 @@ export type PipelineStageAttempt = {
     failedAccounts?: string[];
     capacityProbes?: number;
     retryCancelled?: boolean;
+    /** Current custody obstacle for the parked refusal's exact host. */
+    hostRetirementBlockedBy?: string;
     /** A parked quota cut owes a fresh retry-stage after resumeAt. An operator
         control change or a different park cancels this obligation. */
     stageRetry?: { controlGeneration: string | null; detail: string; fallback?: boolean };
@@ -782,6 +784,8 @@ export type PipelineStageAttempt = {
     commitCustody?: { branch: string; tree: string; paths: string[] };
     committedSha?: string;
     republishQueued?: true;
+    /** An environmental refusal grants a retry of the accepted tree only. */
+    preserveTree?: true;
     reviewRequired?: boolean;
     /** The park the refusal would have caused (its cause and action on the
         first line). Every park after the repair starts with that line. */
@@ -794,6 +798,9 @@ export type PipelineStageAttempt = {
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
   publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  /** One privacy-only metadata rewrite may replace the unpublished tip while
+      retaining its verified published ancestor and a fresh commit receipt. */
+  publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };
   /** Spawn calls this attempt has made across its activations, immediate
       handshake retries included (#1678). Each consumed one client attempt id,
       so the next retry index starts here. Persisted before the call is made:
@@ -1024,6 +1031,8 @@ export type PipelineUnconfirmedHost = {
   conversationId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  launchId?: string | null;
+  parkedRefusal?: true;
   operationId: string | null;
   detail: string;
   at: string;
@@ -1084,7 +1093,7 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
-    cause: "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
+    cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
 

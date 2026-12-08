@@ -219,9 +219,8 @@ export type ScannedProcess = {
   /** Identities of the files it has mapped. */
   mapped?: string[];
   /** Set for a process of this user whose `/proc` links refuse inspection, to
-   * the kernel's name for it. Only its command line is known: `paths` and
-   * `references` come from that alone, it has no `cwd` (so `paths[0]` is no
-   * working directory), and what it works in or holds open cannot be seen. */
+   * the kernel's name for it. Known paths are retained. When even its
+   * namespace is unreadable only its command line is known. */
   uninspectable?: string;
 };
 
@@ -244,7 +243,7 @@ export const UNINSPECTABLE_DAEMONS: ReadonlySet<string> = new Set([
 function uninspectableProcess(base: string, pid: number): ScannedProcess | null {
   const read = (file: string) => { try { return fs.readFileSync(path.join(base, file), "utf8"); } catch { return ""; } };
   try { if (fs.statSync(base).uid !== process.getuid?.()) return null; }
-  catch { return null; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; }
   // The state letter follows the parenthesised name, which may itself hold parentheses.
   const stat = read("stat");
   if (/^[ZXx]/.test(stat.slice(stat.lastIndexOf(")") + 1).trimStart())) return null;
@@ -257,10 +256,11 @@ export function processPathWithinLimits(file: string): boolean {
   return Buffer.byteLength(file) < 4096 && file.split(path.sep).every(name => Buffer.byteLength(name) <= 255);
 }
 
-function readLink(file: string): string | null {
+function readLink(file: string, failed?: (error: unknown) => void): string | null {
   try {
     return fs.readlinkSync(file);
-  } catch {
+  } catch (error) {
+    failed?.(error);
     return null;
   }
 }
@@ -289,23 +289,30 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
     try { namespace = fs.readlinkSync(path.join(base, "ns", "mnt")); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      const refused = code === "EACCES" || code === "EPERM" ? uninspectableProcess(base, Number(name)) : null;
+      const refused = code === "ENOENT" || code === "ESRCH" ? null : uninspectableProcess(base, Number(name));
       if (refused) processes.push(refused);
       continue;
     }
     const paths = new Set<string>();
-    const cwd = readLink(path.join(base, "cwd"));
+    let incomplete = false;
+    const link = (relative: string) => readLink(path.join(base, relative), error => {
+      // An fd can close between readdir and readlink. A refused link may
+      // still be the process's only reference to a candidate.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH") incomplete = true;
+    });
+    const cwd = link("cwd");
     if (cwd) paths.add(cwd);
     try {
       for (const fd of fs.readdirSync(path.join(base, "fd"))) {
-        const target = readLink(path.join(base, "fd", fd));
+        const target = link(path.join("fd", fd));
         if (target?.startsWith("/")) paths.add(target);
       }
     } catch {
-      /* Exited mid-scan, or not ours. */
+      incomplete = true;
     }
-    for (const link of ["exe", "root"]) {
-      const target = readLink(path.join(base, link));
+    for (const name of ["exe", "root"]) {
+      const target = link(name);
       if (target?.startsWith("/") && target !== "/") paths.add(target);
     }
     const references: string[] = [];
@@ -324,7 +331,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         const identity = mappedFileIdentity(line);
         if (identity) mapped.add(identity);
       }
-    } catch { /* A process can exit during inspection. */ }
+    } catch { incomplete = true; }
     let stamped = false;
     try {
       for (const pair of fs.readFileSync(path.join(base, "environ"), "utf8").split("\0")) {
@@ -336,9 +343,11 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         else if ((IN_USE_ENV as readonly string[]).includes(key) && pair.length > equals + 1) paths.add(pair.slice(equals + 1));
       }
     } catch {
-      /* Exited mid-scan, or not ours. */
+      incomplete = true;
     }
-    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), paths: [...paths], references, procDirectory: base, mapped: [...mapped] });
+    const refused = incomplete ? uninspectableProcess(base, Number(name)) : null;
+    processes.push({ pid: Number(name), namespace, stamped, ...(cwd ? { cwd } : {}), paths: [...paths], references, procDirectory: base,
+      mapped: [...mapped], ...(refused && { uninspectable: refused.uninspectable }) });
   }
   return { ownNamespace: readLink(path.join(procRoot, "self", "ns", "mnt")), processes };
   });
@@ -1752,6 +1761,18 @@ const JOURNAL_FILE = () => statePath("temp-sweep-journal.ndjson");
 function readTempSweepReport(): TempSweepReport | null {
   try { return JSON.parse(fs.readFileSync(REPORT_FILE(), "utf8")) as TempSweepReport; }
   catch { return null; }
+}
+
+/** The minute attempt worker writes its own counters and time, independently
+ * of the stray sweep. Older reports may predate these counters. */
+export function attemptTempSweepStatus(): { at: string; removed: number; held: number; deferred: number } | null {
+  try {
+    const { at, stageScratch } = JSON.parse(fs.readFileSync(statePath("attempt-temp-report.json"), "utf8"));
+    if (typeof at === "string" && Number.isFinite(Date.parse(at)) && stageScratch
+      && [stageScratch.removed, stageScratch.held, stageScratch.deferred].every(count => Number.isSafeInteger(count) && count >= 0))
+      return { at, removed: stageScratch.removed, held: stageScratch.held, deferred: stageScratch.deferred };
+  } catch { /* A missing or unreadable report has no counts for the wake. */ }
+  return null;
 }
 
 /** Operator summary for the existing resources surface. Held directories

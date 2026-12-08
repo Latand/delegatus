@@ -308,7 +308,9 @@ export type Item = (
   | Tmsg
   | { kind: "tnote"; text: string }
   | { kind: "think"; text: string; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
-  | ({ kind: "image" } & ImageSource)
+  /* `own`: a picture in the operator's own message rather than one an agent
+     produced or looked at, drawn on the operator's side of the conversation. */
+  | ({ kind: "image"; own?: true } & ImageSource)
   | { kind: "inbox-image"; name: string; path: string }
   | { kind: "blob"; bytes: number; text: string; sourceId?: string }
   /* `deliveredMessage` (#1117): set on a Claude user row that is a REAL message
@@ -360,6 +362,10 @@ export interface FeedEntry {
    * only the registry can say which submission that operation belonged to.
    */
   submissionDedup?: string;
+  /** On a picture: the engine id of the delivered record that carried it, so
+      the delivery ledger can say whose message (or batch part) it belongs to
+      (`splitInboxBatchFeed`). */
+  deliveryId?: string;
 }
 
 export interface FeedSnapshot {
@@ -495,6 +501,7 @@ function feedEngine(engine: string): FeedEngine {
   if (engine === "openclaw") return "openclaw";
   if (engine === "copilot") return "copilot";
   if (engine === "antigravity") return "antigravity";
+  if (engine === "opencode") return "opencode";
   return "claude";
 }
 
@@ -1859,7 +1866,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   const normalize = <T,>(kind: string, input: unknown, compute: () => T): T => history ? history.normalize(kind, input, compute) : compute();
   const readCodexOutput = (input: unknown) => normalize("output", input, () => toolOutput(input));
   const readCodexUser = (input: unknown) => normalize("user", input, () => normalizeCodexUserContent(input));
-  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot" || cfg.fmt === "antigravity";
+  const jsonl = cfg.fmt === "claude" || cfg.fmt === "codex" || cfg.fmt === "openclaw" || cfg.fmt === "copilot" || cfg.fmt === "antigravity" || cfg.fmt === "opencode";
 
   const entries: StoredEntry[] = [];
   const initialFrontier: {
@@ -2143,7 +2150,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     push(item);
     return true;
   };
-  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>) => {
+  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>, own = false) => {
     const source = rec(block.source);
     const data = textPart(source.data) || textPart(fileWrap.base64);
     if (!data) return;
@@ -2157,6 +2164,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       w: num(dims.originalWidth),
       h: num(dims.originalHeight),
       bytes: num(fileWrap.originalSize),
+      ...(own ? { own: true as const } : {}),
     });
   };
   /* Recognises a Codex review verdict/findings block and any <oai-mem-citation>
@@ -3245,7 +3253,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     else if (cleaned && content.origin?.kind === "agent") emit(internalRelayItem(ts, cleaned, content.origin));
     else if (cleaned) emit({ kind: "user", ts, text: cleaned, ...(content.selectedContext ? { selectedContext: content.selectedContext } : {}) });
     for (const image of images) emit({ kind: "inbox-image", name: image.name, path: image.path });
-    for (const attachment of content.attachments) emit(attachment);
+    /* A picture in the operator's own message is theirs; one an agent relayed
+       stays with the relay. */
+    for (const attachment of content.attachments) {
+      emit(attachment.kind === "image" && content.origin?.kind !== "agent" ? { ...attachment, own: true } : attachment);
+    }
     return { src: curSrc, ts, text: content.text, entrySeqs, structured: content.structured,
       ...(content.deliveryDedup ? { dedup: content.deliveryDedup } : {}) };
   };
@@ -3679,6 +3691,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       /* Every row the message itself pushes names the record's engine id, so
          a delivery journaled twice (a mid-turn `queued_command` and a user
          record) collapses to one whatever kind its rows render as. */
+      /* A picture in a record the operator typed is theirs. One delivered
+         through the SDK carries no author of its own: the delivery ledger
+         names it, as it does the row's words (`splitInboxBatchFeed`). */
+      const ownPictures = !isHarness;
       const asDelivery = (render: () => void) => {
         recordDeliveryId = textPart(obj.uuid) || undefined;
         try {
@@ -3691,7 +3707,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       else {
         for (const part of arr(content)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
-          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap));
+          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
           else if (part.type === "tool_result") {
             if (typeof part.content === "string") {
               addOutput(textPart(part.tool_use_id), part.content, part.is_error === true, undefined, ts);
@@ -4114,6 +4130,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           else if (cfg.fmt === "openclaw") renderOpenclaw(record);
           else if (cfg.fmt === "copilot") renderCopilot(record);
           else if (cfg.fmt === "antigravity") renderAntigravity(record);
+          else if (cfg.fmt === "opencode") {
+            const text = textPart(record.text);
+            if (record.role === "user" && text.trim()) push({ kind: "user", ts: record.timestamp, text });
+            else if (record.role === "assistant") addProse(record.timestamp, text, textPart(record.id) || undefined);
+          }
           else renderCodex(record);
           if (facts?.fails) finishTurn(true);
           else if (facts?.closes) finishTurn(false);
@@ -4470,6 +4491,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
           item: head.item,
           ...(head.responseDurationMs !== undefined ? { responseDurationMs: head.responseDurationMs } : {}),
           ...(head.submissionDedup ? { submissionDedup: head.submissionDedup } : {}),
+          ...(head.deliveryId && head.item.kind === "image" ? { deliveryId: head.deliveryId } : {}),
         });
         i += 1;
         continue;
@@ -4640,11 +4662,25 @@ export function buildFeed(file: FileEntry, lines: string[], showSvc: boolean, li
 }
 
 
+/** Whether delivery evidence draws a message as the operator's own bubble:
+ * the reading `resolveDeliveredItem` gives the message's words. */
+function deliveredAsOperator(provenance: import("@/lib/runtime/messageOrigin").DeliveredMessageProvenance): boolean {
+  return provenance.origin === "operator" && !provenance.mandate && provenance.channel !== "voice-delegatus";
+}
+
+function pictureOwnedBy(entry: FeedEntry, own: boolean): FeedEntry {
+  if (entry.item.kind !== "image" || (entry.item.own === true) === own) return entry;
+  const { own: _own, ...picture } = entry.item;
+  return { ...entry, item: own ? { ...picture, own: true } : picture };
+}
+
 /** A batch is split only by the server's ledger evidence. Literal header-shaped
- * input cannot manufacture another author's bubble or hide a transcript row. */
+ * input cannot manufacture another author's bubble or hide a transcript row.
+ * The same evidence says whose side a delivered picture sits on: a picture
+ * goes with the message (or the batch part) its ledger entry names. */
 export function splitInboxBatchFeed(
   feed: FeedSnapshot,
-  partsFor: (engineMessageId: string) => import("@/lib/runtime/messageOrigin").InboxDeliveredPart[] | undefined,
+  messageFor: (engineMessageId: string) => import("@/lib/runtime/messageOrigin").DeliveredMessageProvenance | undefined,
 ): FeedSnapshot {
   const seen = new Set<string>();
   const items: FeedEntry[] = [];
@@ -4653,25 +4689,33 @@ export function splitInboxBatchFeed(
   // image ranges choose which message they accompany.
   const images = new Map<string, FeedEntry[]>();
   for (const e of feed.items) {
-    const id = (e as FeedEntry & { deliveryId?: string }).deliveryId;
+    const id = e.deliveryId;
     if (id && e.item.kind === "image") {
       const list = images.get(id) ?? []; list.push(e); images.set(id, list);
     }
   }
   for (const e of feed.items) {
     const id = e.item.kind === "sysmsg" ? e.item.deliveredMessage?.engineMessageId
-      : (e as FeedEntry & { deliveryId?: string }).deliveryId;
-    const parts = id ? partsFor(id) : undefined;
-    if (!id || !parts?.length) { items.push(e); continue; }
+      : e.deliveryId;
+    const message = id ? messageFor(id) : undefined;
+    const parts = message?.parts;
+    if (!id || !parts?.length) {
+      const entry = message ? pictureOwnedBy(e, deliveredAsOperator(message)) : e;
+      if (entry !== e) changed = true;
+      items.push(entry);
+      continue;
+    }
     changed = true;
     if (seen.has(id)) continue;
     seen.add(id);
     const ts = e.item.kind === "sysmsg" ? e.item.deliveredMessage!.ts : null;
     for (const [i, part] of parts.entries()) {
       const key = `${e.key}:inbox:${part.operationId}`;
+      const own = deliveredAsOperator(part.provenance);
       items.push({ ...e, key, anchorKey: `${e.anchorKey ?? e.key}:inbox:${part.operationId}`,
         item: { kind: "sysmsg", label: "", text: part.text, deliveredMessage: { engineMessageId: id, ts, partIndex: i } } });
-      items.push(...(images.get(id) ?? []).slice(part.imageStart, part.imageEnd).map((image, n) => ({ ...image, key: `${key}:image:${n}`, anchorKey: `${key}:image:${n}` })));
+      items.push(...(images.get(id) ?? []).slice(part.imageStart, part.imageEnd)
+        .map((image, n) => ({ ...pictureOwnedBy(image, own), key: `${key}:image:${n}`, anchorKey: `${key}:image:${n}` })));
     }
   }
   return changed ? { ...feed, items } : feed;

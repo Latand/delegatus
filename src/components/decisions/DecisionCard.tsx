@@ -16,6 +16,8 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { normalizePrototypeAnswers } from "@/lib/prototypeReview/questions";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
+import { AuthorBadge, decisionAuthor } from "./AuthorBadge";
+import { useDecisionOrigin, type DecisionOrigin } from "./decisionOrigin";
 import type { DecisionAnswer } from "./useOperatorDecisions";
 
 /*
@@ -37,7 +39,23 @@ export const decisionClock = (at: string, locale: string) => new Intl.DateTimeFo
 
 function source(t: TFunction, decision: OperatorDecisionView): string {
   if (decision.nativeAssociationState) return t("decisions.fromNative");
+  if (decisionAuthor(decision) === "legatus") return t("decisions.fromLegatus");
   return decision.taskId === null ? t("decisions.fromSeat") : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+}
+
+/** The cross-project list's line above a form's title: its author badge and
+    where it comes from, «project · task». Absent outside that list. */
+function OriginLine({ decision, origin }: { decision: OperatorDecisionView; origin: DecisionOrigin }) {
+  const { t } = useLocale();
+  const author = decisionAuthor(decision);
+  const where = author === "legatus" ? null : origin.projectName(decision.project);
+  const task = decision.taskId === null ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+  return (
+    <span data-decision-origin={decision.project} className="flex min-w-0 items-center gap-1.5">
+      {author ? <AuthorBadge author={author} /> : null}
+      {where || task ? <span className="min-w-0 truncate text-label text-muted">{[where, task].filter(Boolean).join(" · ")}</span> : null}
+    </span>
+  );
 }
 
 /** The first frame of each variant, numbered; a press opens the review
@@ -99,17 +117,41 @@ function Thumbs({ decision, small }: { decision: OperatorDecisionView; small: bo
   );
 }
 
+/** A form whose one question is its title: the card says it once, in its header. */
+export function asksItsTitle(decision: Pick<OperatorDecisionView, "title" | "questions">): boolean {
+  const questions = decision.questions ?? [];
+  const same = (text: string) => text.replace(/\s+/g, " ").trim();
+  return questions.length === 1 && same(questions[0]!.text) === same(decision.title);
+}
+
+/** «Withdraw form», the open card's last line. */
+export function WithdrawDecision({ busy, failed, onWithdraw }: { busy: boolean; failed: boolean; onWithdraw: () => void }) {
+  const { t } = useLocale();
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-1">
+      <button type="button" data-decision-withdraw="" disabled={busy} onClick={onWithdraw}
+        className="inline-flex min-h-6 items-center rounded-control text-label font-semibold text-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-ui">{t("decisions.withdraw")}</button>
+      {failed ? <p role="alert" data-decision-withdraw-error="" className="m-0 text-label text-danger">{t("decisions.withdrawFailed")}</p> : null}
+    </div>
+  );
+}
+
 /** A decision folded to its title: a press opens its form. */
 export function DecisionRow({ decision, onOpen }: { decision: OperatorDecisionView; onOpen: () => void }) {
   const { t } = useLocale();
+  const origin = useDecisionOrigin();
   const Mark = decision.questions?.length ? MessageCircleQuestionMark : GalleryHorizontalEnd;
-  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision)} onOpen={onOpen}>
+  return <FoldedDecisionRow id={decision.id} title={decision.title} mark={Mark} wrap={Boolean(decision.decision)} onOpen={onOpen}
+    lead={origin ? <OriginLine decision={decision} origin={origin} /> : undefined}>
     {decision.decision ? <span data-decision-delivery={decision.decision.delivery.state} data-decision-delivery-phase={decision.decision.delivery.phase} className="shrink-0 text-caption font-semibold text-warning">{t(decision.decision.delivery.phase === "retired" ? "decisions.state.retired" : decision.decision.delivery.phase === "attention" && decision.decision.delivery.state === "pending" ? "decisions.state.failed" : `decisions.state.${decision.decision.delivery.state}`)}</span> : null}
   </FoldedDecisionRow>;
 }
 
-export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, children }: {
-  id: string; title: string; mark: LucideIcon; wrap?: boolean; onOpen: () => void; children?: ReactNode;
+export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, lead, children }: {
+  id: string; title: string; mark: LucideIcon; wrap?: boolean; onOpen: () => void;
+  /** A line above the title: the cross-project list's author and source. */
+  lead?: ReactNode;
+  children?: ReactNode;
 }) {
   const { t } = useLocale();
   return (
@@ -122,7 +164,12 @@ export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, childre
       onClick={onOpen}
     >
       <Mark className="h-4 w-4 shrink-0 text-accent" aria-hidden />
-      <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
+      {lead ? (
+        <span className="flex min-w-0 flex-1 flex-col gap-1 py-2">
+          {lead}
+          <span className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
+        </span>
+      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
       {children}
       <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
     </button>
@@ -159,7 +206,7 @@ export function FoldHeader({ title, frame, row, onCollapse, children }: {
   );
 }
 
-export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, error, onCollapse }: {
+export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, error, onCollapse, withdraw }: {
   decision: OperatorDecisionView;
   /** A column narrower than the card's own design: the title keeps the room
       and the source line goes, the frames draw smaller. */
@@ -171,8 +218,11 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
   error?: string | null;
   /** Folds the form back to its row; absent where nothing can fold it. */
   onCollapse?: () => void;
+  /** «Withdraw form» as the card's own last line; absent where the host offers none. */
+  withdraw?: ReactNode;
 }) {
   const { t, locale } = useLocale();
+  const origin = useDecisionOrigin();
   const questions = decision.questions ?? [];
   const asks = questions.length > 0;
   /* The draft lives in the store as the operator types, so the form comes back
@@ -225,15 +275,16 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
       <FoldHeader title={decision.title} onCollapse={onCollapse} frame="border-b border-border bg-accent-soft/60" row={`flex min-w-0 items-start gap-1.5 px-3 py-2${onCollapse ? " hover:bg-accent-soft" : ""}`}>
         <Mark className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden />
         <span data-decision-title="" className="min-w-0 [overflow-wrap:anywhere] text-ui font-semibold text-primary" title={decision.title}>{decision.title}</span>
-        {narrow ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
+        {narrow || origin ? null : <span data-decision-source="" className="mt-px min-w-0 shrink truncate text-label text-muted">· {source(t, decision)}</span>}
         <span className="flex-1" />
         <time dateTime={decision.createdAt} className="mt-0.5 shrink-0 text-caption tabular-nums text-muted">{decisionClock(decision.createdAt, locale)}</time>
       </FoldHeader>
-      {narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}
+      {origin ? <p className="m-0 flex px-3 pt-2"><OriginLine decision={decision} origin={origin} /></p>
+        : narrow && decision.taskId !== null ? <p data-decision-source="" className="m-0 px-3 pt-2 text-label text-muted [overflow-wrap:anywhere]">{source(t, decision)}</p> : null}
       {decision.variants.length ? <div className="px-3 pt-3"><Thumbs decision={decision} small={narrow} /></div> : null}
       {asks ? (
         <div className="flex flex-col gap-3 px-3 pt-3" data-prototype-questions="">
-          <DecisionQuestions questions={questions} answers={answers} open={!sending} boxed={false} columns={columns}
+          <DecisionQuestions questions={questions} answers={answers} open={!sending} boxed={false} columns={columns} heading={!asksItsTitle(decision)}
             onSelect={(questionId, option) => edit((held) => ({ ...held, answers: selectPrototypeAnswer(questions, held.answers, questionId, option) }))} />
         </div>
       ) : null}
@@ -275,8 +326,9 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
           {!valid ? <p role="status" className="m-0 text-label text-muted">{t(answers.some((answer) => answer.other) && !comment.trim() ? "proto.q.otherNeedsComment" : "proto.q.answerAll")}</p> : null}
           {error ? <p ref={errorLine} role="alert" data-decision-error="" className="m-0 scroll-mb-3 text-label font-semibold text-danger">{t("decisions.refused", { error })}</p> : null}
           {voiceError ? <p role="alert" className="m-0 text-label font-semibold text-danger">{voiceError}</p> : null}
+          {withdraw}
         </footer>
-      ) : <div className="h-3" />}
+      ) : withdraw ? <footer data-decision-footer="" className="p-3">{withdraw}</footer> : <div className="h-3" />}
     </section>
   );
 }
@@ -285,7 +337,7 @@ export function DecisionCard({ decision, narrow = false, columns = 1, onAnswer, 
     time of the answer and whether the seat has it. A message that did not
     reach the seat offers to send it again from here: a seat's own question has
     no task card and no review window to retry from (§2.4). */
-export function DecisionRecord({ decision, onRetry, retrying = false, retryError = null, onRevoke, revokeError = null, onCollapse }: {
+export function DecisionRecord({ decision, onRetry, retrying = false, retryError = null, onRevoke, revokeError = null, onCollapse, withdraw }: {
   decision: OperatorDecisionView;
   /** Sends the saved message again; absent where the record cannot. */
   onRetry?: () => void;
@@ -295,6 +347,8 @@ export function DecisionRecord({ decision, onRetry, retrying = false, retryError
   revokeError?: string | null;
   /** Folds the record back to its row in the column. */
   onCollapse?: () => void;
+  /** «Withdraw form» as the record's own last line. */
+  withdraw?: ReactNode;
 }) {
   const { t, locale } = useLocale();
   const made = decision.decision;
@@ -303,9 +357,10 @@ export function DecisionRecord({ decision, onRetry, retrying = false, retryError
   const retry = !decision.nativeAssociationState && onRetry && made.delivery.retryable && (made.delivery.phase === "attention" || state !== "pending" && state !== "sent");
   const attention = made.delivery.phase === "attention";
   const retired = made.delivery.phase === "retired";
+  const repeats = asksItsTitle(decision);
   const tone = retired ? "bg-sunken text-secondary" : decision.nativeAssociationState === "approved" || state === "sent" ? "bg-success-soft text-success" : state === "pending" && !attention ? "bg-sunken text-secondary" : "bg-warning-soft text-warning";
   return (
-    <section data-decision-card="answered" data-decision-review={decision.id} aria-label={t("decisions.recordAria", { title: decision.title })} className="min-w-0 rounded-surface border border-border bg-card">
+    <section data-decision-card="answered" data-decision-review={decision.id} aria-label={t("decisions.recordAria", { title: decision.title })} className="min-w-0 shrink-0 rounded-surface border border-border bg-card">
       <FoldHeader title={decision.title} onCollapse={onCollapse} frame="" row="flex min-w-0 flex-wrap items-start gap-1.5 rounded-t-surface px-3 py-2">
         <CircleCheck className="h-4 w-4 shrink-0 text-success" aria-hidden />
         <span className="shrink-0 text-ui font-semibold text-primary">{t("decisions.answeredAt", { time: decisionClock(made.at, locale) })}</span>
@@ -320,9 +375,9 @@ export function DecisionRecord({ decision, onRetry, retrying = false, retryError
             const chosen = [...(answer?.options ?? []).map((index) => question.options[index]?.label ?? ""), ...(answer?.other ? [t("proto.q.other")] : [])].filter(Boolean).join(", ");
             return (
               <li key={question.id} className="flex min-w-0 items-start gap-1.5 text-ui">
-                <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm bg-sunken text-caption font-bold text-secondary">{at + 1}</span>
+                {repeats ? null : <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm bg-sunken text-caption font-bold text-secondary">{at + 1}</span>}
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                  <span className="text-secondary">{question.text} </span>
+                  {repeats ? null : <span className="text-secondary">{question.text} </span>}
                   {answer?.skipped ? <span data-decision-record-skipped={question.id} className="font-semibold text-muted">{t("proto.q.skippedShort")}</span> : <span className="font-semibold text-accent">{chosen}</span>}
                   <DecisionQuestionLinks question={question} />
                 </span>
@@ -344,6 +399,7 @@ export function DecisionRecord({ decision, onRetry, retrying = false, retryError
         ) : null}
         {decision.decision?.delivery.settlement ? <p data-decision-retired="" role="status" className="m-0 text-label text-secondary">{t(decision.decision.delivery.settlement.reason === "delivery-expired" ? "decisions.deliveryExpired" : "decisions.deliveryRetired")}</p> : null}
         {retryError ? <p role="alert" data-decision-retry-error="" className="m-0 min-w-0 text-label font-semibold text-danger">{t("decisions.retryFailed", { error: retryError })}</p> : null}
+        {withdraw}
       </footer>
     </section>
   );

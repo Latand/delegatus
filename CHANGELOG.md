@@ -8,6 +8,21 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+- **Let an agent finish a failed update.** The Update panel offers it beside
+  the reason an update failed. A deployer starts with that failure and the
+  verified revision, and asks you before every step that changes the running
+  Delegatus; pressing again while it works opens it.
+
+### Changed
+- **Update installs the newest version that passed every check.** A newer
+  version that is still being measured is named as such and blocks nothing.
+  Managed installs no longer deploy a failed revision again by hand.
+- **Agents send Telegram files directly to allowlisted chats.** Excel
+  workbooks with formulas and other calculated content go through regular
+  inspection. A detected credential blocks the send and tells the agent the
+  class and line.
+
 ## [2.7.0] — 2026-12-02
 
 ### Added

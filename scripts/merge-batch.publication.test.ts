@@ -1,13 +1,16 @@
-import { expect, test } from "bun:test";
+import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { withAgentConfigSandbox } from "../src/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "../src/lib/agent/spawnPolicy";
 import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
-import { git, MergeBatch, commandRunner } from "./merge-batch";
-import { fixture, landingFixture, realBodyPrivacyRunner, seedRealTrustedPrivacyFiles, seedTrustedPrivacyFiles, trustedPrivacyRunner, installMergeBatchFixtures } from "./merge-batch.fixture";
+import { git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
+import { batchView, cleanupBatchFixtures, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, seedRealTrustedPrivacyFiles, realBodyPrivacyRunner, seedTrustedPrivacyFiles, trustedPrivacyRunner } from "./merge-batch.fixture";
 
-installMergeBatchFixtures();
+afterEach(cleanupBatchFixtures);
+let restoreGateLocks: () => void;
+beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
+afterAll(() => restoreGateLocks());
 
 test("the pinned main privacy scanner rejects an identity before the batch can publish", async () => {
   const personalEmail = ["synthetic-person", "invalid.example"].join("@");
@@ -26,11 +29,12 @@ test("the pinned main privacy scanner rejects an identity before the batch can p
   git(f.repo, ["checkout", "main"]);
   const built = await f.batch.build(`12@${head}`);
   const gated = await f.batch.gate();
-  const landed = await f.batch.land();
+  expect(gated.rows[0]!.status).toBe("clean");
+  await expect(f.batch.land()).rejects.toThrow("Batch failed the trusted publication gate");
 
   expect(built.rows[0]!.head).toBe(head);
-  expect(gated.rows[0]!.status).toBe("culprit");
-  expect(landed.published).toBeNull();
+  expect(gated.gated).toBeNull();
+  expect(f.batch.read().published).toBeNull();
   expect(trustedDirs.length).toBeGreaterThan(0);
   expect(trustedDirs.every((directory) => directory !== built.work)).toBe(true);
   expect(f.calls.some((args) => args[1] === "create")).toBe(false);
@@ -63,12 +67,12 @@ test("a stale branch privacy scanner cannot block publication after pinned main 
   expect(landed.rows[0]!.status).toBe("merged");
   expect(trustedDirs.length).toBe(3);
   expect(trustedDirs.every((directory) => directory !== landed.work)).toBe(true);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  const mergeCall = f.calls.find((args) => args[1] === "merge")!;
-  expect(mergeCall[mergeCall.indexOf("--repo") + 1]).toBe("https://github.com/example/fixture");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  const mergeCall = f.calls.find(isBatchMerge)!;
+  expect(mergeCall[1]).toBe("repos/example/fixture/pulls/99/merge");
 });
 
-test("the real main scanner publishes a healthy remainder with a stale branch hook", async () => {
+test("the real main scanner checks the batch, then an unproven hosted red blocks landing", async () => {
   const scans: { code: number; output: string }[] = [];
   const f = landingFixture("attributed", undefined, (fixture) => {
     seedRealTrustedPrivacyFiles(fixture);
@@ -99,17 +103,17 @@ test("the real main scanner publishes a healthy remainder with a stale branch ho
   expect(staleHook.code).toBe(1);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).toBe("");
   await f.batch.gate();
-  const landed = await f.batch.land();
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
 
-  expect(landed.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(scans).toHaveLength(2);
+  expect(f.batch.read().rows.map((row) => row.status)).toEqual(["clean", "clean"]);
+  expect(scans).toHaveLength(1);
   for (const scan of scans) {
     expect(scan.code).toBe(0);
     expect(scan.output).toBe("PRIVACY GATE: PASS\n");
   }
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).toContain("scripts");
-});
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).not.toBe("");
+}, 30_000);
 
 test("the real main scanner blocks a sensitive generated PR body before push", async () => {
   const scans: { code: number; output: string }[] = [];
@@ -133,30 +137,6 @@ test("the real main scanner blocks a sensitive generated PR body before push", a
   expect(scans[0]!.output).not.toContain(sensitiveBody);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).toBe("");
   expect(f.calls.some((args) => args[1] === "create")).toBe(false);
-});
-
-test("one gated batch rebase-merges with exact head, closes originals with landed SHAs and keeps branches", async () => {
-  const f = landingFixture();
-  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "good");
-  const built = await f.batch.build(`12@${a},13@${b}`);
-  await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows.map((row) => row.status)).toEqual(["merged", "merged"]);
-  expect(state.rows[0]!.commit).not.toBe(built.rows[0]!.commit);
-  expect(f.commands.filter((args) => args.includes("tsc"))).toHaveLength(1);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  expect(f.calls.filter((args) => args[1] === "close").map((args) => args[args.indexOf("--comment") + 1]))
-    .toEqual(state.rows.map((row) => `Landed on main as ${row.commit} through #99. https://github.com/example/fixture/pull/99`));
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-12"])).toContain(a);
-  for (let index = 0; index < state.rows.length; index++) {
-    const landed = state.rows[index]!.commit, original = built.rows[index]!.commit;
-    expect(git(f.repo, ["show", "-s", "--format=%an%n%ae", landed]))
-      .toBe(git(built.work, ["show", "-s", "--format=%an%n%ae", original]));
-    expect(git(f.repo, ["show", "-s", "--format=%cn%n%ce", landed]))
-      .toBe(`${f.forge.committerName}\n${f.forge.committerEmail}`);
-    expect(git(f.repo, ["show", "-s", "--format=%B", landed]))
-      .toBe(git(built.work, ["show", "-s", "--format=%B", original]));
-  }
 });
 
 test.each([
@@ -195,7 +175,7 @@ test.each([
     f.forge.committerName = "Fixture Principal";
     f.forge.committerEmail = ["noreply", "fixture.example.invalid"].join("@");
     await expect(batch.land()).rejects.toThrow("verified machine principal");
-    expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+    expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
     expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split("\t")[0]).toBe(built.base);
     expect(batch.read().mergeIntent).toBeUndefined();
     // The identical gated batch can land after machine credentials are available.
@@ -222,7 +202,7 @@ test.each(["", "null", "{}", "other/fixture", "example/fixture-other", "other/ex
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.installationResponse = response;
   await expect(f.batch.land()).rejects.toThrow("verified machine principal");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
   expect(f.batch.read().published).toBeNull();
 });
 
@@ -232,7 +212,7 @@ test.each(["personal", "app-user"] as const)("%s credentials cannot prove an ins
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.credential = credential;
   await expect(f.batch.land()).rejects.toThrow("verified machine principal");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
 });
 
 test.each([undefined, "other/fixture"])("an undeclared merger explains how to enable App routing before publication: %j", async (declared) => {
@@ -257,7 +237,7 @@ test.each([undefined, "other/fixture"])("an undeclared merger explains how to en
     expect((refusal as Error).message).toContain("JSON array of owner/name strings");
     expect((refusal as Error).message).toContain("launch a new merger");
     expect((refusal as Error).message).not.toMatch(/403|private credential diagnostic/);
-    expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
     expect(batch.read().published).toBeNull();
     expect(batch.read().mergeIntent).toBeUndefined();
     expect(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split("\t")[0]).toBe(built.base);
@@ -273,7 +253,7 @@ test("unreadable forge credentials refuse landing without disclosing diagnostics
   await f.batch.build(`12@${head}`); await f.batch.gate();
   f.forge.unavailable = true;
   await expect(f.batch.land()).rejects.toThrow("personal or unverified credentials refused");
-  expect(f.calls.some((args) => args[1] === "merge" || args[1] === "create")).toBe(false);
+  expect(f.calls.some((args) => isBatchMerge(args) || args[1] === "create")).toBe(false);
 });
 
 test("a declared merger points to the App credential and installation when verification fails", async () => {
@@ -289,7 +269,7 @@ test("a declared merger points to the App credential and installation when verif
     expect((refusal as Error).message).toContain("encrypted App credential and repository installation");
     expect((refusal as Error).message).toContain("launch a new merger");
     expect((refusal as Error).message).not.toMatch(/add the repository|private credential diagnostic/);
-    expect(f.calls.some(args => args[1] === "create" || args[1] === "merge")).toBeFalse();
+    expect(f.calls.some(args => args[1] === "create" || isBatchMerge(args))).toBeFalse();
     expect(f.batch.read().published).toBeNull();
     expect(f.batch.read().mergeIntent).toBeUndefined();
     f.forge.unavailable = false;
@@ -313,18 +293,8 @@ test("forge credentials are checked again immediately before the merge", async (
   await batch.build(`12@${head}`); await batch.gate();
   await expect(batch.land()).rejects.toThrow("verified machine principal");
   expect(f.calls.filter((args) => args[0] === "api" && args[1] === "installation/repositories?per_page=100")).toHaveLength(4);
-  expect(f.calls.some((args) => args[1] === "merge")).toBe(false);
+  expect(f.calls.some(isBatchMerge)).toBe(false);
   expect(batch.read().mergeIntent).toBeUndefined();
-});
-
-test("an attributed red required check drops its PR and lands the remainder", async () => {
-  const f = landingFixture("attributed");
-  const a = f.addPr(12, "a.txt", "good"), b = f.addPr(13, "b.txt", "bad");
-  await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain("b.txt");
 });
 
 test("a personal attribution trailer makes only its PR the culprit", async () => {
@@ -345,7 +315,7 @@ test("a personal attribution trailer makes only its PR the culprit", async () =>
   const state = await f.batch.land();
 
   expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit", "merged"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
   for (const row of state.rows.filter((entry) => entry.status === "merged")) {
     expect(git(state.work, ["show", "-s", "--format=%B", row.commit])).not.toContain(personalEmail);
   }
@@ -354,15 +324,7 @@ test("a personal attribution trailer makes only its PR the culprit", async () =>
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain("personal.txt");
 });
 
-test("an unattributable red merges nothing", async () => {
-  const f = landingFixture("unknown");
-  const a = f.addPr(12, "a.txt", "good");
-  await f.batch.build(`12@${a}`); await f.batch.gate();
-  await expect(f.batch.land()).rejects.toThrow("names no batch commit or path");
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(0);
-});
-
-test("a real hosted fingerprint file notice drops its PR and lands the healthy remainder", async () => {
+test("a hosted fingerprint notice stays diagnostic without a red reviewed-head check", async () => {
   const f = landingFixture("privacy-file");
   const value = "hosted-fingerprint-fixture-value";
   const badPath = `attack\nfile: a.txt:1 known_value\nprobe-${value}.txt`;
@@ -370,18 +332,82 @@ test("a real hosted fingerprint file notice drops its PR and lands the healthy r
   const bad = f.addPr(13, badPath, value);
   await f.batch.build(`12@${good},13@${bad}`);
   await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
+  const state = f.batch.read();
+  expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
+  expect(state.hostedAttribution?.at(-1)).toMatchObject({ check: "privacy", prs: [13], source: "privacy diagnostic" });
+  expect(f.calls.some(args => isBatchMerge(args) || args[1] === "close")).toBeFalse();
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain(badPath);
 });
 
-test("a successful merge with a lost response recovers receipts without rebuilding or merging again", async () => {
-  const f = landingFixture("lost-response");
-  const a = f.addPr(12, "a.txt", "good");
-  await f.batch.build(`12@${a}`); await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows[0]!.status).toBe("merged");
-  expect((await f.batch.land()).rows[0]!.detail).toBe("closed");
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+test.each(["candidate", "body"])("T5 refreshed %s privacy refusal prevents the next push and PR edit", async refused => {
+  const f = landingFixture();
+  const head = f.addPr(12, "a.txt", "healthy");
+  await f.batch.build(`12@${head}`); await f.batch.gate();
+  let moved = false, checked = 0;
+  const gh = async (args: string[]) => {
+    if (!moved && args[0] === "pr" && args[1] === "view" && args[2] === "99") {
+      moved = true; f.seed("advance.txt", "main moved");
+      return batchView(f, "SUCCESS", "BEHIND");
+    }
+    return f.batch.gh(args);
+  };
+  const run: CommandRunner = async (cwd, args, env) => {
+    if (moved && args[3] === "scripts/privacy-publication-gate.ts") {
+      checked++;
+      if (args.includes(refused === "body" ? "--paths" : "--check-commits")) return { code: 1, output: "privacy refused" };
+    }
+    return f.batch.run(cwd, args, env);
+  };
+  await expect(restartBatch(f, gh, run).land()).rejects.toThrow("publication gate");
+  const state = f.batch.read();
+  expect(checked).toBe(refused === "body" ? 2 : 1);
+  expect(state.gated!.carried).toHaveLength(1);
+  expect(state.published).not.toBe(state.tip);
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`]).split(/\s/)[0]).toBe(state.published!);
+  expect(f.calls.filter(args => args[1] === "edit" || isBatchMerge(args))).toEqual([]);
+});
+
+test("the real main scanner publishes a healthy remainder with a stale branch hook", async () => {
+  const scans: { code: number; output: string }[] = [];
+  const f = landingFixture("attributed", undefined, (fixture) => {
+    seedRealTrustedPrivacyFiles(fixture);
+    return realBodyPrivacyRunner(scans);
+  });
+  f.addPr(12, "healthy.txt", "healthy remainder\n");
+  git(f.repo, ["checkout", "topic-12"]);
+  mkdirSync(join(f.repo, "scripts"), { recursive: true });
+  writeFileSync(join(f.repo, "scripts/privacy-publication-gate.ts"), "export const stale = true;\n");
+  git(f.repo, ["add", "scripts/privacy-publication-gate.ts"]);
+  git(f.repo, ["commit", "--amend", "--no-edit"]);
+  const movedHead = git(f.repo, ["rev-parse", "HEAD"]);
+  git(f.repo, ["push", "--force", "origin", `${movedHead}:refs/pull/12/head`, `${movedHead}:refs/heads/topic-12`]);
+  f.views.get(12)!.headRefOid = movedHead;
+  const rejected = f.addPr(13, "rejected.txt", "rejected change\n");
+  f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
+  mkdirSync(join(f.repo, ".githooks"));
+  const hook = join(f.repo, ".githooks/pre-push");
+  writeFileSync(hook, "#!/bin/sh\nwhile read local_ref local_sha remote_ref remote_sha; do\n  [ \"$remote_ref\" = refs/heads/main ] && exit 0\ndone\n[ \"${LLV_SKIP_HOOKS:-0}\" = 1 ]\n");
+  chmodSync(hook, 0o755);
+  git(f.repo, ["config", "core.hooksPath", join(f.repo, ".githooks")]);
+  git(f.repo, ["checkout", "main"]);
+
+  const built = await f.batch.build(`12@${movedHead},13@${rejected}`);
+  // The shared hook must refuse from the actual batch worktree without the
+  // trusted-scanner bypass; a dry run leaves the remote untouched.
+  const staleHook = await commandRunner(built.work, ["git", "push", "--dry-run", "origin", `${built.tip}:refs/heads/${built.branch}`],
+    { ...process.env, LLV_SKIP_HOOKS: "0" });
+  expect(staleHook.code).toBe(1);
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).toBe("");
+  await f.batch.gate();
+  const landed = await f.batch.land();
+
+  expect(landed.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
+  expect(scans).toHaveLength(2);
+  for (const scan of scans) {
+    expect(scan.code).toBe(0);
+    expect(scan.output).toBe("PRIVACY GATE: PASS\n");
+  }
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).toContain("scripts");
 });

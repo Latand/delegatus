@@ -13,6 +13,7 @@ import type { FileEntry } from "@/lib/types";
 import { activeCardMigration, cardMigrationState, migrationTargetName, postConversationMigration } from "@/lib/accounts/migration";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { accountIdFromPath } from "@/lib/accounts/badge";
+import { seatKey } from "@/lib/seatWords";
 
 import { AccountBadge } from "./AccountBadge";
 import { registerLinkTarget } from "./AgentLink";
@@ -23,7 +24,6 @@ import { MigrationDivider, MigrationRibbon } from "./MigrationRibbon";
 import { EffortPills } from "./EffortPills";
 import { AgentControlStrip } from "./AgentControlStrip";
 import { useAgentCapabilities } from "./useAgentCapabilities";
-import { DeadHostBanner } from "./runtime/DeadHostBanner";
 import { SupersededBanner } from "./runtime/SupersededBanner";
 import { RetiredOrchestratorBanner, useRetiredOrchestrator } from "./orchestrator/RetiredOrchestratorBanner";
 import { FlipRow } from "./FlipRow";
@@ -43,6 +43,7 @@ import { WakeupChip, wakeupChipKey } from "./WakeupChip";
 import { EngineBadge, EngineMark } from "./EngineMark";
 import { activityDot, cleanTitle, effortTint, effortTitle, engineBadge, engineEdge, conversationModelLabel, fmtAge } from "./utils";
 import { isLaunchedConversation } from "./launchedConversations";
+import { chatStateBits } from "./mobile/mobileChatState";
 
 const noop = () => undefined;
 
@@ -97,7 +98,7 @@ export function ParentRemovedChip() {
 /** Ticking "time since the transcript last grew" — the last sign of life.
     Self-re-rendering leaf on its own interval, so the surrounding memoized
     pane tree never re-renders just to refresh a relative timestamp. */
-function LastActivity({ file }: { file: FileEntry }) {
+function LastActivity({ file, hostEnded = false }: { file: FileEntry; hostEnded?: boolean }) {
   const { t } = useLocale();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -108,12 +109,20 @@ function LastActivity({ file }: { file: FileEntry }) {
   /* The case the chip exists for: a pane that looks busy while its transcript
      has been silent for minutes — surface the silence instead of the badge. */
   const quiet = (file.activity === "live" || file.activity === "recent") && age > 180;
+  /* An agent whose host has gone is finished, and that reads as an outcome,
+     never as a fault (operator, 2026-12-01): the age gains the phone bar's
+     own words for the state, «done · 16 min ago», or «stopped · …» for a host
+     that went down over an open turn. One quiet line, no button: a message or
+     a settings change brings the agent back by itself. */
+  const ended = hostEnded ? chatStateBits(t, file, { nowMs: now }) : null;
+  const endedPhrase = ended && (ended.key === "done" || ended.key === "returned" || ended.key === "killed") ? ended.phrase : null;
   return (
     <span
-      className={`shrink-0 font-mono text-[9.5px] tabular-nums ${quiet ? "font-semibold text-warning" : "text-muted"}`}
+      className={`shrink-0 font-mono text-[9.5px] tabular-nums ${quiet && !endedPhrase ? "font-semibold text-warning" : "text-muted"}`}
       title={t(quiet ? "branch.lastActivityQuiet" : "branch.lastActivity", { age: fmtAge(file.mtime) })}
+      {...(endedPhrase && ended ? { "data-host-ended": ended.key } : {})}
     >
-      {fmtAge(file.mtime)}
+      {endedPhrase ?? fmtAge(file.mtime)}
     </span>
   );
 }
@@ -210,7 +219,8 @@ export function BranchPane(props: Props) {
   );
 }
 
-function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly: requestedReadOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
+  const readOnly = requestedReadOnly || file.engine === "opencode";
   const neverStarted = file.path.startsWith("spawn:") && file.spawn?.state === "failed";
   const noComposer = hideComposer || readOnly;
   const { t } = useLocale();
@@ -233,23 +243,23 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
      the chime pane registry, the composer's held receipts, and per-card recovery
      all key on this — never on `path`, which is active-generation metadata. */
   const cardId = conversationIdentity(file);
-  /* The one capability read (issue #241 §4): drives the dead-host banner (§5)
-     and the composer send gate. When the structured host died the banner owns
-     recovery and the composer/attention cards stand down; while the runtime
+  /* The one capability read (issue #241 §4): drives the ended-host phrase in
+     the header and the composer send gate. When the structured host died the
+     attention cards stand down and a message brings the agent back; while the runtime
      plane has not yet resolved the host, Send is blocked so a structured/dead
      conversation is never messaged through the legacy pane-bound delivery
      path (finding 1). */
   const { caps, runtime } = useAgentCapabilities(file);
   const retiredOrchestrator = useRetiredOrchestrator(file, !dormant && !neverStarted);
   /* `useAgentCapabilities` resolves the card once for every consumer below:
-     banner, strip, and composer must never tell three liveness stories. */
+     header, strip, and composer must never tell three liveness stories. */
   const deadHost = !retiredOrchestrator && caps.surface === "dead";
   /* A terminally superseded round (issue #383): the banner replaces recovery
      with navigation to the live successor, and the composer unmounts — the
      retired round takes no input unless the operator explicitly forks it. */
   const superseded = caps.surface === "superseded";
   const sendCap = caps.controls.send;
-  const sendBlockedReason = retiredOrchestrator ? t("retiredOrchestrator.sendBlocked")
+  const sendBlockedReason = retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked"))
     : !deadHost && sendCap.state === "disabled" ? t(sendCap.reason) : null;
   /* A surface whose Send is hidden exposes no composer at all (it stands
      down by itself), so the agent's controls stay in their strip there. */
@@ -368,7 +378,8 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
                   {cleanTitle(file.title, 90)}
                 </span>
               )}
-              {neverStarted || readOnly ? null : <ProcessStatusControls file={file} compact />}
+              {/* A finished host's state is the one phrase in the meta row below. */}
+              {neverStarted || readOnly ? null : <ProcessStatusControls file={file} compact hideChip={deadHost} />}
               {showFavorite && !readOnly ? <FavoriteCrown id={cardId} cardRef={paneRef} /> : null}
               <SpeakButton scope={file.path} header />
               {onToggleExpand ? (
@@ -396,7 +407,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
             </div>
             <div data-testid="mobile-conv-meta" className="relative flex min-w-0 items-center gap-x-1.5">
               <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-                <LastActivity file={file} />
+                <LastActivity file={file} hostEnded={deadHost} />
                 {/* Model + reasoning is read-only identity only (issue #241):
                     the picker moved out of the header into the unified control
                     strip; the chip and the effort bars are identity. */}
@@ -445,16 +456,15 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
                 {/* Account badge (issue #229): the third meta-chip, after ctx and
                     the branch chip. Shell tasks carry no account, so they skip it;
                     the id is read from the live transcript path so a migrated
-                    conversation reflects its current account. OpenClaw skips it
-                    for the same reason: the Viewer owns no OpenClaw account. */}
-                {readOnly || file.engine === "shell" || file.engine === "openclaw" || file.engine === "copilot" || file.engine === "antigravity" ? null : (
+                    conversation reflects its current account. */}
+                {!readOnly && (file.engine === "claude" || file.engine === "codex") ? (
                   <AccountBadge
                     engine={file.engine}
                     accountId={runtime?.session.accountId ?? file.spawn?.accountId ?? accountIdFromPath(file.path)}
                     file={file}
                     runtimeSession={runtime?.session ?? null}
                   />
-                )}
+                ) : null}
                 {file.plan ? <PlanChip plan={file.plan} /> : null}
                 {file.goal ? <GoalChip goal={file.goal} /> : null}
                 {isRoot ? null : (
@@ -485,14 +495,10 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
           />
         ) : null}
         {banner ?? null}
-        {retiredOrchestrator ? <RetiredOrchestratorBanner retirement={retiredOrchestrator} /> : null}
-        {/* Dead-host banner (issue #247 §5): sits in the MigrationRibbon slot
-            family, between the header and the feed. Owns recovery so the stale
-            attention cards and composer stand down below. */}
-        {deadHost && !readOnly ? <DeadHostBanner file={file} /> : null}
-        {/* Superseded-round banner (issue #383): same slot family; wins over
-            the dead-host banner via surface classification and swaps recovery
-            for navigation to the live successor plus the explicit fork. */}
+        {retiredOrchestrator ? <RetiredOrchestratorBanner project={file.project} retirement={retiredOrchestrator} /> : null}
+        {/* Superseded-round banner (issue #383): same slot family; it swaps
+            the composer for navigation to the live successor plus the
+            explicit fork. */}
         {superseded && !readOnly ? <SupersededBanner file={file} /> : null}
         {chromeInMenu ? null : relatedTasks?.length && onOpenTask ? <TaskRelationStrip relations={relatedTasks} onOpenTask={onOpenTask} /> : null}
         {/* A launch's task arrives a poll after its pane: the strip's row is held, so the feed does not move when it lands. */}

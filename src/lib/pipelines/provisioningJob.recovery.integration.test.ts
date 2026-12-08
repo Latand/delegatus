@@ -660,6 +660,7 @@ exec "$FIXTURE_BUN" "$@"
           expect(fs.statSync(modules, { bigint: true }).ino).toBe(inode);
           expect((await read())?.runs[0]?.attempts).toHaveLength(1);
           expect(fixtureLaunchCount(launches, lane.worktreeDir)).toBe(1);
+          expect(scratches()).toEqual([]);
           expect(await git(lane.worktreeDir, "rev-parse", "HEAD")).toBe((await read())!.baseRef);
           return;
         }

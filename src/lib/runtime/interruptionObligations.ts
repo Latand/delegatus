@@ -326,7 +326,7 @@ function recipientCutSource(directory: string): CutSource {
 /** Reads only the selected conversations, including resolved cuts used to
  * recognize a repeated restart. A persisted completeness witness is mandatory;
  * a cold recipient never imports journals or backfills other conversations. */
-function readRecipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {
+function readRecipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>, handoff = false) {
   const source = recipientCutSource(directory);
   const pending = `${directory}.pending.jsonl`;
   const pendingStamp = () => {
@@ -335,14 +335,28 @@ function readRecipientInterruptionEvidence(directory: string, conversationIds: I
   };
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
   let records: InterruptionObligation[];
+  let collectionRevision: number | undefined;
   try {
-    records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT));
+    records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT,
+      handoff ? value => { collectionRevision = value; } : undefined));
   } catch (cause) { throw new RecipientInterruptionEvidenceError("recipient index invalid or unavailable", { cause }); }
   if (JSON.stringify(recipientCutSource(directory)) !== JSON.stringify(source)) {
     throw new RecipientInterruptionEvidenceError("source marker missing or mismatched");
   }
   if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
-  return { records, revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
+  const revision = digest(JSON.stringify([source.epoch, source.databaseIdentity, records]));
+  // The sealed collection has a durable revision for every mutation, including
+  // withdrawal. Empty recipient rows alone cannot distinguish that round trip.
+  if (handoff && collectionRevision === undefined) unavailableRecipientCuts();
+  return { records, revision: handoff ? digest(JSON.stringify([revision, collectionRevision, source.pendingStamp])) : revision };
+}
+
+/** The handoff consumes the sealed reads and commits while the same admission
+ * excludes cutover, canonical interruption writers and fallback appends. */
+export function withInterruptionHandoffAdmission<T>(directory: string,
+  consume: (read: (ids: readonly string[]) => ReturnType<typeof readRecipientInterruptionEvidence>) => T): T {
+  return withFileTransactionAttempt(`${directory}.pending.jsonl`, JOURNAL_BUSY, () =>
+    consume(ids => readRecipientInterruptionEvidence(directory, ids, true)));
 }
 
 export function recipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {

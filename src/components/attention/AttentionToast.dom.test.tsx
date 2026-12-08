@@ -29,7 +29,7 @@ Object.assign(globalThis, {
 });
 
 const { AttentionToast } = await import("./AttentionToast");
-const { AttentionPanel } = await import("./AttentionPanel");
+const { NeedsYouWaitRows } = await import("@/components/legatus/NeedsYouWaitRows");
 const { buildAttentionQueue, STALLED_ATTENTION_TTL } = await import("../attention");
 type FileEntry = import("@/lib/types").FileEntry;
 
@@ -151,7 +151,7 @@ test("a plan, a terminal prompt and an owed message each name themselves", async
   }
 });
 
-test("the toast title and the needs-you panel's row are the SAME line, for every kind of wait", async () => {
+test("the toast title and the Legatus column's row for the wait are the SAME line, for every kind of wait", async () => {
   for (const [, overrides] of WAITS) {
     const entry = file(overrides as Partial<FileEntry>);
     const item = buildAttentionQueue([entry], NOW)[0]!;
@@ -160,20 +160,8 @@ test("the toast title and the needs-you panel's row are the SAME line, for every
     const toastLine = title(host);
     await unmount();
 
-    host = await render(
-      <AttentionPanel
-        queue={[{ kind: "conversation", id: item.id, item }]}
-        current={entry.project}
-        projectNames={{}}
-        pipelines={[]}
-        placement="overlay"
-        canDock={false}
-        onPlacement={() => {}}
-        onClose={() => {}}
-        onOpen={() => {}}
-      />,
-    );
-    const rowLine = host.querySelector("[data-attention-decision]")?.textContent ?? null;
+    host = await render(<NeedsYouWaitRows entries={[{ kind: "conversation", id: item.id, item }]} onOpen={() => {}} />);
+    const rowLine = host.querySelector("[data-legatus-wait-label]")?.textContent ?? null;
     await unmount();
 
     /* Not the generic fallback either: a counted wait always has a name. */

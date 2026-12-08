@@ -31,7 +31,9 @@ That command is the entire release, run from any checkout of the repository — 
 
 With both the argument and `LLV_DEPLOY_REVISION` absent, `scripts/rebuild.sh` reads the canonical `refs/heads/main` tip itself with `git ls-remote` against the canonical remote — which fetches no objects and moves no ref in the checkout — and posts that exact commit, so no SHA is ever retyped between a note and a deploy: a mangled tail deployed a revision that never existed for six hours (#1032, #1033). It prints the resolved SHA before requesting admission.
 
-`scripts/rebuild.sh` always names its target as `revision`, and `POST /api/runtime/deployments` accepts a full 40-character commit SHA. A checkout install also accepts a unique prefix of at least seven hex characters on its tracked branch; an ambiguous or missing prefix is refused. Managed installs require the full SHA or a `ref`. The script accepts that SHA in either case and posts it lowercase; the default resolves the tip to one before sending. Nothing that reads as a started deployment — `deployment key: …`, `deployment admitted: …` — is printed until the endpoint has returned a valid receipt; a refused request prints its error on stderr and exits non-zero (#1309).
+`scripts/rebuild.sh` always names its target as `revision`, and `POST /api/runtime/deployments` accepts a full 40-character commit SHA. The endpoint also accepts a unique prefix of at least seven hex characters on the tracked branch. An ambiguous or missing prefix is refused before admission. A package install requires the resolved revision to be published. The script accepts that SHA in either case and posts it lowercase; the default resolves the tip to one before sending. Nothing that reads as a started deployment — `deployment key: …`, `deployment admitted: …` — is printed until the endpoint has returned a valid receipt; a refused request prints its error on stderr and exits non-zero (#1309).
+
+`deploy_exact_sha` submits `trackedRevision` to this endpoint. Every length from 7 through 40 must resolve on the configured branch. A launched deployer also supplies its granted `approvedRevision`, which the deployment owner checks before starting or joining work.
 
 A pinned redeploy or rollback still names its commit: `scripts/rebuild.sh <full commit SHA>`, or `LLV_DEPLOY_REVISION`. A revision the canonical repository does not carry is refused at admission with `revision <sha> not found in the canonical repository (fetched from <remote>)`.
 
@@ -123,12 +125,14 @@ The adapter protocol invokes one fixed executable with one action argument and
 sends one JSON object on stdin. Every action must be idempotent because restart
 recovery can replay it.
 
+For `resolve-revision`, match a 7–40 character hex prefix against the complete history of the configured tracked branch. Fetch missing history from the canonical remote when the checkout or managed mirror is shallow. Return `{ "revision": "<full commit SHA>" }` for a unique match. If the prefix is ambiguous or absent, exit successfully with `{ "revisionRefused": "<reason>" }`. The caller receives `deploy_revision_refused` with outcome `not-executed`. If the history is still incomplete or Git fails to fetch or read it, exit nonzero with the diagnostic. The host can resolve a revision while a build or promotion runs. Keep the lookup independent of those processes and their release state.
+
 `ViewerReleaseIdentity` is an object with string fields `image`, `container`,
 `endpoint`, and `revision`.
 
 | Action | JSON input |
 | --- | --- |
-| `resolve-revision` | `{ "revision": string }` — `origin/main`, `refs/heads/<branch>`, or a full commit SHA |
+| `resolve-revision` | `{ "trackedRevision": string }` resolves 7–40 hex characters against commits reachable from the fetched tracked branch. `{ "revision": string }` accepts `origin/main`, a canonical branch ref, a tracked-branch prefix, or a full canonical SHA for a pinned redeploy or rollback. |
 | `build-candidate` | `{ "deploymentId": string, "revision": string }` |
 | `start-candidate` | `{ "candidate": ViewerReleaseIdentity }` |
 | `current-release` | `{}` |
@@ -200,7 +204,15 @@ retakes the README pictures. Asking before publication is on until the operator
 chooses «Випустити й більше не питати» or turns the checkbox off.
 
 1. Start the release branch at the verified cut. Keep it there; do not merge
-   or rebase newer product changes into it. Run `bun scripts/bootstrap-release-tools.ts`.
+   or rebase newer product changes into it. Refresh the bootstrap itself before running it, so older cuts also receive a
+   compatible capture driver, verifier and publication hook.
+
+   ```sh
+   git fetch --no-tags origin main
+   git restore --source=FETCH_HEAD -- scripts/bootstrap-release-tools.ts
+   bun scripts/bootstrap-release-tools.ts
+   ```
+
    Limit the release PR's own changes to `CHANGELOG.md`, `package.json`,
    `bun.lock`, `patches/**`, `README.md`, `docs/media/readme/**` and `scripts/**`.
 2. Write the changelog from `git log --first-parent <last-release-cut>..<cut>`, including
@@ -211,11 +223,15 @@ chooses «Випустити й більше не питати» or turns the ch
    `package.json` and open the release PR with a `Release-Cut: <full-cut-sha>`
    line in its body.
 3. Build and run `scripts/capture-readme-media.ts` under isolated state through
-   `scripts/gate-slot.sh`. Commit the eight vectors and their provenance. Have
-   the pictures checked visually, then have the complete release reviewed.
+   `scripts/gate-slot.sh`. Set `LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/readme"`
+   in the preparation lane to retain the original run record. Commit the eight vectors together with the generated
+   `capture-run.json` and `provenance.json`. Regenerate the full set to correct
+   any capture metadata. Have the pictures checked visually, then have the
+   complete release reviewed.
 4. The ordinary merge queue refreshes and merges the reviewed PR. The review
    and publish stages in the successor lane use the clean checkout at that
-   exact integrated commit. Both run
+   exact integrated commit. Both set `LLV_README_EVIDENCE_DIR` to the preparation
+   lane’s retained `readme` directory and run
    `bun scripts/release-verify.ts --preflight --cut <full-cut-sha> --tag vX.Y.Z --pr <number>`
    with the version from that commit's `package.json`. Preflight verifies the
    merged PR, current `origin/main`, ancestry from the cut and README provenance.

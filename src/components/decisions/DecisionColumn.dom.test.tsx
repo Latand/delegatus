@@ -806,6 +806,31 @@ test("the pointer's Retry draws the message on its way at once, sends once, and 
 });
 
 
+test("a form whose one question is its title says it once: the options stand under the header, and the group keeps the question as its name", async () => {
+  const one = seatDecision({ title: "Deploy tonight?", questions: [{ id: "deploy", text: " Deploy  tonight? ", options: [{ label: "Yes", recommended: true }, { label: "No" }] }] });
+  const host = await render(<DecisionList project="project-a" initial={[one]} />);
+  const card = host.querySelector('[data-decision-card="open"]')!;
+  expect(card.querySelector("[data-prototype-question-number]")).toBeNull();
+  expect([...card.querySelectorAll("p, span")].filter((node) => !node.children.length && node.textContent?.replace(/\s+/g, " ").trim() === "Deploy tonight?")).toHaveLength(1);
+  expect(card.querySelector('[role="radiogroup"]')!.getAttribute("aria-label")).toBe(" Deploy  tonight? ");
+  expect(card.querySelectorAll('[data-prototype-option^="deploy:"]')).toHaveLength(2);
+  /* Another question, or a second one, is drawn with its number. */
+  await act(async () => { root!.render(<DecisionList key="two" project="project-a" initial={[seatDecision()]} />); });
+  expect(host.querySelectorAll("[data-prototype-question-number]")).toHaveLength(seatDecision().questions!.length);
+});
+
+test("«Withdraw form» is the last line of the open card's own footer, for a form, a saved record and a round with no questions", async () => {
+  for (const decision of [seatDecision(), failedRecord(), { ...taskDecision(), questions: undefined }]) {
+    const host = await render(<DecisionList project="project-a" initial={[decision]} />);
+    const withdraw = host.querySelector("[data-decision-withdraw]")!;
+    const footer = withdraw.closest("footer")!;
+    expect(footer.closest("[data-decision-card]")).not.toBeNull();
+    expect(footer.lastElementChild!.contains(withdraw)).toBe(true);
+    await act(async () => { root?.unmount(); });
+    root = null;
+  }
+});
+
 for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
   test(`withdraws a ${decided ? "saved answer" : "taskless form"} with local errors and retry (${lang})`, async () => {
     setLocale(lang);
@@ -842,4 +867,56 @@ for (const lang of ["en", "uk"] as const) for (const state of ["pending", "uncer
   expect(host.querySelector("[data-decision-delivery]")?.textContent).toBe(lang === "uk" ? "припинено" : "retired");
   expect(host.querySelector("[data-decision-retired]")?.textContent).toContain(lang === "uk" ? "30 хвилин" : "30 minutes");
   expect(host.querySelector("[data-decision-retry]")).toBeNull();
+});
+
+test("the cross-project list reads every project's forms, names each one's author and project, and answers each through its own project", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const legatusForm = seatDecision({ id: `pr_${"c".repeat(32)}`, title: "Roll back the release?", project: "legatus:install-1", createdAt: "2026-10-11T14:50:00.000Z" });
+  const otherSeat = seatDecision({ id: `pr_${"d".repeat(32)}`, title: "Rotate the seat?", project: "project-b", createdAt: "2026-10-11T14:10:00.000Z" });
+  let served = [taskDecision(), otherSeat, seatDecision(), legatusForm];
+  const reads: string[] = [];
+  const posts: Array<{ project: string; reviewId: string }> = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { project: string; reviewId: string };
+      posts.push(body);
+      served = served.filter((row) => row.id !== body.reviewId);
+      return new Response(JSON.stringify({ project: body.project, decisions: served.filter((row) => row.project === body.project) }));
+    }
+    reads.push(String(url));
+    return new Response(JSON.stringify({ project: "*", decisions: served }));
+  }) as unknown as typeof fetch;
+  const names: Record<string, string> = { "project-a": "Alpha", "project-b": "Beta" };
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: (project) => project.startsWith("legatus:") ? "Legatus" : names[project] ?? project }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  expect(reads[0]).toBe("/api/projects/decisions?scope=all");
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("4");
+  /* Every row says who asked and where from: Legatus's own form by its badge alone, an orchestrator's by its project, a task round by its project and task. */
+  const origin = (id: string) => host.querySelector(`[data-decision-row="${id}"] [data-decision-origin], [data-decision-review="${id}"] [data-decision-origin]`)!;
+  expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
+  expect(origin(legatusForm.id).textContent).toBe("Legatus");
+  expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
+  expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
+  expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
+  expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");
+
+  /* The newest, Legatus's own form, stands open; its answer goes to Legatus's project. */
+  expect(host.querySelector("[data-decision-expanded]")!.getAttribute("data-decision-expanded")).toBe(legatusForm.id);
+  await click(host.querySelector(`[data-decision-review="${legatusForm.id}"] [data-decision-send]`));
+  expect(posts).toEqual([expect.objectContaining({ project: "legatus:install-1", reviewId: legatusForm.id })]);
+  /* The other projects' forms stay listed; only the answered one leaves. */
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("3");
+  await click(host.querySelector(`[data-decision-row="${otherSeat.id}"]`));
+  await click(host.querySelector(`[data-decision-review="${otherSeat.id}"] [data-decision-send]`));
+  expect(posts[1]).toMatchObject({ project: "project-b", reviewId: otherSeat.id });
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("2");
 });

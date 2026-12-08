@@ -85,7 +85,7 @@ export function refusalMessage(repository, reason) {
    the path; or the scp form. */
 const REPOSITORY_URL = /^(?:(?:https?|ssh|git|git\+ssh|ssh\+git|git\+https):\/\/(?:[^@/]*@)?([^/:?#]+)(?::\d*)?\/|[^@/:]+@([^/:]+):)(.*)$/i;
 /** github.com under every name `gh` reduces to it: the host or a subdomain of it. */
-const isGitHubHost = (host) => /^(?:[a-z0-9-]+\.)*github\.com$/i.test(host);
+export const isGitHubHost = (host) => /^(?:[a-z0-9-]+\.)*github\.com$/i.test(host);
 
 /** `owner/name` out of a slug, a GitHub URL of any scheme, or `host/owner/name`,
     read the way `gh` reads a repository: a user name and a port are dropped, a
@@ -619,6 +619,11 @@ export async function runGh(args, ports) {
 const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"]);
 const URL_SHAPED = /^(?:[a-z][a-z0-9+.-]*:\/\/|[^@/:]+@[^/:]+:)/i;
 
+/** Literal destination of the wrapper's App rewrite, if this URL needs one. */
+export function appPushDestination(slug, env) {
+  return slug && isDeclaredRepository(slug, env) ? `${FORGE_PUSH_BASE}/${slug}.git` : null;
+}
+
 /**
  * Runs `git` for an agent or the engine. Returns the exit status.
  *
@@ -654,11 +659,12 @@ export async function runGit(args, ports) {
       const expanded = await ports.expandedUrl(git, scope, spelled);
       if (expanded && expanded !== spelled && URL_SHAPED.test(expanded)) slug = parseRepository(expanded);
     }
-    if (!slug || !isDeclaredRepository(slug, ports.env)) continue;
+    const destination = appPushDestination(slug, ports.env);
+    if (!destination) continue;
     /* Both keys, each for the whole spelling: the longest match wins, so a
        shorter rewrite of the operator's own cannot take the push elsewhere,
        and `insteadOf` is the one git applies to an explicit `pushurl`. */
-    const target = `url.${FORGE_PUSH_BASE}/${slug}.git`;
+    const target = `url.${destination}`;
     entries.push([`${target}.insteadOf`, spelled], [`${target}.pushInsteadOf`, spelled]);
   }
   if (entries.length === 0) return ports.exec(git, args, ports.env);
