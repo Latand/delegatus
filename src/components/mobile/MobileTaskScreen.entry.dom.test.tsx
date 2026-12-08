@@ -223,9 +223,10 @@ async function back(root: HTMLElement): Promise<void> {
   await settle();
 }
 
-test("a column card opens the task screen, and a card whose pipeline parked on a decision does too; ‹ returns to the board", async () => {
+test("a column card opens the task screen, and a card pinned by its pipeline's decision does too; ‹ returns to the board", async () => {
   const root = await board();
-  /* The parked lane is its seat's: t-data stands in Assigned without a need. */
+  /* The parked lane is its seat's: t-data stands in Assigned without a need,
+     so nothing pins it any more; the test keeps its name so its history stays one record. */
   const parked = q(root, '[data-phone-card="task:t-data"]')!;
   expect(parked.getAttribute("data-needs")).toBeNull();
   click(parked);

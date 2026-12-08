@@ -143,8 +143,8 @@ const TASKS: BoardTask[] = [
   task("t-off", ATLAS, "inbox", "An empty atlas task nobody started", null, { board: "hidden" } as Partial<BoardTask>),
 ];
 
-/* The ledger task's lane, parked on the operator: its card pins in Assigned,
-   and the bar's ⚠ counts it beside the mesh question. */
+/* The ledger task's lane, parked on a decision: its stop is its seat's, so
+   its card in Assigned draws no ⚠ and the bar's ⚠ does not count it. */
 const LANE = "lane-ledger-decide";
 const role = (roleId: string) => ({ roleId, access: roleId === "reviewer" ? "read-only" : "read-write", promptScaffold: null });
 const PIPELINES: Pipeline[] = [{
@@ -455,13 +455,13 @@ test("a screen the Overview cannot place sends the stack home, and the next card
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-ledger"]')));
 });
 
-/* The tabs' ⚠ marks count every project's waits on the Overview; the bar's ⚠
-   counts forms (operator, 2026-12-04), so a parked lane and a worker's
-   question draw none there. */
-test("the Overview's tabs mark a parked lane and a worker's question, and the bar draws no ⚠ for them", async () => {
+/* The tabs' ⚠ marks count every project's waits on the Overview, and a
+   parked lane is no wait: its stop is its seat's. The bar's ⚠ counts forms
+   (operator, 2026-12-04), so the worker's question draws none there. */
+test("the Overview's tabs mark a worker's question and no parked lane, and the bar draws no ⚠ for them", async () => {
   const host = await mountOverview();
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 2);
-  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')?.textContent).toBe("1");
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')).toBeNull();
   expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
   expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
   expect(host.querySelector('[data-mobile2-open="attention"]')).toBeNull();
@@ -475,7 +475,7 @@ test("the Overview's tabs mark a parked lane and a worker's question, and the ba
 test("a conversation opened from a task screen over the Overview keeps the Overview's scope, and ‹ walks back through the stack", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 2);
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
   await tap(cardTitled(host, "Unblock the mesh migration"));
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
@@ -557,7 +557,7 @@ test("Forward and a reload bring a conversation back over the Overview", async (
 test("a search result on the Overview opens its conversation over it, and ‹ comes back to the Overview", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 2);
+  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
 
   await act(async () => { dom.location.hash = transcriptFocusHash(MESH_LOOSE); });
