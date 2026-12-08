@@ -37,6 +37,7 @@ export type DiskCleanerPass = {
     missingErrorDetails?: number;
     journalIssues?: string[];
     journalReadFailed?: true;
+    journalHasErrorDetails?: true;
     incomplete: boolean;
     retained?: { fingerprint: string; stamp: string; retryAt: number };
     /** The pass stopped early because running processes could not be read. */

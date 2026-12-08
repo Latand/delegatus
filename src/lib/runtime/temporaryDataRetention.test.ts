@@ -171,7 +171,7 @@ test.each([true, false])("evidence replay settles the authorizing pass across tw
     expect(fs.readFileSync(cleanerJournalFile(successor), "utf8")).toBe("");
     const audit = fs.readFileSync(cleanerJournalFile(owner), "utf8");
     const reports = fs.readFileSync(diskCleanerReportsFile(), "utf8");
-    expect(audit.trim().split("\n").map(line => JSON.parse(line))).toEqual([intent, { ...intent, phase: "removed", at: expect.any(String) }]);
+    expect(audit.split("\n").filter(Boolean).map(line => JSON.parse(line))).toEqual([intent, { ...intent, phase: "removed", at: expect.any(String) }]);
     expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 0, removed: { evidence: intent.bytes } });
     const corrected = await diskCleanerSignals(project);
     expect(corrected).toHaveLength(1);

@@ -33,6 +33,10 @@ export function cleanerJournalFile(id: string) {
   return file;
 }
 
+// A leading newline keeps each append independent of a torn preceding row.
+// The tab identifies diagnostic rows even if the write stops before the JSON.
+const ERROR_LINE_PREFIX = "\t";
+
 /** A failed intent write blocks its mutation. A surviving intent without a
  * completion stays visible as uncertain, including after a process exit. */
 export function cleanerJournal(id: string, kind: DiskCleanerClass): CleanerJournal {
@@ -40,7 +44,8 @@ export function cleanerJournal(id: string, kind: DiskCleanerClass): CleanerJourn
   return (phase, directory, bytes, proof) => {
     const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
     try {
-      fs.writeFileSync(fd, JSON.stringify({ phase, path: directory, bytes, class: kind, proof, at: new Date().toISOString() }) + "\n");
+      const row = Buffer.from(`\n${JSON.stringify({ phase, path: directory, bytes, class: kind, proof, at: new Date().toISOString() })}\n`);
+      if (fs.writeSync(fd, row) !== row.length) throw new Error("short Cleaner audit write");
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
   };
@@ -62,10 +67,11 @@ export async function appendCleanerErrors(id: string, errors: CleanerErrorRecord
     | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     if (!(await file.stat()).isFile()) throw new Error("invalid Cleaner journal");
-    // An interrupted append can leave a torn last line. Start a new line so
-    // that a removal write failure cannot swallow its own error record.
     const timestamp = new Date(at).toISOString();
-    await file.appendFile("\n" + errors.map(error => JSON.stringify({ phase: "error", ...error, at: timestamp })).join("\n") + "\n");
+    const rows = errors.map(error => ERROR_LINE_PREFIX + JSON.stringify({ phase: "error", ...error, at: timestamp }));
+    const batch = Buffer.from(`\n${rows.join("\n")}\n`);
+    // A retry of the unwritten suffix could interleave with audit recovery.
+    if ((await file.write(batch)).bytesWritten !== batch.length) throw new Error("short Cleaner diagnostic write");
     await file.sync();
   } finally { await file.close(); }
 }
@@ -126,6 +132,7 @@ export function cleanerJournalDiagnostics(journal: Awaited<ReturnType<typeof rea
     missingErrorDetails: passErrors - journal.errorNumbers.size - archivedErrors,
     journalIssues: journal.journalIssues.length ? journal.journalIssues : undefined,
     journalReadFailed: journal.journalReadFailed || undefined,
+    journalHasErrorDetails: journal.errorNumbers.size > 0 || undefined,
   };
 }
 
@@ -140,7 +147,7 @@ async function readCleanerAudit(binding: CleanerAuditBinding, kind: DiskCleanerC
     const lines = createInterface({ input, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
-        if (!line) continue;
+        if (!line || line.startsWith(ERROR_LINE_PREFIX)) continue;
         const entry = JSON.parse(line);
         if (entry.phase === "error") continue;
         if (entry.path !== directory || entry.class !== kind) continue;

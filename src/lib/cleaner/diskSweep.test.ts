@@ -131,7 +131,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       path: dirs.get(name), reason: "scratch owner project unproven or outside Cleaner pass",
     }));
     expect(result.kept.map(row => row.reason).join("\n")).toContain("touched within three hours");
-    const rows = fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const rows = fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(rows.slice(0, 4)).toEqual((["clear", "alias"] as const).flatMap(name => ["intent", "removed"].map(phase => expect.objectContaining({
       phase, class: "attempt-temp", path: dirs.get(name), bytes: expect.any(Number), proof: expect.stringContaining("settled lane"),
     }))));
@@ -260,7 +260,7 @@ test.skipIf(process.platform !== "linux")("aged evidence is reclaimed while a ta
     ]));
     const oldLaneFolder = path.dirname(evidence.old!);
     expect(fs.existsSync(oldLaneFolder)).toBe(false);
-    expect(fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+    expect(fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)))
       .toEqual([evidence.old, oldLaneFolder].flatMap(directory => ["intent", "removed"].map(phase =>
         expect.objectContaining({ phase, class: "evidence", path: directory }))));
   } finally {
@@ -300,7 +300,7 @@ test.skipIf(process.platform !== "linux")("a bare Git evidence repository is pre
     expect(fs.existsSync(path.join(bare, "objects", object.stdout.trim().slice(0, 2), object.stdout.trim().slice(2)))).toBeTrue();
     expect(fs.existsSync(capture)).toBeFalse();
     expect(reports.flatMap(report => report.kept)).toContainEqual(expect.objectContaining({ path: bare, reason: expect.stringContaining("git-data") }));
-    const journal = fs.readFileSync(cleanerJournalFile(id), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const journal = fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(journal.filter(row => row.path === capture).map(row => row.phase)).toEqual(["intent", "removed"]);
     expect(journal.some(row => row.path === bare)).toBeFalse();
   } finally {
@@ -327,7 +327,7 @@ test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks
       input: null, activatedBy: null, output: null, verdict: null, error: null,
     }] }];
     savePipelines([lane]);
-    const directories = ["first", "second", "third"].map(name => statePath("scratch", `llv-stage-${name}`));
+    const directories = ["root01", "root02", "root03"].map(name => statePath("scratch", `llv-stage-${name}`));
     const store = new AttemptTempStore();
     try {
       for (const directory of directories) {

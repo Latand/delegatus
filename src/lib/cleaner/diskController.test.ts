@@ -299,7 +299,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     expect(later.releases).toBe(0);
     expect(later.pass.id).toBe(newlyCritical.pass.id);
     expect(later.signals).toHaveLength(3);
-    const rows = fs.readFileSync(path.join(env.LLV_STATE_DIR!, "disk-cleaner", `${first.pass.id}.ndjson`), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const rows = fs.readFileSync(path.join(env.LLV_STATE_DIR!, "disk-cleaner", `${first.pass.id}.ndjson`), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(rows).toEqual(["intent", "removed"].map(phase => expect.objectContaining({
       phase, class: "release", path: "/fixture/release", bytes: 4096, proof: "verified release",
     })));
@@ -329,7 +329,7 @@ function restartedViewer(prefix: string) {
       import fs from "node:fs";
       import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
       import { diskCleanerAllowed, readDiskCleanerPass } from "./src/lib/cleaner/diskState";
-      import { cleanerJournal, cleanerJournalFile, diskCleanerReportsFile, settleCleanerAudit } from "./src/lib/cleaner/diskJournal";
+      import { cleanerAuditPending, cleanerJournal, cleanerJournalFile, diskCleanerReportsFile, settleCleanerAudit } from "./src/lib/cleaner/diskJournal";
       import { diskCleanerSignals, reconcileDiskCleanerReport } from "./src/lib/cleaner/diskReport";
       import { clearBackoff, passState } from "./src/lib/maintenance/passLedger";
       import { updateOperatorSettings } from "./src/lib/operator/settings";
@@ -406,7 +406,7 @@ test("the pass journal explains each counted error, and the seat keeps distinct 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
-test.each(["append", "sync", "create"])("the seat can find error details when journal %s fails", async failure => {
+test.each(["append", "sync", "create", "close"])("the seat can find error details when journal %s fails", async failure => {
   const { root, run } = restartedViewer("disk-cleaner-journal-failure-");
   try {
     const result = await run(`
@@ -419,7 +419,14 @@ test.each(["append", "sync", "create"])("the seat can find error details when jo
       };
       let appendFailed = false;
       fs.promises.open = async (file, flags, ...args) => {
-        if (String(file).endsWith(".ndjson") && typeof flags === "number" && flags & fs.constants.O_APPEND && !appendFailed) {
+        if (!String(file).endsWith(".ndjson") || typeof flags !== "number") return openFile(file, flags, ...args);
+        if (failure === "close" && !(flags & fs.constants.O_APPEND)) {
+          const handle = await openFile(file, flags, ...args);
+          const close = handle.close.bind(handle);
+          handle.close = async () => { await close(); throw new Error("fixture journal close failed: EIO"); };
+          return handle;
+        }
+        if ((failure === "append" || failure === "sync") && flags & fs.constants.O_APPEND && !appendFailed) {
           appendFailed = true;
           if (failure === "append") throw new Error("fixture journal append refused");
           const handle = await openFile(file, flags, ...args);
@@ -443,7 +450,7 @@ test.each(["append", "sync", "create"])("the seat can find error details when jo
       const [archived] = JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"));
       output({ label: signal.label, archived, rows: failure === "create" ? [] : rows(archived.id) });
     `, NOW);
-    expect(result.archived.finished).toMatchObject({ errors: 1, missingErrorDetails: 0 });
+    expect(result.archived.finished).toMatchObject({ errors: failure === "close" ? 2 : 1, missingErrorDetails: 0 });
     expect(result.label).toContain("disk-cleaner/reports.json");
     if (failure === "create") {
       expect(result.calls).toEqual([]);
@@ -451,6 +458,14 @@ test.each(["append", "sync", "create"])("the seat can find error details when jo
       expect(result.archived.errorFallback).toEqual([{
         number: 1, operation: "create pass journal", reason: "fixture journal creation refused", writeError: "fixture journal creation refused",
       }]);
+    } else if (failure === "close") {
+      expect(result.rows).toContainEqual({ phase: "error", number: 1, operation: "release retention", path: "fixture/held",
+        reason: "fixture release failure", at: new Date(NOW).toISOString() });
+      expect(result.archived.finished).toMatchObject({ removed: { release: 1024 ** 3 }, journalReadFailed: true,
+        journalIssues: ["Read pass journal: fixture journal close failed: EIO"] });
+      expect(result.archived.errorFallback).toBeUndefined();
+      expect(result.label).toContain(`Журнал disk-cleaner/${result.archived.id}.ndjson`);
+      expect(result.label).toContain("Діагностика помилки читання журналу");
     } else {
       expect(result.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
       expect(result.label).toContain("релізи 1.00 GiB");
@@ -460,6 +475,71 @@ test.each(["append", "sync", "create"])("the seat can find error details when jo
       }]);
       expect(result.rows.filter((row: { phase: string }) => row.phase === "error")).toHaveLength(failure === "sync" ? 1 : 0);
     }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test.each(["short-write", "ENOSPC"])("a torn diagnostic append leaves later removals and audit recovery intact (%s)", async failure => {
+  const { root, run } = restartedViewer("disk-cleaner-torn-diagnostic-");
+  try {
+    const first = await run(`
+      const failure = ${JSON.stringify(failure)};
+      const openFile = fs.promises.open;
+      fs.promises.open = async (file, flags, ...args) => {
+        const handle = await openFile(file, flags, ...args);
+        if (String(file).endsWith(".ndjson") && flags & fs.constants.O_APPEND) {
+          const write = handle.write.bind(handle);
+          const inject = async buffer => {
+            const short = await write(buffer.subarray(0, failure === "short-write" ? 2 : 32));
+            if (failure === "ENOSPC") throw new Error("fixture diagnostic append failed: ENOSPC");
+            return short;
+          };
+          handle.write = inject;
+          handle.appendFile = async data => { await inject(Buffer.from(data)); };
+        }
+        return handle;
+      };
+      try {
+        await reconcileAutomaticDiskCleaner(pressure(), ports({
+          releases: async id => {
+            cleanerJournal(id, "release")("intent", "fixture/pending", 8192, "pending fixture");
+            return { kept: [], errors: 1, errorDetails: [{ path: "fixture/held", reason: "fixture release failure" }] };
+          },
+          sweep: async request => {
+            if (request.class === "evidence") {
+              const audit = cleanerJournal(request.id, "evidence");
+              audit("intent", "fixture/evidence", 4096, "validated fixture");
+              audit("removed", "fixture/evidence", 4096, "validated fixture");
+            }
+            return empty;
+          },
+        }));
+      } finally { fs.promises.open = openFile; }
+      output({});
+    `, NOW);
+    expect(first.pass.errorFallback).toEqual([{
+      number: 1, operation: "release retention", path: "fixture/held", reason: "fixture release failure",
+      writeError: failure === "short-write" ? "short Cleaner diagnostic write" : "fixture diagnostic append failed: ENOSPC",
+    }]);
+    expect(first.pass.finished).toMatchObject({ errors: 2, missingErrorDetails: 0, uncertain: 1, removedCount: 1,
+      removed: { release: 0, evidence: 4096 }, journalIssues: [expect.stringContaining("Read journal line")] });
+
+    const resumed = await run(`
+      const id = readDiskCleanerPass().id;
+      const binding = { passId: id, proof: "pending fixture", bytes: 8192 };
+      const directory = "fixture/pending";
+      const wasPending = await cleanerAuditPending(binding, "release", directory);
+      await settleCleanerAudit(binding, "release", directory, "refused");
+      await settleCleanerAudit(binding, "release", directory, "refused");
+      await reconcileDiskCleanerReport(id);
+      const [archived] = JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"));
+      const lines = fs.readFileSync(cleanerJournalFile(id), "utf8").split("\\n");
+      output({ wasPending, pending: await cleanerAuditPending(binding, "release", directory), archived,
+        refused: lines.filter(line => line.startsWith('{"phase":"refused"')).map(line => JSON.parse(line)) });
+    `, NOW + 1);
+    expect(resumed).toMatchObject({ wasPending: true, pending: false, archived: { finished: {
+      errors: 2, missingErrorDetails: 0, uncertain: 0, removedCount: 1, removed: { release: 0, evidence: 4096 },
+    } } });
+    expect(resumed.refused).toEqual([expect.objectContaining({ phase: "refused", path: "fixture/pending", bytes: 8192 })]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 

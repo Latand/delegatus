@@ -133,9 +133,11 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",
-    result.journalReadFailed ? "" : `Журнал disk-cleaner/${pass.id}.ndjson`,
-    pass.errorFallback?.length || result.journalIssues?.length
-      ? `Діагностика збоїв журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.` : "",
+    !result.journalReadFailed || result.journalHasErrorDetails ? `Журнал disk-cleaner/${pass.id}.ndjson` : "",
+    result.journalReadFailed && !pass.journalUnavailable
+      ? `Діагностика помилки читання журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.`
+      : pass.errorFallback?.length || result.journalIssues?.length
+        ? `Діагностика збоїв журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.` : "",
     missing ? `Для ${missing} з підрахованих помилок причини недоступні.` : "",
   ].filter(Boolean).join("\n");
 }
