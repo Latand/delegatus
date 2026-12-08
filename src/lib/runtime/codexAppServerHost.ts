@@ -2719,6 +2719,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
        one the request was actually issued against rather than whatever the turn
        axis drifted to while the insertion was being observed. */
     const turnAtActuation = this.activeTurnId;
+    /* The native RPC has no expected-turn parameter. Local observations cannot
+       bind its eventual actuation to a live turn, so refuse before writing. */
+    if (request.expectedTurnId !== undefined || turnAtActuation !== null) {
+      throw new StructuredInjectError("stale-turn", "refused");
+    }
     const items = [{
       type: "message",
       role: "user",

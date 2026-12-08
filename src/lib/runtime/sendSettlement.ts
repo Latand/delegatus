@@ -764,6 +764,7 @@ function pristineReservation(delivery: HeldDelivery): boolean {
     attempt's own row, which ages from its OWN admission. */
 interface SettlementSubject {
   operationId: string;
+  kind: "send" | "steer" | "inject";
   conversationId: ViewerConversationId;
   acceptedAt: string;
   settleable: boolean;
@@ -795,6 +796,7 @@ function settlementSubjectForRow(
       || retainedFailedSwitch);
   return {
     operationId: row.command.operationId,
+    kind: row.command.kind,
     conversationId: row.conversationId,
     acceptedAt: failedSwitch ? reservation?.createdAt ?? row.createdAt
       : "state" in row ? acceptedAtOf(row) : row.createdAt,
@@ -836,6 +838,11 @@ function pastSettlementDeadline(
   ports: SendSettlementPorts,
 ): boolean {
   if (!subject.settleable) return false;
+  const conversation = file.conversations[resolveConversationAlias(file, subject.conversationId)];
+  /* The model-only replacement barrier owns pristine context until the new
+     writer publishes (or the switch is cancelled), even after admission age. */
+  if (subject.kind === "inject" && (conversation?.reconfigure?.status === "applying"
+    || conversation?.reconfigure?.status === "queued")) return false;
   if (recipientProvenDead(file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
@@ -1447,7 +1454,7 @@ async function settleSendReceipt(
       () => client.operationStatus(journalOperationId), readMs,
       "the delivery journal status is unavailable after a refused fence",
     );
-    if (current.readable && current.value
+    if (fenced.reason.includes("recipient writer custody") && current.readable && current.value
       && ["pending", "queued"].includes(current.value.receipt.status)
       && pristineJournalAdmission(current.value.receipt)) {
       if (!canExpire()) return recipientChanged ? reobserve() : sendReceiptFor(

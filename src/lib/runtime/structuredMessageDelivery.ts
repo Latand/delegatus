@@ -158,7 +158,7 @@ export interface StructuredMessageDependencies {
   enabled?: () => boolean;
   client?: () => RuntimeHostClient | null;
   registry?: () => AgentRegistry;
-  kick?: (freshAdmission?: boolean, conversationId?: string) => void | Promise<void>;
+  kick?: (freshAdmission?: boolean, conversationId?: string, operationId?: string) => void | Promise<void>;
   requestMigrationTick?: () => void;
   startupFailed?: () => boolean;
   startupRecovered?: () => void;
@@ -1753,6 +1753,38 @@ export async function enqueueStructuredMessage(
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       return acceptedHeld(reservation.command.operationId, conversation.id);
     }
+    if (reservation.command.kind === "inject") {
+      /* Replays share the original operation. They must wait for its writer
+         decision, and a still-pristine admission can be refused atomically. */
+      let writerAcknowledged = false;
+      try {
+        await (dependencies.kick ?? kickStructuredDeliveryQueue)(true, reservation.runtimeConversationId, reservation.command.operationId);
+        writerAcknowledged = true;
+      }
+      catch { /* Resolve from the journal; a wake failure is not a verdict. */ }
+      try { result = await client.operationStatus(reservation.command.operationId); }
+      catch { result = null; }
+      if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+        return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+          status: 409, operationId: result.operationId, receipt: result.receipt };
+      }
+      if (result && (result.receipt.status === "pending" || result.receipt.status === "queued")) {
+        try {
+          result = await client.transitionOperation(reservation.command.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+        } catch { try { result = await client.operationStatus(reservation.command.operationId); } catch { result = null; } }
+        if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+          return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+            status: 409, operationId: result.operationId, receipt: result.receipt };
+        }
+      }
+      if (!result || (result.receipt.status !== "delivered"
+        && !(result.receipt.status === "delivering" && writerAcknowledged))) {
+        return { ok: false, structured: true, outcome: "failed", error: "context injection awaits writer acknowledgement",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
+    }
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
     return { ok: true, structured: true, target: conversation.id,
       outcome: result.receipt.status === "delivering" ? "delivering" : "queued",
@@ -2288,10 +2320,12 @@ export async function enqueueStructuredMessage(
        pass to reach the writer's pre-write decision and native acknowledgement;
        if it cannot, remove the still-pristine journal effect and return a
        refusal so the composer restores its draft and attachments. */
+    let writerAcknowledged = false;
     if (assigned.command.kind === "inject" && typeof receipt.turnId === "string"
       && (receipt.status === "pending" || receipt.status === "queued")) {
       try {
-        await kick(true, assigned.runtimeConversationId);
+        await kick(true, assigned.runtimeConversationId, result.operationId);
+        writerAcknowledged = true;
       } catch {
         // Resolve from the journal below; a failed wake alone proves nothing.
       }
@@ -2300,7 +2334,8 @@ export async function enqueueStructuredMessage(
       if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
         result = current;
         receipt = current.receipt;
-      } else if (current && (current.receipt.status === "delivering" || current.receipt.status === "delivered")) {
+      } else if (current && (current.receipt.status === "delivered"
+        || (current.receipt.status === "delivering" && writerAcknowledged))) {
         // `delivering` is returned only after executeInjection has received the
         // writer's acknowledgement; canonical read-back settles separately.
         result = current;
@@ -2317,7 +2352,8 @@ export async function enqueueStructuredMessage(
           if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
             result = current;
             receipt = current.receipt;
-          } else if (current && (current.receipt.status === "delivering" || current.receipt.status === "delivered")) {
+          } else if (current && (current.receipt.status === "delivered"
+            || (current.receipt.status === "delivering" && writerAcknowledged))) {
             result = current;
             receipt = current.receipt;
           } else {

@@ -1257,14 +1257,28 @@ export class RuntimeJournal {
         ).get(`effect:${operationId}`);
         const binding = effect ? record(JSON.parse(effect.payload_json).binding) : {};
         const session = this.entity<RuntimeSession>("session", command.conversationId);
-        if (typeof binding.writerClaim !== "string" || !session?.writerClaim
-          || binding.writerClaim !== session.writerClaim) {
+        const pendingReconfigureId = session?.pendingReconfigure?.operationId;
+        const pendingReconfigureReceipt = typeof pendingReconfigureId === "string"
+          ? this.db.query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM operations WHERE operation_id = ?")
+            .get(pendingReconfigureId)
+          : null;
+        const pendingReconfigureStatus = pendingReconfigureReceipt
+          ? (JSON.parse(pendingReconfigureReceipt.receipt_json) as RuntimeOperationReceipt).status : null;
+        if (["pending", "queued", "applying"].includes(pendingReconfigureStatus ?? "")
+          || session?.writerStatus === "starting" || session?.writerStatus === "handoff") {
+          throw new Error("recipient writer custody is pending replacement");
+        }
+        /* Older send/steer rows predate persisted bindings; they retain the
+           bounded legacy settlement path. A present binding still fences a
+           replacement atomically with this transition. */
+        if (typeof binding.writerClaim === "string" && session?.writerClaim
+          && binding.writerClaim !== session.writerClaim) {
           throw new Error("recipient writer custody changed before the dead-recipient fence");
         }
       }
       const confirming = options.confirmedDelivery === true;
       if (confirming) {
-        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer")) {
+        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer" && command.kind !== "inject")) {
           throw new Error("confirmed delivery requires a delivered message");
         }
         if (this.recordedDeliveryActionInTransaction(operationId, previous)?.winner === "discard") {

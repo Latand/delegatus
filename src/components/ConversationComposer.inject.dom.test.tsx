@@ -534,6 +534,7 @@ test("a refusal gives the draft back instead of reporting success", async () => 
 
 test.each([
   { reason: "stale-turn", message: "the delivery key was stale" },
+  { reason: "stale-generation", message: "the delivery key was stale" },
   { reason: "live-context-not-acknowledged", message: "The current turn could not confirm context delivery. Your draft is back." },
 ])("a writer refusal ($reason) restores the context draft and attachment", async ({ reason, message }) => {
   turn = "running";

@@ -3,13 +3,13 @@ import { DeliveryWake } from "./deliveryWake";
 /* Startup adoption and route handlers can run in separate Next bundle realms.
    The Node process object carries the kick across those realm boundaries. */
 const signalStore = process as typeof process & {
-  __llvStructuredDeliveryKick?: ((freshAdmission?: boolean, conversationId?: string) => void | Promise<void>) | null;
+  __llvStructuredDeliveryKick?: ((freshAdmission?: boolean, conversationId?: string, operationId?: string) => void | Promise<void>) | null;
   __llvStructuredDeliveryRequest?: (() => void | Promise<void>) | null;
   __llvStructuredDeliveryRequestRun?: { token: object; owner: () => void | Promise<void>; acknowledgement: Promise<void>;
     wake: DeliveryWake; outcome: { settled: boolean } } | null;
 };
 
-export function setStructuredDeliveryKick(next: ((freshAdmission?: boolean, conversationId?: string) => void | Promise<void>) | null,
+export function setStructuredDeliveryKick(next: ((freshAdmission?: boolean, conversationId?: string, operationId?: string) => void | Promise<void>) | null,
   request?: () => void | Promise<void>): void {
   signalStore.__llvStructuredDeliveryKick = next;
   signalStore.__llvStructuredDeliveryRequest = next ? request ?? null : null;
@@ -56,6 +56,6 @@ export function requestStructuredDeliveryQueue(waitMs = 5_000): void | Promise<v
   });
 }
 
-export function kickStructuredDeliveryQueue(freshAdmission = false, conversationId?: string): void | Promise<void> {
-  return freshAdmission ? signalStore.__llvStructuredDeliveryKick?.(true, conversationId) : signalStore.__llvStructuredDeliveryKick?.();
+export function kickStructuredDeliveryQueue(freshAdmission = false, conversationId?: string, operationId?: string): void | Promise<void> {
+  return freshAdmission ? signalStore.__llvStructuredDeliveryKick?.(true, conversationId, operationId) : signalStore.__llvStructuredDeliveryKick?.();
 }

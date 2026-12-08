@@ -953,6 +953,8 @@ export class StructuredDeliveryQueue {
   /** #1560: injections whose engine write is done and whose canonical evidence
       is still being read, detached from the pass that issued them. */
   private readonly activeInjections = new Map<string, Promise<void>>();
+  private readonly injectionAcks = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  private readonly requestedInjectionAcks = new Set<string>();
   /** The conversations those compactions belong to. Reads block on this rather
       than on a whole-group barrier, so an unfinished compaction holds messages
       without holding kill, interrupt, or answer. */
@@ -1056,10 +1058,11 @@ export class StructuredDeliveryQueue {
 
   /** Admission names its recipient. Share the ordinary target lane and all
       its fences, without joining the general listing or native sweep. */
-  drainFreshAdmission(conversationId: string): Promise<void> {
+  drainFreshAdmission(conversationId: string, operationId?: string): Promise<void> {
     if (this.retirementExecutor.retired) return Promise.resolve();
+    if (operationId) this.requestedInjectionAcks.add(operationId);
     const running = this.freshDrains.get(conversationId);
-    if (running) { this.freshReruns.add(conversationId); return running; }
+    if (running) { this.freshReruns.add(conversationId); return running.then(() => this.waitInjectionAck(operationId)); }
     this.retirementExecutor.draining = true;
     const run = (async () => {
       do {
@@ -1068,7 +1071,7 @@ export class StructuredDeliveryQueue {
         // A lane outliving the pass takes over the owed wake when it ends.
         if (this.lanes.has(conversationId)) break;
       } while (this.freshReruns.has(conversationId) && !this.retirementExecutor.retired);
-    })().finally(() => {
+    })().then(() => this.waitInjectionAck(operationId)).finally(() => {
       this.freshDrains.delete(conversationId);
       this.retirementExecutor.draining = this.activeDrain !== null || this.freshDrains.size > 0;
       if (!this.retirementExecutor.draining && this.retirementExecutor.pendingClaims.size === 0) retirementExecutors.delete(this.executorId);
@@ -1076,6 +1079,15 @@ export class StructuredDeliveryQueue {
     });
     this.freshDrains.set(conversationId, run);
     return run;
+  }
+
+  private async waitInjectionAck(operationId?: string): Promise<void> {
+    if (!operationId) return;
+    const ack = this.injectionAcks.get(operationId);
+    this.requestedInjectionAcks.delete(operationId);
+    if (!ack) throw new Error("context injection writer acknowledgement is unavailable");
+    await ack.promise;
+    this.injectionAcks.delete(operationId);
   }
 
   private resumeFreshAdmission(conversationId: string): void {
@@ -3506,10 +3518,22 @@ export class StructuredDeliveryQueue {
        read. Re-issuing here would be a second insertion, which the engine does
        not deduplicate. */
     if (this.activeInjections.has(effect.operationId)) return true;
+    /* Hold model-only reconfiguration from the beginning of this attempt,
+       including the native RPC interval before it acknowledges or refuses. */
+    this.activeInjections.set(effect.operationId, Promise.resolve());
+    let acknowledge: (() => void) | null = null;
+    if (this.requestedInjectionAcks.has(effect.operationId)) {
+      let resolve!: () => void;
+      const acknowledgement = new Promise<void>(done => { resolve = done; });
+      acknowledge = resolve;
+      this.injectionAcks.set(effect.operationId, { promise: acknowledgement, resolve });
+    }
+    const releaseAttempt = () => { acknowledge?.(); this.activeInjections.delete(effect.operationId); };
     const assertOwner = this.captureHostOwner(effect.conversationId, host);
     const binding = effect.binding;
     const current = await readEvidence(() => this.port.injectionBinding?.(effect.conversationId) ?? null);
     if (!current.readable) {
+      releaseAttempt();
       this.retrySoon();
       return false;
     }
@@ -3517,11 +3541,13 @@ export class StructuredDeliveryQueue {
       || binding.threadId !== current.value.threadId || binding.accountId !== current.value.accountId
       || binding.writerClaim !== current.value.writerClaim) {
       await this.transitionUnlessSettled(effect.operationId, wakeIfIdle ? "queued" : "failed", { reason: "stale-generation" });
+      releaseAttempt();
       if (wakeIfIdle) this.retrySoon();
       return true;
     }
     if (!hostSupportsInject(host)) {
       await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "unsupported-injection" });
+      releaseAttempt();
       return true;
     }
     /* The fence is re-read here because admission's verdict is older than this
@@ -3530,11 +3556,12 @@ export class StructuredDeliveryQueue {
        so a stale fence costs no durable actuation record at all. */
     if (effect.turnId !== undefined && effect.turnId !== health.turnId) {
       await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-turn" });
+      releaseAttempt();
       return true;
     }
     /* The reads above can outlast this executor: a successor that replaced it,
        or a pass that let its lane go, may be handing this operation over now. */
-    if (lane?.released || this.retirementExecutor.retired) return false;
+    if (lane?.released || this.retirementExecutor.retired) { releaseAttempt(); return false; }
     if (!await this.transitionUnlessSettled(effect.operationId, "delivering", {
       turnId: health.turnId,
       reason: deliveringOwnershipReason(wakeIfIdle ? `context:${this.executorId}` : this.executorId, { readable: true, value: binding.writerClaim }),
@@ -3543,14 +3570,16 @@ export class StructuredDeliveryQueue {
        answers a second `delivering` write as a replay, and the engine does not
        deduplicate an insertion, so a second executor has to be refused here. */
     { fromStatuses: ["pending", "queued"] })) {
+      releaseAttempt();
       return true;
     }
-    if (lane?.released) return false;
+    if (lane?.released) { releaseAttempt(); return false; }
     if (this.retirementExecutor.retired) {
       /* Replaced while the fence was being written. Nothing was handed over,
          so the operation goes back to the queue for the executor that drains
          this conversation now. */
       await this.transitionUnlessSettled(effect.operationId, "queued", { reason: "executor-retired" }, { fromStatuses: ["delivering"] });
+      releaseAttempt();
       return false;
     }
     this.noteWait(effect, "dispatching", { lane, attempted: true, wake: "event" });
@@ -3590,6 +3619,7 @@ export class StructuredDeliveryQueue {
         ...(effect.selectedContext ? { selectedContext: effect.selectedContext } : {}),
         ...(effect.origin ? { origin: effect.origin } : {}),
       }, authorize);
+      acknowledge?.();
     } catch (error) {
       const reason = failureReason(error);
       /* A REFUSED injection wrote nothing and can say so plainly. Anything else
@@ -3597,23 +3627,28 @@ export class StructuredDeliveryQueue {
          context is absent when it may be sitting in the thread. */
       if (error instanceof StructuredDispatchDeferredError) {
         await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
+        releaseAttempt();
         this.retrySoon();
         return true;
       }
       if (error instanceof StructuredSendRefusedError) {
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
+        releaseAttempt();
         return true;
       }
       if (error instanceof StructuredInjectError && error.phase === "refused") {
         if (wakeIfIdle) {
           await this.transitionUnlessSettled(effect.operationId, "queued", { reason });
+          releaseAttempt();
           this.retrySoon();
           return true;
         }
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
+        releaseAttempt();
         return true;
       }
       await this.terminalizeUnverified(effect.operationId, `${INJECTION_UNVERIFIED_AFTER_ACTUATION}: ${reason}`);
+      releaseAttempt();
       return true;
     }
     /* THE ENGINE WRITE IS DONE; WHAT IS LEFT IS READING IT BACK.

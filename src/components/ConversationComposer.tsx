@@ -5486,7 +5486,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         && answer.receipt.idempotencyKey === clientMessageId
         && answer.receipt.conversationId === structuredSession.session.conversationId
         && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn"
-          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED);
+          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED || answer.receipt.reason === "stale-generation");
       const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
       const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
       const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");

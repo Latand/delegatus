@@ -138,6 +138,35 @@ test("a dead-recipient fence cannot remove an inject after replacement writer cu
   } finally { journal.close(); }
 });
 
+test("a pending model replacement protects a pristine injection before the new claim is published", () => {
+  const journal = journalWithSession("pending-replacement-custody", { turn: "running", inject: true, activeTurnId: "turn-live" });
+  try {
+    const change = journal.executeOperation({ kind: "reconfigure", conversationId: "conv-one",
+      operationId: "model-change-pending", idempotencyKey: "model-change-pending",
+      model: "fixture-model", effort: "high", fast: false });
+    const admitted = journal.executeOperation(injectCommand({ operationId: "pending-replacement-inject" }));
+    journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
+      conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
+      hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
+      writerClaim: "owner:1", pendingReconfigure: { operationId: change.operationId, model: "fixture-model" },
+    } });
+    expect(() => journal.transitionOperation(admitted.operationId, "failed", { reason: "dead recipient" }, {
+      fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true,
+    })).toThrow("recipient writer custody is pending replacement");
+    expect(journal.operationResult(admitted.operationId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+  } finally { journal.close(); }
+});
+
+test("canonical read-back may settle the original inject operation", () => {
+  const journal = journalWithSession("canonical-inject-ack", { turn: "idle", inject: true });
+  try {
+    const admitted = journal.executeOperation(injectCommand({ operationId: "canonical-inject-ack-operation" }));
+    journal.transitionOperation(admitted.operationId, "delivering", { reason: "writer acknowledged" });
+    const confirmed = journal.transitionOperation(admitted.operationId, "delivered", { turnId: null }, { confirmedDelivery: true });
+    expect(confirmed.receipt).toMatchObject({ kind: "inject", status: "delivered", revision: 3 });
+  } finally { journal.close(); }
+});
+
 test("a terminal uncertain reconfigure clears its projection and legacy stale projections do not fence idle context", () => {
   const journal = journalWithSession("terminal-reconfigure", { turn: "idle", inject: true });
   try {

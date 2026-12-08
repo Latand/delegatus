@@ -434,7 +434,7 @@ test("settlement preserves pristine context during the gap between writer exit a
     }).kind).toBe("claimed");
     const entry = active.registry.readOnlySnapshot().entries[`codex:${active.generationId}`]!;
     active.registry.upsert({ ...entry, status: "dead", structuredHost: null });
-    now += 60_000;
+    now += SETTLEMENT_WINDOW_MS + 1;
     const ports = { registry: active.registry, client: active.client, now: () => now };
     expect(await settleDueSends(ports)).toMatchObject({ examined: 2, settled: [] });
     for (const id of ids) {
