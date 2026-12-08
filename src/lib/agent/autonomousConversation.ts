@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import type { NextRequest } from "next/server";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
@@ -38,8 +40,8 @@ export type SpawnedTurnObservation = {
   turnError?: string | null;
   /** Time of terminal evidence from the durable liveness record. */
   completedAt?: string | null;
-  /** Live structured process identified by the terminal observation of this launch. */
-  settledHostPid?: number;
+  /** Live structured process and native revision verified at settlement. */
+  settledHost?: { pid: number; transcriptSignature: string };
   /** A failed receipt can coexist with a retained live host or descendants. */
   quiescent?: boolean;
 };
@@ -47,12 +49,14 @@ export type SpawnedTurnObservation = {
 export async function observeSpawnedTurn(
   run: SpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">,
   finalMessage: typeof spawnNoticeFinalMessage = spawnNoticeFinalMessage, launchGraceMs = 15 * 60_000,
+  options: { bindTerminalTranscript?: boolean } = {},
 ): Promise<SpawnedTurnObservation> {
   const registry = sources.registry();
   const receipt = registry.spawnReceiptForClientAttempt(run.clientAttemptId);
   const bound = receipt ? { conversationId: receipt.conversationId, launchId: receipt.launchId, path: receipt.artifactPath } : {};
   const id = receipt?.conversationId ?? run.conversationId;
-  const record = id ? (await sources.liveness({ conversationId: id, stallAfterMs: 30 * 60_000, limit: 1 }))[0] : null;
+  const record = id ? (await sources.liveness({ conversationId: id, stallAfterMs: 30 * 60_000, limit: 1,
+    ...(options.bindTerminalTranscript ? { includeTranscriptSignature: true } : {}) }))[0] : null;
   if (receipt && (receipt.rejection || receipt.state === "failed" || receipt.state === "conflicted")) return {
     ...bound, state: "failed", quiescent: !!receipt.rejection || record?.reason === "host_gone_turn_settled",
     failure: { kind: "launch-failed", detail: receipt.error ?? "launch refused" },
@@ -61,10 +65,17 @@ export async function observeSpawnedTurn(
   if (record?.reason === "launch_unproven_expired" || (!record || record.reason === "launch_unproven") && sources.now() - Date.parse(run.claimedAt) > launchGraceMs) return { ...bound, state: "failed", failure: { kind: "launch-failed", detail: "no host proved the launch" } };
   if (receipt?.state === "completed" && record && ["host_alive_turn_idle", "host_gone_turn_settled"].includes(record.reason) && record.lastRecordAt && Date.parse(record.lastRecordAt) >= Date.parse(run.launchedAt ?? run.claimedAt)) {
     const final = finalMessage(id!);
+    let settledHost: SpawnedTurnObservation["settledHost"];
+    if (record.verified && record.reason === "host_alive_turn_idle" && record.host.kind === "structured"
+      && record.host.pid && record.conversationId === id && record.transcriptPath === receipt.artifactPath && record.transcriptSignature) {
+      try {
+        if (fileSignature(fs.statSync(record.transcriptPath, { bigint: true })) === record.transcriptSignature) {
+          settledHost = { pid: record.host.pid, transcriptSignature: record.transcriptSignature };
+        }
+      } catch { /* Settlement can proceed without permission to release this host early. */ }
+    }
     return { ...bound, state: "ended", finalText: final.text, turnError: final.error,
-      ...(record.verified && record.reason === "host_alive_turn_idle" && record.host.kind === "structured"
-        && record.host.pid && record.conversationId === id && record.transcriptPath === receipt.artifactPath
-        ? { settledHostPid: record.host.pid } : {}),
+      ...(settledHost ? { settledHost } : {}),
       completedAt: record.lastRecordAt, quiescent: true };
   }
   return { ...bound, state: "running" };

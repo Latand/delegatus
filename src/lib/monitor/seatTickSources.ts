@@ -588,7 +588,7 @@ export interface SeatTickSources {
   registry: () => ReturnType<typeof agentRegistry>;
   /** The registry's own activity verdict — `agent_activity`'s answer, which is
       the only thing this module is allowed to call a stall. */
-  liveness: (request: { reconcileStructuredIdle?: boolean; project?: string; conversationId?: string; stallAfterMs: number; limit: number }) => Promise<AgentLivenessRecord[]>;
+  liveness: (request: { reconcileStructuredIdle?: boolean; includeTranscriptSignature?: boolean; project?: string; conversationId?: string; stallAfterMs: number; limit: number }) => Promise<AgentLivenessRecord[]>;
   /** The lifecycle journal, read whole and paged in-process, so the tick's own
       cursor decides what is unread rather than a cursor that advanced at poll
       time. */

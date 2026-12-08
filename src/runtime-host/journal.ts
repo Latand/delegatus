@@ -54,6 +54,7 @@ import {
   type RuntimeOperationReceipt,
   type RuntimeOperationResult,
   type RuntimeReceiptStatus,
+  type RuntimeRetirementClaim,
   type RuntimeReplay,
   type RuntimeRetryOptions,
   type RuntimeSession,
@@ -843,20 +844,25 @@ export class RuntimeJournal {
     }
   }
 
-  executeOperation(command: RuntimeOperationCommand, options: { admissionDeadline?: number } = {}): RuntimeOperationResult {
+  executeOperation(command: RuntimeOperationCommand, options: { admissionDeadline?: number; retirementReservation?: RuntimeRetirementClaim } = {}): RuntimeOperationResult {
     return this.executeOperationWithLineage(command, undefined, options.admissionDeadline === undefined ? undefined : () => {
       if (this.now() >= options.admissionDeadline!) throw new RuntimeJournalAdmissionDeadlineError();
-    });
+    }, options.retirementReservation);
   }
 
   private executeOperationWithLineage(
     command: RuntimeOperationCommand,
     retryOfOperationId?: string,
     beforeAdmission?: () => void,
+    retirementReservation?: RuntimeRetirementClaim,
   ): RuntimeOperationResult {
     this.assertHealthy();
     command = this.normalizeOperation(command);
     this.assertOperation(command);
+    if (retirementReservation && (!this.structuredHosts || command.kind !== "kill" || !command.onlyIfIdle
+      || command.pendingSendIds?.length || command.providerRecovery)) {
+      throw new Error("idle retirement reservation requires an idle-only kill fence");
+    }
     const operationId = command.operationId?.trim() || newOperationId();
     const requestValue = { ...command } as Record<string, unknown>;
     delete requestValue.operationId;
@@ -864,6 +870,7 @@ export class RuntimeJournal {
        lawfully differ between a call and its replay), so it must never turn a
        legitimate idempotent replay into a request-hash conflict. */
     delete requestValue.origin;
+    if (retirementReservation) requestValue.retirementReservation = retirementReservation;
     // The first admission owns this Viewer snapshot, including on replay.
     if (command.kind === "kill") {
       delete requestValue.pendingSendIds;
@@ -907,6 +914,17 @@ export class RuntimeJournal {
         : null;
       const retirement = command.kind === "kill" ? null : this.retirementInProgress(command.conversationId);
       const receipt = this.operationReceipt(command, operationId, retirement, retryOfOperationId, parentReceipt);
+      if (retirementReservation && receipt.status === "queued") {
+        if (this.retirementInProgress(command.conversationId)) {
+          receipt.status = "rejected";
+          receipt.reason = "idle-retirement-deferred";
+        } else {
+          // Acquire in the admission transaction. The outbox can recover a
+          // dead executor, while only the sweep may run its checked stop.
+          receipt.status = "delivering";
+          receipt.retirementClaim = retirementReservation;
+        }
+      }
       if (command.kind === "send" || command.kind === "steer") receipt.deliveryUnverified = false;
       const nativeCommand = retirement ? null : this.nativeCommandAtAdmission(command, operationId);
       if (nativeCommand && receipt.status !== "rejected") {
@@ -931,7 +949,9 @@ export class RuntimeJournal {
               ? { turnId: receipt.turnId }
               : {}),
           };
-      const effect = receipt.status === "pending" || receipt.status === "queued"
+      const effect = retirementReservation && receipt.status === "delivering"
+        ? { id: `effect:${operationId}`, kind: "runtime.retirement-reservation", payload: { operationId, conversationId: command.conversationId } }
+        : receipt.status === "pending" || receipt.status === "queued"
         ? { id: `effect:${operationId}`, kind: nativeCommand ? "runtime.native-queue" : `runtime.${command.kind}`, payload: nativeCommand ? { ...nativeCommand } : effectPayload }
         : undefined;
       const event = this.appendInTransaction(normalizeRuntimeEventInput({
@@ -959,7 +979,7 @@ export class RuntimeJournal {
           payload: { conversationId: command.conversationId },
         }));
       }
-      if ((command.kind === "interrupt" || command.kind === "kill") && receipt.status !== "rejected")
+      if (!retirementReservation && (command.kind === "interrupt" || command.kind === "kill") && receipt.status !== "rejected")
         this.retainStopBoundary(command, committedReceipt, event.seq, true);
       this.appendOperationConsequences(command, committedReceipt, operationId);
       const durableRequest = command.kind === "kill" && command.targets
@@ -1244,7 +1264,7 @@ export class RuntimeJournal {
         || previous.deliveryUnverified === true || previous.reason === "delivery-auto-retry")) {
         throw new Error("runtime operation is no longer a pristine admission");
       }
-      const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
+      const command = JSON.parse(row.request_json) as RuntimeOperationCommand & { retirementReservation?: RuntimeRetirementClaim };
       const confirming = options.confirmedDelivery === true;
       if (confirming) {
         if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer")) {
@@ -1262,10 +1282,12 @@ export class RuntimeJournal {
       const automaticKill = command.kind === "kill" && !!command.onlyIfIdle;
       const owner = previous.retirementClaim;
       const claimant = options.retirementClaim;
+      if (command.retirementReservation && status === "queued") throw new Error("idle retirement reservations cannot be dispatched");
       if (automaticKill && previous.status === "delivering" && owner) {
         const owns = claimant?.executorId === owner.executorId
           && sameRecordedProcessIdentity(claimant.process, owner.process);
-        if (!owns && !(status === "queued" && processIdentityProvenDead(owner.process))) {
+        const recovery = command.retirementReservation ? status === "uncertain" : status === "queued";
+        if (!owns && !(recovery && processIdentityProvenDead(owner.process))) {
           throw new Error("automatic retirement is owned by another executor");
         }
       }
@@ -1342,7 +1364,8 @@ export class RuntimeJournal {
       if ((status === "applying" || status === "applied") && command.kind !== "reconfigure" && command.kind !== "native-queue") {
         throw new Error("runtime operation transition is invalid");
       }
-      const stopCompleted = completing && (command.kind === "kill" && status === "delivered" || command.kind === "interrupt" && status === "interrupted");
+      const stopCompleted = completing && !command.retirementReservation
+        && (command.kind === "kill" && status === "delivered" || command.kind === "interrupt" && status === "interrupted");
       const killBoundary = stopCompleted
         ? this.db.query<{ event_seq: number }, [string]>("SELECT event_seq FROM outbox WHERE id = ?")
           .get(`effect:${operationId}`)
@@ -1408,7 +1431,7 @@ export class RuntimeJournal {
       }
       const committed = { ...next, revision: event.revision };
       this.upsertEntity("operation", operationId, event.revision, committed, event.seq);
-      if (completing) this.appendCompletionConsequences(command, committed, operationId);
+      if (completing && !command.retirementReservation) this.appendCompletionConsequences(command, committed, operationId);
       /* The retention obligation is taken in the same transaction that commits
          the outcome (#1612), because the failure it exists for is the answer to
          THIS call never reaching its caller: a marker written afterwards, from

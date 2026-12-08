@@ -20,6 +20,7 @@ export function defaultSeatTickAdmissionSources(): SeatTickAdmissionSources {
       const snapshot = await agentLivenessSnapshot({
         signal: seatTickWorkSignal(), answerBudgetMs: seatTickWorkRemainingMs(),
         ...(request.reconcileStructuredIdle ? { reconcileStructuredIdle: true } : {}),
+        ...(request.includeTranscriptSignature ? { includeTranscriptSignature: true } : {}),
         ...(request.conversationId ? { conversationId: request.conversationId } : {}),
         ...(request.project ? { project: request.project, liveOnly: true } : {}),
         stallAfterMs: request.stallAfterMs, limit: request.limit,

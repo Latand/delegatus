@@ -12,6 +12,7 @@ import type { ViewerDeploymentCoordinator } from "./deployment";
 import type { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import { PreserializedJson } from "./preserializedJson";
 import type { RuntimeHostReadyEvidence } from "./runtimeHostStartup";
+import type { RuntimeRetirementClaim } from "@/lib/runtime/contracts";
 
 export { RuntimeHostFence } from "./runtimeHostFence";
 
@@ -22,6 +23,17 @@ const DURABLE_ENGINE_PUBLICATIONS = new Set([
   "voice-transcript", "voice-chunk", "native-queue-changed",
   "voice-delivery-progress", "voice-delivery-acknowledged",
 ]);
+
+function parseRetirementClaim(value: unknown): RuntimeRetirementClaim {
+  const claim = value as RuntimeRetirementClaim | undefined;
+  if (!claim || typeof claim.executorId !== "string" || !claim.executorId || !claim.process
+    || !Number.isSafeInteger(claim.process.pid) || claim.process.pid <= 0
+    || typeof claim.process.startIdentity !== "string" || !claim.process.startIdentity
+    || typeof claim.process.bootEpoch !== "string" || !claim.process.bootEpoch) {
+    throw new Error("runtime retirement claim is invalid");
+  }
+  return claim;
+}
 
 /** When the operation that ran this turn was admitted, for a completion
     notice's run time (spawn-completion-notice §2). Consumer-only: the stored
@@ -229,6 +241,15 @@ export class RuntimeHost {
         result = request.method === "operation" && event.operationId
           ? { operationId: event.operationId, state: "accepted", seq: appended.seq, revision: appended.revision }
           : appended;
+      } else if (request.method === "reserve-idle-retirement") {
+        const command = request.params?.command as RuntimeOperationCommand;
+        const deadline = request.params?.admissionDeadline;
+        if (!this.structuredHosts || command?.kind !== "kill" || !command.onlyIfIdle || !command.operationId
+          || typeof deadline !== "number" || !Number.isSafeInteger(deadline)) {
+          throw new Error("idle retirement reservation is invalid");
+        }
+        result = this.journal.executeOperation(command, { admissionDeadline: deadline,
+          retirementReservation: parseRetirementClaim(request.params?.claim) });
       } else if (request.method === "command" || request.method === "guarded-command" || request.method === "staged-launch-command") {
         const command = request.params?.command as RuntimeOperationCommand;
         const guarded = (command?.kind === "send" && command.onlyIfIdle)
@@ -344,14 +365,7 @@ export class RuntimeHost {
         const fromStatuses = request.params?.fromStatuses;
         const requirePristineAdmission = request.method === "operation-transition-pristine"
           ? true : request.params?.requirePristineAdmission;
-        const retirementClaim = request.params?.retirementClaim as import("@/lib/runtime/contracts").RuntimeRetirementClaim | undefined;
-        if (retirementClaim !== undefined && (!retirementClaim || typeof retirementClaim.executorId !== "string"
-          || !retirementClaim.executorId || !retirementClaim.process
-          || !Number.isSafeInteger(retirementClaim.process.pid) || retirementClaim.process.pid <= 0
-          || typeof retirementClaim.process.startIdentity !== "string" || !retirementClaim.process.startIdentity
-          || typeof retirementClaim.process.bootEpoch !== "string" || !retirementClaim.process.bootEpoch)) {
-          throw new Error("runtime retirement claim is invalid");
-        }
+        const retirementClaim = request.params?.retirementClaim === undefined ? undefined : parseRetirementClaim(request.params.retirementClaim);
         const awaitProjection = request.params?.awaitProjection;
         const confirmedDelivery = request.method === "operation-confirm-delivery" ? true : request.params?.confirmedDelivery;
         if (confirmedDelivery !== undefined && (typeof confirmedDelivery !== "boolean" || (confirmedDelivery && status !== "delivered"))) {

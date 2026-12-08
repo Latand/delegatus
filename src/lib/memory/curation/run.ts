@@ -12,7 +12,8 @@ import { roleMemoryEnabled } from "../settings";
 import { curatableImportId } from "../importSync";
 import { selectImportBatch } from "../importCuration";
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
-import { curatorHostStamp } from "./retirement";
+import { curatorHostCustody, curatorHostStamp, curatorTranscriptSignature } from "./retirement";
+import { isDeepStrictEqual } from "node:util";
 import { curatorBrief } from "./brief";
 import { admissionHeld, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
 import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
@@ -147,23 +148,35 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (!sweepIsCurrent()) return null;
   if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
   if (pass.state === "claimed" || !pass.launchedAt) return launch(pass, ports, sweepIsCurrent);
-  // Bind custody before the asynchronous terminal read. The retirement owner
-  // recomputes the stamp from current records before every effect.
+  // The writer may finish its turn during the observation. Pin its custody
+  // and file identity here, then bind the exact revision the observer read.
   const registry = ports.sources.registry();
   const receipt = registry.spawnReceiptForClientAttempt(pass.clientAttemptId);
   const entry = receipt?.key ? registry.hostEntry(receipt.key) : null;
-  const stamp = receipt && entry ? curatorHostStamp({ ...pass, launchId: pass.launchId ?? receipt.launchId,
+  const custody = receipt && entry ? curatorHostCustody({ ...pass, launchId: pass.launchId ?? receipt.launchId,
     conversationId: pass.conversationId ?? receipt.conversationId }, receipt,
     registry.conversation(receipt.conversationId), entry) : null;
-  const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS)))(pass);
+  const initialSignature = custody && entry ? curatorTranscriptSignature(entry.artifactPath) : null;
+  const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS,
+    { bindTerminalTranscript: true })))(pass);
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
   if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
   if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
   if (observed.state === "ended") {
-    const sameHost = observed.settledHostPid && observed.settledHostPid === entry?.structuredHost?.process?.pid;
-    return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText, sameHost ? stamp : null);
+    const currentReceipt = registry.spawnReceiptForClientAttempt(pass.clientAttemptId);
+    const currentEntry = currentReceipt?.key ? registry.hostEntry(currentReceipt.key) : null;
+    const currentCustody = currentReceipt && currentEntry ? curatorHostCustody(pass, currentReceipt,
+      registry.conversation(currentReceipt.conversationId), currentEntry) : null;
+    const signature = observed.settledHost?.transcriptSignature;
+    const stamp = custody && currentEntry && signature && initialSignature
+      && observed.settledHost?.pid === currentEntry.structuredHost?.process?.pid
+      && isDeepStrictEqual(custody, currentCustody)
+      && initialSignature.split(":", 2).join(":") === signature.split(":", 2).join(":")
+      && curatorTranscriptSignature(currentEntry.artifactPath) === signature
+      ? curatorHostStamp(custody, signature) : null;
+    return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText, stamp);
   }
   if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);

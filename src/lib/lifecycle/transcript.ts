@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
 import { globalCache } from "@/lib/scanner/caches";
 import { describe } from "@/lib/scanner/describe";
@@ -180,7 +181,7 @@ export async function readLivenessTranscriptEvidence(
 export async function transcriptFileIdentity(transcriptPath: string): Promise<string | null> {
   try {
     const stat = await fs.promises.stat(transcriptPath, { bigint: true });
-    return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` : null;
+    return stat.isFile() ? fileSignature(stat) : null;
   } catch {
     return null;
   }

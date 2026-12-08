@@ -17,7 +17,11 @@ import { claimPass, patchPass, readPass } from "@/lib/memory/curation/store";
 import { roleMemoryCollection, roleScope } from "@/lib/memory/roleStore";
 import { reconcileCuration } from "@/lib/memory/curation/run";
 import { observeSpawnedTurn } from "@/lib/agent/autonomousConversation";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
+import { RuntimeHost } from "@/runtime-host/host";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import type { RuntimeOperationResult } from "./contracts";
 import { writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { settle } from "@/lib/memory/curation/admission";
@@ -39,6 +43,8 @@ const scenario = requested.replace("gone-curator", "gone").replace("late-curator
 const promptCurator = scenario.startsWith("prompt-curator");
 const scopeRelease = scenario.startsWith("scope-release") || promptCurator;
 let scopeRootExited = false;
+let capturedHandoff = false;
+let stopEffects = 0;
 const terminationErrors: string[] = [];
 const gone = scenario.startsWith("gone");
 const lateGone = scenario === "gone-after-measurement";
@@ -160,7 +166,7 @@ const dependencies: StructuredHostRetirementDependencies = {
   // Central acquisition and its required serving projection have separate tests.
   snapshot: () => registry.readOnlySnapshot(),
   publicationState: () => publication,
-  handoffRows: () => determined(scenario === "prompt-curator-handoff" ? [{
+  handoffRows: () => determined(scenario === "prompt-curator-handoff" || capturedHandoff ? [{
     conversationId: "conversation_fixture_1", engine: "codex", engineSessionId: session(1),
     status: "draining", pendingDeliveries: [], replayedDeliveryIds: [],
   } as unknown as HandoffRow] : []),
@@ -256,6 +262,11 @@ if (scopeRelease) {
   spyOn(hostControl, "terminateStructuredHostTree").mockImplementation(async (ref, options) => {
     const outcome = await terminate(ref, {
       ...options,
+      persistCapturedTree: async identities => {
+        const persisted = await options?.persistCapturedTree?.(identities) ?? false;
+        if (persisted && scenario === "prompt-curator-captured-handoff") capturedHandoff = true;
+        return persisted;
+      },
       pidAlive: pid => pid === ref.pid + 1 && scenario === "scope-release-descendant" || !scopeRootExited,
       processIdentity: pid => pid === ref.pid + 1 ? "fixture:2" : scopeRootExited ? null : "fixture:1",
       bootEpoch: () => currentBoot,
@@ -264,9 +275,14 @@ if (scopeRelease) {
       protectedPids: () => new Set(),
       signal: () => { throw new Error("fixture must never signal a process"); },
       stopScope: async () => { throw new Error("fixture must never stop a scope"); },
-      terminateOwnedHost: async () => {
+      terminateOwnedHost: async (_key, _expected, authorize, accepted) => {
+        if (promptCurator && await authorize?.()) return false;
         attempted.push(ref.sessionId!);
         await Promise.resolve();
+        if (promptCurator && await authorize?.()) return false;
+        stopEffects++;
+        if (promptCurator) accepted?.();
+        if (scenario === "prompt-curator-handoff-after-release") capturedHandoff = true;
         const entry = registry.hostEntry({ engine: ref.engine, sessionId: ref.sessionId! })!;
         scopeRootExited = scenario !== "scope-release-live";
         registry.setStructuredHost(entry.key, entry.structuredHost!, "unhosted");
@@ -318,17 +334,32 @@ if (curator && !fs.existsSync(curatorIdFile)) {
       launchId, transcriptPath: entry.artifactPath });
     writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: 1, lastWakeAt: at });
     const base = defaultSeatTickSources();
+    const record = (type: string) => JSON.stringify({ type: "event_msg", timestamp: at,
+      payload: { type, turn_id: "fixture-turn" } }) + "\n";
+    fs.appendFileSync(entry.artifactPath, record("task_started"));
+    let terminalWritten = scenario !== "prompt-curator-terminal-during-read";
+    if (terminalWritten) fs.appendFileSync(entry.artifactPath, record("task_complete"));
     const sources = { ...base, registry: () => registry, now: () => NOW,
       seatFor: () => ({ active: seat }) as never,
       settings: (key: string) => ({ ...base.settings(key), enabled: true, updatedAt: at }),
-      liveness: async ({ conversationId }: { conversationId?: string }) => [{
-        verified: true, conversationId, transcriptPath: entry.artifactPath, reason: "host_alive_turn_idle",
-        lifecycle: "waiting", lastRecordAt: at, host: { kind: "structured", state: "alive",
-          pid: conversationId === seatId ? process.pid : entry.structuredHost!.process!.pid },
-      } as AgentLivenessRecord],
+      liveness: async ({ conversationId, includeTranscriptSignature }: { conversationId?: string; includeTranscriptSignature?: boolean }) => {
+        const seatQuery = conversationId === seatId;
+        if (!seatQuery && !terminalWritten) {
+          await Promise.resolve();
+          fs.appendFileSync(entry.artifactPath, record("task_complete"));
+          terminalWritten = true;
+        }
+        const evidence = seatQuery ? null : await readLivenessTranscriptEvidence("codex", entry.artifactPath);
+        if (!seatQuery && evidence?.turn !== "idle") throw Error("fixture terminal record did not settle the turn");
+        return [{ verified: true, conversationId, transcriptPath: entry.artifactPath, reason: "host_alive_turn_idle",
+          lifecycle: "waiting", lastRecordAt: at, transcriptSignature: includeTranscriptSignature ? evidence?.identity : undefined,
+          host: { kind: "structured", state: "alive", pid: seatQuery ? process.pid : entry.structuredHost!.process!.pid },
+        } as AgentLivenessRecord];
+      },
     };
     const ports = { sources, archive: () => {}, observe: (run: typeof pass) => observeSpawnedTurn(run, sources,
-      () => ({ text: "Curation completed", error: scenario === "prompt-curator-failed" ? "turn failed" : null })) };
+      () => ({ text: "Curation completed", error: scenario === "prompt-curator-failed" ? "turn failed" : null }),
+      undefined, { bindTerminalTranscript: true }) };
     await reconcileCuration(project, ports);
     await reconcileCuration(project, ports);
     if (scenario === "prompt-curator-active") registry.upsert({ ...registry.hostEntry(entry.key)!,
@@ -343,12 +374,34 @@ if (curator && !fs.existsSync(curatorIdFile)) {
     settle(running, { sources: { ...defaultSeatTickAdmissionSources(), now: () => NOW }, archive: () => {} }, null, "Curation completed");
   }
 }
-if (promptCurator) {
+const journal = promptCurator ? new RuntimeJournal(statePath("fixture-runtime.sqlite"), { structuredHosts: true, now: () => NOW }) : null;
+if (promptCurator && journal) {
   dependencies.requireAgentState = true;
   spyOn(deliveryController, "hasStructuredDeliveryHost").mockImplementation(key => key.sessionId === session(1));
   const entry = registry.hostEntry({ engine: "codex", sessionId: session(1) })!;
   const identity = entry.structuredHost?.process;
   if (identity) {
+    const conversationId = "conversation_fixture_1";
+    if (!journal.readSession({ conversationId })) journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status",
+      payload: { conversationId, sessionKey: entry.key, artifactPath: entry.artifactPath, hostKind: "codex-app-server",
+        host: "hosted", turn: "idle", activeTurnId: null, writerClaim: `${entry.claimOwner}:${entry.structuredHost!.writerClaimEpoch}`,
+        capabilities: { nativeQueue: true, steer: true, structuredAttention: true } } });
+    const runtime = new RuntimeHost(journal, undefined, undefined, true);
+    const interactiveSend = () => journal.executeOperation({ kind: "send", policy: "queue",
+      operationId: "fixture-interactive-send", idempotencyKey: "fixture-interactive-send", conversationId, text: "Interactive request" });
+    dependencies.curatorJournal = {
+      readSession: async identity => journal.readSession(identity),
+      operationStatus: async id => journal.operationResult(id),
+      transitionOperation: async (...args) => journal.transitionOperation(...args),
+      reserveIdleRetirement: async (command, claim, admissionDeadline) => {
+        if (scenario === "prompt-curator-queued-send") interactiveSend();
+        const response = await runtime.handle({ id: "fixture-reserve-idle", method: "reserve-idle-retirement",
+          params: { command, claim, admissionDeadline } });
+        if (!response.ok) throw Error(JSON.stringify(response));
+        if (scenario === "prompt-curator-reservation-wins") interactiveSend();
+        return response.result as RuntimeOperationResult;
+      },
+    };
     const subject = subjectId(entry), revision = entryRevision(entry);
     const evidence = { source: "host-memory" as const, ref: "fixture", observedAt: NOW, subjectRevision: revision };
     const stat = fs.statSync(entry.artifactPath, { bigint: true });
@@ -358,7 +411,8 @@ if (promptCurator) {
       process: fact({ identity, status: "alive" }, evidence), attention: fact([], evidence),
       turn: fact({ state: "closed", nativeId: "fixture-turn", localRef: null, opening: null, closing: "host-terminal",
         at: NOW, tools: 0 }, evidence), activity: fact({ tools: 0, flags: [], providerRetry: false }, evidence),
-      obligations: fact(scenario === "prompt-curator-background" ? ["background:fixture"] : [], evidence) };
+      obligations: fact([...(scenario === "prompt-curator-background" ? ["background:fixture"] : []),
+        ...(entry.structuredTerminationSurvivors?.length ? ["retained-descendants"] : [])], evidence) };
     cacheAgentObservation({ version: 1, subject, entryKey: sessionKeyId(entry.key), conversationId: "conversation_fixture_1",
       facts, verdict: evaluateAgentState(facts, NOW), revision: 1, pendingPublication: false, divergence: null, rssBytes: null });
   }
@@ -402,8 +456,12 @@ if (curator && !promptCurator) {
 }
 console.log(JSON.stringify({ hostsBefore, hostsAfter: promptCurator ? registry.liveStructuredHostCount() : undefined,
   workersBefore, workersAfter: promptCurator ? workers() : undefined, report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
+  capturedHandoff, stopEffects, retained: after.entries[`codex:${session(1)}`]?.structuredTerminationSurvivors ?? [],
+  interactiveSend: journal?.operationResult("fixture-interactive-send")?.receipt,
+  journalEffects: journal?.effectBatch().map(effect => effect.kind),
   status: status.status,
   remaining: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process).map(entry => sessionKeyId(entry.key)),
   remainingRows: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process)
     .map(entry => ({ key: sessionKeyId(entry.key), claimEpoch: entry.claimEpoch, pid: entry.structuredHost!.process!.pid })) }));
 registry.close();
+journal?.close();

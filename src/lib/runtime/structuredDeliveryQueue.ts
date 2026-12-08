@@ -1159,6 +1159,7 @@ export class StructuredDeliveryQueue {
     if (rawEffects.length === 0) return;
     const grouped = new Map<string, DeliveryEffect[]>();
     const targetPreparations = new Map<string, Array<() => Promise<void>>>();
+    const retirementReservations = new Map<string, string>();
     const prepareTarget = (conversationId: string, prepare: () => Promise<void>) => {
       const preparations = targetPreparations.get(conversationId) ?? [];
       preparations.push(prepare);
@@ -1166,6 +1167,13 @@ export class StructuredDeliveryQueue {
     };
     const effects: DeliveryEffect[] = [];
     for (const rawEffect of rawEffects) {
+      if (rawEffect.kind === "runtime.retirement-reservation") {
+        const { operationId, conversationId } = rawEffect.payload;
+        if (typeof operationId === "string" && typeof conversationId === "string") {
+          retirementReservations.set(conversationId, operationId);
+        }
+        continue;
+      }
       if (rawEffect.kind === "runtime.kill-boundary") {
         const boundary = successfulKillBoundary(rawEffect);
         if (!boundary) {
@@ -1220,7 +1228,7 @@ export class StructuredDeliveryQueue {
     for (const id of freshConversationId === undefined && !this.generalReadFailed ? this.nativeExecutionRetries.keys() : []) {
       if (!nativeTargets.has(id)) this.nativeExecutionRetries.delete(id);
     }
-    const conversationIds = new Set([...grouped.keys(), ...targetPreparations.keys()]);
+    const conversationIds = new Set([...grouped.keys(), ...targetPreparations.keys(), ...retirementReservations.keys()]);
     if (safety) this.noteLostWakes(effects);
     const targets: Array<[string, Promise<boolean>]> = [];
     for (const conversationId of conversationIds) {
@@ -1239,6 +1247,19 @@ export class StructuredDeliveryQueue {
         continue;
       }
       targets.push([conversationId, this.startLane(conversationId, async (lane) => {
+        const reservation = retirementReservations.get(conversationId);
+        if (reservation) {
+          // Recovery never dispatches the sweep's stop, including while a
+          // startup gate is still holding this conversation's native work.
+          const status = await this.readStatus(reservation);
+          if (!status.readable) throw new Error("idle retirement reservation is unavailable");
+          const claim = status.value?.retirementClaim;
+          if (status.value?.status === "delivering" && claim && processIdentityProvenDead(claim.process)) {
+            await this.port.transition(reservation, "uncertain", { reason: "idle retirement executor exited" },
+              { fromStatuses: ["delivering"] });
+            this.retrySoon();
+          }
+        }
         if (await this.port.deferTarget?.(conversationId)) {
           const deferred = grouped.get(conversationId) ?? [];
           // Termination uses the recorded session identity without adopting
@@ -1334,7 +1355,7 @@ export class StructuredDeliveryQueue {
     const rawEffects: StructuredDeliveryEffect[] = [];
     let afterEventSeq = 0;
     while (true) {
-      const kinds = ["runtime.native-queue", "runtime.send", "runtime.steer", "runtime.inject", "runtime.answer", "runtime.interrupt", "runtime.kill", "runtime.kill-boundary", "runtime.reconfigure", "runtime.compact"];
+      const kinds = ["runtime.native-queue", "runtime.send", "runtime.steer", "runtime.inject", "runtime.answer", "runtime.interrupt", "runtime.kill", "runtime.kill-boundary", "runtime.retirement-reservation", "runtime.reconfigure", "runtime.compact"];
       const page = conversationId !== undefined && this.port.effectsForConversation
         ? await this.port.effectsForConversation(conversationId, kinds, afterEventSeq)
         : await this.port.effects(kinds, afterEventSeq);

@@ -182,6 +182,8 @@ export interface RuntimeHostClient {
   appendSessionFenced?(event: RuntimeEventInput & { expectedSessionRevision: number | null }, options?: RuntimeReadOptions): Promise<unknown>;
   operation(event: RuntimeEventInput): Promise<unknown>;
   command(command: RuntimeOperationCommand, authorizeBeforeWrite?: () => void, admissionDeadline?: number): Promise<RuntimeOperationResult>;
+  reserveIdleRetirement?(command: import("./contracts").RuntimeKillCommand,
+    claim: import("./contracts").RuntimeRetirementClaim, admissionDeadline: number): Promise<RuntimeOperationResult>;
   operationStatus(operationId: string, options?: RuntimeReadOptions & { currentRetryLeaf?: boolean }): Promise<RuntimeOperationResult | null>;
   claimDeliveryAction(operationId: string, action: RuntimeDeliveryAction): Promise<RuntimeDeliveryActionClaim>;
   retryOperation(operationId: string, nextIdempotencyKey?: string, options?: RuntimeRetryOptions): Promise<RuntimeOperationResult>;
@@ -309,6 +311,10 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     return this.call("append-session-fenced", { event }, options.timeoutMs ?? this.timeoutMs, options.signal);
   }
   operation(event: RuntimeEventInput): Promise<unknown> { return this.call("operation", { event }); }
+  reserveIdleRetirement(command: import("./contracts").RuntimeKillCommand,
+    claim: import("./contracts").RuntimeRetirementClaim, admissionDeadline: number): Promise<RuntimeOperationResult> {
+    return this.call("reserve-idle-retirement", { command, claim, admissionDeadline }) as Promise<RuntimeOperationResult>;
+  }
   command(command: RuntimeOperationCommand, authorizeBeforeWrite?: () => void, admissionDeadline?: number): Promise<RuntimeOperationResult> {
     // Older hosts silently discard new command fields. A separate wire method
     // makes them refuse staged publication if they cannot enforce its cutoff.

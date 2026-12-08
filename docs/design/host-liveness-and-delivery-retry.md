@@ -191,6 +191,8 @@ For the five independently moving PRs, the second merger applies the integration
 
 PR #4276, prompt retirement of a stage with a final verdict, landed through merge batch #4327 at `08488e8b0be0`. Its determined pipeline release waives transcript recency while a held standing vetoes retirement. Preserve that exact waiver through the effect check. `src/lib/runtime/structuredHostRetirement.ts:625–627,734–751`.
 
+A successful built-in curator pass can waive transcript recency on the next eligible retirement sweep. Its settlement binds the version read by the terminal observer to the unchanged launch, conversation generation, writer and process. The Viewer rechecks delivery custody and acquires the runtime journal’s idle reservation before capturing the process tree. Work admitted first retains its place in the queue. The reservation stays with the sweep’s executor, and delivery recovery settles a dead executor’s reservation without dispatching a stop. A refusal before any stop effect returns the sweep’s capture to the registry. Partial stops retain their process identities for cleanup.
+
 Merged retirement repairs are compatibility cases. PR #4082 preserves proof across the sweep’s own capture. PR #4095 proves a dead former writer and recognizes narrowly abandoned work. PR #4127 accounts for a flush rendered impossible by that writer’s death. PR #4130 recovers oversized Codex turns from bounded native evidence. Carry these cases through the central decision and the final effect check. `docs/design/host-retirement-release-recheck.md:12–31`, `src/lib/runtime/structuredHostRetirement.ts:712–720,1362–1366,1521–1557`, `src/lib/agentState/transcript.ts:178–211`, `src/lib/agentState/service.ts:249–259,294–299`.
 
 ## Acceptance by failure mode

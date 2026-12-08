@@ -46,7 +46,8 @@ import {
 import { realtimeBoundConversationIds } from "./voiceViewBinding";
 import { runtimeHostClient } from "./client";
 import { reconcileUnregisteredAgentProcesses, type UnregisteredAgentOutcome } from "./unregisteredAgentProcesses";
-import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS, TERMINAL_SPAWN_RECEIPTS } from "./retirementOperation";
+import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS, TERMINAL_SPAWN_RECEIPTS,
+  reserveCuratorRetirement, retryCuratorRetirementSettlement, type IdleRetirementJournal } from "./retirementOperation";
 import { pipelineRetirementReader, type PipelineRetirementStanding, type RetirementTarget } from "@/lib/pipelines/retirementEvidence";
 import type { PipelineRetirementReason } from "@/lib/pipelines/hostRetirement";
 
@@ -947,6 +948,7 @@ type GoneHostReconciliation =
   | { status: "failed"; reason: string };
 
 export interface StructuredHostRetirementDependencies {
+  curatorJournal?: IdleRetirementJournal;
   requireAgentState?: boolean;
   publicationState?: () => "ready" | "rebinding" | "unbound";
   snapshot?: () => RegistryFile;
@@ -1503,6 +1505,7 @@ function retirementSubject(
   readers: RetirementReaders,
   proof?: RegistryFile["entries"][string],
   exitedCuratorStamp?: string,
+  curatorCaptureId?: string,
 ): StructuredHostRetirementSubject {
   const columns = entry.structuredHost!;
   const hostProcess = recordedScopeProcess(columns)!;
@@ -1516,10 +1519,15 @@ function retirementSubject(
   const launchId = entry.structuredHostOperationId ?? null;
   const launchReceipt = launchId === null ? null : inputs.file.receipts[launchId] ?? null;
   const canonicalId = conversationId && retirementConversation(inputs.file, conversationId);
+  const ownCapture = curatorCaptureId !== undefined && entry.structuredTerminationCaptureId === curatorCaptureId;
+  const currentDeliveries = mapDeterminable(inputs.undelivered, index => index.count(keyId, canonicalId));
   let settledCuratorStamp: string | undefined;
   if (launchReceipt?.agentRole === "curator" && launchReceipt.clientAttemptId && canonicalId === conversationId
     && !pipeline && inputs.transferring.count(keyId, canonicalId) === 0
     && entry.status !== "handoff" && columns.releaseHandoffClaimEpoch === undefined
+    && currentDeliveries.determined && currentDeliveries.value === 0
+    && inputs.openOperations.count(keyId, canonicalId) === 0
+    && (ownCapture || exitedCuratorStamp || !entry.structuredTerminationSurvivors?.length)
     && columns.activeTurnRef === null && !columns.pendingAttention.length
     && !columns.pendingPermissions?.length && conversation?.turn.state !== "busy") {
     // Cleanup can release its writer after confirmed exit. Compare that case to
@@ -1541,6 +1549,13 @@ function retirementSubject(
   let openNativeTurnId: string | null = null;
   let codexTurnLedger: string | undefined;
   let currentAttention: readonly string[] | null = null;
+  let idleFacts = central?.facts;
+  if (ownCapture && idleFacts?.obligations.determined) {
+    // This sweep's newly captured root is itself projected as an obligation.
+    // Current delivery indexes and the journal still fence independent work.
+    idleFacts = { ...idleFacts, obligations: { ...idleFacts.obligations,
+      value: idleFacts.obligations.value.filter(obligation => obligation !== "retained-descendants") } };
+  }
   let centralWhy = central ? "central registry revision changed" : "central projection unavailable";
   const retainedProof = proof && central?.facts.revision === entryRevision(proof)
     && sameRetirementEvidence(entry, proof);
@@ -1588,8 +1603,8 @@ function retirementSubject(
   }
 
   if (!pipelineStanding.determined || pipelineStanding.value !== null || abandonedTurn
-    || settledCuratorStamp && central && !exitedCuratorStamp && !(centralSettled && central.facts.turn.determined
-      && central.facts.turn.value.state === "closed" && centralIdleEligible(central.facts, inputs.nowMs, 0))) {
+    || settledCuratorStamp && idleFacts && !exitedCuratorStamp && !(centralSettled && idleFacts.turn.determined
+      && idleFacts.turn.value.state === "closed" && centralIdleEligible(idleFacts, inputs.nowMs, 0))) {
     settledCuratorStamp = undefined;
   }
 
@@ -1626,8 +1641,7 @@ function retirementSubject(
     abandonedTurn,
     structuredHostOperationReceiptAbandoned: launchReceipt !== null
       && receiptAbandoned(launchReceipt.createdAt, inputs.nowMs),
-    undeliveredHandoffEntries: mapDeterminable(inputs.undelivered,
-      (index) => index.count(keyId, canonicalId)),
+    undeliveredHandoffEntries: currentDeliveries,
     openOperations: inputs.openOperations.count(keyId, conversationId),
     eventCursor: columns.eventCursor,
     durableEventTail: readers.durableEventTail(key.sessionId),
@@ -1784,6 +1798,7 @@ export async function runStructuredHostRetirementSweep(
   const memoryOf = dependencies.processMemory ?? ((pids: Iterable<number>) => procBackend.processMemory(pids));
   const ppids = dependencies.ppidMap ?? (() => procBackend.ppidMap());
   const client = dependencies.snapshot ? null : runtimeHostClient();
+  const curatorJournal = dependencies.curatorJournal ?? client;
   // Keep the original capture even if a concurrent release clears its durable
   // copy. Empty termination diagnostics alone do not prove a tree has exited.
   const captures = new Map<string, {
@@ -1792,8 +1807,8 @@ export async function runStructuredHostRetirementSweep(
     authorizeGone: () => { error: string; clause?: StructuredHostRetirementClause } | null;
     refreshOwnership: boolean;
   }>();
-  const terminate = dependencies.terminate ?? ((ref: StructuredHostKillRef, originalInputs: RetirementInputs,
-    transcriptSignature: string | null, originalSubject: StructuredHostRetirementSubject, preservePipelineWaiver: boolean) => {
+  const terminate = dependencies.terminate ?? (async (ref: StructuredHostKillRef, originalInputs: RetirementInputs,
+    transcriptSignature: string | null, originalSubject: StructuredHostRetirementSubject, preservePipelineWaiver: boolean): Promise<StructuredHostTerminationOutcome> => {
     // Retain the evidence that first qualified this target. Reading a
     // new snapshot here could adopt a reopened turn as the original target.
     const observed = originalInputs.file.entries[`${ref.engine}:${ref.sessionId}`];
@@ -1804,6 +1819,10 @@ export async function runStructuredHostRetirementSweep(
     const expectedRoot: ProcessIdentity = { pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch };
     const preserveCuratorStamp = originalSubject.settledCuratorStamp;
     const refreshOwnership = preservePipelineWaiver || !!preserveCuratorStamp;
+    const registry = agentRegistry();
+    const key = ref.sessionId === null ? null : { engine: ref.engine, sessionId: ref.sessionId };
+    const captureSource = "registry.idle-stop-capture";
+    let captureReceipt: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
     const authorize = (gone = false) => {
       const denied = (condition: string, clause?: StructuredHostRetirementClause) =>
         ({ status: 409 as const, error: `scope retirement target changed: ${condition}`, clause });
@@ -1878,7 +1897,7 @@ export async function runStructuredHostRetirementSweep(
         return null;
       }
       const verdict = structuredHostRetirementVerdict(retirementSubject(entry, inputs, readers,
-        observed), { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
+        observed, undefined, captureReceipt?.captureId), { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
       if (!verdict.retire) return denied(`verdict ${verdict.clause}: ${verdict.reason}`);
       return null;
     };
@@ -1897,28 +1916,58 @@ export async function runStructuredHostRetirementSweep(
         authorizeGone: () => authorize(true),
         refreshOwnership,
       });
-      return ref.sessionId !== null && agentRegistry().deliveryWriteOrBusy({ label: "registry.idle-stop-capture" }, () => {
+      return key !== null && registry.deliveryWriteOrBusy({ label: captureSource }, () => {
         captureRefusal = authorize();
         if (captureRefusal) return false;
-        return agentRegistry().recordStructuredTerminationSurvivors(
-          { engine: ref.engine, sessionId: ref.sessionId! },
-          { pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch },
-          identities,
-        );
+        if (!preserveCuratorStamp) return registry.recordStructuredTerminationSurvivors(key, expectedRoot, identities);
+        captureReceipt = registry.captureStructuredTerminationSurvivors(key, expectedRoot, identities, captureSource);
+        return captureReceipt !== null;
       });
     };
-    return terminateStructuredHostTree(ref, {
-      authorize: () => captureRefusal ?? authorize(),
-      ...(refreshOwnership ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
-      stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
-      orphanAlarmRegistry: agentRegistry(),
-      graceMs,
-      deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
-      persistCapturedTree: refreshOwnership ? async identities => {
-        await refreshPipelineEvidence();
-        return persistCapturedTree(identities);
-      } : persistCapturedTree,
-    });
+    const reservation = preserveCuratorStamp && key && originalSubject.conversationId
+      ? await reserveCuratorRetirement(curatorJournal, {
+        conversationId: originalSubject.conversationId, key, artifactPath: originalSubject.transcriptPath,
+        writerClaim: observed.claimOwner && observed.structuredHost
+          ? `${observed.claimOwner}:${observed.structuredHost.writerClaimEpoch}` : null,
+        writerAbsent: observed.claimOwner === null || originalSubject.deadOwner !== undefined,
+      }, () => !authorize()) : null;
+    if (preserveCuratorStamp && !reservation) {
+      return { ok: false, status: 409, error: "the runtime journal did not reserve idle curator retirement", remaining: [], survivors: [] };
+    }
+    let effectStarted = false;
+    let completed = false;
+    try {
+      const outcome = await terminateStructuredHostTree(ref, {
+        authorize: () => captureRefusal ?? authorize(),
+        ...(refreshOwnership ? { authorizeAsync: async () => {
+          await refreshPipelineEvidence();
+          return reservation && !await reservation.current(effectStarted)
+            ? { status: 409 as const, error: "idle curator retirement reservation changed" } : null;
+        } } : {}),
+        ...(reservation && key ? {
+          onFirstEffect: () => { effectStarted = true; },
+          withdrawCapturedTree: async () => {
+            const receipt = captureReceipt;
+            if (!receipt) return;
+            const withdrawn = await registry.deliveryWriteOrBusy({ label: "registry.idle-stop-withdraw" },
+              () => registry.withdrawStructuredTerminationSurvivors(key, expectedRoot, receipt, captureSource));
+            if (withdrawn) captureReceipt = null;
+          },
+        } : {}),
+        stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
+        orphanAlarmRegistry: agentRegistry(),
+        graceMs,
+        deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
+        persistCapturedTree: refreshOwnership ? async identities => {
+          await refreshPipelineEvidence();
+          return persistCapturedTree(identities);
+        } : persistCapturedTree,
+      });
+      completed = outcome.ok && outcome.via !== "already-exited";
+      return outcome;
+    } finally {
+      await reservation?.finish(completed ? "delivered" : effectStarted ? "uncertain" : "failed");
+    }
   });
   const record = dependencies.record ?? recordRetirementReport;
   const publicationState = dependencies.publicationState ?? structuredDeliveryPublicationState;
@@ -2051,6 +2100,7 @@ export async function runStructuredHostRetirementSweep(
     record(report);
     return report;
   }
+  await retryCuratorRetirementSettlement(curatorJournal);
 
   const file = snapshot();
   const all = retirementCandidates(file);

@@ -117,6 +117,8 @@ export interface AgentLivenessRecord {
   previousPaths?: string[];
   conversationId: string | null;
   transcriptPath: string;
+  /** Revision of the native tail used for this targeted observation. */
+  transcriptSignature?: string;
   project: string;
   engine: Engine;
   title: string;
@@ -233,6 +235,8 @@ export interface AgentLivenessRequest {
   /** Seat progression alone may reconcile a current writer's closed idle turn.
       General liveness and update-drain readers retain native orphan work. */
   reconcileStructuredIdle?: boolean;
+  /** Internal terminal observers can carry the verified file revision. */
+  includeTranscriptSignature?: boolean;
   conversationId?: string;
   transcriptPath?: string;
   project?: string;
@@ -1617,6 +1621,7 @@ async function livenessSnapshotWithin(
       conversationId,
       turnState,
       lastRecordMs,
+      transcriptSignature: request.includeTranscriptSignature && request.conversationId ? evidence?.identity : undefined,
       silentForMs: verdict.verified ? silentForMs : null,
       host,
       hostExit: host.state === "gone" ? readHostExit(registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process) : null,
@@ -1633,6 +1638,7 @@ async function livenessSnapshotWithin(
     verified: row.verified,
     conversationId: row.conversationId,
     transcriptPath: row.entry.path,
+    ...(row.transcriptSignature ? { transcriptSignature: row.transcriptSignature } : {}),
     previousPaths: previousPaths.get(row.entry.path) ?? [],
     project: row.entry.project,
     engine: row.entry.engine,

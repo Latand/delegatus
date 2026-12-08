@@ -5,10 +5,8 @@ import { fileSignature } from "@/lib/agentState/transcript";
 import { recordedAgentScope } from "@/lib/runtime/agentScope";
 import { readPassAuthority, type CuratorPass } from "./store";
 
-/** Bind the pass's terminal observation to the launch, writer and transcript
- * it observed. A resumed writer or a later turn cannot inherit the release. */
-export function curatorHostStamp(pass: CuratorPass, receipt: SpawnReceipt,
-  conversation: RegistryConversation | null, entry: AgentRegistryEntry | null): string | null {
+export function curatorHostCustody(pass: CuratorPass, receipt: SpawnReceipt,
+  conversation: RegistryConversation | null, entry: AgentRegistryEntry | null) {
   const host = entry?.structuredHost;
   const process = host?.process;
   const generation = conversation?.generations.at(-1);
@@ -24,12 +22,20 @@ export function curatorHostStamp(pass: CuratorPass, receipt: SpawnReceipt,
     || conversation.engine !== entry.key.engine || generation.id !== entry.key.sessionId
     || generation.path !== entry.artifactPath || receipt.artifactPath !== entry.artifactPath
     || !host || !process?.startIdentity || !process.bootEpoch || host.writerClaimEpoch !== entry.claimEpoch) return null;
+  return [pass.id, receipt.launchId, conversation.id, entry.key.engine, generation.id, generation.path,
+    entry.claimOwner, entry.claimEpoch, process.pid, process.startIdentity, process.bootEpoch, recordedAgentScope(host)];
+}
+
+export function curatorTranscriptSignature(path: string): string | null {
   try {
-    const signature = fileSignature(fs.statSync(entry.artifactPath, { bigint: true }));
-    return createHash("sha256").update(JSON.stringify([pass.id, receipt.launchId, conversation.id,
-      entry.key.engine, generation.id, generation.path, entry.claimOwner, entry.claimEpoch,
-      process.pid, process.startIdentity, process.bootEpoch, recordedAgentScope(host), signature])).digest("hex");
+    const stat = fs.statSync(path, { bigint: true });
+    return stat.isFile() ? fileSignature(stat) : null;
   } catch { return null; }
+}
+
+/** Bind the terminal revision to one launch, generation, writer and process. */
+export function curatorHostStamp(custody: NonNullable<ReturnType<typeof curatorHostCustody>>, signature: string): string {
+  return createHash("sha256").update(JSON.stringify([...custody, signature])).digest("hex");
 }
 
 /** A missing or unreadable pass withholds only its early release permission. */
@@ -38,7 +44,9 @@ export function settledCuratorHostStamp(receipt: SpawnReceipt, conversation: Reg
   if (!receipt.clientAttemptId) return;
   try {
     const pass = readPassAuthority(receipt.clientAttemptId);
-    if (pass?.state === "succeeded" && !pass.failure && pass.settledHostStamp
-      && pass.settledHostStamp === curatorHostStamp(pass, receipt, conversation, entry)) return pass.settledHostStamp;
+    if (pass?.state !== "succeeded" || pass.failure || !pass.settledHostStamp) return;
+    const custody = curatorHostCustody(pass, receipt, conversation, entry);
+    const signature = curatorTranscriptSignature(entry.artifactPath);
+    if (custody && signature && pass.settledHostStamp === curatorHostStamp(custody, signature)) return pass.settledHostStamp;
   } catch { /* The ordinary retirement policy still evaluates the host. */ }
 }

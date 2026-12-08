@@ -166,6 +166,60 @@ test("a parentless scheduled curator releases host capacity independently of sea
   expect([result.workersBefore, result.workersAfter]).toEqual([0, 0]);
 });
 
+test("curator retirement leaves an interactive send that wins journal admission queued", async () => {
+  const result = await sweep(root(), "prompt-curator-queued-send");
+  expect(result.curation.state).toBe("succeeded");
+  expect(result.interactiveSend).toMatchObject({ status: "queued", nativeQueue: { entryId: "fixture-interactive-send" } });
+  expect(result.journalEffects).toContain("runtime.native-queue");
+  expect(result.journalEffects).not.toContain("runtime.retirement-reservation");
+  expect(result.stopEffects).toBe(0);
+  expect(result.retained).toEqual([]);
+  expect(result.report.retired).toEqual([]);
+  expect([result.workersBefore, result.workersAfter]).toEqual([1, 1]);
+});
+
+test("a curator reservation that wins journal admission excludes a new interactive send", async () => {
+  const result = await sweep(root(), "prompt-curator-reservation-wins");
+  expect(result.interactiveSend).toMatchObject({ status: "rejected", reason: "idle-retirement-in-progress" });
+  expect(result.journalEffects).not.toContain("runtime.native-queue");
+  expect(result.report.retired).toMatchObject([{ reason: "settled curator" }]);
+  expect(result.stopEffects).toBe(1);
+});
+
+test("the terminal write during liveness binds the curator's first eligible sweep", async () => {
+  const result = await sweep(root(), "prompt-curator-terminal-during-read");
+  expect(result.curation).toMatchObject({ state: "succeeded", settledHostStamp: expect.any(String) });
+  expect(result.report.retired).toMatchObject([{ reason: "settled curator" }]);
+  expect(result.stopEffects).toBe(1);
+  expect(result.workersAfter).toBe(0);
+});
+
+test("a handoff after capture withdraws its custody and permits one release after restart", async () => {
+  const directory = root();
+  const held = await sweep(directory, "prompt-curator-captured-handoff");
+  expect(held.capturedHandoff).toBe(true);
+  expect(held.stopEffects).toBe(0);
+  expect(held.retained).toEqual([]);
+  expect(held.journalEffects).not.toContain("runtime.retirement-reservation");
+  expect(held.report.retired).toEqual([]);
+  expect(held.workersAfter).toBe(1);
+  const released = await sweep(directory, "prompt-curator");
+  expect(released.report.retired).toMatchObject([{ reason: "settled curator" }]);
+  expect(released.stopEffects).toBe(1);
+  expect(released.workersAfter).toBe(0);
+  expect(released.curation).toEqual(held.curation);
+  const repeated = await sweep(directory, "prompt-curator");
+  expect(repeated.stopEffects).toBe(0);
+  expect(repeated.report.retired).toEqual([]);
+}, 30_000);
+
+test("a curator handoff after a release has begun retains the captured process custody", async () => {
+  const result = await sweep(root(), "prompt-curator-handoff-after-release");
+  expect(result.capturedHandoff).toBe(true);
+  expect(result.stopEffects).toBe(1);
+  expect(result.retained).toMatchObject([{ pid: 2_000_000_001, startIdentity: "fixture:1" }]);
+});
+
 test.each(["active", "new-writer", "generation", "unknown", "transcript", "background", "failed"])("prompt curator retirement protects %s", async reason => {
   const result = await sweep(root(), `prompt-curator-${reason}`);
   expect(result.curation.state).toBe(reason === "failed" ? "failed" : "succeeded");
