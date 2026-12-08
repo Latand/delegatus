@@ -386,7 +386,7 @@ launcher record whose recorded web process owns the record's port.
 | C4 | Desktop app runtime present | private runtime root | the private runtime is kept; nothing installed beside it | — | — |
 | N1 | npm global, user-writable prefix, bootstrap ≥ 1.10.0, serving | npm owner, prefix P; record alive; relaunch 1 | when the invoking copy is the registry's latest and newer than what serves: a deployment request to the serving Viewer behind the live-work fence (§6.2), then verify the served revision; otherwise nothing | relaunch keeps the launcher PID and never stops the unit; protected-work verdict and rollback on failure; the command defers with live work it cannot protect | dialog works; `--version` misreports (§2.5) |
 | N2 | npm global, root-owned prefix (`sudo npm i -g`) | npm owner, prefix not writable | update as N1, which needs no root; any owner action is printed for the user and never run with elevation | as N1 | as N1 |
-| N3 | npm global ≤ 1.9.0 (no package handoff, no `gitHead`) | bootstrap below the minimum, and below the custody release (§5.7), so a launcher of it cannot take the root lock | no in-place change: the owner command is printed with the condition "no Delegatus runs in any state directory"; if it serves: say so and wait | nothing is changed, so no launcher of that root can see a half-replaced root | docs say `bunx …@latest` (M3) |
+| N3 | npm global ≤ 1.9.0 (no package handoff, no `gitHead`) | bootstrap below the minimum, and below the custody release (§5.7), so a launcher of it cannot take the root lock | no in-place change: show the owner-assisted backup, complete-stop, ownership and data-proof sequence of §§5.7 and 6.3; no destructive command is printed when any proof is unavailable | nothing changes until the owner completes the safe sequence | docs say `bunx …@latest` (M3) |
 | N4 | npm global at or above the custody release, stopped, newer version available | npm owner; no live record; root not held | owner update to the invoking version under custody (§5.7), with the data boundary checked first, then verify | custody excludes every launcher of that root and every competing install command | — |
 | N5 | Bun global, any of N1–N4 | Bun owner, `BUN_INSTALL` derived from the root | as N1–N4 with `bun add -g` bound to the root's own package folder and bin folder, which are observed and never derived from `BUN_INSTALL` alone (§5.2) | as N1 | as today |
 | N6 | Package install with no `node` on `PATH` | updater prerequisite missing (§2.6) | reports it; doctor row `INSTALL_UPDATER_BLOCKED`; nothing changed | — | dialog fails at the verify step |
@@ -472,7 +472,12 @@ pointers and, for the plan's count of live agents, the agent-host rows that
    plus the fixed candidates of `agentBinaryCandidates`
    (`bin/agent-binaries.mjs:22-40`). Each match is followed through `realpath`
    to a package root (the nearest `package.json` named `delegatus-cli` or
-   `agent-log-viewer`). A match that resolves to no package root is a shim.
+   `agent-log-viewer`). On Windows, npm's generated `.cmd` and `.ps1` wrappers
+   are resolved from the matching package `bin` declaration and npm prefix,
+   including a custom `--prefix`; their wrapper targets must resolve into that
+   package. A wrapper that does not match npm's generated form, or names an
+   arbitrary script outside the package, is an unknown shim and cannot be
+   retired automatically. A match that resolves to no package root is a shim.
 2. **Package roots, by kind and owner.**
 
    | Kind | Owner | Recognized as |
@@ -749,10 +754,11 @@ that changes one path and nothing else:
     `ActiveState` `inactive` or `failed` with `SubState` `dead` or `failed`,
     `MainPID=0`, and no control group left with processes. A systemd unit that
     was stopped by hand has exactly this shape, so it is eligible.
-  - **macOS.** `launchctl print` confirms the job is absent (not loaded), so
-    nothing runs and the plist is the only authority. A loaded job that reports
-    no running process is eligible too, with the same program arguments as the
-    plist. A loaded running job is not.
+  - **macOS.** Automatic retarget is eligible only when `launchctl print`
+    confirms the job is absent (not loaded), so the plist is the only
+    authority. Any loaded job, including a loaded but stopped job, is deferred:
+    its in-memory definition may still point at the old root. A loaded job is
+    never retargeted or retired automatically.
 
   Anything else changes nothing, prints the one-line change and the
   quiet-moment condition, and exits "deferred".
@@ -765,10 +771,15 @@ that changes one path and nothing else:
   names the kept root, `NeedDaemonReload=no`, and that every other observed
   field equals its value in the receipt. On macOS the job is not loaded, so
   the file write is the whole change; the next login bootstraps it.
-- **Undo.** Allowed only while the file still holds what the retarget wrote.
-  It restores the bytes and, on Linux, runs `daemon-reload`. It never calls
+- **Undo.** Allowed only while the file still holds what the retarget wrote,
+  after the previous root has been restored and verified usable at its recorded
+  identity. It restores the bytes and, on Linux, runs `daemon-reload`. It never calls
   `enable`, `disable`, `start`, `stop`, `restart`, `bootout` or `bootstrap`,
-  so it cannot touch live work.
+  so it cannot touch live work. Undo also rechecks the original inactive-manager
+  predicate immediately before changing the file. A grouped `--keep B --retire
+  A` undo is dependency ordered: restore A first, then restore the unit to A.
+  Attempting to undo the retarget while A is absent or unsuitable refuses
+  without changing the unit.
 - **Interruption.** After the file write and before the reload, the receipt is
   `partial`: a rerun repeats the reload or restores the bytes, whichever the
   user picks, and claims nothing until the verification above passes. A failed
@@ -927,18 +938,25 @@ command writes.
   reaches the write set through a symlink. A symlink anywhere in the write set
   whose target lies outside the package root, other than the declared bin
   links, also refuses the action.
-- **Content proven to be the package's.** For a removal or a replacement, the
-  command lists the package root without following links. The root must hold
-  only the entries the published package can hold: `bin`, `dist`, `patches`,
-  `vendor` (the manifest's `files`, `package.json:15-20`), the entries npm
-  always includes (`package.json`, README, LICENSE, CHANGELOG) and
-  `node_modules`. Any other top-level entry, such as a `state` directory, a
-  link to a directory elsewhere or a file the manifest does not declare, means
-  the content to be removed cannot be established as package-owned and the
-  action is refused. The root itself must not be a symlink.
-- **What refusal does.** Nothing changes. The plan names the overlapping
-  location by its kind, never its content, and says to move the data first;
-  the command never moves data.
+- **Content proven to be the package's.** For a removal or replacement, walk
+  the complete package tree without following links and compare every path,
+  file type and symlink target with the exact installed package manifest/file
+  inventory and package-manager-owned dependency metadata. Top-level names
+  alone never establish ownership. Any unlisted path at any depth (including
+  `<package>/dist/local-state`), unexpected link, changed package file or
+  unreadable subtree means the content to be removed cannot be established as
+  package-owned and the action is refused. The root itself must not be a
+  symlink. If the package manager's installed metadata cannot prove the full
+  recursive inventory, defer the action; do not infer ownership from the
+  published `files` allowlist.
+- **What refusal does.** Nothing changes. If an overlap or unproven recursive
+  ownership means the owner command could erase data, report a data-boundary
+  refusal, name only the kind of overlap, and provide diagnostics without an
+  uninstall, install, replacement, undo or other removal command. Do not tell
+  the operator to run that command after stopping Delegatus. Print actionable
+  owner guidance only after preservation is independently proved and the
+  remaining refusal is unrelated to the data boundary. The command never moves
+  data.
 
 The package folder and the write set of a Bun action are bound to the observed
 layout (§5.2), so a `G` that contains state refuses in the same way.
@@ -977,10 +995,24 @@ passed as extra numeric `stdio` entries, so custody does not depend on the
 parent staying alive and does not depend on a PID that the parent might not have
 recorded yet. The probe in the Verified revision section shows a child receiving
 the descriptor under Bun 1.3.3. Before the first in-place change of a run, the
-command self-tests the mechanism under the Bun that will run: a trivial child
-spawned the same way must hold the lock, shown by a separate non-blocking
-attempt from a fresh open that fails. When the self-test fails, or the runtime
-is not Bun, every in-place change defers.
+command self-tests the mechanism under the Bun that will run: after the parent
+closes its own lock descriptors, a child spawned through the production spawn
+path must keep a separate non-blocking lock attempt failing while it is alive;
+the test then releases the child and proves the lock can be acquired. Controls
+drop or close the child's descriptors and must show the lock becomes
+acquirable while that child is still alive. When the self-test fails, or the
+runtime is not Bun, every in-place change defers.
+
+Every executable entry point shipped by the package participates in custody,
+including `bin/cli.mjs`, `bin/mcp-server.mjs`, the legacy entry points and
+wrappers that load package code. Each takes the shared root lock before loading
+any package module and holds it for every lazy import, spawned package child,
+launcher handoff and re-exec until that process has finished using the root.
+The launcher passes the same custody through handoff; it cannot release and
+reacquire around a gap in which another generation can import from a changing
+tree. The holder inventory includes these entry points. If every package entry
+point and handoff path cannot honor this contract, the package remains
+immutable and in-place owner updates/removals are deferred.
 
 **The legacy bootstrap cannot be fenced, so it is not changed in place.** Only a
 launcher that takes the root lock can be kept out while the root changes. A
@@ -994,12 +1026,19 @@ root whose installed version is older than the custody release has launchers
 that never take the lock: one can start in a state directory the command cannot
 name and import from the root after any scan. Scanning after the write detects
 that only afterwards. The command therefore **defers every in-place change of
-such a root**, whether update, retirement or replacement, and prints the owner
-command with the condition "no Delegatus of that root runs in any state
-directory". After the user runs that command by hand, the new root is at or
-above the custody release and every later change is fenced. The state
-directories' startup locks are not part of the fence: they protect nothing that
-the root lock does not, and they do not cover an unnamed state directory.
+such a root**, whether update, retirement or replacement. For the actual
+`agent-log-viewer@1.2.2` predecessor, the supported path is owner-assisted and
+reversible: inventory all package entry points, service definitions, MCP
+registrations and state roots; stop the predecessor's service and every CLI/MCP
+process using that package; verify no process can import from it; then have the
+owner perform the explicit npm replacement under a private backup and receipt.
+Start the new package only after the old package is fully removed, and verify
+its identity/readiness and every preserved state root before the backup is
+eligible for removal. If complete stop/ownership proof or the data boundary is
+unavailable, defer and print diagnostics only, with no owner command that could
+erase contained data. The state directories' startup locks are not part of the
+fence: they protect nothing that the root lock does not, and they do not cover
+an unnamed state directory.
 
 **The holder scan** (§5.2 item 6) runs inside custody as a second line. A
 holder that is not a custody-release launcher, a process that cannot be ruled
@@ -1171,27 +1210,30 @@ command decides what to send, and **the Viewer enforces it at dispatch**:
 
 | Situation | The command sends | At dispatch the Viewer |
 | --- | --- | --- |
-| zero live agents counted | `liveWork: "refuse"` | re-reads the protected-work inventory and ends the deployment before anything restarts when any live work exists or the inventory cannot be read |
-| live agents, TTY, explicit yes | `liveWork: "accept"` | proceeds as today and records the work it protected |
+| zero live agents counted, no explicit acceptance | `liveWork: "refuse"` | re-reads protected work and keeps the admission fence through launcher shutdown; any live work or unreadable inventory refuses before shutdown |
+| live agents, TTY, affirmative consent | `liveWork: "accept"` | proceeds only after the shutdown-boundary check and records protected work |
 | live agents, no TTY, no `--accept-live-work` | nothing: the command defers | — |
-| live agents, no TTY, `--accept-live-work` | `liveWork: "accept"` | as above; `--yes` alone never selects this |
+| any initial count, `--accept-live-work` | `liveWork: "accept"` | explicit consent also covers work admitted after publication; the shutdown-boundary inventory captures it. `--yes` alone never selects this |
 | count unreadable | nothing: the command defers | — |
 
-The request body gains two optional fields, ignored when absent so
-`scripts/rebuild.sh` and `deploy_exact_sha` behave as they do today:
+Guarded package updates use a distinct admission route and method that old
+Viewers cannot execute; the existing deployments POST is never used for guard
+fields because its route drops unknown fields. The new route requires both
+guard fields. `scripts/rebuild.sh` and `deploy_exact_sha` continue using the
+existing route with its existing semantics:
 
 - `liveWork`: `"refuse"` or `"accept"`, stored with the admitted deployment and
   its apply intent;
 - `expect`, the install binding below.
 
-When `liveWork` is `refuse`, the check sits at the one place the restart is sent
-(`applyBuilt`, `service.ts:1789-1812`): after protected-work preparation and the
-existing launcher, request and launch-setup comparisons, and before the apply is
-sent to the launcher. Work that appeared after the CLI counted is caught there.
-The deployment ends as refused with outcome `not-executed`, a stable code
-(`deploy_live_work`), no restart and the reservation released, the same way the
-existing launch-setup refusal ends an apply (`LaunchSetupApplyRefusal`). The
-CLI reports it and exits non-zero; a later run counts again.
+Admission closes autonomous and operator spawn paths before the final
+protected-work inventory and keeps that fence until shutdown completes or
+refusal settles. With `liveWork: "refuse"`, any work found at the final check or
+an unreadable inventory produces `deploy_live_work`, outcome `not-executed`, no
+shutdown and no restart. A late operator spawn after request publication is
+denied until the fence is released. With `liveWork: "accept"`, late work is
+included in protected-work capture before shutdown. The fence is not released
+at publication time.
 
 **Binding to the selected install.** A port and a revision do not name an
 installation: after the command inspected install A, A can stop and install B
@@ -1199,8 +1241,12 @@ with the same state and control key can claim the port, and B would admit the
 revision and, for a launcher without `relaunch`, take the server's legacy
 service-restart path (`service.ts:2098-2102`). The request therefore carries
 `expect: { installRoot, launcherPid, launcherStartIdentity }`, taken from the
-launcher record that the command verified (§5.6) and the root it selected. The
-Viewer validates it **twice**:
+launcher record that the command verified (§5.6) and the root it selected.
+Admission, coalescing and replay bind the canonical install identity, target
+SHA and complete policy (`liveWork` and expected launcher identity). A
+same-target deployment joins or replays only when all fields match; incompatible
+work returns busy/conflict before receipt or effect. The Viewer validates the
+identity at admission and dispatch:
 
 1. **At admission,** in `deployRevision`, before the action lookup that can
    reach the service-restart path: the serving record's `installRoot`, launcher
@@ -1215,9 +1261,15 @@ Viewer validates it **twice**:
    from `expect`, so an install that replaced A after admission cannot be
    restarted by A's request.
 
-The route and the service accept `expect` and `liveWork` only on a
-`controller` request, the same identity `scripts/rebuild-http.ts` uses; the
-request body is validated in `route.ts` beside `idempotencyKey`.
+The guarded route accepts `expect` and `liveWork` only on a `controller`
+request, the same identity `scripts/rebuild-http.ts` uses; every field is
+required and validated before admission. A read-only capability probe names
+this route. An unsupported old Viewer, including after a port swap, receives no
+POST on either route and reports upgrade required. The safe first upgrade is
+offline: stop the identified old service and every package holder, prove owner
+and data boundary, update through the package owner with a reversible receipt,
+then start and verify the new Viewer. If proof fails, stop with diagnostics and
+no removal command.
 
 **What settles it.** After the request the command polls the deployment. It
 decides between two outcomes and holds each to its own assertions.
@@ -1242,7 +1294,10 @@ success, and the command exits non-zero. Its own assertions are:
 - the launcher's PID and start identity are still the recorded ones;
 - the launcher, web and runtime-host revisions equal the **previous**
   release's, not the target's;
-- the release pointer holds the previous release, as the rollback restored it;
+- release pointer state exactly matches its captured prior state: absence stays
+  absent, and a present pointer has the exact previous bytes and target
+  identity. Compare launcher, web, host and component identities with the prior
+  release, including a first update and rollback to a cached release;
 - the protected-work verdict has `owed` and `given_up` zero, and every agent
   recorded before either keeps its recorded host identity or, when its host was
   replaced, appears in a `recovered` verdict row for the same conversation.
@@ -1254,11 +1309,11 @@ reason and the same protected-work reading.
 
 | Kept root | Path | Verification |
 | --- | --- | --- |
-| serves, launcher has `relaunch`, preflight passes | `POST http://127.0.0.1:<record port>/api/runtime/deployments` with `{ revision: <latest SHA>, idempotencyKey, liveWork, expect }`. Headers are the `controller` service tag minted by `internalServiceTagFor` (`bin/internalService.mjs:22-25`) and the access key from `viewerBootGateKey` when the gate is on. The command then polls `GET …/deployments/<id>`. This is the request and identity `scripts/rebuild-http.ts:29-60` uses, rebuilt from `bin/` modules because the package ships no `scripts/`. A `busy` answer (HTTP 409) waits within the server's stated budget; `deploy_not_green` retries the same key as its answer says; `deploy_install_mismatch` and `deploy_live_work` end the command with their reason. | the settlement list above; `delegatus --version` prints `<V>` |
+| serves, launcher has `relaunch`, preflight passes and the capability probe confirms the guarded route | guarded admission route with mandatory `{ revision: <latest SHA>, idempotencyKey, liveWork, expect }`. Headers are the `controller` service tag minted by `internalServiceTagFor` (`bin/internalService.mjs:22-25`) and the access key from `viewerBootGateKey` when the gate is on. The command polls its receipt; busy waits within budget and retries preserve identical policy. Mismatch, policy conflict and `deploy_live_work` end with their reason. An old Viewer or port swap receives no POST and causes zero admission/restart. | the settlement list above; `delegatus --version` prints the serving release `<V>` |
 | serves, launcher without `relaunch` | nothing is submitted; the command prints the dialog's action for the user to take in the Viewer | — |
 | stopped, root at or above the custody release, prefix and layout proven and writable, custody set held, data boundary passed (§5.7) | `npm install -g --prefix P delegatus-cli@<V>`, or `bun add -g delegatus-cli@<V>` with the bound `BUN_INSTALL`, `BUN_INSTALL_GLOBAL_DIR` and `BUN_INSTALL_BIN` (§5.2), with a receipt | the receipt's complete postcondition: the root's `package.json` equals `<V>`, and every declared bin resolves into the root. A start afterwards verifies by §5.6, where the stale release pointer such an update leaves behind is ignored by the launcher and is not a failure |
-| stopped, root below the custody release | deferred: no launcher of it can take the root lock, so no scan can fence it (§5.7). The owner command is printed with its quiet-moment condition | the next `install --check` |
-| stopped, prefix not writable, layout unproven or the data boundary fails | the command is printed (boundary: only the reason, never a move of data), to run once Delegatus is stopped | the next `install --check` |
+| stopped, root below the custody release | deferred: no launcher of it can take the root lock. Follow the owner-assisted sequence in §§5.7 and 6.3; diagnostics only until every holder and the data boundary are proved | the next `install --check` |
+| stopped, prefix not writable, layout unproven or the data boundary fails | diagnostics only; a data-boundary refusal prints no owner/removal command | the next `install --check` after the owner resolves the condition safely |
 | held but not serving (an agent's stdio MCP server, a leftover process), or custody unavailable | deferred, with the holders or the busy lock listed | — |
 
 The owner command runs only under custody (§5.7), and inherits it. Otherwise npm
@@ -1269,7 +1324,93 @@ release cache exists so that a running process never sees its files replaced.
 The invoking copy never downgrades the kept root. When the kept root is newer,
 the step is skipped.
 
-### 6.3 Prerequisites the command reports
+### 6.3 Final review safety contract
+
+This section resolves the compatibility and recovery constraints for the
+mechanisms above and takes precedence over any earlier wording in §§5.2, 5.5,
+5.7 and 6.2 that differs.
+
+**Guarded admission and policy identity.** Guarded package updates use a
+dedicated admission route and method, absent from older Viewers. The existing
+deployments POST is never used for `expect` or live-work policy because it
+silently drops unknown fields. The new route requires and validates all guard
+fields before admission. A read-only capability probe identifies the route;
+an unsupported old Viewer, including one reached after a port swap, causes zero
+admissions and zero restarts. The safe first-upgrade path is offline: stop the
+identified old service and all holders, prove package ownership and the data
+boundary, update through the actual package owner with a reversible receipt,
+then start and verify the new Viewer. If ownership or data boundaries cannot be
+proved, report diagnostics and stop without an owner or removal command.
+
+The deployment's durable admission identity, coalescing key and replay record
+include the canonical install root, target SHA, launcher PID and start identity,
+and a canonical digest of the complete policy (`liveWork` and expected install
+identity). An active or terminal deployment is joined/replayed only when every
+field matches. The same SHA with another install or policy returns busy or
+conflict before producing a receipt or effect. Admission closes both
+autonomous and operator spawn paths and retains that fence through the
+launcher’s actual shutdown. The final protected-work read occurs under the
+fence. Without explicit `--accept-live-work` or affirmative TTY consent,
+`liveWork` is refuse regardless of the initial count; a late operator spawn is
+blocked through refusal settlement. Explicit acceptance also covers work
+admitted after publication: the late inventory captures it before shutdown.
+The fence releases only after refusal settlement or completed shutdown.
+
+**Recursive package ownership and safe guidance.** Before any owner operation,
+walk the complete package tree without following links. Prove every entry,
+type, content and link against installed package metadata and the owner’s
+dependency inventory. A top-level `bin` or `dist` allowlist is insufficient;
+an unexpected nested entry such as `<package>/dist/local-state`, an unreadable
+subtree or unavailable recursive manifest proof refuses the operation. A data
+boundary refusal emits diagnostics naming the overlap kind only and no owner,
+uninstall, replacement, undo or removal command, including in “stop the
+service” guidance. A18 seeds a dormant state sentinel beneath an otherwise
+allowed directory and checks refusal before the owner starts, exact bytes and
+mtime, and the printed guidance.
+
+**Custody and owner-command recovery.** Every package executable entry point,
+including `bin/cli.mjs`, `bin/mcp-server.mjs`, legacy bins and package-loading
+wrappers, acquires the shared root lock before loading package code and retains
+it across lazy imports, child launches, launcher handoff and re-exec. If any
+entry point cannot honor the lock, the package stays immutable during updates.
+The descriptor self-test runs after the original owner closes its descriptor:
+the child must keep a fresh lock attempt out while alive, then release it when
+the child exits. Dropped-descriptor controls must allow acquisition while the
+child remains alive. For a missing package root, recovery first reads only a
+receipt index to discover candidate lock names; it then acquires the complete
+set and re-reads/revalidates the receipt and filesystem. Incomplete or changed
+sets defer without effects. This supports plain reruns after total removal and
+interrupted replacement.
+
+The pre-custody `agent-log-viewer@1.2.2` predecessor cannot be upgraded in
+place. Its supported path is explicit owner assistance under a private backup
+and receipt: inventory service, CLI, MCP and state references; stop the
+service and every package holder; prove no remaining process can import the
+tree; verify the data boundary; replace through the actual npm prefix; start
+and verify the new package and preserved roots. If any proof is missing, defer
+with diagnostics and no unsafe command. This is the one supported X2 path for
+that historical shape; it does not imply that its launcher can take custody.
+
+**Service and rollback ordering.** Service installation uses a create-or-resume
+writer bound atomically to the receipt’s expected absent file or exact prior
+bytes and to the receipt’s recorded environment. The writer checks both
+immediately before replacement; supersession returns without changing the
+unit or calling the manager. Automatic macOS retarget requires confirmed job
+absence; a loaded-but-stopped job blocks retarget and retirement. Retarget undo
+first requires restoration and verification of the previous package root, then
+rechecks the original inactive-manager predicate before restoring unit bytes.
+The grouped undo order is previous-root restoration before unit restoration.
+Rollback compares pointer presence and exact contents with the captured prior
+state (including an absent pointer), plus launcher, web, host and component
+identities. This covers first update rollback and rollback to a cached release.
+
+**Windows npm wrappers.** Inventory resolves npm-generated `delegatus.cmd`
+and `delegatus.ps1` wrappers using the declared package bin target and the
+actual npm prefix, including custom prefixes, and verifies the target is inside
+the package. Unrecognized wrappers and arbitrary scripts are reported as
+unknown and are never treated as package-owned or automatically removed.
+
+### 6.4 Prerequisites the command reports
 
 The command installs none of these. It reports and refuses when:
 
@@ -1470,12 +1611,14 @@ processes unless a check says so)
     - a plausible unreadable holder: the command defers;
     - the descriptor self-test failing (a runtime that cannot pass the lock):
       every in-place change defers and nothing is written.
-  - **Legacy root.** A fixture root below the custody release. A fixture legacy
+  - **Legacy root.** A fixture root below the custody release, including the
+    actual pre-custody `agent-log-viewer@1.2.2` package shape. A fixture legacy
     launcher takes only the startup lock. The command is paused after its scan
     and the legacy launcher is started in a state directory the command cannot
     name; the command is then released. The command has already deferred, so the
-    root's bytes are identical throughout the overlap, and the owner command is
-    printed. Control: the same fixture with the root at the custody release
+    root's bytes are identical throughout the overlap, and diagnostics show the
+    owner-assisted backup/stop/proof sequence without an unsafe command. Control:
+    the same fixture with the root at the custody release
     cannot start the launcher while the command holds the lock.
   - Control: a test-started process with its `cwd` inside the root makes the
     command refuse and list it.
@@ -1599,6 +1742,79 @@ processes unless a check says so)
     service `viewer`: classified Docker, reported and never touched;
   - the same cgroup with a stub answering another project, an unreadable owner
     PID and an absent Docker CLI: each `unclassified`.
+
+**A20 Final review regressions.** These cases are part of the named A-series
+checks above and run in the same isolated fixtures; A20 groups the added
+interleavings so none can be omitted from implementation or release evidence.
+
+- **Admission compatibility and identity (A13).** Against an unchanged old
+  Viewer, probe and submit with the normal port and then swap the port to a
+  second unchanged old Viewer after the probe: both runs make zero admissions,
+  reservations, shutdowns and restarts. For the new guarded route, pause a
+  same-target ordinary deployment immediately before guarded admission; the
+  guarded request returns busy/conflict unless install and complete policy
+  match, and receives no ungated receipt. Replay the same idempotency key and
+  SHA after changing only install identity, `liveWork`, or expected launcher
+  identity; each is refused without replay or effect. Exercise the offline
+  first-upgrade sequence and its ownership/data-boundary refusal.
+- **Shutdown admission fence and consent (A13).** Publish the guarded request,
+  then inject an operator spawn before the launcher shutdown boundary. Without
+  explicit acceptance, that spawn is refused and the update has no restart; the
+  fence remains until refusal settles. Repeat with explicit acceptance and
+  prove the late work is inventoried and protected before shutdown. Repeat with
+  initial live-work count zero and `--accept-live-work`; acceptance is honored.
+  A zero count without the flag still refuses late work.
+- **Recursive data proof and refusal text (A18).** Place a dormant sentinel at
+  `<package>/dist/local-state`, unset the current shell's state override, and
+  run update, retirement, replacement and undo. Every operation refuses before
+  spawning the owner, reports only the overlap kind, prints no actionable
+  owner/removal command, and preserves sentinel bytes and mtime. A matching
+  control with a recursively proven package tree proceeds.
+- **All-entry custody (A8).** Pause after the final holder scan, then
+  synchronously start `delegatus` and `delegatus-mcp` from the same package.
+  Both must acquire custody before loading package code; the writer waits or
+  defers, and no package file changes until both finish. Repeat at launcher
+  handoff and re-exec. A build lacking custody on any entry point must keep the
+  package immutable.
+- **Descriptor inheritance (A12).** Under each pinned/supported Bun runtime,
+  the original owner closes its descriptors while the child remains alive;
+  fresh acquisition stays blocked until the child is released, then succeeds.
+  Controls intentionally drop and close the passed descriptor and prove fresh
+  acquisition succeeds before child exit; the self-test rejects both controls.
+- **Real legacy predecessor (A9/A10).** Use the actual pre-custody
+  `agent-log-viewer@1.2.2` package/bin shape and its CLI plus MCP entries. With
+  one holder, replacement defers, prints diagnostics without a destructive
+  owner command, and changes no package bytes. After every holder and the
+  service are stopped and owner/data proof passes, perform the explicit
+  backup-and-receipt owner replacement, verify state roots and new readiness,
+  and prove undo restores the old package. Include an unproven-state control
+  that remains deferred.
+- **Service writer supersession (A6).** Between receipt comparison and the
+  writer's final check, replace the unit with a different marked unit; separately
+  rerun from a shell with a different state environment. Both create-or-resume
+  attempts refuse inside the writer, with zero unit-byte, manager-call or
+  recorded-environment changes.
+- **macOS loaded-stopped and undo ordering (A11).** A loaded but stopped job
+  blocks automatic retarget and retirement of A, with zero manager mutations.
+  For a completed retarget A→B then retirement of A, attempt retarget undo
+  first: it refuses and leaves the unit unchanged while A is absent. Restore A
+  and verify it, then undo in dependency order; the unit returns to A and the
+  manager remains inactive. Keep Linux inactive-manager controls.
+- **Receipt discovery after disappearance (A10/A12).** Remove the target root
+  and all bins before interruption, then rerun plainly; receipt-index discovery
+  supplies candidate locks, which are acquired before receipt/filesystem
+  revalidation. Repeat with interruption between removing A and adding B.
+  Both recover without a second removal or misclassification. Change the
+  receipt between index read and lock acquisition and require refusal.
+- **Pointer-exact rollback (A13).** On a first update with no release pointer,
+  induce rollback and require the pointer remain absent and every component
+  identity match the captured prior state. Repeat with an existing pointer to a
+  cached release and require its exact bytes and identities after rollback.
+- **Windows custom-prefix wrappers (A1/A2).** Create real npm-generated
+  `delegatus.cmd` and `delegatus.ps1` forms under a nondefault prefix, resolve
+  each through the package's declared bin target, and identify the owning
+  package. Alter each wrapper to call an arbitrary external script; inventory
+  must classify it as unknown and offer no automatic removal.
 
 **Tier 3 — published package, real registry, disposable machine.** It runs as a
 job beside `macos-newcomer.yml` or on a disposable server. The operator's
@@ -1759,8 +1975,9 @@ used.
 - **Switching the serving installation automatically.** This waits for A14.
 - **In-place change of a root whose bootstrap predates the custody release.**
   No scan can fence a launcher that never takes the root lock (§5.7). The
-  command prints the owner command for the quiet moment, and every later change
-  of that root is fenced.
+  command prints the owner-assisted backup, stop, proof and replacement sequence
+  from §§5.7 and 6.3; it prints no destructive command while ownership or the
+  data boundary remains unproven.
 - **Moving data out of a package's write set.** The command refuses and names
   the overlap; it never moves state, accounts or transcripts.
 - **Editing agent MCP registrations.** The command prints the commands; the
