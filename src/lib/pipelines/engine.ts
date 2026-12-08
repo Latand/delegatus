@@ -5568,10 +5568,18 @@ function checkoutVerificationPark(pipeline: Pipeline, attempt: PipelineStageAtte
       || pipeline.stateDetail?.startsWith("the accepted head cannot be verified before completion:") === true);
 }
 
+const PUBLISHED_REPAIR_PRODUCER_WAIT = "The producer repair turn was still unconfirmed at the end of the 20-minute repair window.";
+
+function publishedRepairProducerPark(pipeline: Pipeline, attempt: PipelineStageAttempt | null): boolean {
+  return pipeline.state === "needs_decision" && !!attempt?.publicationRepair
+    && passedStagePublicationPark(pipeline, attempt)
+    && pipeline.stateDetail?.split("\n", 2)[1] === PUBLISHED_REPAIR_PRODUCER_WAIT;
+}
+
 function runningPassWithPublishedHead(pipeline: Pipeline): boolean {
   const delivery = pipeline.delivery;
   const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
-  const resumablePark = checkoutVerificationPark(pipeline, attempt);
+  const resumablePark = checkoutVerificationPark(pipeline, attempt) || publishedRepairProducerPark(pipeline, attempt);
   return (pipeline.state === "running" || resumablePark) && !pipeline.closedAt && !pipeline.hiddenAt && awaitingPassedPublication(pipeline)
     && !!delivery?.target.remote && publishesRemoteBranch(pipeline) && !!settledPublicationForHead(pipeline, pipeline.lastPassedCommit)
     && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }));
@@ -5582,8 +5590,8 @@ function runningPassWithPublishedHead(pipeline: Pipeline): boolean {
  * must preserve its receipt and leave rollback custody for normal settlement. */
 function restoreParkedPublishedPass(pipeline: Pipeline): boolean {
   const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
-  if (!checkoutVerificationPark(pipeline, attempt) || !runningPassWithPublishedHead(pipeline)) return false;
-  if (!attempt) return false;
+  if (!attempt || !(checkoutVerificationPark(pipeline, attempt) || publishedRepairProducerPark(pipeline, attempt))
+    || !runningPassWithPublishedHead(pipeline)) return false;
   attempt.state = "passed";
   attempt.error = null;
   if (pipeline.delivery?.operation?.sha === pipeline.lastPassedCommit) pipeline.delivery.operation.passedStage = true;
@@ -5949,17 +5957,10 @@ async function retryTerminalStagePublication(
     return;
   }
   const repair = attempt.publicationRepair;
-  // A rejected turn for an older SHA cannot restore over a newer accepted
-  // head that has its own publication receipt. Pending cleanup still owns
-  // the checkout. The newer head must pass the normal clean checkout proof.
-  const publishedAfterRejection = !!repair?.settledAt && repair.outcome?.status === "rejected"
-    && !repair.committedSha && repair.sha !== pipeline.lastPassedCommit
-    && (!repair.rollback || repair.rollback.phase === "done") && runningPassWithPublishedHead(pipeline);
-  const repairSettlement = repair && !publishedAfterRejection
-    ? await settlePublicationRepair(pipeline, stage, attempt, ports, persist) : true;
+  const repairSettlement = repair ? await settlePublicationRepair(pipeline, stage, attempt, ports, persist) : true;
   if (!repairSettlement) return;
   const current = (await currentPipelineBranchHead(pipeline, ports.exec));
-  if (!publishedAfterRejection && repairSettlement !== "verified-publication" && !repair?.satisfiedByPublication
+  if (repairSettlement !== "verified-publication" && !repair?.satisfiedByPublication
     && current.ok && current.sha !== pipeline.lastPassedCommit && stage.kind === "run" && attempt.effectiveRole.access === "read-write") {
     const repaired = await performanceSpans.wait("pipeline.attempt-push-proof", () => settleStageAttemptPush(pipeline, attempt, ports.exec, ports.now(), { acceptedHead: pipeline.lastPassedCommit }));
     if (repaired?.ok) {
@@ -6329,6 +6330,12 @@ async function readRepairDelivery(pipeline: Pipeline, stage: PipelineStage, atte
 type RepairProducerEvidence = { conversationId: string | null; active: boolean | null; idle?: boolean;
   repairIdentity: string; dead?: boolean; hostGone?: boolean | null; durable: Awaited<ReturnType<typeof stageRepairEvidence>>; delivery?: import("./types").PipelineRepairDelivery };
 
+function publicationRepairProducerEnded(evidence: RepairProducerEvidence | undefined, ports: PipelinePorts): boolean {
+  return !!evidence?.conversationId && evidence.active === false && (evidence.hostGone === true || !!evidence.dead || !!evidence.idle)
+    && evidence.delivery?.state !== "in-flight" && !ports.conversationDeliveryOutstanding?.(evidence.conversationId)
+    && liveBackgroundTasks(evidence.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
+}
+
 function publicationRepairIdentity(pipeline: Pipeline, attempt: PipelineStageAttempt): string {
   const repair = attempt.publicationRepair;
   const worker = publicationRepairWorker(pipeline, attempt)?.attempt ?? attempt;
@@ -6529,7 +6536,15 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   const attempt = stage && currentAttempt(pipeline, stage.id);
   if (pipeline.state !== "needs_decision" || !stage || !attempt
     || !passedStagePublicationPark(pipeline, attempt)) return false;
-  if (restoreParkedPublishedPass(pipeline)) return true;
+  if (runningPassWithPublishedHead(pipeline)) {
+    if (publishedRepairProducerPark(pipeline, attempt)) {
+      const evidence = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      return publicationRepairProducerEnded(evidence, ports) && restoreParkedPublishedPass(pipeline);
+    }
+    // Parking on checkout verification clears this flag on the receipt. A
+    // later receipt can resume the pass. The same receipt would repeat the park.
+    return pipeline.delivery?.operation?.passedStage !== false && restoreParkedPublishedPass(pipeline);
+  }
   const before = JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
   const detail = publicationCodeRepairDetail(pipeline, attempt);
   const evidence = await readRepairProducerEvidence(pipeline, stage, attempt, ports, !!detail);
@@ -6640,17 +6655,17 @@ async function settlePublicationRepairWithCustody(
   // an old rollback may no longer restore over that head. Keep the refusal
   // and its snapshot as history, including across PR retries.
   if (repair.satisfiedByPublication) return true;
-  if (!repair.committedSha && runningPassWithPublishedHead(pipeline)) {
-    const head = await currentPipelineBranchHead(pipeline, ports.exec);
+  const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
+  const published = !repair.committedSha && runningPassWithPublishedHead(pipeline);
+  const head = published ? await currentPipelineBranchHead(pipeline, ports.exec) : null;
+  const evidence = !repair.committedSha && worker && (published || worker.attempt.effectiveRole.access === "read-write")
+    ? await readRepairProducerEvidence(pipeline, stage, attempt, ports, true) : undefined;
+  if (head) {
+    const ended = publicationRepairProducerEnded(evidence, ports);
     if (head.ok && head.sha === pipeline.lastPassedCommit) {
-      const evidence = worker && await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
-      if (evidence?.conversationId && evidence.active === false && (evidence.hostGone === true || evidence.dead || evidence.idle)
-        && evidence.delivery?.state !== "in-flight" && !ports.conversationDeliveryOutstanding?.(evidence.conversationId)
-        && liveBackgroundTasks(evidence.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0) return "verified-publication";
-      ports.scheduleTick?.(1_000);
-      return false;
+      return ended ? "verified-publication" : stageCommitRepairSettled(pipeline, stage, attempt, ports, persist, "published-producer-wait");
     }
-    if (head.ok || repair.sha !== pipeline.lastPassedCommit || (repair.rollback && repair.rollback.phase !== "done")) {
+    if (repair.settledAt && recordedRefusal && ended) {
       attempt.error = passedPublicationCheckoutError(pipeline, attempt, head);
       await park(pipeline, attempt.error);
       return false;
@@ -6659,20 +6674,18 @@ async function settlePublicationRepairWithCustody(
   // A lost host cannot answer the repair prompt. Its output still belongs to
   // this attempt: settle it through the controller and send it to review.
   // Unknown activity and a live producer retain the ordinary repair protocol.
-  const evidence = !repair.committedSha && worker?.attempt.effectiveRole.access === "read-write" ? await readRepairProducerEvidence(pipeline, stage, attempt, ports, true) : undefined;
   const producerGone = (observed: RepairProducerEvidence | undefined) => !!observed?.conversationId && observed.active === false
     && observed.idle !== true && (observed.hostGone === true || observed.hostGone === undefined && observed.dead === true)
     && observed.conversationId === worker?.attempt.conversationId
     && observed.repairIdentity === publicationRepairIdentity(pipeline, attempt)
     && !ports.conversationDeliveryOutstanding?.(observed.conversationId!)
     && liveBackgroundTasks(observed.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
-  const deadProducer = producerGone(evidence);
+  const deadProducer = worker?.attempt.effectiveRole.access === "read-write" && producerGone(evidence);
   const durable = evidence?.durable;
   const declined = !!repair.requestedAt && durable?.turn === "terminal"
     && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
     && stageCommitRepairDeclined(durable.message?.text ?? "") !== null;
-  const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
   // An explicit publication retry replaces the refused operation. Preserve
   // the rejection as history while allowing that new push, with no new turn.
   // A saved refusal owns cleanup even if its producer has since disappeared.
@@ -6681,7 +6694,7 @@ async function settlePublicationRepairWithCustody(
     if (repair.outcome?.status === "rejected" && pipeline.delivery?.operation?.id !== repair.operationId) {
       return settleRejectedPublicationRepair(pipeline, stage, attempt, ports, persist);
     }
-    if (!await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist, true)) return false;
+    if (!await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist, "publication")) return false;
   }
   const fail = async (reason: string) => {
     repair.outcome = { status: "rejected", reason };
@@ -7010,8 +7023,9 @@ async function settleRejectedPublicationRepair(
 async function stageCommitRepairSettled(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>,
-  publication = false,
+  mode?: "publication" | "published-producer-wait",
 ): Promise<boolean> {
+  const publication = mode !== undefined;
   const repair = publication ? attempt.publicationRepair : attempt.commitRepair;
   if (!repair) return true;
   const worker = publication ? publicationRepairWorker(pipeline, attempt) : { stage, attempt };
@@ -7021,6 +7035,15 @@ async function stageCommitRepairSettled(
     attempt.error = detail;
     await park(pipeline, detail, publication ? undefined : attempt);
   };
+  const deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
+  const remaining = deadline - unixMs(ports.now());
+  if (mode === "published-producer-wait") {
+    // The receipt fixes the checkout being settled. Preserve it and bound the
+    // wait for producer evidence even when a prior repair outcome exists.
+    if (remaining > 0) ports.scheduleTick?.(remaining);
+    else await parkRepair(PUBLISHED_REPAIR_PRODUCER_WAIT);
+    return false;
+  }
   const asked = publication ? "The producer was asked once to repair the refused publication" : "The stage was asked once to repair its files";
   // The intent checkpoint can outlive final settlement. Replay its rejection
   // before considering settledAt permission to try the commit again.
@@ -7031,8 +7054,7 @@ async function stageCommitRepairSettled(
     return false;
   }
   if (repair.settledAt) return true;
-  const deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
-  const expired = unixMs(ports.now()) >= deadline;
+  const expired = remaining <= 0;
   const giveUp = async (why: string) => {
     repair.outcome = { status: "rejected", reason: why };
     if (publication) {

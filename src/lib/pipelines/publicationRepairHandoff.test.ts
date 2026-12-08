@@ -11,7 +11,7 @@ import { publishPipelineBranch } from "./git";
 
 isolatePublicationGit();
 
-test.each(["unanswered", "rollback"] as const)(
+test.each(["gone", "interrupted-idle", "rollback"] as const)(
   "a verified publication advances a pass after the repair producer exits (%s)", async shape => {
     const f = await fixture();
     try {
@@ -37,9 +37,10 @@ test.each(["unanswered", "rollback"] as const)(
       }
       lane.lastPassedCommit = accepted;
       savePipelines([lane]);
-      f.h.durableTurns.set(attempt.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(clock) });
-      f.h.ports.conversationTurnInterrupted = async () => "dead";
-      f.h.ports.publicationRepairProducerState = async () => "gone";
+      const idle = shape === "interrupted-idle";
+      f.h.durableTurns.set(attempt.agentPath!, { turn: idle ? "terminal" : "busy", message: null, lastRecordAt: Date.parse(clock) });
+      f.h.ports.conversationTurnInterrupted = async () => idle ? "idle" : "dead";
+      f.h.ports.publicationRepairProducerState = async () => idle ? "idle" : "gone";
       f.h.ports.stageRepairDelivery = async () => ({ state: "delivered", operationId: "refusal-delivery", safeToReplace: false });
       let remoteReads = 0;
       const target = lane.delivery!.target;
@@ -71,8 +72,10 @@ test.each(["unanswered", "rollback"] as const)(
         stageId: "review", state: "pending", activatedBy: { stageId: "build", attempt: 1, edge: "pass" },
       } });
       expect(settled.publicationRepair).toMatchObject({ sha: refused, operationId: repair.operationId, settledAt: clock });
-      expect(settled.publicationRepair?.satisfiedByPublication).toEqual({ operationId: receipt.id, sha: accepted });
-      expect(settled.publicationRepair?.outcome).toEqual(repair.outcome);
+      if (shape !== "gone") {
+        expect(settled.publicationRepair?.satisfiedByPublication).toEqual({ operationId: receipt.id, sha: accepted });
+        expect(settled.publicationRepair?.outcome).toEqual(repair.outcome);
+      }
       expect(settled.publicationRepair?.rollback).toEqual(repair.rollback);
       expect(settled.report).toEqual(attempt.report);
       expect(settled.verdict).toEqual(attempt.verdict);
@@ -135,8 +138,121 @@ test.each(["policy-refusal", "unknown-transport", "wrong-sha", "moved-checkout",
       if (shape === "owner-changed") expect(result.delivery?.epoch).toBe(delivery.epoch + 1);
       expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(local);
       expect(f.h.spawnInputs).toHaveLength(1);
+      if (shape === "moved-checkout") {
+        expect(result.state).toBe("needs_decision");
+        expect((await rawPatchPipeline(result.id, { action: "dismiss" }, f.h.ports)).error).toBeUndefined();
+        await tickPipelines([], f.h.ports);
+        await tickPipelines([], f.h.ports);
+        expect(current()).toMatchObject({ state: "needs_decision", stateDetail: result.stateDetail, dismissedAt: clock,
+          lastPassedCommit: accepted, cursor: { stageId: "build", state: "committing" } });
+        expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(local);
+      }
     } finally { f.close(); }
   });
+
+async function verifyPublicationDuringRepair(f: Awaited<ReturnType<typeof fixture>>, accepted: string) {
+  const lane = current();
+  // Emulate a successful push from the host, then use the normal remote
+  // verification path to record the accepted head while the repair is open.
+  fs.unlinkSync(path.join(f.hooks, "pre-push"));
+  await f.git(f.repo, "push", "origin", `${accepted}:${lane.delivery!.target.branch}`);
+  expect((await rawPatchPipeline(lane.id, { action: "publish" }, f.h.ports)).error).toBeUndefined();
+  expect(await publishPipelineBranch(current(), f.h.ports.exec, { acceptedSha: accepted, now: f.h.ports.now }))
+    .toMatchObject({ ok: true, remote: "published", sha: accepted });
+  return current().delivery!.operation!;
+}
+
+test.each(["ordinary", "interrupted"] as const)("a live publication repair can finish a new commit after the accepted head was published (%s)", async shape => {
+  const f = await fixture();
+  try {
+    let clock = "2026-11-26T18:47:00.000Z";
+    f.h.ports.now = () => clock;
+    f.h.ports.resumeSeveredTurn = async () => true;
+    const accepted = await f.commit("accepted implementation");
+    f.refuse(); await f.finish();
+    const receipt = await verifyPublicationDuringRepair(f, accepted);
+    const repaired = await f.commit("producer repair");
+    f.h.ports.conversationAgentActive = async () => true;
+    f.h.ports.conversationTurnInterrupted = async () => null;
+    f.h.ports.publicationRepairProducerState = async () => "active";
+    f.h.ports.stageRepairDelivery = async () => ({ state: "delivered", operationId: "refusal-delivery", safeToReplace: false });
+    await settlePendingStageGit(f.h.ports);
+    await tickPipelines([], f.h.ports);
+    const waiting = current(), attempt = waiting.runs[0]!.attempts[0]!;
+    expect(waiting).toMatchObject({ state: "running", lastPassedCommit: accepted, publishedCommit: accepted,
+      cursor: { stageId: "build", state: "committing" } });
+    expect(attempt.publicationRepair?.settledAt).toBeUndefined();
+    expect(await f.git(f.remote, "rev-parse", waiting.delivery!.target.branch)).toBe(accepted);
+
+    clock = "2026-11-26T18:55:00.000Z";
+    const answeredAt = Date.parse(clock) - 1_000;
+    f.h.durableTurns.set(attempt.agentPath!, { turn: "terminal", message: { text: "Repaired and committed.", ts: answeredAt }, lastRecordAt: answeredAt });
+    f.h.ports.conversationAgentActive = async () => false;
+    f.h.ports.conversationTurnInterrupted = async () => "idle";
+    f.h.ports.publicationRepairProducerState = async () => "idle";
+    if (shape === "interrupted") {
+      const exec = f.h.ports.exec;
+      f.h.ports.exec = async (...args) => {
+        const repair = current().runs[0]!.attempts[0]!.publicationRepair;
+        if (args[0] === "git" && args[1][0] === "branch" && repair?.outcome?.status === "accepted") {
+          throw new Error("fixture interrupted after recording the accepted repair turn");
+        }
+        return exec(...args);
+      };
+      await expect(settlePendingStageGit(f.h.ports)).rejects.toThrow("fixture interrupted after recording the accepted repair turn");
+      const checkpoint = current().runs[0]!.attempts[0]!.publicationRepair;
+      expect(checkpoint).toMatchObject({ outcome: { status: "accepted" }, settledAt: clock });
+      expect(checkpoint?.committedSha).toBeUndefined();
+      f.h.ports.exec = exec;
+    }
+    await tickPipelines([], f.h.ports);
+    const result = current();
+    expect(result).toMatchObject({ lastPassedCommit: repaired, publishedCommit: repaired,
+      cursor: { stageId: "review", state: "pending", activatedBy: { stageId: "build", attempt: 1, edge: "pass" } } });
+    expect(result.runs[0]!.attempts[0]!.publicationRepair).toMatchObject({ committedSha: repaired, outcome: { status: "accepted" } });
+    expect(result.delivery!.operation!.id).not.toBe(receipt.id);
+    expect(await f.git(f.remote, "rev-parse", result.delivery!.target.branch)).toBe(repaired);
+  } finally { f.close(); }
+});
+
+test.each(["unknown", "blocked"] as const)("publication repair with a %s producer parks at its original deadline", async state => {
+  const f = await fixture();
+  try {
+    let clock = "2026-11-26T18:47:00.000Z";
+    f.h.ports.now = () => clock;
+    f.h.ports.resumeSeveredTurn = async () => true;
+    const accepted = await f.commit("accepted implementation");
+    f.refuse(); await f.finish();
+    const receipt = await verifyPublicationDuringRepair(f, accepted);
+    const scheduled: number[] = [];
+    f.h.ports.scheduleTick = delay => { scheduled.push(delay); };
+    f.h.ports.conversationAgentActive = async () => state === "unknown" ? null : false;
+    f.h.ports.conversationTurnInterrupted = async () => null;
+    f.h.ports.publicationRepairProducerState = async () => state;
+    f.h.ports.stageRepairDelivery = async () => ({ state: "delivered", operationId: "refusal-delivery", safeToReplace: false });
+    await settlePendingStageGit(f.h.ports);
+    expect(current().state).toBe("running");
+    expect(scheduled).toContain(20 * 60_000);
+    expect(scheduled).not.toContain(1_000);
+
+    clock = "2026-11-26T19:07:00.000Z";
+    await settlePendingStageGit(f.h.ports);
+    const parked = current();
+    expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: accepted, publishedCommit: accepted,
+      cursor: { stageId: "build", state: "committing" } });
+    expect(parked.stateDetail?.split("\n")[0]).toContain('"touched tests" phase');
+    expect(parked.stateDetail).toContain("20-minute repair window");
+    expect((await rawPatchPipeline(parked.id, { action: "dismiss" }, f.h.ports)).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ state: "needs_decision", stateDetail: parked.stateDetail, dismissedAt: clock });
+
+    f.h.ports.publicationRepairProducerState = async () => "idle";
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ lastPassedCommit: accepted, publishedCommit: accepted,
+      cursor: { stageId: "review", state: "pending", activatedBy: { stageId: "build", attempt: 1, edge: "pass" } } });
+    expect(current().delivery!.operation!.id).toBe(receipt.id);
+  } finally { f.close(); }
+});
 
 test.each(["clean", "staged", "staged-unstaged", "saved-intent"] as const)(
   "a dead repair retains accepted history after rollback (%s)", async shape => {
