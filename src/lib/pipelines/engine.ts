@@ -171,7 +171,8 @@ import {
 import * as legacyReview from "./legacyReviewDefinition";
 import { laneMovedSince } from "./laneMovement";
 import { pipelineRepoPreflightError, pipelineRepoPreflightStatus } from "./preflight";
-import { creationIssueLinks } from "@/lib/forge/issueDelivery";
+import { creationIssueLinks, titleNamedPreviousPullRequest } from "@/lib/forge/issueDelivery";
+import { loadPipelinesForTasks } from "./store";
 import { preparePipelineRepository, readRepositoryInitialization } from "./initializeRepository";
 import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE_REQUIREMENTS_FAILURE, type ProviderCondition } from "./providerConditions";
 import { equivalentConfig } from "@/lib/roles/equivalents";
@@ -213,7 +214,7 @@ import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
 import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
-import { cachedKindOf, canonicalRepository, pipelineRepository } from "@/lib/forge/resolve";
+import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
@@ -16814,15 +16815,28 @@ async function admitPipelineFromRequest(
     const pushRepository = githubRepositoryOfRemote(origin);
     if (!pushRepository || canonical(pushRepository).toLowerCase() !== requested) prRepository = requested;
   }
+  const issueRepository = prRepository ?? githubRepositoryOfRemote(origin);
+  const deliveryBranch = targetInput?.branch ?? `refs/heads/${pipeline.branch}`;
+  const previousBranchOwner = targetInput ? pipelineDeliveryLookup({ repository, branch: deliveryBranch }) : null;
+  const inheritedPr = !targetInput?.pr && issueRepository
+    ? titleNamedPreviousPullRequest(pipeline, issueRepository, previousBranchOwner, forgeCacheView()) : null;
+  const target = { repository, remote: origin, branch: deliveryBranch,
+    ...(targetInput?.pr ?? inheritedPr ? { pr: targetInput?.pr ?? inheritedPr! } : {}), ...(prRepository ? { prRepository } : {}), ...(rejectedHead ? { rejectedHead } : {}) };
   const issueLinks = creationIssueLinks(pipeline, {
-    repository: prRepository ?? githubRepositoryOfRemote(origin), cache: forgeCacheView,
-    lanes: loadPipelinesForList, predecessor: findPipelineRecord,
+    repository: issueRepository, cache: forgeCacheView,
+    lanes: () => loadPipelinesForTasks(taskIds), predecessor: findPipelineRecord,
     predecessorId: options.refreshOf?.pipelineId,
-    pullRequestOf: lanePullRequest,
+    previousDelivery: targetInput ? () => {
+      const previous = previousBranchOwner;
+      if (!previous) return null;
+      if (previous.taskIds.some(id => taskIds.includes(id))) return previous;
+      const pr = recordedLanePullRequest(previous);
+      if (!target.pr || pr?.number !== target.pr || !issueRepository) return null;
+      const canonical = canonicalRepository(forgeCacheView());
+      return canonical(pr.repository) === canonical(issueRepository) ? previous : null;
+    } : undefined,
   });
   if (issueLinks.length) pipeline.workLinks = issueLinks;
-  const target = { repository, remote: origin, branch: targetInput?.branch ?? `refs/heads/${pipeline.branch}`,
-    ...(targetInput?.pr ? { pr: targetInput.pr } : {}), ...(prRepository ? { prRepository } : {}), ...(rejectedHead ? { rejectedHead } : {}) };
   pipeline.creationRequest = options.creationRequest;
   if (options.conversationSource) pipeline.conversationSource = { ...options.conversationSource };
   if (options.refreshOf) pipeline.refreshOf = { pipelineId: options.refreshOf.pipelineId, base: options.refreshOf.base };
