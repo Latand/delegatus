@@ -28,7 +28,7 @@ afterEach(() => {
   setSystemTime();
 });
 
-test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"] as const)(
+test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full", "immediate-owner"] as const)(
   "successor issue delivery uses %s intent through the store and merge sweep",
   async (scenario) => {
     const { ports } = harness();
@@ -51,11 +51,21 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
       target: { repository: projectIdentityFromRemote(REMOTE, "/repo")!.project, remote: REMOTE, branch: BRANCH, pr: PR },
       disposition: "owner", publish: "disabled", ownerId: predecessor.id, epoch: 2, active: false, journal: [],
     };
-    savePipelines([predecessor]);
+    const firstOwner = {
+      ...predecessor, id: "first-owner", createdAt: "2026-11-24T08:00:00.000Z",
+      workLinks: [{ ...issueLink, number: ISSUE - 1 }],
+      delivery: { ...predecessor.delivery, ownerId: "first-owner", epoch: 1 },
+    };
+    const history = scenario === "immediate-owner" ? [firstOwner, predecessor] : [predecessor];
+    savePipelines(history);
+    if (scenario === "immediate-owner") {
+      expect(loadPipelinesForTasks([task.id]).map(lane => lane.id)).toEqual([firstOwner.id, predecessor.id]);
+    }
 
     const full = scenario === "explicit-full";
+    const designTask = scenario === "immediate-owner" ? `#${PR}: Revise the widget controller design` : `Design document #${PR}: final revision`;
     const created = await createPipelineFromRequest({
-      task: full ? "Complete the widget controller" : `Design document #${PR}: final revision`,
+      task: full ? "Complete the widget controller" : designTask,
       spec: full ? "Deliver the remaining implementation." : "Deliver the design. Implementation follows separately.",
       taskIds: [task.id], repoDir: "/repo", baseRef: ORIGIN_MAIN_SHA, autoStart: false, stages: BUILD_ONLY as never,
       delivery: { branch: BRANCH, pr: PR },
@@ -64,6 +74,8 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
     const id = created.pipeline.id;
     const current = () => findPipelineRecord(id)!;
     const creation = current();
+    expect(creation.delivery).toMatchObject({ epoch: 3, disposition: "owner", target: { branch: BRANCH, pr: PR } });
+    expect(creation.workLinks ?? []).toEqual(scenario === "task-only" ? [] : [{ ...issueLink, part: true }]);
 
     if (scenario === "explicit-part" || scenario === "explicit-full") {
       const part = scenario === "explicit-part";
@@ -82,7 +94,7 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
       landed.issueDelivery = [{ repository: REPO, number: ISSUE, pr: PR, at: LANDED,
         state: "pending", mode: "close", retryAt: "2026-11-24T13:00:00.000Z" }];
     }
-    savePipelines([predecessor, landed]);
+    savePipelines([...history, landed]);
 
     const data: ForgeCacheFile = { schemaVersion: 1, repositories: { [REPO]: emptyRepositoryEntry() } };
     data.repositories[REPO]!.prs[String(PR)] = {
@@ -133,8 +145,6 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
       ...(full ? [["api", route, "--method", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"]] : []),
     ]);
     expect(issue.state).toBe(full ? "closed" : "open");
-    expect(creation.delivery).toMatchObject({ epoch: 3, disposition: "owner", target: { branch: BRANCH, pr: PR } });
-    expect(creation.workLinks ?? []).toEqual(scenario === "task-only" ? [] : [{ ...issueLink, part: true }]);
     expect(current().issueDelivery).toMatchObject([{ number: ISSUE, pr: PR, mode: full ? "close" : "part", state: full ? "closed" : "noted" }]);
     expect(findPipelineRecord(predecessor.id)?.issueDelivery).toMatchObject([{ number: ISSUE, pr: PR, state: "skipped" }]);
     const io = [reads.length, writes.length];

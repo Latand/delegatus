@@ -101,7 +101,8 @@ export function recordedLanePullRequest(pipeline: Pipeline): { repository: strin
   if (pipeline.delivery?.disposition === "comparison") return null;
   if (pipeline.delivery?.target.pr) return lanePullRequest(pipeline);
   if (pipeline.merge?.prNumber) return { repository: pipeline.merge.repository, number: pipeline.merge.prNumber };
-  const prs = pipelineWorkLinks(pipeline, EMPTY_FORGE_CACHE).links.filter(link => link.via.includes("provenance"));
+  const prs = pipelineWorkLinks(pipeline, EMPTY_FORGE_CACHE).links
+    .filter(link => link.kind === "pr" || link.via.includes("provenance"));
   return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
 }
 

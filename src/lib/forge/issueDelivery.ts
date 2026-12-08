@@ -86,7 +86,9 @@ export function creationIssueLinks(lane: Pipeline, options: {
   const link = titleWorkLink(lane.task, repository);
   const view = link && cache.repository(link.repository);
   const kind = link && (view?.pr(link.number) ? "pr" : view?.isIssue(link.number) ? "issue" : null);
-  const namedPredecessor = kind === "issue" ? undefined : titlePredecessor(lane, link, repository, cache, lanes);
+  const previousNamed = link && kind !== "issue" && previousDelivery && titleNamesLane(link, previousDelivery, cache);
+  const namedPredecessor = (previousNamed ? previousDelivery : undefined)
+    ?? (kind === "issue" ? undefined : titlePredecessor(lane, link, repository, cache, lanes));
   const predecessor = options.predecessorId ? (options.predecessor ? options.predecessor(options.predecessorId) : lanes().find(p => p.id === options.predecessorId))
     : namedPredecessor ?? previousDelivery;
   const partial = !!(options.predecessorId || predecessor || previousDelivery);
@@ -113,6 +115,7 @@ export function deliveredIssues(lane: Pipeline, tasks: readonly Pick<BoardTask, 
 }
 
 export type LaneLanding = { repository: string; pr: number; batch?: number; at: string };
+type LandingOwnership = Pick<LaneLanding, "repository" | "pr"> & { latestAt: number };
 // Retain one derived index, replaced with the immutable forge snapshot. Warm
 // controller ticks never rescan the entire retained PR history.
 let landingMemo: { data: ForgeCacheFile; index: Map<string, LaneLanding> } | undefined;
@@ -141,12 +144,12 @@ function deliveryOwner(lane: Pipeline) {
 }
 
 /** Several lanes may have owned the same branch and point at the same PR. */
-function supersededAtLanding(owner: NonNullable<Pipeline["delivery"]>, landing: LaneLanding, other: Pipeline, prOf: PullRequestOf): boolean {
+function supersededAtLanding(owner: NonNullable<Pipeline["delivery"]>, landing: LandingOwnership, other: Pipeline, prOf: PullRequestOf): boolean {
   const delivery = deliveryOwner(other);
   if (!delivery || delivery.epoch <= owner.epoch
     || delivery.target.repository !== owner.target.repository || delivery.target.branch !== owner.target.branch) return false;
   const claim = delivery.journal.find(entry => entry.epoch === delivery.epoch && (entry.kind === "claim" || entry.kind === "takeover"));
-  if (!(Date.parse(claim?.at ?? other.createdAt) <= Date.parse(landing.at))) return false;
+  if (!(Date.parse(claim?.at ?? other.createdAt) <= landing.latestAt)) return false;
   const pr = prOf(other);
   return pr?.number === landing.pr && pr.repository === landing.repository;
 }
@@ -252,7 +255,7 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
       if (held?.retryAt && Date.parse(held.retryAt) > ports.now()) continue;
       if (work++ >= 10) break;
       const owner = deliveryOwner(lane);
-      let verifiedLanding: LaneLanding | undefined;
+      let verifiedLanding: LandingOwnership | undefined;
       let headFence: { head: string; fromKnown: boolean } | undefined;
       // Revalidate after every await, including credential minting. No store
       // lock is held across a network call and detached links confer no write.
@@ -383,7 +386,9 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
         if (receipt.batch && !verifiedCarried && isMergeBatchHead(primary.head?.ref ?? "")
           && !parseMergeBatchTitle(primary.title).includes(receipt.pr)) throw new Error("Batch membership unconfirmed");
         if (!date(primary.merged_at) || !primary.base?.ref || !primary.base?.repo?.default_branch) throw new Error("Invalid landing record");
-        if (primary.base.ref === primary.base.repo.default_branch && Date.parse(primary.merged_at) < since) { receipt.state = "skipped"; await save(); continue; }
+        const mergedAt = Date.parse(primary.merged_at);
+        let latestLandingAt = mergedAt;
+        if (primary.base.ref === primary.base.repo.default_branch && mergedAt < since) { receipt.state = "skipped"; await save(); continue; }
         if (primary.base.ref !== primary.base.repo.default_branch) {
           const rawCommit = primary.merge_commit_sha;
           if (typeof rawCommit !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawCommit)) throw new Error("Invalid batch merge commit");
@@ -399,11 +404,13 @@ export async function sweepIssueDelivery(ports: IssueDeliveryPorts): Promise<voi
             receipt.retryAt = new Date(ports.now() + 300_000).toISOString();
             await save(); continue;
           }
+          // Ancestry only proves the commit reached the default branch by
+          // this observation. A claim in the intervening window fences the
+          // earlier owner too, since it may have preceded the actual landing.
+          latestLandingAt = ports.now();
         }
-        if (Date.parse(primary.merged_at) < since) { receipt.state = "skipped"; await save(); continue; }
-        // A cache hit or a work PR's merge time is only a discovery hint.
-        // Fence ownership with the time from the verified landing record.
-        verifiedLanding = { ...landing, at: primary.merged_at };
+        if (mergedAt < since) { receipt.state = "skipped"; await save(); continue; }
+        verifiedLanding = { repository: landing.repository, pr: landing.pr, latestAt: latestLandingAt };
         current();
         const route = `repos/${receipt.repository}/issues/${receipt.number}`;
         let issue;

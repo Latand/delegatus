@@ -115,9 +115,11 @@ The set is the union of four sources:
 3. **A predecessor's links (new).** Some lanes continue another lane's work:
    - a lane created with `refreshOf`;
    - a lane whose title references a PR recorded by an earlier lane sharing
-     one of its tasks, including an archived lane;
+     one of its tasks, including an archived lane. A sole explicitly attached
+     PR can supply that record;
    - a new owner of a delivery branch, when its previous lane shares a task
-     or owns the same pull request.
+     or owns the same pull request. When the title also matches that PR,
+     the previous branch owner supplies the inherited links.
 
    A successor copies those issue links with partial delivery intent. It can
    explicitly mark full delivery for each issue it completes.
@@ -167,9 +169,11 @@ repository and number. A reference to the current lane's own PR supplies no
 predecessor evidence.
 When several lanes claim the same PR on the same delivery branch, a higher
 ownership epoch taken by the verified landing time supersedes the earlier
-lane's delivery. Issuing that decision includes archived ownership records and
-uses the carrier's confirmed merge time where applicable. The earlier lane
-records a final `skipped` outcome without an issue write.
+lane's delivery. The sweep includes archived ownership records and uses the
+carrier's confirmed merge time where applicable. When only ancestry proves
+arrival on the default branch, the sweep also fences the earlier lane against
+claims made by the time it observed that proof. The earlier lane records a
+final `skipped` outcome without an issue write.
 
 **On landing.** The step posts `Part of this issue landed in #P: <PR title>.`
 and leaves the issue open. If the PR's own closing reference closed the issue,

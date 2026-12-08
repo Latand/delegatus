@@ -113,6 +113,36 @@ test.each([
   await f.sweep();
   expect([f.reads.length, f.writes.length]).toEqual(io);
 });
+test.each(["attached", "ambiguous", "other-repository", "untyped"] as const)(
+  "a legacy successor settles its own PR with %s predecessor evidence", async evidence => {
+    const current = lane();
+    current.task = "#3845: Continue widget work";
+    const source = lane("source", 3845);
+    source.createdAt = "2026-11-01T10:00:00.000Z";
+    source.delivery = undefined;
+    source.merge = undefined;
+    source.workLinks = [{
+      ...link(3845),
+      repository: evidence === "other-repository" ? "other/widgets" : REPO,
+      kind: evidence === "untyped" ? null : "pr",
+    }];
+    if (evidence === "ambiguous") source.workLinks.push({ ...link(3846), kind: "pr" });
+    const f = fixture([source, current]);
+    const partial = evidence === "attached";
+    await f.sweep();
+    expect(current.issueDelivery).toMatchObject([{ pr: 3909, mode: partial ? "part" : "close", state: partial ? "noted" : "closed" }]);
+    expect(f.issue.state).toBe(partial ? "open" : "closed");
+    const route = `repos/${REPO}/issues/3900`;
+    const note = partial ? "Part of this issue landed in #3909: Deliver widget controls" : "Landed in #3909.";
+    expect(f.writes).toEqual([
+      ["api", `${route}/comments`, "--method", "POST", "-f", `body=${note}`],
+      ...(partial ? [] : [["api", route, "--method", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"]]),
+    ]);
+    const io = [f.reads.length, f.writes.length];
+    await f.sweep();
+    expect([f.reads.length, f.writes.length]).toEqual(io);
+  },
+);
 test.each(["pr", "404"])("uncached title that resolves to %s is skipped without writes", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks![0]!.kind = null;
   if (kind === "pr") f.issue.pull_request = {};
@@ -445,6 +475,49 @@ test("a batch-branch delivery waits for its merge commit to reach the default br
   f.advance(); landed = true; await f.sweep();
   expect(f.issue.state).toBe("closed");
   expect(f.lanes[0]!.issueDelivery).toMatchObject([{ state: "closed" }]);
+});
+
+test("a successor claim between the work merge and observed arrival on main fences earlier closure", async () => {
+  const old = lane(), successor = lane("successor");
+  const claimAt = "2026-11-01T11:30:00.000Z";
+  old.workLinks = [{ ...link(), part: false }];
+  successor.createdAt = claimAt;
+  successor.workLinks = [link(3900, true)];
+  const delivery = successor.delivery!;
+  delivery.target.branch = old.delivery!.target.branch;
+  delivery.epoch = 2;
+  delivery.journal = [{ at: claimAt, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  const f = fixture([old, successor]);
+  f.primary.base.ref = "integration/widgets";
+  f.primary.merged_at = "2026-11-01T11:00:00.000Z";
+  let landed = false;
+  let comparisons = 0;
+  f.ports.readLanding = async () => {
+    comparisons++;
+    return JSON.stringify({
+      base_commit: { sha: f.primary.merge_commit_sha },
+      merge_base_commit: { sha: landed ? f.primary.merge_commit_sha : "d".repeat(40) },
+    });
+  };
+
+  await f.sweep();
+  expect(comparisons).toBe(2);
+  expect(f.writes).toEqual([]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "pending" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "pending" }]);
+
+  f.advance();
+  landed = true;
+  await f.sweep();
+  expect(comparisons).toBe(4);
+  expect(f.issue.state).toBe("open");
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+  expect(f.writes).toEqual([["api", `repos/${REPO}/issues/3900/comments`, "--method", "POST", "-f",
+    "body=Part of this issue landed in #3909: Deliver widget controls"]]);
+  const io = [comparisons, f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([comparisons, f.reads.length, f.writes.length]).toEqual(io);
 });
 
 test.each(["batch/widgets", "stage/widgets", "integration/widgets", "release"])("a partial delivery through %s stays open after reaching main", async branch => {
