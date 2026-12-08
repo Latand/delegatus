@@ -720,7 +720,7 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
   const goneOverOpenCall = input.host.state === "gone" && input.turnState === "busy" && !!input.activityFacts?.openCall;
   // The request itself proves a provider wait even when its prompt is outside
   // the tail. Known tool work and unresolved ownership still take precedence.
-  const requestVisible = input.apiRequestAgeMs != null && !input.activityFacts?.openCall
+  const requestVisible = input.host.state === "alive" && input.apiRequestAgeMs != null && !input.activityFacts?.openCall
     && !input.activityFacts?.background?.length && !input.unresolvedActivityOwnership && activity?.state !== "checking";
   const verified = input.turnVerified !== false
     && !(input.host.state === "alive" && input.turnState !== "idle" && input.activityFacts?.backgroundVerified === false && !requestVisible

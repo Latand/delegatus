@@ -2797,26 +2797,26 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
   const sessionId = "fixture-claude-api";
   const turnId = "fixture-active";
   const write = (...events: object[]) => fs.writeFileSync(transcript, events.map(event => JSON.stringify(event)).join("\n") + "\n");
-  write(request, bookkeeping);
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(), message: { role: "user", content: "Run the check." } }, request, bookkeeping);
   let now = opened + DEFAULT_STALL_AFTER_MS - 1;
-  let live = false;
+  let live = true;
   let childStartedAt: number | null = null;
   const bindings = viewerMcpBindings(undefined, undefined, {
     livenessSources: () => ({
       now: () => now,
-      probe: { now: () => now, pidAlive: () => live, processIdentity: () => "fixture-host" },
+      probe: { now: () => now, pidAlive: () => live, processIdentity: () => live ? "fixture-host" : null },
       workProcesses: (pid: number) => pid === 42 && childStartedAt !== null
         ? [{ startedAt: childStartedAt, command: "bun test fixture.test.ts" }] : [],
       listFiles: async () => [{
         path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
         mtime: opened / 1000, conversationId: "conversation_request",
       }],
-      registrySnapshot: () => ({ entries: live ? {
+      registrySnapshot: () => ({ entries: {
         [`claude:${sessionId}`]: { key: { engine: "claude", sessionId }, artifactPath: transcript,
           status: "live", host: null, pendingAction: null, claimEpoch: 1,
           structuredHost: { kind: "claude-broker", process: { pid: 42, startIdentity: "fixture-host" },
             activeTurnRef: turnId, pendingAttention: [], eventCursor: 1, writerClaimEpoch: 1 } },
-      } : {}, conversations: {} }),
+      }, conversations: {} }),
       pipelines: () => [],
       describeTranscript: async () => null,
       transcriptEvidence: readLivenessTranscriptEvidence,
@@ -2832,6 +2832,12 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
   expect(await bindings.agent_activity({ full: true })).toMatchObject({
     stalledCount: 1, conversations: [{ ...stalled, lastRecordAt: bookkeepingAt }],
   });
+  live = false;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({
+    stalledCount: 1,
+    conversations: [{ lifecycle: "stalled", reason: "host_gone_turn_open", turnState: "busy" }],
+  });
+  live = true;
   const response = { type: "assistant", uuid: "fixture-answer", timestamp: new Date(now).toISOString(),
     message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Finished." }] } };
   write(request, bookkeeping, response);
