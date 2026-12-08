@@ -70,7 +70,7 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
     effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
     transitionOperation: async (id, status, details) => journal.transitionOperation(id, status, details),
   } as RuntimeHostClient;
-  const env: NodeJS.ProcessEnv = {};
+  const env = {} as NodeJS.ProcessEnv;
   for (const [name, value] of Object.entries({
     NODE_ENV: "test", PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
     LLV_STATE_DIR: process.env.LLV_STATE_DIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
