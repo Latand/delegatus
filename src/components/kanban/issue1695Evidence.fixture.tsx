@@ -4733,8 +4733,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
   // transcript feed, so its loading/opened/missing states come from its response map.
-  if (SCENARIO === "seat-head" && params.get("seat-driver") === "1"
-    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat"))) {
+  // `seat-driver=host-gone` hands the gone-host replacement case the same reads, plus the
+  // runtime snapshot that confirms the host gone and the rotate route whose requests it counts.
+  const seatDriver = SCENARIO === "seat-head" ? params.get("seat-driver") : null;
+  if ((seatDriver === "1" || seatDriver === "host-gone")
+    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat")
+      || (seatDriver === "host-gone" && ["/api/orchestrator/rotate", "/api/runtime/snapshot"].includes(url.pathname)))) {
     return serverFetch(url.pathname + url.search, init);
   }
   if (FIRST_RUN) {
