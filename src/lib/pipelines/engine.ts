@@ -3113,7 +3113,7 @@ export function defaultPipelinePorts(
         limits: observation.limits,
         provenance: observation.provenance,
         observedAt: Date.parse(observation.observedAt),
-        authCheckedAt: Date.parse(observation.authCheckedAt),
+        authCheckedAt: Date.parse(observation.authCheckedAt ?? ""),
       }, Date.now(), { model });
       return remaining !== null && remaining.percent > 0;
     },
@@ -3132,16 +3132,17 @@ export function defaultPipelinePorts(
       const observation = registry.quotaObservations(engine).find(item => item.accountId === accountId);
       if (!observation || Date.parse(observation.observedAt) <= cutAt) return false;
       const now = Date.now();
-      const authAge = now - Date.parse(observation.authCheckedAt);
+      const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
+      const authAge = now - authCheckedAt;
       const observationAge = now - Date.parse(observation.observedAt);
-      if (!observation.authenticated || Date.parse(observation.authCheckedAt) <= cutAt
+      if (!observation.authenticated || authCheckedAt <= cutAt
         || !Number.isFinite(authAge) || authAge < 0 || authAge > 5 * 60_000
         || !Number.isFinite(observationAge) || observationAge < 0 || observationAge > 5 * 60_000) return false;
       // Quota provenance can be unavailable after a successful live sign-in.
       if (condition === "auth_required" && observation.limits === null)
         return observation.provenance.source === "live" || observation.provenance.source === "unavailable";
       const remaining = effectiveRemaining({ ...observation, observedAt: Date.parse(observation.observedAt),
-        authCheckedAt: Date.parse(observation.authCheckedAt) }, now, { model });
+        authCheckedAt }, now, { model });
       return remaining !== null && remaining.percent > 0;
     },
     sleep: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
