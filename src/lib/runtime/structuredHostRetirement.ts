@@ -96,9 +96,8 @@ import type { PipelineRetirementReason } from "@/lib/pipelines/hostRetirement";
  *   {@link startStructuredHostRetirement}.
  */
 
-/** Conservative default: well past the 2 h the resources dialog offers by
-    hand, well inside the 16–25 h the manual sweeps found hosts sitting at. */
 const DEFAULT_RETIREMENT_IDLE_HOURS = AGENT_STATE_POLICY.idleMs / 3_600_000;
+export const DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS = 2;
 /** How long a host may take to honour SIGTERM before its tree is force-killed.
     An unattended sweep can afford to wait far longer than the interactive kill
     does, so a host that is flushing its ledger gets to finish. */
@@ -620,7 +619,7 @@ function unflushedEvents(subject: StructuredHostRetirementSubject): StructuredHo
   };
 }
 
-type RetirementVerdictOptions = { now: number; idleMs: number; preservePipelineWaiver?: boolean };
+type RetirementVerdictOptions = { now: number; idleMs: number; orphanIdleMs?: number; preservePipelineWaiver?: boolean };
 
 function qualifiesForPipelineWaiver(standing: StructuredHostRetirementSubject["pipelineStanding"]): boolean {
   return standing?.determined === true && standing.value !== null && standing.value !== "held";
@@ -750,7 +749,8 @@ const CLAUSE_CHECKS: Record<
          that protects work in flight still had to pass to get here. */
       if (seatWasRevoked(subject)) return null;
       const idleMs = options.now - stat.mtimeMs;
-      return idleMs < options.idleMs
+      const threshold = subject.deadOwner ? options.orphanIdleMs ?? options.idleMs : options.idleMs;
+      return idleMs < threshold
         ? `the transcript was written ${Math.max(0, Math.round(idleMs / 1_000))}s ago`
         : null;
     });
@@ -978,6 +978,7 @@ export interface StructuredHostRetirementDependencies {
   record?: (report: StructuredHostRetirementReport) => void;
   now?: () => number;
   idleMs?: number;
+  orphanIdleMs?: number;
   graceMs?: number;
   batch?: number;
 }
@@ -986,13 +987,14 @@ export interface StructuredHostRetirementDependencies {
     turned it off with `LLV_HOST_RETIREMENT_IDLE_HOURS=0`. */
 export function structuredHostRetirementIdleMs(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  defaultHours = DEFAULT_RETIREMENT_IDLE_HOURS,
 ): number | null {
   const raw = env.LLV_HOST_RETIREMENT_IDLE_HOURS;
-  if (raw === undefined || raw.trim() === "") return DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+  if (raw === undefined || raw.trim() === "") return defaultHours * 3_600_000;
   const hours = Number(raw);
   if (!Number.isFinite(hours) || hours < 0) {
-    console.warn(`[host retirement] LLV_HOST_RETIREMENT_IDLE_HOURS is not a duration; using ${DEFAULT_RETIREMENT_IDLE_HOURS}h`);
-    return DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+    console.warn(`[host retirement] LLV_HOST_RETIREMENT_IDLE_HOURS is not a duration; using ${defaultHours}h`);
+    return defaultHours * 3_600_000;
   }
   return hours === 0 ? null : hours * 3_600_000;
 }
@@ -1702,6 +1704,9 @@ export async function runStructuredHostRetirementSweep(
   const idleMs = dependencies.idleMs
     ?? structuredHostRetirementIdleMs()
     ?? DEFAULT_RETIREMENT_IDLE_HOURS * 3_600_000;
+  const orphanIdleMs = dependencies.orphanIdleMs ?? dependencies.idleMs
+    ?? structuredHostRetirementIdleMs(process.env, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS)
+    ?? DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS * 3_600_000;
   const graceMs = dependencies.graceMs ?? structuredHostRetirementGraceMs();
   const batch = dependencies.batch ?? structuredHostRetirementBatch(graceMs);
   const snapshot = dependencies.snapshot ?? (() => agentRegistry().readOnlySnapshot());
@@ -1830,13 +1835,13 @@ export async function runStructuredHostRetirementSweep(
         subject.nativeTurnSettled = originalSubject.nativeTurnSettled;
         for (const clause of STRUCTURED_HOST_RETIREMENT_CLAUSES) {
           if (clause === "process-identity" || clause === "turn-settled" || clause === "host-idle-or-dead") continue;
-          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, preservePipelineWaiver });
+          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, orphanIdleMs, preservePipelineWaiver });
           if (!answer.determined || answer.value !== null) return denied(`verdict ${clause}: ${answer.determined ? answer.value : answer.why}`, clause);
         }
         return null;
       }
       const verdict = structuredHostRetirementVerdict(retirementSubject(entry, inputs, readers,
-        observed), { now: now(), idleMs, preservePipelineWaiver });
+        observed), { now: now(), idleMs, orphanIdleMs, preservePipelineWaiver });
       if (!verdict.retire) return denied(`verdict ${verdict.clause}: ${verdict.reason}`);
       return null;
     };
@@ -2044,7 +2049,7 @@ export async function runStructuredHostRetirementSweep(
       refuse(report, subject, { retire: false, clause: "process-identity", reason: alive.why, undetermined: true }, false);
       continue;
     }
-    const verdict = structuredHostRetirementVerdict(subject, { now: startedAtMs, idleMs });
+    const verdict = structuredHostRetirementVerdict(subject, { now: startedAtMs, idleMs, orphanIdleMs });
     if (!verdict.retire) {
       refuse(report, subject, verdict, false, identity === "alive");
       continue;
@@ -2158,7 +2163,7 @@ export async function runStructuredHostRetirementSweep(
     }
     const checkedAt = now();
     const plannedWithWaiver = needsPipelineWaiver(planning, startedAtMs, idleMs);
-    const verdict = structuredHostRetirementVerdict(subject, { now: checkedAt, idleMs,
+    const verdict = structuredHostRetirementVerdict(subject, { now: checkedAt, idleMs, orphanIdleMs,
       preservePipelineWaiver: plannedWithWaiver });
     if (!verdict.retire) {
       refuse(report, subject, verdict, true, processStatus(subject.process) === "alive");
@@ -2341,7 +2346,10 @@ export async function reconcileStructuredHostRetirement(dependencies: {
   const idleMs = structuredHostRetirementIdleMs(dependencies.env ?? process.env);
   if (idleMs === null) return null;
   const sweep = dependencies.sweep
-    ?? ((value: number) => runStructuredHostRetirementSweep({ idleMs: value }));
+    ?? ((value: number) => runStructuredHostRetirementSweep({
+      idleMs: value,
+      orphanIdleMs: structuredHostRetirementIdleMs(dependencies.env ?? process.env, DEFAULT_ORPHAN_RETIREMENT_IDLE_HOURS) ?? undefined,
+    }));
   try {
     return await sweep(idleMs);
   } catch (error) {

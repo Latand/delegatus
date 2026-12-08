@@ -187,6 +187,7 @@ export interface HostState {
   agentStateNativePromptAnchor?: import("@/lib/agentState/model").NativePromptAnchor | null;
   viewerMcp?: ViewerMcpObservation;
   exitProcess?: import("@/lib/processIdentity").ProcessIdentity;
+  supportProcesses?: readonly import("@/lib/processIdentity").ProcessIdentity[];
   signalDomain?: AgentSignalDomain;
   /** Present when this launch runs without the signal boundary. */
   signalBoundary?: SignalBoundaryOff;

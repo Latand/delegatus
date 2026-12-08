@@ -30,7 +30,7 @@ let browserOpenCommand, cliRuntimeHostConfig, cliRuntimeHostEnvironment,
   newlyBoundNonLoopbackAddress, readNonLoopbackBindState, viewerChildProcessOptions,
   viewerServerBunRuntime, viewerExitStatus, runtimeHostStartupProgress, waitForRuntimeHostStartup;
 let createLauncherRecord, exitError, hostEntrypoint, installedRelease, isGitCheckout,
-  waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity;
+  waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity, readLauncherStartIdentity;
 let probeHeadersFrom, viewerBootGateKey, findLegacySystemdUnits, legacySystemdNotice, linkSkills;
 let createRelaunch, relaunch;
 let assertLauncherAvailable, ensureWebPortFree, takeOverOrphanHost;
@@ -51,6 +51,8 @@ const WEB_RECOVERY_TIMEOUT_MS = 10 * 60_000;
 const RUNTIME_HOST_RESTART_BASE_MS = 500;
 const RUNTIME_HOST_RESTART_MAX_MS = 10_000;
 const RUNTIME_HOST_STABLE_UPTIME_MS = 30_000;
+// Explicit shutdown includes Viewer retirement, the agent drain and the runtime host.
+const FORWARDED_STOP_TIMEOUT_MS = 60_000;
 
 const cliPath = fileURLToPath(import.meta.url);
 const cliDir = dirname(cliPath);
@@ -91,6 +93,7 @@ Options:
 
 Commands:
   service install [--port <n>]  Start Delegatus at login (opt-in)
+  service stop         Stop the login service and its agents
   service remove       Remove the login service
   stop --all           Stop the Viewer, the runtime host and every agent
                        host Delegatus started`,
@@ -152,6 +155,7 @@ Commands:
 
 Команди:
   service install [--port <n>]  Запускати Delegatus під час входу
+  service stop         Зупинити службу входу та її агентів
   service remove       Видалити службу входу
   stop --all           Зупинити Viewer, runtime host і кожен хост агента,
                        який запустив Delegatus`,
@@ -598,6 +602,7 @@ function startServer(server, options, runtime, tailscaleProcessRef, runtimeHostS
     sawAddressInUse: false,
     stopping: false,
     restarting: launch.restarting === true,
+    startIdentity: child.pid ? readLauncherStartIdentity(child.pid) : null,
     /* Settles once this Viewer has exited and its generation is retired. */
     retired: child.pid === undefined ? Promise.resolve() : new Promise((resolve) => {
       child.once("exit", () => {
@@ -638,6 +643,10 @@ function startServer(server, options, runtime, tailscaleProcessRef, runtimeHostS
       return;
     }
     if (launch.onUnexpectedExit?.(child) === true) return;
+
+    if (code === 0 && signal === null && launch.onNormalExit) {
+      process.exit(await launch.onNormalExit());
+    }
 
     // The server dying on its own (crash, EADDRINUSE) still leaves `tailscale
     // serve` running as our child; stop it through the bounded path (SIGTERM,
@@ -1023,16 +1032,18 @@ async function stopAll(serverProcess, tailscaleProcess, runtimeHostSupervisor) {
 
 /* `serverRef.current` is whichever web process runs at shutdown: a
    self-update restart (#2007) replaces the one startup launched. */
-function installSignalHandlers(serverRef, tailscaleProcessRef, runtimeHostSupervisor, onShutdown = () => {}) {
+function installSignalHandlers(stopProcesses) {
   let stopping = null;
-  const stop = () => stopping ??= (async () => {
+  const stop = (fullStop = false) => stopping ??= (async () => {
     relaunch?.requestStop();
-    onShutdown();
-    await stopAll(serverRef.current, tailscaleProcessRef.current, runtimeHostSupervisor);
+    try { return await stopProcesses(fullStop); }
+    catch (error) {
+      console.error(error.message);
+      return 1;
+    }
   })();
   const shutdown = async () => {
-    await stop();
-    process.exit(0);
+    process.exit(await stop(true));
   };
 
   process.on("SIGINT", shutdown);
@@ -1324,11 +1335,30 @@ async function main() {
   );
   // Register cleanup before starting the runtime host. Fatal startup errors and
   // terminal signals retire the same owned processes and cancel recovery.
-  stopStartedProcesses = installSignalHandlers(serverRef, tailscaleProcessRef, runtimeHostSupervisor, () => {
+  stopStartedProcesses = installSignalHandlers(async fullStop => {
     recoverWeb = null;
     pauseWebRecovery();
     restartRequests?.stop();
-    if (!relaunch.retainsCustody()) record.remove();
+    const viewer = serverRef.current;
+    if (viewer) viewer.state.stopping = true;
+    const drainAgents = fullStop && viewer && (process.platform === "linux" || process.platform === "darwin");
+    let result;
+    try {
+      if (!drainAgents) {
+        await stopAll(viewer, tailscaleProcessRef.current, runtimeHostSupervisor);
+        return 0;
+      }
+      const { stopLauncherAgents } = await import("./stop-all.mjs");
+      result = await stopLauncherAgents(runtimeHostConfig, { pid: viewer.child.pid, startIdentity: viewer.state.startIdentity }, () => stopChild(viewer));
+    } finally {
+      if (drainAgents) await stopAll(viewer, tailscaleProcessRef.current, runtimeHostSupervisor);
+      if (!relaunch.retainsCustody()) record.remove();
+    }
+    const text = LANG === "uk"
+      ? `Зупинено агентів: ${result.stopped}.${result.unverified ? ` Зупинку не підтверджено для ${result.unverified}.` : ""}`
+      : `Stopped ${result.stopped} agent${result.stopped === 1 ? "" : "s"}.${result.unverified ? ` Could not verify shutdown for ${result.unverified}.` : ""}`;
+    console.log(`[delegatus] ${text}`);
+    return result.unverified ? 1 : 0;
   });
   try {
     await runtimeHostSupervisor.start();
@@ -1351,7 +1381,7 @@ async function main() {
       {
         restarting,
         stateDirectory: runtimeHostConfig.stateDirectory,
-        extraEnv: { LLV_SELF_UPDATE_RECORD: selfUpdate.record, LLV_VIEWER_STARTUP_PHASES: "1" },
+        extraEnv: { LLV_SELF_UPDATE_RECORD: selfUpdate.record, LLV_VIEWER_STARTUP_PHASES: "1", LLV_LAUNCHER_INSTALL_ID: runtimeHostConfig.installId },
         onStartupOutput: chunk => handle.readiness.observeStartupOutput(chunk),
         onUnexpectedExit: (child) => {
           record.set("web", { state: "failed", error: exitError(child, handle.startedAt) });
@@ -1362,6 +1392,7 @@ async function main() {
           }
           return false;
         },
+        onNormalExit: () => stopStartedProcesses(true),
       },
     );
     handle.readiness = createReadinessJournal(selfUpdate.readiness, { revision: release.sha, pid: handle.child.pid });
@@ -1727,7 +1758,7 @@ function handOffLauncher({ checkout, entry, record }) {
               finish(true);
             }, STOP_TIMEOUT_MS);
             signalKillTimer.unref?.();
-          }, STOP_TIMEOUT_MS);
+          }, FORWARDED_STOP_TIMEOUT_MS);
           signalStopTimer.unref?.();
         }
       }
@@ -1923,7 +1954,7 @@ async function checkoutLauncher() {
     viewerServerBunRuntime, viewerExitStatus, runtimeHostStartupProgress, waitForRuntimeHostStartup } = runtime);
   runtime.discardUnsupportedApiCredentials();
   ({ createLauncherRecord, exitError, hostEntrypoint, installedRelease, isGitCheckout,
-    waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity } = await import("./self-update-supervisor.mjs"));
+    waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity, readStartIdentity: readLauncherStartIdentity } = await import("./self-update-supervisor.mjs"));
   ({ probeHeadersFrom } = await import("./internalService.mjs"));
   ({ viewerBootGateKey } = await import("./viewerGateKey.mjs").catch(() => ({ viewerBootGateKey: (environment) => environment.LLV_TOKEN || null })));
   ({ findLegacySystemdUnits, legacySystemdNotice } = await import("./legacySystemd.mjs"));

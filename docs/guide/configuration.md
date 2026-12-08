@@ -14,8 +14,8 @@ keep a `delegatus` command installed, run
 `bun add -g` installs into `~/.bun/bin` and needs no root, while
 `npm install -g` does on most systems.
 
-The command starts two processes: the web app, and the runtime host that
-launches and supervises agents. Ctrl-C stops both. Delegatus listens on
+The command starts the web app and the runtime host. Ctrl-C stops them and
+the agents launched by this installation. Delegatus listens on
 `127.0.0.1` unless you pass `--hostname`, and opens the page in your browser
 when it can. Set `DELEGATUS_DEBUG=1` to print startup diagnostics.
 
@@ -121,12 +121,11 @@ whenever any row is `blocked`, an agent CLI that is not installed for one, so
 it says nothing about the server alone.
 
 **Stop.** To stop what you started, send the process `SIGINT` or `SIGTERM`, as
-Ctrl-C does. It stops the web app and the runtime host; agents that are
-running keep running, as under [Stopping everything](#stopping-everything).
-`delegatus stop --all` stops this install's launcher and also every recorded
-agent host with its processes, so offer it as a separate, confirmed action. Do
-not stop a process by its port: a listener on the port may belong to another
-program.
+Ctrl-C does. The launcher stops the web app, the runtime host, and the agents
+it owns. It prints the number of agents stopped before it exits.
+`delegatus stop --all` also handles recorded agents left behind after a crash.
+See [Stopping everything](#stopping-everything). Always target the launcher by
+its recorded process identity.
 
 **The window.** The page ships a web app manifest, so a launcher that wants
 the browser's own app window can use the browser's install feature (see

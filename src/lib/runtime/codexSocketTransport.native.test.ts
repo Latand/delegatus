@@ -42,7 +42,7 @@ test.skipIf(process.platform !== "linux")("un-sandboxed setup cleanup snapshots 
 test.skipIf(process.platform !== "linux")("a replacement Viewer receives native SIGKILL evidence after the launching Viewer exited", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-replace-"));
   const directory = fs.openSync(root, "r");
-  let owner: { process: ReturnType<typeof captureProcessIdentity> } | undefined;
+  let owner: { process: ReturnType<typeof captureProcessIdentity>; supportProcesses: ReturnType<typeof captureProcessIdentity>[] } | undefined;
   const run = async (mode: string) => {
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "codexSocketTransport.fixture.ts"), root, mode], {
       env: { ...process.env, HOST_EXIT_TEST_HOME: `/proc/${process.pid}/fd/${directory}`, LLV_STATE_DIR: path.join(root, "state") }, stdout: "pipe", stderr: "pipe",
@@ -65,12 +65,19 @@ test.skipIf(process.platform !== "linux")("a replacement Viewer receives native 
   try {
     owner = await run("replacement-launch");
     expect(processIdentityStatus(owner!.process)).toBe("alive");
+    expect(owner!.supportProcesses).toHaveLength(2);
+    expect(owner!.supportProcesses.map(identity => processIdentityStatus(identity))).toEqual(["alive", "alive"]);
     const evidence = await run("replacement-read");
     expect(evidence.exit).toMatchObject({ code: null, signal: "SIGKILL" });
     expect(Number.isFinite(Date.parse(evidence.exit.at))).toBeTrue();
     expect(hostExitText(evidence)).toBe("exit: signal SIGKILL; no Delegatus stop recorded");
   } finally {
     if (owner && processIdentityStatus(owner.process) === "alive") process.kill(owner.process.pid, "SIGKILL");
+    if (owner) for (const helper of owner.supportProcesses) {
+      const deadline = Date.now() + 2_000;
+      while (processIdentityStatus(helper) === "alive" && Date.now() < deadline) await Bun.sleep(10);
+      expect(processIdentityStatus(helper)).toBe("dead");
+    }
     fs.closeSync(directory);
     fs.rmSync(root, { recursive: true, force: true });
   }

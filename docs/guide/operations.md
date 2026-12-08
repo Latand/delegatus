@@ -55,6 +55,7 @@ A packaged install on Linux or macOS can start automatically at login:
 ```bash
 delegatus service install           # optional: --port 9123
 delegatus doctor
+delegatus service stop
 delegatus service remove
 ```
 
@@ -76,6 +77,13 @@ macOS uses `~/Library/LaunchAgents/org.delegatus.server.plist` and logs to
 login session. Without one, such as in an SSH-only session, the command refuses
 before writing the service file; log in to the desktop and repeat
 `delegatus service install`. launchd throttles restarts to one per ten seconds.
+
+Ctrl-C, `delegatus service stop`, and removing the login service stop the
+installation's agents. The launcher logs how many agents it stopped.
+Viewer restarts and release handoffs preserve agent sessions.
+Agents that survive a crash appear in their usual board positions. The
+serving Viewer retires agents whose previous Viewer is gone once it verifies
+two hours of inactivity. `LLV_HOST_RETIREMENT_IDLE_HOURS` overrides the interval.
 
 If another Delegatus already runs, install enables the service for the next
 login and leaves the running instance alone. To switch now, finish your work,

@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test } from "bun:test";
+import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import {
-  STUB_NEXT, availablePort, children, git, install, pointerFile, readRecord, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, until, version,
+  STUB_NEXT, availablePort, children, git, install, pointerFile, readRecord, recordFixtureAgent, registerSelfUpdateCleanup, release, request, served, socketAnswers, start, until, version,
 } from "./__fixtures__/cli-self-update";
 
 /*
@@ -26,6 +27,11 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
     const record = readRecord(fixture.state);
     return record.web.state === "healthy" && record.runtimeHost.state === "healthy" ? record : null;
   });
+  const agent = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { detached: true, stdio: "ignore" });
+  children.add(agent);
+  const identity = captureProcessIdentity(agent.pid!);
+  expect(processIdentityStatus(identity)).toBe("alive");
+  recordFixtureAgent(fixture.state, "codex", identity);
   const next = release(fixture, "whole-install");
   writeFileSync(before.releasePointer, JSON.stringify({ sha: next.sha, dir: next.dir, checkoutHead: fixture.first }));
   writeFileSync(before.requestFile, JSON.stringify({ requestId: "whole-install", role: "relaunch", target: next.sha }));
@@ -46,6 +52,7 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   expect(existsSync(`/proc/${before.runtimeHost.pid}`)).toBe(false);
   expect(await served(port)).toBe(next.dir);
   expect(child.exitCode).toBeNull();
+  expect(processIdentityStatus(identity)).toBe("alive");
 }, 30_000);
 
 test.skipIf(process.platform !== "linux").each(["delegatus.service", "_viewer.service", "viewer:blue.service", String.raw`viewer@blue\x20team.service`])("managed launcher replacement restores persistent priority in %s", async unit => {

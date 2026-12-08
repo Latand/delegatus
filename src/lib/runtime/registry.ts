@@ -134,8 +134,17 @@ function registryProcess(state: HostState): ProcessIdentity | null {
   return state.pid === null ? null : captureProcessIdentity(state.pid, undefined, state.processStartIdentity);
 }
 
+function launcherCustody(state: HostState): Pick<StructuredHostColumns, "installId" | "supportProcesses"> {
+  const installId = process.env.LLV_LAUNCHER_INSTALL_ID;
+  return {
+    ...(installId ? { installId } : {}),
+    ...(state.supportProcesses?.length ? { supportProcesses: state.supportProcesses } : {}),
+  };
+}
+
 export function codexHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     ...(state.viewerMcp ? { viewerMcp: state.viewerMcp } : {}),
     kind: "codex-app-server",
@@ -162,6 +171,7 @@ export function codexHostColumns(state: HostState, writerClaimEpoch: number): St
 
 export function claudeHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "claude-broker",
     endpoint: state.endpoint,
@@ -192,6 +202,7 @@ export function claudeHostColumns(state: HostState, writerClaimEpoch: number): S
 
 export function copilotHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "copilot-acp",
     endpoint: state.endpoint,
@@ -217,6 +228,7 @@ export function copilotHostColumns(state: HostState, writerClaimEpoch: number): 
 
 export function antigravityHostColumns(state: HostState, writerClaimEpoch: number): StructuredHostColumns {
   return {
+    ...launcherCustody(state),
     ...(state.exitProcess ? { exitProcess: state.exitProcess } : {}),
     kind: "antigravity-acp",
     endpoint: state.endpoint,
@@ -1498,7 +1510,11 @@ export async function adoptCodexRegistryHosts(
         dependencies.assertActive?.();
         const claimDecision: StructuredHostClaimDecision = { refusal: null };
         const socketOwner = current.structuredHost.process && verifiedCodexSocketOwner({ endpoint: current.structuredHost.endpoint, process: current.structuredHost.process })
-          ? { endpoint: current.structuredHost.endpoint, process: current.structuredHost.process, signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary } : undefined;
+          ? {
+            endpoint: current.structuredHost.endpoint, process: current.structuredHost.process,
+            signalDomain: current.structuredHost.signalDomain, signalBoundary: current.structuredHost.signalBoundary,
+            supportProcesses: current.structuredHost.supportProcesses,
+          } : undefined;
         if (!socketOwner && current.structuredHost.process && processIdentityStatus(current.structuredHost.process) === "alive") {
           if (!settledOrphanWithPendingDelivery(registry, current)
             || !await stopSettledOrphanForPendingDelivery(registry, current, dependencies.orphanStop,

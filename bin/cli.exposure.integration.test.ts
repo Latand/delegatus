@@ -746,12 +746,14 @@ test("a start prints the banner first, hides Next's startup lines and still prin
   expect(text).not.toContain("Ready in");
 });
 
-test("an ordinary start prints only the URL and setup hint", async () => {
+test("an ordinary start prints the URL and setup hint, then Ctrl-C prints one shutdown count", async () => {
   const fixture = await checkoutFixture();
   await mkdir(fixture.env.TMPDIR!, { recursive: true });
   const port = await availablePort();
+  const env: NodeJS.ProcessEnv = { ...fixture.env, LLV_LANG: "en" };
+  delete env.INVOCATION_ID;
   const child = spawn(process.execPath, ["--bun", fixture.cli, "--no-open", "--port", String(port)], {
-    cwd: path.dirname(path.dirname(fixture.cli)), env: { ...fixture.env, LLV_LANG: "en", INVOCATION_ID: "fixture" },
+    cwd: path.dirname(path.dirname(fixture.cli)), env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   children.add(child);
@@ -764,6 +766,7 @@ test("an ordinary start prints only the URL and setup hint", async () => {
   expect(output.text().split(/\r?\n/).filter(line => line.trim())).toEqual([
     `  Open http://127.0.0.1:${port}/ in your browser.`,
     ...agentStartupMessage("en", { home: fixture.env.HOME, envPath: fixture.env.PATH }).split("\n"),
+    "[delegatus] Stopped 0 agents.",
   ]);
 });
 

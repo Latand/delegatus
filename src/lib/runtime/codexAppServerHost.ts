@@ -3736,6 +3736,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...(this.viewerMcp ? { viewerMcp: structuredClone(this.viewerMcp) } : {}),
       sessionKey: this.identity.threadId,
       endpoint: pid ? this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` : "stdio:released",
+      ...(this.child instanceof CodexSocketTransport ? { supportProcesses: this.child.supportProcesses } : {}),
       pid,
       processStartIdentity,
       ...(this.exitProcess ? { exitProcess: this.exitProcess } : {}),
