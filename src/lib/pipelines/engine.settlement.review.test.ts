@@ -1,4 +1,5 @@
 import { expect, test, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, FAIL_EDGE_BUDGET_SPENT_DETAIL, failEdgeRoundsUsed, pipelineCompletedUnreviewed, patchPipeline, entry, harness, create, CYCLE_STAGES, BUDGET_STAGES, failEveryCritique, STOP_AFTER_FIX, REVIEW_HEADS, movingHeadHarness, critiqueRound, buildRound, continueReview, movingHead, acceptHead, driveWithController, seedLegacyTerminalRecheck, BUILD_ONLY } from "./engine.fixture";
+import type { PipelineStageAttempt } from "./types";
 
 test("a rejected structured fail verdict parks before fail-edge traversal (#429)", async () => {
   const h = harness();
@@ -555,25 +556,45 @@ test.each(["failed", "needs_decision"] as const)("upgrade completes the legacy t
     return spawn(...args);
   };
   await create(h.ports, BUDGET_STAGES({ to: "build", maxRounds: 1 }, null) as never);
-  const { pipeline } = await driveWithController(h);
-  expect(pipeline.state).toBe("completed");
-  const launchesBeforeUpgrade = launches;
+  const pipeline = loadPipelines()[0]!;
+  const reviewStage = pipeline.stages.find(stage => stage.id === "critique")!;
+  const buildStage = pipeline.stages.find(stage => stage.id === "build")!;
+  const at = "2026-12-08T00:00:00.000Z";
+  const finding = `P2 — Retained ${status} finding`;
+  const reviewVerdict = { status: status === "failed" ? "fail" as const : "needs_decision" as const, findings: [finding] };
+  const attempt = (stage: typeof buildStage, n: number, state: "failed" | "passed" | "needs_decision",
+    activatedBy: PipelineStageAttempt["activatedBy"], verdict: PipelineStageAttempt["verdict"], output: string): PipelineStageAttempt => ({
+    n, state, effectiveRole: structuredClone(stage.effectiveRole), launchId: null, conversationId: null, sessionId: null,
+    agentPath: null, paneId: null, flowId: null, startedAt: at, completedAt: at, input: null, activatedBy,
+    output, verdict, error: null,
+  });
+  const review = attempt(reviewStage, 1, status, { stageId: "build", attempt: 1, edge: "pass" }, reviewVerdict, finding);
+  review.budgetSpent = true;
+  const firstFix = attempt(buildStage, 1, "passed", null, { status: "pass" }, "first fix");
+  const fix = attempt(buildStage, 2, "passed", { stageId: "critique", attempt: 1, edge: "fail", budgetSpent: true },
+    { status: "pass" }, "final fix");
+  pipeline.runs.find(run => run.stageId === "critique")!.attempts = [review];
+  pipeline.runs.find(run => run.stageId === "build")!.attempts = [firstFix, fix];
+  pipeline.state = "completed";
+  pipeline.cursor = null;
+  pipeline.pausedState = null;
+  pipeline.stateDetail = null;
+  pipeline.closedAt = at;
+  pipeline.lastPassedCommit = "d".repeat(40);
+  savePipelines([pipeline]);
   seedLegacyTerminalRecheck();
-  if (status === "needs_decision") {
-    const stored = loadPipelines()[0]!;
-    const review = stored.runs.find(run => run.stageId === "critique")!.attempts[0]!;
-    review.state = "needs_decision";
-    review.verdict = { status: "needs_decision", findings: ["P2 — Retained finding"] };
-    savePipelines([stored]);
-  }
+  expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts[0]!.verdict?.findings).toEqual([finding]);
 
   await tickPipelines([], h.ports);
   const recovered = loadPipelines()[0]!;
-  expect(recovered).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: REVIEW_HEADS[1] });
+  expect(recovered).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: "d".repeat(40) });
   expect(recovered.runs.find(run => run.stageId === "critique")!.attempts).toHaveLength(1);
-  expect(recovered.runs.find(run => run.stageId === "critique")!.attempts[0]!.verdict?.findings).toEqual(["P2 — Retained finding"]);
-  expect(launches).toBe(launchesBeforeUpgrade);
+  const row = recovered.runs.find(run => run.stageId === "critique")!.attempts[0]!;
+  expect(row).toMatchObject({ state: status, verdict: { findings: [finding] } });
+  expect(launches).toBe(0);
   expect(pipelineCompletedUnreviewed(recovered)).toMatchObject({ stageId: "critique", findings: 1 });
+  seedLegacyTerminalRecheck({ alreadyStarted: true });
+  expect(loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts.at(-1)!.verdict).toBeNull();
 });
 
 

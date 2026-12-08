@@ -103,9 +103,11 @@ test("the seat agenda gives a parked legacy terminal review an acceptance action
     ],
     attentionRoute: { key: "lane:legacy:lane-decision:none", owner: "seat", seat: "conversation_seat" },
   } as unknown as Pipeline;
+  lane.attentionRoute!.key = laneRouteKey(lane, "lane-decision");
   const [line] = seatAgendaAsks({ files: [], pipelines: [lane] }, now, "project-a");
   expect(line!.label).toContain("pipeline_action accept-head");
-  expect(line!.label).toContain("required checks gate the merge");
+  expect(line!.label).toContain("resume the lane and deliver the retained head");
+  expect(line!.label).toContain("If it completes, Delegatus can merge it when the project merge setting is on and required checks are green");
   expect(line!.label).not.toContain("resolve-decision");
   expect(line!.label).not.toContain("publish_prototype_review");
 });

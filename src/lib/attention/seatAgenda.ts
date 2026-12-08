@@ -102,10 +102,10 @@ function laneLine(pipeline: Pipeline): string {
     case "lane-merge":
       return `${kind}${mergeStep(pipeline)}; ${title} — completed; merge reason: ${clip(pipeline.merge?.reason ?? "no reason recorded", QUESTION_MAX)}; ${escalate}`;
     case "lane-review":
-      return `${kind}${title} —${stage} this lane is set to stop after the final fix. Use pipeline_action accept-head when ready. With the merge setting on, the lane will merge once required checks are green. ${escalate}`;
+      return `${kind}${title} —${stage} this lane resumes when you use pipeline_action accept-head. If it completes, Delegatus can merge it when the project merge setting is on and required checks are green. ${escalate}`;
     default: {
       if (terminalReviewPark(pipeline)) {
-        return `${kind}${title} —${stage} legacy terminal review stopped after the final fix. Use pipeline_action accept-head with the current revision to deliver the retained head. With the merge setting on, required checks gate the merge. File any remaining findings as board tasks after merging.`;
+        return `${kind}${title} —${stage} legacy terminal review stopped after the final fix. Use pipeline_action accept-head with the current revision to resume the lane and deliver the retained head. If it completes, Delegatus can merge it when the project merge setting is on and required checks are green. File any remaining findings as board tasks after merging.`;
       }
       if (stop?.kind === "review") {
         return `${kind}${title} —${stage} ${laneQuestion(pipeline)}; inspect the retained review and its findings; review budget is fixed; close the lane with pipeline_action close if work cannot continue; ${escalate}`;

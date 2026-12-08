@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 
 import { translate, type Locale } from "@/lib/i18n/core";
-import type { Pipeline } from "@/lib/pipelines/types";
+import type { Pipeline, PipelineStage, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "@/lib/pipelines/types";
+import { buildPipeline } from "@/lib/pipelines/store";
 import type { FileEntry } from "@/lib/types";
 
 import { attentionReason } from "../attention";
@@ -24,46 +25,71 @@ const file = (extra: Partial<FileEntry>): FileEntry => ({
   parent: null, mtime: now - 600, size: 1, activity: "idle", proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null, ...extra,
 }) as FileEntry;
 
-const diagnose = (report: object | null, extra: Partial<Pipeline> = {}): Pipeline => ({
-  id: "lane", task: "Fix the panel", project: "project-a", state: "needs_decision", createdAt: at, stateDetail: "stage verdict: needs_decision",
-  stages: [{ id: "diagnose", kind: "run", role: { roleId: "researcher" } }], cursor: { stageId: "diagnose" },
-  runs: [{ stageId: "diagnose", attempts: [{ n: 1, state: "needs_decision", report }] }], ...extra,
-}) as unknown as Pipeline;
+const role: PipelineStage["effectiveRole"] = { roleId: "reviewer", engine: "codex", model: null, effort: null,
+  access: "read-only", promptScaffold: null };
+const stage = (id: string, next: string | null = null, onFail: PipelineStage["onFail"] = null): PipelineStage => ({
+  id, kind: "run", prompt: "Review the change", next, onFail, effectiveRole: role,
+});
+const verdictReport = (verdict: StageVerdict, summary: string | null): PipelineStageReport => ({
+  seq: 1, at, actor: { kind: "operator" }, verdict, summary, calls: 1,
+  provenance: { head: null, branch: "", uncommitted: null, pullRequest: null, outputs: [] },
+});
+const attempt = (stageRole: PipelineStage["effectiveRole"], state: PipelineStageAttempt["state"], verdict: StageVerdict | null,
+  report: PipelineStageReport | null = null, activatedBy: PipelineStageAttempt["activatedBy"] = null): PipelineStageAttempt => ({
+  n: 1, state, effectiveRole: stageRole, launchId: null, conversationId: null, sessionId: null, agentPath: null,
+  paneId: null, flowId: null, startedAt: at, completedAt: at, input: null, activatedBy, output: null, verdict, report, error: null,
+});
 
-const verdict = { status: "needs_decision" };
+const diagnose = (report: PipelineStageReport | null, extra: Partial<Pipeline> = {}): Pipeline => {
+  const stages = extra.stages ?? [stage("diagnose")];
+  const pipeline = buildPipeline({ id: "lane", task: "Fix the panel", project: "project-a", repoDir: "/repo",
+    stages, srcPath: null, srcConversationId: null, now: at });
+  pipeline.state = "needs_decision";
+  pipeline.stateDetail = "stage verdict: needs_decision";
+  if (extra.runs) pipeline.runs = extra.runs;
+  else if (report) pipeline.runs[0]!.attempts.push(attempt(stages[0]!.effectiveRole, "needs_decision", report.verdict, report));
+  Object.assign(pipeline, extra);
+  return pipeline;
+};
+
+const verdict: StageVerdict = { status: "needs_decision" };
 
 for (const locale of ["en", "uk"] as const) {
   const tr = t(locale);
 
   test(`${locale}: a reported summary is the question when the stage named no options`, () => {
-    const ask = laneOperatorAsk(tr, diagnose({ verdict, summary: "Should the panel keep showing cleared rows?" }));
+    const report = verdictReport(verdict, "Should the panel keep showing cleared rows?");
+    const ask = laneOperatorAsk(tr, diagnose(report));
     expect(ask).toMatchObject({ question: "Should the panel keep showing cleared rows?", options: [] });
     expect(ask.sentence.length).toBeGreaterThan(40);
   });
 
   test.each(["needs_decision", "fail"] as const)(`${locale}: a legacy terminal re-check with %s findings directs the operator to accept the retained head`, status => {
     const head = "a".repeat(40);
-    const lane = diagnose({ verdict: { status, findings: ["P2 — Retained finding"] }, summary: "Review result." }, {
+    const finding = `P2 — Retained ${status} finding`;
+    const reviewStage = stage("review", null, { to: "fix", maxRounds: 1, onExhausted: "advance" });
+    const fixStage = stage("fix", "review");
+    const reviewVerdict: StageVerdict = { status, findings: [finding] };
+    const lane = diagnose(verdictReport(reviewVerdict, "Review result."), {
       lastPassedCommit: head,
-      stages: [
-        { id: "review", next: null, onFail: { to: "fix", maxRounds: 1 } },
-        { id: "fix", next: "review" },
-      ],
-      cursor: { stageId: "review" },
+      stages: [reviewStage, fixStage],
+      cursor: { stageId: "review", state: "pending", input: null, activatedBy: null },
       runs: [
-        { stageId: "review", attempts: [{ n: 2, state: status === "fail" ? "failed" : "needs_decision", completedAt: at,
-          verdict: { status, findings: ["P2 — Retained finding"] }, report: { verdict: { status }, summary: "Review result." },
-          activatedBy: { stageId: "fix", attempt: 1, edge: "pass", budgetRecheck: true } }] },
-        { stageId: "fix", attempts: [{ n: 1, state: "passed", completedAt: at,
-          activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true } }] },
+        { stageId: "review", attempts: [{ ...attempt(role, status === "fail" ? "failed" : "needs_decision", reviewVerdict,
+          verdictReport(reviewVerdict, "Review result."), { stageId: "fix", attempt: 1, edge: "pass", budgetRecheck: true }), n: 2 }] },
+        { stageId: "fix", attempts: [{ ...attempt(role, "passed", { status: "pass" }, null,
+          { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true }) }] },
       ],
     });
     const ask = laneOperatorAsk(tr, lane);
     expect(ask).toMatchObject({ question: null, options: [] });
-    expect(ask.sentence).toContain("accept-head");
-    expect(ask.sentence).toContain(locale === "en" ? "required checks" : "обов’язкових перевірок");
+    expect(ask.sentence).toContain(locale === "en"
+      ? "use pipeline_action accept-head to deliver the retained head"
+      : "виконайте pipeline_action accept-head, щоб передати збережену версію");
     expect(ask.sentence).toContain(locale === "en" ? "findings" : "зауваження");
-    expect(ask.sentence).toContain(locale === "en" ? "With automatic merging enabled" : "Якщо для проєкту ввімкнено автоматичне злиття");
+    expect(ask.sentence).toContain(locale === "en"
+      ? "With automatic merging enabled for this project, required checks gate the merge; otherwise the delivered lane remains ready for the operator."
+      : "Якщо для проєкту ввімкнено автоматичне злиття, його визначають обов’язкові перевірки; інакше переданий процес залишиться готовим для оператора.");
     if (locale === "uk") expect(ask.sentence).not.toContain("stage failed its legacy terminal re-check");
   });
 

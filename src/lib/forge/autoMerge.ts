@@ -604,12 +604,42 @@ function newMerge(pipeline: Pipeline, pr: { repository: string; number: number |
 
 function gitOnlyDeliveryReady(pipeline: Pipeline): boolean {
   const delivery = pipeline.delivery, operation = delivery?.operation, head = pipeline.lastPassedCommit;
-  return Boolean(delivery && delivery.publish === "enabled" && delivery.disposition === "owner"
+  const publicationSettled = delivery?.publish === "enabled"
+    || pipeline.state === "completed" && delivery?.publish === "disabled" && delivery.active === false;
+  return Boolean(delivery && publicationSettled && delivery.disposition === "owner"
     && delivery.ownerId === pipeline.id && delivery.target.remote && delivery.target.branch
     && pipeline.publication !== "internal" && pipeline.publishedCommit === head && /^[0-9a-f]{40}$/i.test(head)
     && operation?.state === "settled" && operation.passedStage === true && operation.epoch === delivery.epoch
     && operation.sha === head && operation.result?.ok === true && operation.result.remote === "published"
     && gitOnlyReviewBindsHead(pipeline));
+}
+
+/** Git-only landing has no PR rollup to supply its merge evidence. Read the
+ * configured requirements and the exact commit's hosted checks before push. */
+async function gitOnlyHostedChecksGreen(repository: string, branch: string, sha: string, ports: AutoMergePorts): Promise<boolean> {
+  const policy = await requiredPolicy(repository, branch, ports, { contexts: null, planRestricted: false, baseTip: null });
+  if (!policy.contexts) return false;
+  const checkPages = (await ports.run(["api", `repos/${repository}/commits/${sha}/check-runs`, "--paginate", "--jq", "@json"]))
+    .split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as { total_count?: unknown; check_runs?: unknown });
+  const checkRuns: unknown[] = [];
+  const totalCount = checkPages[0]?.total_count;
+  if (!checkPages.length || !Number.isSafeInteger(totalCount) || Number(totalCount) < 0
+    || checkPages.some(page => page.total_count !== totalCount)) return false;
+  for (const page of checkPages) {
+    if (!Array.isArray(page.check_runs)) return false;
+    if (page.check_runs.some((run) => !run || typeof run !== "object" || (run as Record<string, unknown>).head_sha !== sha)) return false;
+    checkRuns.push(...page.check_runs);
+  }
+  if (checkRuns.length !== Number(totalCount)) return false;
+  const statusPages = (await ports.run(["api", `repos/${repository}/commits/${sha}/statuses`, "--paginate", "--jq", "@json"]))
+    .split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as unknown);
+  if (!statusPages.length || statusPages.some(page => !Array.isArray(page)
+    || page.some(row => !row || typeof row !== "object" || (row as Record<string, unknown>).sha !== sha))) return false;
+  const checks = rollupChecksWithIdentity([...checkRuns, ...statusPages.flatMap(page => page as unknown[])]);
+  return policy.contexts.every(requirement => {
+    const matches = checks.filter(check => matchesRequirement(check, requirement));
+    return matches.length > 0 && matches.every(check => check.verdict === "green");
+  });
 }
 
 /** The PR head before a terminal read-only stage's declared output was
@@ -1256,6 +1286,15 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
     }
     if (!ports.setting(read.project).enabled) {
       await fail(MERGE_REASONS.settingOff);
+      return;
+    }
+    const landingRepository = read.delivery!.target.prRepository ?? read.delivery!.target.repository;
+    if (!await gitOnlyHostedChecksGreen(landingRepository, branch, head, ports)) {
+      await fail("Git-only landing requires green required hosted checks on the exact published commit");
+      return;
+    }
+    if (!authority()) {
+      await fail("Git-only landing authority changed while checking hosted evidence");
       return;
     }
     const reserved = await commitReviewed(ports, currentRead, live => {

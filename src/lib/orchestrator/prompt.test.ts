@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(77);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(78);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -141,7 +141,16 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(73)).toBe(true);
   expect(orchestratorMandateStale(74)).toBe(true);
   expect(orchestratorMandateStale(75)).toBe(true);
-  expect(orchestratorMandateStale(76)).toBe(false);
+  expect(orchestratorMandateStale(76)).toBe(true);
+  expect(orchestratorMandateStale(77)).toBe(true);
+  expect(orchestratorMandateStale(78)).toBe(false);
+});
+
+test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
+  const scaffold = ROLE_DEFAULTS.find(role => role.id === "legatus")?.promptScaffold ?? "";
+  expect(scaffold).toContain("A passed final fix completes a terminal lane without another review");
+  expect(scaffold).toContain("a failed fixer follows its failure path without another review");
+  expect(scaffold).toContain("Merge completed lanes after the project's required hosted checks are green when its merge setting is on");
 });
 
 /**
@@ -250,6 +259,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   75: "726f94f0d08ebdfed8cc5127e910f5b974898408b094be73c70ff36b05c99762",
   76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
   77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
+  78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -787,17 +797,17 @@ const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/ma
 
 test("fresh and upgraded mandates deliver the spent review policy", () => {
   const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
-    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes while budget remains; after the final budget fix, complete the terminal lane without another review. A fail with no new head parks.",
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.",
     "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.",
   );
   for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate(), v75Mandate]) {
     const delivered = orchestratorMandateForDelivery(source);
     expect(delivered).toContain("one final fix when the budget is spent");
-    expect(delivered).toContain("a terminal lane completes without another review");
     expect(delivered).toContain("merge completed lanes after required hosted checks settle green");
-    expect(delivered).toContain("then file remaining findings as board tasks");
-    expect(delivered).toContain("Never propose another review round in forms, questions or successor lanes");
-    expect(delivered).toContain("after the final budget fix, follow the engine's failure path and never route to another review");
+    expect(delivered).toContain("file residual findings as board tasks");
+    expect(delivered).toContain("No further review rounds in forms, questions or successor lanes");
+    expect(delivered).toContain("a final-fix pass completes the terminal lane");
+    expect(delivered).toContain("fixer failure follows its path without another review");
     expect(delivered).not.toContain("re-check last fix once");
   }
 });

@@ -1114,7 +1114,7 @@ function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptN
     attempt.n = options.attemptNumber ?? prior.n + 1;
     attempt.state = "running";
     attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
-    attempt.verdict = undefined;
+    attempt.verdict = null;
     attempt.completedAt = null;
     attempt.report = undefined;
     if (attempt.agentPath) attempt.agentPath = `${attempt.agentPath}.legacy-terminal-recheck`;

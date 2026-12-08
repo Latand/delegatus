@@ -126,7 +126,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
 // v76 delivers the final budget fix and files residual findings after merge.
 // v77 upgrades the shipped v75 composition rule and aligns terminal merge eligibility.
-export const ORCHESTRATOR_PROMPT_VERSION = 77;
+// v78 distinguishes a passed final fix from the fixer's own failure path.
+export const ORCHESTRATOR_PROMPT_VERSION = 78;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -616,7 +617,7 @@ const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a
 
 /** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
 const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
-const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent. On pass, a terminal lane completes without another review and a nonterminal gate takes its pass edge. Merge per setting, then file remaining findings as board tasks. Never propose another review round in forms, questions or successor lanes. Legacy re-check park: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
+const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent, then follow the pass edge. Merge per setting and file residual findings as board tasks. No further review rounds in forms, questions or successor lanes. Legacy re-check: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
 const SHIPPED_TERMINAL_REVIEW_READY_BAR = "A PR is ready when its final head passed review (terminal re-check included) or a nonterminal gate's last budget fix passed, required checks are green and its body is read.";
 const ORCHESTRATOR_REVIEW_READY_BAR = "PR readiness requires a passed review or final budget fix, green required checks and a read of the body.";
 const ORCHESTRATOR_RELEASE_POLICY = "- Release checks require seat_tick_settings.release.enabled, including requestNow. Hold releases during production incidents.";
@@ -646,7 +647,7 @@ Normal: role rows, routine effort low/medium; architect for design/options. UI: 
 
 const SHIPPED_LANE_COMPOSITION = "- Size the lane first, then compose it from the role table: an architect stage first when the work needs options or a plan, then a builder, then a reviewer stage whose fail edge leads to a fix stage (builder mode=apply-fixes with the implementer's domain and size, which returns to a fresh reviewer); add stages when the task needs them. A fix stage's self-fail without blocked:true and with a new head proceeds to review as reviewer notes; a fail with no new head parks.";
 const SHIPPED_V75_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
-const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes while budget remains; after the final budget fix, complete the terminal lane without another review. A fail with no new head parks.";
+const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.";
 
 export const ORCHESTRATOR_SYSTEM_PROMPT = `You are this project's orchestrator in Delegatus and own its board. Act only through its MCP tools (key \`viewer\`), with no direct process or runtime manipulation. Working rules govern you and every agent; this mandate adds seat duties.
 

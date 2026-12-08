@@ -5,6 +5,7 @@ import { expect, test, create, BUDGET_STAGES, movingHeadHarness, driveWithContro
   structuredLatest, tickPipelines, driveLegacyTerminalRecheck, patchPipeline, pipelineRevision } from "./engine.fixture";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 import { prototypeCriticGate } from "@/lib/prototypeReview/criticGate";
+import type { PipelineStageAttempt } from "./types";
 
 async function createFixedLane(h: ReturnType<typeof movingHeadHarness>, stages: unknown, caseId: string) {
   let sequence = 0;
@@ -320,4 +321,46 @@ test.each([true, false])("accept-head delivers the old failed terminal re-check'
   expect(completed.runs.find(run => run.stageId === "critique")!.attempts.map(attempt => attempt.state)).toEqual(["failed", "failed"]);
   expect(mergeEligible(completed)).toBe(true);
   expect((await patchPipeline(parked.id, request, h.ports)).replayed).toBe(true);
+});
+
+test("restart reconciles a legacy terminal re-check through its passed repair ancestry", async () => {
+  const h = movingHeadHarness();
+  const stages = BUDGET_STAGES({ to: "build", maxRounds: 1 }, null);
+  Object.assign(stages[0]!, { onFail: { to: "repair", maxRounds: 1 } });
+  stages.push({ ...stages[0]!, id: "repair", next: null, onFail: undefined } as never);
+  await createFixedLane(h, stages, "30370010");
+  const saved = loadPipelines()[0]!;
+  const reviewStage = saved.stages.find(stage => stage.id === "critique")!;
+  const buildStage = saved.stages.find(stage => stage.id === "build")!;
+  const repairStage = saved.stages.find(stage => stage.id === "repair")!;
+  const at = "2026-12-08T00:00:00.000Z";
+  const attempt = (stage: typeof buildStage, n: number, state: PipelineStageAttempt["state"],
+    activatedBy: PipelineStageAttempt["activatedBy"], verdict: PipelineStageAttempt["verdict"], output: string): PipelineStageAttempt => ({
+    n, state, effectiveRole: structuredClone(stage.effectiveRole), launchId: null, conversationId: null, sessionId: null,
+    agentPath: null, paneId: null, flowId: null, startedAt: at, completedAt: at, input: null, activatedBy,
+    output, verdict, error: null,
+  });
+  const review = attempt(reviewStage, 1, "failed", { stageId: "build", attempt: 1, edge: "pass" },
+    { status: "fail", findings: ["P2 — Retained terminal finding"] }, "P2 — Retained terminal finding");
+  review.budgetSpent = true;
+  const firstFix = attempt(buildStage, 1, "passed", null, { status: "pass" }, "first fix");
+  const finalFix = attempt(buildStage, 2, "passed", { stageId: "critique", attempt: 1, edge: "fail", budgetSpent: true },
+    { status: "pass" }, "final fix");
+  const repairSha = "c".repeat(40);
+  const repair = attempt(repairStage, 1, "passed", { stageId: "build", attempt: 2, edge: "pass" }, { status: "pass" }, repairSha);
+  saved.runs.find(run => run.stageId === "critique")!.attempts = [review];
+  saved.runs.find(run => run.stageId === "build")!.attempts = [firstFix, finalFix];
+  saved.runs.find(run => run.stageId === "repair")!.attempts = [repair];
+  saved.lastPassedCommit = repairSha;
+  saved.state = "running";
+  saved.closedAt = null;
+  saved.cursor = { stageId: "critique", state: "pending", input: repair.output,
+    activatedBy: { stageId: "repair", attempt: repair.n, edge: "pass", budgetRecheck: true } };
+  savePipelines([saved]);
+
+  await tickPipelines([], h.ports);
+  const recovered = loadPipelines()[0]!;
+  expect(recovered).toMatchObject({ state: "completed", cursor: null, lastPassedCommit: repairSha });
+  expect(recovered.runs.find(run => run.stageId === "critique")!.attempts[0]!.verdict?.findings).toEqual(["P2 — Retained terminal finding"]);
+  expect(h.spawnInputs).toHaveLength(0);
 });
