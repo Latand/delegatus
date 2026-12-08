@@ -31,6 +31,7 @@ const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/re
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
+const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
 const failureNotices = await import("./sendFailureNotice");
 const {
   SEND_LOST_REASON,
@@ -49,6 +50,7 @@ const { handleRuntimeOperationQuery, handleRuntimeRetry } = await import("./http
 const { NextRequest } = await import("next/server");
 const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
 const { deliveryDedupToken } = await import("./deliveryDedup");
+const { readConfirmedSendEvidence } = await import("./confirmedSend");
 const { encodeCodexStructuredUserText } = await import("./codexStructuredUserText.server");
 const { structuredContent } = await import("./structuredContent");
 type AgentRegistry = InstanceType<typeof AgentRegistry>;
@@ -82,6 +84,7 @@ function runtimeClient(journal: RuntimeJournal): RuntimeHostClient {
     events: async (after: number) => journal.replay(after),
     waitEvents: async (after: number) => journal.replay(after),
     append: async (event) => journal.append(event),
+    readSession: async identity => journal.readSession(identity),
     operation: async (event) => journal.append(event),
     command: async (command) => journal.executeOperation(command),
     operationStatus: async (operationId: string, options?: { currentRetryLeaf?: boolean }) =>
@@ -336,6 +339,83 @@ test("two live context injects reach the original writer before a queued model c
   }
 });
 
+test("live admission waits for the writer to refuse an ended bound turn", async () => {
+  const active = fixture("live-inject-admission-turn-race");
+  publishInjectionWriter(active, "writer:1", "turn-live");
+  queueModelChange(active);
+  let insertions = 0;
+  const events: string[] = [];
+  const host = {
+    ...recordingHost(active.generationId).host,
+    health: async () => idleState(active.generationId),
+    inject: async () => { insertions++; throw new Error("stale-turn injection must not reach the host"); },
+  } as unknown as InjectCapableHost;
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, cursor) => active.journal.effectBatch(100, kinds, cursor),
+    status: async id => active.journal.operationResult(id)?.receipt ?? null,
+    transition: async (id, status, details, options) => {
+      active.journal.transitionOperation(id, status, details, options);
+      if (id === "live-turn-race" && status === "failed") events.push("writer-refused");
+    },
+    injectionBinding: () => ({ threadId: active.generationId, accountId: "settlement-fixture-account", writerClaim: "writer:1" }),
+  }, () => host, undefined, undefined, undefined, async () => { events.push("model-switch"); return "applied"; });
+  try {
+    const result = await enqueueStructuredMessage({
+      path: active.transcriptPath, conversationId: active.conversationId,
+      clientMessageId: "live-turn-race", operationId: "live-turn-race", kind: "inject", text: "preserve this context",
+    }, {
+      enabled: () => true, registry: () => active.registry, client: () => active.client,
+      kick: (_fresh, conversationId) => queue.drainFreshAdmission(conversationId!), requestMigrationTick: () => {},
+    });
+    expect(result).toMatchObject({ ok: false, status: 409, error: "stale-turn" });
+    expect(insertions).toBe(0);
+    expect(events).toEqual(["writer-refused", "model-switch"]);
+    expect(active.journal.operationResult("live-turn-race")?.receipt).toMatchObject({ status: "failed", reason: "stale-turn" });
+    expect(Object.values(active.registry.snapshot().heldDeliveries).find(row => row.command.operationId === "live-turn-race"))
+      .toMatchObject({ state: "failed", text: "preserve this context" });
+  } finally { queue.retire(); active.close(); }
+});
+
+test("a recovered canonical injection settles its original receipt before the queued model switch", async () => {
+  const active = fixture("canonical-inject-recovery");
+  const operationId = "canonical-inject-original";
+  const text = `Synthetic context for ${operationId}`;
+  let injections = 0;
+  const switches: string[] = [];
+  try {
+    publishInjectionWriter(active, "writer:1", "turn-live");
+    acceptContext(active, operationId);
+    active.journal.transitionOperation(operationId, "delivering", {
+      turnId: "turn-live", reason: "delivering-owner:old-viewer@writer:1",
+    });
+    const encoded = await encodeCodexStructuredUserText(text, undefined, null, { kind: "operator" }, deliveryDedupToken(operationId));
+    fs.writeFileSync(active.transcriptPath, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: encoded } }) + "\n");
+    queueModelChange(active);
+    publishInjectionWriter(active, "writer:2", null);
+    const evidence = await readConfirmedSendEvidence(active.registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }), operationId);
+    expect(evidence).toMatchObject({ source: "canonical", sessionId: active.generationId });
+    const host = {
+      ...recordingHost(active.generationId).host,
+      health: async () => idleState(active.generationId),
+      inject: async () => { injections++; throw new Error("recovered canonical input must not be inserted again"); },
+    } as unknown as InjectCapableHost;
+    const queue = new StructuredDeliveryQueue({
+      effects: async (kinds, cursor) => active.journal.effectBatch(100, kinds, cursor),
+      status: async id => active.journal.operationResult(id)?.receipt ?? null,
+      transition: async (id, status, details, options) => { active.journal.transitionOperation(id, status, details, options); },
+      hostClaim: () => "writer:2",
+      injectionBinding: () => ({ threadId: active.generationId, accountId: "settlement-fixture-account", writerClaim: "writer:2" }),
+      confirmedDelivery: id => readConfirmedSendEvidence(active.registry.deliverySnapshotForOperation(id, { recipientEvidence: true }), id),
+    }, () => host, undefined, undefined, undefined, async effect => { switches.push(effect.operationId); return "applied"; });
+    try {
+      await queue.drain();
+      expect(injections).toBe(0);
+      expect(active.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      expect(switches).toEqual(["model-change"]);
+    } finally { queue.retire(); }
+  } finally { active.close(); }
+});
+
 test("settlement preserves pristine context during the gap between writer exit and replacement publication", async () => {
   let now = Date.parse("2026-01-01T10:00:00Z");
   const clock = () => now;
@@ -379,6 +459,40 @@ test("settlement preserves pristine context during the gap between writer exit a
         expect(active.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "stale-generation" });
       }
     } finally { queue.retire(); }
+  } finally { active.close(); }
+});
+
+test("a writer replacement published during the dead-recipient fence keeps a pristine inject queued", async () => {
+  let now = Date.parse("2026-01-01T10:00:00Z");
+  const active = fixture("replacement-during-pristine-fence", { now: () => now, journalNow: () => now });
+  try {
+    publishInjectionWriter(active, "writer:1", "turn-live");
+    const admitted = acceptContext(active, "context-replacement-fence");
+    expect(admitted.receipt.status).toBe("queued");
+    now += SETTLEMENT_WINDOW_MS + 1;
+    const original = active.registry.readOnlySnapshot().entries[`codex:${active.generationId}`]!;
+    active.registry.upsert({ ...original, status: "dead" });
+    let replacementPublished = false;
+    const client = {
+      ...active.client,
+      transitionOperation: async (operationId: string, status: Parameters<RuntimeHostClient["transitionOperation"]>[1],
+        details?: Parameters<RuntimeHostClient["transitionOperation"]>[2], options?: Parameters<RuntimeHostClient["transitionOperation"]>[3]) => {
+        if (!replacementPublished && status === "failed") {
+          replacementPublished = true;
+          publishInjectionWriter(active, "writer:2", null);
+          const current = active.registry.readOnlySnapshot().entries[`codex:${active.generationId}`]!;
+          active.registry.upsert({ ...current, status: "idle", claimEpoch: 2, claimOwner: "structured-host:writer-2" });
+        }
+        return active.journal.transitionOperation(operationId, status, details, options);
+      },
+    } as RuntimeHostClient;
+    const settlement = await settleDueSends({ registry: active.registry, client, now: () => now });
+    expect(replacementPublished).toBe(true);
+    expect(settlement.settled).toEqual([]);
+    expect(active.journal.operationResult("context-replacement-fence")?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    expect(active.journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual(["effect:context-replacement-fence"]);
+    expect(await resolveSendReceipt("context-replacement-fence", { registry: active.registry, client, now: () => now }))
+      .toMatchObject({ state: "in-flight" });
   } finally { active.close(); }
 });
 

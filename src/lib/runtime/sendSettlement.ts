@@ -583,7 +583,7 @@ async function fenceOperation(
   }
   try {
     await client.transitionOperation(operationId, "failed", { reason: SEND_LOST_REASON },
-      { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+      { fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true });
     return { state: "failed", disposition: "lost", reason: SEND_LOST_REASON };
   } catch (error) {
     // Acceptance can win between the read and the fence. Its actual outcome
@@ -1437,6 +1437,25 @@ async function settleSendReceipt(
     readMs,
     "the delivery journal would not accept the fence",
   );
+  if (!fenced.readable) {
+    /* A custody-aware incumbent may refuse the fence after a replacement has
+       taken the writer claim. If the journal still proves this exact pristine
+       admission queued, leave both durable copies open for the new owner; an
+       unverified registry verdict here would hide work the journal can still
+       dispatch. */
+    const current = await readEvidenceWithin(
+      () => client.operationStatus(journalOperationId), readMs,
+      "the delivery journal status is unavailable after a refused fence",
+    );
+    if (current.readable && current.value
+      && ["pending", "queued"].includes(current.value.receipt.status)
+      && pristineJournalAdmission(current.value.receipt)) {
+      if (!canExpire()) return recipientChanged ? reobserve() : sendReceiptFor(
+        registry.deliverySnapshotForOperation(operationId), operationId,
+      );
+      return { ...projected, ...routeFields(current.value.receipt) };
+    }
+  }
   return settleExpired(
     fenced.readable ? fenced.value : unsettleable,
     fenced.readable ? "delivery-journal" : "delivery-record",

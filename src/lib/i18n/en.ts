@@ -1745,6 +1745,7 @@ export const en = {
   "receipt.human.switchFailed": "Account switch failed — your message waits for the switch to be retried or cancelled",
   "receipt.human.switchWriterBusy": "Switching accounts — the delivery record is busy, the switch retries in a moment",
   "receipt.human.modelChangeContextUnavailable": "The model is changing. Add the context again once the change is complete.",
+  "receipt.human.liveContextNotAcknowledged": "The current turn could not confirm context delivery. Your draft is back.",
   "receipt.human.noTurn": "there is no active turn",
   "receipt.human.discarded": "Discarded",
   "receipt.human.unsupportedCapability": "Delegatus has no channel for this control here",

@@ -38,7 +38,7 @@ import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
-import { MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/contracts";
+import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/contracts";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import { NativeQueuePanel } from "@/components/NativeQueuePanel";
 import {
@@ -5481,10 +5481,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       } else if (answerLost) {
         updateOutbox(owner, clientMessageId, { deliveryUncertain: true });
       }
-      const rejectedContext = answer.receipt?.kind === "inject" && answer.receipt.status === "rejected"
+      const rejectedContext = answer.receipt?.kind === "inject"
+        && (answer.receipt.status === "rejected" || answer.receipt.status === "failed")
         && answer.receipt.idempotencyKey === clientMessageId
         && answer.receipt.conversationId === structuredSession.session.conversationId
-        && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn");
+        && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn"
+          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED);
       const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
       const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
       const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");

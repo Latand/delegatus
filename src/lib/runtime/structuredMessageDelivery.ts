@@ -41,6 +41,7 @@ import type { MessageOrigin } from "./messageOrigin";
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, type RuntimeHostClient } from "./client";
 import {
   isStructuredHostKind,
+  LIVE_CONTEXT_NOT_ACKNOWLEDGED,
   RUNTIME_IDEMPOTENCY_KEY_LIMIT,
   runtimeIdempotencyKeyAdmissible,
   type RuntimeOperationReceipt,
@@ -157,7 +158,7 @@ export interface StructuredMessageDependencies {
   enabled?: () => boolean;
   client?: () => RuntimeHostClient | null;
   registry?: () => AgentRegistry;
-  kick?: (freshAdmission?: boolean, conversationId?: string) => void;
+  kick?: (freshAdmission?: boolean, conversationId?: string) => void | Promise<void>;
   requestMigrationTick?: () => void;
   startupFailed?: () => boolean;
   startupRecovered?: () => void;
@@ -2278,8 +2279,59 @@ export async function enqueueStructuredMessage(
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       return acceptedHeld(reservation.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
     }
-    const result = admitted;
-    const receipt = result.receipt;
+    let result = admitted;
+    let receipt = result.receipt;
+    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
+    /* A context bound to a live turn cannot be reported as accepted from the
+       journal projection alone. The writer may already have observed the turn
+       end while that projection still says running. Wait for this fresh queue
+       pass to reach the writer's pre-write decision and native acknowledgement;
+       if it cannot, remove the still-pristine journal effect and return a
+       refusal so the composer restores its draft and attachments. */
+    if (assigned.command.kind === "inject" && typeof receipt.turnId === "string"
+      && (receipt.status === "pending" || receipt.status === "queued")) {
+      try {
+        await kick(true, assigned.runtimeConversationId);
+      } catch {
+        // Resolve from the journal below; a failed wake alone proves nothing.
+      }
+      let current: RuntimeOperationResult | null = null;
+      try { current = await client.operationStatus(result.operationId); } catch { /* Keep the original answer unknown. */ }
+      if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "delivering" || current.receipt.status === "delivered")) {
+        // `delivering` is returned only after executeInjection has received the
+        // writer's acknowledgement; canonical read-back settles separately.
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "pending" || current.receipt.status === "queued")) {
+        try {
+          current = await client.transitionOperation(result.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+          result = current;
+          receipt = current.receipt;
+        } catch {
+          try { current = await client.operationStatus(result.operationId); } catch { current = null; }
+          if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+            result = current;
+            receipt = current.receipt;
+          } else if (current && (current.receipt.status === "delivering" || current.receipt.status === "delivered")) {
+            result = current;
+            receipt = current.receipt;
+          } else {
+            return { ok: false, structured: true, outcome: "failed",
+              error: "current-turn context delivery is awaiting a writer decision", status: 503,
+              operationId: result.operationId, transportUncertain: true };
+          }
+        }
+      } else {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "current-turn context delivery could not be confirmed", status: 503,
+          operationId: result.operationId, transportUncertain: true };
+      }
+    }
     if (receipt.status === "rejected" || receipt.status === "failed" || receipt.status === "uncertain") {
       if (claimedReservationId && receipt.status !== "uncertain") {
         /* Off the loop; refused, the reservation stays `delivery-uncertain`
@@ -2320,9 +2372,10 @@ export async function enqueueStructuredMessage(
     }
     // Only a newly committed pending operation owns an immediate admission
     // wake. Replays and observer kicks retain the listing failure backoff.
-    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
-    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) kick(true, assigned.runtimeConversationId);
-    else kick();
+    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) {
+      const wake = kick(true, assigned.runtimeConversationId);
+      if (assigned.command.kind !== "inject" || typeof receipt.turnId !== "string") void Promise.resolve(wake);
+    } else void Promise.resolve(kick());
     const outcome = receipt.status === "delivering" || receipt.status === "delivered" ? receipt.status : "queued";
     return {
       ok: true,

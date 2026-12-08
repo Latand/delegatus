@@ -119,6 +119,48 @@ test("an idle context injection is refused while a model change is queued", () =
   } finally { journal.close(); }
 });
 
+test("a dead-recipient fence cannot remove an inject after replacement writer custody is published", () => {
+  const journal = journalWithSession("replacement-custody", { turn: "running", inject: true, activeTurnId: "turn-live" });
+  try {
+    const admitted = journal.executeOperation(injectCommand({ operationId: "fixture-replaced-inject" }));
+    expect(admitted.receipt).toMatchObject({ status: "queued", turnId: "turn-live" });
+    journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
+      conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
+      hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
+      writerClaim: "owner:2", accountId: "account-one", provenance: "structured",
+      capabilities: { steer: true, structuredAttention: true, inject: true },
+    } });
+    expect(() => journal.transitionOperation(admitted.operationId, "failed", { reason: "dead recipient" }, {
+      fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true,
+    })).toThrow("recipient writer custody changed");
+    expect(journal.operationResult(admitted.operationId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    expect(journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${admitted.operationId}`]);
+  } finally { journal.close(); }
+});
+
+test("a terminal uncertain reconfigure clears its projection and legacy stale projections do not fence idle context", () => {
+  const journal = journalWithSession("terminal-reconfigure", { turn: "idle", inject: true });
+  try {
+    const change = journal.executeOperation({
+      kind: "reconfigure", conversationId: "conv-one", operationId: "fixture-uncertain-model-change",
+      idempotencyKey: "fixture-uncertain-model-change", model: "fixture-model", effort: "high", fast: false,
+    });
+    journal.transitionOperation(change.operationId, "applying");
+    journal.transitionOperation(change.operationId, "uncertain", { reason: "switch acknowledgement unavailable" });
+    expect(journal.readSession({ conversationId: "conv-one" })?.pendingReconfigure).toBeNull();
+    // Older journals may already have persisted this stale display projection.
+    journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
+      conversationId: "conv-one", pendingReconfigure: {
+        operationId: change.operationId, model: "fixture-model", effort: "high", fast: false,
+      },
+    } });
+    expect(journal.readSession({ conversationId: "conv-one" })?.pendingReconfigure?.operationId).toBe(change.operationId);
+    const admitted = journal.executeOperation(injectCommand({ operationId: "fixture-after-uncertain-switch" }));
+    expect(admitted.receipt).toMatchObject({ status: "queued", turnId: null });
+    expect(journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${admitted.operationId}`]);
+  } finally { journal.close(); }
+});
+
 test("a host that has not advertised the capability is refused at admission", () => {
   const journal = journalWithSession("uncapable", { turn: "idle", inject: false });
   const admitted = journal.executeOperation(injectCommand() as never);
