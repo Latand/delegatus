@@ -5796,3 +5796,227 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", sourceDigests, files, readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
 }
+
+/**
+ * A blocked seat recovery in the browser, on the surfaces the operator reads it
+ * on, over `needsYouPanel.fixture.tsx?alarm=`: the delegatus project's seat
+ * (`project`), Legatus's own screen (`legatus`) and Legatus's alarm on the
+ * delegatus project's board (`board`) and on the Overview (`overview`), desktop or phone, both languages and
+ * themes. Each frame records the exact visible text, the control labels and
+ * sizes, and whether the alarm and its button lie whole on the first screen.
+ * Then its action is clicked and the RESULT is read where the operator would
+ * see it: Replace must leave the rotate draft drawn, on screen and not covered
+ * (a draft present in the page but hidden by a folded seat fails), on the seat
+ * the alarm names; Review must list exactly the fixture's unconfirmed messages
+ * by their operation ids, whole on the screen. Nothing may be written (no
+ * rotate, send or designation request). The clock is fixed at 2026-12-05
+ * 10:00 UTC. A second set renders the Ukrainian counts 1 and 5 (`alarmCount=`),
+ * the plural forms the default fixture's 2 and 3 never reach. A third renders,
+ * in both languages, the review's rest past its three rows: none of it kept,
+ * one kept beside one gone, and two kept (`alarmBeyond=`), each cause in its own words.
+ * A fourth opens Legatus's screen with an incident open (`legatus=incident`)
+ * while its recovery is lost: the incident section stays drawn and the seat's
+ * word says «unresponsive», never the incident's word above the alarm.
+ */
+export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
+  only: string[] = []) {
+  fs.mkdirSync(out, { recursive: true });
+  const readings: Record<string, unknown> = {};
+  const failures: string[] = [];
+  const alarms = ["unfinished", "failed", "recovered"] as const;
+  const action = { unfinished: "replace", failed: "replace", recovered: "review" } as const;
+  /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
+  const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; beyond?: number; incident?: boolean };
+  const cases: Case[] = [];
+  for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
+      cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
+  for (const alarm of ["failed", "recovered"] as const) for (const count of [1, 5])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
+  for (const lang of ["uk", "en"] as const) for (const beyond of lang === "uk" ? [1, 2] : [0, 1, 2])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-recovered-count5-beyond${beyond}-${widths.at(-1)}-${lang}-light`, alarm: "recovered", seat: "project", width: widths.at(-1)!, lang, theme: "light", count: 5, beyond });
+  for (const lang of ["uk", "en"] as const)
+    cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
+  for (const { name, alarm, seat, width, lang, theme, count, beyond, incident } of cases) {
+    if (only.length && !only.some((term) => name.includes(term))) continue;
+    const alarmSeat = seat === "project" ? "project" : "legatus";
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}${beyond ? `&alarmBeyond=${beyond}` : ""}`,
+      { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
+    const fail = (what: string) => failures.push(`${name}: ${what}`);
+    try {
+      const page = opened.page;
+      if (phone) {
+        await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+        if (seat === "legatus") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click('[data-mobile2-project="__overview__"]');
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-mobile2-seat-card] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      } else {
+        await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+        const toast = page.locator("[data-attention-toast-dismiss]");
+        if (await toast.count()) await toast.first().click();
+        if (seat === "legatus") {
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+        } else if (seat === "overview") {
+          await page.click("[data-rail-overview]");
+          await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        } else if (seat === "board") await page.waitForSelector('[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]', { timeout: 20_000 });
+        else await page.waitForSelector("[data-kanban-seat] [data-seat-recovery-alarm]", { timeout: 20_000 });
+      }
+      await page.waitForTimeout(600);
+      const read = () => page.evaluate(() => {
+        const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
+        const box = alarm.getBoundingClientRect();
+        const button = alarm.querySelector<HTMLElement>("[data-seat-recovery-action]");
+        const buttonBox = button?.getBoundingClientRect();
+        /* Each text node's own line boxes, against the alarm's frame, the viewport and the button. */
+        const ranges: DOMRect[] = [];
+        const walker = document.createTreeWalker(alarm, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (button?.contains(node) || !node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          ranges.push(...range.getClientRects());
+        }
+        const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        /* The seat's own status word, where the surface draws one: it must not contradict the alarm. */
+        const word = (alarm.closest("[data-mobile2-seat-card]") ?? alarm.closest("[data-orchestrator-panel]"))
+          ?.querySelector<HTMLElement>("[data-orchestrator-badge], [data-mobile2-seat-badge], [data-mobile2-seat-state-word]");
+        return {
+          role: alarm.getAttribute("role"), kind: alarm.getAttribute("data-seat-recovery-alarm"), seatRole: alarm.getAttribute("data-seat-recovery-role"),
+          onLegatusScreen: Boolean(alarm.closest("[data-legatus-screen]")),
+          title: alarm.querySelector("[data-seat-recovery-title]")?.textContent ?? null,
+          lines: [...alarm.querySelectorAll("[data-seat-recovery-line]")].map((line) => line.textContent),
+          statusWord: word?.textContent?.trim() ?? null,
+          action: button ? { kind: button.getAttribute("data-seat-recovery-action"), label: button.textContent?.trim() ?? "", width: Math.round(buttonBox!.width), height: Math.round(buttonBox!.height), disabled: (button as HTMLButtonElement).disabled } : null,
+          viewport: { width: innerWidth, height: innerHeight },
+          frame: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
+          wholeOnFirstScreen: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+          buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
+          textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
+          textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+          /* Nothing drawn over the button: what a press at its centre would hit. */
+          buttonUncovered: !buttonBox || (() => {
+            const hit = document.elementFromPoint(buttonBox.left + buttonBox.width / 2, buttonBox.top + buttonBox.height / 2);
+            return !!hit && (hit === button || button!.contains(hit));
+          })(),
+          alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
+        };
+      });
+      const reading = await read();
+      await page.screenshot({ path: path.join(out, `${name}.png`) });
+      /* The incident and the lost recovery together: both stay drawn on Legatus's screen. */
+      const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
+      if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
+      if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
+      const wantsKind = action[alarm];
+      const subject = seat === "project" ? "orchestrator" : "legatus";
+      if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
+      if (reading.role !== "alert") fail(`role ${reading.role}`);
+      if (reading.seatRole !== subject) fail(`the alarm is ${reading.seatRole}'s, wanted ${subject}'s`);
+      if ((seat === "board" || seat === "overview") && reading.onLegatusScreen) fail(`the ${seat} case is drawn on Legatus's screen, not on the board`);
+      if (seat === "overview") {
+        /* The Overview names itself: the rail's row is current (desktop), or the phone bar's title says so. */
+        const onOverview = await page.evaluate((word) => document.querySelector("[data-rail-overview]")?.getAttribute("aria-current") === "page"
+          || (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes(word), translate(lang, "rail.overview"));
+        if (!onOverview) fail("the overview case is not drawn on the Overview board");
+      }
+      if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
+      if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
+      if (reading.textCut) fail("a text line is cut by the alarm's frame");
+      if (reading.textUnderButton) fail("text runs under the button");
+      if (!reading.buttonUncovered) fail("something is drawn over the button");
+      if (reading.action?.kind !== wantsKind) fail(`the action is ${reading.action?.kind}, wanted ${wantsKind}`);
+      if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
+      const expectedLabel = wantsKind === "review" ? translate(lang, "seatAlarm.review")
+        : translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
+      /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
+      const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
+      if (alarm !== "recovered" && reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (count) {
+        const want = alarm === "recovered" ? translate(lang, "seatAlarm.unconfirmed", { count }) : translate(lang, "seatAlarm.queue", { count });
+        if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
+      }
+      // The click: open the existing flow and send nothing.
+      await page.click("[data-seat-recovery-action]");
+      if (wantsKind === "review") await page.waitForSelector('[data-seat-unconfirmed-review="read"], [data-seat-unconfirmed-review="failed"]', { timeout: 10_000 }).catch(() => undefined);
+      await page.waitForTimeout(900);
+      const after = await page.evaluate(() => {
+        const visible = (element: Element | null) => {
+          if (!element) return null;
+          const box = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const shown = box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          const x = Math.min(innerWidth - 1, Math.max(0, box.left + box.width / 2));
+          const y = Math.min(innerHeight - 1, Math.max(0, box.top + Math.min(box.height / 2, 12)));
+          const hit = document.elementFromPoint(x, y);
+          return { shown, top: Math.round(box.top), bottom: Math.round(box.bottom), onScreen: shown && box.top >= 0 && box.top < innerHeight && box.bottom > 0,
+            uncovered: shown && !!hit && (element === hit || element.contains(hit)) };
+        };
+        const confirm = document.querySelector("[data-orchestrator-confirm]");
+        const form = confirm?.closest("form") ?? null;
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+        return {
+          draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
+          /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
+          draftWord: (form?.closest('[data-testid="mobile-orchestrator-sheet"], [data-orchestrator-panel]'))
+            ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
+          draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
+          alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
+          review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
+          rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
+          notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
+          notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
+          notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
+          notKeptText: document.querySelector("[data-seat-unconfirmed-not-kept]")?.textContent ?? null,
+          writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
+        };
+      });
+      await page.screenshot({ path: path.join(out, `${name}-after.png`) });
+      if (wantsKind === "replace") {
+        if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+        else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+        if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+        if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
+      } else {
+        const tag = seat === "project" ? "delegatus" : "legatus";
+        const total = count ?? 3;
+        const want = Array.from({ length: Math.min(total, 3) }, (_, index) => `op_fixture_${tag}_unconfirmed_${index + 1}`);
+        if (after.review !== "read") fail(`the review did not read: ${after.review}`);
+        if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
+        const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
+        if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
+        const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
+        const notKept = Math.max(0, total - 3) - notListed;
+        const wantListed = notListed ? translate(lang, "seatAlarm.list.notListed", { count: notListed }) : null;
+        const wantKept = notKept ? translate(lang, "seatAlarm.list.notKept", { count: notKept }) : null;
+        if (after.notListedText !== wantListed) fail(`the unlisted rest reads «${after.notListedText}», wanted «${wantListed}»`);
+        if (after.notKeptText !== wantKept) fail(`the rest no longer kept reads «${after.notKeptText}», wanted «${wantKept}»`);
+        for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
+          if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
+      }
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+      if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
+      if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+    } catch (error) {
+      fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      /* What the page showed when it failed, and the whole error, for the reader of the failure. */
+      readings[name] = { error: error instanceof Error ? error.message.slice(0, 2_000) : String(error) };
+      await opened.page.screenshot({ path: path.join(out, `${name}-error.png`) }).catch(() => undefined);
+    }
+    finally { await opened.context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
+  expect(failures).toEqual([]);
+}

@@ -74,3 +74,29 @@ test("context deletion can retry artifact cleanup after the transcript is alread
     expect(await fs.stat(companion).then(() => true, () => false)).toBe(false);
   } finally { roots.mockRestore(); await fs.rm(root, { recursive: true, force: true }); }
 });
+
+test("single transcript deletion keeps a companion reached by the OpenCode database path", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-companion-delete-"));
+  const transcript = path.join(root, "project", "session.jsonl");
+  const companion = transcript.slice(0, -".jsonl".length);
+  const data = path.join(companion, "store");
+  const alias = path.join(root, "mounted-store");
+  await fs.mkdir(data, { recursive: true });
+  await fs.symlink(data, alias, "dir");
+  await fs.writeFile(transcript, "fixture transcript");
+  const filename = path.join(data, "opencode.db");
+  await fs.writeFile(filename, "fixture store");
+  const roots = spyOn(claudeAccounts, "claudeProjectRoots").mockReturnValue([root]);
+  const configured = process.env.OPENCODE_DB;
+  process.env.OPENCODE_DB = path.join(alias, "opencode.db");
+  try {
+    await removeTranscriptFromDisk(transcript);
+    await expect(fs.stat(transcript)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(filename, "utf8")).toBe("fixture store");
+  } finally {
+    if (configured === undefined) delete process.env.OPENCODE_DB;
+    else process.env.OPENCODE_DB = configured;
+    roots.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

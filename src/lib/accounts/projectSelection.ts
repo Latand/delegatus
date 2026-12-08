@@ -156,6 +156,8 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
+  /** Exhausted-seat replacement requires measured weekly headroom or approved credits. */
+  ranking?: "weekly";
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
@@ -226,6 +228,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     input.now,
     input.model,
     id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.ranking,
   );
   const primary = requestedId ? candidates : candidates.filter(account => !fallbackIds.has(account.id));
   const primarySelection = choose(primary);

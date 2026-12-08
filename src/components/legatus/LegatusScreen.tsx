@@ -7,7 +7,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
-import { takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
+import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
 import { KanbanSeat } from "@/components/kanban/KanbanSeat";
 import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
@@ -26,6 +26,7 @@ import type { LegatusScreenRead } from "@/lib/orchestrator/legatusScreen";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { FileEntry, ResourcesSystem } from "@/lib/types";
 
+import { LegatusIncident } from "./LegatusIncident";
 import { LegatusSeatLines } from "./LegatusSeatLines";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
@@ -34,7 +35,8 @@ import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLe
  * The Legatus screen (docs/design/legatus/build-plan.md, slice 4; accepted
  * prototype at c0f7da57, variant 2). The board's bar with only the needs-you
  * island; the Legatus seat as the project boards draw theirs (`KanbanSeat`),
- * titled «Legatus», with its state and next wake, the load gauge and a closed
+ * titled «Legatus» with one facts row and its controls behind one settings
+ * button, then an open incident, the next wake, the load gauge and a closed
  * «How far Legatus decides alone» under the header, the chat, and a column of
  * every project's forms beside it; then the orchestrators of every machine.
  *
@@ -124,14 +126,8 @@ function OwnerRuns() {
   );
 }
 
-/** The machine's workers against its limit: one fact, on the phone card's row and in the desktop seat's header. */
-function LegatusWorkers({ workers, desktop = false }: { workers: { running: number; limit: number }; desktop?: boolean }) {
-  const { t } = useLocale();
-  const tone = workers.running > workers.limit ? "text-warning" : "text-secondary";
-  return <span data-legatus-fact="workers" className={`${desktop ? "inline-flex h-6 shrink-0 items-center px-1 text-caption" : ""} tabular-nums ${tone}`}>{t("workers.face", { running: workers.running, limit: workers.limit })}</span>;
-}
-
-/** The phone card's one facts row: the tick's schedule, the engine, the machine's workers. */
+/** The seat's one facts row, on the phone card and in the desktop header: the
+    tick's schedule, the engine, the machine's workers against its limit. */
 function LegatusFacts({ project, now, engine, workers }: { project: string; now: number; engine: string | null; workers: { running: number; limit: number } | null }) {
   const { t } = useSeatLocale(project);
   const tick = useSeatTickSettings(project, true, "summary");
@@ -143,7 +139,7 @@ function LegatusFacts({ project, now, engine, workers }: { project: string; now:
         {t("legatus.facts.tick", { schedule: reading.chip })}
       </span>
       {engine ? <EngineBadge engine={engine} className="h-5 px-1.5 text-caption font-semibold" /> : null}
-      {workers ? <LegatusWorkers workers={workers} /> : null}
+      {workers ? <span data-legatus-fact="workers" className={workers.running > workers.limit ? "text-warning" : undefined}>{t("workers.face", { running: workers.running, limit: workers.limit })}</span> : null}
     </p>
   );
 }
@@ -229,6 +225,8 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
 
   /* The column's tab: «Needs you» until the operator picks another; a press on «Needs you» puts it back. */
   const [tab, setTab] = useState<DecisionTab>("decisions");
+  /* Phone: the form the incident's link opened in the column under the card. */
+  const [formFocus, setFormFocus] = useState<{ reviewId: string; nonce: number } | null>(null);
   const needsNonce = useLegatusNeedsRequest();
   const seatHolds = state === "running";
   useEffect(() => {
@@ -240,12 +238,20 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
 
   const legatusKey = read?.project ?? null;
   const workers = read?.workers ?? null;
+  const engine = read?.seat?.engine ?? null;
+  const incident = read?.incident ?? null;
   const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
-    belowHeader: <LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
+    belowHeader: (
+      <>
+        {incident ? <LegatusIncident incident={incident} now={now} onOpenForm={(reviewId) => openOperatorDecisions({ project: legatusKey, reviewId })} /> : null}
+        <LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />
+      </>
+    ),
+    facts: <LegatusFacts project={legatusKey} now={now} engine={engine} workers={workers} />,
+    incident: incident !== null,
     column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} />,
     count: waitingCount,
-    ...(workers ? { workersFact: <LegatusWorkers workers={workers} desktop /> } : {}),
-  } : undefined, [legatusKey, now, initialSystem, waitingCount, workers]);
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, workers, engine, incident]);
 
   /* The orchestrators stand in the seat's own column: its width, whether the
      default or one the operator dragged, so the screen has one left and one right edge. */
@@ -298,11 +304,15 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
                 legatus={{
                   title: t("legatus.title"),
                   mark: <LegatusMark />,
-                  facts: <LegatusFacts project={read.project} now={now} engine={read.seat.engine} workers={read.workers ?? null} />,
+                  facts: <LegatusFacts project={read.project} now={now} engine={engine} workers={workers} />,
                   action: <NeedsYouAction count={waitingCount} onOpen={() => {
                     setTab("decisions");
                     document.querySelector("[data-legatus-column]")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
                   }} />,
+                  ...(incident ? { incident: <LegatusIncident phone incident={incident} now={now} onOpenForm={(reviewId) => {
+                    setTab("decisions");
+                    setFormFocus((held) => ({ reviewId, nonce: (held?.nonce ?? 0) + 1 }));
+                  }} /> } : {}),
                   section: <LegatusSeatLines project={read.project} now={now} tick={false} framed={false} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
                 }} />
             ) : (
@@ -314,7 +324,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
             {/* The column grows with its rows under the screen's one scroll: a
                 form opened here is read and answered without a second scroller. */}
             <section data-legatus-column-flow="" className="flex shrink-0 flex-col overflow-clip rounded-surface border border-border bg-card">
-              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} touch />
+              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} focus={formFocus} count={waitingCount} touch />
             </section>
             {grid}
           </div>

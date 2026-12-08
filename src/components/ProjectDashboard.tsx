@@ -8,7 +8,7 @@ import { seatKey as seatWordKey } from "@/lib/seatWords";
 import { usePipelineCreationCards } from "@/hooks/useFiles";
 
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
@@ -183,6 +183,9 @@ interface Props {
       badge, the arrival for the banner slot, the search palette and the sheets
       the Viewer owns. Absent on the desktop. */
   mobileShell?: MobileShellHost | null;
+  /** A standing alarm that belongs to no one project (Legatus's own recovery):
+      every project board draws it first, in the slot its own alerts use. */
+  boardAlarm?: ReactNode;
   /** Opens the global message search (issue #1054) — the same affordance the
       overview header carries, so the search is one target away from anywhere. */
   onOpenSearch?: () => void;
@@ -366,6 +369,7 @@ function ProjectDashboardView({
   onArchive,
   onUnarchive,
   mobileShell = null,
+  boardAlarm = null,
   onOpenSearch,
   orchestratorPanelOpen = false,
   onKanbanFace,
@@ -2014,7 +2018,7 @@ function ProjectDashboardView({
   }, [projectView, schemeAvailable, listAvailable, historyRows, isMobile, boardWindowSignature, board.selection, mobileBoardSignature]);
 
   const pendingCreationNotice = creationCards.find(card => !card.receipt);
-  const pipelinesAlert = <>{pendingCreationNotice ? <div className="shrink-0 border-b border-border px-3 py-1.5 text-body text-secondary" role="status" data-creation-notice={pendingCreationNotice.status}>
+  const pipelinesAlert = <>{boardAlarm}{pendingCreationNotice ? <div className="shrink-0 border-b border-border px-3 py-1.5 text-body text-secondary" role="status" data-creation-notice={pendingCreationNotice.status}>
     {t(`pipelineCreation.${pendingCreationNotice.status}`)}
   </div> : null}{pipelinesError ? (
     <div className="shrink-0 border-b border-border bg-warning-soft px-3 py-1.5 text-[11.5px] text-warning" role="alert">
