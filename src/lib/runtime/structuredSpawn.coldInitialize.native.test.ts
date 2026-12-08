@@ -9,7 +9,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { RuntimeJournal } from "@/runtime-host/journal";
-import type { SessionKey } from "./contracts";
+import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { RuntimeHostClient } from "./client";
 import { interruptionObligationDirectory } from "./interruptionObligations";
 import { defaultStartHost, reconcileStructuredSpawnReplay, spawnStructuredConversation } from "./structuredSpawn";
@@ -70,11 +70,14 @@ LLV_COLD_INITIALIZE_FIXTURE_REGISTRY = ${JSON.stringify(registryFile)}
     effectBatch: async (kinds, after) => journal.effectBatch(100, kinds, after),
     transitionOperation: async (id, status, details) => journal.transitionOperation(id, status, details),
   } as RuntimeHostClient;
-  const env = {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries({
     NODE_ENV: "test", PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
     LLV_STATE_DIR: process.env.LLV_STATE_DIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME,
-  };
+  })) {
+    if (value !== undefined) env[name] = value;
+  }
   const settings = { LLV_AGENT_MEMORY: "off", DELEGATUS_AGENT_MEMORY: undefined, LLV_CODEX_BINARY: binary, LLV_MCP_TRANSPORT: "stdio" };
   const original = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
   for (const [key, value] of Object.entries(settings)) {

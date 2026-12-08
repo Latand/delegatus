@@ -38,7 +38,7 @@ test.each(["recover", "expired", "deadline", "backoff deadline", "unknown", "den
     const accepted: unknown[] = [];
     transport.onmessage = message => {
       accepted.push(message);
-      if ("id" in message) void transport.send({ jsonrpc: "2.0", id: message.id, result: {} });
+      if ("id" in message && message.id !== undefined) void transport.send({ jsonrpc: "2.0", id: message.id, result: {} });
     };
     guardViewerMcpStartup(transport, async (_url, init) => {
       checks.push(new Headers(init?.headers).get(MCP_CHECK_HEADER)!);
