@@ -1137,10 +1137,12 @@ test("journal work evidence permits ownerless settled and abandoned hosts but fe
     expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
 
     publish("running");
-    expect(journalHostWorkReader()(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+    const runningFence = journalHostWorkReader();
+    expect(runningFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
+    expect(runningFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION }, true)).toBe(false);
 
     const changedFence = journalHostWorkReader();
-    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(false);
+    expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION }, true)).toBe(false);
     publish("idle", "replacement:2");
     expect(changedFence(LANE_CONVERSATION, { engine: "claude", sessionId: CLAUDE_SESSION })).toBe(true);
 
