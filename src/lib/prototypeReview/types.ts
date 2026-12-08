@@ -155,6 +155,13 @@ export interface PrototypeTelegramPost {
   reason?: string;
   /** The selection's privacy-safe subreason when reason is no_target. */
   destinationDetail?: OwnerDestinationDetail;
+  /** For a thrown failure: the error class and a short message with tokens,
+      ids, paths and quoted text removed (telegramPostFailureDetail). */
+  reasonDetail?: string;
+  /** The seat wake that carried this failure to the project seat. A failure is
+      announced once per receipt key, so a successor seat does not receive it
+      again; a resend writes a new receipt without this mark. */
+  seatNotified?: { at: string; conversationId: string; seatEpoch: number | null };
 }
 export interface PrototypeMediaView extends PrototypeMedia { available: boolean; url: string | null }
 export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "critic" | "nativeAssociation" | "priorDelegatedReport" | "decision" | "variants"> {

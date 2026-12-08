@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
+import { telegramPostFailureDetail, telegramPostFailureReason } from "./telegramPostFailure";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -361,9 +362,9 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     // reconciles it under this same key without issuing a duplicate send.
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
-    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"]) => {
+    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"], reasonDetail?: string) => {
       const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(), ...(reason ? { reason } : {}),
-        ...(destinationDetail ? { destinationDetail } : {}) };
+        ...(destinationDetail ? { destinationDetail } : {}), ...(reasonDetail ? { reasonDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
       return post;
     };
@@ -381,10 +382,12 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
-      // Never log a task title, Telegram description, path or destination.
-      const reason = error instanceof TelegramBotError ? error.code : "unavailable";
-      console.warn("prototype Telegram post refused", reason);
-      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason);
+      // Never log a task title, Telegram description, path or destination:
+      // the detail keeps the error class and a scrubbed, bounded message.
+      const reason = telegramPostFailureReason(error);
+      const detail = telegramPostFailureDetail(error);
+      console.warn("prototype Telegram post refused", reason, detail);
+      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason, undefined, detail);
     }
   });
 }

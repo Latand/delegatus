@@ -2,7 +2,23 @@ import { RETRYABLE_TELEGRAM_BOT_CODES, type TelegramBotErrorCode, type TelegramB
 import type { BotCallResult } from "./transport";
 import type { ChatRow } from "./store";
 
+/* The production build compiles this module more than once: the
+   instrumentation bundle (which creates the shared bot service on globalThis
+   and starts its poller) and the route bundles each carry their own copy of
+   this class. A route that catches an error thrown by the shared service
+   therefore holds an instance of the other copy, and a plain prototype check
+   recorded every such refusal as "unavailable" and dropped its code. The brand
+   is a global symbol, so every copy recognises every other copy's errors. */
+const TELEGRAM_BOT_ERROR_BRAND = Symbol.for("delegatus.telegram.bot.error");
+
 export class TelegramBotError extends Error {
+  static [Symbol.hasInstance](value: unknown): boolean {
+    // Subclasses keep ordinary prototype checks; only the base class is shared.
+    if (this !== TelegramBotError) return Function.prototype[Symbol.hasInstance].call(this, value);
+    return typeof value === "object" && value !== null
+      && (value as { [TELEGRAM_BOT_ERROR_BRAND]?: unknown })[TELEGRAM_BOT_ERROR_BRAND] === true;
+  }
+
   constructor(
     readonly code: TelegramBotErrorCode,
     message: string,
@@ -10,6 +26,7 @@ export class TelegramBotError extends Error {
   ) {
     super(message);
     this.name = "TelegramBotError";
+    Object.defineProperty(this, TELEGRAM_BOT_ERROR_BRAND, { value: true });
   }
 
   get retryable(): boolean {

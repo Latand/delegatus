@@ -18,7 +18,9 @@ import { prototypeWorld, type PrototypeWorld } from "./world";
 import { criticLane } from "./criticGate.fixture";
 import { telegramRound, telegramTask } from "./telegram.fixture";
 import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary } from "./telegramPost";
-import { telegramPostSignals } from "./telegramPostSignals";
+import { telegramPostSignals, type TelegramPostSignalDelivery } from "./telegramPostSignals";
+import { dismissAttention } from "@/lib/attention/dismissals";
+import type { PrototypeDecision, PrototypeReviewRound, PrototypeTelegramPost } from "./types";
 import { readPrototypeReviews } from "./read";
 import { setProjectPresentation } from "@/lib/projects/presentation";
 import * as claude from "@/lib/accounts/claude";
@@ -1087,4 +1089,110 @@ test("media and size refusals in either order reach a text summary without dangl
     expect(store.sendRow("prototype-review", key)?.state).toBe("sent");
   }
   expect(transport.callsOf("sendRichMessage")).toHaveLength(6);
+});
+
+describe("a thrown post failure keeps its cause", () => {
+  beforeEach(() => { saveTasks([]); clearSeatRoundsForTests(); updateRelayStore(s => ({ ...s, relays: [destinationRelay()] })); });
+  function throwingService(error: unknown) {
+    const factory = spyOn(bot, "telegramBotService").mockReturnValue({ sendOwnerReview: async () => { throw error; } } as never);
+    restores.push(() => factory.mockRestore());
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    restores.push(() => warn.mockRestore());
+    return warn;
+  }
+  test("an unexpected error records its class and a scrubbed message on the receipt, in the log and in the wake", async () => {
+    const round = telegramRound("thrown-cause"); saveTasks([telegramTask([round])]);
+    const home = path.join(process.env.HOME!, "private", "bot.sqlite");
+    const failure = Object.assign(new Error(`cannot open ${home} for chat -1001234567890 with ${fakeBotToken()} titled "Secret plan"`),
+      { name: "SessionStorageError", code: "SQLITE_CANTOPEN" });
+    const warn = throwingService(failure);
+    const post = await postPrototypeReviewToTelegram(round);
+    expect(post).toMatchObject({ state: "failed", reason: "unavailable", key: round.id });
+    expect(post!.reasonDetail).toBe("SessionStorageError[SQLITE_CANTOPEN]: cannot open [path] for chat [n] with [token] titled \"…\"");
+    expect(loadTasks()[0]!.prototypeReviews![0]!.telegramPost).toEqual(post);
+    expect(warn).toHaveBeenCalledWith("prototype Telegram post refused", "unavailable", post!.reasonDetail);
+    expect(telegramPostSignals("project-a", loadTasks(), [])).toMatchObject([{ id: `prototype-telegram:${round.id}:${round.id}`,
+      label: expect.stringContaining(`unavailable (${post!.reasonDetail})`) }]);
+  });
+  test.each([["forbidden", "failed"], ["rate_limited", "failed"], ["send_uncertain", "uncertain"]] as const)(
+    "a %s refusal thrown by the other bundle copy of the bot service keeps its code", async (code, state) => {
+      const copy: typeof import("@/lib/telegram/bot/errors") = await import(`${path.resolve(import.meta.dir, "../telegram/bot/errors.ts")}?bundle-copy`);
+      expect(copy.TelegramBotError).not.toBe(bot.TelegramBotError);
+      const round = { ...telegramRound(`copy-${code}`), taskId: null }; insertSeatRound(round);
+      throwingService(new copy.TelegramBotError(code, "refused by the shared service"));
+      expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state, reason: code,
+        reasonDetail: `TelegramBotError[${code}]: refused by the shared service` });
+    });
+});
+
+describe("Telegram failure signals end with the operator's answer", () => {
+  const SEAT = { kind: "manager", conversationId: "conversation_seat", role: "orchestrator" } as const;
+  const decided = (): PrototypeDecision => ({ chosen: [1], comment: "", at: "2026-10-02T00:00:00.000Z",
+    delivery: { state: "acknowledged", clientMessageId: "answer-1", conversationId: "conversation_seat", text: "Answer" } });
+  const failedRound = (key: string, post: Partial<PrototypeTelegramPost> = {}): PrototypeReviewRound => {
+    const round = { ...telegramRound(key), taskId: null };
+    round.telegramPost = { key: round.id, state: "failed", at: "2026-10-01T00:00:00.000Z", reason: "unavailable", ...post };
+    return round;
+  };
+  const telegramIds = (signals: ReturnType<typeof telegramPostSignals>) => signals.map(signal => signal.id).filter(id => id.startsWith("prototype-telegram:")).sort();
+  const idOf = (round: PrototypeReviewRound) => `prototype-telegram:${round.id}:${round.telegramPost!.key}`;
+  beforeEach(() => { saveTasks([]); clearSeatRoundsForTests(); });
+
+  test.each(["failed", "uncertain"] as const)("a %s post of an answered round raises nothing while an open round still does", state => {
+    const answered = failedRound("answered-seat", { state }); answered.decision = decided();
+    const open = failedRound("open-seat", { state });
+    const taskAnswered = { ...telegramRound("answered-task"), decision: decided(),
+      telegramPost: { key: "task-key", state, at: "2026-10-01T00:00:00.000Z", reason: "unavailable" } satisfies PrototypeTelegramPost };
+    expect(telegramIds(telegramPostSignals("project-a", [telegramTask([taskAnswered])], [answered, open]))).toEqual([idOf(open)]);
+  });
+
+  test("dismissing a round retires its failure and undoing the dismissal restores it", async () => {
+    const round = failedRound("dismissed-form"); insertSeatRound(round);
+    const raised = () => telegramIds(telegramPostSignals("project-a", [], loadSeatRounds("project-a")));
+    expect(raised()).toEqual([idOf(round)]);
+    await dismissAttention({ kind: "prototype", taskId: null, reviewId: round.id }, SEAT);
+    expect(raised()).toEqual([]);
+    await dismissAttention({ kind: "prototype", taskId: null, reviewId: round.id }, SEAT, { undo: true });
+    expect(raised()).toEqual([idOf(round)]);
+  });
+
+  test("a shown failure is recorded on its round once and raised neither to that seat nor to its successor", () => {
+    const shownRound = failedRound("shown-form"); const other = failedRound("other-form");
+    insertSeatRound(shownRound); insertSeatRound(other);
+    const seatA = { conversationId: "conversation_seat_a", seatEpoch: 3 };
+    const seatB = { conversationId: "conversation_seat_b", seatEpoch: 4 };
+    const versionOf = (recipient: typeof seatA) => (signal: { id: string; label: string }) => JSON.stringify([signal.id, signal.label, recipient]);
+    const delivery = (recipient: typeof seatA, shown: string[] = []): TelegramPostSignalDelivery => ({ shown, versionOf: versionOf(recipient), recipient });
+    const signals = (with_?: TelegramPostSignalDelivery) => telegramPostSignals("project-a", [], loadSeatRounds("project-a"), with_);
+    const first = signals(delivery(seatA));
+    expect(telegramIds(first)).toEqual([idOf(shownRound), idOf(other)].sort());
+    const shown = [versionOf(seatA)(first.find(signal => signal.id === idOf(shownRound))!)];
+    expect(telegramIds(signals(delivery(seatA, shown)))).toEqual([idOf(other)]);
+    expect(findPrototypeRound(null, shownRound.id)!.telegramPost).toMatchObject({ key: shownRound.id, state: "failed",
+      seatNotified: { conversationId: seatA.conversationId, seatEpoch: 3, at: expect.any(String) } });
+    expect(findPrototypeRound(null, other.id)!.telegramPost!.seatNotified).toBeUndefined();
+    expect(telegramIds(signals(delivery(seatB)))).toEqual([idOf(other)]);
+    expect(telegramIds(signals())).toEqual([idOf(other)]);
+  });
+
+  test("an acknowledgement that cannot be written keeps the failure raised", () => {
+    const round = failedRound("unwritable-ack"); insertSeatRound(round);
+    const recipient = { conversationId: "conversation_seat_a", seatEpoch: 3 };
+    const versionOf = (signal: { id: string }) => signal.id;
+    const refused = { shown: [idOf(round)], versionOf, recipient, acknowledge: () => false };
+    expect(telegramIds(telegramPostSignals("project-a", [], loadSeatRounds("project-a"), refused))).toEqual([idOf(round)]);
+    // A task round the store does not hold cannot be marked either.
+    const unsaved = { ...telegramRound("unsaved-task"), telegramPost: { key: "unsaved", state: "failed", at: "2026-10-01T00:00:00.000Z" } satisfies PrototypeTelegramPost };
+    expect(telegramIds(telegramPostSignals("project-a", [telegramTask([unsaved])], [], { shown: [idOf(unsaved)], versionOf, recipient })))
+      .toEqual([idOf(unsaved)]);
+    expect(findPrototypeRound(null, round.id)!.telegramPost!.seatNotified).toBeUndefined();
+  });
+
+  test("a resend that fails under a new key is a new failure and is raised again", () => {
+    const round = failedRound("resent-form", { seatNotified: { at: "2026-10-01T00:00:00.000Z", conversationId: "conversation_seat_a", seatEpoch: 3 } });
+    insertSeatRound(round);
+    expect(telegramIds(telegramPostSignals("project-a", [], loadSeatRounds("project-a")))).toEqual([]);
+    mutatePrototypeRound(null, round.id, held => { held.telegramPost = { key: `${round.id}:resend:again`, state: "failed", at: "2026-10-03T00:00:00.000Z", reason: "unavailable" }; });
+    expect(telegramIds(telegramPostSignals("project-a", [], loadSeatRounds("project-a")))).toEqual([`prototype-telegram:${round.id}:${round.id}:resend:again`]);
+  });
 });
