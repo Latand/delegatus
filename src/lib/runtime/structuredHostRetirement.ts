@@ -1822,7 +1822,7 @@ export async function runStructuredHostRetirementSweep(
     const registry = agentRegistry();
     const key = ref.sessionId === null ? null : { engine: ref.engine, sessionId: ref.sessionId };
     const captureSource = "registry.idle-stop-capture";
-    let captureReceipt: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
+    const captureReceipts: NonNullable<ReturnType<typeof registry.captureStructuredTerminationSurvivors>>[] = [];
     const authorize = (gone = false) => {
       const denied = (condition: string, clause?: StructuredHostRetirementClause) =>
         ({ status: 409 as const, error: `scope retirement target changed: ${condition}`, clause });
@@ -1897,7 +1897,7 @@ export async function runStructuredHostRetirementSweep(
         return null;
       }
       const verdict = structuredHostRetirementVerdict(retirementSubject(entry, inputs, readers,
-        observed, undefined, captureReceipt?.captureId), { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
+        observed, undefined, captureReceipts.at(-1)?.captureId), { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
       if (!verdict.retire) return denied(`verdict ${verdict.clause}: ${verdict.reason}`);
       return null;
     };
@@ -1920,8 +1920,10 @@ export async function runStructuredHostRetirementSweep(
         captureRefusal = authorize();
         if (captureRefusal) return false;
         if (!preserveCuratorStamp) return registry.recordStructuredTerminationSurvivors(key, expectedRoot, identities);
-        captureReceipt = registry.captureStructuredTerminationSurvivors(key, expectedRoot, identities, captureSource);
-        return captureReceipt !== null;
+        const receipt = registry.captureStructuredTerminationSurvivors(key, expectedRoot, identities, captureSource);
+        if (!receipt) return false;
+        captureReceipts.push(receipt);
+        return true;
       });
     };
     const reservation = preserveCuratorStamp && key && originalSubject.conversationId
@@ -1945,14 +1947,17 @@ export async function runStructuredHostRetirementSweep(
             ? { status: 409 as const, error: "idle curator retirement reservation changed" } : null;
         } } : {}),
         ...(reservation && key ? {
+          // Automatic retirement owns this capture through the signal fence.
+          // Engine release methods can start a separate capture or await work
+          // after the sweep's guard, so use the checked ladder for this stop.
+          terminateOwnedHost: async () => false,
           onFirstEffect: () => { effectStarted = true; },
-          withdrawCapturedTree: async () => {
-            const receipt = captureReceipt;
-            if (!receipt) return;
-            const withdrawn = await registry.deliveryWriteOrBusy({ label: "registry.idle-stop-withdraw" },
-              () => registry.withdrawStructuredTerminationSurvivors(key, expectedRoot, receipt, captureSource));
-            if (withdrawn) captureReceipt = null;
-          },
+        withdrawCapturedTree: () => registry.deliveryWriteOrBusy({ label: "registry.idle-stop-withdraw" }, () => {
+          // A process group recensus can grow the capture before the signal.
+          for (const receipt of captureReceipts.toReversed()) {
+            if (!registry.withdrawStructuredTerminationSurvivors(key, expectedRoot, receipt, captureSource)) break;
+          }
+        }),
         } : {}),
         stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
         orphanAlarmRegistry: agentRegistry(),

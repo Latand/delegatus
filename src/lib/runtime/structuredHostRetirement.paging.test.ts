@@ -161,7 +161,7 @@ test("successful built-in curation releases one worker on the first eligible swe
 
 test("a parentless scheduled curator releases host capacity independently of seat-child accounting", async () => {
   const result = await sweep(root(), "prompt-curator-root");
-  expect(result.report.retired).toMatchObject([{ reason: "settled curator", via: "runtime" }]);
+  expect(result.report.retired).toMatchObject([{ reason: "settled curator", via: "process-group" }]);
   expect(result.hostsAfter).toBe(result.hostsBefore - 1);
   expect([result.workersBefore, result.workersAfter]).toEqual([0, 0]);
 });
@@ -217,7 +217,10 @@ test("a curator handoff after a release has begun retains the captured process c
   const result = await sweep(root(), "prompt-curator-handoff-after-release");
   expect(result.capturedHandoff).toBe(true);
   expect(result.stopEffects).toBe(1);
-  expect(result.retained).toMatchObject([{ pid: 2_000_000_001, startIdentity: "fixture:1" }]);
+  expect(result.retained).toEqual(expect.arrayContaining([
+    expect.objectContaining({ pid: 2_000_000_001, startIdentity: "fixture:1" }),
+    expect.objectContaining({ pid: 2_000_000_002, startIdentity: "fixture:2" }),
+  ]));
 });
 
 test.each(["active", "new-writer", "generation", "unknown", "transcript", "background", "failed"])("prompt curator retirement protects %s", async reason => {

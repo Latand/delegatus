@@ -260,6 +260,7 @@ if (scopeRelease) {
   delete dependencies.terminate;
   const terminate = hostControl.terminateStructuredHostTree;
   spyOn(hostControl, "terminateStructuredHostTree").mockImplementation(async (ref, options) => {
+    const keepDescendant = scenario === "scope-release-descendant" || scenario === "prompt-curator-handoff-after-release";
     const outcome = await terminate(ref, {
       ...options,
       persistCapturedTree: async identities => {
@@ -267,22 +268,32 @@ if (scopeRelease) {
         if (persisted && scenario === "prompt-curator-captured-handoff") capturedHandoff = true;
         return persisted;
       },
-      pidAlive: pid => pid === ref.pid + 1 && scenario === "scope-release-descendant" || !scopeRootExited,
+      pidAlive: pid => pid === ref.pid + 1 && keepDescendant || !scopeRootExited,
       processIdentity: pid => pid === ref.pid + 1 ? "fixture:2" : scopeRootExited ? null : "fixture:1",
       bootEpoch: () => currentBoot,
-      ppidMap: () => new Map(scenario === "scope-release-descendant" ? [[ref.pid, 1], [ref.pid + 1, ref.pid]] : [[ref.pid, 1]]),
+      ppidMap: () => new Map(keepDescendant ? [[ref.pid, 1], [ref.pid + 1, ref.pid]] : [[ref.pid, 1]]),
       processGroupId: () => null,
       protectedPids: () => new Set(),
-      signal: () => { throw new Error("fixture must never signal a process"); },
-      stopScope: async () => { throw new Error("fixture must never stop a scope"); },
-      terminateOwnedHost: async (_key, _expected, authorize, accepted) => {
-        if (promptCurator && await authorize?.()) return false;
+      signal: (pid, signal) => {
+        if (!promptCurator || pid !== ref.pid || signal !== "SIGTERM") throw Error("unexpected fixture signal");
+        attempted.push(ref.sessionId!);
+        stopEffects++;
+        scopeRootExited = true;
+        if (keepDescendant) capturedHandoff = true;
+      },
+      stopScope: async (_scope, authority) => {
+        if (!promptCurator || !scopeRootExited) throw Error("unexpected fixture scope stop");
+        await authority.authorizeAsync?.();
+        authority.authorize();
+      },
+      terminateOwnedHost: async (key, expected, authorize, accepted) => {
+        if (promptCurator) {
+          if (!options?.terminateOwnedHost) throw Error("curator must use the guarded termination ladder");
+          return options.terminateOwnedHost(key, expected, authorize, accepted);
+        }
         attempted.push(ref.sessionId!);
         await Promise.resolve();
-        if (promptCurator && await authorize?.()) return false;
         stopEffects++;
-        if (promptCurator) accepted?.();
-        if (scenario === "prompt-curator-handoff-after-release") capturedHandoff = true;
         const entry = registry.hostEntry({ engine: ref.engine, sessionId: ref.sessionId! })!;
         scopeRootExited = scenario !== "scope-release-live";
         registry.setStructuredHost(entry.key, entry.structuredHost!, "unhosted");
