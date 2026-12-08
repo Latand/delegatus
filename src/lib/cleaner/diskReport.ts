@@ -107,11 +107,15 @@ export async function reconcileDiskCleanerReport(passId: string): Promise<boolea
     if (index < 0) return false;
     const original = reports[index]!, finished = original.finished!;
     const journal = await readCleanerJournal(passId, !original.journalUnavailable);
+    // Leave the previous report and its diagnostic references in place. A
+    // rejected reconciliation keeps the native recovery record for a retry.
+    if (journal.journalReadFailed)
+      throw new Error(`Reconcile Cleaner report: ${journal.journalIssues.at(-1) ?? "pass journal unavailable"}`);
     const counted = finished.missingErrorDetails === undefined
       ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
       : finished.errors - (finished.journalIssues?.length ?? 0);
     const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
-    const { removed, removedCount, uncertain } = journal.journalReadFailed ? finished : journal;
+    const { removed, removedCount, uncertain } = journal;
     const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
       incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
     if (JSON.stringify(finished) === JSON.stringify(updated.finished)) return true;

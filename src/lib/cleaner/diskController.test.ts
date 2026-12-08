@@ -406,7 +406,7 @@ test("the pass journal explains each counted error, and the seat keeps distinct 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
-test.each(["append", "sync", "create", "close"])("the seat can find error details when journal %s fails", async failure => {
+test.each(["append", "sync", "create", "read", "close"])("the seat can find error details when journal %s fails", async failure => {
   const { root, run } = restartedViewer("disk-cleaner-journal-failure-");
   try {
     const result = await run(`
@@ -417,13 +417,23 @@ test.each(["append", "sync", "create", "close"])("the seat can find error detail
           throw new Error("fixture journal creation refused");
         return open(file, flags, ...args);
       };
-      let appendFailed = false;
+      let appendFailed = false, readCloses = 0;
       fs.promises.open = async (file, flags, ...args) => {
         if (!String(file).endsWith(".ndjson") || typeof flags !== "number") return openFile(file, flags, ...args);
-        if (failure === "close" && !(flags & fs.constants.O_APPEND)) {
+        if ((failure === "read" || failure === "close") && !(flags & fs.constants.O_APPEND)) {
           const handle = await openFile(file, flags, ...args);
-          const close = handle.close.bind(handle);
-          handle.close = async () => { await close(); throw new Error("fixture journal close failed: EIO"); };
+          const read = handle.read.bind(handle), close = handle.close.bind(handle);
+          let readOnce = false;
+          handle.read = (...args) => {
+            if (failure === "read" && readOnce) throw new Error("fixture journal read failed: EIO");
+            readOnce = true;
+            return read(...args);
+          };
+          handle.close = async () => {
+            readCloses++;
+            await close();
+            if (failure === "close") throw new Error("fixture journal close failed: EIO");
+          };
           return handle;
         }
         if ((failure === "append" || failure === "sync") && flags & fs.constants.O_APPEND && !appendFailed) {
@@ -448,9 +458,10 @@ test.each(["append", "sync", "create", "close"])("the seat can find error detail
       } finally { fs.openSync = open; fs.promises.open = openFile; }
       const [signal] = await diskCleanerSignals("fixture");
       const [archived] = JSON.parse(fs.readFileSync(diskCleanerReportsFile(), "utf8"));
-      output({ label: signal.label, archived, rows: failure === "create" ? [] : rows(archived.id) });
+      output({ label: signal.label, archived, readCloses, rows: failure === "create" ? [] : rows(archived.id) });
     `, NOW);
-    expect(result.archived.finished).toMatchObject({ errors: failure === "close" ? 2 : 1, missingErrorDetails: 0 });
+    const failedReading = failure === "read" || failure === "close";
+    expect(result.archived.finished).toMatchObject({ errors: failedReading ? 2 : 1, missingErrorDetails: 0 });
     expect(result.label).toContain("disk-cleaner/reports.json");
     if (failure === "create") {
       expect(result.calls).toEqual([]);
@@ -458,11 +469,12 @@ test.each(["append", "sync", "create", "close"])("the seat can find error detail
       expect(result.archived.errorFallback).toEqual([{
         number: 1, operation: "create pass journal", reason: "fixture journal creation refused", writeError: "fixture journal creation refused",
       }]);
-    } else if (failure === "close") {
+    } else if (failedReading) {
+      expect(result.readCloses).toBe(1);
       expect(result.rows).toContainEqual({ phase: "error", number: 1, operation: "release retention", path: "fixture/held",
         reason: "fixture release failure", at: new Date(NOW).toISOString() });
       expect(result.archived.finished).toMatchObject({ removed: { release: 1024 ** 3 }, journalReadFailed: true,
-        journalIssues: ["Read pass journal: fixture journal close failed: EIO"] });
+        journalIssues: [`Read pass journal: fixture journal ${failure} failed: EIO`] });
       expect(result.archived.errorFallback).toBeUndefined();
       expect(result.label).toContain(`Журнал disk-cleaner/${result.archived.id}.ndjson`);
       expect(result.label).toContain("Діагностика помилки читання журналу");

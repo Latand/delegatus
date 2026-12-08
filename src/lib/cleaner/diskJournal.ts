@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { statePath } from "@/lib/configDir";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
 import { fsyncPath } from "@/lib/state/durableJson";
@@ -76,6 +78,16 @@ export async function appendCleanerErrors(id: string, errors: CleanerErrorRecord
   } finally { await file.close(); }
 }
 
+async function* journalChunks(file: FileHandle) {
+  // Pass bytes to readline while keeping descriptor ownership with the caller.
+  for (;;) {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const { bytesRead } = await file.read(buffer);
+    if (!bytesRead) return;
+    yield buffer.subarray(0, bytesRead);
+  }
+}
+
 export async function readCleanerJournal(id: string, created = true) {
   const removed: Record<DiskCleanerClass, number> = { "attempt-temp": 0, release: 0, evidence: 0 };
   const pending = new Set<string>(), errorNumbers = new Set<number>();
@@ -86,7 +98,7 @@ export async function readCleanerJournal(id: string, created = true) {
     const file = await fs.promises.open(cleanerJournalFile(id), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       if (!(await file.stat()).isFile()) throw new Error("invalid Cleaner journal");
-      const input = file.createReadStream({ autoClose: false });
+      const input = Readable.from(journalChunks(file));
       const lines = createInterface({ input, crlfDelay: Infinity });
       try {
         for await (const line of lines) {
