@@ -11,7 +11,6 @@ import { executeSpawnAdmissionValidation } from "@/lib/agent/spawnAdmissionValid
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
-import { MCP_SPAWN_REQUESTER_HEADER } from "@/lib/agent/spawnIdentity";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { executeSpawnRequest, type SpawnCommandDependencies } from "@/lib/agent/spawnCommand";
 import { resolveSpawnLineage } from "@/lib/agent/spawnParent";
@@ -25,11 +24,13 @@ import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/s
 
 import {
   productionDomainDependencies,
+  productionViewerControlDependencies,
   viewerMcpBindings,
   viewerMcpRecoverableTools,
   type ViewerControlDependencies,
   type ViewerMcpDomainDependencies,
 } from "./bindings";
+import { CONTROL_REQUEST_HEADER, controlRequestId } from "./controlRequest";
 import {
   createMcpToolService,
   McpDispatchVerdictError,
@@ -653,6 +654,14 @@ test.each([
   let registry = new AgentRegistry(registryPath, undefined, undefined, storage);
   const storePath = path.join(cwd, "receipts.sqlite");
   let store = new SqliteMcpReceiptStore(storePath);
+  let dispatches = 0;
+  const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+    if (new URL(request.url).pathname !== "/api/spawn") return new Response(null, { status: 404 });
+    dispatches += 1;
+    return executeSpawnRequest(new NextRequest(request), spawnDependencies(registry, cwd));
+  } });
+  const previousControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
   try {
     const requester = registry.ensureConversation("codex", path.join(cwd, "requester.jsonl"), null);
     const other = registry.ensureConversation("codex", path.join(cwd, "other.jsonl"), null);
@@ -664,8 +673,7 @@ test.each([
           ...(authority === "native" ? { evidence: "native-session", nativeProof: `proof-${conversationId}` } as const : {}) },
       recoveryPredecessors: () => [],
     });
-    const dispatches = { count: 0 };
-    const control = routeControl(spawnDependencies(registry, cwd), dispatches);
+    const control = productionViewerControlDependencies();
     const clientRequestId = `requester-replay-${authority}-${shape}`;
     const args = {
       clientRequestId, engine: "codex", cwd, prompt: "Inspect the export result", title: "Export result review",
@@ -695,7 +703,7 @@ test.each([
     const parentId = shape === "ordinary" ? requester.id : other.id;
     expect(receipt).toMatchObject({
       parentConversationId: parentId,
-      mcpRequesterDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      mcpDispatchId: controlRequestId(claim.binding, "/api/spawn"),
       launcher: authority === "worker" ? { conversationId: requester.id, notify: false } : null,
     });
     expect(registry.readOnlySnapshot().lineageEdges[conversationId]).toMatchObject({
@@ -731,9 +739,12 @@ test.each([
     }
     expect(await store.lookup(claimKey)).toMatchObject({ stage: "settled", binding: claim.binding,
       ...(loseResponse ? { result: completed } : { recoveryResult: completed }) });
-    expect(dispatches.count).toBe(1);
+    expect(dispatches).toBe(1);
     expect(Object.keys(registry.readOnlySnapshot().receipts)).toEqual([launchId]);
   } finally {
+    viewer.stop(true);
+    if (previousControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = previousControlUrl;
     store.close();
     registry.close();
   }
@@ -748,7 +759,7 @@ test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "au
     const tools = viewerMcpRecoverableTools(domain);
     const input = await tools.spawn_agent!.bindForRecovery!(args);
     const parent = registry.ensureConversation("codex", path.join(cwd, "parent.jsonl"), null);
-    const requesterHeader = { [MCP_SPAWN_REQUESTER_HEADER]: "a".repeat(64) };
+    const requesterHeader = { [CONTROL_REQUEST_HEADER]: `1796740000000-${"a".repeat(64)}` };
     const response = await executeSpawnRequest(routeRequest("/api/spawn", {
       ...args, clientAttemptId: input.downstreamKey,
       ...(field === "owner" ? { parentConversationId: parent.id, launcherConversationId: "conversation_original" } : {}),
@@ -758,7 +769,7 @@ test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "au
     }), spawnDependencies(registry, cwd));
     expect(response.status).toBe(202);
     const receipt = registry.spawnReceiptForClientAttempt(input.downstreamKey);
-    expect(receipt?.mcpRequesterDigest).toBe(field === "requester proof" ? requesterHeader[MCP_SPAWN_REQUESTER_HEADER] : undefined);
+    expect(receipt?.mcpDispatchId).toBe(field === "requester proof" ? requesterHeader[CONTROL_REQUEST_HEADER] : undefined);
     const binding: McpRequestBinding = { ...input, version: 1, toolName: "spawn_agent", clientRequestId: args.clientRequestId,
       owner: { pid: process.pid, startIdentity: null }, claimedAt: new Date().toISOString() };
     if (field === "owner") binding.caller = { kind: "worker", conversationId: parent.id, project: null };

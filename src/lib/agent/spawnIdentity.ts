@@ -1,7 +1,5 @@
 import crypto from "node:crypto";
 
-export const MCP_SPAWN_REQUESTER_HEADER = "x-llv-mcp-spawn-requester";
-
 export type SpawnParentSelector = { conversationId: string } | { path: string } | null;
 
 export interface SpawnRequestIdentity {
