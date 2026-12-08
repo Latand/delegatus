@@ -6,7 +6,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { legatusHistoryFormProject, legatusHistoryText } from "@/lib/prototypeReview/legatusHistory";
+import { legatusHistoryFormEvidence, legatusHistoryFormProject, legatusHistoryText, type LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { readIndexedMessageAt, type TranscriptSearchItem } from "@/lib/search/transcriptSearch";
 import { snippetSegments } from "@/lib/search/snippet";
 import { resolveShortId } from "@/lib/shortIds";
@@ -243,7 +243,7 @@ export function withWorkspaceMcpFence(
         return source ? source.read(id)?.project : (dependencies.listTaskRecords?.() ?? dependencies.loadTasks()).find(row => row.id === id)?.project;
       };
       const pipeline = (id: string) => {
-        const source = dependencies.pipelineSelectionSource?.();
+        const source = dependencies.pipelineSelectionSource?.(true);
         if (source) return source.read(id)?.project;
         return dependencies.readPipelineRecord ? dependencies.readPipelineRecord(id)?.project
           : (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines).find(row => row.id === id)?.project;
@@ -298,7 +298,7 @@ export function withWorkspaceMcpFence(
       if (tool === "conversation_action" && ["kill-target", "compact-all"].includes(String(args.action))) denied("installation-action");
       const workspaceRevision = historyRead ? store.workspaceAccessRevision() : null;
       const transcriptOwners = new Map<string, string>();
-      const forms = new Map<string, { reviewId: string; taskId?: string; project: string | null }>();
+      const forms = new Map<string, { reviewId: string; taskId?: string; evidence: ReturnType<typeof legatusHistoryFormEvidence>; authorized: boolean }>();
       const transcriptOwner = (path: string) => {
         const row = lookup(path);
         return conversationProjectKey(row?.projectOwnership, row?.generations.at(-1)?.launchProfile);
@@ -308,15 +308,17 @@ export function withWorkspaceMcpFence(
         if (!owner || !allowed(owner)) denied("transcript-owner");
         transcriptOwners.set(path, owner);
         if (!isLegatusProject(owner)) return { project: owner };
-        const projectText = (text: string, role?: "user" | "assistant" | "system" | "tool") => legatusHistoryText(text, (reviewId, taskId) => {
+        const projectText: LegatusHistoryProjection = (text, role) => legatusHistoryText(text, role, owner, (reviewId, taskId) => {
           const key = JSON.stringify([reviewId, taskId]);
           let form = forms.get(key);
           if (!form) {
-            form = { reviewId, taskId, project: legatusHistoryFormProject(reviewId, taskId) };
+            form = { reviewId, taskId, evidence: legatusHistoryFormEvidence(reviewId, taskId), authorized: false };
             forms.set(key, form);
           }
-          return !!form.project && allowed(form.project);
-        }, allowed, role);
+          if (!form.evidence || !allowed(form.evidence.project)) return null;
+          form.authorized = true;
+          return form.evidence;
+        });
         return { project: owner, projectText };
       };
       const assert = () => {
@@ -329,8 +331,8 @@ export function withWorkspaceMcpFence(
         }
         allowed = liveAccess(principal);
         for (const [path, owner] of transcriptOwners) if (transcriptOwner(path) !== owner || !allowed(owner)) denied("transcript-owner");
-        for (const { reviewId, taskId, project } of forms.values()) {
-          if (project && allowed(project) && legatusHistoryFormProject(reviewId, taskId) !== project) denied("form-project");
+        for (const { reviewId, taskId, evidence, authorized } of forms.values()) {
+          if (authorized && evidence && (!allowed(evidence.project) || legatusHistoryFormProject(reviewId, taskId) !== evidence.project)) denied("form-project");
         }
         for (const check of checks) {
           const target = check.project();

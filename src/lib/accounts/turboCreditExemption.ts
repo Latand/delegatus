@@ -17,7 +17,7 @@ export function turboCreditExemptFor(project: string | null | undefined, account
   if (!codexAccountSpendsCredits(accountId)) return false;
   try {
     const allowed = allowedAccountIdsForProject(project, "codex");
-    return (allowed === null || allowed.includes(accountId)) && turboCreditExempt(readTurboSettings(project).turbo, accountId, now);
+    return (allowed === null || allowed.includes(accountId)) && turboCreditExempt(readTurboSettings(project, undefined, now).turbo, accountId, now);
   }
   catch { return false; }
 }

@@ -39,14 +39,13 @@ let limits: ReturnType<typeof cloneMethodLimits>, rights: CloneSendRights | null
 let answer: () => { status?: number; body?: unknown; drop?: boolean };
 let pdf: string, photo: string, descriptors: number, rightsReads: number;
 let relayRequests: Array<string | undefined>;
-let confirmationSequence: number;
 let advertised: boolean, limitsPresent: boolean;
 let targetCatalog: ReturnType<typeof cloneTargets>;
 let beforeReply: (() => Promise<void>) | null;
 let onUploadDisconnect: (() => void) | null;
 beforeEach(async () => {
   now = cloneMethodsNow; sends = []; limits = cloneMethodLimits(); rights = cloneMethodRights(); descriptors = 0; rightsReads = 0;
-  relayRequests = []; confirmationSequence = 0;
+  relayRequests = [];
   beforeReply = null;
   onUploadDisconnect = null;
   advertised = true;
@@ -86,7 +85,6 @@ beforeEach(async () => {
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
@@ -99,7 +97,6 @@ beforeEach(async () => {
   for (const [index, method] of ["sendMessage", "sendDocument", "sendPhoto", "sendRichMessage"].entries()) bot.handlers[method] = () => ok({ message_id: 200 + index, date: Math.floor(now / 1000) });
   bot.handlers.sendMediaGroup = () => ok([101, 102].map(message_id => ({ message_id, date: Math.floor(now / 1000) })));
   service = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: port, now: () => new Date(now),
-    fileConfirmationId: () => `clone-methods-confirmation-${++confirmationSequence}`,
     transportFor: () => bot, documentEnvironment: () => ({ home, stateDir: state }) });
   await service.connect(fakeBotToken("4242424"));
   store = productionTelegramBotDependencies().openStore();
@@ -392,125 +389,6 @@ test("document pixel-limit refusal names the attachment and dimension check", as
   });
   expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test.each(["approve", "revoke", "replace", "refresh"] as const)("pairing-only file confirmation handles %s", async mode => {
-  fs.rmSync(telegramBotTokenPath());
-  if (mode === "refresh") await document("warm-file-capabilities");
-  const before = sends.length;
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  let id = "";
-  try { await service.sendDocument({ ...common("pairing-confirmation"), document: { path: filename } }); }
-  catch (error) { id = (error as { extra: { confirmation: { id: string } } }).extra.confirmation.id; }
-  expect(id).not.toBe(""); expect(sends).toHaveLength(before);
-  const confirmation = service.fileConfirmation(id);
-  if (mode === "revoke") relay.paused = true;
-  if (mode === "replace") relay = { ...relay, id: "replacement-fixture", pairedAt: new Date(now).toISOString() };
-  if (mode === "refresh") {
-    now += 61_000;
-    rights = cloneMethodRights({ read_at: new Date(now).toISOString() });
-  }
-  const decision = service.decideFileConfirmation(id, confirmation.digest, true, () => {});
-  if (mode === "approve" || mode === "refresh") {
-    expect(await decision).toMatchObject({ sentBy: { name: "Report clone" } });
-    expect(sends).toHaveLength(before + 1);
-    if (mode === "refresh") { expect(descriptors).toBe(2); expect(rightsReads).toBe(2); }
-  } else {
-    await expect(decision).rejects.toMatchObject({ code: "confirmation_invalid" });
-    expect(service.fileConfirmation(id).state).toBe("failed");
-    expect(sends).toHaveLength(before);
-    expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  }
-});
-test("pairing replacement just before HTTP requires a fresh confirmation even with the same clone ID", async () => {
-  fs.rmSync(telegramBotTokenPath());
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  const input = { ...common("confirm-pairing-change"), document: { path: filename } };
-  async function requestConfirmation() {
-    const id = `clone-methods-confirmation-${confirmationSequence + 1}`;
-    await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", extra: { confirmation: { id } } });
-    return service.fileConfirmation(id);
-  }
-  const original = await requestConfirmation();
-  const send = port.send;
-  port.send = (route, params, options) => {
-    const beforeSend = options.beforeSend;
-    return send(route, params, { ...options, beforeSend: async () => {
-      expect(route.relay).toEqual(relay);
-      relay = { ...relay, credential: `${relay.credential} replacement` };
-      await beforeSend?.();
-    } });
-  };
-  await expect(service.decideFileConfirmation(original.id, original.digest, true, () => {}))
-    .rejects.toMatchObject({ code: "confirmation_invalid" });
-  expect(service.fileConfirmation(original.id).state).toBe("failed");
-  expect(store.sendRow("confirmed-document:fixture-writer", `file-confirmation:${original.id}`))
-    .toMatchObject({ state: "failed", errorCode: "confirmation_invalid", messageIds: [] });
-  expect(sends).toEqual([]);
-  expect(bot.callsOf("sendDocument")).toHaveLength(0);
-
-  port.send = send;
-  const fresh = await requestConfirmation();
-  expect(fresh.digest).not.toBe(original.digest);
-  expect(await service.decideFileConfirmation(fresh.id, fresh.digest, true, () => {}))
-    .toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
-  expect(sends).toHaveLength(1);
-});
-test("a cold directory with multiple possible clone senders requires coverage before confirmation", async () => {
-  fs.rmSync(telegramBotTokenPath());
-  relay.targets.push({ ...relay.targets[0]!, id: "another-clone" });
-  const filename = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, filename);
-  const input = { ...common("confirm-after-coverage"), document: { path: filename } };
-  await expect(service.sendDocument(input)).rejects.toMatchObject({
-    code: "document_outside_roots", message: expect.stringContaining("Refresh the chat's sender"),
-  });
-  await directory.idle();
-  expect(relayRequests).toEqual([]);
-  expect(confirmationSequence).toBe(0);
-
-  await service.discoverCloneChats();
-  const id = "clone-methods-confirmation-1";
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", extra: { confirmation: { id } } });
-  const confirmation = service.fileConfirmation(id);
-  expect(await service.decideFileConfirmation(id, confirmation.digest, true, () => {}))
-    .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
-  expect(sends).toHaveLength(1);
-});
-test.each([false, true])("cold private file approval follows active install coverage, active=%s", async active => {
-  const owner = relay.owner.id;
-  store.recordLookedUpChat({ id: Number(owner), type: "private" }, null, new Date(now));
-  service.setChat(owner, "owner-inbox", true);
-  const install = targetCatalog.targets[0]!;
-  install.active = active;
-  const serviceClone = { ...install, target_id: "service-clone", name: "Service clone", active: true, chats: [] };
-  const binding = relay.targets[0]!;
-  relay.targets.unshift({ ...binding, id: serviceClone.target_id, answered_by: "service" });
-  targetCatalog.targets.unshift(serviceClone);
-  if (active) {
-    relay.targets.splice(1, 0, { ...binding, id: "second-clone" });
-    targetCatalog.targets.splice(1, 0, { ...install, target_id: "second-clone", name: "Second clone", chats: [] });
-  }
-  const outside = path.join(path.dirname(path.dirname(pdf)), "outside.pdf"); fs.copyFileSync(pdf, outside);
-  const input = { ...common("private-confirmation"), chat: "owner-inbox", topicId: undefined, document: { path: outside } };
-  const confirmationId = "clone-methods-confirmation-1";
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots",
-    ...(active ? { extra: { confirmation: { id: confirmationId } } } : { message: expect.stringContaining("Refresh the chat's sender") }),
-  });
-  expect(relayRequests).toContain("/api/relay/v1/targets?include=chats");
-  expect(sends).toHaveLength(0);
-  if (active) {
-    expect(await directory.route(owner)).toMatchObject({ targetId: install.target_id });
-    const confirmation = service.fileConfirmation(confirmationId);
-    expect(await service.decideFileConfirmation(confirmationId, confirmation.digest, true, () => {}))
-      .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
-    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([`/api/relay/v1/targets/${install.target_id}/send`]);
-    expect(sends).toHaveLength(1);
-  } else {
-    expect(await directory.route(owner)).toBeNull();
-    expect(confirmationSequence).toBe(0);
-    expect(relayRequests.filter(url => url?.endsWith("/send"))).toEqual([]);
-  }
-  expect(bot.callsOf("sendDocument")).toHaveLength(0);
-});
-
 test("a rate-limited review resumes only the original clone and exact part plan", async () => {
   const id = "700000106";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
@@ -714,42 +592,15 @@ test("each text part persists its own key before HTTP", async () => {
   expect(JSON.parse(row!.clone_keys)).toEqual({ 0: sends[0]!.input.client_key, 1: sends[1]!.input.client_key });
   expect(sends[0]!.input.client_key).not.toBe(sends[1]!.input.client_key);
 });
-test.each(["roots", "detector"] as const)("%s confirmation gates stay before clone transport", async mode => {
+test.each(["roots", "detector"] as const)("%s refuses before clone discovery or Bot API transport", async mode => {
   const filename = path.join(path.dirname(path.dirname(pdf)), mode === "roots" ? "outside.md" : "handoff/secret.md");
   fs.writeFileSync(filename, mode === "roots" ? "Fixture outside roots" : ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
-  const input = { ...common("confirmation"), document: { path: filename } };
-  let id = "";
-  try { await service.sendDocument(input); throw new Error("confirmation was bypassed"); }
-  catch (error) {
-    const refusal = error as { code: string; extra?: { confirmation?: { id: string } } };
-    expect(refusal.code).toBe(mode === "roots" ? "document_outside_roots" : "document_secret");
-    id = refusal.extra!.confirmation!.id;
-  }
-  expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
-  const confirmation = service.fileConfirmation(id);
-  expect(await service.decideFileConfirmation(id, confirmation.digest, true, () => {})).toMatchObject({ messageIds: [101] });
-  expect(service.fileConfirmation(id).state).toBe("sent");
-  expect(sends).toHaveLength(1); expect(sends[0]!.input.method).toBe("sendDocument");
-});
-test("owner revocation before clone dispatch leaves the exact document gated", async () => {
-  const filename = path.join(path.dirname(pdf), "review.md");
-  fs.writeFileSync(filename, ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
-  const input = { ...common("clone-review"), document: { path: filename } };
-  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_secret" });
-  const pending = service.fileConfirmation("clone-methods-confirmation-1");
-  let authorized = true;
-  const send = port.send;
-  port.send = (route, payload, options) => {
-    authorized = false;
-    return send(route, payload, options);
-  };
-  await expect(service.decideFileConfirmation(pending.id, pending.digest, true, () => {
-    if (!authorized) throw new TelegramBotError("forbidden", "Owner session revoked");
-  })).rejects.toMatchObject({ code: "forbidden" });
-  expect(authorized).toBe(false);
-  await expect(service.sendDocument({ ...input, clientRequestId: "clone-retry" })).rejects.toMatchObject({
-    code: "document_secret", extra: { confirmation: { id: "clone-methods-confirmation-2" } },
-  });
+  await expect(service.sendDocument({ ...common("local-refusal"), document: { path: filename } }))
+    .rejects.toMatchObject(mode === "roots"
+      ? { code: "document_outside_roots", extra: {} }
+      : { code: "document_secret", extra: { secretClass: "private_key", line: 1 } });
+  expect(descriptors).toBe(0);
+  expect(rightsReads).toBe(0);
   expect(sends).toEqual([]);
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });

@@ -1,5 +1,8 @@
 # Owner confirmation of one Telegram file send
 
+> Historical design for the retired Telegram file approval flow. See
+> [Agent file sends](telegram-bot-account.md#agent-file-sends) for current behavior.
+
 ## Observation on the starting main revision
 
 The starting revision is `4da1e129`. No Telegram delivery was attempted in
