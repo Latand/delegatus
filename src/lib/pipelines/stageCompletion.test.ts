@@ -1040,7 +1040,7 @@ test.each(["metadata", "unknown", "older-turn", "other-decision", "closed", "sup
   expect(attemptsOf("review")[0]!.report).toBeUndefined();
 });
 
-test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "retry", "lost", "generation-changed", "unrelated-stop"] as const)(
+test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "tick-adopts-then-replaced", "retry", "lost", "generation-changed", "unrelated-stop"] as const)(
   "Claude completion after the first-message recovery probe stops: %s (#4068)", async (outcome) => {
     const { STAGED_RECOVERY_PREFIX } = await import("@/lib/runtime/stagedRecovery");
     const { DELIVERY_UNVERIFIED_AFTER_ACTUATION } = await import("@/lib/runtime/unverifiedDeliveryReasons");
@@ -1051,7 +1051,10 @@ test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "ret
     const attempt = lane.runs[0]!.attempts[0]!;
     const launchId = attempt.launchId!;
     const conversationId = attempt.conversationId!;
-    const pathname = path.join(process.env.LLV_STATE_DIR!, `claude-delivery-${outcome}.jsonl`);
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
+    const directory = path.join(process.env.LLV_STATE_DIR!, `claude-delivery-${outcome}`);
+    fs.mkdirSync(directory);
+    const pathname = path.join(directory, `${sessionId}.jsonl`);
     const timeout = `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: Claude delivery confirmation timed out; outcome is uncertain`;
     const reason = outcome === "unrelated-stop" ? "runtime operation identity conflicts with the staged launch" : timeout;
     const sendId = `spawn_message_${launchId}`;
@@ -1060,7 +1063,7 @@ test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "ret
     lane.state = "needs_decision";
     lane.stateDetail = timeout;
     lane.cursor!.state = "spawning";
-    attempt.effectiveRole.engine = "claude";
+    Object.assign(attempt.effectiveRole, { engine: "claude", model: "claude-sonnet-4-6" });
     Object.assign(attempt, { state: "needs_decision", error: timeout, sessionId: null, agentPath: null, paneId: null });
     savePipelines([lane]);
 
@@ -1106,19 +1109,28 @@ test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "ret
       expect(h.spawnedStages).toEqual(["build"]);
       return;
     }
-    if (outcome === "generation-changed" || outcome === "tick-adopts") {
+    const tickAdopts = outcome === "tick-adopts" || outcome === "tick-adopts-then-replaced";
+    if (outcome === "generation-changed" || tickAdopts) {
       const read = h.ports.durableTurnEvidence;
       let reads = 0;
       h.ports.durableTurnEvidence = async (...args) => {
         const evidence = await read(...args);
         if (++reads === 2) { // Report preflight read, before the mutation lease.
-          if (outcome === "generation-changed") currentGeneration = false;
-          else await tickPipelines([], h.ports);
+          if (tickAdopts) {
+            await tickPipelines([], h.ports);
+            expect(attemptsOf("build")[0]).toMatchObject({ state: "running", launchId, sessionId });
+          }
+          if (outcome === "generation-changed" || outcome === "tick-adopts-then-replaced") currentGeneration = false;
         }
         return evidence;
       };
     }
     const reported = await h.report(1, { verdict: "pass", summary: "Finished and verified." });
+    if (outcome === "tick-adopts-then-replaced") {
+      expect(reported.code).toBe("STAGE_REPORT_CHANGED");
+      expect(attemptsOf("build")[0]!.report).toBeUndefined();
+      return;
+    }
     if (outcome === "lost" || outcome === "generation-changed" || outcome === "unrelated-stop") {
       expect(reported.code).toBe("STAGE_REPORT_SETTLED");
       expect(attemptsOf("build")[0]!.report).toBeUndefined();

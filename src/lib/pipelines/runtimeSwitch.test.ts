@@ -2789,7 +2789,8 @@ test.each(["verdict", "missing-verdict", "legacy-missing-verdict", "no-final-tex
   await tickPipelines([], h.ports);
   h.advance(1_000);
   const text = completion === "verdict" ? '```json\n{"status":"pass","findings":[]}\n```' : "Finished the review.";
-  h.setTurn({ turn: "terminal", lastRecordAt: h.wallClock(), message: completion === "no-final-text" ? null : { text, ts: h.wallClock() } });
+  h.setTurn({ turn: "terminal", lastRecordAt: h.wallClock(), terminalAt: h.wallClock(),
+    message: completion === "no-final-text" ? null : { text, ts: h.wallClock() } });
   h.ports.conversationAgentActive = async () => null;
   h.cutState("turn-ended");
   h.advance(1_000);
@@ -2811,6 +2812,48 @@ test.each(["verdict", "missing-verdict", "legacy-missing-verdict", "no-final-tex
   } else {
     expect(attempt).toMatchObject({ state: "running", verdict: null });
     expect(h.continuations.map(item => item.clientMessageId)).toEqual([expect.stringMatching(/^stage-verdict-request-/)]);
+  }
+  expect(h.spawnCount()).toBe(1);
+});
+
+test.each(["ended", "busy", "ended-before-switch"] as const)("in-place: Codex requests a verdict only for the current terminal turn (%s) (#3976)", async completion => {
+  const { durableStageTurnEvidence } = await import("./durableEvidence");
+  const h = await inPlaceHarness();
+  const transcript = path.join(process.env.LLV_STATE_DIR!, `tier-switch-${completion}.jsonl`);
+  const append = (payload: object) => fs.appendFileSync(transcript,
+    JSON.stringify({ type: "event_msg", timestamp: h.ports.now(), payload }) + "\n");
+  h.advance(1_000);
+  append({ type: "task_started", turn_id: "earlier" });
+  append({ type: "task_complete", turn_id: "earlier", last_agent_message: "Earlier turn finished." });
+  h.advance(1_000);
+  append({ type: "task_started", turn_id: "current" });
+  const finishTurn = () => {
+    h.advance(1_000);
+    append({ type: "task_complete", turn_id: "current" });
+    return h.wallClock();
+  };
+  let endedAt = completion === "ended-before-switch" ? finishTurn() : null;
+  h.advance(1_000);
+  h.answer("armed");
+  h.ports.durableTurnEvidence = (engine, _path, ...args) => durableStageTurnEvidence(engine, transcript, ...args);
+  expect((await h.request()).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+
+  if (completion === "ended") endedAt = finishTurn();
+  h.advance(1_000);
+  append({ type: "token_count" });
+  h.ports.conversationAgentActive = async () => null;
+  h.cutState("turn-ended");
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt).toMatchObject({ state: "running", verdict: null, runtimeSwitches: [{ phase: "committed", tierCut: "turn-ended" }] });
+  if (completion === "ended") {
+    expect(attempt.verdictRequest?.messageTs).toBe(endedAt!);
+    expect(h.continuations.map(item => item.clientMessageId)).toEqual([expect.stringMatching(/^stage-verdict-request-/)]);
+  } else {
+    expect(attempt.verdictRequest).toBeUndefined();
+    expect(h.continuations).toHaveLength(0);
   }
   expect(h.spawnCount()).toBe(1);
 });

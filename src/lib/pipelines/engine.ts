@@ -11694,12 +11694,12 @@ async function tickRunStage(
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   const terminalMessage = durable?.turn === "terminal" ? durable.message : null;
   let terminalAt = terminalMessage?.ts ?? null;
-  if (durable?.turn === "terminal" && !terminalMessage && !durable.terminalProviderMessage && durable.lastRecordAt) {
+  if (durable?.turn === "terminal" && !terminalMessage && !durable.terminalProviderMessage && durable.terminalAt != null) {
     const switched = attempt.runtimeSwitches?.at(-1);
     // A turn that ended while the tier change was armed can carry only a
     // terminal event. Its timestamp authorizes the existing verdict request.
     if (switched?.inPlace && switched.phase === "committed" && switched.tierCut === "turn-ended"
-      && durable.lastRecordAt >= unixMs(switched.requestedAt)) terminalAt = durable.lastRecordAt;
+      && durable.terminalAt >= unixMs(switched.requestedAt)) terminalAt = durable.terminalAt;
   }
   if (durable && terminalAt !== null && terminalAt > unixMs(attemptEvidenceFloor(attempt))) {
     const text = terminalMessage?.text ?? "";
@@ -20092,8 +20092,19 @@ export async function reportStageCompletion(
       && pipeline.cursor?.stageId === stageId && currentAttempt(pipeline, stageId) === attempt
       && attempt.agentPath === recoveryEvidence.path && attempt.launchId === recoveryEvidence.receipt.launchId
       && sameSpawnReceiptFence(ports.spawnReceipt(attempt.launchId), recoveryEvidence.receipt);
+    // Adoption can fill an empty Claude session ID from the same launch's
+    // current transcript while leaving the launch and generation intact.
+    let sessionId = attempt.sessionId;
+    if (adoptedDelivery && recoveryEvidence.receipt.currentGeneration === true
+      && attempt.effectiveRole.engine === "claude" && preview.attempt.sessionId === null && sessionId !== null) {
+      const launchSessionId = recoveryEvidence.receipt.sessionId
+        ?? sessionKeyFromTranscript("claude", recoveryEvidence.path)?.sessionId;
+      const generation = ports.conversationGeneration?.(conversationId);
+      if (sessionId === launchSessionId && (!generation || generation.engine === "claude"
+        && generation.agentPath === recoveryEvidence.path && generation.sessionId === sessionId)) sessionId = null;
+    }
     const runtimeFence = stageCompletionRuntimeFence(adoptedDelivery
-      ? { ...attempt, agentPath: preview.attempt.agentPath, state: preview.attempt.state, error: preview.attempt.error }
+      ? { ...attempt, agentPath: preview.attempt.agentPath, sessionId, state: preview.attempt.state, error: preview.attempt.error }
       : attempt);
     if (pipeline.id !== preview.pipeline.id || stageId !== preview.stageId || attempt.n !== preview.attempt.n
       || runtimeFence !== previewRuntimeFence

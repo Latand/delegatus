@@ -408,6 +408,28 @@ test("a user record after a terminal Codex verdict reopens the turn as busy", as
   expect(await durableStageTurnEvidence("codex", file)).toMatchObject({ turn: "busy" });
 });
 
+test.each(["current text", "no current text"] as const)("Codex terminal evidence scopes assistant prose to its own turn (%s) (#3976)", async shape => {
+  const withCurrentText = shape === "current text";
+  const timestamp = "2026-07-18T15:05:00.000Z";
+  const currentText = "Current turn result.";
+  const file = writeTranscript(`codex-current-terminal-${withCurrentText}.jsonl`, [
+    { timestamp: "2026-07-18T15:00:00.000Z", payload: { type: "task_started", turn_id: "earlier" } },
+    { timestamp: "2026-07-18T15:01:00.000Z", payload: { type: "task_complete", turn_id: "earlier", last_agent_message: PASS_TEXT } },
+    { timestamp: "2026-07-18T15:02:00.000Z", payload: { type: "task_started", turn_id: "current" } },
+    ...(withCurrentText ? [{ timestamp: "2026-07-18T15:03:00.000Z", payload: {
+      type: "message", role: "assistant", content: [{ type: "output_text", text: currentText }],
+    } }] : []),
+    { timestamp: "2026-07-18T15:04:00.000Z", payload: { type: "agent_message", turn_id: "earlier", message: PASS_TEXT } },
+    { timestamp, payload: { type: "task_complete", turn_id: "current" } },
+    { timestamp, payload: { type: "task_complete", turn_id: "earlier", last_agent_message: PASS_TEXT } },
+    { timestamp: "2026-07-18T15:06:00.000Z", payload: { type: "token_count" } },
+  ]);
+
+  const evidence = await durableStageTurnEvidence("codex", file);
+  expect(evidence).toMatchObject({ turn: "terminal", terminalAt: Date.parse(timestamp),
+    message: withCurrentText ? { text: currentText, ts: Date.parse("2026-07-18T15:03:00.000Z") } : null });
+});
+
 test("a user record after a terminal Claude verdict reopens the turn as busy", async () => {
   const file = writeTranscript("claude-user-followup.jsonl", [
     { type: "user", timestamp: "2026-07-18T14:00:00.000Z", message: { role: "user", content: "prompt" } },

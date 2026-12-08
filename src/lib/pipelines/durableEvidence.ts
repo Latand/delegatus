@@ -6,6 +6,7 @@ import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUser
 import { readStructuredUserMetadata } from "@/lib/selection/structuredUserMetadata";
 
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
+import { codexTurnStateFromRecords } from "@/lib/agentState/nativeTurnState";
 import type { RuntimeEngine as FlowEngine } from "@/lib/agent/runtimeConfig";
 import { lastAssistantMessageFromRecords } from "@/lib/scanner/lastAssistantMessage";
 import { heldBackgroundTasks, readBackgroundTaskLedger, type RunningBackgroundTask } from "@/lib/pipelines/backgroundTasks";
@@ -30,6 +31,8 @@ export type StageTurnEvidence = {
   snapshot?: { path: string; signature: string };
   turn: "terminal" | "busy" | "unknown";
   message: { text: string; ts: number } | null;
+  /** Timestamp on the Codex record that closed the current native turn. */
+  terminalAt?: number | null;
   /** Prose written before this attempt's stage_report call, when the agent
       followed its detailed answer with a shorter closing message. */
   reportProse?: string | null;
@@ -731,26 +734,38 @@ export async function durableStageTurnEvidence(
   let turnRecords = evidenceRead.records;
   let message;
   let turn;
+  let terminalAt: number | null = null;
+  let terminalNotice: ReturnType<typeof terminalProviderMessageFromRecords>;
   while (true) {
     turnRecords = providerTurnRecords(evidenceRead.records, codex);
-    message = lastAssistantMessageFromRecords(turnRecords, codex ? "codex-sessions" : "claude-projects", fallbackTs);
-    turn = turnStateFromRecords(turnRecords, codex ? "codex" : "claude");
-    const cutNotice = terminalProviderMessageFromRecords(turnRecords, codex, fallbackTs);
+    const codexState = codex ? codexTurnStateFromRecords(turnRecords) : null;
+    turn = codexState?.turn ?? turnStateFromRecords(turnRecords, "claude");
+    const range = codexState?.terminalRange;
+    terminalAt = range ? recordTs(turnRecords[range.endIndex]!, 0) || null : null;
+    const messageRecords = range ? turnRecords.slice(range.startIndex, range.endIndex + 1).filter(record => {
+      const payload = recordValue(record.payload);
+      const id = stringValue(payload?.turn_id) ?? stringValue(payload?.turnId);
+      return (!range.turnId || !id || id === range.turnId)
+        && (payload?.type !== "agent_message" || !!stringValue(payload.message)?.trim());
+    }) : turnRecords;
+    const root = codex ? "codex-sessions" : "claude-projects";
+    message = lastAssistantMessageFromRecords(messageRecords, root, fallbackTs);
+    terminalNotice = terminalProviderMessageFromRecords(range ? turnRecords.slice(0, range.endIndex + 1) : turnRecords, codex, fallbackTs);
     // Before a wait has been saved, the attempt's history owns cancellation.
     // Expand only for a provider failure that ends the attempt, read as the
     // final turn below reads it; ordinary stages keep their cheap tail read.
     if (!Number.isFinite(promptBoundary) && Number.isFinite(startedTime)
-      && (turn.state === "terminal" || !codex && claudeApiErrorClosedAttempt(turnRecords) || cutNotice?.errorClass === "turn_aborted")
-      && cutNotice) {
+      && (turn.state === "terminal" || !codex && claudeApiErrorClosedAttempt(turnRecords) || terminalNotice?.errorClass === "turn_aborted")
+      && terminalNotice) {
       promptBoundary = startedTime;
     }
     if (Number.isFinite(reportTime)) {
       reportProse = lastAssistantMessageFromRecords(
-        turnRecords.filter((record) => {
+        messageRecords.filter((record) => {
           const timestamp = recordTs(record, fallbackTs);
           return timestamp <= reportTime && (!Number.isFinite(startedTime) || timestamp > startedTime);
         }),
-        codex ? "codex-sessions" : "claude-projects",
+        root,
         fallbackTs,
       )?.text ?? null;
     }
@@ -798,7 +813,6 @@ export async function durableStageTurnEvidence(
       // contains quota observations immediately before the physical cut.
     } else if (window) overflow = window;
   }
-  const terminalNotice = terminalProviderMessageFromRecords(turnRecords, codex, fallbackTs);
   const nativeCut = terminalNotice?.errorClass === "turn_aborted";
   const terminal = nativeCut || turn.state === "terminal" || (!codex && claudeApiErrorClosedAttempt(turnRecords));
   const newest = turnRecords.at(-1);
@@ -834,6 +848,7 @@ export async function durableStageTurnEvidence(
     ...(snapshot !== null && transcriptSnapshot(transcriptPath) === snapshot ? { snapshot: { path: transcriptPath, signature: snapshot } } : {}),
     turn: terminal ? "terminal" : turn.state === "busy" ? "busy" : "unknown",
     message: nativeCut ? null : message,
+    ...(codex ? { terminalAt } : {}),
     // Shutdown normalization may remove a human prompt whose turn was interrupted.
     // Cancellation evidence must retain that prompt even when terminal evidence does not.
     prompts: prompts.map(prompt => ({ ts: prompt.ts, origin: prompt.origin })),
