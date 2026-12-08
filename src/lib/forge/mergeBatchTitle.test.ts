@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { isMergeBatchHead, mergeBatchTitle, parseMergeBatchTitle } from "./mergeBatchTitle";
+import { isMergeBatchHead, isMergeBatchRunBranch, mergeBatchTitle, parseMergeBatchTitle } from "./mergeBatchTitle";
 
 /* The merge batch's title is a contract between `scripts/merge-batch.ts`,
    which writes it, and the «Готово» projection, which reads which closed PRs
@@ -18,7 +18,21 @@ test("any other title names no batch members", () => {
   }
 });
 
-test("a batch head is recognized by its branch prefix only", () => {
+test("a merger carrier recognizes generated heads and historical named heads", () => {
+  const id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+  expect(isMergeBatchHead(`batch/${id}`)).toBe(true);
+  expect(isMergeBatchHead(`merge-batch/${id}`)).toBe(true);
   expect(isMergeBatchHead("merge-batch/one")).toBe(true);
+  expect(isMergeBatchHead("batch/one")).toBe(false);
+  expect(isMergeBatchHead(`batch/${id}/extra`)).toBe(false);
   expect(isMergeBatchHead("pipeline/merge-batch-fix")).toBe(false);
+});
+
+test.each(["batch", "merge-batch"])("stored %s branches require one lowercase UUID segment", prefix => {
+  const id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+  expect(isMergeBatchRunBranch(`${prefix}/${id}`)).toBe(true);
+  for (const ref of [`${prefix}/named`, `${prefix}/${id.toUpperCase()}`, `${prefix}/${"-".repeat(36)}`,
+    `${prefix}/${id}/extra`, `refs/heads/${prefix}/${id}`, `${prefix}/${id}\n`]) {
+    expect(isMergeBatchRunBranch(ref)).toBe(false);
+  }
 });

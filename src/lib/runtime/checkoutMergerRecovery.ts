@@ -5,6 +5,7 @@ import { structuredClaimIdentity, type RegistryFile } from "@/lib/agent/registry
 import { conversationAgentRole } from "@/lib/agent/spawnAdmission";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
+import { isMergeBatchRunBranch } from "@/lib/forge/mergeBatchTitle";
 import { processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 import { readHostExit } from "./hostExit";
 import { interruptionObligationId } from "./interruptionObligations";
@@ -51,8 +52,8 @@ export function checkoutBatchState(directory: string, identity: string, branch?:
     const file = path.join(directory, "tmp", "merge-batch.json");
     if (fs.realpathSync(file) !== file) return null;
     const state = readBoundedJson(file, 1024 * 1024);
-    if ((state.version !== 1 && state.version !== 3) || typeof state.branch !== "string"
-      || !/^merge-batch\/[a-f0-9-]{36}$/.test(state.branch) || branch && state.branch !== branch
+    if ((state.version !== 1 && state.version !== 3) || !isMergeBatchRunBranch(state.branch)
+      || branch && state.branch !== branch
       || typeof state.landed !== "boolean") return null;
     const lock = fs.lstatSync(file + ".lock", { throwIfNoEntry: false });
     const finished = state.landed && !state.resolving && Array.isArray(state.rows)

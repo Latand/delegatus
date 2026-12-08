@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { decodeXML } from "entities";
-import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
+import { BATCH_BRANCH_PREFIX, isMergeBatchRunBranch, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
 import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
@@ -526,7 +526,7 @@ export class MergeBatch {
   read(): RunState {
     const state = JSON.parse(readFileSync(this.stateFile, "utf8")) as RunState;
     if (state.version !== 3 || realpathSync(state.repo) !== realpathSync(this.repo)
-      || !/^merge-batch\/[a-f0-9-]{36}$/.test(state.branch)
+      || !isMergeBatchRunBranch(state.branch)
       || git(state.work, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) !== git(this.repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])) {
       throw new Error("Batch state does not belong to this repository");
     }
@@ -644,7 +644,7 @@ export class MergeBatch {
     git(this.repo, ["fetch", "origin", "main"]);
     const base = git(this.repo, ["rev-parse", "origin/main"]);
     const root = mkdtempSync(join(dirname(this.stateFile), "merge-batch-"));
-    const branch = `${MERGE_BATCH_BRANCH_PREFIX}${randomUUID()}`;
+    const branch = `${BATCH_BRANCH_PREFIX}${randomUUID()}`;
     const work = join(root, "checkout");
     git(this.repo, ["worktree", "add", "-b", branch, work, base]);
     // The worktree sweep removes only checkouts with a record of who made them.
