@@ -303,6 +303,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     const ambiguousAt = now;
     registry.recordQuotaObservation({
       ...legacy, observedAt: iso(ambiguousAt), authCheckedAt: iso(ambiguousAt),
+      confirmedSignOut: false,
       provenance: { source: "cache", reason: "quota-probe-failed", staleSince: iso(ambiguousAt) },
     });
     const ambiguousRows = read();

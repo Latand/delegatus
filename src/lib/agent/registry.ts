@@ -5648,7 +5648,7 @@ function normalizeQuotaObservations(value: Partial<RegistryFile["quotaObservatio
   // Older Codex failures could record sign-out without provider proof. Treat
   // those ambiguous negatives as unknown; live and explicit sign-outs survive.
   for (const [id, row] of Object.entries(observations.codex)) {
-    if (row?.authenticated !== false || row.confirmedSignOut !== undefined || !row.provenance) continue;
+    if (row?.authenticated !== false || row.confirmedSignOut === true || !row.provenance) continue;
     const { source, reason } = row.provenance;
     if (reason === "transcript-fallback" || reason === "quota-probe-failed" || reason === "quota-probe-timeout"
       || source === "transcript" && reason?.includes("fallback")) {
@@ -5658,7 +5658,9 @@ function normalizeQuotaObservations(value: Partial<RegistryFile["quotaObservatio
         ? new Date(Math.round(capturedAt * 1_000)).toISOString()
         : row.observedAt;
       if (observations.codex === value.codex) observations.codex = { ...observations.codex };
-      observations.codex[id] = { ...row, authenticated: null, authCheckedAt: null, observedAt };
+      const normalized = { ...row, authenticated: null, authCheckedAt: null, observedAt };
+      delete normalized.confirmedSignOut;
+      observations.codex[id] = normalized;
     }
   }
   return observations;
