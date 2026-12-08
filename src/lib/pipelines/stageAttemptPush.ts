@@ -216,15 +216,16 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const attempts = new Map(run?.attempts.map(item => [item.n, item]));
     const metadataRewrite = attempt.publicationMetadataRewrite;
     if (metadataRewrite) {
-      const prior = attempts.get(metadataRewrite.attempt);
+      const prior = pipeline.runs?.find(candidate => candidate.stageId === metadataRewrite.stageId)
+        ?.attempts.find(item => item.n === metadataRewrite.attempt);
       const priorOutcome = prior?.publicationRepair?.outcome;
-      const rewritePublished = pipeline.publishedCommit;
-      if (metadataRewrite.stageId !== run?.stageId || metadataRewrite.attempt >= attempt.n
+      const rewritePublished = metadataRewrite.publishedSha;
+      if (!prior || metadataRewrite.attempt >= attempt.n
         || attempt.publicationRepairFrom?.stageId !== metadataRewrite.stageId
         || attempt.publicationRepairFrom.attempt !== metadataRewrite.attempt
         || attempt.publicationRepairFrom.round !== metadataRewrite.round
         || priorOutcome?.status !== "rejected" || !/unpublished commit metadata/i.test(priorOutcome.reason)
-        || !rewritePublished || rewritePublished !== metadataRewrite.publishedSha
+        || !rewritePublished
         || (await exec("git", ["merge-base", "--is-ancestor", rewritePublished, start.head], pipeline.worktreeDir)).code !== 0)
         return refuse("the metadata rewrite is not tied to a settled privacy repair and published ancestor");
       anchor = rewritePublished;

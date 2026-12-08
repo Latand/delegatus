@@ -3626,7 +3626,8 @@ async function park(pipeline: Pipeline, detail: string, attempt?: PipelineStageA
   // A transport/observation park can still be followed by proof that the
   // original native turn ran. Terminal reports and terminal attempts retire;
   // provisional holds keep the binding until that handoff is reconciled.
-  if (parkedAttempt && (["passed", "failed", "skipped"].includes(parkedAttempt.state) || parkedAttempt.report))
+  if (parkedAttempt && (["passed", "failed", "skipped"].includes(parkedAttempt.state)
+    || parkedAttempt.report || parkedAttempt.verdict || Boolean(parkedAttempt.completedAt)))
     await retireAttemptGitBinding(pipeline, parkedAttempt.launchId);
   const noteReason = reason ?? (detail.startsWith("rate limited until ") ? { kind: "quota-reset" as const } : undefined);
   if (pipeline.state !== "needs_decision" || pipeline.stateDetail !== detail) await writeEngineParkedTaskNote(pipeline, detail, attempt, noteReason);
@@ -6534,7 +6535,7 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   const round = (pipeline.publicationProducerRepairs ?? 0) + 1;
   if (round > PUBLICATION_PRODUCER_REPAIR_LIMIT) return `publication producer repair exhausted after ${PUBLICATION_PRODUCER_REPAIR_LIMIT} fresh attempts; inspect the refusal before publishing`;
   const metadataRewrite = publicationMetadataRepairDetail(pipeline, attempt) !== null;
-  const metadataPublishedSha = metadataRewrite ? pipeline.publishedCommit : null;
+  const metadataPublishedSha = metadataRewrite ? pipeline.publishedCommit ?? pipeline.lastPassedCommit : null;
   if (metadataRewrite && (!metadataPublishedSha || !/^[0-9a-f]{40}$/i.test(metadataPublishedSha)))
     return "metadata repair requires a verified published ancestor";
   recordSettledPublicationFailure(pipeline, attempt, ports);
@@ -9626,6 +9627,13 @@ async function spawnCorrelatedRunStage(
       await parkProviderTarget(pipeline, attempt, detail, ports,
         error instanceof ProjectAccountRefusedError ? error : undefined);
     } else {
+      if (attempt.launchId) {
+        const launch = ports.spawnReceipt(attempt.launchId);
+        if (launch?.state === "failed" && launch.launchId === attempt.launchId
+          && launch.conversationId === attempt.conversationId && launch.neverBegan === true) {
+          await retireStageGitGuard(attempt.launchId);
+        }
+      }
       if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
         && (error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError)) {
         if (error instanceof AccountAuthenticationRequiredError) attempt.accountId = error.accountId;
@@ -13195,7 +13203,6 @@ async function deferRetiredLaunchRetry(
   now: string,
   ports: PipelinePorts,
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
-  if (receipt.state === "failed") await retireStageGitGuard(receipt.launchId);
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
   const fencedFirstMessage = failure === SEND_LOST_REASON;
   const claimId = `${pipeline.id}:${stage.id}:${receipt.launchId}`;
@@ -13348,6 +13355,9 @@ async function deferRetiredLaunchRetry(
   if (receipt.staged === true && attempt.effectiveRole.access === "read-write") {
     recordProviderRecovery(attempt, "relaunch", startupCondition, `relaunching after ${recoverySummary}`, now);
   }
+  // Delivery checks and retry claim have settled. Retire immediately before
+  // handing the attempt to a replacement, after every path that can reopen it.
+  await retireStageGitGuard(receipt.launchId);
   attempt.launchId = null;
   attempt.conversationId = null;
   attempt.sessionId = null;
@@ -14988,7 +14998,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     // Reconcile retained terminal receipts once per controller process. This
     // covers pre-upgrade owners without adding a full terminal-history walk to
     // every steady-state tick. An interrupted scan is retried on the next tick.
-    if (!terminalStageGitBindingsReconciled) {
+    if (!scoped && !terminalStageGitBindingsReconciled) {
       const reconciliation = terminalStageGitBindingsReconciliation ??= (async () => {
         for (const snapshot of await selectControllerPipelines("stage-git-retirement")) {
           const current = await findControllerPipeline(snapshot.id);

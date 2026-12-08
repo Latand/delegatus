@@ -141,7 +141,7 @@ async function workspacePATCH(
       const isSeat = pipeline && activeOrchestratorSeats().some(seat => seat.conversationId
         && canonicalProject(seat.project) === canonicalProject(pipeline.project)
         && registry.canonicalConversationId(seat.conversationId as `conversation_${string}`) === caller);
-      if (isSeat) skipActor = { ...skipActor, role: "orchestrator" };
+      if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
     const actor = body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"

@@ -153,6 +153,13 @@ stage_binding_refuse() {
   echo "stage Git guard $1 for lane \${2##*/} (hook $hook). For new work, run or retry the stage. If the stage is awaiting a decision, skip-stage accepts an existing head. Do not set LLV_STAGE_GIT_RECEIPT or LLV_STAGE_GIT_WORKTREE by hand." >&2
   exit 1
 }
+stage_written_marker=
+stage_guard_exit() {
+  status=$?
+  if [ "$status" -ne 0 ] && [ -n "$stage_written_marker" ]; then rm -f "$stage_written_marker"; fi
+  return "$status"
+}
+trap stage_guard_exit EXIT
 stage_receipt=\${LLV_STAGE_GIT_RECEIPT:-}
 stage_worktree=\${LLV_STAGE_GIT_WORKTREE:-}
 if [ -z "$stage_receipt" ] || [ -z "$stage_worktree" ]; then
@@ -279,7 +286,9 @@ if [ "$hook" = reference-transaction ] && process=$(invocation); then
         # guard's final ownership check can still abort it after this point.
         if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
       elif [ "\${1:-}" = committed ]; then
-        mkdir -p "$receipt/commits" && : > "$receipt/commits/$new"
+        marker="$receipt/commits/$new"
+        mkdir -p "$receipt/commits" && : > "$marker" || exit 1
+        stage_written_marker="$marker"
       fi
     done || exit 1
     case "\${1:-}" in

@@ -127,11 +127,19 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work', 'pipeline_controller_work_order',
       'pipeline_controller_work_insert', 'pipeline_controller_work_update', 'pipeline_controller_work_delete')
   `).all().map(row => row.name));
-  if (objects.size === 5) return;
   // A candidate MCP reader can precede the new Viewer's schema initialization.
   // Ordinary collection reads do not need this optional controller projection.
   if (!mayRunStateStartupMutation(directory)) return;
-  const installed = objects.has("pipeline_controller_work");
+  db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
+  const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
+  if (objects.size === 5 && version === 2) return;
+  const installed = objects.size === 5 && version === 2;
+  if (version !== 2) {
+    db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
+      DROP TRIGGER IF EXISTS pipeline_controller_work_update;
+      DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
+      DELETE FROM pipeline_controller_work`);
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
@@ -161,4 +169,5 @@ export function installPipelineControllerIndex(db: Database, directory: string):
       SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
       WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
   }
+  db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (2)");
 }

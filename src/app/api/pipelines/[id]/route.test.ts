@@ -270,7 +270,8 @@ test.each([true, false])("skip PATCH attributes the HTTP caller by designated se
       body: JSON.stringify({ action: "skip-stage" }),
     }), { params: Promise.resolve({ id: "pipeline-1" }) });
     expect(response.status).toBe(200);
-    expect(forwardedActor).toEqual({ kind: "agent", conversationId: "conversation_http_actor", role: isSeat ? "orchestrator" : null });
+    expect(forwardedActor).toEqual({ kind: "agent", conversationId: "conversation_http_actor", role: isSeat ? "orchestrator" : null,
+      ...(isSeat ? { designatedSeat: true } : {}) });
   } finally { authenticated.mockRestore(); seats.mockRestore(); }
 });
 
