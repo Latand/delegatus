@@ -6641,8 +6641,9 @@ function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageA
 
 function publicationMetadataRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {
   const refused = settledPublicationRefusal(pipeline);
+  const failure = refused?.failure;
   const outcome = attempt.publicationRepair?.outcome;
-  if (!refused || !commitsRefusedByPrivacy(refused.failure) || outcome?.status !== "rejected"
+  if (!refused || !failure || !commitsRefusedByPrivacy(failure) || outcome?.status !== "rejected"
     || !outcome.reason.includes("reported it cannot:")
     || !/unpublished commit metadata|fresh attempt/i.test(outcome.reason)) return null;
   return refused.error;

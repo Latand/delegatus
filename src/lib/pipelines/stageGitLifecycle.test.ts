@@ -102,7 +102,7 @@ test("controller startup retires a retained failed receipt from an older install
     fs.writeFileSync(ownerFile, f.receipt);
     f.h.ports.originalLaunchOperations = async () => "rejected";
     expect(fs.readFileSync(path.join(f.receipt, "owner"), "utf8")).toBe(ownerFile);
-    const restarted = await import("./engine?stage-git-rollout-retirement") as typeof import("./engine");
+    const restarted = await import(new URL("./engine.ts?stage-git-rollout-retirement", import.meta.url).href) as typeof import("./engine");
     await restarted.tickPipelines([], f.h.ports);
     expect(fs.readFileSync(path.join(f.receipt, "owner"), "utf8")).toBe("/dev/null");
     const before = await f.head();
@@ -153,18 +153,21 @@ test.each(["seat", "operator", "agent"] as const)("skip-stage attributes the res
 
 test("an aborted commit after close leaves no marker from its prepared transaction", async () => {
   const f = await lane();
-  const commonGitDir = await f.git(f.worktree, "rev-parse", "--git-common-dir");
-  const hooks = path.join(path.isAbsolute(commonGitDir) ? commonGitDir : path.resolve(f.worktree, commonGitDir), "hooks");
+  const configuredHooks = await f.git(f.worktree, "config", "--path", "--get", "core.hooksPath");
+  const hooks = path.isAbsolute(configuredHooks) ? configuredHooks : path.resolve(f.worktree, configuredHooks);
   const prepared = path.join(f.root, "transaction-prepared");
   const release = path.join(f.root, "release-transaction");
   let committing: ReturnType<typeof f.agentGit> | undefined;
-  fs.writeFileSync(path.join(hooks, "reference-transaction"), `#!/bin/sh
-if [ "$1" = prepared ] && [ -n "\${LLV_FIXTURE_PREPARED:-}" ] && [ -n "\${LLV_FIXTURE_RELEASE:-}" ]; then
+  const transactionHook = path.join(hooks, "reference-transaction");
+  const installedHook = fs.readFileSync(transactionHook, "utf8");
+  const gate = `if [ "$1" = prepared ] && [ -n "\${LLV_FIXTURE_PREPARED:-}" ] && [ -n "\${LLV_FIXTURE_RELEASE:-}" ]; then
   cat >/dev/null
   : > "$LLV_FIXTURE_PREPARED"
   while [ ! -e "$LLV_FIXTURE_RELEASE" ]; do sleep 0.01; done
-fi
-`, { mode: 0o700 });
+fi`;
+  const ownerCheck = 'stage_owner_check "$@"';
+  expect(installedHook).toContain(ownerCheck);
+  fs.writeFileSync(transactionHook, installedHook.replace(ownerCheck, `${gate}\n${ownerCheck}`), { mode: 0o700 });
   try {
     const first = await f.agentGit(commit);
     expect(first.code, first.stderr).toBe(0);
@@ -185,7 +188,7 @@ fi
     expect(f.markers().some(name => name.startsWith(".pending-"))).toBe(false);
   } finally {
     fs.writeFileSync(release, "continue");
-    if (committing) await committing.catch(() => undefined);
+    if (committing) await Promise.resolve(committing).catch(() => undefined);
     f.cleanup();
   }
 });

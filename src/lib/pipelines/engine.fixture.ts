@@ -355,7 +355,7 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
     }
     return { ...spawned, launchId };
   };
-  const agentGit = (args: string[], env?: NodeJS.ProcessEnv) => realExec("git", args, agentWorktree!, {
+  const agentGit = (args: string[], env?: Partial<NodeJS.ProcessEnv>) => realExec("git", args, agentWorktree!, {
     ...agentEnv, GIT_AUTHOR_DATE: h.ports.now(), GIT_COMMITTER_DATE: h.ports.now(), ...env,
   });
   // Agent Git commands and the controller share one deterministic clock.

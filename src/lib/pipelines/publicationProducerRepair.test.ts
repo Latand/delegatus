@@ -98,14 +98,18 @@ test("retry-stage starts a fresh producer after a privacy repair identifies unpu
     }, lastRecordAt: now });
     f.h.setConversationActive(false);
     await tickPipelines([], f.h.ports);
-    expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome?.status).toBe("rejected");
-    expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome?.reason).toContain("unpublished commit metadata");
+    const outcome = current().runs[0]!.attempts[0]!.publicationRepair?.outcome;
+    expect(outcome?.status).toBe("rejected");
+    if (outcome?.status !== "rejected") throw new Error("expected the privacy repair to be rejected");
+    expect(outcome.reason).toContain("unpublished commit metadata");
     const result = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
     expect(result.error).toBeUndefined();
     expect(current().runs[0]!.attempts).toHaveLength(2);
     expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
+    const publishedSha = current().publishedCommit;
+    if (!publishedSha) throw new Error("expected the refused commit to remain published");
     expect(current().runs[0]!.attempts[1]!.publicationMetadataRewrite).toEqual({
-      stageId: "build", attempt: 1, round: 1, publishedSha: current().publishedCommit,
+      stageId: "build", attempt: 1, round: 1, publishedSha,
     });
     expect(current().cursor!.input).toContain("pre-push: privacy");
     expect(current().lastPassedCommit).toBe(f.accepted);
