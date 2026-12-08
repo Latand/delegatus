@@ -507,6 +507,62 @@ test("an owner turn that ends with an unframed final message answers with it for
   }
 });
 
+test("owner turn narration never becomes the reply: Codex commentary phase and an earlier Claude text block", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-narration-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_owner_narration_fixture";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation");
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_owner_narration_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-narration-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  const narration = "Готую коротку репліку.";
+  const reply = "FreeCAD 1.0 opens STEP assemblies directly.";
+  const codexMessage = (timestamp: string, phase: string, text: string) =>
+    ({ timestamp, type: "response_item", payload: { type: "message", role: "assistant", phase, content: [{ type: "output_text", text }] } });
+  const codexTurn = (messages: object[], last: string) => [
+    { timestamp: startedAt, payload: { type: "task_started", turn_id: "turn-current" } },
+    { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+    ...messages,
+    { timestamp: completedAt, payload: { type: "task_complete", turn_id: "turn-current", last_agent_message: last } },
+  ];
+  const cases = [
+    { name: "codex commentary before the final answer", engine: "codex", answered: true, rows: codexTurn([
+      codexMessage("2026-10-17T12:00:01Z", "commentary", narration), codexMessage(completedAt, "final_answer", reply)], reply) },
+    { name: "codex turn that ends on commentary", engine: "codex", answered: false, rows: codexTurn([
+      codexMessage("2026-10-17T12:00:01Z", "commentary", narration)], narration) },
+    { name: "claude narration block before the reply block of the final message", engine: "claude", answered: true, rows: [
+      { type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } },
+      { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { id: "msg_final", stop_reason: "end_turn", content: [{ type: "text", text: narration }] } },
+      { type: "assistant", timestamp: completedAt, message: { id: "msg_final", stop_reason: "end_turn", content: [{ type: "text", text: reply }] } },
+    ] },
+  ] as const;
+  try {
+    for (const item of cases) {
+      conversation.mockReturnValue({ id, engine: item.engine, generations: [{ id: `generation-${item.engine}`, path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+      fs.writeFileSync(transcript, item.rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      const observed = await observeOwnerTurn(turn, sources);
+      expect(observed, item.name).toMatchObject(item.answered ? { state: "ended", finalText: reply, finalTextTurnBound: true } : { state: "ended", finalText: null });
+      const relayRequest = request();
+      relayRequest.request_id = `owner_narration_${item.engine}_${item.answered}`;
+      relayRequest.answer.max_chars = 4000;
+      const owner = instruction();
+      const result = await runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+        ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+          stop: async () => {}, pollMs: 1 } }).done;
+      expect(JSON.stringify(result.answer ?? null), item.name).not.toContain(narration);
+      if (item.answered) expect(result, item.name).toMatchObject({ status: "done", answer: { action: "reply", text: reply } });
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("only a turn-bound final message without a frame attempt or misplaced control answers by itself", () => {
   const finalText = "FreeCAD 1.0 opens STEP assemblies directly.";
   expect(ownerTurnFinalReply({ finalText, finalTextTurnBound: true })).toBe(finalText);

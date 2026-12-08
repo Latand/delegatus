@@ -32,7 +32,7 @@ import { contextReading, readOrchestratorTranscriptFacts } from "@/lib/orchestra
 import type { SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
-import { tempSweepStatus } from "@/lib/tempSweep";
+import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
 import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
@@ -573,6 +573,7 @@ export interface SeatTickSources {
   memoryPressure?: () => MemoryPressure | null;
   /** The last temp sweep's stray counts, for the machine line. */
   tempSweep?: () => ReturnType<typeof tempSweepStatus>;
+  attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
   /** Whether an orchestrator ever held the project (#2170). Absent: assumed,
@@ -894,6 +895,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     diskPressure: () => readDiskPressure(),
     memoryPressure: () => currentMemoryPressure(),
     tempSweep: () => tempSweepStatus(),
+    attemptTempSweep: () => attemptTempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
       return report && typeof report === "object" ? report as StructuredHostRetirementReport : null;
@@ -1791,13 +1793,16 @@ function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
 }
 
 /** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
-    temp sweep removed from /tmp and /var/tmp. */
-export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | null | undefined): string | null {
-  if (!pressure) return null;
+    temp sweep removed from /tmp and /var/tmp, and the minute scratch worker's results. */
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | undefined,
+  scratch?: ReturnType<typeof attemptTempSweepStatus>): string | null {
+  if (!pressure && !scratch) return null;
   const stray = sweep?.stray;
-  return memoryPressureLine(pressure) + (stray && sweep
-    ? ` Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`
-    : "");
+  const lines: string[] = [];
+  if (pressure) lines.push(memoryPressureLine(pressure));
+  if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
+  if (scratch) lines.push(`Last stage scratch sweep at ${scratch.at}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  return lines.join(" ");
 }
 
 async function diskPressureSignals(sources: SeatTickSources): Promise<SeatTickSignalInput[]> {
@@ -3716,7 +3721,9 @@ async function gatherSeatTickInputWork(
   const memory = memoryPressureOf(sources);
   let sweep: ReturnType<typeof tempSweepStatus> = null;
   try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
-  const machine = seatTickMachineLine(memory, sweep);
+  let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
+  try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
+  const machine = seatTickMachineLine(memory, sweep, scratch);
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,

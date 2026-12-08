@@ -12,7 +12,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AgentRegistry, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
-import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, savePipelines } from "@/lib/pipelines/store";
+import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, PIPELINES_SCHEMA_VERSION, savePipelines } from "@/lib/pipelines/store";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -794,7 +794,7 @@ test("list_pipelines pages through active and archived lanes with one order and 
     state: "draft", srcPath: null, srcConversationId: null, now, spec: "é".repeat(6500) });
   const newer = lane("z-newer", "2026-11-05T12:00:00.000Z");
   const older = lane("older", "2026-11-02T12:00:00.000Z");
-  const archived = lane("a-archived", newer.createdAt, OWN, "Archived lane PR #2800");
+  const archived = lane("a-archived", newer.createdAt, "archived-board", "Archived lane PR #2800");
   const foreign = lane("foreign-archive", AT, FOREIGN, "Foreign archive PR #2800");
   for (const record of [archived, foreign]) {
     record.state = "completed";
@@ -805,8 +805,9 @@ test("list_pipelines pages through active and archived lanes with one order and 
   const archiveAt = Date.parse(AT) + 4 * 24 * 60 * 60 * 1000;
   expect(await archiveSettledPipelines(archiveAt)).toBe(2);
   expect(loadArchivedPipelines().map(row => row.id).sort()).toEqual([archived.id, foreign.id].sort());
+  expect(persistProjectAliases([{ source: archived.project, target: OWN, displayName: "Example Board" }])).toBe(true);
 
-  const filters = { project: OWN, includeClosed: true };
+  const filters = { project: archived.project, includeClosed: true };
   const first = await h.call("list_pipelines", { ...filters, full: false, limit: 2 });
   expect(first).toMatchObject({ ok: true, total: 3, count: 2, remainingCount: 1, hasMore: true,
     cursorReset: false, pipelines: [{ id: newer.id }, { id: archived.id, state: "completed" }] });
@@ -849,6 +850,154 @@ test("list_pipelines pages through active and archived lanes with one order and 
     ok: true, total: 1, count: 1, hasMore: false, nextCursor: null, pipelines: [{ id: older.id }],
   });
 });
+
+function activeBoardLane(repoDir: string, input: {
+  id: string; project: string; offset: number; task?: string; taskIds?: string[];
+}) {
+  const { offset, task = `Lane ${input.id}`, ...fields } = input;
+  const record = buildPipeline({ ...fields, task, repoDir,
+    stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: new Date(Date.parse(AT) + offset * 1000).toISOString() });
+  record.state = "running";
+  return record;
+}
+
+test.each([
+  { view: "another project's open lanes", args: { project: FOREIGN, state: "open" }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project's explicit states", args: { project: FOREIGN, state: ["running", "paused"] }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project without a state filter", args: { project: FOREIGN }, ids: ["lane-completed", "lane-paused", "lane-running"] },
+  { view: "an unscoped read", args: { state: "open" }, ids: ["lane-paused", "lane-running", "lane-own"] },
+])("list_pipelines hot projection covers $view after a scoped read", async ({ args, ids }) => {
+  const h = await harness(); h.indexed();
+  const lane = (id: string, project: string, state: "running" | "paused" | "completed", offset: number) => {
+    const record = activeBoardLane(h.folder, { id, project, offset });
+    record.state = state;
+    if (state === "completed") {
+      record.closedAt = record.createdAt;
+      record.cursor = null;
+    }
+    return record;
+  };
+  savePipelines([
+    lane("lane-own", OWN, "running", 0),
+    lane("lane-completed", FOREIGN, "completed", 3),
+    lane("lane-paused", "foreign-old", "paused", 2),
+    lane("lane-running", FOREIGN, "running", 1),
+  ]);
+  h.mode("agent"); h.seat(null);
+  const source = h.domain.pipelineSelectionSource!()!;
+  const index = boardSelection(source.filename, "pipelines");
+  const ownArgs = { project: OWN, state: "open", full: false };
+  const own = await h.call("list_pipelines", ownArgs);
+  expect(own).toMatchObject({ ok: true, count: 1, total: 1, pipelines: [{ id: "lane-own" }] });
+
+  const { rebuilds, metadataRows } = index.work;
+  expect(rebuilds).toBe(1);
+  expect(await h.call("list_pipelines", ownArgs)).toEqual(own);
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
+
+  const expected = {
+    ok: true, total: ids.length, count: ids.length, hasMore: false, nextCursor: null,
+    pipelines: ids.map(id => ({ id })),
+  };
+  expect(await h.call("list_pipelines", { ...args, full: false })).toMatchObject(expected);
+  if (args.project) {
+    expect(await h.call("list_pipelines", { ...args, project: "foreign-old", full: false })).toMatchObject(expected);
+  }
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
+});
+
+test.each(["bootstrap", "journal replay"] as const)(
+  "list_pipelines keeps project lanes readable when another retained row has malformed taskIds during %s",
+  async phase => {
+    const h = await harness();
+    const own = activeBoardLane(h.folder, { id: "healthy-own", project: OWN, offset: 0 });
+    const foreign = activeBoardLane(h.folder, { id: "foreign-retained", project: FOREIGN, offset: 1, taskIds: ["task_1"] });
+    const healthy = activeBoardLane(h.folder, { id: "foreign-healthy", project: FOREIGN, offset: 2, taskIds: ["task_1"] });
+    const malformed = { ...foreign, taskIds: {} };
+    if (phase === "bootstrap") {
+      fs.writeFileSync(path.join(root, "state", "pipelines.json"), JSON.stringify({
+        schemaVersion: PIPELINES_SCHEMA_VERSION, pipelines: [own, malformed, healthy],
+      }));
+    } else {
+      savePipelines([own, foreign, healthy]);
+    }
+
+    h.mode("agent"); h.seat(null);
+    h.domain.pipelineSelectionSource = productionDomainDependencies.pipelineSelectionSource;
+    const source = h.domain.pipelineSelectionSource!()!;
+    const index = boardSelection(source.filename, "pipelines");
+    const filters = { state: "open", full: false };
+    if (phase === "journal replay") {
+      expect(await h.call("list_pipelines", filters)).toMatchObject({ ok: true, total: 3, count: 3 });
+      expect(index.links("task_1")).toEqual([healthy.id, foreign.id]);
+      const writer = new Database(source.filename);
+      try {
+        // Model a retained upsert, including the row and journal revisions.
+        writer.transaction(() => {
+          const revision = writer.query<{ revision: number }, []>(
+            "SELECT revision FROM state_collections WHERE collection='pipelines'",
+          ).get()!.revision + 1;
+          writer.query("UPDATE state_rows SET value_json=?,row_revision=? WHERE collection='pipelines' AND row_key=?")
+            .run(JSON.stringify(malformed), revision, malformed.id);
+          writer.query("UPDATE state_collections SET revision=? WHERE collection='pipelines'").run(revision);
+          writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES ('pipelines',?,?, 'upsert')")
+            .run(revision, malformed.id);
+        })();
+      } finally { writer.close(); }
+    }
+
+    expect(await h.call("list_pipelines", { ...filters, project: OWN }))
+      .toMatchObject({ ok: true, total: 1, count: 1, hasMore: false, pipelines: [{ id: own.id }] });
+    expect(index.work).toMatchObject({ rebuilds: 1, metadataRows: phase === "bootstrap" ? 3 : 4 });
+    expect(await h.call("list_pipelines", { ...filters, project: FOREIGN }))
+      .toMatchObject({ ok: true, total: 1, count: 1, hasMore: false, pipelines: [{ id: healthy.id }] });
+    expect(index.links("task_1")).toEqual([healthy.id]);
+  },
+);
+
+test("warmed same-project pipeline reads report filtered and unfiltered latency on a multi-project board", async () => {
+  const h = await harness(); h.indexed();
+  const projectLaneCount = 20, foreignLaneCount = 1200, matchingProjectLanes = 10;
+  savePipelines(Array.from({ length: projectLaneCount + foreignLaneCount }, (_, offset) => activeBoardLane(h.folder, {
+    id: `latency-lane-${String(offset).padStart(4, "0")}`, project: offset < projectLaneCount ? OWN : FOREIGN, offset,
+    task: offset >= matchingProjectLanes && offset < projectLaneCount ? `Other title lane ${offset}` : `Common title phrase lane ${offset}`,
+  })));
+  h.mode("agent"); h.seat(null);
+  const index = boardSelection(h.domain.pipelineSelectionSource!()!.filename, "pipelines");
+  const limit = 5, warmups = 8, repetitions = 32;
+  const args = { project: OWN, state: "open", full: false, limit };
+  const shapes = [
+    { args, total: projectLaneCount, ms: [] as number[] },
+    { args: { ...args, query: "Common title phrase" }, total: matchingProjectLanes, ms: [] as number[] },
+  ];
+  const read = async (shape: typeof shapes[number]) => {
+    const start = process.hrtime.bigint();
+    const answer = await h.call("list_pipelines", shape.args);
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    expect(answer).toMatchObject({ ok: true, total: shape.total, count: limit });
+    return ms;
+  };
+  for (let pair = 0; pair < warmups; pair++) {
+    for (const shape of shapes) await read(shape);
+  }
+  const warm = { ...index.work };
+  for (let pair = 0; pair < repetitions; pair++) {
+    for (const shape of pair % 2 === 0 ? shapes : [...shapes].reverse()) shape.ms.push(await read(shape));
+  }
+  const stats = (samples: number[]) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    const median = (sorted[repetitions / 2 - 1]! + sorted[repetitions / 2]!) / 2;
+    return { median: Number(median.toFixed(3)), p90: Number(sorted[Math.ceil(repetitions * 0.9) - 1]!.toFixed(3)) };
+  };
+  console.info("warm pipeline list latency ms", JSON.stringify({
+    projectLaneCount, foreignLaneCount, matchingProjectLanes, limit, warmups, repetitions,
+    unfiltered: stats(shapes[0]!.ms), filtered: stats(shapes[1]!.ms),
+  }));
+  expect(warm.rebuilds).toBe(1);
+  expect(index.work).toEqual({ ...warm, recordReads: warm.recordReads + repetitions * shapes.length * limit });
+}, 30_000);
 
 test("includeClosed project index bootstrap reads only that project's archive metadata", async () => {
   const h = await harness(); h.indexed();

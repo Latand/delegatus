@@ -1151,6 +1151,7 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
         const userAt = Date.parse(String(row.timestamp ?? ""));
         if (!Number.isFinite(userAt) || userAt < sentAt) return { reply: null, error: null, terminal: false };
         if (assistant && assistant.ts < userAt) assistant = null;
+        if (assistant && engine === "codex" && codexCommentaryFinal(reverseRecords, assistant, userAt)) assistant = null;
         if (!assistant) {
           silentUserAt = userAt;
           if (engine === "claude") {
@@ -1170,6 +1171,28 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
     }
     return { reply: null, error: null, terminal: false };
   } finally { await fd.close(); }
+}
+
+/** The text of a Codex assistant message record, with its phase. */
+function codexAssistantMessage(record: Record<string, unknown>): { text: string; phase: unknown } | null {
+  const payload = record.payload as Record<string, unknown> | undefined;
+  if (payload?.type === "agent_message" && typeof payload.message === "string") return { text: payload.message, phase: payload.phase };
+  if (payload?.type !== "message" || payload.role !== "assistant" || !Array.isArray(payload.content)) return null;
+  const text = (payload.content as { text?: unknown }[]).map(part => typeof part?.text === "string" ? part.text : "").join("");
+  return { text, phase: payload.phase };
+}
+
+/** True when a turn's task_complete text is its last assistant message and
+ * that message is commentary: progress narration, never the turn's answer.
+ * reverseRecords runs newest first; only this turn's records are read. */
+function codexCommentaryFinal(reverseRecords: Record<string, unknown>[], final: { text: string; ts: number }, userAt: number): boolean {
+  for (const record of reverseRecords) {
+    const at = Date.parse(String(record.timestamp ?? ""));
+    if (!Number.isFinite(at) || at > final.ts || at < userAt) continue;
+    const message = codexAssistantMessage(record);
+    if (message) return message.phase === "commentary" && message.text.trim() === final.text.trim();
+  }
+  return false;
 }
 
 async function readOwnerTurnTranscriptTerminal(conversationId: string | undefined, expectedConversationId: string,
