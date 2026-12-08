@@ -36,13 +36,10 @@ const routed = (pipeline: Pipeline, owner: AttentionRouteMark["owner"], extra: P
 
 const motion = (key: TaskMotion["key"]): TaskMotion => ({ key, reason: null, since: null, holdStillSet: false, due: false });
 
+/* A lane's stop is never a card's reason (`kanbanModel`): «Needs you» holds forms only. */
 function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCard {
-  const reasons = pipelines.flatMap((pipeline) => {
-    const found = laneNeed(pipeline);
-    return found && !found.cleared ? [found.need] : [];
-  });
   return {
-    needsYou: reasons.length > 0, reasons, members: [], task: { id: "t1" } as BoardTask, motion: motion("stopped"),
+    needsYou: false, reasons: [], members: [], task: { id: "t1" } as BoardTask, motion: motion("stopped"),
     pipelines: pipelines.map((pipeline) => ({ pipeline })),
     ...extra,
   } as unknown as KanbanCard;
@@ -57,11 +54,15 @@ test("a stop routed to the seat is the orchestrator's, in plain words, and offer
   expect(cardAnswers(state)).toBe(false);
 });
 
-test("a stop no seat can take is the operator's, with «Answer»", () => {
-  const state = cardState(card([lane("commit", "needs_decision")]), NOW / 1000)!;
-  expect(state.owner).toBe("you");
-  expect(cardStateText(en, state, clock)).toBe("Needs your answer: the build commit failed");
-  expect(cardAnswers(state)).toBe(true);
+test("a stop no form and no seat takes waits in grey with its reason, and offers no «Answer»", () => {
+  const stopped = lane("commit", "needs_decision");
+  expect(laneNeed(stopped)?.cleared).toBeNull();
+  const state = cardState(card([stopped]), NOW / 1000)!;
+  expect(state.owner).toBe("waiting");
+  expect(state.subject.kind).toBe("lane");
+  expect(cardStateText(en, state, clock)).toBe("Lane on hold: the build commit failed");
+  expect(cardStateText(uk, state, clock)).toBe("Лінія стоїть: коміт «build» не вдався");
+  expect(cardAnswers(state)).toBe(false);
 });
 
 test("a wait the seat escalated to a decision form is the operator's, and names the form", () => {
@@ -153,7 +154,7 @@ test("a lane's owner follows §5.1's table", () => {
   expect(laneState(lane("closed", "closed", { closedAt: iso(1) })).owner).toBe("done");
   const checks = lane("checks", "completed", { cursor: null, merge: { state: "waiting-checks", requestedAt: iso(9), prNumber: 5, updates: [] } as unknown as Pipeline["merge"] });
   expect(laneState(checks).owner).toBe("waiting");
-  expect(laneState(lane("open", "needs_decision")).owner).toBe("you");
+  expect(laneState(lane("open", "needs_decision")).owner).toBe("waiting");
 });
 
 test("a message stuck in delivery is named as what it is, owes no answer, and yields to an ask beside it", () => {
