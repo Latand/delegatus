@@ -9721,9 +9721,13 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: "more than one launch receipt claims this key; the match is ambiguous", ids: {}, ...(legacy ? { ownership: "unknown" as const } : {}) };
   }
   const receipt = receipts[0]!;
-  /* A deputy's launch is parented to its seat (docs/design/ghost-seat.md §4),
-     so the parent that proves this caller's ownership is the seat's. */
-  const callerParent = binding.caller.conversationId !== null ? spawnParentForCaller(binding.caller.conversationId) : null;
+  /* The MCP attestation binds the receipt to the original claim, including
+     calls that carry no launcher for completion notices. Older receipts use
+     the launcher or parent evidence available when they were written. */
+  const dispatchId = receipt.mcpDispatchId;
+  const launcher = legacy ? null : receipt.launcher?.conversationId;
+  const callerParent = dispatchId === undefined && !launcher && binding.caller.conversationId !== null
+    ? spawnParentForCaller(binding.caller.conversationId) : null;
   const ownership = legacy
     ? (callerParent !== null && receipt.parentConversationId === callerParent ? "established" : "unknown")
     : undefined;
@@ -9737,7 +9741,10 @@ async function recoverSpawn(
   if (binding.caller.kind === "unidentified") {
     return refused("caller authority is unavailable; restore the caller's MCP registration before inspecting this original launch. No redispatch is permitted");
   }
-  if (receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent) {
+  const ownerContradicts = (dispatchId !== undefined && dispatchId !== controlRequestId(binding, "/api/spawn"))
+    || (launcher ? launcher !== binding.caller.conversationId
+      : dispatchId === undefined && receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent);
+  if (ownerContradicts) {
     return refused("the durable launch owner contradicts the bound request");
   }
   if (binding.target.identity && path.resolve(receipt.cwd) !== binding.target.identity) {
