@@ -369,6 +369,8 @@ export interface SpawnReceipt {
   launchId: string;
   /** Client-owned idempotency key. Legacy callers leave this null. */
   clientAttemptId: string | null;
+  /** The authenticated MCP control request that reserved this launch. */
+  mcpDispatchId?: string;
   /** Controller provenance for a scheduled Cleaner launch, derived by the
       spawn route from its durable run record and retained for recovery. */
   scheduledCleanerRunId?: string;
@@ -651,6 +653,7 @@ export interface SpawnRequest {
   ownStartingActuation?: boolean;
   launchProfile?: Partial<LaunchProfile>;
   clientAttemptId?: string | null;
+  mcpDispatchId?: string;
   /** Trusted in-process marker; request bodies cannot set receipt provenance. */
   scheduledCleanerRunId?: string | null;
   requestDigest?: string | null;
@@ -9166,6 +9169,7 @@ export class AgentRegistry {
         ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
+        ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,
