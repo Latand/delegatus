@@ -47,6 +47,14 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (guarded && !paidCredits) return { kind: "exhausted", ...guarded };
   const observationFresh = now >= observedAt && now - observedAt <= FRESH_QUOTA_MS;
   const nowSeconds = Math.floor(now / 1_000);
+  /* A retained live provider-wide hold survives a newer partial transcript,
+     even when that transcript cannot confirm authentication. */
+  const reachedAt = Date.parse(observation.limitReachedObservedAt ?? observation.observedAt);
+  const reachedSource = observation.limitReachedSource ?? observation.provenance.source;
+  const reached = observation.engine === "codex" && observation.limitReached === true
+    ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
+    : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
+  if (codex && reached) return { kind: "exhausted", resetsAt: null };
   if (codex && authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
   if (codex && !paidCredits) {
     // A terminal window has its own clock. It can hold while auth is unknown
@@ -87,11 +95,6 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   /* The provider's own word that the limit is reached holds without a window
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
-  const reachedAt = Date.parse(observation.limitReachedObservedAt ?? observation.observedAt);
-  const reachedSource = observation.limitReachedSource ?? observation.provenance.source;
-  const reached = observation.engine === "codex" && observation.limitReached === true
-    ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
-    : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (!observation.limits) return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   if (codex && !codexWindowsAreLive(observation.limits, observedAt, now)) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };

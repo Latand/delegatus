@@ -87,7 +87,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
   const liveAnswer = (authenticated: boolean): CodexQuotaProbe => ({
     account: { account: authenticated ? { type: "chatgpt" } : null, requiresOpenaiAuth: !authenticated },
     rateLimits: {
-      primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: now / 1_000 + 3600 },
+      primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: Math.floor(now / 1_000) + 3600 },
       secondary: null, planType: "pro",
     },
     authenticated, envelope: null, resetCredits: null,
@@ -401,7 +401,7 @@ test.each(cases)("%s registry preserves Codex auth after a %s quota failure", as
     fs.unlinkSync(transcript);
     now += 1_000;
     const weeklyAt = now;
-    const weeklyReset = weeklyAt / 1_000 + 86_400;
+    const weeklyReset = Math.floor(weeklyAt / 1_000) + 86_400;
     const spentWeek = liveAnswer(true);
     spentWeek.rateLimits.secondary = { usedPercent: 100, windowDurationMins: 10_080, resetsAt: weeklyReset };
     spentWeek.rateLimits.credits = { hasCredits: false, balance: "0", unlimited: false };
