@@ -44,8 +44,9 @@ import { isRuntimeHostTransportFailure } from "@/lib/runtime/client";
 import type { RuntimeHostHealth } from "@/lib/runtime/client";
 import type { ViewerDeploymentList, ViewerDeploymentReceipt, ViewerDeploymentRequest, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 
-import { applyCheck, initialCheck, type CheckSlice } from "./checkState";
-import { CheckError, ensureCommit, targetOnCurrentBranch, type CheckInput, type CheckOutcome } from "./git";
+import { failedUpdateId, launchUpdateAgent, productionUpdateAgentPorts, updateAgentView, type UpdateAgentPorts, type UpdateAgentResult } from "./agentFallback";
+import { applyCheck, initialCheck, type CheckSlice, type ManagedComparison, type ManagedServing } from "./checkState";
+import { CheckError, ensureCommit, targetOnCurrentBranch, trackedUpdateHistory, updateRange, type CheckInput, type CheckOutcome } from "./git";
 import { readLauncherRecord, launcherControlFile, type LauncherProcess, type LauncherRecord, type LauncherRole } from "./launcher";
 import {
   DeploymentBusyError,
@@ -54,6 +55,7 @@ import {
   observeDeployment,
   observeMissing,
   managedIdempotencyKey,
+  normalizeLegacyArtifactWait,
   readManagedRecord,
   requestManagedUpdate,
   writeManagedRecord,
@@ -78,6 +80,7 @@ import {
   UNKNOWN_REVISION,
   type Busy,
   type InstallAction,
+  type ManagedUpdateSelection,
   type CheckoutStepName,
   type ProcessStatus,
   type ProcessView,
@@ -134,6 +137,7 @@ export interface ServiceDeps {
   buildEnv(scratchRoot: string): Record<string, string>;
   web: { pid: number; port: number | null; startedAt: string; revision?: string | null };
   green?: Pick<GreenReader, "read"> & Partial<Pick<GreenReader, "readArtifact">>;
+  updateAgent?: UpdateAgentPorts;
   quiet?: QuietPorts;
   /** The synchronous registry reads of an observational reading, from outside
       the request thread (#2594). Display only: a mutation reads `quiet`. */
@@ -221,6 +225,7 @@ export class SelfUpdateService {
   private readonly apply: ApplyController;
   private readonly disabledByAdmin: boolean;
   private recoverReadyApply: boolean;
+  private managedAdmission: { clientKey: string; result: Promise<ActionResult> } | null = null;
   private deploying: Promise<unknown> | null = null;
   private slice: CheckSlice = initialCheck();
   private savedUpdate: UpdateState | null = null;
@@ -979,7 +984,8 @@ export class SelfUpdateService {
       || record.idempotencyKey !== managedIdempotencyKey(pending.target.sha, pending.clientKey))) return;
     const failed = !manualSuccess && !unaccepted && record!.phase !== "succeeded";
     const previousRetries = this.auto.candidateRetries?.target === record?.target ? this.auto.candidateRetries?.count ?? 0 : 0;
-    const canRetry = failed && record?.phase === "failed" && !!record.retryReason && Number.isFinite(Date.parse(record.retryAfter ?? ""))
+    const canRetry = failed && record?.phase === "failed" && !!record.retryReason && record.retryReason !== "artifact-evidence"
+      && Number.isFinite(Date.parse(record.retryAfter ?? ""))
       && this.autoEnabled && previousRetries < 3;
     if (failed && !canRetry) {
       // A terminal failure can follow web promotion or a failed rollback.
@@ -1513,7 +1519,10 @@ export class SelfUpdateService {
         const outcome: CheckOutcome = input
           ? await this.deps.check(input)
           : { ok: false, error: "This install cannot check for updates", code: "cannot-check", installed: null };
-        if (epoch === this.comparisonEpoch) this.slice = applyCheck(this.slice, outcome, new Date(this.deps.now()), this.autoEnabled ? 15 : this.deps.pollMinutes);
+        const managed = decision.mode === "managed" ? await this.selectManagedUpdate(input, outcome) : undefined;
+        if (epoch === this.comparisonEpoch) {
+          this.slice = { ...applyCheck(this.slice, outcome, new Date(this.deps.now()), this.autoEnabled ? 15 : this.deps.pollMinutes), managed };
+        }
       } catch (error) {
         const failed: CheckOutcome = {
           ok: false,
@@ -1521,7 +1530,10 @@ export class SelfUpdateService {
           ...(error instanceof CheckError ? { code: error.code } : {}),
           installed: null,
         };
-        if (epoch === this.comparisonEpoch) this.slice = applyCheck(this.slice, failed, new Date(this.deps.now()), this.autoEnabled ? 15 : this.deps.pollMinutes);
+        if (epoch === this.comparisonEpoch) {
+          const managed = this.decision?.value.mode === "managed" ? this.managedUnavailable(failed.error) : undefined;
+          this.slice = { ...applyCheck(this.slice, failed, new Date(this.deps.now()), this.autoEnabled ? 15 : this.deps.pollMinutes), managed };
+        }
       } finally {
         this.checking = null;
         this.undescribable.clear();
@@ -1547,6 +1559,122 @@ export class SelfUpdateService {
       return { repo: await this.deps.prepareCheckRepo(), remote, branch, installed: revision, fetchInstalled: true };
     }
     return null;
+  }
+
+  private async managedServing(): Promise<ManagedServing | null> {
+    const host = (await this.deps.hostHealth())?.generation?.revision;
+    const viewer = this.deps.web.revision;
+    const pointer = this.deps.releaseTarget()?.revision ?? null;
+    const exact = (revision: string | undefined | null): revision is string => !!revision && /^[a-f0-9]{40}$/.test(revision);
+    return exact(viewer) && exact(host) && (pointer === null || exact(pointer)) ? { viewer, host, pointer } : null;
+  }
+
+  private async managedForward(repo: string, serving: ManagedServing, target: string): Promise<boolean> {
+    for (const revision of new Set([serving.viewer, serving.host, serving.pointer])) {
+      if (!revision || revision === target) continue;
+      const ancestry = await runGit(["merge-base", "--is-ancestor", revision, target], repo);
+      if (ancestry.code === 1) return false;
+      if (ancestry.code !== 0) throw new Error(firstError(ancestry.stderr) || "Could not verify managed update ancestry");
+    }
+    return true;
+  }
+
+  private managedUnavailable(detail: string, nextAt?: string, source?: "github"): ManagedComparison {
+    return { selection: { state: "unavailable", detail, ...(nextAt ? { nextAt } : {}), ...(source ? { source } : {}) }, delta: null, behind: 0 };
+  }
+
+  private async selectManagedUpdate(input: CheckInput | null, outcome: CheckOutcome): Promise<ManagedComparison> {
+    if (!input || !outcome.ok) return this.managedUnavailable(outcome.ok ? "The update repository is unavailable" : outcome.error);
+    const tip = outcome.available;
+    const noTarget = (state: "up-to-date" | "none" | "measuring", detail?: string): ManagedComparison => ({
+      selection: { state, ...(detail ? { detail } : {}) }, delta: null, behind: 0,
+    });
+    if (!tip) return noTarget("up-to-date", "No verified update is newer than the serving revision");
+    if (outcome.relation !== "behind") return noTarget("none", "The serving Viewer is outside the tracked branch history");
+    if (!this.greenReader.readArtifact) return this.managedUnavailable("Artifact evidence cannot be verified");
+
+    try {
+      const serving = await this.managedServing();
+      if (!serving || serving.viewer !== outcome.installed.sha) return this.managedUnavailable("The serving revision identities could not be confirmed");
+      const scanFile = join(this.deps.dir, "managed-history-scan.json");
+      type HistoryScan = { version: 1; serving: string; tip: string; nextOffset: number; newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"]; measuringDetail?: string };
+      let savedScan: HistoryScan | null = null;
+      try {
+        const row = JSON.parse(readFileSync(scanFile, "utf8")) as HistoryScan;
+        if (row.version === 1 && row.serving === serving.viewer && row.tip === tip.sha && Number.isSafeInteger(row.nextOffset) && row.nextOffset > 0) savedScan = row;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return this.managedUnavailable("The saved main history scan is unreadable");
+      }
+      const offset = savedScan?.nextOffset ?? 0;
+      const pageSize = 25;
+      const history = await trackedUpdateHistory(input.repo, serving.viewer, tip.sha, pageSize, offset);
+      let newer: Extract<ManagedUpdateSelection, { state: "ready" }>["newer"] = savedScan?.newer ?? null;
+      let measuring: GreenVerdict | undefined = savedScan?.measuringDetail ? { state: "pending", detail: savedScan.measuringDetail } : undefined;
+      let failed: GreenVerdict | undefined;
+      let reachedServingBoundary = false;
+      for (const revision of history) {
+        if (!await this.managedForward(input.repo, serving, revision)) { reachedServingBoundary = true; break; }
+        const artifact = await this.greenReader.readArtifact(this.deps.remote, revision, input.repo, { required: true });
+        const verdict = artifact.state === "green"
+          ? await this.greenReader.read(this.deps.remote, this.deps.branch, revision, input.repo, undefined, true, "managed-update")
+          : artifact;
+        if (verdict.state === "unknown" || verdict.state === "unavailable") {
+          return this.managedUnavailable(verdict.detail ?? "GitHub verification is unavailable", verdict.nextAt, "github");
+        }
+        if (verdict.state === "green") {
+          const [target, range] = revision === tip.sha ? [tip, { delta: outcome.delta, behind: outcome.behind }] : await Promise.all([
+            this.deps.describe(input.repo, revision), updateRange(input.repo, serving.viewer, revision),
+          ]);
+          if (offset === 0) rmSync(scanFile, { force: true });
+          else writeJsonDurably(scanFile, { version: 1, serving: serving.viewer, tip: tip.sha, nextOffset: offset, newer,
+            ...(measuring?.detail ? { measuringDetail: measuring.detail } : {}) });
+          return { selection: { state: "ready", target, newer }, ...range, serving };
+        }
+        const pending = verdict.state === "pending";
+        if (revision === tip.sha) newer = { revision: tip, state: pending ? "measuring" : "failed" };
+        if (pending) measuring ??= verdict;
+        else failed ??= verdict;
+      }
+      if (!reachedServingBoundary && history.length === pageSize) {
+        writeJsonDurably(scanFile, { version: 1, serving: serving.viewer, tip: tip.sha, nextOffset: offset + history.length,
+          newer, measuringDetail: measuring?.detail ?? savedScan?.measuringDetail });
+        return noTarget("measuring", measuring?.detail ?? savedScan?.measuringDetail ?? "Checking the remaining tracked main revisions");
+      }
+      rmSync(scanFile, { force: true });
+      return measuring ? noTarget("measuring", measuring.detail ?? "Verification is still in progress")
+        : noTarget("none", failed?.detail ?? (failed ? "No newer revision passed verification" : "No newer revision is ahead of the serving components"));
+    } catch (error) {
+      return this.managedUnavailable(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private noVerifiedUpdate(): ActionResult {
+    const selection = this.slice.managed?.selection;
+    return refuse(409, "no-verified-update", selection && selection.state !== "ready" && selection.detail
+      ? selection.detail : "No verified update is available");
+  }
+
+  private async managedSelectionStillCurrent(comparison: ManagedComparison): Promise<boolean> {
+    const current = await this.managedServing().catch(() => null);
+    const selected = comparison.serving;
+    return !!current && !!selected && current.viewer === selected.viewer && current.host === selected.host
+      && current.pointer === selected.pointer && this.slice.managed === comparison && !this.recheckPending && !this.checking;
+  }
+
+  /** Revalidates the verified target at the grant-controlled deployment door. */
+  async updateGrantStillVerified(revision: string): Promise<boolean> {
+    if (!/^[a-f0-9]{40}$/.test(revision)) return false;
+    await this.refreshManaged(true);
+    await this.check();
+    const comparison = this.slice.managed;
+    if (comparison?.selection.state !== "ready" || comparison.selection.target.sha !== revision) return false;
+    await this.refreshManaged(true);
+    return this.managedSelectionStillCurrent(comparison);
+  }
+
+  async updateGrantMayReplayOrAdmit(revision: string, idempotencyKey: string): Promise<boolean> {
+    if (await this.deps.findDeploymentByIdempotencyKey(idempotencyKey)) return true;
+    return this.updateGrantStillVerified(revision);
   }
 
   private schedulePoll(): void {
@@ -1637,6 +1765,16 @@ export class SelfUpdateService {
     if (this.disabledByAdmin) return this.adminRefusal();
     if (this.retaining) return busy("update");
     const decision = await this.decide();
+    if (decision.mode === "managed") {
+      if (this.managedAdmission) {
+        return this.managedAdmission.clientKey === clientKey ? this.managedAdmission.result : busy("update");
+      }
+      const result = this.startManagedUpdate(clientKey).finally(() => {
+        if (this.managedAdmission?.clientKey === clientKey) this.managedAdmission = null;
+      });
+      this.managedAdmission = { clientKey, result };
+      return result;
+    }
     const snapshot = await this.snapshot();
     if (snapshot.busy) return busy(snapshot.busy);
     if (this.apply.current?.state === "ready") return refuse(409, "cannot-update", "Restart the launcher using the install action before another update");
@@ -1655,11 +1793,95 @@ export class SelfUpdateService {
       const started = this.startCheckout(decision.record, available);
       return started.ok ? admission : started;
     }
-    if (decision.mode === "managed") return this.deploy(available, clientKey);
     return refuse(409, "cannot-update", "This install cannot update itself");
   }
 
-  async retry(clientKey: string): Promise<ActionResult> {
+  private async startManagedUpdate(clientKey: string): Promise<ActionResult> {
+    try { managedIdempotencyKey("0".repeat(40), clientKey); }
+    catch { return refuse(400, "cannot-update", "The update request key is invalid"); }
+    await this.refreshManaged(true);
+    const snapshot = await this.snapshot();
+    if (snapshot.busy) return busy(snapshot.busy);
+    if (this.managed?.trigger === "operator" && this.managed.idempotencyKey === managedIdempotencyKey(this.managed.target, clientKey)) {
+      return { ok: true };
+    }
+    const intentFile = join(this.deps.dir, `managed-intent-${clientKey}.json`);
+    let bound: Revision | null = null;
+    try {
+      const saved = JSON.parse(readFileSync(intentFile, "utf8")) as { version?: unknown; clientKey?: unknown; target?: Revision };
+      if (saved.version !== 1 || saved.clientKey !== clientKey || !saved.target || !/^[a-f0-9]{40}$/.test(saved.target.sha)) {
+        return refuse(409, "cannot-update", "The saved update intent is unreadable; check for updates before retrying");
+      }
+      bound = saved.target;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse(409, "cannot-update", "The saved update intent is unreadable; check for updates before retrying");
+    }
+    // A durable binding can be left behind before the host admits anything.
+    // Replay it directly only when the host proves that the key already owns
+    // a receipt; otherwise recheck current eligibility before first admission.
+    if (bound) {
+      const idempotencyKey = managedIdempotencyKey(bound.sha, clientKey);
+      const admitted = await this.deps.findDeploymentByIdempotencyKey(idempotencyKey).catch(() => null);
+      if (admitted) return this.deploy(bound, clientKey);
+    }
+    await this.check();
+    const comparison = this.slice.managed;
+    if (!comparison || comparison.selection.state !== "ready") return this.noVerifiedUpdate();
+    if (bound && comparison.selection.target.sha !== bound.sha) {
+      return refuse(409, "no-verified-update", "The saved update target is no longer the newest verified revision. Check for updates again.");
+    }
+    await this.refreshManaged(true);
+    if (!await this.managedSelectionStillCurrent(comparison)) {
+      return refuse(409, "no-verified-update", "The serving revisions changed. Check for updates again.");
+    }
+    if (this.retaining || managedActive(this.displayedManaged())) return busy("update");
+    writeJsonDurably(intentFile, { version: 1, clientKey, target: comparison.selection.target, createdAt: new Date(this.deps.now()).toISOString() });
+    return this.deploy(comparison.selection.target, clientKey);
+  }
+
+  async startUpdateAgent(updateId: string, lang: "en" | "uk", authorize: () => boolean): Promise<ActionResult | UpdateAgentResult> {
+    if (this.disabledByAdmin) return this.adminRefusal();
+    const stale = () => refuse(409, "stale-update", "The failed update changed or another update is running. Refresh the Update panel.");
+    await this.refreshManaged(true);
+    const snapshot = await this.snapshot();
+    if (failedUpdateId(snapshot) !== updateId || this.managedAdmission) return stale();
+    const ports = this.deps.updateAgent ?? productionUpdateAgentPorts;
+    if (snapshot.updateAgent?.conversationId) return { ok: true, state: "live", conversationId: snapshot.updateAgent.conversationId };
+
+    let target: string;
+    let grantTarget: string | null = null;
+    let comparison: ManagedComparison | undefined;
+    if (snapshot.mode === "managed") {
+      await this.check();
+      comparison = this.slice.managed;
+      const verified = comparison?.selection.state === "ready" ? comparison.selection.target.sha : null;
+      target = verified ?? snapshot.update.target ?? "";
+      if (!/^[a-f0-9]{40}$/.test(target)) return stale();
+      if (verified) grantTarget = verified;
+      else comparison = undefined;
+    } else {
+      const decision = await this.decide();
+      if (!decision.record?.checkout || !snapshot.update.target || !/^[a-f0-9]{40}$/.test(snapshot.update.target)) return stale();
+      target = snapshot.update.target;
+      grantTarget = target;
+      const green = await this.installRevisionGreen(decision.record, target, "exact-deploy");
+      if (green.state !== "green") return revisionRefusal(green);
+    }
+
+    const fresh = await this.snapshot();
+    if (failedUpdateId(fresh) !== updateId) return stale();
+    const result = await launchUpdateAgent(this.deps.dir, updateId, target, fresh, lang, ports, async () => {
+      await this.refreshManaged(true);
+      const current = await this.snapshot();
+      const eligible = !comparison || await this.managedSelectionStillCurrent(comparison);
+      return eligible && authorize() && failedUpdateId(current) === updateId && !this.managedAdmission
+        && !managedActive(this.displayedManaged());
+    }, grantTarget);
+    if (result.ok) this.changes.emit();
+    return result;
+  }
+
+  async retry(): Promise<ActionResult> {
     if (this.disabledByAdmin) return this.adminRefusal();
     const decision = await this.decide();
     if ((decision.mode === "checkout" || decision.mode === "package") && decision.record) {
@@ -1677,30 +1899,7 @@ export class SelfUpdateService {
       void attempt.then(() => this.applyBuilt()).catch(error => this.failApply(error)).finally(() => this.afterUpdate());
       return admission;
     }
-    if (decision.mode === "managed") {
-      await this.refreshManaged(true);
-      const record = this.displayedManaged();
-      if (!record || managedActive(record) || record.phase === "succeeded") return refuse(409, "not-failed", "Only a failed deployment can be retried");
-      // Prove forward ancestry immediately before admission. Unknown ancestry
-      // (including an unfetched object) cannot authorize an older deployment.
-      const serving = this.deps.web.revision;
-      if (!serving) return refuse(409, "deployment-refused", "The serving Viewer revision is unknown; run a check first");
-      const pointer = this.deps.releaseTarget()?.revision ?? null;
-      const host = await this.deps.hostHealth();
-      if (!host?.generation?.revision) return refuse(409, "deployment-refused", "The serving runtime host revision is unknown; run a check first");
-      const repo = await this.deps.prepareCheckRepo();
-      for (const revision of new Set([serving, host?.generation?.revision, pointer].filter((value): value is string => Boolean(value)))) {
-        const ancestry = await runGit(["merge-base", "--is-ancestor", revision, record.target], repo);
-        if (ancestry.code !== 0) return refuse(409, "deployment-refused", "The failed target is older than or unrelated to a serving component; run a check first");
-      }
-      await this.refreshManaged(true);
-      const currentHost = await this.deps.hostHealth();
-      if (JSON.stringify(record) !== JSON.stringify(this.displayedManaged()) || serving !== this.deps.web.revision
-        || host.generation.revision !== currentHost?.generation?.revision
-        || pointer !== (this.deps.releaseTarget()?.revision ?? null)) return busy("update");
-      const described = this.described.get(record.target);
-      return this.deploy(described ?? { version: record.targetVersion ?? "", sha: record.target, short: record.targetShort, date: "" }, clientKey);
-    }
+    if (decision.mode === "managed") return refuse(409, "use-update", "Use Update to install the newest verified version");
     return refuse(409, "cannot-update", "This install cannot update itself");
   }
 
@@ -2373,11 +2572,16 @@ export class SelfUpdateService {
           const status = await this.deps.readDeployment(id);
           if (status && (!this.observedManaged || Date.parse(status.createdAt) >= Date.parse(this.observedManaged.requestedAt))) {
             const before = this.displayedManaged();
-            this.observedManaged = observeDeployment({
+            const base: ManagedRecord = {
               deploymentId: id, idempotencyKey: status.idempotencyKey, target: status.revision,
               targetShort: shortSha(status.revision), targetVersion: null, requestedAt: status.createdAt,
-              observed: {}, lastStep: null, finishedAt: null, phase: null, error: null, servingProgress: null,
-            }, status);
+              observed: {}, lastStep: null, finishedAt: null, phase: status.phase, error: status.error, servingProgress: status.servingProgress ?? null,
+            };
+            const legacy = normalizeLegacyArtifactWait(Object.assign(base, {
+              artifactWait: (status as unknown as { artifactWait?: { detail?: unknown; since?: unknown } }).artifactWait,
+            }));
+            this.observedManaged = legacy.phase === "failed" && (status.phase as string) === "waiting-for-artifact"
+              ? legacy : observeDeployment(base, status);
             const after = this.displayedManaged();
             if (after?.deploymentId !== before?.deploymentId || after?.phase !== before?.phase) {
               this.changes.emit();
@@ -2460,6 +2664,7 @@ export class SelfUpdateService {
     const serves = (revision: Revision | null) => !!revision && (revision.sha === target || (!!revision.short && revision.short === shortSha(target)));
     if (!serves(snapshot.serving.web) || !serves(snapshot.serving.runtimeHost)) return;
     this.slice = { installed: available, available: null,
+      ...(this.slice.managed ? { managed: { selection: { state: "up-to-date" }, delta: null, behind: 0 } } : {}),
       check: { ...check, state: "up-to-date", relation: "equal", ahead: 0, behind: 0, delta: null } };
     this.saveNow();
   }
@@ -2500,13 +2705,23 @@ export class SelfUpdateService {
       snapshot.available = this.slice.available;
       snapshot.check = this.slice.check;
     }
-    if (snapshot.mode === "managed") this.finishManagedAuto(snapshot);
+    if (snapshot.mode === "managed") {
+      this.finishManagedAuto(snapshot);
+      const managed = this.slice.managed;
+      if (managed) snapshot.managedUpdate = { ...managed.selection, delta: managed.delta, behind: managed.behind };
+    }
     // Ordinary reads use the controller state after awaited deployment
     // refreshes. Receipt snapshots pass replayAuto to preserve their original
     // immutable response across later changes.
     const auto = replayAuto ?? this.auto;
     snapshot.auto = await this.autoView(decision, snapshot, auto);
     snapshot.selfUpdateDisabled = this.disabledByAdmin;
+    if (!this.disabledByAdmin) {
+      try {
+        const view = updateAgentView(this.deps.dir, snapshot, this.deps.updateAgent ?? productionUpdateAgentPorts);
+        if (view) snapshot.updateAgent = view;
+      } catch { /* Launch admission reports unreadable saved custody. */ }
+    }
     snapshot.history = readHistory(this.historyFile);
     snapshot.meta.pollMinutes = snapshot.auto.enabled ? 15 : this.deps.pollMinutes;
     return snapshot;
@@ -2619,6 +2834,8 @@ export class SelfUpdateService {
     const update = applyState ? { ...runner.state,
       state: applyState.state === "switching" ? "running" as const : applyState.state === "failed" ? "failed" as const : applyState.state === "done" ? "done" as const : runner.state.state,
       rolledBack: applyState.rolledBack,
+      attemptId: applyState.requestId,
+      deploymentId: applyState.deploymentId ?? runner.state.deploymentId,
       steps: [...runner.state.steps, { name: "switch" as const, state: applyState.state === "done" ? "done" as const : applyState.state === "failed" ? "failed" as const : applyState.state === "switching" ? "running" as const : "pending" as const,
         startedAt: applyState.startedAt, durationMs: null, exitCode: null, tail: [], failure: applyState.detail ? { kind: "error" as const, text: applyState.detail } : null }],
     } : runner.state;

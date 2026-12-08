@@ -28,7 +28,7 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 function harness() {
   process.env.LLV_STATE_DIR = path.join(root, `case-${++ordinal}`);
   const seat = { conversationId: "conversation_seat", seatEpoch: 7, designatedAt: new Date(CUT - 60_000).toISOString() };
-  const observation: SeatQuotaObservation = { accountId: "account-a", path: "seat.jsonl",
+  const observation: SeatQuotaObservation = { engine: "claude", accountId: "account-a", path: "seat.jsonl",
     evidence: { turn: "terminal", message: null, promptHistoryComplete: true, requestedCutOpen: true,
       terminalProviderMessage: { ts: CUT, text: "You've hit your session limit", errorClass: "rate_limit", usageLimit: { resetsAt: RESET / 1000 } } },
     request: { operationId: "original-operation", clientMessageId: "original-submission", createdAt: new Date(CUT - 1000).toISOString() },

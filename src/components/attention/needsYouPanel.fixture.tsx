@@ -25,6 +25,20 @@
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
  *   &stopped=long         the parked lanes have stood for days, so a row's
  *                         stopped age reads in days
+ *   &alarm=               a blocked seat recovery on the delegatus seat and on Legatus's:
+ *                         `unfinished` (the previous session did not end), `failed`
+ *                         (no new session could start) or `recovered` (it answers
+ *                         again, messages still lack a confirmation). Every
+ *                         non-GET request the page makes is recorded in
+ *                         `window.__fixtureWrites`, so a click's effect is read.
+ *   &alarmSeat=           with `alarm=`: `project` or `legatus` keeps the alarm on
+ *                         that one seat (default: both)
+ *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
+ *                         (default 2 waiting, 3 unconfirmed). The review answers
+ *                         at most three of them, the rest as no longer kept.
+ *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
+ *                         are still kept and only beyond the list's bound
+ *                         (default 0: all of them are no longer kept)
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -561,6 +575,8 @@ function legatusRead() {
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
   /* A workspace member reads no seat and no machine count (`owner: false`). */
+  /* The owner's read carries Legatus's own recovery alarm, as `/api/legatus` does. */
+  const recoveryAlarm = legatusSeat && LEGATUS_STATE !== "member" ? recoveryAlarmFor(LEGATUS_KEY, idOf(legatusSeat), LEGATUS_ROTATED ? 2 : 1) : null;
   return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
     ...(LEGATUS_STATE === "incident" ? { incident: {
       since: iso(34 * MIN),
@@ -568,7 +584,7 @@ function legatusRead() {
       doing: say("відклав два нові лейни на цьому сервері й чекає вашої відповіді про відкат.", "holds two new lanes on that server and waits for your answer about the rollback."),
       form: { reviewId: "pr_legatus_1", title: say("Відкотити реліз на 1.41.3?", "Roll the release back to 1.41.3?") },
     } } : {}),
-    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
@@ -744,9 +760,50 @@ let board = {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const serverFetch = window.fetch.bind(window);
+const ALARM = params.get("alarm");
+const ALARM_SEAT = params.get("alarmSeat");
+const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
+const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const fixtureWrites: Array<{ method: string; path: string }> = [];
+(window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
+/* The standing recovery alarm the seat read carries, as the server builds it. */
+function recoveryAlarmFor(project: string, conversationId: string, seatEpoch: number) {
+  if (!ALARM) return null;
+  const legatus = project === LEGATUS_KEY;
+  if (ALARM_SEAT && ALARM_SEAT !== (legatus ? "legatus" : "project")) return null;
+  if (!legatus && project !== D) return null;
+  return {
+    kind: ALARM === "recovered" ? "unconfirmed-messages" : ALARM === "failed" ? "replacement-failed" : "unfinished-session",
+    role: legatus ? "legatus" : "orchestrator", projectName: legatus ? "" : NAMES[project] ?? project, conversationId, seatEpoch,
+    since: iso(37 * MIN), lastUnresponsiveAt: ALARM === "recovered" ? iso(12 * MIN) : null, recovered: ALARM === "recovered",
+    unconfirmed: ALARM === "recovered" ? ALARM_COUNT ?? 3 : null, waiting: ALARM === "recovered" ? null : ALARM_COUNT ?? 2,
+    nextAttemptAt: ALARM === "failed" ? new Date((now + 4 * MIN) * 1_000).toISOString() : null,
+  };
+}
+/* The review behind `recovered`: the messages its count is kept from, with
+   fixed operation ids, so a frame can show the very rows the count names. */
+const UNCONFIRMED_SAMPLES = [
+  { ago: 31 * MIN, sender: { kind: "operator" }, settled: true, images: 0, uk: "Перевір, чи нічний деплой пройшов без відкату.", en: "Check that the night deploy went through without a rollback." },
+  { ago: 24 * MIN, sender: { kind: "agent", role: "reviewer", project: "delegatus" }, settled: true, images: 1, uk: "Рев’ю PR готове: дві правки в тестах, знімок екрана додано.", en: "The PR review is ready: two test fixes, a screenshot attached." },
+  { ago: 15 * MIN, sender: { kind: "operator" }, settled: false, images: 0, uk: "Постав shop-web на паузу до ранку.", en: "Pause shop-web until the morning." },
+];
+function unconfirmedFor(project: string) {
+  const path = seats[project];
+  const alarm = path ? recoveryAlarmFor(project, idOf(path), LEGATUS_ROTATED && project === LEGATUS_KEY ? 2 : 1) : null;
+  if (!alarm || alarm.kind !== "unconfirmed-messages") return null;
+  const total = alarm.unconfirmed ?? 0;
+  const tag = project === LEGATUS_KEY ? "legatus" : NAMES[project] ?? "seat";
+  const rows = UNCONFIRMED_SAMPLES.slice(0, Math.min(total, UNCONFIRMED_SAMPLES.length)).map((sample, index) => ({
+    operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
+    text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
+  }));
+  const notListed = Math.min(ALARM_BEYOND, total - rows.length);
+  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
+}
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
     return json({
@@ -798,8 +855,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({
       seat: { project, seatEpoch: rotated ? 2 : 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), activatedAt: iso(86_000), predecessorConversationId: rotated ? LEGATUS_BEFORE : null, intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
       pending: null, exists: true,
+      recoveryAlarm: recoveryAlarmFor(project, idOf(path), rotated ? 2 : 1),
       ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
+  }
+  if (url.pathname === "/api/orchestrator/seat/unconfirmed" && method === "GET") {
+    if (LEGATUS_STATE === "member") return json({ error: "only the owner reviews a seat's messages" }, 403);
+    const review = unconfirmedFor(url.searchParams.get("project") ?? D);
+    return review ? json(review) : json({ error: "no unconfirmed messages are recorded for this seat" }, 404);
   }
   /* Legatus's own seat as the status read answers it: what its settings name. */
   if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {

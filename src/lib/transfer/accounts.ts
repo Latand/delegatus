@@ -436,6 +436,7 @@ export function transferLimitsReader(liveDeps: import("@/lib/accounts/liveLimits
     const result = await refreshAccountLimits(engine, accountId, { ...liveDeps, phase: "transfer-verify" });
     if (result.kind !== "refreshed") return { ok: false, detail: result.kind === "unknown_account" ? "unknown account" : result.detail };
     const { probed } = result;
+    if (probed.authenticated === null) return { ok: false, detail: "quota-auth-indeterminate" };
     const limits = probed.limits;
     return { ok: true, evidence: {
       authenticated: probed.authenticated,

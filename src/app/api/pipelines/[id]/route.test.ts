@@ -8,6 +8,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 
 const pipeline = {
   id: "pipeline-1",
+  project: "project-a",
   task: "read one pipeline",
   spec: "Return the full durable record.",
   stages: [{ id: "build", kind: "run", prompt: "Build the route", next: null, effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
@@ -254,6 +255,24 @@ test("skip PATCH preserves the authenticated agent despite a submitted operator 
     expect(response.status).toBe(200);
     expect(forwardedActor).toEqual({ kind: "agent", conversationId: "conversation_skip_agent", role: null });
   } finally { authenticated.mockRestore(); }
+});
+
+test.each([true, false])("skip PATCH attributes the HTTP caller by designated seat identity (seat=%s)", async isSeat => {
+  const seatModule = await import("@/lib/orchestrator/seats");
+  const seats = spyOn(seatModule, "activeOrchestratorSeats").mockReturnValue(isSeat
+    ? [{ project: "project-a", conversationId: "conversation_http_actor", state: "active" } as never]
+    : []);
+  const authenticated = spyOn(agentRegistry(), "conversationIdForSpawnCapabilityDigest").mockReturnValue("conversation_http_actor");
+  forwardedActor = undefined;
+  try {
+    const response = await PATCH(new NextRequest("http://127.0.0.1/api/pipelines/pipeline-1", {
+      method: "PATCH", headers: { host: "127.0.0.1", "x-llv-spawn-capability": "B".repeat(43) },
+      body: JSON.stringify({ action: "skip-stage" }),
+    }), { params: Promise.resolve({ id: "pipeline-1" }) });
+    expect(response.status).toBe(200);
+    expect(forwardedActor).toEqual({ kind: "agent", conversationId: "conversation_http_actor", role: isSeat ? "orchestrator" : null,
+      ...(isSeat ? { designatedSeat: true } : {}) });
+  } finally { authenticated.mockRestore(); seats.mockRestore(); }
 });
 
 test("pipeline PATCH forwards repository-admission fields from final revalidation", async () => {
