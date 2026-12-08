@@ -73,3 +73,24 @@ test.each([
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("the alarm row keeps every field a writer stores and refuses a malformed one", async () => {
+  const { normalizeSeatHostRecoveryAlarm } = await import("./seatHostRecovery");
+  const row = { conversationId: "conversation_fixture", seatEpoch: 3, reason: "unverified-delivery" as const, card: "open" as const,
+    since: "2026-12-05T10:05:00.000Z", lostAt: "2026-12-05T10:00:00.000Z", lastLostAt: "2026-12-05T10:02:00.000Z", recoveredAt: "2026-12-05T10:05:00.000Z" };
+  expect(normalizeSeatHostRecoveryAlarm(JSON.parse(JSON.stringify(row)))).toEqual(row);
+  expect(normalizeSeatHostRecoveryAlarm({ ...row, lostAt: "yesterday", recoveredAt: 5 })).toEqual({ conversationId: row.conversationId, seatEpoch: 3,
+    reason: row.reason, card: "open", since: row.since, lastLostAt: row.lastLostAt });
+  for (const broken of [null, "x", { ...row, reason: "other" }, { ...row, since: "x" }, { ...row, seatEpoch: 1.5 }, { ...row, conversationId: 7 }])
+    expect(normalizeSeatHostRecoveryAlarm(broken)).toBeUndefined();
+});
+
+test("a failed revival's card names the role, project and first-loss time, and keeps the legacy words without that context", () => {
+  const record: SeatHostRecovery = { id: "seat-host-recovery-fixture", conversationId: "conversation_fixture", seatEpoch: 3, at: "2026-12-05T10:05:00.000Z",
+    state: "unrevived", detail: "structured recovery could not take ownership of the seat", told: false };
+  const withContext = seatHostRecoveryCard(record, "uk", { project: "atlas", projectName: "Atlas", lostAt: "2026-12-05T10:00:00.000Z" });
+  expect(withContext.state).toBe("open");
+  expect(withContext.detail.split("\n")[0]).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з /);
+  expect(withContext.detail).toContain("Новий сеанс не вдалося запустити.");
+  expect(seatHostRecoveryCard(record, "uk").detail.split("\n")[0]).toBe("Відновлення оркестратора");
+});

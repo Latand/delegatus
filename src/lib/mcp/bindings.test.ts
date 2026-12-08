@@ -2632,6 +2632,27 @@ test("a refused pipeline close exposes its host report through MCP, not only pro
   expect(pauseActor).toEqual({ kind: "agent", role: "orchestrator", conversationId: "conversation_orchestrator" });
 });
 
+test("skip-stage keeps orchestrator role separate from verified seat designation", async () => {
+  const actors: unknown[] = [];
+  for (const caller of [
+    { kind: "manager" as const, conversationId: "conversation_designated_seat", role: "orchestrator" },
+    { kind: "agent" as const, conversationId: "conversation_ordinary_agent", role: "orchestrator" },
+  ]) {
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      patchPipeline: async (_id: string, _request: unknown, _ports: unknown, actor: unknown) => {
+        actors.push(actor);
+        return { pipeline: { id: "pipeline_1", state: "running" } };
+      },
+      callerAttribution: () => caller,
+    } as never);
+    await bindings.pipeline_action({ clientRequestId: `skip-${caller.kind}`, pipelineId: "pipeline_1", action: "skip-stage" });
+  }
+  expect(actors).toEqual([
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_designated_seat", designatedSeat: true },
+    { kind: "agent", role: "orchestrator", conversationId: "conversation_ordinary_agent" },
+  ]);
+});
+
 test("a graph edit through MCP carries the calling conversation and answers with its journal entry (graph slice 1)", async () => {
   const actors: Array<[string | undefined, unknown]> = [];
   const dismissals: unknown[] = [];

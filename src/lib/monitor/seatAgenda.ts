@@ -2,7 +2,7 @@ import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./sea
 import { issueReportOptionDigest, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
 import { PrototypeError } from "@/lib/prototypeReview/input";
-import { redactMonitorText } from "./redact";
+import { legatusFormPreview } from "@/lib/prototypeReview/legatusFormPreview";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -57,30 +57,12 @@ function readableAgenda() {
   return db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get() ? db : null;
 }
 
-/** Render submitted text as JSON strings on one physical line. Clip after
- * redaction and count escaped units so quotes cannot inflate the wake. */
 function formPreview(entry: SeatAgendaEntry, recipient: string): string {
   let target;
   try { target = legatusFormTarget(recipient, entry.ref, entry.task_id); }
   catch (error) { if (error instanceof PrototypeError) return ""; throw error; }
   if (target.project !== canonicalProject(entry.source_project) || target.round.decision) return "";
-  const submitted = target.round.questions!;
-  let shortened = submitted.length > 7;
-  const quote = (value: string, limit: number) => {
-    const clean = redactMonitorText(value).replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
-    let result = "";
-    for (const char of clean) {
-      // Escape markup delimiters too: Delegatus also recognizes bracketed
-      // references and HTML comments outside the form.
-      const escaped = "<>[]`".includes(char) ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : JSON.stringify(char).slice(1, -1);
-      if (result.length + escaped.length > limit) { shortened = true; result += "…"; break; }
-      result += escaped;
-    }
-    return `"${result}"`;
-  };
-  const questions = submitted.slice(0, 7).map(q =>
-    `question ${quote(q.text, 80)}, recommended ${quote(q.options.find(option => option.recommended)?.label ?? "", 48)}`);
-  return `Form content${shortened ? " (shortened; read_prototype_review has the full form)" : ""}: ${questions.join(" | ")}`;
+  return legatusFormPreview(target.round.questions!);
 }
 
 export function pendingSeatAgenda(project: string, limit: number, excluded: readonly string[] = [], holdUrgent = false): SeatAgendaEntry[] {

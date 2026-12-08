@@ -1,8 +1,23 @@
-import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSettings, writeSeatTickState, readSeatTickState, emptySeatTickState, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, CONVERSATION, NOW, MINUTE, harness, OVERDUE, RECENT, outstandingWake, OPEN_LANE, childFixture, childRig, ago, successorSeat, frozen, hostedSeat } from "./seatTickController.fixture";
+import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSettings, writeSeatTickState, readSeatTickState, emptySeatTickState, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, CONVERSATION, NOW, MINUTE, harness, OVERDUE, RECENT, outstandingWake, OPEN_LANE, childFixture, childRig, ago, successorSeat, frozen, hostedSeat, RuntimeJournal, journalClient } from "./seatTickController.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
-import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { cancelSeatQuotaOnControl } from "./seatQuotaRecovery";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorRevocations, orchestratorSeatFor } from "@/lib/orchestrator/seats";
+import { executeOrchestratorRotation, productionSeatCommandDependencies, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
+import { reconcileSeatChannel, seatChannelRecord, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
+import { createManagedClaudeAccount } from "@/lib/accounts/claude";
+import { createManagedCodexAccount } from "@/lib/accounts/codex";
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
+import type { DurableQuotaObservation, ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, readSeatQuotaObligation, recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
+import { writeSeatTickSettings } from "./seatTickSettings";
+import { defaultSeatTickSources } from "./seatTickSources";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { translate } from "@/lib/i18n/core";
+import { seatRecoveryAlarmCopy } from "@/lib/orchestrator/seatRecoveryAlarm";
+import { seatRecoveryAlarmView } from "./seatRecoveryAlarmRead";
+import { statePath } from "@/lib/configDir";
+import { loadTasks } from "@/lib/tasks/store";
+import { selfFile } from "@/lib/links/self";
 import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeResponse } from "./seatWakeResponse";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -260,6 +275,244 @@ test("successful recovery starts a distinct later episode even with the same clo
     expect(fixture.row().hostRecovery).toMatchObject({ state: "pending", incoming: { phase: "cleanup" } });
   } finally { journal.close(); fixture.registry.close(); setSystemTime(); }
 }, 30_000);
+
+test("an orphan reap admits a host-only retry without replaying uncertain deliveries", async () => {
+  setSystemTime(new Date(NOW));
+  const fixture = childFixture("orphan-reap-delivery-hold");
+  const { journal, client, sessionId } = hostedSeat(fixture);
+  const key = { engine: "claude" as const, sessionId };
+  const { conversationId, path: seatPath } = fixture.seat;
+  const entry = fixture.registry.hostEntry(key)!;
+  const native = { pid: 2_000_000_001, startIdentity: "reaped-seat-host", bootEpoch: "fixture-boot" };
+  let cleanupConfirmed = false;
+  let hostStarted = false;
+  let revivalCalls = 0;
+  const tick = async (now: number) => {
+    setSystemTime(new Date(now));
+    const rig = childRig(fixture, { now, seatActivity: { conversationId, verified: true,
+      host: { state: hostStarted ? "alive" : "gone", kind: "structured", pid: hostStarted ? 4100 : null },
+      turnState: "idle", reason: hostStarted ? "host_alive_turn_idle" : "host_gone_turn_settled",
+      previousHostExit: { process: native, stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL",
+        at: new Date(NOW).toISOString() }, exit: { at: new Date(NOW).toISOString(), code: null, signal: "SIGKILL" } } } });
+    rig.deps.sources!.reviveSeatHost = async request => {
+      expect(request).toMatchObject({ conversationId, path: seatPath! });
+      request.admissionGuard?.();
+      revivalCalls++;
+      if (!cleanupConfirmed) throw new Error("structured resume host claim is unavailable");
+      fixture.registry.upsert({ ...entry, status: "idle", structuredHost: { ...entry.structuredHost!,
+        process: { pid: 4100, startIdentity: "successor-seat-host", bootEpoch: "fixture-boot" } } });
+      hostStarted = true;
+      return { conversationId: conversationId as never, path: seatPath!, target: null, spawned: true };
+    };
+    rig.deps.seatRecovery = { client, rotate: async () => { throw new Error("rotation must stay fenced"); },
+      cleanup: async () => { throw new Error("delivery recovery must not stop another host"); } };
+    const result = await runSeatTickCheck(fixture.project, rig.deps);
+    expect(rig.sent).toEqual([]);
+    return result;
+  };
+  try {
+    fixture.registry.upsert({ ...entry, status: "dead", structuredHost: null, claimOwner: null });
+    fixture.registry.reconcileConversations([{ engine: "claude", path: seatPath!, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: fixture.cwd }), turn: { state: "idle", source: "assistant", terminalAt: null },
+      observedAt: new Date(NOW).toISOString() }]);
+    fixture.seed({ lastWakeAt: new Date(NOW + 19 * MINUTE).toISOString() });
+    const inputs = (["unverified", "unverified", ...Array<"lost">(9).fill("lost")] as const).map((outcome, index) => {
+      const input = fixture.registry.holdDelivery(conversationId as never, "fixture input", `orphan-input-${index}`);
+      fixture.registry.recordDeliveryOutcome(input.id, "failed", "fixture failed delivery", outcome);
+      return input.id;
+    });
+    inputs.push(fixture.registry.holdDelivery(conversationId as never, "pending fixture input", "orphan-input-pending").id);
+    const before = inputs.map(id => fixture.registry.heldDeliveryById(id));
+    expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
+    expect((await tick(NOW + 20 * MINUTE))?.detail).toContain("orphan reap lacks verified retirement evidence");
+    expect(fixture.row().hostRecovery?.incoming?.dispatchPhase).toBeUndefined();
+    expect(revivalCalls).toBe(0);
+
+    fixture.registry.upsert({ ...entry, status: "dead", claimOwner: null, structuredHost: { ...entry.structuredHost!,
+      process: null, signalDomain: { policyVersion: 1, native, retired: true,
+        init: { ...native, pid: native.pid + 1 }, bubblewrap: { ...native, pid: native.pid + 2 }, monitor: { ...native, pid: native.pid + 3 },
+        pidNamespace: "pid:[10]", userNamespace: "user:[10]", scope: "/fixture.scope", directory: fixture.dir } } });
+    expect((await tick(NOW + 21 * MINUTE))?.detail).toContain("structured resume host claim is unavailable");
+    const held = fixture.row().hostRecovery!;
+    expect(held).toMatchObject({ state: "unrevived", attempts: 1 });
+    const retryAt = Date.parse(held.retryAt!);
+    await tick(retryAt - 1);
+    expect(revivalCalls).toBe(1);
+
+    cleanupConfirmed = true;
+    await tick(retryAt);
+    await tick(retryAt + MINUTE);
+    expect(hostStarted).toBe(true);
+    expect(revivalCalls).toBe(2);
+    expect(inputs.map(id => fixture.registry.heldDeliveryById(id))).toEqual(before);
+    expect(fixture.registry.incomingDeliveryHealth(conversationId)).toMatchObject({ uncertain: 2, failures: 9 });
+  } finally { journal.close(); fixture.registry.close(); setSystemTime(); }
+});
+
+const UK = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("uk", key, params);
+const EN = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("en", key, params);
+
+/** One seat under the production tick: the persisted alarm, the operator's reading of it and the board card, all from the same state. */
+function alarmHarness(kind: "legatus" | "project", opening: "gone" | "alive", options: { unconfirmed: number; orphan: boolean; claim: boolean }) {
+  const fixture = childFixture("host-recovery-alarm");
+  const { journal, sessionId } = hostedSeat(fixture);
+  const previousStateFile = process.env.LLV_SEAT_TICK_STATE_FILE;
+  process.env.LLV_SEAT_TICK_STATE_FILE = fixture.stateFile;
+  const project = kind === "legatus" ? "legatus:fixture-install" : fixture.project;
+  const seat = { ...fixture.seat, project, designatedAt: new Date(NOW - MINUTE).toISOString() };
+  const key = { engine: "claude" as const, sessionId };
+  const native = { pid: 2_000_000_001, startIdentity: "fixture-retired-root", bootEpoch: "fixture-boot" };
+  const state = { active: seat as typeof seat, hostAlive: opening === "alive", claims: 0, lossAt: NOW };
+  const readAlarm = () => readSeatTickState(project, fixture.stateFile).hostRecoveryAlarm;
+  const boardAlerts = () => loadTasks(statePath("tasks.json")).filter(task =>
+    task.project === project && /monitor-ref: seat-(recovery-blocked|host-recovery-[a-f0-9]+)/.test(task.details ?? ""));
+  const view = () => seatRecoveryAlarmView({ project, state: readSeatTickState(project, fixture.stateFile), seat: state.active,
+    registry: fixture.registry, projectName: "Fixture Atlas", now: Date.now() });
+  const copy = (locale: "uk" | "en" = "uk") => seatRecoveryAlarmCopy(view()!, locale === "uk" ? UK : EN, locale, Date.now(), "UTC");
+  const tick = async (now: number) => {
+    setSystemTime(now);
+    const rig = childRig(fixture, { now, seat: state.active, seatActivity: { conversationId: state.active.conversationId, verified: true,
+      host: { state: state.hostAlive ? "alive" : "gone", kind: "structured", pid: null },
+      turnState: "idle", reason: state.hostAlive ? "host_alive_turn_idle" : "host_gone_turn_settled",
+      ...(!state.hostAlive && options.orphan ? { previousHostExit: { process: native,
+        stop: { path: "structured-orphan-owner-gone", operationId: "fixture-orphan-stop", signal: "SIGKILL", at: new Date(state.lossAt).toISOString() },
+        exit: { at: new Date(state.lossAt).toISOString(), code: null, signal: "SIGKILL" } } } : {}),
+    } });
+    rig.deps.ensureCard = undefined;
+    rig.deps.sources!.reviveSeatHost = async request => {
+      request.admissionGuard?.();
+      expect(request.conversationId).toBe(seat.conversationId);
+      state.claims++;
+      throw new Error("structured resume host claim is unavailable");
+    };
+    rig.deps.seatRecovery = { rotate: async () => { throw new Error("no rotation without authority"); } };
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent).toEqual([]);
+  };
+  const loseHost = (at: number) => {
+    state.lossAt = at; state.hostAlive = false;
+    fixture.registry.upsert({ ...fixture.registry.hostEntry(key)!, status: "dead", structuredHost: null, claimOwner: null });
+  };
+  const start = () => {
+    if (opening === "gone") loseHost(NOW);
+    const originals = Array.from({ length: Math.max(1, options.unconfirmed) }, (_, index) =>
+      fixture.registry.holdDelivery(seat.conversationId as never, `Original fixture input ${index}`, `original-fixture-input-${index}`));
+    for (const original of originals.slice(0, options.unconfirmed))
+      fixture.registry.recordDeliveryOutcome(original.id, "failed", "fixture receipt unavailable", "unverified");
+    writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch,
+      lastWakeAt: new Date(NOW).toISOString(), lastProposalAt: new Date(NOW).toISOString() }, fixture.stateFile);
+    return originals;
+  };
+  const close = () => {
+    if (previousStateFile === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previousStateFile;
+    journal.close(); fixture.registry.close(); setSystemTime();
+  };
+  const makeUncertain = (originals: { id: string }[]) => {
+    for (const original of originals) fixture.registry.recordDeliveryOutcome(original.id, "failed", "fixture receipt unavailable", "unverified");
+  };
+  return { fixture, seat, state, project, readAlarm, boardAlerts, view, copy, tick, start, close, loseHost, makeUncertain };
+}
+
+test.each([
+  ["legatus", "orphan-retirement"], ["legatus", "host-claim"], ["legatus", "unverified-delivery"],
+  ["project", "orphan-retirement"], ["project", "host-claim"], ["project", "unverified-delivery"],
+] as const)("%s alerts on %s at the next check, in the operator's words, and retains the original inputs", async (kind, reason) => {
+  setSystemTime(NOW);
+  const h = alarmHarness(kind, reason === "unverified-delivery" ? "alive" : "gone",
+    { unconfirmed: reason === "unverified-delivery" ? 1 : 0, orphan: reason === "orphan-retirement", claim: reason === "host-claim" });
+  try {
+    const originals = h.start();
+    const before = originals.map(original => h.fixture.registry.heldDeliveryById(original.id));
+    expect(h.readAlarm()).toBeUndefined();
+    await h.tick(NOW + 5 * MINUTE);
+    const alarm = h.readAlarm();
+    expect(alarm).toMatchObject({ reason, conversationId: h.seat.conversationId, seatEpoch: h.seat.seatEpoch });
+    expect(Date.parse(alarm!.since) - NOW).toBeLessThanOrEqual(15 * MINUTE);
+    const subject = kind === "legatus" ? "Легат" : "Оркестратор проєкту «Fixture Atlas»";
+    const firstLoss = reason === "orphan-retirement" ? "12:00" : "12:05";
+    const first = h.copy();
+    if (reason === "unverified-delivery") {
+      expect(first.title).toBe(`${subject}: для частини повідомлень немає підтвердження доставки.`);
+      expect(first.lines).toEqual(["1 повідомлення без підтвердження доставки. Повторно воно не надсилається.", "Помічено о 12:05."]);
+      expect(first.action).toMatchObject({ kind: "review", label: "Переглянути повідомлення" });
+      expect(h.view()).toMatchObject({ kind: "unconfirmed-messages", recovered: false, unconfirmed: 1 });
+    } else {
+      expect(first.title).toBe(`${subject} не відповідає з ${firstLoss}.`);
+      expect(first.lines).toEqual([
+        reason === "orphan-retirement" ? "Попередній сеанс не завершився, тому новий не запущено." : "Новий сеанс не вдалося запустити.",
+        ...(reason === "host-claim" ? ["Наступна автоматична спроба о 12:10."] : []),
+        "У черзі 1 повідомлення, збережене без змін. Повторно воно не надсилається.",
+      ]);
+      expect(first.action).toMatchObject({ kind: "replace", label: kind === "legatus" ? "Замінити Легата" : "Замінити оркестратора" });
+    }
+    expect(h.copy("en").title).toContain(kind === "legatus" ? "Legatus" : "project “Fixture Atlas”");
+    if (kind === "legatus") expect(h.boardAlerts()).toEqual([]);
+    else {
+      expect(h.boardAlerts()).toHaveLength(1);
+      expect(h.boardAlerts()[0]!.status).toBe("inbox");
+      expect(h.boardAlerts()[0]!.text).toContain(reason === "unverified-delivery" ? "Переглянути повідомлення" : "Замінити оркестратора");
+    }
+    // A repeat check keeps the first-loss time, the card and the receipts.
+    await h.tick(NOW + 5 * MINUTE + 1);
+    expect(h.readAlarm()).toMatchObject({ reason, since: alarm!.since, conversationId: alarm!.conversationId, ...(alarm!.lostAt ? { lostAt: alarm!.lostAt } : {}) });
+    expect(h.copy().title).toBe(first.title);
+    expect(h.state.claims).toBe(reason === "host-claim" ? 1 : 0);
+    expect(h.boardAlerts()).toHaveLength(kind === "legatus" ? 0 : 1);
+    originals.forEach((original, index) => expect(h.fixture.registry.heldDeliveryById(original.id)).toEqual(before[index]));
+    // A successor starts its own state: the old alarm and its card close, and the input stays where it was.
+    h.state.active = { ...h.seat, conversationId: CONVERSATION, seatEpoch: h.seat.seatEpoch + 1 };
+    h.state.hostAlive = true;
+    expect(h.view()).toBeNull();
+    await h.tick(NOW + 6 * MINUTE);
+    expect(h.readAlarm()).toBeUndefined();
+    expect(h.boardAlerts().filter(task => task.status !== "done")).toEqual([]);
+    originals.forEach((original, index) => expect(h.fixture.registry.heldDeliveryById(original.id)).toEqual(before[index]));
+  } finally { h.close(); }
+});
+
+test.each(["legatus", "project"] as const)("%s: a confirmed recovery with unconfirmed messages shows the true count and the last silent time", async kind => {
+  setSystemTime(NOW);
+  const h = alarmHarness(kind, "gone", { unconfirmed: 2, orphan: true, claim: false });
+  try {
+    const originals = h.start();
+    const before = originals.map(original => h.fixture.registry.heldDeliveryById(original.id));
+    await h.tick(NOW + 5 * MINUTE);
+    expect(h.readAlarm()).toMatchObject({ reason: "orphan-retirement", lostAt: new Date(NOW).toISOString(), lastLostAt: new Date(NOW + 5 * MINUTE).toISOString() });
+    expect(h.view()).toMatchObject({ kind: "unfinished-session", recovered: false });
+    await h.tick(NOW + 10 * MINUTE);
+    expect(h.readAlarm()).toMatchObject({ lostAt: new Date(NOW).toISOString(), lastLostAt: new Date(NOW + 10 * MINUTE).toISOString() });
+    // The host answers again: the alarm turns into the unconfirmed-messages reading, with no recovery claimed yet.
+    h.state.hostAlive = true;
+    await h.tick(NOW + 15 * MINUTE);
+    expect(h.readAlarm()?.reason).toBe("unverified-delivery");
+    expect(h.readAlarm()?.recoveredAt).toBeDefined();
+    const copy = h.copy();
+    const subject = kind === "legatus" ? "Легат" : "Оркестратор проєкту «Fixture Atlas»";
+    expect(copy.title).toBe(`${subject} знову відповідає.`);
+    expect(copy.lines).toEqual(["2 повідомлення без підтвердження доставки. Повторно вони не надсилаються.", "Востаннє сеанс не відповідав о 12:10."]);
+    expect(copy.action).toMatchObject({ kind: "review", label: "Переглянути повідомлення" });
+    expect(h.view()).toMatchObject({ recovered: true, unconfirmed: 2, lastUnresponsiveAt: new Date(NOW + 10 * MINUTE).toISOString() });
+    // A repeat check keeps the recovery and its last-silent time.
+    await h.tick(NOW + 20 * MINUTE);
+    expect(h.copy().lines).toEqual(copy.lines);
+    originals.forEach((original, index) => expect(h.fixture.registry.heldDeliveryById(original.id)).toEqual(before[index]));
+    expect(h.state.claims).toBe(0);
+  } finally { h.close(); }
+});
+
+test("a host that answers again without evidence of a loss is never called recovered", async () => {
+  setSystemTime(NOW);
+  const h = alarmHarness("project", "alive", { unconfirmed: 5, orphan: false, claim: false });
+  try {
+    h.start();
+    await h.tick(NOW + 5 * MINUTE);
+    const view = h.view();
+    expect(view).toMatchObject({ kind: "unconfirmed-messages", recovered: false, unconfirmed: 5, lastUnresponsiveAt: null });
+    expect(h.copy().lines[0]).toBe("5 повідомлень без підтвердження доставки. Повторно вони не надсилаються.");
+    expect(h.copy().title).not.toContain("знову відповідає");
+  } finally { h.close(); }
+});
 
 test("a pending nudge rebinds to a verified idle successor after reconciling its original key", async () => {
   const { setSystemTime } = await import("bun:test"); setSystemTime(new Date(NOW));
@@ -548,6 +801,214 @@ test.each(["exhausted", "unknown", "available"])("%s quota recovery still accoun
   expect(state.outstandingWake).toBeNull(); expect(state.lastWakeAt).toBe(new Date(NOW).toISOString());
   expect(state.wakeResponse?.clientMessageId).toBe(wake.clientMessageId);
   if (capacity !== "available") expect(rig.sent).toHaveLength(0);
+});
+
+test.each([
+  ["legatus", "claude", "rotate"],
+  ["legatus", "claude", "bound"],
+  ["legatus", "claude", "manual"],
+  ["project", "claude", "rotate"],
+  ["project", "codex", "rotate"],
+  ["project", "claude", "manual"],
+  ["project", "claude", "binding-changed"],
+  ["project", "claude", "wait"],
+  ["legatus", "claude", "other-account"],
+] as const)("%s %s quota rotation and input custody (%s)", async (kind, engine, scenario) => {
+  const root = fs.mkdtempSync(path.join(SANDBOX, "quota-rotation-"));
+  const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  process.env.LLV_CLAUDE_HOME = path.join(root, "legacy-claude");
+  process.env.LLV_CODEX_HOME = path.join(root, "legacy-codex");
+  const model = engine === "claude" ? "opus" : "gpt-5.6-sol";
+  const iso = (at = NOW) => new Date(at).toISOString();
+  const incumbentPath = path.join(root, "incumbent.jsonl");
+  const successorPath = path.join(root, "successor.jsonl");
+  const started = NOW - 2000, cut = NOW - 1000;
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  setAgentRegistryForTests(registry);
+  try {
+    let project = "fixture-project";
+    if (kind === "legatus") {
+      fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+      fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "Fixture", publicUrl: null, check: null }));
+      project = localLegatusProject()!;
+    }
+    setSystemTime(NOW - MINUTE);
+    const make = (id: string) => {
+      const account = engine === "claude" ? createManagedClaudeAccount(id, undefined, { id }) : createManagedCodexAccount(id, { id });
+      fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), "{}", { mode: 0o600 });
+      return account.id;
+    };
+    const [main, best, alternate, reserve, outside, aged] = ["fixture-a", "fixture-b", "fixture-c", "fixture-d", "fixture-e", "fixture-f"].map(make);
+    const bound = kind === "project" || scenario === "bound";
+    if (bound) {
+      for (const id of scenario === "wait" ? [main!, aged!] : [main!, best!, alternate!, reserve!, aged!]) {
+        expect(bindAccountToProject(engine, id, project, () => iso(), id === reserve).ok).toBe(true);
+      }
+    }
+    const sample = (accountId: string, weekly: number, session: number, at = NOW): DurableQuotaObservation => ({
+      engine, accountId, authenticated: true, observedAt: iso(at), authCheckedAt: iso(at), bootId: "fixture",
+      limits: { session: { usedPercent: session, resetsAt: (NOW + MINUTE) / 1000 },
+        weekly: { usedPercent: weekly, resetsAt: (NOW + 60 * MINUTE) / 1000 }, plan: null, capturedAt: at / 1000 },
+      provenance: { source: "live", reason: null, staleSince: null },
+    });
+    registry.recordQuotaObservations([
+      sample(main!, 100, 25), sample(best!, 15, 85), sample(alternate!, 40, 10),
+      sample(reserve!, bound ? 0 : 100, 10), sample(outside!, bound ? 0 : 100, 10),
+      sample(aged!, 0, 0, NOW - 10 * MINUTE),
+    ]);
+    const register = (artifact: string, accountId: string, state: "idle" | "terminal") => {
+      registry.reconcileConversations([{ engine, path: artifact, accountId,
+        launchProfile: emptyLaunchProfile({ cwd: root, project, model }),
+        turn: { state, source: "assistant", terminalAt: state === "terminal" ? iso(cut) : null }, observedAt: iso(Date.now()) }]);
+      return registry.conversationForPath(artifact)!.id;
+    };
+    const text = "Inspect the saved result.";
+    const native = engine === "claude" ? [
+      { type: "user", timestamp: iso(started), message: { role: "user", content: text } },
+      scenario === "other-account"
+        ? { type: "assistant", timestamp: iso(cut), message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Result inspected." }] } }
+        : { type: "assistant", timestamp: iso(cut), isApiErrorMessage: true, error: "rate_limit",
+          message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your weekly limit" }] } },
+    ] : [
+      { type: "event_msg", timestamp: iso(started), payload: { type: "user_message", message: text } },
+      { type: "event_msg", timestamp: iso(started), payload: { type: "task_started" } },
+      { type: "event_msg", timestamp: iso(cut), payload: { type: "task_complete", error: { message: "usage limit", codex_error_info: "usage_limit_exceeded" } } },
+    ];
+    fs.writeFileSync(incumbentPath, native.map(row => JSON.stringify(row)).join("\n") + "\n");
+    fs.writeFileSync(successorPath, "");
+    const incumbent = register(incumbentPath, scenario === "other-account" ? best! : main!, "terminal");
+    beginOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", mandate: "Coordinate the work.", mode: "existing", engine, model, now: iso(NOW - MINUTE) });
+    const completed = completeOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", conversationId: incumbent,
+      path: incumbentPath, now: iso(NOW - MINUTE) });
+    if (completed.kind !== "activated") throw new Error("fixture seat was not activated");
+    const sourceEpoch = completed.seat.seatEpoch;
+    setSystemTime(started - 1);
+    const original = registry.holdDelivery(incumbent, text, "fixture-original", "text", [], null, { operationId: "fixture-original-operation" });
+    setSystemTime(NOW);
+    registry.recordDeliveryOutcome(original.id, "delivered");
+    const queued = registry.holdDelivery(incumbent, "Keep the next input.", "fixture-queued", "text", [], null,
+      { operationId: "fixture-queued-operation", origin: { kind: "operator" } });
+    journal.append({ scope: { type: "session", id: incumbent }, kind: "session-status",
+      payload: { conversationId: incumbent, sessionKey: { engine, sessionId: registry.conversation(incumbent)!.generations[0]!.id },
+        hostKind: engine === "claude" ? "claude-broker" : "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", artifactPath: incumbentPath, capabilities: { steer: true, structuredAttention: true } } });
+    journal.executeOperation({ kind: "send", operationId: queued.command.operationId, idempotencyKey: "fixture-queued",
+      conversationId: incumbent, text: queued.text, policy: "queue" });
+
+    const settings = { ...defaultSeatTickSettings(project), autoRotate: { enabled: false, thresholdPercent: 70, updatedAt: new Date(NOW).toISOString(), setBy: { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null }, why: null } };
+    writeSeatTickSettings(project, settings);
+    const launches: { accountId: unknown; role: unknown; prompt: unknown }[] = [];
+    const commands: SeatCommandDependencies = {
+      ...productionSeatCommandDependencies,
+      resolveProject: named => ({ project: named, displayName: named }),
+      projectRoot: () => root,
+      resolvedConversation: () => ({ conversationId: incumbent, cwd: root, path: incumbentPath, holdsTurns: true }),
+      engineReadiness: () => "connected",
+      startBoardReport: undefined,
+      spawn: async (body, _autonomous, admission) => {
+        const accountId = String(body.accountId);
+        if (scenario === "binding-changed") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
+        const commit = await admission?.prepareAccount?.(accountId);
+        commit?.();
+        launches.push({ accountId, role: body.role, prompt: body.prompt });
+        return { status: 201, body: { ok: true, conversationId: register(successorPath, accountId, "idle"), path: successorPath } };
+      },
+    };
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    const client = { ...journalClient(journal), readSnapshot: async () => journal.snapshot() };
+    // The rotation is the one the tick controller supplies to its production
+    // quota source; the fixture only gates the first call and supplies the
+    // command dependencies. A dropped port fails every rotating scenario.
+    const ports = defaultSeatQuotaRecoveryPorts(() => client);
+    const continuations: string[] = [];
+    ports.send = async request => { continuations.push(String(request.conversationId)); };
+    // Production wires exactly this function; calling it by name keeps its
+    // ports parameter, which the sources interface does not expose.
+    expect(defaultSeatTickSources().recoverQuota).toBe(recoverSeatQuotaFromTick);
+    const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
+    rig.deps.sources!.seatFor = orchestratorSeatFor;
+    rig.deps.sources!.now = Date.now;
+    rig.deps.sources!.recoverQuota = (key, rotate) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
+      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual")) {
+        entered.resolve();
+        await release.promise;
+      }
+      return rotate(body, commands, actor, admission);
+    }, ports);
+    const tick = () => runSeatTickCheck(project, rig.deps);
+    const first = tick();
+    if (scenario === "rotate" || scenario === "manual") {
+      try {
+        if (await Promise.race([first.then(() => false), entered.promise.then(() => true)])) {
+          if (scenario === "manual") {
+            const manual = await executeOrchestratorRotation({ project, engine, model, accountId: alternate,
+              clientRequestId: "fixture-manual-rotation", expectedIncumbentSeatEpoch: sourceEpoch }, commands);
+            expect(manual.status).toBe(201);
+          } else {
+            await tick();
+          }
+        }
+      } finally { release.resolve(); }
+    }
+    await first;
+    await tick();
+
+    const active = orchestratorSeatFor(project).active!;
+    expect(continuations).toEqual([]);
+    if (scenario === "wait" || scenario === "other-account" || scenario === "binding-changed") {
+      expect(active.seatEpoch).toBe(sourceEpoch);
+      expect(launches).toEqual([]);
+      expect(orchestratorSeatFor(project).pending).toBeNull();
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      expect(journal.operationResult(queued.command.operationId)?.receipt.status).toBe("queued");
+      expect(readSeatQuotaObligation(project)?.state ?? null).toBe(scenario === "other-account" ? null : "owed");
+      if (scenario === "wait") {
+        expect(rig.journal.at(-1)?.detail).toContain(iso(NOW + 60 * MINUTE));
+        setSystemTime(NOW + 60 * MINUTE);
+        await tick();
+        expect(continuations).toEqual([incumbent]);
+        expect(readSeatQuotaObligation(project)?.state).toBe("submitted");
+      }
+      return;
+    }
+    const target = scenario === "manual" ? alternate : best;
+    expect(active.seatEpoch).toBe(sourceEpoch + 1);
+    expect(active.predecessorConversationId).toBe(incumbent);
+    expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
+    if (scenario === "rotate" || scenario === "bound") expect(launches[0]?.prompt).toContain(original.command.operationId);
+    expect(readSeatQuotaObligation(project)?.state).toBe("cancelled");
+    const redirected: string[] = [];
+    const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;
+    const reconcile = () => reconcileSeatChannel(revocation, { registry, client, ownsTraffic: () => true, now: () => NOW,
+      enqueue: async request => {
+        request.admissionGuard?.();
+        redirected.push(request.text);
+        const row = registry.holdDelivery(request.conversationId as ViewerConversationId, request.text, request.clientMessageId!,
+          "text", [], null, { operationId: request.operationId!, origin: request.origin });
+        registry.recordDeliveryOutcome(row.id, "delivered");
+        return { ok: true, structured: true, outcome: "held", target: "structured", operationId: row.command.operationId };
+      } });
+    expect(await reconcile()).toBe(true);
+    expect(await reconcile()).toBe(true);
+    expect(redirected).toEqual([expect.stringContaining("Keep the next input.")]);
+    expect(registry.heldDeliveryById(original.id)?.state).toBe("delivered");
+    expect(registry.heldDeliveryById(queued.id)).toMatchObject({ state: "failed", error: SEND_SEAT_REVOKED_REASON });
+    expect(journal.operationResult(queued.command.operationId)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
+    expect(seatChannelRecord(queued.command.operationId)).toMatchObject({ outcome: "redirected", toConversationId: active.conversationId });
+  } finally {
+    journal.close();
+    registry.close();
+    setAgentRegistryForTests(null);
+    setSystemTime();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    fs.rmSync(root, { force: true, recursive: true });
+  }
 });
 
 
@@ -969,4 +1430,51 @@ test.each(["current", "legacy", "later-failure"] as const)("a late success prece
     await runSeatTickCheck(f.fixture.project, idle.deps);
     expect(idle.sent).toHaveLength(1);
   } finally { f.journal.close(); f.fixture.registry.close(); setSystemTime(); }
+});
+
+// The three conditions, under the production poll: the event lands right after
+// a completed poll, the next poll finds it, and the operator's read shows it at
+// that same instant. The seat read adds one UI poll (6 s) on top.
+test.each([
+  ["orphan-retirement", "legatus"], ["host-claim", "legatus"], ["unverified-delivery", "legatus"],
+  ["orphan-retirement", "project"], ["host-claim", "project"], ["unverified-delivery", "project"],
+] as const)("%s on a %s seat reaches the operator within one production poll of the first loss", async (reason, kind) => {
+  const { startSeatTick, stopSeatTick, DEFAULT_SEAT_TICK_POLICY: policy } = await import("./seatTickController.fixture");
+  setSystemTime(NOW);
+  const h = alarmHarness(kind, "alive", { unconfirmed: 0, orphan: reason === "orphan-retirement", claim: reason === "host-claim" });
+  const originals = h.start();
+  let poll: (() => void) | null = null;
+  let delay = 0;
+  let pass: Promise<unknown> = Promise.resolve();
+  let clock = NOW;
+  try {
+    stopSeatTick();
+    startSeatTick({ policy, clock: () => clock, handoffHeld: () => false, drainHeld: () => false, recordSuccessions: () => [],
+      log: () => undefined, appendRecord: () => undefined,
+      scheduleInterval: ((callback: () => void, ms: number) => { poll = callback; delay = ms; return { unref() {} } as never; }) as never,
+      sweep: () => (pass = h.tick(clock)) });
+    await pass; await new Promise(resolve => setTimeout(resolve, 0));
+    expect(delay).toBe(policy.checkIntervalMs / 2);
+    expect(h.readAlarm()).toBeUndefined();
+    // The loss happens one millisecond after that poll completed.
+    const lossAt = NOW + 1;
+    if (reason === "unverified-delivery") h.makeUncertain(originals); else h.loseHost(lossAt);
+    expect(h.view()).toBeNull();
+    clock = NOW + delay; setSystemTime(clock);
+    poll!(); await pass; await new Promise(resolve => setTimeout(resolve, 0));
+    const alarm = h.readAlarm();
+    expect(alarm).toMatchObject({ reason });
+    const seen = h.view();
+    expect(seen).not.toBeNull();
+    const visibleAfter = Date.now() - lossAt;
+    expect(visibleAfter).toBe(policy.checkIntervalMs / 2 - 1);
+    // One more UI poll (the seat read's 6 s) still leaves a wide margin under 15 minutes.
+    expect(visibleAfter + 6_000).toBeLessThan(15 * MINUTE);
+    // A later poll keeps the first-loss time and the receipts.
+    const first = h.copy().title;
+    clock += delay; setSystemTime(clock);
+    poll!(); await pass; await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.copy().title).toBe(first);
+    expect(h.readAlarm()?.since).toBe(alarm!.since);
+  } finally { stopSeatTick(); h.close(); }
 });

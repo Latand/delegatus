@@ -27,7 +27,7 @@ export async function completeRelayRequest(
   const result = (delivery: RelayAnswerDelivery) => ({ body, delivery, ...(tooLong ? { tooLong: true as const } : {}) });
   const markDowngrade = (refusal: CompletionRefusal) => { onDowngrade?.(refusal); };
   const lengthNotice = (refusal: CompletionRefusal) => {
-    if (body.outcome !== "answered" || tooLong) return false;
+    if (body.outcome !== "answered" || body.answer.service || tooLong) return false;
     const text = answerTooLongNotice(plainMax);
     if (!text) return false;
     body = { ...body, answer: { action: "reply", text, reply_to: body.answer.reply_to } };
@@ -70,8 +70,8 @@ export async function completeRelayRequest(
         if (plainKeyboard && body.outcome === "answered" && (error.status === 413 || error.status === 415
           || error.status === 400 && error.code === "malformed" || error.status === 422 && error.code === "invalid_format")) {
           downgraded = true;
-          const { action, text, reply_to } = body.answer;
-          body = { ...body, answer: { action, text, reply_to } };
+          const { action, text, reply_to, service } = body.answer;
+          body = { ...body, answer: { action, text, reply_to, ...(service ? { service } : {}) } };
           markDowngrade(refusal);
           continue;
         }
@@ -82,8 +82,8 @@ export async function completeRelayRequest(
           && (error.status === 415 || error.status === 400 && error.code === "malformed" || error.status === 422 && error.code === "invalid_format")) {
           attachmentFallbackUsed = true;
           if ([...body.answer.text].length <= plainMax) {
-            const { action, text, reply_to } = body.answer;
-            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [] } };
+            const { action, text, reply_to, service } = body.answer;
+            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [], ...(service ? { service } : {}) } };
           } else if (!lengthNotice(refusal)) return refused();
           markDowngrade(refusal);
           continue;
@@ -96,8 +96,8 @@ export async function completeRelayRequest(
             attachmentRemoved = true;
             body = { ...body, answer };
           } else if (body.outcome === "answered" && body.answer.text.trim() && [...body.answer.text].length <= plainMax) {
-            const { action, text, reply_to } = body.answer;
-            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [] } };
+            const { action, text, reply_to, service } = body.answer;
+            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [], ...(service ? { service } : {}) } };
           } else if (body.outcome === "answered" && body.answer.text.trim()) {
             if (!lengthNotice(refusal)) return refused();
           } else body = { lease_id: body.lease_id, outcome: "failed", reason: "invalid_answer", detail: null };
@@ -109,8 +109,8 @@ export async function completeRelayRequest(
           const answer = body.answer;
           if ([...answer.text].length <= plainMax && (answer.format !== "plain"
             || answer.buttons?.length || answer.choice_buttons || answer.mentions?.length || answer.attachments?.length)) {
-            const { action, text, reply_to } = answer;
-            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [] } };
+            const { action, text, reply_to, service } = answer;
+            body = { ...body, answer: { action, text, reply_to, format: "plain", buttons: [], ...(service ? { service } : {}) } };
             markDowngrade(refusal);
             continue;
           }

@@ -16,6 +16,7 @@ import {
   duration,
   headerStatus,
   managedRetryText,
+  offeredRevision,
   checkErrorText,
   processErrorText,
   refusalText,
@@ -78,6 +79,8 @@ export interface ViewActions {
   check(): void;
   update(): void;
   retry(): void;
+  /** Starts the agent that finishes the failed update, or opens the live one. */
+  updateAgent(): void;
   restartWeb(): void;
   armHost(): void;
   cancelHost(): void;
@@ -221,7 +224,9 @@ function Header({ s, state, actions, t, locale }: { s: Snapshot; state: ViewStat
   if (s.mode === "checkout" && s.installed.short && (stale.web || stale.host || (!web && !runtimeHost))) {
     pairs.push(<Pair key="built" label={t("selfUpdate.label.built")} value={revisionText(s.installed, locale)} />);
   }
-  if (s.available) pairs.push(<Pair key="available" label={t("selfUpdate.label.available")} value={revisionText(s.available, locale)} />);
+  /* A managed install names only the verified revision as available. */
+  const advertised = s.mode !== "managed" ? s.available : s.managedUpdate?.state === "ready" ? s.managedUpdate.target : null;
+  if (advertised) pairs.push(<Pair key="available" label={t("selfUpdate.label.available")} value={revisionText(advertised, locale)} />);
   const checkButton = (
     <Button
       action="check"
@@ -331,11 +336,48 @@ function WorkLine({ s, t }: { s: Snapshot; t: TFunction }) {
   return <p data-work="ready" className="m-0 text-ui text-secondary tabular-nums">{parts.join(" · ")}</p>;
 }
 
+const NOTE = "m-0 text-ui text-secondary";
+const ACTIONS = "flex flex-wrap justify-end gap-2";
+const MACHINE_NOTE = "m-0 font-mono text-label text-muted [overflow-wrap:anywhere]";
+
+/** What a managed install's last check found, where the heading names no
+    verified revision: why Update is, or is not, offered. */
+function ManagedSelection({ s, state, actions, t }: { s: Snapshot; state: ViewState; actions: ViewActions; t: TFunction }) {
+  const selection = s.managedUpdate;
+  const settled = s.check.state !== "checking" && s.check.state !== "failed" ? selection : undefined;
+  if (!settled) {
+    return <p className={NOTE}>{s.check.state === "checking" ? t("selfUpdate.status.checking", { branch: `origin/${s.meta.branch}` })
+      : s.check.state === "failed" ? t("selfUpdate.update.lastCheckFailed") : t("selfUpdate.update.runCheck")}</p>;
+  }
+  if (settled.state === "ready") return <p data-selection="ready" className={NOTE}>{t("selfUpdate.managed.installs", { target: targetText(settled.target.short, settled.target.version || null) })}</p>;
+  if (settled.state === "measuring") return <p data-selection="measuring" className={NOTE}>{t("selfUpdate.managed.measuring")}</p>;
+  if (settled.state === "up-to-date") return <p data-selection="up-to-date" className={NOTE}>{t("selfUpdate.managed.upToDate")}</p>;
+  /* The later of the schedule and GitHub's own reset: an earlier check cannot succeed. */
+  const due = settled.state === "unavailable" ? [settled.nextAt, s.check.nextPollAt].filter((value): value is string => Boolean(value)).sort().at(-1) : undefined;
+  const reason: MessageKey = settled.state === "none" ? "selfUpdate.managed.none"
+    : settled.state === "unavailable" && settled.source === "github" ? "selfUpdate.managed.unavailableGithub" : "selfUpdate.managed.unavailable";
+  const open = state.openLogs.has("selection");
+  return (
+    <div data-selection={settled.state} className="flex flex-col gap-1">
+      <p className={settled.state === "none" ? "m-0 text-ui text-warning" : NOTE}>{t(reason)}</p>
+      {due ? <p className={NOTE}>{t("selfUpdate.status.nextCheck", { time: clock(due) })}</p> : null}
+      {/* The server's own words are English machine output: they wait behind the log toggle. */}
+      {settled.detail ? (
+        <button type="button" data-action="toggle-log" aria-expanded={open} onClick={() => actions.toggleLog("selection")} className={`${LINK} self-start`}>
+          {t(open ? "selfUpdate.log.hide" : "selfUpdate.log.show")}
+        </button>
+      ) : null}
+      {settled.detail && open ? <p data-selection-detail="" className={MACHINE_NOTE}>{settled.detail}</p> : null}
+    </div>
+  );
+}
+
 function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState; actions: ViewActions; t: TFunction }) {
   const update = s.update;
   const managed = s.mode === "managed";
   const branch = `origin/${s.meta.branch}`;
-  const freshTarget = s.available && s.check.state === "update-available" && s.available.sha !== update.target ? s.available : null;
+  const offered = offeredRevision(s);
+  const freshTarget = offered && offered.sha !== update.target ? offered : null;
   const heading = (text: string) => <h2 className="m-0 min-w-0 text-body font-semibold leading-tight text-primary">{text}</h2>;
   const steps = (short: string, list: Step[]) => (
     <ol className="m-0 flex list-none flex-col p-0">
@@ -344,7 +386,16 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
   );
 
   if (update.state === "idle" || (update.state === "done" && freshTarget)) {
-    if (!s.available || s.check.state !== "update-available") {
+    if (!offered) {
+      if (managed && s.managedUpdate && s.check.state !== "checking" && s.check.state !== "failed") {
+        return (
+          <section data-section="update" data-update="idle" className={`${CARD} ${s.managedUpdate.state === "none" ? EDGE.warning : ""}`}>
+            {heading(t("selfUpdate.update.heading"))}
+            <UpdateOutcome state={state} t={t} />
+            <ManagedSelection s={s} state={state} actions={actions} t={t} />
+          </section>
+        );
+      }
       const rebuildCheckout = s.mode === "checkout" && s.auto?.availability === "hand-managed" && s.check.relation === "equal";
       const copy = rebuildCheckout ? t("selfUpdate.update.rebuildNote") : s.check.state === "up-to-date"
         ? t(managed ? "selfUpdate.update.nothingToDeploy" : "selfUpdate.update.nothingToBuild", { sha: s.installed.short, branch })
@@ -360,7 +411,8 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
         </section>
       );
     }
-    const target = s.available;
+    const target = offered;
+    const newer = managed && s.managedUpdate?.state === "ready" ? s.managedUpdate.newer : null;
     /* A published package that names no revision cannot be verified, so it is
        named and installed with its package manager. */
     if (s.mode === "package" && !target.sha) {
@@ -381,6 +433,7 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
           </div>
         </div>
         <UpdateOutcome state={state} t={t} />
+        {newer ? <p data-newer={newer.state} className={NOTE}>{t(newer.state === "measuring" ? "selfUpdate.managed.newerMeasuring" : "selfUpdate.managed.newerFailed", { sha: newer.revision.short })}</p> : null}
         <p className="m-0 text-ui text-secondary">{t(managed ? "selfUpdate.update.noteManaged" : s.action ? "selfUpdate.update.note" : "selfUpdate.update.noteApply")}</p>
         {s.mode === "package" ? <p data-note="package-manual" className="m-0 text-ui text-secondary">{t("selfUpdate.update.packageManual")}</p> : null}
         <WorkLine s={s} t={t} />
@@ -422,6 +475,38 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
       </section>
     );
   }
+  const agent = s.updateAgent;
+  const liveAgent = agent?.live === true;
+  const blocked = s.busy !== null || state.pending.has("update") || state.pending.has("agent");
+  /* Managed Update takes the newest verified revision at the press, so it is
+     offered while one is selected, and before any check has said. */
+  const offersUpdate = managed && (!s.managedUpdate || s.managedUpdate.state === "ready");
+  /* While an agent works on this update, opening it is the one primary action. */
+  const lead = liveAgent ? "secondary" : "primary";
+  const agentNote = agent ? <p data-agent={liveAgent ? "live" : "offered"} className={NOTE}>{t(liveAgent ? "selfUpdate.agent.liveNote" : "selfUpdate.agent.note")}</p> : null;
+  const agentButton = agent ? <Button action="update-agent" tone={liveAgent ? "primary" : "secondary"} label={t(liveAgent ? "selfUpdate.agent.open" : "selfUpdate.agent.start")} onClick={actions.updateAgent} disabled={blocked} /> : null;
+  const updateButton = offersUpdate ? <Button action="update" tone={lead} label={t("selfUpdate.update.button")} onClick={actions.update} disabled={blocked || s.check.state === "checking"} /> : null;
+
+  /* A request the host stopped while its revision was still being checked is
+     history: no red, and nothing restarts it. The card names that revision
+     apart from the one Update installs. */
+  if (managed && update.state === "failed" && update.retryReason === "artifact-evidence") {
+    return (
+      <section data-section="update" data-update="held" className={CARD}>
+        {heading(t("selfUpdate.held.title"))}
+        <p data-held="" className={NOTE}>{t("selfUpdate.held.reason", { target })}</p>
+        <ManagedSelection s={s} state={state} actions={actions} t={t} />
+        {liveAgent ? agentNote : null}
+        {liveAgent || offersUpdate ? (
+          <div className={ACTIONS}>
+            {liveAgent ? agentButton : null}
+            {updateButton}
+          </div>
+        ) : null}
+        <UpdateOutcome state={state} t={t} />
+      </section>
+    );
+  }
   const failed = update.steps.find((step) => step.state === "failed") ?? update.steps[0]!;
   const remoteMoved = !managed && failed.failure?.kind === "remote-moved";
   const failedName = stepName(failed.name, t);
@@ -431,30 +516,32 @@ function UpdateSection({ s, state, actions, t }: { s: Snapshot; state: ViewState
     ? t(update.rollback === "running" ? "selfUpdate.update.rollbackPending" : update.rolledBack ? "selfUpdate.update.rolledBack" : "selfUpdate.update.failedManaged", { step: failedName, duration: duration(elapsed, t) })
     : t(failed.name === "switch" ? update.rolledBack ? "selfUpdate.update.rolledBackApply" : "selfUpdate.update.failedApply"
       : "selfUpdate.update.failed", { step: failedName, duration: duration(elapsed, t) });
+  /* The heading already names the failed revision: when Update would install
+     that same one, it is not named again. */
+  const sameRevision = s.check.state !== "checking" && s.check.state !== "failed"
+    && s.managedUpdate?.state === "ready" && s.managedUpdate.target.sha === update.target;
   return (
     <section data-section="update" data-update="failed" className={`${CARD} ${EDGE.danger}`}>
       {update.trigger === "auto" ? <p className="m-0 text-ui text-secondary">{t("selfUpdate.auto.started")}</p> : null}
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-        {heading(t("selfUpdate.update.to", { target }))}
-        <div className="flex flex-wrap justify-end gap-2 max-sm:w-full">
-          {freshTarget ? <Button action="update-checked" tone="primary" label={t("selfUpdate.update.checkedTarget", { target: freshTarget.short })} onClick={actions.update} disabled={s.busy !== null || state.pending.has("update")} /> : null}
-          {remoteMoved && !freshTarget ? <Button action="check-failed" tone="primary" label={t("selfUpdate.update.checkAgain")} onClick={actions.check} disabled={s.busy !== null || s.check.state === "checking" || state.pending.has("check")} /> : null}
-          {!remoteMoved ? <Button
-            action="retry"
-            tone={freshTarget ? "secondary" : "primary"}
-            label={managed ? t("selfUpdate.update.deployAgain") : t("selfUpdate.update.retryFrom", { step: failedName })}
-            onClick={actions.retry}
-            title={retryGuidance}
-            disabled={s.busy !== null || state.pending.has("update")}
-          /> : null}
-        </div>
-      </div>
-      <UpdateOutcome state={state} t={t} />
+      {heading(t("selfUpdate.update.failedTitle", { target }))}
       <div data-outcome="failed" className="flex flex-col gap-1 rounded-[8px] bg-danger-soft px-2.5 py-2 text-ui text-danger">
         <p className="m-0">{copy}</p>
         {cause ? <p data-cause="" className="m-0 font-mono text-label [overflow-wrap:anywhere]">{cause}</p> : null}
         {retryGuidance ? <p data-retry-guidance="" className="m-0 text-label [overflow-wrap:anywhere]">{retryGuidance}</p> : null}
       </div>
+      {managed && !sameRevision ? <ManagedSelection s={s} state={state} actions={actions} t={t} /> : null}
+      {agentNote}
+      {!managed || offersUpdate || agent ? (
+        <div data-failed-actions="" className={ACTIONS}>
+          {liveAgent ? agentButton : null}
+          {updateButton}
+          {!managed && freshTarget ? <Button action="update-checked" tone={lead} label={t("selfUpdate.update.checkedTarget", { target: freshTarget.short })} onClick={actions.update} disabled={blocked} /> : null}
+          {remoteMoved && !freshTarget ? <Button action="check-failed" tone={lead} label={t("selfUpdate.update.checkAgain")} onClick={actions.check} disabled={s.busy !== null || s.check.state === "checking" || state.pending.has("check")} /> : null}
+          {!managed && !remoteMoved ? <Button action="retry" tone={freshTarget ? "secondary" : lead} label={t("selfUpdate.update.retryFrom", { step: failedName })} onClick={actions.retry} disabled={blocked} /> : null}
+          {liveAgent ? null : agentButton}
+        </div>
+      ) : null}
+      <UpdateOutcome state={state} t={t} />
       {steps(short, update.steps)}
     </section>
   );
@@ -566,7 +653,8 @@ function ChangelogItem({ text, t }: { text: string; t: TFunction }) {
 }
 
 function ChangesSection({ s, t }: { s: Snapshot; t: TFunction }) {
-  const delta = s.check.delta;
+  /* A managed install lists what the verified revision brings, up to it. */
+  const delta = s.mode !== "managed" ? s.check.delta : s.managedUpdate?.state === "ready" ? s.managedUpdate.delta : null;
   if (!delta || s.check.state !== "update-available") return null;
   const { summary } = delta;
   const commits = t("selfUpdate.changes.commits", { count: summary.commitCount });
@@ -771,6 +859,7 @@ function InstallActionCard({ s, actions, state, t }: { s: Snapshot; actions: Vie
 
 export function SelfUpdateView({ snapshot: s, live, state, actions }: { snapshot: Snapshot; live: Live; state: ViewState; actions: ViewActions }) {
   const { t, locale } = useLocale();
+  const updateFailed = s.update.state === "failed";
   if (s.selfUpdateDisabled) return (
     <section data-section="updates-disabled" role="status" className={CARD}>
       <h2 className="m-0 text-body font-semibold text-primary">{t("selfUpdate.disabled.title")}</h2>
@@ -807,7 +896,7 @@ export function SelfUpdateView({ snapshot: s, live, state, actions }: { snapshot
       {/* On phones process health comes before the update log tails. */}
       <div className="flex flex-col gap-4 max-sm:gap-3 min-[900px]:grid min-[900px]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] min-[900px]:items-start">
         <div className="contents min-[900px]:flex min-[900px]:min-w-0 min-[900px]:flex-col min-[900px]:gap-4">
-          <div className="order-3 flex min-w-0 flex-col gap-3 min-[900px]:order-none">
+          <div className={`${updateFailed ? "order-1" : "order-3"} flex min-w-0 flex-col gap-3 min-[900px]:order-none`}>
             <UpdateSection s={s} state={state} actions={actions} t={t} />
             {s.previousAttempt?.state === "failed" ? <section data-section="previous-attempt" className={`${CARD} ${EDGE.danger}`}>
               <p className="m-0 text-ui text-danger">{t("selfUpdate.update.previousFailed", { target: s.previousAttempt.targetShort ?? "" })}</p>
