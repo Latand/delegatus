@@ -68,11 +68,14 @@ prototype's check against a bare repository the Viewer keeps at
 `<state>/self-update/check.git`, whose object store borrows the deploy
 adapter's canonical mirror through git alternates (read-only; nothing is
 written into the mirror). The installed revision is the release target
-(`viewer-release.json`). "Update" makes the request
-`POST /api/runtime/deployments` makes, with the exact revision the check
-showed (`{revision, idempotencyKey: "self-update-<sha12>-<press id>"}`), so
-what ships is what the changelog described; a remote that moved since is not
-deployed silently. The request id is written to
+(`viewer-release.json`). The check selects the newest tracked-main revision
+that passed every check, and "Update" makes the request
+`POST /api/runtime/deployments` makes for it (`{trackedRevision,
+idempotencyKey: "self-update-<sha12>-<press id>"}`), so what ships is what the
+changelog described. A newer revision still being measured is named as such
+and blocks nothing; no version can be chosen by hand
+([newest verified version](update-newest-verified-agent-fallback.md)). The
+request id is written to
 `<state>/self-update/managed.json`, because the web process that asked is
 replaced during the deployment and the next one carries on reading the same
 deployment. Progress is the deployment record, read the way
@@ -85,7 +88,8 @@ hand over runtime host). The web block shows "switching" while web is
 promoted and the host block shows "handing over" during the fence handoff.
 Neither block has a restart button: in this install a restart is what a
 deployment does, never a signal. A failed deployment says whether it was
-rolled back, and "Deploy again" makes a new deployment of the same revision.
+rolled back and offers the same "Update" and "Let an agent update", which
+starts a deployer for that failure or opens the one already working on it.
 
 **Checkout install** (`src/lib/selfUpdate/steps.ts`, `release.ts`,
 `launcher.ts`, `bin/self-update-supervisor.mjs`). The step runner is the
@@ -125,7 +129,9 @@ answers, and offers to reload once a different web process is healthy.
 
 **Routes.** `GET /api/self-update` (Snapshot), `GET /api/self-update/events`
 (SSE, polling fallback in the client), `POST /api/self-update/check`,
-`POST /api/self-update/update` (`{key, retry?}`), `POST
+`POST /api/self-update/update` (`{key, retry?}`; a managed install answers
+`retry` with `use-update`), `POST /api/self-update/agent` (`{updateId}`, a
+signed-in owner browser only), `POST
 /api/self-update/restart` (`{role, confirm}`, `confirm:true` required for the
 runtime host), `GET /api/self-update/steps/:step/log`. Every POST passes the
 operator gate above: only the operator may update or restart.
@@ -537,7 +543,7 @@ All copy is English. `HH:MM` is local time.
 | idle, available | heading `Update to a1b2c3d (1.2.3)` · primary button `Update` · `This builds the new version. Nothing restarts until you choose to.` |
 | running | button replaced by `Updating… step 4 of 5` · steps as below |
 | done | `Built a1b2c3d in 4 m 12 s.` then, counting a process only once it is `healthy` on the build: `The running processes still serve the previous release. Restart web, then the runtime host, to run it.` / `Web runs it; restart the runtime host to run it there too.` / `Web and the runtime host now run it.` · button `Update` hidden |
-| failed | `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · button `Retry from build` |
+| failed | heading `Update to a1b2c3d (1.2.3) failed` · `Update stopped at build after 1 m 03 s. The running processes were not touched; the build happens in its own release directory.` and, in mono, the step's last `fatal:`/`error` line · one action row: `Retry from build` and `Let an agent update` |
 
 Step rows, one per step, in order: `fetch` → `Fetch a1b2c3d`, `checkout` →
 `Check out a1b2c3d`, `install` → `Install dependencies`, `build` → `Build`,

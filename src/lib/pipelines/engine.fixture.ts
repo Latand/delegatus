@@ -322,7 +322,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
   return finished;
 }
 
-async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, brief: { task?: string; spec?: string } = {}) {
+async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string } = {}) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");
@@ -348,8 +348,16 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
       agentEnv = { ...guard, ...agentPublicationIdentityEnv(source) };
       agentWorktree = input.cwd;
     });
+    if (launchError) {
+      h.ports.spawnReceipt = id => id === launchId ? failedReceipt(id, spawned.conversationId, launchError) : null;
+      h.ports.pathForConversation = () => null;
+      throw new Error(launchError);
+    }
     return { ...spawned, launchId };
   };
+  const agentGit = (args: string[], env?: Partial<NodeJS.ProcessEnv>) => realExec("git", args, agentWorktree!, {
+    ...agentEnv, GIT_AUTHOR_DATE: h.ports.now(), GIT_COMMITTER_DATE: h.ports.now(), ...env,
+  });
   // Agent Git commands and the controller share one deterministic clock.
   const git = async (cwd: string, ...args: string[]) => {
     const date = ["commit", "merge", "rebase", "am"].includes(args[0]!) ? h.ports.now() : undefined;
@@ -381,7 +389,7 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
   if (legacyReview) savePipelines([asStoredLegacyReviewLane(created.pipeline, created.convertedStages)]);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  return { root, origin, repo, base, h, git, id: created.pipeline.id, worktree: created.pipeline.worktreeDir };
+  return { root, origin, repo, base, h, git, agentGit, id: created.pipeline.id, worktree: created.pipeline.worktreeDir };
 }
 
 /** A successor lane created on an existing pull request branch: the branch is
@@ -1669,7 +1677,7 @@ async function stagedRecoveryHarness(
   const stages = spyOn(registry, "stageStructuredSpawn");
   const attempt = () => loadPipelines()[0]!.runs[0]!.attempts[0]!;
   const wake = async () => { clock += 61_000; await tickPipelines([], { ...h.ports }); };
-  return { h, registry, client, stages, attempt, wake, recover,
+  return { h, registry, client, stages, attempt, wake, recover, root,
     launchId: () => launchId, starts: () => starts, messages: () => messages, lookups,
     advance: (ms: number) => { clock += ms; }, failStatus: (n: number) => { statusFailures = n; } };
 }

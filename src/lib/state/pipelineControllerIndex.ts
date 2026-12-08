@@ -22,6 +22,12 @@ const predicates = (value: string) => {
     "pending-publication": `${at("delivery.active")} = 1 AND ${at("delivery.operation.state")} = 'pending'`,
     "closed-launch": `${at("state")} = 'closed' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
       AND json_extract(attempt.value, '$.state') != 'failed' AND json_extract(attempt.value, '$.verdict') IS NULL`)}`,
+    "stage-git-retirement": attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND (json_extract(attempt.value, '$.state') IN ('passed','failed','skipped')
+        OR json_extract(${value}, '$.state') IN ('closed','completed'))`),
+    "stage-git-failed-launch": `${at("state")} = 'needs_decision' AND ${attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
+      AND json_extract(attempt.value, '$.state') = 'needs_decision'
+      AND json_extract(attempt.value, '$.report') IS NULL AND json_extract(attempt.value, '$.completedAt') IS NULL`)}`,
     activation: attempt(`json_extract(attempt.value, '$.activation') IS NOT NULL`),
     "activation-close": `${at("activationCloseRequested")} = 1`,
     close: `${at("closeTeardown")} IS NOT NULL AND (${at("closeTeardown.phase")} != 'settled'
@@ -121,15 +127,23 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work', 'pipeline_controller_work_order',
       'pipeline_controller_work_insert', 'pipeline_controller_work_update', 'pipeline_controller_work_delete')
   `).all().map(row => row.name));
-  if (objects.size === 5) return;
   // A candidate MCP reader can precede the new Viewer's schema initialization.
   // Ordinary collection reads do not need this optional controller projection.
   if (!mayRunStateStartupMutation(directory)) return;
-  const installed = objects.has("pipeline_controller_work");
+  db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
+  const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
+  if (objects.size === 5 && version === 2) return;
+  const installed = objects.size === 5 && version === 2;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
   )`);
+  if (version !== 2) {
+    db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
+      DROP TRIGGER IF EXISTS pipeline_controller_work_update;
+      DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
+      DELETE FROM pipeline_controller_work`);
+  }
   db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
   const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
     .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
@@ -155,4 +169,5 @@ export function installPipelineControllerIndex(db: Database, directory: string):
       SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
       WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
   }
+  db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (2)");
 }
