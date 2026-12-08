@@ -698,6 +698,15 @@ test.each([["expired", 1], ["young", 2], ["answered", 3], ["streaming", 4], ["su
       process: { pid: process.pid, startIdentity: `fixture:${born / 1000}:0` },
     }, "live", entry.claimOwner!, entry.claimEpoch, true);
     const records: object[] = [{ type: "api-request", id: "fixture-api-request", timestamp: new Date(at).toISOString() }];
+    records.push(
+      { type: "tools-used", tools: ["Read"] },
+      { type: "last-prompt", lastPrompt: "Fixture prompt." },
+      { type: "session-owner" },
+      { type: "atis-latch" },
+      { type: "api-request-route", route: "messages" },
+      { type: "data-flow-records", records: [] },
+      { type: "queue-operation", operation: "enqueue" },
+    );
     if (control === "answered") records.push({ type: "assistant", timestamp: new Date(at + 1).toISOString(),
       message: { role: "assistant", content: [{ type: "text", text: "Fixture response." }] } });
     fs.writeFileSync(fixture.path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
@@ -762,6 +771,13 @@ test.each([["completed", 1], ["previous writer", 2], ["arrival only", 3], ["diff
         { type: "user", sessionId, uuid: promptUuid, timestamp: new Date(at - 1_000).toISOString(),
           message: { role: "user", content: input.content.text } },
         { type: "api-request", id: "fixture-api-request", timestamp: new Date(at).toISOString() },
+        { type: "tools-used", tools: ["Read"] },
+        { type: "last-prompt", lastPrompt: input.content.text },
+        { type: "session-owner", sessionId },
+        { type: "atis-latch" },
+        { type: "api-request-route", route: "messages" },
+        { type: "data-flow-records", records: [] },
+        { type: "queue-operation", operation: "enqueue" },
       ].map(record => JSON.stringify(record)).join("\n") + "\n");
       setSystemTime(new Date(at + 1));
       if (control === "arrival only") {

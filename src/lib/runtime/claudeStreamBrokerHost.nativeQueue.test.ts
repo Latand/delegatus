@@ -91,13 +91,19 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
       })).toBe("accepted");
       const promptAt = Date.parse(ledger.load(sessionId)[0]!.queuedAt!) + 1;
       const requestAt = promptAt + 1;
-      now = requestAt + DEFAULT_STALL_AFTER_MS;
+      now = requestAt + (proof === "consumed" ? 3 * 60_000 : DEFAULT_STALL_AFTER_MS);
       const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
       fs.mkdirSync(path.dirname(transcript), { recursive: true });
       fs.writeFileSync(transcript, [
         { type: "user", uuid: inputUuid, sessionId, timestamp: new Date(promptAt).toISOString(),
           message: { role: "user", content: proof === "digest-mismatch" ? "fixture unrelated prompt" : original.text } },
         { type: "api-request", id: "fixture-stalled-api", timestamp: new Date(requestAt).toISOString() },
+        { type: "tools-used", tools: ["Read"] },
+        { type: "last-prompt", lastPrompt: original.text },
+        { type: "session-owner", sessionId },
+        { type: "atis-latch" },
+        { type: "api-request-route", route: "messages" },
+        { type: "data-flow-records", records: [] },
       ].map(row => JSON.stringify(row)).join("\n") + "\n");
       const runtimeFile = path.join(directory, "journal.sqlite");
       journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
@@ -123,6 +129,7 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
         await f.until(() => journal!.operationResult(followup.operationId)?.receipt.status === "delivered");
         expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
         await f.finish(host, [followup.operationId]);
+        expect(host.resumeDeliveryUnresolved).toBe(false);
         // Later progress on a different turn hides the original open request.
         fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: new Date(now).toISOString(),
           message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixture follow-up completed." }] } }) + "\n");
@@ -137,7 +144,7 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
       journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
       f.store.invalidate(sessionId);
       host = await f.open(true);
-      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal");
+      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal" && !accepted);
       const heldTurns = f.store.load(sessionId).filter(event => event.kind === "item" && event.turnId === original.id);
       expect(heldTurns).toHaveLength(accepted && proof !== "terminal" ? 1 : 0);
       journal.executeOperation(followup);

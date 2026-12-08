@@ -32,7 +32,6 @@ import { procBackend } from "@/lib/proc";
 import { processIdentityStatus } from "@/lib/processIdentity";
 import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
 import { globalCache } from "@/lib/scanner/caches";
-import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { openClaudeApiRequest } from "./claudeApiRequest";
 import { captureProcessTree, signalDetachedProcessGroup, type ProcessSignal, type ProcessTreeCapture } from "@/lib/processGroup";
 import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/process";
@@ -986,7 +985,7 @@ async function recoverStalledClaudeInput(sessionId: string, states: ClaudeDelive
     || !states.some(owesClaudeTurn)) return null;
   const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
   const request = openClaudeApiRequest(tail);
-  if (!request || (options.turnSilence?.now ?? Date.now)() - request.at < DEFAULT_STALL_AFTER_MS) return null;
+  if (!request) return null;
   const input = claudeApiRequestPrompt(tail, request);
   if (!input || input.prompt.mergedSendUuids) return null;
   const { prompt, at: promptAt } = input;
@@ -1050,6 +1049,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private stdoutPaused = false;
   private nativeUncertain = false;
   private stalledTurnHeld = false;
+  private stalledTurnId: string | null = null;
   private nativePersistenceUncertain = false;
   // At most nativeWorkCount entries (the bounded in-flight reducer lane).
   private readonly nativeReducerDeadlines = new Set<Error>();
@@ -2478,7 +2478,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const heldTurns = new Set<string>();
     for (const event of stored) {
       if (event.kind === "turn-started") restoredTurn = event.turnId;
-      if (event.kind === "turn-ended") this.lastResultUuid = event.claudeResultUuid ?? null;
+      if (event.kind === "turn-ended") {
+        this.lastResultUuid = event.claudeResultUuid ?? null;
+        // A later turn boundary proves the conversation advanced past the
+        // recovered request, so its temporary hold no longer applies.
+        if (!heldTurns.has(event.turnId)) heldTurns.clear();
+      }
       if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
       if (event.kind === "attention") this.attentions.set(event.id, record(event.attention) ?? {});
       if (event.kind === "attention-resolved") this.attentions.delete(event.id);
@@ -2491,7 +2496,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
     }
     const owedTurns = this.deliveries.filter(state => owesClaudeTurn(state) && state.nativeConsumed?.turnId === state.entry.id);
-    this.stalledTurnHeld = owedTurns.some(state => heldTurns.has(state.entry.id));
+    const restoredHeldTurn = owedTurns.find(state => heldTurns.has(state.entry.id));
+    this.stalledTurnHeld = Boolean(restoredHeldTurn);
+    this.stalledTurnId = restoredHeldTurn?.entry.id ?? null;
     if (stalledTurn && !heldTurns.has(stalledTurn) && owedTurns.some(state => state.entry.id === stalledTurn)) {
       // Arrival can release queue admission while the interrupted turn still
       // needs recovery. Keep the held outcome across later broker adoptions.
@@ -2500,6 +2507,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       } });
       if (this.ledgerFailed) throw new Error("Claude recovery ledger is unavailable");
       this.stalledTurnHeld = true;
+      this.stalledTurnId = stalledTurn;
     }
     const projected = new Set(stored.filter(event => event.kind === "turn-ended").map(event => event.claudeResultUuid));
     const restoredProofs = new Set<string>();
@@ -2589,6 +2597,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.ledgerFailed = true;
       this.failWithoutLedger(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
+    }
+    if (event.kind === "turn-ended" && this.stalledTurnHeld && event.turnId !== this.stalledTurnId) {
+      this.stalledTurnHeld = false;
+      this.stalledTurnId = null;
     }
     this.eventWindowRevision += 1;
     this.eventWindow.append(sequenced);
