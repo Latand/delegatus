@@ -319,8 +319,6 @@ export async function commitAndAdoptStageBranch(
   if (adoption && sha !== adoption.head) return refused("the recorded stage branch head moved before adoption finished");
   const based = (await exec("git", ["merge-base", "--is-ancestor", pipeline.baseRef, sha], cwd));
   if (based.code !== 0) return refused(`the stage head does not descend from the pipeline base; ${based.stderr.trim()}`);
-  const mailboxRefusal = await checkMailboxes(sha);
-  if (mailboxRefusal) return mailboxRefusal;
   // Validate before the controller commits: a protected or foreign branch must
   // never receive even an automatic stage commit.
   const changes = adoption ? (await exec("git", ["status", "--porcelain"], cwd)) : null;
@@ -331,10 +329,6 @@ export async function commitAndAdoptStageBranch(
   const retained = (await exec("git", ["merge-base", "--is-ancestor", sha, committed.sha], cwd));
   if (stillOnSource.code !== 0 || stillOnSource.stdout.trim() !== checkedOut || retained.code !== 0) {
     return refused("the stage branch or history moved during its commit");
-  }
-  if (committed.sha !== sha) {
-    const refusal = await checkMailboxes(committed.sha);
-    if (refusal) return refusal;
   }
   if (!adoption) {
     const stageHead = committed.sha;
@@ -369,10 +363,13 @@ export async function commitAndAdoptStageBranch(
     const restored = (await exec("git", ["switch", "--no-overwrite-ignore", source], cwd));
     return refused(`fast-forwarding the pipeline branch: ${advanced.stderr.trim()}${restored.code === 0 ? "" : `; restoring the stage branch: ${restored.stderr.trim()}`}`);
   }
+  // Park identity repairs after adoption establishes the owned checkout.
+  // lastPassedCommit still names the predecessor until this check succeeds.
+  const mailboxRefusal = await checkMailboxes(committed.sha);
   const finalHead = (await exec("git", ["rev-parse", "HEAD"], cwd));
   const finalBranch = (await exec("git", ["branch", "--show-current"], cwd));
   if (finalHead.code !== 0 || finalHead.stdout.trim() !== committed.sha || finalBranch.code !== 0 || finalBranch.stdout.trim() !== destination) {
     return refused("the adopted checkout moved before acceptance");
   }
-  return committed;
+  return mailboxRefusal ?? committed;
 }

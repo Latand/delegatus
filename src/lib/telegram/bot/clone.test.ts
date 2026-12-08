@@ -62,7 +62,7 @@ beforeEach(async () => {
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat), privateRefusal: () => directory.privateRefusal(),
+    privateRefusal: () => directory.privateRefusal(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -245,7 +245,6 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, kind) => directory.invalidate(r, kind), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -464,7 +463,6 @@ test.each(["document", "media"] as const)("pairing-only MCP %s reports unavailab
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, reason) => directory.invalidate(r, reason), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -525,4 +523,27 @@ test("allowlist and authority changes during lookup or HTTP preparation prevent 
   port.send = (r, input, options) => { relay.paused = true; return originalSend(r, input, options); };
   await expect(send("paused-before-emission")).rejects.toMatchObject({ code: "chat_not_allowed" });
   expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a text-only clone receives escaped link HTML and a rejected mention retries as its label", async () => {
+  answer = () => sends.length === 1 ? { status: 422, body: { error: { code: "telegram_rejected", key_state: "unused" } } }
+    : { body: cloneReceipt(102) };
+  const source = '<b> [Person & Co](tg://user?id=7) [site](https://example.org/?x=1&y=2)';
+  await send("clone-links", source);
+  const link = '<a href="https://example.org/?x=1&amp;y=2">site</a>';
+  expect(sends.map(post => [post.parse_mode, post.text])).toEqual([
+    ["HTML", `&lt;b&gt; <a href="tg://user?id=7">Person &amp; Co</a> ${link}`],
+    ["HTML", `&lt;b&gt; Person &amp; Co ${link}`],
+  ]);
+  expect(sends[0]!.client_key).not.toBe(sends[1]!.client_key);
+  expect(await send("clone-links", source)).toMatchObject({ alreadySent: true, messageIds: [102] });
+  expect(sends).toHaveLength(2);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+
+test("a plain message still fits a clone when its escaped HTML would exceed the wire limit", async () => {
+  const prefix = "&".repeat(4095);
+  await send("clone-label-only", prefix + "[P](tg://user?id=7)");
+  expect(sends).toHaveLength(1);
+  expect(sends[0]).toMatchObject({ text: prefix + "P", parse_mode: null });
 });

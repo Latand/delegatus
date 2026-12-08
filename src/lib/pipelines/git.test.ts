@@ -12,7 +12,7 @@ import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
 import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
+import { appendGitConfigOverride, checkStageCommitMailboxes, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
@@ -22,7 +22,7 @@ import { shortId } from "@/lib/shortIds";
 import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, writePublicationCheckReceipt } from "../git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
 import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
 import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
 
@@ -2375,6 +2375,39 @@ test("publication excludes the remote base and lane tips and admits a forge comm
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
+test.each([false, true])("stage mailbox checks resolve an unseen remote base tip (invalid stage commit: %s)", async invalidStageCommit => {
+  const box = await publishSandbox();
+  try {
+    const cwd = box.subject.worktreeDir;
+    const identity = controllerCommitIdentityEnv();
+    const wrongMailbox = ["fixture", "example.invalid"].join("@");
+    const commitWithWrongAuthor = async (repo: string, message: string) => {
+      const made = await realExec("git", ["commit", "--allow-empty", "-m", message], repo,
+        { ...identity, GIT_AUTHOR_EMAIL: wrongMailbox });
+      expect(made.code, made.stderr).toBe(0);
+      return git(repo, "rev-parse", "HEAD");
+    };
+    const published = await commitWithWrongAuthor(box.repo, "already published");
+    await git(box.repo, "push", "-q", "origin", "main");
+    await git(cwd, "merge", "--ff-only", published);
+
+    const writer = path.join(box.root, "upstream");
+    await git(box.root, "clone", "-q", "--no-local", box.origin, writer);
+    expect(await realExec("git", ["commit", "--allow-empty", "-m", "remote advance"], writer, identity))
+      .toMatchObject({ code: 0 });
+    await git(writer, "push", "-q", "origin", "main");
+    const tip = await git(writer, "rev-parse", "HEAD");
+    expect((await realExec("git", ["cat-file", "-e", `${tip}^{commit}`], cwd)).code).not.toBe(0);
+
+    const privateAncestor = invalidStageCommit ? await commitWithWrongAuthor(cwd, "unpublished history") : null;
+    const head = await box.commit("stage.txt", "stage output\n");
+    const refusal = await checkStageCommitMailboxes(box.subject, head, realExec);
+    if (privateAncestor) expect(refusal).toContain(`${shortId(privateAncestor)} author identity`);
+    else expect(refusal).toBeNull();
+    expect(await git(cwd, "rev-parse", "refs/remotes/origin/main")).toBe(published);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test.each(["stale fork base", "missing fork base"] as const)("fork publication proves inherited identity history from the verified PR base (%s)", async forkState => {
   const box = await publishSandbox();
   try {
@@ -2465,14 +2498,23 @@ test.each(["pure", "assertion", "privacy", "started", "cleanup"] as const)("admi
 test.each([1, 3] as const)("capability %i uses its own publication path and lands one push", async capability => {
   const box = await publishSandbox();
   const execPath = process.execPath;
+  const { CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS } = process.env;
+  const ledger = path.join(box.root, "privacy-wait");
+  const acquireSlot = capability === 3 ? installedPrivacyAdmission() : undefined;
+  let owner: PublicationPrivacySlot | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  let observedWait = false;
   const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const inheritedBun = process.env.LLV_GATE_BUN;
   const containerRuntime = "/usr/local/bin/bun-container";
   try {
+    delete process.env.CI;
+    process.env.LLV_GATE_LOCK_DIR = path.join(box.root, "locks");
+    fs.mkdirSync(ledger);
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0 }));
     fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
     fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
     const head = await box.commit("change.txt", "accepted work\n");
@@ -2496,10 +2538,22 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
           expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
           expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
         }
+        if (acquireSlot) {
+          owner = await acquireSlot();
+          process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
+          watcher = fs.watch(ledger, () => {
+            if (!owner || !fs.readdirSync(ledger).some(file => file.endsWith(".json"))) return;
+            observedWait = true;
+            owner.release();
+            owner = undefined;
+          });
+        }
         writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(env!), "a".repeat(64), {}, 1, 123_456);
         return { code: 0, stdout: "", stderr: "" };
       }
       if (command === "git" && args[0] === "push") {
+        expect(observedWait).toBe(Boolean(acquireSlot));
+        expect(env?.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED).toBe(acquireSlot ? "1" : undefined);
         pushes.push(options?.timeoutMs ?? 0);
       }
       return realExec(command, args, cwd, env, options);
@@ -2514,6 +2568,12 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     expect(pushes).toEqual([(capability === 3 ? PUBLICATION_TRANSPORT_HOOK_MS : PUBLICATION_TRANSPORT_MS) + PUBLICATION_PACK_MARGIN_MS]);
     expect(await box.originHead()).toBe(head);
   } finally {
+    watcher?.close();
+    owner?.release();
+    for (const [name, value] of Object.entries({ CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     if (inheritedReceipt === undefined) delete process.env.LLV_GATE_PUBLICATION_RECEIPT;
     else process.env.LLV_GATE_PUBLICATION_RECEIPT = inheritedReceipt;
     if (inheritedBun === undefined) delete process.env.LLV_GATE_BUN;

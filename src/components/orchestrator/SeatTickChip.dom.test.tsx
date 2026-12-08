@@ -44,7 +44,7 @@ const { SeatTickChip } = await import("./SeatTickChip");
 const { resetSeatTickSettingsCacheForTests, seedSeatTickSettings } = await import("./useSeatTickSettings");
 const { fetchOrchestratorSeat } = await import("./useOrchestratorSeat");
 const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole");
-const { setLocale } = await import("@/lib/i18n");
+const { setLocale, translate } = await import("@/lib/i18n");
 
 const PROJECT = "viewer";
 /* Every instant in a fixture is relative to the clock the component reads:
@@ -1764,3 +1764,40 @@ test("the open and close of a chip's popover is told to the list that holds its 
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(seen.at(-1)).toBe(false);
 });
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the Legatus seat's tick panel names Legatus and no orchestrator, in ${locale}`, async () => {
+    setLocale(locale);
+    try {
+      const legatus = "legatus:install-1";
+      const base = record();
+      getAnswer = record({
+        project: legatus,
+        settings: { ...base.settings, project: legatus, reason: "watch the seats", instructionLines: [{ text: "watch the seats", author: { kind: "manager", conversationId: "conversation_legatus", project: legatus, seatEpoch: 1 }, at: ago(5) }] },
+        effective: { ...base.effective, reason: "watch the seats", isDefault: false, configured: true },
+      });
+      const host = dom.document.createElement("div");
+      dom.document.body.append(host);
+      const root = createRoot(host as unknown as HTMLElement);
+      roots.add(root);
+      const node = () => <SeatTickChip project={legatus} projectName={translate(locale, "legatus.title")} />;
+      const settled = async () => {
+        for (let round = 0; round < 4; round += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          flushSync(() => root.render(node()));
+        }
+      };
+      flushSync(() => root.render(node()));
+      await settled();
+      chip().focus();
+      flushSync(() => chip().click());
+      await settled();
+      const panel = popover()!;
+      expect(panel.textContent).toContain(translate(locale, "legatus.form.seatTick.wakesHead"));
+      const named = [...panel.querySelectorAll("[aria-label],[title]")].flatMap((entry) => [entry.getAttribute("aria-label") ?? "", entry.getAttribute("title") ?? ""]);
+      expect([panel.textContent ?? "", ...named].join("\n")).not.toMatch(/orchestrator|оркестр/i);
+    } finally {
+      setLocale("en");
+    }
+  });
+}

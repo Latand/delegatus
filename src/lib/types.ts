@@ -14,14 +14,13 @@ export type RootKey =
   | "copilot-sessions"
   | "antigravity-sessions";
 
-export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity";
-export type Activity = "live" | "recent" | "stalled" | "idle";
-export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity";
+export type ConversationRoot = RootKey | "opencode-sessions";
 
-/** The engines that write a structured transcript the Viewer parses — every
-    `Engine` except `"shell"`, whose background tasks are plain output logs.
-    Named once so the readers that must switch on the dialect (title and search
-    text, turn state, model, effort, the feed) all agree on the same set. */
+export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity" | "opencode";
+export type Activity = "live" | "recent" | "stalled" | "idle";
+export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity" | "opencode";
+
+/** The engines handled by the file-based transcript and turn parsers. */
 export type TranscriptEngine = Extract<Engine, "codex" | "claude" | "openclaw" | "copilot" | "antigravity">;
 
 declare const epochSecondsBrand: unique symbol;
@@ -154,7 +153,7 @@ export interface FileEntry {
       controls resolve and fence ownership again when the operator acts. */
   controlHost?: { conversationId: string; transport: "structured" };
   path: string;
-  root: RootKey;
+  root: ConversationRoot;
   /** Path relative to its root. */
   name: string;
   project: string;
@@ -633,6 +632,9 @@ export interface LogChunk {
   /** Current file size in bytes. */
   size: number;
   data: string;
+  /** Non-append-only feed snapshot owning these byte offsets. */
+  revision?: string;
+  reset?: true;
 }
 
 /** One action on the activity timeline, extracted from a transcript tail. */

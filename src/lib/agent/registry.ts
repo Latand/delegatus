@@ -33,6 +33,7 @@ import { stagedLaunchRecovery } from "@/lib/runtime/stagedRecovery";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { assertNotOperatorStateUnderTest, assertStateStartupMutation, mayRunStateStartupMutation, MCP_PROBE_READ_ONLY_ENV } from "@/lib/stateOwnership";
 import { hotStateWriterRevision, withHotStateAuthorityAttempt } from "@/lib/state/hotStateAuthority";
+import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
 import { assertStateMutationAllowed, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import {
@@ -132,7 +133,7 @@ import {
   type AntigravityAgentStatesView,
   SqliteAgentRegistryStore,
   registryCollectionPage, type RowCollection,
-  registryRowsMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
+  registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
   registryConversationsForEntryKey, registryConversationKeysForEntryKey, registryHasEntryKeyIndex,
   sqliteRegistryStoreImported, registryLivenessRows, registryRowProjection, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
   type RegistryDeliveryCompactionChanges, type RegistryRowProjector,
@@ -261,7 +262,7 @@ export function structuredClaimIdentity(owner: string): ProcessIdentity | null {
 }
 
 /** Indexed by generation; cleanup custody survives any change of claimant. */
-function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
+export function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
   return registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(receipt =>
     receipt.key?.engine === key.engine && receipt.hostSetup?.adoptionClaimEpoch !== undefined
       && !receipt.hostSetup.cleanupConfirmed);
@@ -533,6 +534,15 @@ export interface StructuredSetupCleanupEvidence {
   cleanupUnresolvedPids?: number[];
   /** Roots a pre-termination snapshot or a verified owned stop covered. */
   cleanupCovered?: ProcessIdentity[];
+}
+
+interface DeferredStructuredSpawnFailure {
+  launchId: string;
+  conversationId: string;
+  setupStartedAt: string;
+  owner: ProcessIdentity;
+  reason: string;
+  evidence: StructuredSetupCleanupEvidence;
 }
 
 interface StructuredSpawnFailureClaim {
@@ -2390,7 +2400,7 @@ const CLAIMABLE_RECEIPT_STATES = new Set(["starting", "pane-bound", "host-verifi
 
 type LaunchSetupReceipt = Pick<SpawnReceipt, "hostSetup" | "key" | "state" | "admissionOwner">;
 
-function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
+export function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
   return !receipt.key && !receipt.hostSetup?.cleanupConfirmed ? receipt.hostSetup : undefined;
 }
 
@@ -2541,10 +2551,28 @@ export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdent
     !!identity && Number.isInteger(identity.pid) && identity.pid > 0);
 }
 
-function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
-  return receipt.state === "failed" && receipt.transport === "structured"
+function unstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  return receipt.transport === "structured"
     && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
     && receipt.artifactLifecycle !== "materialized" && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  return receipt.state === "failed" && unstagedStructuredSetup(receipt);
+}
+
+function ownsDeferredSetupFailure(receipt: SpawnReceipt | null | undefined, failure: DeferredStructuredSpawnFailure): receipt is SpawnReceipt {
+  return !!receipt?.admissionOwner && !!receipt.hostSetup && receipt.purpose === "launch"
+    && (receipt.state === "starting" || receipt.state === "failed") && unstagedStructuredSetup(receipt)
+    && receipt.conversationId === failure.conversationId && receipt.hostSetupStartedAt === failure.setupStartedAt
+    && receipt.admissionOwner.bootEpoch === failure.owner.bootEpoch
+    && sameRecordedProcessIdentity(receipt.admissionOwner, failure.owner);
+}
+
+function hasSetupCleanupEvidence(evidence: StructuredSetupCleanupEvidence): boolean {
+  return !!(evidence.refused?.length || evidence.startWithheld?.length || evidence.cleanupCovered?.length
+    || evidence.cleanupSurvivors?.length || evidence.cleanupUnresolvedPids?.length
+    || evidence.cleanupIncomplete || evidence.cleanupTreeUnverified);
 }
 
 /** Failed before staging, with complete, confirmed setup custody if it began. */
@@ -2553,6 +2581,13 @@ export function failedUnstagedLaunchSetup(receipt: SpawnReceipt): boolean {
   return receipt.purpose === "launch" && failedUnstagedStructuredSetup(receipt)
     && (setup ? setup.cleanupConfirmed === true && !setup.cleanupIncomplete && setupTreeProvenGone(receipt, setup)
       : !receipt.hostSetupStartedAt);
+}
+
+function settleOwnedSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity | undefined,
+  evidence: StructuredSetupCleanupEvidence | undefined): void {
+  if (!owner || !receipt.admissionOwner || !sameRecordedProcessIdentity(receipt.admissionOwner, owner) || !receipt.hostSetup) return;
+  if (evidence) settleSetupCleanup(receipt, receipt.hostSetup, evidence, true);
+  if (receipt.hostSetup.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) receipt.admissionOwner = null;
 }
 
 function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
@@ -3204,7 +3239,7 @@ function preserveStructuredScope(current: StructuredHostColumns | null | undefin
   return { ...next, scope };
 }
 
-function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentity[] | undefined {
+function normalizeStructuredTerminationSurvivors(value: unknown, minimumPid = 2): ProcessIdentity[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error("structured termination survivor evidence is malformed");
   return value.map((identity: unknown) => {
@@ -3212,7 +3247,7 @@ function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentit
       throw new Error("structured termination survivor identity is malformed");
     }
     const candidate = identity as Partial<ProcessIdentity>;
-    if (!Number.isSafeInteger(candidate.pid) || candidate.pid! <= 1
+    if (!Number.isSafeInteger(candidate.pid) || candidate.pid! < minimumPid
       || (typeof candidate.startIdentity !== "string" && candidate.startIdentity !== null)
       || (candidate.bootEpoch !== undefined && typeof candidate.bootEpoch !== "string" && candidate.bootEpoch !== null)) {
       throw new Error("structured termination survivor identity is malformed");
@@ -3223,6 +3258,38 @@ function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentit
       ...(candidate.bootEpoch === undefined ? {} : { bootEpoch: candidate.bootEpoch }),
     };
   });
+}
+
+function parseDeferredSetupFailure(text: string): DeferredStructuredSpawnFailure {
+  const record = JSON.parse(text) as Partial<DeferredStructuredSpawnFailure> | null;
+  const evidence = record?.evidence;
+  if (!record || typeof record.launchId !== "string" || !record.launchId
+    || typeof record.conversationId !== "string" || !record.conversationId
+    || typeof record.setupStartedAt !== "string" || !Number.isFinite(Date.parse(record.setupStartedAt))
+    || typeof record.reason !== "string" || !record.reason
+    || !evidence || typeof evidence !== "object" || Array.isArray(evidence)
+    || !hasSetupCleanupEvidence(evidence)) throw new Error("invalid deferred setup failure");
+  normalizeStructuredTerminationSurvivors([record.owner], 1);
+  for (const field of ["startWithheld", "cleanupSurvivors", "cleanupCovered"] as const) {
+    normalizeStructuredTerminationSurvivors(evidence[field]);
+  }
+  if (evidence.refused !== undefined) {
+    if (!Array.isArray(evidence.refused)) throw new Error("invalid refused setup identities");
+    for (const item of evidence.refused) {
+      if (typeof item?.engine !== "boolean") throw new Error("invalid refused setup identity");
+      normalizeStructuredTerminationSurvivors([item.identity]);
+    }
+  }
+  if (evidence.cleanupUnresolvedPids !== undefined
+    && (!Array.isArray(evidence.cleanupUnresolvedPids)
+      || evidence.cleanupUnresolvedPids.some(pid => !Number.isSafeInteger(pid) || pid <= 0))) {
+    throw new Error("invalid unresolved setup identities");
+  }
+  if ((evidence.cleanupIncomplete !== undefined && evidence.cleanupIncomplete !== true)
+    || (evidence.cleanupTreeUnverified !== undefined && evidence.cleanupTreeUnverified !== true)) {
+    throw new Error("invalid deferred setup flags");
+  }
+  return record as DeferredStructuredSpawnFailure;
 }
 
 function storedPaneAgent(value: AgentRegistryEntry): ProcessIdentity | null {
@@ -5940,6 +6007,7 @@ export class AgentRegistry {
   private readonly writerDeadlineMs: number | undefined;
   private writerAdmissionTail: Promise<void> = Promise.resolve();
   private launchSetupCleanupAfter = "";
+  private deferredSetupFailureAfter = "";
   private readonly mcpGrantPolicy: McpGrantPolicy | undefined;
   private readonly sqliteStore: SqliteAgentRegistryStore | null;
   private antigravityStuckCount: number | undefined;
@@ -7049,6 +7117,18 @@ export class AgentRegistry {
       ? this.sqliteStore!.withMutationBatch(write) : write();
   }
 
+  /** Whether a writer on this SQLite path also fences delivery mutations. */
+  deliveryWriterSharesDatabase(databaseFilename: string): boolean {
+    if (this.sqliteMode !== "read" && this.sqliteMode !== "sqlite") return false;
+    try {
+      // SQLite WAL paths follow symlinks. Compare canonical paths so a
+      // hard link with separate WAL and shared-memory files cannot match.
+      return fs.realpathSync(this.sqliteStore!.filename) === fs.realpathSync(databaseFilename);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * {@link deliveryWrite} for a caller that may not wait at all, because it
    * runs inside another synchronous lock (account retirement holds the
@@ -7512,6 +7592,22 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** The recipient's deliveries whose outcome nobody confirmed: the operation
+      owners its `incomingDeliveryHealth.uncertain` counts, open or settled as
+      unverified, in admission order. Bounded keyed reads; nothing is changed. */
+  unconfirmedDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
+    return this.readKeyed(file => {
+      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
+      const keys = new Set(ids.flatMap(id => ["pending", "terminal"].flatMap(custodyState => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+        { field: "conversationId", value: id }, { field: "custodyState", value: custodyState },
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT))));
+      return [...keys].flatMap(key => {
+        const owner = file.deliveryOperationOwners[key];
+        return owner?.incomingUncertaintyObserved ? [clone(owner)] : [];
+      }).sort((left, right) => (left.admissionSeq ?? 0) - (right.admissionSeq ?? 0) || left.createdAt.localeCompare(right.createdAt));
+    }, { skipColdKeyInitialization: true });
+  }
+
   heldDeliveryById(id: string): HeldDelivery | undefined {
     return this.readKeyed(file => {
       const row = file.heldDeliveries[id];
@@ -7692,6 +7788,17 @@ export class AgentRegistry {
       .filter(entry => Boolean(entry.structuredHost)).length);
   }
 
+  workerConversationAliases(ids: readonly string[]): Map<string, string> {
+    return this.readKeyed(file => {
+      const result = new Map<string, string>();
+      for (const id of ids) {
+        const canonical = resolveConversationAlias(file, id as ViewerConversationId);
+        for (const alias of conversationIdsResolvingTo(file, canonical)) result.set(alias, canonical);
+      }
+      return result;
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Latest launch directories for worker counting, without registry inventory. */
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.workerSeatContexts(ids);
@@ -7713,6 +7820,32 @@ export class AgentRegistry {
       const entry = file.entries[id];
       return entry ? detachedRow(entry) : null;
     });
+  }
+
+  /** Native switch inventory. Read host generations, turns and membership in
+      one indexed snapshot while the old Viewer still owns the apply. */
+  deploymentHostTurns() {
+    return this.readKeyed(file => registryHotKeysMatching(file, "entries", "structuredHost.kind",
+      ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"]).flatMap(hostKey => {
+        const entry = file.entries[hostKey];
+        if (!entry?.structuredHost) return [];
+        const conversation = registryConversationsForEntryKey(file, hostKey).find(row =>
+          !row.supersededBy && row.engine === entry.key.engine && row.generations.at(-1)?.id === entry.key.sessionId);
+        const releasedBusy = (entry.status === "dead" || entry.status === "unhosted") && entry.host === null
+          && conversation?.turn.state === "busy" && (entry.key.engine === "claude" || entry.key.engine === "codex");
+        if (!releasedBusy && !LIVE_CHILD_HOST_STATES.has(entry.status)) return [];
+        const membership = conversation && file.memberships[conversation.id];
+        const pipeline = membership?.find(row => row.kind === "pipeline");
+        const reviewer = membership?.find(row => row.kind === "flow" && row.role === "reviewer");
+        const stage = pipeline ? { pipelineId: pipeline.containerId, stageId: pipeline.stageId, attempt: pipeline.round } : null;
+        return [{ conversationId: conversation?.id ?? null, hostKey, claimEpoch: entry.claimEpoch,
+          process: entry.structuredHost!.process ? { ...entry.structuredHost!.process } : null,
+          turnRef: entry.structuredHost!.activeTurnRef, stage,
+          ...(reviewer ? { reviewer: { flowId: reviewer.containerId, round: reviewer.round } } : {}),
+          watching: releasedBusy || !!conversation && conversation.turn.state !== "busy" && !entry.structuredHost!.activeTurnRef,
+          owner: stage ? "pipeline controller" as const : reviewer
+            ? "review flow" as const : ["codex", "claude"].includes(entry.key.engine) ? "structured startup" as const : "operator" as const }];
+      }), { skipColdKeyInitialization: true });
   }
 
   /** Current credential identity for the seat's stdio MCP heartbeat. */
@@ -7750,6 +7883,24 @@ export class AgentRegistry {
       const receipt = registryRowsMatching(file,"receipts","clientAttemptId",clientAttemptId)[0];
       return receipt ? clone(receipt) : null;
     });
+  }
+
+  /** Host liveness paired with an idempotent launch receipt. Setup completion
+      alone never proves that the structured agent has exited. */
+  spawnHostStateForClientAttempt(clientAttemptId: string): "live" | "dead" | "unknown" {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt) return "unknown";
+      if (receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted") return "dead";
+      if (!receipt.key) return "unknown";
+      const entry = file.entries[sessionKeyId(receipt.key)];
+      if (!entry || entry.status === "dead" || entry.status === "unhosted") return "dead";
+      const host = entry.structuredHost;
+      const identity = host?.exitProcess ?? host?.process ?? entry.hostExitProcess;
+      if (!identity) return "unknown";
+      const status = processIdentityStatus(identity);
+      return status === "alive" ? "live" : status === "dead" ? "dead" : "unknown";
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Bounded original operations for an explicit pipeline history repair.
@@ -7996,6 +8147,89 @@ export class AgentRegistry {
 
   openSpawnReceipts(): SpawnReceipt[] {
     return this.readKeyed(file => clone(registryOpenSpawnReceipts(file)));
+  }
+
+  private deferredSetupFailureDirectory(): string {
+    return `${this.filename}.setup-failures`;
+  }
+
+  /** Preserve the launch owner's evidence even when the registry writer is unavailable. */
+  async retainDeferredSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity, reason: string,
+    evidence: StructuredSetupCleanupEvidence): Promise<void> {
+    if (!receipt.hostSetupStartedAt || !hasSetupCleanupEvidence(evidence) || !receipt.admissionOwner
+      || !sameRecordedProcessIdentity(owner, receipt.admissionOwner)) return;
+    const failure: DeferredStructuredSpawnFailure = {
+      launchId: receipt.launchId, conversationId: receipt.conversationId, setupStartedAt: receipt.hostSetupStartedAt,
+      owner: receipt.admissionOwner, reason, evidence,
+    };
+    if (!ownsDeferredSetupFailure(receipt, failure)) return;
+    const directory = this.deferredSetupFailureDirectory();
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    const written = await writeJsonDurablyIfCurrent(path.join(directory, `${crypto.randomUUID()}.json`), failure,
+      () => ownsDeferredSetupFailure(this.spawnReceipt(receipt.launchId), failure));
+    if (written && process.platform !== "win32") {
+      const parent = await fs.promises.open(path.dirname(directory), "r");
+      try { await parent.sync(); } finally { await parent.close(); }
+    }
+  }
+
+  /** Replay only the small queue of proofs awaiting the registry writer. The
+      transaction rechecks the original setup even if another process read the
+      same proof or terminalized the receipt before this pass. */
+  async reconcileDeferredSetupFailures(limit: number, assertActive: () => void): Promise<{ examined: number; terminalized: string[] }> {
+    const directory = this.deferredSetupFailureDirectory();
+    const names = await fs.promises.readdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") console.error("[spawn] deferred setup failures could not be listed", { code: error.code });
+      return [];
+    });
+    const sorted = names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).sort();
+    const start = Math.max(0, sorted.findIndex(name => name > this.deferredSetupFailureAfter));
+    const records: Array<{ filename: string; failure: DeferredStructuredSpawnFailure }> = [];
+    const selected = sorted.slice(start, start + Math.min(limit, LAUNCH_SETUP_CLEANUP_BATCH));
+    for (const name of selected) {
+      assertActive();
+      const filename = path.join(directory, name);
+      try {
+        records.push({ filename, failure: parseDeferredSetupFailure(await fs.promises.readFile(filename, "utf8")) });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("[spawn] deferred setup failure could not be read", { record: name });
+        }
+      }
+      this.deferredSetupFailureAfter = name;
+    }
+    const examined = records.length;
+    if (!records.length) return { examined, terminalized: [] };
+    assertActive();
+    const written = await this.deliveryWrite({ label: "spawn.recover-setup-failure", operationId: records[0]!.failure.launchId }, () => {
+      assertActive();
+      return this.mutate(file => {
+        const terminalized: SpawnReceipt[] = [];
+        for (const { failure } of records) {
+          const current = file.receipts[failure.launchId];
+          if (!ownsDeferredSetupFailure(current, failure)) continue;
+          if (current.state === "failed") {
+            settleOwnedSetupFailure(current, failure.owner, failure.evidence);
+          } else {
+            const claim = this.claimStructuredSpawnFailure(file, failure.launchId, failure.reason, {
+              releaseSetupOwner: failure.owner, setupCleanupEvidence: failure.evidence,
+            });
+            if (claim.claimed && claim.receipt) terminalized.push(claim.receipt);
+          }
+        }
+        return terminalized;
+      });
+    });
+    if (!written.acquired) return { examined, terminalized: [] };
+    // The SQLite commit now owns the evidence. Removing an obsolete record
+    // also requires the transaction's observation of its changed owner.
+    for (const { filename } of records) {
+      await fs.promises.rm(filename, { force: true }).catch((error: NodeJS.ErrnoException) => {
+        console.error("[spawn] settled setup failure record could not be removed", { record: path.basename(filename), code: error.code });
+      });
+    }
+    for (const receipt of written.value) this.reportFailedLaunch(receipt);
+    return { examined, terminalized: written.value.map(receipt => receipt.launchId) };
   }
 
   /** Fresh custody at the deploy cut, including exec with missing evidence. */
@@ -10164,17 +10398,7 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
-    if (options.setupCleanupEvidence && receipt.admissionOwner
-      && options.releaseSetupOwner
-      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
-      && receipt.hostSetup) {
-      settleSetupCleanup(receipt, receipt.hostSetup, options.setupCleanupEvidence, true);
-    }
-    if (options.releaseSetupOwner && receipt.admissionOwner
-      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
-      && receipt.hostSetup?.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) {
-      receipt.admissionOwner = null;
-    }
+    settleOwnedSetupFailure(receipt, options.releaseSetupOwner, options.setupCleanupEvidence);
     const refusalCause = error.replace(/^structured spawn interrupted before identity staging: /, "");
     if (!receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.key && !receipt.pane
       && !receipt.verifiedHost && !receipt.artifactPath

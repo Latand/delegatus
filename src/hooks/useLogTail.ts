@@ -163,6 +163,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
      the same cached snapshot the render switched to. */
   const winRef = useRef(view.win);
   const sizeRef = useRef(view.size);
+  const revisionRef = useRef<string | undefined>(undefined);
   const tickTimeRef = useRef<Date | null>(view.tickTime);
   const hasMoreRef = useRef(view.hasMore);
   const offsetRef = useRef(0);
@@ -277,6 +278,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     const cached = path ? readTailCache(path, capRef.current, file?.size ?? null) : null;
     winRef.current = cached?.win ?? { lines: [], start: 0 };
     offsetRef.current = cached?.offset ?? 0;
+    revisionRef.current = undefined;
     startRef.current = cached?.historyStart ?? 0;
     tailRef.current = cached?.partial ?? "";
     firstRef.current = cached?.first ?? true;
@@ -299,6 +301,7 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     const unsubscribe = subscribeLog({
       path: target,
       getOffset: () => offsetRef.current,
+      getRevision: () => revisionRef.current,
       onChunk: (result) => {
         if (!alive || gen !== genRef.current) return;
         if ("transportError" in result) {
@@ -312,16 +315,17 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
           return;
         }
         const chunk = result as LogChunk;
+        revisionRef.current = chunk.revision;
         // A healthy idle heartbeat changes neither the transcript nor status.
         // The first answer and recovery from an error must still clear loading/error.
         // The snapshot is still saved: it carries the catalog size, which can
         // move while the transcript is idle and later rejects a truncated file.
-        if (healthyChunk.current && !anchorRef.current && !chunk.data
+        if (!chunk.reset && healthyChunk.current && !anchorRef.current && !chunk.data
           && chunk.offset === offsetRef.current && chunk.size === sizeRef.current) {
           saveSnapshot(target);
           return;
         }
-        if (offsetRef.current > chunk.size) {
+        if (chunk.reset || offsetRef.current > chunk.size) {
           if (anchorRef.current) discardRestored(target);
           else {
             resetWindow(target);
@@ -419,14 +423,16 @@ export function useLogTail(file: FileEntry | null, pausedInput = false, cap = 25
     olderBusyRef.current = true;
     setLoadingOlder(true);
     const gen = genRef.current;
+    const revision = revisionRef.current;
     try {
       let text = "";
       let start = startRef.current;
       // A chunk may end mid-line; hop further back until the first newline shows up.
       for (let hop = 0; hop < OLDER_CHUNK_HOPS; hop += 1) {
-        const res = await fetch(`/api/log?path=${encodeURIComponent(target)}&before=${start}&bytes=${OLDER_PAGE_BYTES}`);
+        const snapshot = revision ? `&revision=${encodeURIComponent(revision)}` : "";
+        const res = await fetch(`/api/log?path=${encodeURIComponent(target)}&before=${start}&bytes=${OLDER_PAGE_BYTES}${snapshot}`);
         const json = (await res.json()) as LogChunk | { error?: string };
-        if (gen !== genRef.current) return 0;
+        if (gen !== genRef.current || revision !== revisionRef.current) return 0;
         if ("error" in json && json.error) return 0;
         const chunk = json as LogChunk;
         text = chunk.data + text;

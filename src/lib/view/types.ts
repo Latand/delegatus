@@ -80,7 +80,7 @@ export interface SnapshotConversation {
   path: string;
   project: string;
   title: string;
-  engine: TranscriptEngine;
+  engine: TranscriptEngine | "opencode";
   model: string | null;
   activity: Activity;
   proc: FileEntry["proc"];

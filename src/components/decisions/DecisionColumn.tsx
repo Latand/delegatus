@@ -6,10 +6,11 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "@/components/icons";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import { usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
+import { SCROLL_FADE } from "@/components/scrollFade";
 import { useLocale } from "@/lib/i18n";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
-import { DecisionCard, DecisionRecord, DecisionRow, FoldedDecisionRow } from "./DecisionCard";
+import { DecisionCard, DecisionRecord, DecisionRow, FoldedDecisionRow, WithdrawDecision } from "./DecisionCard";
 import { SecretRequestCard, secretRequestTitle } from "./SecretRequestCard";
 import { useOperatorDecisions } from "./useOperatorDecisions";
 
@@ -109,10 +110,11 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* A request that named a form brings it into the column's view; a first
      paint scrolls nothing, so the board around the column stays put. */
   const expandedId = expanded?.id ?? null;
+  const focusedReview = focus?.reviewId ?? null;
   useEffect(() => {
-    if (seenFocus === null || !expandedId) return;
+    if (seenFocus === null || !expandedId || focusedReview !== expandedId) return;
     listRef.current?.querySelector<HTMLElement>(`[data-decision-review="${expandedId}"]`)?.scrollIntoView?.({ block: "nearest" });
-  }, [seenFocus, expandedId]);
+  }, [seenFocus, expandedId, focusedReview]);
   /* The pressed row or header leaves the page as it turns: its counterpart takes the focus. */
   useEffect(() => {
     const id = follow.current;
@@ -145,6 +147,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The card is the column's width less its gutter; a narrow column keeps the title. */
   const narrow = touch || (width > 0 && width < 460);
   const columns = width >= 624 && !touch ? 2 : 1;
+  const withdraw = (decision: OperatorDecisionView) => (
+    <WithdrawDecision busy={read.withdrawing === decision.id} failed={read.withdrawError === decision.id} onWithdraw={() => void read.withdraw(decision)} />
+  );
   let body: ReactNode;
   if (!read.loaded) {
     body = <p role="status" data-decision-list-state={read.failed ? "failed" : "loading"} className="m-0 px-1 py-2 text-body text-muted">{t(read.failed ? "decisions.failed" : "decisions.loading")}</p>;
@@ -161,24 +166,20 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       }
       const { decision } = row;
       return decision.id === expanded?.id
-      ? <div key={decision.id} className="flex shrink-0 flex-col gap-2">{decision.decision
-        ? <DecisionRecord key={decision.id} decision={decision} onCollapse={() => collapse(decision.id)}
+      ? decision.decision
+        ? <DecisionRecord key={decision.id} decision={decision} withdraw={withdraw(decision)} onCollapse={() => collapse(decision.id)}
           onRetry={() => void read.answer(decision.id, { retry: true }, decision)}
           retryError={read.error?.reviewId === decision.id && read.error.kind !== "revoke" ? read.error.message : null}
           onRevoke={() => read.answer(decision.id, { chosen: [], comment: "",
           answers: (decision.questions ?? []).map(question => ({ questionId: question.id, options: [0] })) }, decision)}
           revokeError={read.error?.reviewId === decision.id && read.error.kind !== "retry" ? read.error.message : null} />
-        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} />}
-      <div className="flex shrink-0 flex-col gap-2 px-3 pb-3">
-        <button type="button" data-decision-withdraw="" disabled={read.withdrawing === decision.id}
-          className="min-h-11 self-start text-ui font-semibold text-muted hover:text-primary"
-          onClick={() => void read.withdraw(decision)}>{t("decisions.withdraw")}</button>
-        {read.withdrawError === decision.id ? <p role="alert" data-decision-withdraw-error="" className="m-0 text-label text-danger">{t("decisions.withdrawFailed")}</p> : null}
-      </div>
-      </div>
+        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} withdraw={withdraw(decision)} />
       : <DecisionRow key={decision.id} decision={decision} onOpen={() => open(decision.id)} />;
     });
   }
+  /* Containment is for a list that scrolls itself. In a phone sheet and on the phone Legatus screen the list
+     grows to its rows and the sheet's body or the screen scrolls; contained there, a finger on a card moves
+     nothing, so the drag passes through to that scroller. */
   return (
     <div
       ref={listRef}
@@ -186,9 +187,9 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
       aria-label={t("decisions.listAria")}
       data-decision-list={rows.length + (tail?.count ?? 0)}
       data-decision-expanded={expandedId ?? ""}
-      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}
+      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}
     >
-      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
+      {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
       {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
       {tail?.count ? tail.node : null}

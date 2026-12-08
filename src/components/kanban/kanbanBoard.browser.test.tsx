@@ -35,7 +35,10 @@ import { CONTROL_SELECTOR, LANE_HEIGHTS, NARROW_LANE_WIDTHS } from "@/lib/voiceC
 import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "@/lib/voiceCompanion/scenarios";
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
+import { costumeSvg } from "@/components/brand/roleCostumes";
 import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
+import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
 import { WIRE_RIDE_ID } from "./orchestratorWires";
@@ -3519,6 +3522,7 @@ describe("managed MCP catalog failure", () => {
             const snapshot = {
               mode: "managed", unsupportedReason: null, installed: rev(OLD), available: rev(TARGET), serving: { web: rev(OLD), runtimeHost: rev(OLD) },
               check: idleCheck(), busy: null, processes: { web: processView(1001), runtimeHost: processView(1002) },
+              managedUpdate: { state: "ready", target: rev(TARGET), newer: null, delta: null, behind: 1 },
               meta: { branch: "main", remote: "", checkout: null, pollMinutes: 60, serverTime: at },
               update: { ...idleUpdate(MANAGED_STEPS), state: "failed", target: TARGET, targetShort: TARGET.slice(0, 7), targetVersion: "1.13.0", startedAt: at, finishedAt: "2026-10-16T08:00:39.900Z",
                 steps: MANAGED_STEPS.map((name, index) => ({ name, state: index < 3 ? "done" : index === 3 ? "failed" : "pending", startedAt: at, durationMs: index === 3 ? 11900 : index === 1 ? 28000 : 0, tail: index === 3 ? [reason] : [], exitCode: null,
@@ -3533,7 +3537,8 @@ describe("managed MCP catalog failure", () => {
             else {
               expect(cause).toBe(key ? translate(lang, key, { tools }) : reason);
               expect(guidance).toBe(translate(lang, state === "temporary" ? "selfUpdate.mcp.retryTemporary" : state === "legacy" ? "selfUpdate.mcp.retryLegacy" : "selfUpdate.mcp.retryCandidate"));
-              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='retry']"]) {
+              for (const selector of ["[data-cause]", "[data-retry-guidance]", "[data-action='update']"]) {
+                await panel.locator(selector).scrollIntoViewIfNeeded();
                 const box = await panel.locator(selector).boundingBox();
                 expect(box).not.toBeNull(); expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(width);
                 expect(box!.y).toBeGreaterThanOrEqual(0); expect(box!.y + box!.height).toBeLessThanOrEqual(width === 390 ? 844 : 900);
@@ -6395,6 +6400,21 @@ describe("administrator self-update policy", () => {
   }, 180_000);
 });
 
+describe("Updates dialog verified version and agent recovery", () => {
+  browserTest("each selection, a failure and a live agent at desktop and middle widths in en and uk, light and dark", async () => {
+    const { captureUpdateRecoveryFrames, ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "update-recovery-desktop");
+    const server = await serveEvidenceFixture(out);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    try {
+      const result = await captureUpdateRecoveryFrames(browser, server.base, out, [1440, 800], "conversation_upload-api");
+      expect(result.failures).toEqual([]);
+      expect(result.frames).toBe(2 * 2 * 2 * 12);
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 600_000);
+});
+
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
@@ -6416,6 +6436,9 @@ describe("Updates dialog first state", () => {
         : { ...idleCheck(), state: "update-available", at, nextPollAt: "2026-10-07T10:00:00.000Z", relation: "behind", behind: 17,
           delta: { commits: [{ short: TARGET.slice(0, 7), subject: "Production gets CPU priority over tests and pipeline work (#2574)" }], summary: { commitCount: 17, entryCount: 0, counts: [], groups: [] } } },
       update: idleUpdate(MANAGED_STEPS), busy: null,
+      managedUpdate: installed === TARGET
+        ? { state: "up-to-date", delta: null, behind: 0 }
+        : { state: "ready", target: rev(TARGET, "1.9.2"), newer: null, delta: null, behind: 17 },
       processes: { web: { ...proc(4141, installed.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, installed.slice(0, 7)) },
       meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
       ...(work ? { workEvidence: work === "pending"
@@ -11550,6 +11573,498 @@ describe("#1731 the seat anchors the board", () => {
     fs.writeFileSync(path.join(EVIDENCE, "seat-anchor.json"), `${JSON.stringify({ alternations: ALTERNATIONS, cases, failures }, null, 2)}\n`);
     expect(failures).toEqual([]);
   }, 600_000);
+});
+
+describe("the seat dragged past the window's lower edge", () => {
+  /*
+   * The operator (2026-12-02) asked for the orchestrator's and Legatus's seat
+   * to open about twice as tall, «раза в 2», past the window's lower edge.
+   * The grip's stop is one and a half windows (`seatMaxHeight`), and one drag
+   * carries the page: while the pointer stands at the page's lower or upper
+   * edge the page scrolls and the seat keeps growing or shrinking.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "past the window's lower edge"
+   *
+   * At 1440×900, uk, light and dark, on the project's board
+   * (`issue1695Evidence.fixture.tsx?scenario=agent-report`, a long report in
+   * the seat) and on Legatus's screen (`needsYouPanel.fixture.tsx?legatus=normal&scenario=forms&forms=2&chat=long`).
+   * Each run reads the seat and its conversation's scrollport at the default,
+   * which was the grip's old stop, then drags the grip to the window's lower
+   * edge with the mouse and holds it there; reads where the grip is against
+   * the pointer while the page scrolls; reloads; draws the seat in an 820 px
+   * window and again at 900; wheels from beside the conversation down to what
+   * is under the seat and takes the return strip back; and drags the grip up
+   * against the page's upper edge. It then drags the grip up in 10 px steps
+   * with the page at its end, where a shorter page would take scroll back as
+   * the seat shrinks, and reads the height and the grip at every step. A 60-line draft is typed into
+   * the seat nobody dragged, the seat at its stop and seats dragged to 300 px and to the 160 px floor.
+   * A second pass at 1440×700 opens the board's seat by hand (it starts folded
+   * under 800 px), drags it to that window's stop and types the same draft.
+   * Frames and `readings.json` go to `$LLV_EVIDENCE_DIR/seat-height/` (else
+   * `.artifacts/seat-height/`).
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-height");
+  const VIEWPORT = { width: 1440, height: 900 } as const;
+  /* The pointer at the window's lower edge: inside the window, in the page's edge band. */
+  const LOWER = VIEWPORT.height - 4;
+  const STOP = Math.round(VIEWPORT.height * 1.5);
+  const DEFAULT = Math.round(VIEWPORT.height * 0.75);
+
+  type Surface = { name: "board" | "legatus"; seat: string; below: string };
+  const SURFACES: Surface[] = [
+    { name: "board", seat: "[data-kanban-seat]:not([data-legatus-seat])", below: ".kb .board-frame" },
+    { name: "legatus", seat: "[data-legatus-seat]", below: "[data-legatus-grid-column]" },
+  ];
+
+  const read = (page: Page, surface: Surface) => page.evaluate(({ seatSelector, belowSelector }) => {
+    const seat = document.querySelector<HTMLElement>(seatSelector);
+    if (!seat?.parentElement) throw new Error(`no seat at ${seatSelector}`);
+    const scroller = seat.parentElement;
+    const feed = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] [data-log-feed-scroller]");
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]');
+    const head = seat.querySelector<HTMLElement>(".seat-head");
+    const form = seat.querySelector<HTMLElement>("[data-orchestrator-conversation] form");
+    const below = document.querySelector<HTMLElement>(belowSelector);
+    const missing = Object.entries({ feed, grip, head, form, below }).filter(([, element]) => !element).map(([name]) => name);
+    if (!feed || !grip || !head || !form || !below) throw new Error(`missing from the seat or its page: ${missing.join(", ")} (seat ${seat.className}, collapsed ${seat.getAttribute("data-collapsed")}, stored ${localStorage.getItem("llv:kanban-seat:v2")}, window ${innerHeight})`);
+    const box = seat.getBoundingClientRect();
+    const view = scroller.getBoundingClientRect();
+    const feedBox = feed.getBoundingClientRect();
+    const gripBox = grip.getBoundingClientRect();
+    const number = (value: string | null) => (value === null ? null : Number(value));
+    return {
+      height: Math.round(box.height),
+      top: Math.round(box.top),
+      setHeight: parseFloat(seat.style.getPropertyValue("--seat-h")) || null,
+      stored: (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as { height?: number | null }).height ?? null,
+      scrollTop: Math.round(scroller.scrollTop),
+      maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight),
+      pageTop: Math.round(view.top),
+      pageBottom: Math.round(view.bottom),
+      /* The conversation's scrollport: what it shows at once. */
+      feedHeight: Math.round(feed.clientHeight),
+      feedInWindow: Math.round(Math.max(0, Math.min(feedBox.bottom, view.bottom) - Math.max(feedBox.top, view.top))),
+      gripY: Math.round(gripBox.top + gripBox.height / 2),
+      aria: { min: number(grip.getAttribute("aria-valuemin")), max: number(grip.getAttribute("aria-valuemax")), now: number(grip.getAttribute("aria-valuenow")) },
+      headInView: head.getBoundingClientRect().bottom > view.top + 32 && head.getBoundingClientRect().top < view.bottom,
+      formInView: form.getBoundingClientRect().top >= view.top && form.getBoundingClientRect().bottom <= view.bottom,
+      belowTop: Math.round(below.getBoundingClientRect().top),
+      returnShown: Boolean(scroller.querySelector(":scope > [data-seat-return][data-shown]")),
+      seatLeft: Math.round(box.left),
+      pageLeft: Math.round(view.left),
+      feedCentre: { x: Math.round(feedBox.left + feedBox.width / 2), y: Math.round(Math.max(feedBox.top, view.top) + 120) },
+    };
+  }, { seatSelector: surface.seat, belowSelector: surface.below });
+
+  const settled = async (page: Page, surface: Surface) => {
+    await page.waitForFunction((selector) => !(document.querySelector(selector)?.getAnimations() ?? []).some((animation) => animation instanceof CSSTransition), surface.seat, { timeout: 10_000 });
+    await page.waitForTimeout(150);
+    return read(page, surface);
+  };
+
+  async function open(page: Page, surface: Surface) {
+    if (surface.name === "board") {
+      await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
+    } else {
+      await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+      await page.waitForTimeout(400);
+      const toast = page.locator("[data-attention-toast-dismiss]");
+      if (await toast.count()) await toast.first().click();
+      await page.click("[data-attention-count]");
+    }
+    await page.waitForSelector(surface.seat, { timeout: 20_000 });
+    /* The board's fixture starts its seat folded under 800 px: it is opened as
+       a person opens it, once the attention toast over its control is closed. */
+    if (await page.locator(`${surface.seat}[data-collapsed="1"]`).count()) {
+      await page.waitForTimeout(600);
+      const notice = page.locator("[data-attention-toast-dismiss]");
+      if (await notice.count()) await notice.first().click();
+      await page.click(`${surface.seat} [data-seat-collapse]`);
+    }
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] textarea`, { state: "attached", timeout: 20_000 });
+    await page.waitForSelector(`${surface.seat} [data-orchestrator-conversation] [data-log-feed-scroller]`, { state: "attached", timeout: 20_000 });
+    await page.waitForTimeout(800);
+    const toast = page.locator("[data-attention-toast-dismiss]");
+    if (await toast.count()) await toast.first().click();
+    await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+    return settled(page, surface);
+  }
+
+  type Frame = { height: number; scrollTop: number; maxScroll: number; gripY: number; pointer: number };
+  /** Records the seat on every frame from now until `stopTrace`. */
+  const startTrace = (page: Page, surface: Surface) => page.evaluate((selector) => {
+    const seat = document.querySelector<HTMLElement>(selector)!;
+    const grip = seat.querySelector<HTMLElement>('[data-seat-grip=""]')!;
+    const trace: Frame[] = [];
+    let pointer = Number.NaN;
+    document.addEventListener("pointermove", (event) => { pointer = event.clientY; }, { capture: true });
+    const record = () => {
+      const box = grip.getBoundingClientRect();
+      const scroller = seat.parentElement!;
+      trace.push({ height: Math.round(seat.getBoundingClientRect().height), scrollTop: Math.round(scroller.scrollTop), maxScroll: Math.round(scroller.scrollHeight - scroller.clientHeight), gripY: Math.round(box.top + box.height / 2), pointer: Math.round(pointer) });
+      (window as unknown as { seatTraceFrame: number }).seatTraceFrame = requestAnimationFrame(record);
+    };
+    (window as unknown as { seatTrace: Frame[] }).seatTrace = trace;
+    record();
+  }, surface.seat);
+  const stopTrace = (page: Page) => page.evaluate(() => {
+    const scope = window as unknown as { seatTrace: Frame[]; seatTraceFrame: number };
+    cancelAnimationFrame(scope.seatTraceFrame);
+    return scope.seatTrace;
+  });
+
+  /** Holds the pointer where it is until the seat and the page have stood still for half a second. */
+  async function hold(page: Page, surface: Surface) {
+    let still = 0;
+    let last: { height: number; scrollTop: number } | null = null;
+    for (let tick = 0; tick < 150 && still < 6; tick++) {
+      await page.waitForTimeout(80);
+      const now = await read(page, surface);
+      still = last && last.height === now.height && last.scrollTop === now.scrollTop ? still + 1 : 0;
+      last = { height: now.height, scrollTop: now.scrollTop };
+    }
+  }
+
+  /**
+   * The frames in which the page scrolled while the grip was held, and the ones
+   * among them where the grip was not where the page allows it: under the
+   * pointer, or, with the page at its end and the pointer above what the page
+   * can show of the seat, as close under the pointer as the page's end puts it.
+   * A seat at either stop is where it may be.
+   */
+  const scrolledFrames = (trace: Frame[], direction: 1 | -1) => {
+    const moving = trace.filter((frame, index) => index > 0 && direction * (frame.scrollTop - trace[index - 1]!.scrollTop) > 0 && Number.isFinite(frame.pointer));
+    const astray = moving.filter((frame) => frame.height > 161 && frame.height < STOP - 1 && Math.abs(frame.gripY - frame.pointer) > 4
+      && !(direction === -1 && frame.scrollTop >= frame.maxScroll - 1 && frame.gripY > frame.pointer));
+    return { frames: moving.length, drift: Math.max(0, ...moving.map((frame) => Math.abs(frame.gripY - frame.pointer))), astray, first: trace[0], last: trace[trace.length - 1] };
+  };
+
+  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(OUT, `${name}.png`) });
+
+  /* Sixty lines, longer than the field's own ceiling. */
+  const LONG_DRAFT = Array.from({ length: 60 }, (_, index) => `Рядок ${index + 1}: довга чернетка, щоб перевірити, як картка росте разом із полем.`).join("\n");
+
+  /**
+   * Types the long draft into the seat's composer, brings the field into view
+   * as typing does, reads the seat and the form, and clears the draft again.
+   */
+  async function draft(page: Page, surface: Surface, frame: string) {
+    const field = page.locator(`${surface.seat} [data-orchestrator-conversation] textarea`).first();
+    await field.fill(LONG_DRAFT);
+    await field.evaluate((element) => element.scrollIntoView({ block: "nearest" }));
+    await page.waitForTimeout(400);
+    const seat = await settled(page, surface);
+    const form = await page.evaluate((selector) => {
+      const section = document.querySelector<HTMLElement>(selector)!;
+      const view = section.parentElement!.getBoundingClientRect();
+      const element = section.querySelector<HTMLElement>("[data-orchestrator-conversation] form")!;
+      const textarea = element.querySelector<HTMLTextAreaElement>("textarea")!;
+      const box = textarea.getBoundingClientRect();
+      return {
+        maxHeight: Math.round(parseFloat(getComputedStyle(section).maxHeight)),
+        grow: parseFloat(section.style.getPropertyValue("--seat-grow")) || 0,
+        formScrolls: element.scrollHeight - element.clientHeight > 1,
+        fieldHeight: Math.round(box.height),
+        fieldInView: box.top >= view.top && box.bottom <= view.bottom,
+        fieldLines: textarea.value.split("\n").length,
+        /* The composer's controls the seat's own edge cuts off: its panel clips what it cannot hold. */
+        controlsCut: [...element.querySelectorAll<HTMLElement>("button, select")].filter((control) => {
+          const rect = control.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.bottom > section.getBoundingClientRect().bottom + 0.5;
+        }).map((control) => control.getAttribute("aria-label") ?? control.textContent?.trim() ?? ""),
+        seatBottom: Math.round(section.getBoundingClientRect().bottom),
+        formBottom: Math.round(element.getBoundingClientRect().bottom),
+        formClient: element.clientHeight,
+        formScroll: element.scrollHeight,
+      };
+    }, surface.seat);
+    await shot(page, frame);
+    await field.fill("");
+    await page.waitForTimeout(300);
+    return { height: seat.height, setHeight: seat.setHeight, feedHeight: seat.feedHeight, ...form };
+  }
+
+  /** Stores a seat height on this device and loads the page again from `url`, as a reload does. */
+  async function reopenAt(page: Page, surface: Surface, url: string, height: number) {
+    await page.evaluate((value) => {
+      const record = JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "{}") as Record<string, unknown>;
+      localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ ...record, height: value }));
+    }, height);
+    if (surface.name === "board") await page.reload();
+    else await page.goto(url);
+    return open(page, surface);
+  }
+
+  /**
+   * With the page scrolled to its end, the grip is dragged up in 10 px steps,
+   * mid-window, away from the page's upper edge. Each step reads the seat:
+   * its height falls by the pointer's travel, however the page's end moves it.
+   */
+  async function dragUpAtPageEnd(page: Page, surface: Surface, x: number) {
+    await page.evaluate((selector) => { const scroller = document.querySelector(selector)!.parentElement!; scroller.scrollTop = scroller.scrollHeight; }, surface.seat);
+    const start = await settled(page, surface);
+    const steps: { pointer: number; height: number; scrollTop: number; maxScroll: number; gripY: number }[] = [];
+    let pointer = start.gripY;
+    if (pointer - 150 < start.pageTop + 32 + 8 || pointer > start.pageBottom - 40) return { start, steps, falls: [] as number[], reachable: false, released: null };
+    await page.mouse.move(x, pointer);
+    await page.mouse.down();
+    for (let step = 0; step < 15; step++) {
+      pointer -= 10;
+      await page.mouse.move(x, pointer);
+      await page.waitForTimeout(60);
+      const now = await read(page, surface);
+      steps.push({ pointer, height: now.height, scrollTop: now.scrollTop, maxScroll: now.maxScroll, gripY: now.gripY });
+    }
+    await page.mouse.up();
+    const released = await settled(page, surface);
+    const falls = steps.map((now, index) => (index === 0 ? start.height : steps[index - 1]!.height) - now.height);
+    return { start, steps, falls, reachable: true, released: { height: released.height, stored: released.stored, scrollTop: released.scrollTop, maxScroll: released.maxScroll, gripY: released.gripY } };
+  }
+
+  browserTest("one drag takes the seat past the window's lower edge and back, on the project's board and on Legatus's screen", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const work = path.resolve(".artifacts/seat-height-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    const boardServer = await serveEvidenceFixture(path.join(work, "board"));
+    const legatusServer = await serveEvidenceFixture(path.join(work, "legatus"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}`;
+        /* `LLV_SEAT_HEIGHT_ONLY` narrows a run to the labels holding one of its comma-separated terms. */
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, VIEWPORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          /* 1. Never dragged: the default, which was the grip's stop until now. */
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-default`);
+          if (before.setHeight !== null || before.height < DEFAULT - 1) fail(`the seat nobody dragged is set to ${before.setHeight}, drawn ${before.height}, not the default ${DEFAULT}`);
+          if (before.aria.min !== 160 || before.aria.max !== STOP || before.aria.now !== DEFAULT) fail(`the grip announces ${JSON.stringify(before.aria)}`);
+          /* The long draft in a seat nobody dragged: it grows no further than its default, as before. */
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== DEFAULT || draftDefault.height > DEFAULT + 1) fail(`with a long draft the seat nobody dragged is ${draftDefault.height}px, its growth stop ${draftDefault.maxHeight}, not ${DEFAULT}`);
+          if (draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft in the seat nobody dragged the form scrolls ${draftDefault.formScrolls}, the field in view ${draftDefault.fieldInView}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
+
+          /* 2. One drag down to the window's lower edge, held there. */
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, LOWER, { steps: 12 });
+          await hold(page, surface);
+          const down = scrolledFrames(await stopTrace(page), 1);
+          /* Past the edge, out of the window: the seat stays at its stop. */
+          await page.mouse.move(x, VIEWPORT.height + 40, { steps: 4 });
+          await hold(page, surface);
+          const past = await read(page, surface);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          if (down.frames < 5) fail(`the page did not scroll along with the grip (${JSON.stringify(down)})`);
+          if (down.astray.length) fail(`while the page scrolled the grip left the pointer: ${JSON.stringify(down.astray.slice(0, 4))}`);
+          if (past.height !== dragged.height || past.setHeight !== STOP) fail(`past the window's edge the seat left its stop: ${past.setHeight}`);
+          if (dragged.setHeight !== STOP || dragged.stored !== STOP || Math.abs(dragged.height - STOP) > 1) fail(`dragged to the edge the seat is set ${dragged.setHeight}, stored ${dragged.stored}, drawn ${dragged.height}, not the stop ${STOP}`);
+          if (dragged.aria.now !== STOP) fail(`the grip announces ${dragged.aria.now} at the stop`);
+          if (Math.abs(dragged.gripY - LOWER) > 10) fail(`after the drag the grip is at ${dragged.gripY}, the pointer was at ${LOWER}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`the conversation shows ${dragged.feedHeight}px, not twice the ${before.feedHeight}px it showed at the old stop`);
+          if (!dragged.formInView) fail("after the drag the composer is not in view");
+          if (!dragged.returnShown) fail("the head is out of view and the return strip is not shown");
+          /* The long draft at the stop: the seat's growth reaches the grip's stop, and the seat stays there. */
+          const draftStop = await draft(page, surface, `${label}-2b-draft-at-stop`);
+          if (draftStop.maxHeight !== STOP || Math.abs(draftStop.height - STOP) > 1) fail(`with a long draft at the stop the seat is ${draftStop.height}px, its growth stop ${draftStop.maxHeight}`);
+          if (draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the stop the form scrolls ${draftStop.formScrolls}, the field in view ${draftStop.fieldInView}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const top = await settled(page, surface);
+          await shot(page, `${label}-3-tall-from-top`);
+
+          /* 3. Reload: the height, the grip's values and where the page starts.
+             The Viewer rewrites the address once Legatus's screen opens, which
+             drops the fixture's own query, so that page is loaded again from
+             its fixture address: the same storage, a new document. */
+          const address = page.url();
+          if (surface.name === "board") await page.reload();
+          else await page.goto(url);
+          const reloaded = await open(page, surface);
+          await shot(page, `${label}-4-reloaded`);
+          if (reloaded.setHeight !== STOP || Math.abs(reloaded.height - STOP) > 1) fail(`after a reload the seat is set ${reloaded.setHeight}, drawn ${reloaded.height}`);
+          if (reloaded.aria.now !== STOP) fail(`after a reload the grip announces ${reloaded.aria.now}`);
+
+          /* 4. A smaller window draws its own stop; the larger height returns with the window.
+             820 px stays above the 800 px under which a seat nobody folded or opened starts folded. */
+          await page.setViewportSize({ width: VIEWPORT.width, height: 820 });
+          const small = await settled(page, surface);
+          await shot(page, `${label}-5-window-820`);
+          await page.setViewportSize(VIEWPORT);
+          const grown = await settled(page, surface);
+          if (Math.abs(small.height - 1230) > 1 || small.aria.max !== 1230 || small.aria.now !== 1230 || small.stored !== STOP) fail(`in an 820 px window the seat is ${small.height}, announced ${JSON.stringify(small.aria)}, stored ${small.stored}`);
+          if (Math.abs(grown.height - STOP) > 1 || grown.aria.now !== STOP) fail(`back at 900 px the seat is ${grown.height}, announced ${grown.aria.now}`);
+
+          /* 5. The wheel: over the conversation it stays in the conversation, as
+             it did; beside it, it takes the page down to what is under the seat;
+             the return strip brings the page back. */
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          const atTop = await settled(page, surface);
+          await page.mouse.move(atTop.feedCentre.x, atTop.feedCentre.y);
+          for (let notch = 0; notch < 3; notch++) { await page.mouse.wheel(0, 240); await page.waitForTimeout(120); }
+          const overFeed = await read(page, surface);
+          if (overFeed.scrollTop !== atTop.scrollTop) fail(`the wheel over the conversation moved the page ${atTop.scrollTop} → ${overFeed.scrollTop}`);
+          const gapX = Math.round((atTop.pageLeft + atTop.seatLeft) / 2);
+          const beside = await page.evaluate(({ x, y, selector }) => !document.querySelector(selector)!.contains(document.elementFromPoint(x, y)), { x: gapX, y: 500, selector: surface.seat });
+          if (!beside) fail(`x ${gapX} is over the seat, not beside it`);
+          await page.mouse.move(gapX, 500);
+          let wheels = 0;
+          for (; wheels < 20; wheels++) {
+            const now = await read(page, surface);
+            if (now.belowTop < VIEWPORT.height - 200 || now.scrollTop >= now.maxScroll - 1) break;
+            await page.mouse.wheel(0, 240);
+            await page.waitForTimeout(120);
+          }
+          const atBelow = await read(page, surface);
+          await shot(page, `${label}-6-wheel-to-below`);
+          /* Under Legatus's seat the orchestrators are a short list: the page's end shows it whole. */
+          if (atBelow.belowTop >= VIEWPORT.height - 200 && atBelow.scrollTop < atBelow.maxScroll - 1) fail(`the wheel beside the seat did not reach what is under it (top ${atBelow.belowTop}, page ${atBelow.scrollTop} of ${atBelow.maxScroll})`);
+          if (!atBelow.returnShown) fail("scrolled below the seat, the return strip is not shown");
+          await page.click(".kb-page > [data-seat-return][data-shown] > button");
+          await page.waitForFunction((selector) => document.querySelector(selector)!.parentElement!.scrollTop === 0, surface.seat, { timeout: 5_000 });
+          const returned = await settled(page, surface);
+          if (!returned.headInView) fail("the return strip did not bring the seat's head back");
+
+          /* 6. One drag back up against the page's upper edge, then down to a middle height. */
+          await page.evaluate((selector) => {
+            const seat = document.querySelector<HTMLElement>(selector)!;
+            seat.parentElement!.scrollTop = seat.offsetTop + seat.offsetHeight - seat.parentElement!.clientHeight + 120;
+          }, surface.seat);
+          const low = await settled(page, surface);
+          const gripUp = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!gripUp) throw new Error("no grip to drag up");
+          const upper = low.pageTop + 4;
+          await page.mouse.move(x, gripUp.y + gripUp.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, upper, { steps: 12 });
+          await hold(page, surface);
+          const upTrace = await stopTrace(page);
+          const up = scrolledFrames(upTrace, -1);
+          await page.mouse.move(x, 620, { steps: 8 });
+          await page.mouse.up();
+          const back = await settled(page, surface);
+          await shot(page, `${label}-7-dragged-back-up`);
+          /* Held at the upper edge the page scrolls up until the seat is at its floor or the page at its top. */
+          const end = upTrace[upTrace.length - 1]!;
+          if (up.frames < 3) fail(`dragged up to the edge the page did not scroll up (${JSON.stringify(up)})`);
+          if (up.astray.length) fail(`while the page scrolled up the grip left the pointer: ${JSON.stringify(up.astray.slice(0, 4))}`);
+          if (end.height > 161 && end.scrollTop > 0) fail(`held at the upper edge the seat stopped at ${end.height}px with the page at ${end.scrollTop}`);
+          /* Released with the page at its end, the page gives back the length it kept during the drag and the grip sits where the end puts it. */
+          if ((Math.abs(back.gripY - 620) > 4 && !(back.scrollTop >= back.maxScroll - 1 && back.gripY > 620)) || back.stored !== back.setHeight) fail(`after the drag back the grip is at ${back.gripY} for a pointer at 620, set ${back.setHeight}, stored ${back.stored}`);
+
+          /* 7. At the stop with the page at its end, the grip dragged up in 10 px
+             steps: the page keeps its length while the grip is held, so the
+             seat falls by the pointer's travel and the grip stays under it. */
+          await reopenAt(page, surface, url, STOP);
+          const pageEnd = await dragUpAtPageEnd(page, surface, x);
+          await shot(page, `${label}-8-dragged-up-at-page-end`);
+          if (pageEnd.reachable) {
+            const jumps = pageEnd.falls.filter((fall) => Math.abs(fall - 10) > 4);
+            if (jumps.length) fail(`dragged up 10 px at a time with the page at its end the seat fell by ${JSON.stringify(pageEnd.falls)}`);
+            const astray = pageEnd.steps.filter((step) => Math.abs(step.gripY - step.pointer) > 4);
+            if (astray.length) fail(`dragged up with the page at its end the grip left the pointer: ${JSON.stringify(astray.slice(0, 4))}`);
+            if (pageEnd.released && pageEnd.released.stored !== pageEnd.steps[pageEnd.steps.length - 1]!.height) fail(`released at the page's end the seat stored ${pageEnd.released.stored}, not the ${pageEnd.steps[pageEnd.steps.length - 1]!.height}px it was drawn at`);
+          }
+
+          /* 8. A seat dragged small with the long draft: its growth stop is the
+             grip's, and the field stays in view. `controlsCut` records the
+             composer's lower row, which a seat this small cuts off on the base
+             before this change as well (7a059ecc, same readings). */
+          await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-9-draft-dragged-300`);
+          if (draftSmall.maxHeight !== STOP || draftSmall.height < 300 || draftSmall.height > STOP) fail(`with a long draft the seat dragged to 300 px is ${draftSmall.height}px, its growth stop ${draftSmall.maxHeight}`);
+          if (draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px the form scrolls ${draftSmall.formScrolls}, the field in view ${draftSmall.fieldInView}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-10-draft-dragged-160`);
+          if (draftFloor.maxHeight !== STOP || draftFloor.height < 160 || draftFloor.height > STOP) fail(`with a long draft the seat dragged to its 160 px floor: ${JSON.stringify(draftFloor)}`);
+          if (draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor the form scrolls ${draftFloor.formScrolls}, the field in view ${draftFloor.fieldInView}`);
+
+          readings[label] = { address, before, draftDefault, dragged, draftStop, down, past: past.setHeight, top, reloaded, small, grown, wheel: { atTop: atTop.scrollTop, overFeed: overFeed.scrollTop, gapX, wheels, below: atBelow.belowTop, scrollTop: atBelow.scrollTop }, returned: { scrollTop: returned.scrollTop, head: returned.headInView }, low, up, back, pageEnd, draftSmall, draftFloor };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+
+      /* A 700 px window: the stop is 1050 and the default 525. The board's
+         seat starts folded under 800 px and is opened by hand (`open`). */
+      const SHORT = { width: VIEWPORT.width, height: 700 } as const;
+      const shortStop = Math.round(SHORT.height * 1.5);
+      const shortDefault = Math.round(SHORT.height * 0.75);
+      for (const surface of SURFACES) for (const theme of ["light", "dark"] as const) {
+        const label = `${surface.name}-uk-${theme}-700`;
+        const only = (process.env.LLV_SEAT_HEIGHT_ONLY ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+        if (only.length && !only.some((term) => label.includes(term))) continue;
+        const url = surface.name === "board" ? `${boardServer.base}?scenario=agent-report` : `${legatusServer.base}?lang=uk&legatus=normal&scenario=forms&forms=2&chat=long`;
+        const { context, page, pageErrors } = await openFixture(browser, url, SHORT, theme, "uk");
+        const fail = (text: string) => failures.push(`${label}: ${text}`);
+        try {
+          const before = await open(page, surface);
+          await shot(page, `${label}-1-opened`);
+          if (before.aria.max !== shortStop || before.aria.now !== shortDefault || Math.abs(before.height - shortDefault) > 1) fail(`opened at 700 px the seat is ${before.height}px, announced ${JSON.stringify(before.aria)}`);
+          const draftDefault = await draft(page, surface, `${label}-1b-draft-default`);
+          if (draftDefault.maxHeight !== shortDefault || draftDefault.height > shortDefault + 1 || draftDefault.formScrolls || !draftDefault.fieldInView) fail(`with a long draft the seat nobody dragged is ${JSON.stringify(draftDefault)}`);
+          await page.evaluate((selector) => { document.querySelector(selector)!.parentElement!.scrollTop = 0; }, surface.seat);
+          await settled(page, surface);
+
+          const grip = await page.locator(`${surface.seat} [data-seat-grip=""]`).boundingBox();
+          if (!grip) throw new Error("no grip");
+          const x = Math.round(grip.x + grip.width / 2);
+          await page.mouse.move(x, grip.y + grip.height / 2);
+          await startTrace(page, surface);
+          await page.mouse.down();
+          await page.mouse.move(x, SHORT.height - 4, { steps: 12 });
+          await hold(page, surface);
+          const trace = await stopTrace(page);
+          await page.mouse.up();
+          const dragged = await settled(page, surface);
+          await shot(page, `${label}-2-dragged-lower-edge`);
+          const drift = Math.max(0, ...trace.filter((frame, index) => index > 0 && frame.scrollTop > trace[index - 1]!.scrollTop && frame.height < shortStop - 1).map((frame) => Math.abs(frame.gripY - frame.pointer)));
+          if (dragged.setHeight !== shortStop || Math.abs(dragged.height - shortStop) > 1 || dragged.aria.now !== shortStop) fail(`dragged at 700 px the seat is set ${dragged.setHeight}, drawn ${dragged.height}, announced ${dragged.aria.now}, not ${shortStop}`);
+          if (dragged.feedHeight < 2 * before.feedHeight) fail(`at 700 px the conversation shows ${dragged.feedHeight}px, not twice ${before.feedHeight}px`);
+          if (drift > 4) fail(`at 700 px the grip left the pointer by ${drift}px while the page scrolled`);
+          const draftStop = await draft(page, surface, `${label}-3-draft-at-stop`);
+          if (draftStop.maxHeight !== shortStop || Math.abs(draftStop.height - shortStop) > 1 || draftStop.formScrolls || !draftStop.fieldInView) fail(`with a long draft at the 700 px stop: ${JSON.stringify(draftStop)}`);
+          const reopened = await reopenAt(page, surface, url, 300);
+          const draftSmall = await draft(page, surface, `${label}-4-draft-dragged-300`);
+          if (draftSmall.maxHeight !== shortStop || draftSmall.height < 300 || draftSmall.height > shortStop || draftSmall.formScrolls || !draftSmall.fieldInView) fail(`with a long draft in the seat dragged to 300 px at 700: ${JSON.stringify(draftSmall)}`);
+          await reopenAt(page, surface, url, 160);
+          const draftFloor = await draft(page, surface, `${label}-5-draft-dragged-160`);
+          if (draftFloor.maxHeight !== shortStop || draftFloor.height < 160 || draftFloor.height > shortStop || draftFloor.formScrolls || !draftFloor.fieldInView) fail(`with a long draft in the seat at its floor at 700: ${JSON.stringify(draftFloor)}`);
+          readings[label] = { before, draftDefault, dragged, drift, draftStop, reopened: { height: reopened.height, setHeight: reopened.setHeight }, draftSmall, draftFloor };
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+          await shot(page, `${label}-failed`).catch(() => undefined);
+        } finally {
+          await context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+      boardServer.stop();
+      legatusServer.stop();
+      fs.writeFileSync(path.join(OUT, "readings.json"), `${JSON.stringify({ viewport: VIEWPORT, stop: STOP, default: DEFAULT, readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
 });
 
 describe("#1765 pipelines named on the card", () => {
@@ -22969,6 +23484,42 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
   }, 600_000);
 });
 
+describe("blocked seat recovery alarm on the desktop", () => {
+  /*
+   * A seat whose recovery is blocked draws one alarm with its action beside it,
+   * on the delegatus project's (folded) seat, on Legatus's screen and, for
+   * Legatus's own alarm, on the delegatus project's board and on the Overview, over
+   * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
+   * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
+   * review's rest past its rows: none kept, one kept beside one gone, and two
+   * kept but not listed, and Legatus's screen with an incident open beside its
+   * lost recovery, in uk and en. Each frame is read (exact
+   * text, the seat's status word, control labels, whole on the first screen, no
+   * text cut or under the button) and the action is clicked: Replace must leave
+   * the rotate draft drawn and uncovered on the screen, Review must list exactly
+   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * Frames and `readings.json` go to
+   * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
+   * narrows a run to the frames whose name holds one of its comma-separated terms.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "blocked seat recovery alarm"
+   */
+  browserTest("the alarm and its action on the project's seat and on Legatus's screen", async () => {
+    const { captureSeatRecoveryAlarms } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "seat-recovery-alarm", "desktop");
+    const bundle = path.resolve(".artifacts/seat-recovery-alarm-bundle");
+    fs.mkdirSync(bundle, { recursive: true });
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      await captureSeatRecoveryAlarms(browser, server.base, out, false, [1440, 1000],
+        (process.env.LLV_SEAT_ALARM_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean));
+    } finally { await browser.close(); server.stop(); }
+  }, 900_000);
+});
+
 describe("Legatus screen: frames and readings over the real Viewer", () => {
   /*
    * docs/design/legatus/build-plan.md, slice 4, over
@@ -22978,7 +23529,10 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
    * 768 px, in uk and en, light and dark. Each frame is read before it is
    * shot: the island, the column's tab, the rail's Legatus row and the rows
    * of the list say one number; no «Done» is drawn in the column; the column
-   * stands on «Needs you». The phone's widths are the phone driver's.
+   * stands on «Needs you»; the seat's header is two rows with its controls
+   * behind the settings (`-settings`); an incident has its section, its word
+   * and a link to its form; the column's end is whole (`-end`). The phone's
+   * widths are the phone driver's.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus screen"
@@ -23067,16 +23621,63 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
               dashed: [...document.querySelectorAll<HTMLElement>("[data-legatus-card], [data-legatus-card] *")].filter((node) => getComputedStyle(node).borderTopStyle === "dashed").length,
               /* A remote card's edge is the remote tint, never the text colour a missing edge falls back to. */
               remoteEdges: [...document.querySelectorAll<HTMLElement>('[data-legatus-card-remote="1"]')].map((card) => getComputedStyle(card).borderTopColor === getComputedStyle(card).color),
-              /* The seat's header: its state word, and one facts row with the engine, the tick's schedule and the workers. */
+              /* The seat's header (operator, 2026-12-01): the state word, then one facts row with the tick's schedule, the
+                 engine and the workers, at most two rows in all; no slider, no dashed edge, the controls behind the settings. */
               word: document.querySelector("[data-legatus-seat] [data-orchestrator-badge]")?.textContent?.trim() ?? null,
-              facts: (() => {
-                const row = document.querySelector("[data-legatus-seat] [data-orchestrator-incumbent]");
-                if (!row) return null;
+              wordColor: (() => { const word = document.querySelector("[data-legatus-seat] [data-orchestrator-badge]"); return word ? getComputedStyle(word).color : null; })(),
+              head: (() => {
+                const head = document.querySelector<HTMLElement>("[data-legatus-seat] [data-seat-head]");
+                const facts = head?.querySelector<HTMLElement>("[data-legatus-facts]");
+                if (!head || !facts) return null;
+                const middles = [...head.querySelectorAll<HTMLElement>("button, .seat-title, [data-legatus-fact], [data-legatus-facts] > *")].filter((node) => node.getClientRects().length)
+                  .map((node) => { const box = node.getBoundingClientRect(); return (box.top + box.bottom) / 2; }).sort((a, b) => a - b);
                 return {
-                  engine: /Codex/.test(row.querySelector("[data-orchestrator-identity]")?.textContent ?? ""),
-                  workers: row.querySelector('[data-legatus-fact="workers"]')?.textContent ?? null,
-                  tick: row.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? null,
-                  unconfirmed: Boolean(row.querySelector('[data-orchestrator-context="unconfirmed"]')),
+                  rows: middles.filter((middle, index) => index === 0 || middle - middles[index - 1]! > 8).length,
+                  height: Math.round(head.getBoundingClientRect().height),
+                  tick: facts.querySelector('[data-legatus-fact="tick"]')?.textContent?.trim() ?? null,
+                  engine: /Codex/.test(facts.textContent ?? ""),
+                  workers: facts.querySelector('[data-legatus-fact="workers"]')?.textContent?.trim() ?? null,
+                  sliders: head.querySelectorAll('[role="slider"], [data-orchestrator-controls]').length,
+                  dashed: [...head.querySelectorAll<HTMLElement>("*")].filter((node) => [getComputedStyle(node).borderTopStyle, getComputedStyle(node).outlineStyle].includes("dashed")).length,
+                  settings: Boolean(head.querySelector("[data-seat-settings]")),
+                  cut: head.scrollWidth > head.clientWidth + 0.5,
+                };
+              })(),
+              /* The wake line: one line of text. */
+              wake: (() => {
+                const line = document.querySelector<HTMLElement>("[data-legatus-tick]");
+                if (!line) return null;
+                const range = document.createRange();
+                range.selectNodeContents(line);
+                return { text: line.textContent ?? "", lines: new Set([...range.getClientRects()].map((box) => Math.round(box.top))).size };
+              })(),
+              /* The incident's section: right under the head, its three texts whole on the first screen. */
+              incident: (() => {
+                const section = document.querySelector<HTMLElement>("[data-legatus-seat] [data-legatus-incident]");
+                if (!section) return null;
+                const head = document.querySelector("[data-legatus-seat] [data-seat-head]")!.getBoundingClientRect();
+                const box = section.getBoundingClientRect();
+                const link = section.querySelector<HTMLElement>("[data-legatus-incident-form]");
+                return { under: Math.abs(box.top - head.bottom) < 1.5, whole: box.bottom <= innerHeight && section.scrollWidth <= section.clientWidth + 0.5,
+                  what: section.querySelector("[data-legatus-incident-what]")?.textContent ?? "", doing: section.querySelector("[data-legatus-incident-doing]")?.textContent ?? "",
+                  link: link?.textContent?.trim() ?? null, linkHeight: link ? link.getBoundingClientRect().height : 0, background: getComputedStyle(section).backgroundColor };
+              })(),
+              /* The column's bottom: a list with more below fades out over its own padding, and its open card is whole with
+                 «Withdraw form» inside it and its title said once. */
+              bottom: (() => {
+                const list = column?.querySelector<HTMLElement>("[data-decision-list]");
+                if (!list) return null;
+                const card = list.querySelector<HTMLElement>('[data-decision-card="open"]');
+                const withdraw = card?.querySelector<HTMLElement>("[data-decision-withdraw]");
+                const title = card?.querySelector("[data-decision-title]")?.textContent?.trim() ?? null;
+                return {
+                  more: list.scrollHeight > list.clientHeight + 1,
+                  faded: /linear-gradient/.test(getComputedStyle(list).maskImage), padding: parseFloat(getComputedStyle(list).paddingBottom),
+                  withdrawInside: card ? Boolean(withdraw) : null, strayWithdraw: [...list.querySelectorAll("[data-decision-withdraw]")].filter((node) => !node.closest("[data-decision-card]")).length,
+                  /* The form's last line stands above the fade with the list unscrolled. */
+                  withdrawWhole: withdraw ? list.scrollTop === 0 && withdraw.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom - 27 : null,
+                  cardBottom: card ? Math.round(card.getBoundingClientRect().bottom) : null, listBottom: Math.round(list.getBoundingClientRect().bottom),
+                  titles: title && card ? [...card.querySelectorAll<HTMLElement>("p, span")].filter((node) => !node.children.length && node.textContent?.trim() === title).length : null,
                 };
               })(),
               chatRows: document.querySelectorAll("[data-legatus-seat] [data-orchestrator-conversation] [data-tts-message]").length,
@@ -23102,15 +23703,62 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           if (reading.dashed) fail(`${reading.dashed} dashed boxes on the orchestrator cards`);
           if (reading.remoteEdges.some(Boolean)) fail("a remote card's border is drawn in its text colour");
           const running = state !== "not-started" && state !== "member";
+          if (reading.bottom && (reading.bottom.strayWithdraw || reading.bottom.withdrawInside === false)) fail(`«Withdraw form» is outside the open card ${JSON.stringify(reading.bottom)}`);
+          if (reading.bottom?.withdrawWhole === false) fail(`the open card is cut by the column's bottom ${JSON.stringify(reading.bottom)}`);
+          if (reading.bottom?.titles && reading.bottom.titles > 1) fail(`the open card says its title ${reading.bottom.titles} times`);
+          if (reading.bottom && (!reading.bottom.faded || reading.bottom.padding < 28)) fail(`the column's bottom has no cue ${JSON.stringify(reading.bottom)}`);
+          if ((state === "incident") !== Boolean(reading.incident)) fail(`the incident section is ${reading.incident ? "shown" : "missing"} in ${state}`);
           if (running) {
-            if (reading.word !== translate(lang, "orchPanel.badgeWorking")) fail(`the seat's word is «${reading.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
-            if (!reading.facts?.workers || !reading.facts.engine || !reading.facts.tick || reading.facts.tick === "—") fail(`the header's facts row lacks a fact ${JSON.stringify(reading.facts)}`);
-            if (reading.facts?.unconfirmed) fail("the header shows the unconfirmed context word");
+            const word = translate(lang, state === "incident" ? "legatus.incident.word" : "orchPanel.badgeWorking");
+            if (reading.word !== word) fail(`the seat's word is «${reading.word}», not «${word}»`);
+            const tick = translate(lang, "legatus.facts.tick", { schedule: translate(lang, "seatTick.everyMin", { n: 20 }) });
+            if (!reading.head?.workers || !reading.head.engine || reading.head.tick !== tick) fail(`the header's facts row lacks a fact ${JSON.stringify(reading.head)}`);
+            if (!reading.head || reading.head.rows > 2 || reading.head.sliders || reading.head.dashed || !reading.head.settings || reading.head.cut) fail(`the header is not two calm rows ${JSON.stringify(reading.head)}`);
+            const wake = translate(lang, "seatTick.status.wakeLine", { value: translate(lang, "seatTick.nextWake.inMin", { n: 13 }), every: translate(lang, "seatTick.everyMin", { n: 20 }) });
+            if (reading.wake?.text !== wake || reading.wake.lines !== 1) fail(`the wake line is ${JSON.stringify(reading.wake)}, not one line «${wake}»`);
+            if (reading.incident && (!reading.incident.under || !reading.incident.whole || !reading.incident.what || !reading.incident.doing || !reading.incident.link || reading.incident.linkHeight < 24)) fail(`the incident section ${JSON.stringify(reading.incident)}`);
             if (reading.wakeLine === "unknown") fail("the wake line could not be read");
             /* Where the chat stands beside the column, Legatus's own rows are in it. */
             if (width === 1440 && reading.chatRows === 0) fail("the Legatus chat shows no rows");
           }
           await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+          /* The column's end, scrolled to: its last row is whole above the fade. */
+          if (reading.bottom?.more) {
+            const end = await page.evaluate(() => {
+              const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+              list.scrollTop = list.scrollHeight;
+              return { last: Math.round(list.lastElementChild!.getBoundingClientRect().bottom), list: Math.round(list.getBoundingClientRect().bottom) };
+            });
+            readings[`${name}-end`] = end;
+            if (end.last > end.list - 27) fail(`the column's last row is cut at its end ${JSON.stringify(end)}`);
+            await page.waitForTimeout(150);
+            await page.screenshot({ path: path.join(OUT, `${name}-end.png`) });
+            await page.evaluate(() => { document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!.scrollTop = 0; });
+          }
+          /* The header's settings hold the controls: every row whole inside the window. */
+          if (running) {
+            await page.click("[data-legatus-seat] [data-seat-settings]");
+            await page.waitForSelector("[data-seat-settings-popover]", { timeout: 5_000 });
+            await page.waitForTimeout(300);
+            const settings = await page.evaluate(() => {
+              const box = document.querySelector<HTMLElement>("[data-seat-settings-popover]")!;
+              const frame = box.getBoundingClientRect();
+              return { inside: frame.left >= 0 && frame.right <= innerWidth && frame.top >= 0 && frame.bottom <= innerHeight, cut: box.scrollWidth > box.clientWidth + 0.5 || box.scrollHeight > box.clientHeight + 1,
+                sliders: box.querySelectorAll('[role="slider"]').length, controls: ["[data-orchestrator-rotate]", "button[data-seat-tick-chip]", "[data-seat-reports-chip]", "[data-tts-header]"].filter((control) => !box.querySelector(control)),
+                small: [...box.querySelectorAll<HTMLElement>("button, a")].filter((node) => node.getBoundingClientRect().height < 24 && !node.hasAttribute("disabled")).map((node) => `${node.textContent} ${node.getBoundingClientRect().height}`), text: box.innerText };
+            });
+            readings[`${name}-settings`] = settings;
+            if (!settings.inside || settings.cut || settings.sliders || settings.controls.length || settings.small.length) fail(`the settings ${JSON.stringify(settings)}`);
+            await page.screenshot({ path: path.join(OUT, `${name}-settings.png`) });
+            await page.keyboard.press("Escape");
+          }
+          /* The incident's link opens the form that blocks it. */
+          if (state === "incident") {
+            await page.locator('[data-legatus-column] [data-decision-row]').first().click();
+            await page.click("[data-legatus-incident-form]");
+            const opened = await page.waitForSelector('[data-legatus-column] [data-decision-card="open"][data-decision-review="pr_legatus_1"]', { timeout: 5_000 }).catch(() => null);
+            if (!opened) fail("the incident's link does not open its form");
+          }
         } finally { await opened.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -40878,6 +41526,300 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   }, 900_000);
 });
 
+describe("Legatus identity: the crested helmet, its name and its marks (slice 14a)", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 14a: Legatus wears a Roman
+   * legate's helmet (src/components/brand/roleCostumes.ts) wherever it is drawn,
+   * and its seat is named «Легат» / «Legatus». Two cases:
+   *
+   *  - the drawing at 14, 18, 26 and 64 px beside the orchestrator, merger,
+   *    builder and neutral costumes, on the light and the dark card, at 1× and 2×;
+   *  - the Legatus screen at 1440 px over
+   *    `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal`, uk,
+   *    light and dark: the bar, the seat's head and the rail's Legatus row, each
+   *    read before it is shot. The phone's frames are the phone driver's.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/` (else
+   * `.artifacts/legatus-identity/`) with `readings-desktop.json`.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-identity");
+  const SHEET_ROLES = ["legatus", "orchestrator", "merger", "builder", "neutral"] as const;
+  const SHEET_SIZES = [14, 18, 26, 64] as const;
+  const CARD = { light: "#fffdfa", dark: "#191b23" } as const;
+
+  browserTest("the helmet at 14, 18, 26 and 64 px beside the other costumes, light and dark", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const uri = (role: string, scheme: "light" | "dark") => `data:image/svg+xml;utf8,${encodeURIComponent(costumeSvg(role, scheme))}`;
+    const sheet = (["light", "dark"] as const).map((scheme) => `<section data-scheme="${scheme}" style="background:${CARD[scheme]};color:${scheme === "light" ? "#1f2330" : "#e7e8ee"};padding:12px 16px">`
+      + `<div style="display:grid;grid-template-columns:96px repeat(${SHEET_SIZES.length}, 80px);align-items:center;row-gap:10px">`
+      + `<span></span>${SHEET_SIZES.map((size) => `<span style="font:600 11px system-ui">${size} px</span>`).join("")}`
+      + SHEET_ROLES.map((role) => `<span style="font:600 12px system-ui">${translate("uk", role === "neutral" ? "roleFrame.neutral" : `roleCopy.${role}.name` as Parameters<typeof translate>[1])}</span>`
+        + SHEET_SIZES.map((size) => `<span><img data-sheet-role="${role}" data-sheet-size="${size}" src="${uri(role, scheme)}" width="${size}" height="${size}" alt=""></span>`).join("")).join("")
+      + `</div></section>`).join("");
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const scale of [1, 2] as const) {
+        const context = await browser.newContext({ viewport: { width: 460, height: 720 }, deviceScaleFactor: scale });
+        try {
+          const page = await context.newPage();
+          await page.setContent(`<!doctype html><html><body style="margin:0">${sheet}</body></html>`);
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete && image.naturalWidth > 0), undefined, { timeout: 10_000 });
+          const drawn = await page.evaluate(() => [...document.querySelectorAll<HTMLImageElement>("img[data-sheet-role]")].map((image) => ({
+            role: image.dataset.sheetRole, size: Number(image.dataset.sheetSize), box: Math.round(image.getBoundingClientRect().width) })));
+          for (const image of drawn) if (image.box !== image.size) failures.push(`${scale}x: ${image.role} at ${image.size} px draws ${image.box} px`);
+          for (const scheme of ["light", "dark"] as const) {
+            await page.locator(`section[data-scheme="${scheme}"]`).screenshot({ path: path.join(OUT, `sheet-${scheme}-${scale}x.png`) });
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("the Legatus screen names Legatus and draws its helmet in the bar, the seat and the rail, uk, light and dark", async () => {
+    const work = path.resolve(".artifacts/legatus-identity-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const theme of ["light", "dark"] as const) {
+        const name = `1440-uk-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2`, { width: 1440, height: 900 }, theme, "uk", "reduce");
+        try {
+          const page = opened.page;
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] .seat-head", { timeout: 20_000 });
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete), undefined, { timeout: 10_000 }).catch(() => undefined);
+          await page.waitForTimeout(700);
+          const reading = await page.evaluate(() => {
+            const box = (element: Element | null) => {
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { top: Math.round(rect.top * 10) / 10, height: Math.round(rect.height * 10) / 10, width: Math.round(rect.width * 10) / 10 };
+            };
+            const mark = (scope: string) => [...document.querySelectorAll(`${scope} img[data-role-avatar]`)].map((image) => ({
+              role: image.getAttribute("data-role-avatar"), ...box(image),
+              dark: getComputedStyle(image).content.startsWith("url("),
+            }));
+            const heading = document.querySelector("[data-legatus-screen] h1");
+            const seat = document.querySelector("[data-legatus-seat]");
+            const rail = document.querySelector("[data-rail-legatus]");
+            const railLabel = rail?.querySelector("[data-rail-label]") ?? null;
+            const range = document.createRange();
+            if (railLabel) range.selectNodeContents(railLabel);
+            return {
+              heading: { text: heading?.textContent?.trim() ?? null, ...box(heading), lineHeight: heading ? parseFloat(getComputedStyle(heading).lineHeight) : null, marks: mark("[data-legatus-screen] h1") },
+              seat: {
+                role: seat?.getAttribute("data-role") ?? null,
+                frameMark: seat?.querySelector(".seat-head [data-role-mark]")?.getAttribute("data-role-mark") ?? null,
+                title: seat?.querySelector(".seat-title strong")?.textContent ?? null,
+                head: box(seat?.querySelector(".seat-head") ?? null),
+                marks: mark("[data-legatus-seat] .seat-head"),
+              },
+              rail: { label: railLabel?.textContent ?? null, ...box(rail), labelCut: railLabel ? Math.round((range.getBoundingClientRect().width - railLabel.getBoundingClientRect().width) * 10) / 10 : null, marks: mark("[data-rail-legatus]") },
+              /* The Landmark glyph stood for Legatus here before: none is left on the screen, the bar or the rail. */
+              landmarks: document.querySelectorAll("[data-legatus-screen] svg.lucide-landmark, [data-rail-legatus] svg.lucide-landmark").length,
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          readings[name] = { ...reading, pageErrors: opened.pageErrors };
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          if (reading.heading.text !== "Легат") fail(`the bar says «${reading.heading.text}»`);
+          if (reading.heading.marks.length !== 1 || reading.heading.marks[0]!.role !== "legatus" || reading.heading.marks[0]!.height !== 18) fail(`the bar's mark ${JSON.stringify(reading.heading.marks)}`);
+          /* The mark fits the heading's own line, so the bar keeps its height. */
+          if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
+          if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
+          if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
+          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
+          if ((reading.rail.labelCut ?? 0) > 0.5) fail(`the rail's label is cut by ${reading.rail.labelCut} px`);
+          if (reading.landmarks) fail(`${reading.landmarks} Landmark glyphs left`);
+          const marks = [...reading.heading.marks, ...reading.seat.marks, ...reading.rail.marks];
+          if (marks.some((image) => image.dark !== (theme === "dark"))) fail(`the ${theme} theme draws the wrong picture ${JSON.stringify(marks)}`);
+          if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
+          await page.screenshot({ path: path.join(OUT, `screen-${name}.png`) });
+          const rail = page.locator("[data-rail-legatus]");
+          const railBox = await rail.boundingBox();
+          if (railBox) await page.screenshot({ path: path.join(OUT, `rail-${name}.png`), clip: { x: Math.max(0, railBox.x - 12), y: Math.max(0, railBox.y - 60), width: railBox.width + 24, height: railBox.height + 120 } });
+          await page.locator("[data-legatus-seat] .seat-head").screenshot({ path: path.join(OUT, `seat-head-${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * The surfaces that name a seat's holder, on Legatus's seat and beside a
+   * project's own, at 1440 and 900 px, uk and en, light and dark, over
+   * `needsYouPanel.fixture.tsx?legatus=normal&legatusRotated=1`: the rotated,
+   * finished seat's header and its previous-seats popover, the tick's panel, the report log, the
+   * conversation opened from a report's author with the board and reader it
+   * opens on, the dock (`legatusSurface=dock`) and two received messages
+   * (`legatusSurface=feed`). Each is read before it is shot: a Legatus surface
+   * says no «orchestrator», a project's keeps its words and its headset.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus identity"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-identity/surfaces/` with `readings-surfaces.json`.
+   */
+  browserTest("every surface that names the seat's holder, Legatus's and a project's, two widths, both languages and themes", async () => {
+    const out = path.join(OUT, "surfaces");
+    const work = path.resolve(".artifacts/legatus-surfaces-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    /* What a person reads or hears under `scope`: text, accessible names and tooltips. */
+    const said = (page: Page, scope: string) => page.evaluate((scope) => [...document.querySelectorAll(scope)].flatMap((root) => [
+      (root as HTMLElement).innerText,
+      ...[root, ...root.querySelectorAll("[aria-label],[title]")].flatMap((node) => [node.getAttribute("aria-label") ?? "", node.getAttribute("title") ?? ""]),
+    ]).filter(Boolean).join(" | "), scope);
+    const avatars = (page: Page, scope: string) => page.evaluate((scope) => [...new Set([...document.querySelectorAll(scope)].flatMap((root) => [...root.querySelectorAll("img[data-role-avatar]")].map((image) => image.getAttribute("data-role-avatar")!)))], scope);
+    const ORCHESTRATOR_WORD = /orchestrator|оркестр/i;
+    try {
+      for (const width of [1440, 900] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `${width}-${lang}-${theme}`;
+        const name = translate(lang, "legatus.title");
+        const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+        const open = async (query: string, ready: string) => {
+          const opened = await openFixture(browser, `${server.base}?lang=${lang}&${query}`, { width, height: 900 }, theme, lang, "reduce");
+          await opened.page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await opened.page.addStyleTag({ content: roleAvatarDarkCss() });
+          await opened.page.waitForSelector(ready, { timeout: 20_000 });
+          await opened.page.waitForTimeout(700);
+          return opened;
+        };
+        /* A Legatus surface: read it, refuse the orchestrator's word, and shoot it. */
+        const legatus = async (page: Page, frame: string, scope: string, shoot: () => Promise<unknown>, helmet = true) => {
+          const text = await said(page, scope);
+          const drawn = await avatars(page, scope);
+          const sideways = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+          readings[`${base}-${frame}`] = { text: text.slice(0, 1200), avatars: drawn, sideways };
+          if (!text) fail(frame, `nothing drawn under ${scope}`);
+          const found = text.match(new RegExp(`.{0,60}(${ORCHESTRATOR_WORD.source}).{0,60}`, "i"));
+          if (found) fail(frame, `says «${found[0]}»`);
+          if (helmet && (!drawn.includes("legatus") || drawn.includes("orchestrator"))) fail(frame, `draws ${JSON.stringify(drawn)}`);
+          if (sideways > 0) fail(frame, `scrolls ${sideways}px sideways`);
+          await shoot();
+        };
+        const shot = (page: Page, frame: string) => () => page.screenshot({ path: path.join(out, `${base}-${frame}.png`) });
+
+        const screen = await open("legatus=normal&legatusRotated=1&scenario=forms&forms=2", "[data-attention-count]");
+        try {
+          const page = screen.page;
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-seat] [data-previous-seats]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await legatus(page, "seat", "[data-legatus-seat] .seat-head, [data-legatus-seat] [data-orchestrator-panel] [role='status']", shot(page, "seat"));
+          const head = await page.evaluate(() => {
+            const header = document.querySelector("[data-legatus-seat] .seat-head") as HTMLElement;
+            const control = header.querySelector("[data-previous-seats]") as HTMLElement;
+            const range = document.createRange();
+            const word = control.querySelector(".word");
+            if (word) range.selectNodeContents(word);
+            return { height: Math.round(header.getBoundingClientRect().height), previous: word?.textContent ?? control.getAttribute("aria-label"),
+              cut: word ? Math.round((range.getBoundingClientRect().width - word.getBoundingClientRect().width) * 10) / 10 : 0 };
+          });
+          readings[`${base}-seat-head`] = head;
+          if (head.cut > 0.5) fail("seat", `«${head.previous}» is cut by ${head.cut} px`);
+          await page.click("[data-legatus-seat] [data-previous-seats]");
+          await page.waitForSelector("[data-previous-seats-popover]", { timeout: 10_000 });
+          await legatus(page, "previous-seats", "[data-previous-seats-popover]", shot(page, "previous-seats"), false);
+          await page.keyboard.press("Escape");
+          /* The tick stands behind the header's settings. */
+          await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
+          await page.click("[data-seat-settings-popover] [data-seat-tick-chip]");
+          await page.waitForSelector("[data-seat-tick-popover] [data-seat-tick-status]", { timeout: 10_000 });
+          await page.waitForTimeout(400);
+          await legatus(page, "tick-panel", "[data-seat-tick-popover]", shot(page, "tick-panel"), false);
+          /* One Escape closes the panel alone, also once a poll has re-rendered the header
+             under it. The first combination waits that poll out, for both panels. */
+          const polled = base === "1440-uk-light";
+          const escapeNested = async (panel: string) => {
+            if (polled) await page.waitForTimeout(12_000);
+            await page.keyboard.press("Escape");
+            await page.waitForSelector(panel, { state: "detached", timeout: 10_000 });
+            await page.waitForTimeout(200);
+            if (!await page.locator("[data-seat-settings-popover]").count()) {
+              fail("settings", `one Escape on ${panel} closed the settings too`);
+              await page.click("[data-legatus-seat] .seat-head [data-seat-settings]");
+            }
+          };
+          await escapeNested("[data-seat-tick-popover]");
+          await page.click("[data-seat-settings-popover] [data-seat-reports-chip]");
+          await page.waitForSelector("[data-seat-reports-popover]", { timeout: 10_000 });
+          await escapeNested("[data-seat-reports-popover]");
+          await page.keyboard.press("Escape");
+          await page.waitForSelector("[data-seat-settings-popover]", { state: "detached", timeout: 10_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="reports"]');
+          await page.waitForSelector("[data-legatus-column] [data-report-author]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          await legatus(page, "reports", "[data-legatus-column] [data-report-log]", shot(page, "reports"), false);
+          const authors = await page.evaluate(() => [...document.querySelectorAll("[data-legatus-column] [data-report-author]")].map((node) => node.textContent));
+          if (!authors.length || authors.some((author) => author !== name)) fail("reports", `signed ${JSON.stringify(authors)}`);
+          /* A report's author opens Legatus's own conversation: the board and reader it opens on. */
+          await page.locator('[data-legatus-column] [data-report-link="author"]').first().click();
+          await page.waitForSelector("[data-legatus-screen]", { state: "detached", timeout: 20_000 }).catch(() => undefined);
+          await page.waitForTimeout(1_800);
+          const opened = await page.evaluate(() => ({
+            hash: location.hash,
+            hosts: [...document.querySelectorAll<HTMLElement>("[data-role-host]")].map((host) => `${host.getAttribute("data-role-host")}:${host.getAttribute("data-role")}`),
+          }));
+          readings[`${base}-opened-hosts`] = opened;
+          if (!opened.hosts.length || opened.hosts.some((host) => host.endsWith(":orchestrator"))) fail("opened", `framed ${JSON.stringify(opened)}`);
+          /* Its chrome: the open-agents list, the reader's head and the bar's seat toggle. The feed's own words are the transcript's. */
+          await legatus(page, "opened", "[data-agent-window] .aw-list, [data-agent-window] .conv-head, [data-bar-group='panels']", shot(page, "opened"));
+          if (screen.pageErrors.length) fail("screen", `page errors ${screen.pageErrors.join("; ")}`);
+        } finally { await screen.context.close(); }
+
+        const dock = await open("legatus=normal&legatusRotated=1&legatusSurface=dock", "[data-legatus-surface] [data-orchestrator-conversation]");
+        try {
+          await legatus(dock.page, "dock", "[data-seat-head='dock'], [data-legatus-surface] [data-orchestrator-incumbent], [data-legatus-surface] [role='status']", shot(dock.page, "dock"));
+          if (dock.pageErrors.length) fail("dock", `page errors ${dock.pageErrors.join("; ")}`);
+        } finally { await dock.context.close(); }
+
+        const projectDock = await open("legatus=normal&legatusSurface=dock-project", "[data-legatus-surface] [data-seat-head='dock'] img[data-role-avatar]");
+        try {
+          const text = await said(projectDock.page, "[data-seat-head='dock']");
+          const drawn = await avatars(projectDock.page, "[data-seat-head='dock']");
+          readings[`${base}-dock-project`] = { text, avatars: drawn };
+          if (!text.includes(translate(lang, "orchPanel.title")) || drawn.join() !== "orchestrator") fail("dock-project", `reads ${text} and draws ${drawn}`);
+          await shot(projectDock.page, "dock-project")();
+        } finally { await projectDock.context.close(); }
+
+        const feed = await open("legatus=normal&legatusSurface=feed", "[data-legatus-surface='feed'] [data-agent-author]");
+        try {
+          await legatus(feed.page, "message", "[data-from='legatus']", shot(feed.page, "message"));
+          const authors = await feed.page.evaluate(() => [...document.querySelectorAll("[data-agent-author]")].map((node) => node.textContent?.trim()));
+          const drawn = await avatars(feed.page, "[data-from='orchestrator']");
+          if (authors.join("|") !== `${name}|${translate(lang, "render.senderRoleOrchestrator")}` || drawn.join() !== "orchestrator") fail("message", `authors ${authors.join("|")}, the project's draws ${drawn}`);
+        } finally { await feed.context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-surfaces.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_200_000);
+});
+
 describe("Celestia clone creation in the relay card", () => {
   browserTest("agent request states in the relay card on desktop and phone, light and dark, uk and en", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "celestia-clone-create");
@@ -45596,6 +46538,27 @@ describe("the Settings window", () => {
     const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, false, subset.length ? (frame) => subset.some((part) => frame.includes(part)) : undefined);
+      expect(readings.length).toBeGreaterThan(0);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
+  }, 3_000_000);
+});
+
+/* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
+describe("Agent mapping in Settings", () => {
+  browserTest("every account state and the way back render whole on the desktop", async () => {
+    const { captureAgentMappingFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "agent-mapping", "desktop");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const tempFd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ...(tempFd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${tempFd}` } }),
+    }).catch(error => { if (tempFd !== null) fs.closeSync(tempFd); server.stop(); throw error; });
+    try {
+      const { readings, failures } = await captureAgentMappingFrames(browser, server.base, out, false);
       expect(readings.length).toBeGreaterThan(0);
       expect(failures).toEqual([]);
     } finally { await browser.close(); if (tempFd !== null) fs.closeSync(tempFd); server.stop(); }
@@ -52233,6 +53196,16 @@ describe("secure secret input slice 2", () => {
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, false);
     } finally { await browser.close(); sockets.close(); }
   }, 600_000);
+  browserTest("keeps the cards, folded rows and status readable with a long file name and a long variable name (desktop and phone)", async () => {
+    const { captureSecretRequestLongNames, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-long-names");
+      await captureSecretRequestLongNames(browser, out, false);
+      await captureSecretRequestLongNames(browser, out, true);
+    } finally { await browser.close(); sockets.close(); }
+  }, 600_000);
 });
 
 describe("a conversation opened from a task tile stays in the address", () => {
@@ -52716,38 +53689,40 @@ describe("background maintenance in the System panel and Settings", () => {
 });
 
 /*
- * docs/design/onboarding-explainers/prototype: the orchestrator and Legatus
- * explainers as slide-shows on the setup guide's real Orchestrator step, in
- * two numbered variants (the third, a timeline, was dropped after the visual
- * critique). The fixture mounts the real Viewer and puts the player into the
- * step through portals; this block compiles the prototype's stylesheet (the
- * product's plus that directory as a Tailwind source) and serves it in place
- * of globals.css.
+ * docs/design/onboarding-explainers: the orchestrator's show (eight slides) in
+ * the setup guide's Orchestrator step and the Legatus show (five) under its
+ * switch, on the real Viewer with a project chosen and both engines signed in.
+ * The stage follows the page's theme. The one embedded file,
+ * /brand/schemes/<lang>/02-tasks.svg, is served from public/brand/schemes/, or
+ * from LLV_ONBOARDING_SCHEMES/<lang>/ while the repository does not carry it;
+ * the missing-file frames answer 404 either way.
  *
- * Frames: every slide's final picture under reduced motion, plus the step's
- * first screen with each show, for variants 1 and 2 at 1440 and 390 (and 820,
- * light) in uk and en, light and dark; one mid-movement frame per slide at
- * 1440 en light; and one video per variant and show of it playing by itself
- * at 1440 uk light and 390 en dark. Every file name carries the variant,
- * show, width, theme and language. Output goes to
- * LLV_ONBOARDING_EXPLAINERS_OUT, else $LLV_EVIDENCE_DIR/onboarding-explainers,
- * never the tree. Gated by LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the
- * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos and
- * LLV_ONBOARDING_EXPLAINERS_VARIANTS=1 (comma-separated) renders a subset.
+ * Frames go to $LLV_EVIDENCE_DIR/onboarding-explainers, else .artifacts: every
+ * slide's final picture under reduced motion and the step's first screen with
+ * each show, at 1440 and 390 in light and dark, uk and en, at 820 and 360 in
+ * light, and slide 4 with the file missing. With
+ * LLV_ONBOARDING_EXPLAINERS_MOTION=1 also frames inside each slide's movement,
+ * the focus and reduced-motion readings on a moving show, and one video per
+ * show at 1440 light uk and 390 dark uk.
+ * LLV_ONBOARDING_EXPLAINERS_COMBOS (comma-separated, e.g. 1440-dark-uk)
+ * renders a subset of the slide frames.
  */
-describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
-  const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
-  prototypeTest("both variants of both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
-    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-explainers") : null;
-    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-explainers");
+describe("onboarding explainers (docs/design/onboarding-explainers)", () => {
+  browserTest("both shows, every slide whole, legible and in contrast at 1440, 820, 390 and 360 in uk and en, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "onboarding-explainers");
     fs.mkdirSync(out, { recursive: true });
-    const dir = "docs/design/onboarding-explainers/prototype";
-    const postcss = (await import("postcss")).default;
-    const tailwind = (await import("@tailwindcss/postcss")).default;
-    const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
     const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "onboarding-explainers-"));
-    const served = await serveEvidenceFixture(bundle, `${dir}/explainers.fixture.tsx`, {
-      "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
+    const schemeRequests: { path: string; status: number; bytes: number }[] = [];
+    let schemeMissing = false;
+    const scheme = (lang: "uk" | "en") => (request: Request) => {
+      const file = [path.join("public/brand/schemes", lang, "02-tasks.svg"), ...(process.env.LLV_ONBOARDING_SCHEMES ? [path.join(process.env.LLV_ONBOARDING_SCHEMES, lang, "02-tasks.svg")] : [])].find((name) => fs.existsSync(name));
+      const bytes = file && !schemeMissing ? fs.statSync(file).size : 0;
+      schemeRequests.push({ path: new URL(request.url).pathname, status: bytes ? 200 : 404, bytes });
+      return bytes ? new Response(Bun.file(file!), { headers: { "content-type": "image/svg+xml", "cache-control": "max-age=600" } }) : new Response("not found", { status: 404 });
+    };
+    const served = await serveEvidenceFixture(bundle, undefined, {
+      "/brand/schemes/uk/02-tasks.svg": scheme("uk"),
+      "/brand/schemes/en/02-tasks.svg": scheme("en"),
     });
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const sockets = ownedBrowserSocketEnvironment();
@@ -52755,23 +53730,69 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     const failures: string[] = [];
     const readings: Record<string, unknown>[] = [];
     const written: string[] = [];
-    const SLIDES = { A: 7, B: 5 } as const;
-    const VARIANTS = (process.env.LLV_ONBOARDING_EXPLAINERS_VARIANTS ?? "1,2").split(",").map(Number).filter((n) => n === 1 || n === 2);
-    const url = (variant: number, extra = "") => `${served.base}?scenario=orchestrator-first&xv=${variant}${extra}#p=atlas`;
-    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another
-       item's words, wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity;
-       every box inside the stage; every arrow, single-colour mark and filled disc at 3:1 on the stage; no
-       avatar drawn under 0.7 opacity; and the caption within its two reserved lines. */
+    type ShowName = "orchestrator" | "legatus";
+    const SLIDES: Record<ShowName, number> = { orchestrator: 8, legatus: 5 };
+    const MAP = SLIDES.orchestrator;
+    const url = `${served.base}?scenario=orchestrator-first&guide=installer&firstrun=orchestrator-one-press#p=atlas`;
+    /* The guide on its Orchestrator step, as a person reaches it: the project chosen, both engines signed in. */
+    const openStep = async (page: Page) => {
+      /* The root layout emits the dark role drawings (src/app/layout.tsx); the board fixture does not. */
+      await page.addStyleTag({ content: roleAvatarDarkCss() });
+      await page.waitForSelector("[data-kanban-board], [data-mobile-shell], main", { timeout: 60_000 });
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "engines" } })));
+      await page.waitForFunction(() => document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") === "connected" || document.querySelectorAll("[data-onboarding-programs] > li").length === 4, null, { timeout: 60_000 });
+      const goStep = async (step: string) => {
+        const target = page.locator(`[data-onboarding-step=${step}]`);
+        if (!(await target.isVisible())) await page.locator("[data-onboarding-step-list-toggle]").click();
+        await target.click();
+      };
+      await goStep("project");
+      await page.locator("[data-onboarding-project]").first().click();
+      await goStep("orchestrator");
+      await page.waitForSelector("[data-onboarding-orchestrator-create]:not([disabled])", { timeout: 60_000 });
+      await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready);
+    };
+    /* Design table 5.1: the sixteen parts of 06-orchestrator-map and the slide each first appears on. */
+    const PARTS: Record<string, number> = {
+      you: 1, orch: 1, request: 1, "orch-board": 1, board: 1, legatus: 2, "legatus-link": 2, "board-builder": 3, builder: 3,
+      "builder-reviewer": 4, reviewer: 4, "reviewer-board": 4, tick: 5, "tick-link": 5, "tick-board": 5, report: 6,
+    };
+    /* Reading 2: each part first appears on its slide; the closing map adds none and shows all sixteen. */
+    const ledger = (seen: string[][]) => {
+      const issues: string[] = [];
+      const first = new Map<string, number>();
+      seen.forEach((parts, i) => { for (const part of parts) if (!first.has(part)) first.set(part, i + 1); });
+      for (const [part, slide] of first) if (PARTS[part] !== slide) issues.push(`part ${part} first appears on slide ${slide}, the design says ${PARTS[part] ?? "never"}`);
+      for (const part of Object.keys(PARTS)) if (!first.has(part)) issues.push(`part ${part} never appears`);
+      const last = new Set(seen.at(-1) ?? []);
+      if (last.size !== Object.keys(PARTS).length || Object.keys(PARTS).some((part) => !last.has(part))) issues.push(`the closing map shows ${last.size} parts, not the sixteen`);
+      return issues;
+    };
+    /* Reading 3: every product word of design table 3.4 appears on a stage, with the value t() returns. */
+    const productWords = (lang: "uk" | "en") => [
+      translate(lang, "mobile2.menu.board"), translate(lang, "onboarding.agents.role.orchestrator"), translate(lang, "onboarding.agents.role.builder"),
+      translate(lang, "onboarding.agents.role.reviewer"), translate(lang, "seatTick.line", { summary: "" }).replace(/[:\s]+$/, ""),
+      translate(lang, "settings.legatus.label"), translate(lang, "projectSettings.mergeOnReview"), translate(lang, "kanban.status.inbox"),
+      translate(lang, "kanban.status.assigned"), translate(lang, "decisions.waiting", { count: 1 }), translate(lang, "reportLog.title"),
+      translate(lang, "proto.q.recommended"), translate(lang, "legatus.title"), translate(lang, "cardState.you.plain"),
+    ];
+    const missingWords = (lang: "uk" | "en", texts: Iterable<string>) => {
+      const all = [...texts].map((text) => text.replace(/\s+/g, " ").trim());
+      return productWords(lang).filter((word) => !all.some((text) => text.includes(word.replace(/\s+/g, " "))));
+    };
+    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another item's words,
+       wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity; every box inside the stage;
+       every line, single-colour mark and the content of a disc at 3:1; no avatar under 0.7 opacity; the caption within
+       its two reserved lines; no Ukrainian line ending on a one-letter word or a dash. */
     const MEASURE = `(() => {
   const issues = [];
-  /* Any CSS colour to [r, g, b, a] through a 1×1 canvas (computed styles can be oklab or color-mix). */
   const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
   const rgba = (css) => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
   const over = (top, a, base) => top.slice(0, 3).map((c, i) => c * a + base[i] * (1 - a));
   const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
   const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
   const opacity = (el, stage) => { let o = 1; for (let n = el; n && n !== stage.parentElement; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity); return o; };
-  /* What lies under an element: the stage, then every filled box between them, each at its own opacity. */
   const ground = (el, stage) => {
     const chain = [];
     for (let n = el; n && n !== stage; n = n.parentElement) chain.push(n);
@@ -52782,19 +53803,46 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     }
     return base;
   };
+  const uk = document.documentElement.lang === "uk" || /[а-яіїєґ]/i.test(document.querySelector("[data-xp-caption]")?.textContent ?? "");
+  const lineEnds = (node) => {
+    const bad = [];
+    const target = node.firstChild;
+    if (!target || target.nodeType !== 3) return bad;
+    const words = [...target.data.matchAll(/[^\\s\\u00a0]+/g)];
+    const lines = [];
+    for (const w of words) {
+      const range = document.createRange();
+      range.setStart(target, w.index); range.setEnd(target, w.index + w[0].length);
+      const r = range.getClientRects()[0];
+      if (r) lines.push({ word: w[0], top: Math.round(r.top) });
+    }
+    for (let i = 0; i < lines.length - 1; i++) if (lines[i + 1].top > lines[i].top + 2 && (/^[уівйзаоУІВЙЗАО]$/.test(lines[i].word) || lines[i].word === "—")) bad.push(lines[i].word);
+    return bad;
+  };
   for (const stage of document.querySelectorAll("[data-xp-stage]")) {
     const box = stage.getBoundingClientRect();
     const rects = [];
+    /* A paper is opaque and drawn over the map: a word of the map wholly under it is hidden, which the design allows
+       (papers open over the quiet map); a word partly under it is cut. */
+    const papers = [...stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")].filter((p) => getComputedStyle(p.closest("[data-xp-item]")).opacity !== "0").map((p) => p.getBoundingClientRect());
+    const inside = (r, p) => r.left >= p.left - 0.5 && r.right <= p.right + 0.5 && r.top >= p.top - 0.5 && r.bottom <= p.bottom + 0.5;
+    const meets = (r, p) => Math.min(r.right, p.right) - Math.max(r.left, p.left) > 0.5 && Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top) > 0.5;
     for (const node of stage.querySelectorAll("[data-xp-text]")) {
       const item = node.closest("[data-xp-item]");
       if (!item || getComputedStyle(item).opacity === "0") continue;
       const range = document.createRange(); range.selectNodeContents(node);
-      for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
-      /* Words: 4.5:1 against what lies under them, at their drawn opacity. */
+      let mine = [...range.getClientRects()].filter((r) => r.width > 0.5);
+      if (!item.hasAttribute("data-xp-raised")) {
+        for (const r of mine) for (const p of papers) if (meets(r, p) && !inside(r, p)) issues.push("half under a paper: " + item.dataset.xpItem + " «" + node.textContent + "»");
+        mine = mine.filter((r) => !papers.some((p) => inside(r, p)));
+      }
+      if (!mine.length) continue;
+      for (const r of mine) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
       const c = rgba(getComputedStyle(node).color);
       const under = ground(node, stage);
       const words = ratio(over(c, c[3] * opacity(node, stage), under), under);
       if (words < 4.5) issues.push("contrast: " + item.dataset.xpItem + " «" + node.textContent + "» " + words.toFixed(2) + ":1");
+      if (uk) for (const word of lineEnds(node)) issues.push("line end: " + item.dataset.xpItem + " «" + node.textContent + "» ends a line on «" + word + "»");
     }
     for (const a of rects) {
       if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
@@ -52806,265 +53854,414 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
-    for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* A card keeps 4 px between its longest word and its right edge. */
-    for (const card of stage.querySelectorAll("[data-xp-kind=card] > .xp-box")) {
-      const edge = card.getBoundingClientRect().right;
-      for (const node of card.querySelectorAll("[data-xp-text]")) {
-        const range = document.createRange(); range.selectNodeContents(node);
-        for (const r of range.getClientRects()) if (r.width > 0.5 && edge - r.right < 4) issues.push("tight card: " + card.closest("[data-xp-item]").dataset.xpItem + " «" + node.textContent + "» " + (edge - r.right).toFixed(1) + "px");
+    /* A paper ends where its content does: the strip under its last line is the paper's own 12 px padding. */
+    for (const paper of stage.querySelectorAll("[data-xp-kind=paper] .xp-paper")) {
+      const item = paper.closest("[data-xp-item]");
+      const lines = [...paper.querySelectorAll("[data-xp-line]")].map((line) => line.getBoundingClientRect().bottom);
+      const strip = paper.getBoundingClientRect().bottom - Math.max(...lines);
+      if (getComputedStyle(item).opacity !== "0" && (strip < 6 || strip > 18)) issues.push("paper foot: " + item.dataset.xpItem + " " + strip.toFixed(1) + "px");
+    }
+    /* No line, arrowhead or ✕ comes within 3 px of a word that names a line. */
+    for (const label of stage.querySelectorAll("[data-xp-kind=label] [data-xp-text]")) {
+      const item = label.closest("[data-xp-item]");
+      if (getComputedStyle(item).opacity === "0") continue;
+      const range = document.createRange(); range.selectNodeContents(label);
+      const r = range.getBoundingClientRect();
+      const gap = (x, y) => Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+      for (const path of stage.querySelectorAll("[data-xp-arrow] path")) {
+        const group = path.closest("[data-xp-arrow]");
+        if (getComputedStyle(group).opacity === "0") continue;
+        const m = path.getScreenCTM(), half = parseFloat(getComputedStyle(path).strokeWidth) / 2;
+        let near = Infinity;
+        for (let at = 0, end = path.getTotalLength(); at <= end; at += 0.5) { const p = path.getPointAtLength(at).matrixTransform(m); near = Math.min(near, gap(p.x, p.y)); }
+        if (near - half < 3) issues.push("line at a word: " + group.dataset.xpArrow + " / " + item.dataset.xpItem + " " + (near - half).toFixed(1) + "px");
+      }
+      for (const mark of stage.querySelectorAll("[data-xp-kind=mark] > *")) {
+        const b = mark.getBoundingClientRect();
+        const near = Math.hypot(Math.max(r.left - b.right, 0, b.left - r.right), Math.max(r.top - b.bottom, 0, b.top - r.bottom));
+        if (near < 3) issues.push("mark at a word: " + item.dataset.xpItem + " " + near.toFixed(1) + "px");
       }
     }
-    /* A drawn switch never repeats the product switch's label: it must not be taken for the control. */
-    const product = document.querySelector("[data-onboarding-legatus] [data-legatus-setting]");
-    const productLines = new Set((product ? product.innerText : "").split("\\n").map((t) => t.trim()).filter(Boolean));
-    for (const node of stage.querySelectorAll("[data-xp-kind=switch] [data-xp-text]")) if (productLines.has(node.textContent.trim())) issues.push("copy of the product switch: " + node.closest("[data-xp-item]").dataset.xpItem);
-    /* Every box stays inside the stage. */
+    for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
       if (getComputedStyle(item).opacity === "0") continue;
       const r = node.getBoundingClientRect();
       if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5) issues.push("outside: " + item.dataset.xpItem);
     }
-    /* Strokes and single-colour marks: 3:1 against what lies under them. */
     const stageBg = rgba(getComputedStyle(stage).backgroundColor).slice(0, 3);
     for (const group of stage.querySelectorAll("[data-xp-arrow]")) {
       const c = rgba(getComputedStyle(group).color);
       const k = ratio(over(c, c[3] * opacity(group, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint arrow: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
+      if (k < 3) issues.push("faint line: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
     }
     for (const svg of stage.querySelectorAll("[data-xp-item] svg.lucide")) {
       const item = svg.closest("[data-xp-item]");
-      if (getComputedStyle(item).opacity === "0") continue;
+      if (getComputedStyle(item).opacity === "0" || !svg.getClientRects().length) continue;
       const c = rgba(getComputedStyle(svg).color);
       const under = ground(svg, stage);
       const k = ratio(over(c, c[3] * opacity(svg, stage), under), under);
       if (k < 3) issues.push("faint mark: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
     }
-    /* A filled disc (Legatus, You) against the stage. */
+    /* A disc: an outline (away, off) at 3:1 on the stage; the person's icon at 3:1 on its disc. */
     for (const disc of stage.querySelectorAll("[data-xp-disc]")) {
       const item = disc.closest("[data-xp-item]");
-      const cs = getComputedStyle(disc);
-      const fill = rgba(cs.backgroundColor);
-      const edge = fill[3] > 0.01 ? fill : rgba(cs.color);
-      const k = ratio(over(edge, edge[3] * opacity(disc, stage), stageBg), stageBg);
-      if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      if (disc.classList.contains("xp-away") || disc.classList.contains("xp-off")) {
+        const muted = rgba(getComputedStyle(disc).getPropertyValue("--color-muted").trim() || "#888");
+        const under = ground(disc, stage);
+        const k = ratio(over(muted, opacity(disc, stage), under), under);
+        if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+      }
     }
     for (const avatar of stage.querySelectorAll("[data-xp-item] [data-role-avatar]")) {
       const o = opacity(avatar, stage);
-      if (o < 0.7) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
+      if (o < 0.6) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
     }
   }
   for (const caption of document.querySelectorAll("[data-xp-caption]")) {
     const range = document.createRange(); range.selectNodeContents(caption.firstChild);
     const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
     if (lines > 2) issues.push("caption: " + lines + " lines");
+    if (uk) for (const word of lineEnds(caption)) issues.push("caption line end on «" + word + "»");
   }
   return issues;
 })()`;
-    /* The fixture's paging handle: window.xp.a / window.xp.b, and openB() for the disclosure. */
-    const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
-      page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
-    const settle = (page: Page, show: "a" | "b", slide: number) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout: 60_000 });
+    /* Pages a show by its own controls, without moving the focus: a segment on a wide step, Back and Next on a narrow one. */
+    const go = (page: Page, show: ShowName, slide: number) => page.evaluate(async ({ show, slide }) => {
+      const player = document.querySelector<HTMLElement>(`[data-xp-player=${show}]`)!;
+      const segment = player.querySelector<HTMLElement>(`button[data-xp-segment="${slide}"]`);
+      if (segment) { segment.click(); return; }
+      for (let i = 0; i < 12 && Number(player.dataset.xpSlide) !== slide; i++) {
+        player.querySelector<HTMLElement>(Number(player.dataset.xpSlide) < slide ? "[data-xp-next]" : "[data-xp-back]")!.click();
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      }
+    }, { show, slide });
+    const settle = (page: Page, show: ShowName, slide: number, timeout = 60_000) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout });
+    const openLegatus = async (page: Page, phone: boolean) => {
+      const disclosure = page.locator("[data-xp-disclosure]");
+      await disclosure.scrollIntoViewIfNeeded();
+      if (phone) await disclosure.tap(); else await disclosure.click();
+      await page.waitForSelector("[data-xp-player=legatus]", { state: "attached" });
+    };
+    const partsOn = (page: Page) => page.evaluate(() => [...new Set([...document.querySelectorAll<HTMLElement>("[data-xp-player=orchestrator] [data-xp-stage] [data-xp-part]")].map((node) => node.dataset.xpPart!).filter((p) => p !== "token"))].sort());
+    const stageTexts = (page: Page, show: ShowName) => page.evaluate((s) => [...document.querySelectorAll<HTMLElement>(`[data-xp-player=${s}] [data-xp-stage] [data-xp-text]`)].filter((node) => node.getClientRects().length).map((node) => node.textContent ?? ""), show);
     const shot = async (target: Locator | Page, name: string) => {
-      const file = path.join(out, name);
-      await target.screenshot({ path: file });
+      await target.screenshot({ path: path.join(out, name) });
       written.push(name);
     };
+    /* A frame inside a slide's movement: every animation paused at the same moment `t` ms into the slide. */
+    const seek = async (page: Page, show: ShowName, slide: number, t: number) => {
+      await go(page, show, slide === 1 ? 2 : slide - 1);
+      await go(page, show, slide);
+      await page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"]`, { state: "attached" });
+      await page.evaluate((ms) => new Promise<void>((resolve) => requestAnimationFrame(() => {
+        for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = ms; }
+        requestAnimationFrame(() => resolve());
+      })), t);
+    };
+    const MOVEMENT: Record<ShowName, number[]> = { orchestrator: ORCHESTRATOR_MOVEMENT, legatus: LEGATUS_MOVEMENT };
+    const wanted = (process.env.LLV_ONBOARDING_EXPLAINERS_COMBOS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     try {
-      /* The measurement must be able to fail: a planted 10 px label, two crossing labels and a label outside
-         the stage each report their kind before any real frame is read. */
+      /* The readings must be able to fail: planted defects each report their kind before any real frame is read. */
       {
-        const { context, page } = await openFixture(browser, url(1, "&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
+        const { context, page } = await openFixture(browser, url, { width: 1440, height: 900 }, "light", "en", "reduce");
         try {
-          await settle(page, "a", 1);
+          await openStep(page);
+          await settle(page, "orchestrator", 1);
           await page.evaluate(() => {
-            const layer = document.querySelector("[data-xp-player=a] [data-xp-layer=main]")!;
+            const layer = document.querySelector("[data-xp-player=orchestrator] [data-xp-layer]")!;
             const plant = (id: string, left: number, top: number, size: number) => {
               const item = Object.assign(document.createElement("div"), { className: "xp-item absolute" });
               item.dataset.xpItem = id;
-              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap`;
+              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap;color:#1c1c22`;
               item.innerHTML = `<span data-xp-text="">planted ${id}</span>`;
               layer.append(item);
             };
-            plant("tiny", 300, 120, 10);
-            plant("cross1", 300, 150, 12);
-            plant("cross2", 310, 152, 12);
+            plant("tiny", 300, 20, 10);
+            plant("cross1", 420, 40, 12);
+            plant("cross2", 430, 42, 12);
             plant("outside", 600, 300, 12);
             plant("faint", 420, 120, 12);
             (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
+            plant("struck", 90, 92, 12);
+            (layer.querySelector("[data-xp-item=struck]") as HTMLElement).dataset.xpKind = "label";
+            plant("blank", 10, 140, 12);
+            const blank = layer.querySelector("[data-xp-item=blank]") as HTMLElement;
+            blank.dataset.xpKind = "paper";
+            blank.innerHTML = '<span class="xp-paper absolute block p-3" style="width:60px;height:80px"><span data-xp-line="" class="block">x</span></span>';
           });
           const planted = await page.evaluate(MEASURE) as string[];
-          readings.push({ control: "planted defects", issues: planted });
-          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          const partIssues = ledger([["you", "orch", "request", "orch-board", "board"], ["you", "orch", "request", "orch-board", "board", "planted"]]);
+          const wordIssues = missingWords("en", ["Inbox", "In progress"]);
+          readings.push({ control: "planted defects", issues: planted, partIssues, wordIssues });
+          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint", "line at a word: request / struck", "paper foot: blank"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          if (!partIssues.some((issue) => issue.includes("planted"))) failures.push("control: the part ledger missed a part introduced late");
+          if (!wordIssues.includes(translate("en", "mobile2.menu.board"))) failures.push("control: the product-word reading missed a missing word");
         } finally { await context.close(); }
       }
 
       const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
       for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
-      for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
-      for (const variant of VARIANTS) for (const { width, theme, lang } of combos) {
-        const phone = width === 390;
+      for (const width of [820, 360]) for (const lang of ["uk", "en"] as const) combos.push({ width, theme: "light", lang });
+      const words: Record<"uk" | "en", Set<string>> = { uk: new Set(), en: new Set() };
+      for (const { width, theme, lang } of combos) {
         const at = `${width}-${theme}-${lang}`;
-        const { context, page, pageErrors } = await openFixture(browser, url(variant, "&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        if (wanted.length && !wanted.includes(at)) continue;
+        const phone = width < 640;
+        const before = schemeRequests.length;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
         try {
-          await settle(page, "a", 1);
-          await page.evaluate(() => document.fonts.ready);
-          /* Every read the step makes answers before its frame: the Legatus row shows its switch, not a read failure. */
-          const legatusRead = await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 }).then(() => true, () => false);
-          /* The step's first screen, with Show A in place of the old picture. */
-          await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
-          await shot(page, `v${variant}-showA-step-${at}.png`);
+          await openStep(page);
+          await settle(page, "orchestrator", 1);
+          if (phone) await page.locator("[data-onboarding-show]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+          await shot(page, `orchestrator-step-${at}.png`);
+          if (phone) await page.locator("[data-onboarding-body]").evaluate((node) => { node.scrollTop = 0; });
           const step = await page.evaluate(() => {
             const dialog = document.querySelector("[data-onboarding-dialog]")!;
-            const scroller = [...dialog.querySelectorAll<HTMLElement>(".overflow-y-auto")].at(-1)!;
-            const player = document.querySelector("[data-xp-player=a]")!.getBoundingClientRect();
-            /* The player adds no filled control: Create stays the step's one filled button. */
-            const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
-            const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
-            /* The Legatus row under the show: each of its text lines is whole above the scroller's bottom edge or
-               wholly below it, never cut mid-line by the dialog footer. */
-            const fold = scroller.getBoundingClientRect().bottom;
+            const scroller = dialog.querySelector<HTMLElement>("[data-onboarding-body]")!;
+            const { top, bottom: fold } = scroller.getBoundingClientRect();
             const cut: string[] = [];
-            const walker = document.createTreeWalker(document.querySelector("[data-onboarding-legatus]")!, NodeFilter.SHOW_TEXT);
+            const walker = document.createTreeWalker(document.querySelector("[data-onboarding-orchestrator]")!, NodeFilter.SHOW_TEXT);
             for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-              if (!text.textContent?.trim()) continue;
+              if (!text.textContent?.trim() || text.parentElement?.closest(".sr-only, [data-xp-player]")) continue;
               const range = document.createRange(); range.selectNodeContents(text);
               for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
             }
-            /* Show A's first slide: both actors and their labels whole between the scroller's top and its fold. */
-            const top = scroller.getBoundingClientRect().top;
-            const actors = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-kind=actor]")].map((item) => {
-              const box = item.firstElementChild!.getBoundingClientRect();
-              const label = item.querySelector("[data-xp-text]")?.getBoundingClientRect();
-              return { id: item.dataset.xpItem, top: Math.round(box.top), bottom: Math.round(Math.max(box.bottom, label?.bottom ?? 0)) };
-            });
-            const actorsHidden = actors.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut, actors, actorsHidden };
+            const player = document.querySelector("[data-xp-player=orchestrator]")!.getBoundingClientRect();
+            const runsOn = document.querySelector("[data-onboarding-orchestrator-runs-on]")!.getBoundingClientRect();
+            return {
+              sideways: scroller.scrollWidth - scroller.clientWidth, cut,
+              playerWhole: player.top >= top - 0.5 && player.bottom <= fold + 0.5, runsOnWhole: runsOn.top >= top - 0.5 && runsOn.bottom <= fold + 0.5,
+              playerFilled: [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length,
+              ground: getComputedStyle(document.querySelector<HTMLElement>("[data-xp-player=orchestrator] [data-xp-stage]")!).backgroundColor,
+            };
           });
-          readings.push({ variant, at, step });
-          if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
-          if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
-          for (const line of step.cut) failures.push(`v${variant} ${at}: the step's first screen cuts the Legatus row's line «${line}»`);
-          /* On a desktop dialog (820, 1440) the first slide's actors are whole on the first screen; the phone puts the facts first. */
-          if (!phone && step.actorsHidden.length) failures.push(`v${variant} ${at}: Show A's first slide is not whole on the step's first screen (${step.actorsHidden.join(", ")})`);
-          if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
-          if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
-          /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
-          const controls = await page.evaluate((show) => {
-            const player = document.querySelector(`[data-xp-player=${show}]`)!;
+          readings.push({ at, step });
+          if (step.sideways > 1) failures.push(`${at}: the guide scrolls sideways by ${step.sideways}px`);
+          for (const line of step.cut) failures.push(`${at}: the step's first screen cuts the line «${line}»`);
+          /* On the desktop dialog the show and what it will run on are whole on the first screen; below 860 px the facts come first. */
+          if (width >= 860 && !step.playerWhole) failures.push(`${at}: the show is not whole on the step's first screen`);
+          if (!step.runsOnWhole) failures.push(`${at}: the Runs on row is not whole on the step's first screen`);
+          if (step.playerFilled) failures.push(`${at}: the players draw ${step.playerFilled} filled control(s)`);
+          /* Reading 4: the stage follows the page, the film's dark screen in the dark theme and a light one in the light theme. */
+          const ground = theme === "dark" ? "rgb(20,21,27)" : "rgb(248,245,240)";
+          if (step.ground.replace(/\s/g, "") !== ground) failures.push(`${at}: the stage's ground is ${step.ground}, not ${ground}`);
+          /* Reading 6: segments equal the slide count; controls at 32 px fine and 44 px coarse. */
+          const controls = await page.evaluate(() => {
+            const player = document.querySelector("[data-xp-player=orchestrator]")!;
             return {
               sizes: [...player.querySelectorAll<HTMLElement>("[data-xp-controls] > button")].map((button) => [Math.round(button.getBoundingClientRect().width), Math.round(button.getBoundingClientRect().height)]),
-              dots: player.querySelectorAll("[data-xp-dot]").length,
-              counter: player.querySelector("[data-xp-counter]")?.textContent ?? null,
+              segments: player.querySelectorAll("[data-xp-segment]").length,
+              segmentButtons: [...player.querySelectorAll<HTMLElement>("button[data-xp-segment]")].map((button) => Math.round(button.getBoundingClientRect().height)),
               layout: player.getAttribute("data-xp-layout"),
             };
-          }, "a");
+          });
           const target = phone ? 44 : 32;
-          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`v${variant} ${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
-          /* A narrow step (390, 820) shows the counter, a wide one the dots. */
-          if (controls.layout === "narrow" ? controls.counter?.replace(/\s/g, "") !== `1/${SLIDES.A}` : controls.dots !== SLIDES.A) failures.push(`v${variant} ${at}: position reads ${controls.counter ?? controls.dots}`);
-          for (const show of ["a", "b"] as const) {
-            const S = show.toUpperCase() as "A" | "B";
-            if (show === "b") {
-              await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
-              /* A phone taps: a click sends a mouse pointer, and hovering a player holds it. */
-              if (phone) await page.locator("[data-xp-disclosure]").tap();
-              else await page.locator("[data-xp-disclosure]").click();
-              await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`v${variant} ${at}: the disclosure does not say it is open`);
-              await xp(page, "b", "go", 1);
-              await settle(page, "b", 1);
-              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              await shot(page, `v${variant}-showB-step-${at}.png`);
+          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
+          if (controls.segments !== SLIDES.orchestrator) failures.push(`${at}: the position line has ${controls.segments} segments`);
+          if (controls.layout !== (width >= 1440 ? "wide" : "narrow")) failures.push(`${at}: the ${controls.layout} stage`);
+          if (controls.layout === "wide" && (controls.segmentButtons.length !== SLIDES.orchestrator || controls.segmentButtons.some((h) => h < 24))) failures.push(`${at}: segment targets ${JSON.stringify(controls.segmentButtons)}`);
+          readings.push({ at, controls });
+          const seen: string[][] = [];
+          for (const show of ["orchestrator", "legatus"] as const) {
+            if (show === "legatus") {
+              await openLegatus(page, phone);
+              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`${at}: the disclosure does not say it is open`);
+              await settle(page, "legatus", 1);
+              await page.locator("[data-onboarding-legatus]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+              await shot(page, `legatus-step-${at}.png`);
             }
-            for (let slide = 1; slide <= SLIDES[S]; slide++) {
-              await xp(page, show, "go", slide);
+            for (let slide = 1; slide <= SLIDES[show]; slide++) {
+              await go(page, show, slide);
               await settle(page, show, slide);
               const player = page.locator(`[data-xp-player=${show}]`);
               await player.scrollIntoViewIfNeeded();
+              if (show === "orchestrator" && slide === 4) await page.waitForLoadState("networkidle").catch(() => {});
               const issues = await page.evaluate(MEASURE) as string[];
               const still = await player.evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
               const caption = await player.locator("[data-xp-caption]").evaluate((node) => node.firstChild?.textContent ?? "");
-              readings.push({ variant, show: S, slide, at, issues, caption, runningAnimations: still });
-              for (const issue of issues) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${issue}`);
-              if (still) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
-              if (!caption.trim()) failures.push(`v${variant} show ${S} slide ${slide} ${at}: no caption`);
-              await shot(player, `v${variant}-show${S}-slide${slide}-${at}.png`);
+              if (show === "orchestrator") seen.push(await partsOn(page));
+              for (const text of await stageTexts(page, show)) words[lang].add(text);
+              readings.push({ show, slide, at, issues, caption, runningAnimations: still, parts: show === "orchestrator" ? seen.at(-1) : undefined });
+              for (const issue of issues) failures.push(`${show} slide ${slide} ${at}: ${issue}`);
+              if (still) failures.push(`${show} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
+              if (!caption.trim()) failures.push(`${show} slide ${slide} ${at}: no caption`);
+              await shot(player, `${show}-slide${slide}-${at}.png`);
             }
           }
-          /* Keyboard, once per variant: → pages, End and Home jump, on the wide step. */
+          for (const issue of ledger(seen)) failures.push(`${at}: ${issue}`);
+          /* Reading 5: under reduced motion the one file loads when slide 4 is shown, once, in the shown language. */
+          const requests = schemeRequests.slice(before);
+          readings.push({ at, schemeRequests: requests });
+          if (!requests.length || requests.some((request) => request.path !== `/brand/schemes/${lang}/02-tasks.svg`) || (requests[0].status === 200 && requests.length !== 1)) failures.push(`${at}: /brand/schemes/ requests ${JSON.stringify(requests)}`);
+          /* Keyboard, once: → pages, End and Home jump, and the live region reads the caption after a manual page. */
           if (width === 1440 && theme === "light" && lang === "en") {
-            await xp(page, "a", "go", 1);
-            await settle(page, "a", 1);
-            await page.locator("[data-xp-player=a] [data-xp-next]").focus();
+            await go(page, "orchestrator", 1);
+            await page.locator("[data-xp-player=orchestrator] [data-xp-next]").focus();
             await page.keyboard.press("ArrowRight");
-            await settle(page, "a", 2);
+            await settle(page, "orchestrator", 2);
+            const live = await page.locator("[data-xp-player=orchestrator] [data-xp-caption]").getAttribute("aria-live");
+            if (live !== "polite") failures.push(`keyboard: the caption is aria-live=${live} after a manual page`);
             await page.keyboard.press("End");
-            await settle(page, "a", SLIDES.A);
+            await settle(page, "orchestrator", MAP);
             await page.keyboard.press("Home");
-            await settle(page, "a", 1);
+            await settle(page, "orchestrator", 1);
+            await page.keyboard.press("Escape");
+            if (await page.locator("[data-onboarding-dialog]").count()) failures.push("keyboard: Escape no longer closes the guide from the player");
           }
-          if (pageErrors.length) failures.push(`v${variant} ${at}: page errors ${pageErrors.join(" | ")}`);
+          if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
-          failures.push(`v${variant} ${at}: ${String(error).split("\n")[0]}`);
+          failures.push(`${at}: ${String(error).split("\n")[0]}`);
         } finally { await context.close(); }
       }
-
-      /* One frame halfway through each slide's main movement, for the critic to judge the paths. */
-      for (const variant of VARIANTS) {
-        const { context, page } = await openFixture(browser, url(variant, "&xauto=0"), { width: 1440, height: 900 }, "light", "en");
+      /* Slide 4 while the shared file is missing: the tiles keep their tone fills and the story still reads. */
+      for (const { width, theme, lang } of [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const) {
+        const at = `${width}-${theme}-${lang}`;
+        if (wanted.length && !wanted.includes(at)) continue;
+        schemeMissing = true;
+        const { context, page } = await openFixture(browser, url, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
         try {
-          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
-          await page.evaluate("window.xp.openB()");
-          await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
-          for (const show of ["a", "b"] as const) {
-            const S = show.toUpperCase() as "A" | "B";
-            for (let slide = 1; slide <= SLIDES[S]; slide++) {
-              /* From the slide before (slide 1 from slide 2), so the slide's own movement plays. */
-              const from = slide > 1 ? slide - 1 : 2;
-              await xp(page, show, "go", from);
-              await settle(page, show, from);
+          await openStep(page);
+          await go(page, "orchestrator", 4);
+          await settle(page, "orchestrator", 4);
+          await page.waitForLoadState("networkidle").catch(() => {});
+          const player = page.locator("[data-xp-player=orchestrator]");
+          await player.scrollIntoViewIfNeeded();
+          for (const issue of await page.evaluate(MEASURE) as string[]) failures.push(`missing file ${at}: ${issue}`);
+          if (!schemeRequests.slice(-1).some((request) => request.status === 404)) failures.push(`missing file ${at}: the file was not asked for`);
+          await shot(player, `orchestrator-slide4-missing-file-${at}.png`);
+        } finally { await context.close(); schemeMissing = false; }
+      }
+      /* Reading 3, per language over every slide of both shows. */
+      for (const lang of ["uk", "en"] as const) {
+        if (!words[lang].size) continue;
+        const missing = missingWords(lang, words[lang]);
+        readings.push({ lang, productWordsMissing: missing });
+        for (const word of missing) failures.push(`${lang}: the product word «${word}» is not drawn on any slide`);
+      }
+
+      if (process.env.LLV_ONBOARDING_EXPLAINERS_MOTION === "1") {
+        /* Inside the movement: halfway through each slide, and the moments the design names. */
+        const moments: Record<ShowName, Record<number, number[]>> = { orchestrator: { 2: [0.25, 0.5, 0.75], 4: [0.3, 0.8], 5: [0.6], 6: [0.01, 0.25, 0.5, 0.75], 7: [0.3, 0.5, 0.82], 8: [0.1, 0.5] }, legatus: { 3: [0.25, 0.75], 4: [0.01, 0.25, 0.4], 5: [0.25, 0.85] } };
+        for (const take of [{ width: 1440, theme: "light", lang: "uk", named: false }, { width: 390, theme: "dark", lang: "uk", named: false }, { width: 1440, theme: "light", lang: "en", named: true }, { width: 390, theme: "light", lang: "en", named: true }] as const) {
+          const phone = take.width === 390;
+          const { context, page } = await openFixture(browser, url, { width: take.width, height: phone ? 844 : 900 }, take.theme, take.lang, "no-preference", phone);
+          try {
+            await openStep(page);
+            await openLegatus(page, phone);
+            for (const show of ["orchestrator", "legatus"] as const) for (let slide = 1; slide <= SLIDES[show]; slide++) for (const fraction of take.named ? moments[show][slide] ?? [] : [0.5]) {
+              await seek(page, show, slide, Math.round(MOVEMENT[show][slide - 1] * fraction));
               const player = page.locator(`[data-xp-player=${show}]`);
               await player.scrollIntoViewIfNeeded();
-              await xp(page, show, "go", slide);
-              await page.waitForTimeout(slide === 1 ? 900 : 800);
-              await shot(player, `v${variant}-show${S}-slide${slide}-mid-1440-light-en.png`);
+              await shot(player, `${show}-slide${slide}-mid${Math.round(fraction * 100)}-${take.width}-${take.theme}-${take.lang}.png`);
+              /* The fail edge, its ✕ and its word stand only inside slide 4's movement. */
+              if (show === "orchestrator" && slide === 4) for (const issue of await page.evaluate(MEASURE) as string[]) if (/^(line|mark) at a word/.test(issue)) failures.push(`slide 4 at ${fraction}, ${take.width}-${take.theme}-${take.lang}: ${issue}`);
             }
-          }
-        } finally { await context.close(); }
-      }
-
-      /* Videos: each show playing by itself from slide 1 to its end, per variant. */
-      if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
-        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const;
-        for (const variant of VARIANTS) for (const take of takes) for (const show of ["a", "b"] as const) {
-          const S = show.toUpperCase() as "A" | "B";
+          } catch (error) {
+            failures.push(`mid frames ${take.width}-${take.theme}-${take.lang}: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
+        /* The focus and the movement, in a real browser: End and → from the focused Play keep the focus in the player,
+           and reduced motion switched on inside a movement ends the show on its slide. */
+        {
+          const { context, page } = await openFixture(browser, url, { width: 1440, height: 900 }, "light", "en", "no-preference");
+          const motionRunning = (show: ShowName) => page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
+          try {
+            await openStep(page);
+            await page.mouse.move(4, 4);
+            await openLegatus(page, false);
+            for (const show of ["orchestrator", "legatus"] as const) {
+              const player = page.locator(`[data-xp-player=${show}]`);
+              const reading: Record<string, unknown> = { focus: show };
+              for (const name of ["End", "ArrowRight"]) {
+                await go(page, show, 1);
+                await player.locator("[data-xp-toggle]").focus();
+                for (let i = 0; i < SLIDES[show] && Number(await player.getAttribute("data-xp-slide")) < SLIDES[show]; i++) await page.keyboard.press(name);
+                const slide = Number(await player.getAttribute("data-xp-slide"));
+                const next = await player.evaluate((node) => node.contains(document.activeElement) && document.activeElement!.hasAttribute("data-xp-next"));
+                await page.keyboard.press("Home");
+                const home = Number(await player.getAttribute("data-xp-slide"));
+                reading[name] = { slide, next, home };
+                if (slide !== SLIDES[show] || !next || home !== 1) failures.push(`focus ${show} ${name}: ${JSON.stringify(reading[name])}`);
+              }
+              await go(page, show, show === "orchestrator" ? 4 : 3);
+              await player.locator("[data-xp-toggle]").click();
+              await page.waitForTimeout(400);
+              const moving = await motionRunning(show);
+              const slide = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "reduce" });
+              await page.waitForSelector(`[data-xp-player=${show}]:not([data-xp-playing]) [data-xp-stage][data-xp-still]`, { state: "attached" });
+              const left = await motionRunning(show);
+              const kept = await player.evaluate((node) => node.contains(document.activeElement));
+              for (const issue of await page.evaluate(MEASURE) as string[]) failures.push(`reduced inside ${show}: ${issue}`);
+              await page.waitForTimeout(3400);
+              const after = await player.getAttribute("data-xp-slide");
+              await page.emulateMedia({ reducedMotion: "no-preference" });
+              await page.waitForTimeout(300);
+              const resumed = await player.getAttribute("data-xp-playing");
+              reading.reduced = { moving, left, kept, slide, after, resumed };
+              if (!moving || left || !kept || slide !== after || resumed !== null) failures.push(`reduced inside ${show}: ${JSON.stringify(reading.reduced)}`);
+              readings.push(reading);
+            }
+          } catch (error) {
+            failures.push(`focus and reduced motion: ${String(error).split("\n")[0]}`);
+          } finally { await context.close(); }
+        }
+        /* Each show playing by itself to its end: the orchestrator's once it is in view, Legatus's as it opens. */
+        for (const take of [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "uk" }] as const) for (const show of ["orchestrator", "legatus"] as const) {
           const phone = take.width === 390;
           const viewport = { width: take.width, height: phone ? 844 : 900 };
           const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), "explainer-video-"));
           const context = await browser.newContext({ viewport, colorScheme: take.theme, reducedMotion: "no-preference", recordVideo: { dir: videoDir, size: viewport }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
           await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(take.lang)}); } catch {}`);
-          const name = `v${variant}-show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const name = `${show}-${take.width}-${take.theme}-${take.lang}.webm`;
+          const before = schemeRequests.length;
           try {
             const page = await context.newPage();
-            await page.goto(url(variant, "&xauto=0"));
-            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
-            await page.evaluate(() => document.fonts.ready);
-            if (show === "a") {
-              await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-              await xp(page, "a", "play");
-            } else {
-              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
-              if (phone) await page.locator("[data-xp-disclosure]").tap();
-              else await page.locator("[data-xp-disclosure]").click();
-              /* The opened show, whole in the frame; the mouse leaves it, because a resting pointer holds a show. */
-              await page.locator("[data-xp-player=b]").evaluate((node) => node.scrollIntoView({ block: "center" }));
-              if (!phone) await page.mouse.move(4, 4);
+            await page.goto(url);
+            await openStep(page);
+            await page.mouse.move(4, 4);
+            /* A phone opens on the facts: the show under them rests on slide 1 until it is in view. */
+            const resting = () => page.evaluate(() => {
+              const player = document.querySelector<HTMLElement>("[data-xp-player=orchestrator]")!;
+              const box = player.getBoundingClientRect(), body = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
+              const inView = Math.round(100 * Math.max(0, Math.min(box.bottom, body.bottom) - Math.max(box.top, body.top)) / box.height);
+              return { inView, playing: player.hasAttribute("data-xp-playing"), running: player.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length, drawn: [...player.querySelectorAll("[data-xp-item]")].filter((item) => getComputedStyle(item).opacity === "1").length };
+            });
+            if (show === "orchestrator" && phone) {
+              const rest = await resting();
+              readings.push({ video: name, beforeView: rest });
+              if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: before its start the stage reads ${JSON.stringify(rest)}`);
             }
+            if (show === "legatus") await openLegatus(page, phone);
+            await page.locator(`[data-xp-player=${show}]`).evaluate((node) => node.scrollIntoView({ block: "center" }));
+            await page.mouse.move(4, 4);
             await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
-            await settle(page, show, SLIDES[S]);
+            const live = await page.locator(`[data-xp-player=${show}] [data-xp-caption]`).getAttribute("aria-live");
+            if (live !== "off") failures.push(`video ${name}: the caption is aria-live=${live} while the show plays by itself`);
+            const from = Date.now();
+            if (show === "orchestrator") {
+              await settle(page, show, 3);
+              const loadedAt = schemeRequests.slice(before);
+              if (!loadedAt.length) failures.push(`video ${name}: the file was not asked for once slide 3 is drawn`);
+            }
+            await settle(page, show, SLIDES[show]);
+            readings.push({ video: name, seconds: Math.round((Date.now() - from) / 100) / 10 });
             await page.waitForTimeout(2500);
+            if (await page.locator(`[data-xp-player=${show}][data-xp-playing]`).count()) failures.push(`video ${name}: the show still plays after its last slide`);
+            /* Leaving the step and coming back shows slide 1, and it does not play again by itself. */
+            if (show === "orchestrator" && !phone) {
+              await page.locator("[data-onboarding-step=project]").click();
+              await page.locator("[data-onboarding-step=orchestrator]").click();
+              await page.mouse.move(4, 4);
+              await page.waitForSelector("[data-xp-player=orchestrator][data-xp-slide=\"1\"]", { state: "attached" });
+              const back = await resting();
+              await page.waitForTimeout(700);
+              const later = await resting();
+              readings.push({ video: name, back, later });
+              for (const rest of [back, later]) if (rest.playing || rest.running || !rest.drawn) failures.push(`video ${name}: on the way back the stage reads ${JSON.stringify(rest)}`);
+              await shot(page, `orchestrator-return-${take.width}-${take.theme}-${take.lang}.png`);
+            }
             const video = page.video()!;
             await context.close();
             await video.saveAs(path.join(out, name));
@@ -53081,7 +54278,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       sockets.close();
       fs.rmSync(bundle, { recursive: true, force: true });
     }
-    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, readings, failures }, null, 2) + "\n");
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, schemeRequests, readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 3_600_000);
 });

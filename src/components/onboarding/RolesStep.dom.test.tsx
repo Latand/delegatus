@@ -628,3 +628,17 @@ test("the lead and every count read in Ukrainian with its own plural forms", asy
   expect(rolesView(changed, accounts(true, true, false)).rows.find((row) => row.id === "reviewer")).toMatchObject({ changed: true, movedFrom: null, needs: null });
   expect(sameRuntime(rolesView(changed, accounts(true, true, false)).rows.find((row) => row.id === "reviewer")!.config, { engine: "claude", model: "opus", effort: "high" })).toBe(true);
 });
+
+/* The step shares the table's rule: with Claude's read failed, a row that would try Claude before the signed-in
+   Antigravity is not moved there, and Continue writes nothing for it. */
+test("a failed read of an engine the rule would try first holds the rows it could take, and Continue writes none of them", async () => {
+  const statuses: Record<RoleEngine, EngineStatus> = { claude: { connected: false, unknown: "failed", account: null }, codex: off, antigravity: on };
+  const { roles } = await serverCatalog();
+  const view = rolesView(roles, statuses);
+  const onCodex = view.rows.filter((entry) => entry.stored.engine === "codex");
+  expect(onCodex.length).toBeGreaterThan(0);
+  expect(onCodex.every((entry) => sameRuntime(entry.config, entry.stored) && entry.needs === "codex")).toBe(true);
+  const step = await mountStep(statuses);
+  expect(await step.press()).toBe(true);
+  expect(puts().flatMap((call) => rowsOf(call.body)).filter((id) => onCodex.some((entry) => entry.id === id))).toEqual([]);
+});

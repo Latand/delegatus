@@ -24,7 +24,7 @@ identifying details and operator quotes according to the role's privacy rules.
 The agent calls `action: "preview"` with the final text and `privacyJudgment`:
 its assessment, what it removed (by kind), which hints it judged harmless and
 why, and uncertainties. Storage keeps these annotations with the text. Matches
-never refuse preview, storage or a publication claim. Unavailable known-name
+are allowed in stored previews and operator-approved publications. Unavailable known-name
 sources return a compact warning, while shared static hints remain available.
 The tool never substitutes detector output for the agent's judgment.
 
@@ -32,10 +32,10 @@ The orchestrator's `action: "show"` returns the exact title/body, the agent's
 judgment, remaining hints and source warnings. It shows them together in the
 existing chat, then passes `approvalForm.issueReport` to
 `publish_prototype_review` without `taskId`. The server builds the approval
-form. The operator decides last and may approve text with hints.
+form. The operator may approve text with hints.
 Legacy previews show an explicit missing-judgment notice and advisory hints.
 
-## Publication and authority
+## Operator-approved publication
 
 The existing digest continues to cover exactly the title and body. Edits get a
 new digest. Publication reads the newest taskless approval form for this
@@ -61,6 +61,27 @@ creation by a seat is refused before dispatch with a pointer to
 `send_message_to_orchestrator`; a nonempty `crossProjectRequest` expresses the
 operator's explicit request. Refusal preserves the receiving orchestrator's
 ownership of its board.
+
+## Delegated approval for the Delegatus repository
+
+The issue-report policy starts off. Changing it requires an authorized browser
+session and independent operator proof from the configured operator token or
+the active pairing's Telegram owner sign-in. Review delivery can be turned off
+while the owner manages the policy.
+
+With both Legatus settings enabled, the designated Legatus can read an exact
+preview and explicitly approve its digest on the form. This requires a
+reporter disposition of `clear` and clear privacy and consent evidence for
+those bytes. The claim records the approver and policy revision. A Legatus
+publisher using a saved human answer also needs independent operator proof
+on that answer.
+
+At claim admission the publisher checks the current seat, decision and
+withdrawal status. It checks privacy source revisions again after reserving
+publication. A changed revision releases the reservation for a fresh scan.
+A newly observed hint reopens the same form for the operator and preserves
+the logged Legatus decision, including when a separate seat publishes after
+the deciding Legatus has rotated.
 
 ## Verification
 

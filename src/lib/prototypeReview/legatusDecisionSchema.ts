@@ -10,7 +10,8 @@ const updatedRound = `CASE NEW.collection WHEN 'seat-decisions' THEN NEW.value_j
 const extract = (field: string) => `json_extract((${updatedRound}), '$.${field}')`;
 
 export const LEGATUS_LOG_LIMIT = 2_000;
-export const LEGATUS_LOG_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const LEGATUS_LOG_MAX_AGE_DAYS = 90;
+export const LEGATUS_LOG_MAX_AGE_MS = LEGATUS_LOG_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 
 /** Project Legatus's first decision into its install-local log in the round's
  * own SQLite write. Delivery updates and operator amendments leave it intact. */
@@ -34,7 +35,7 @@ export const legatusDecisionSchema = [
         VALUES (${extract("id")}, ${extract("decision.at")}, ${extract("project")}, ${extract("taskId")},
           ${extract("title")}, ${extract("decision.decidedBy")}, ${extract("decision.answers")}, ${extract("questions")})
         ON CONFLICT(review_id) DO NOTHING;
-      DELETE FROM legatus_decision_log WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ', ${extract("decision.at")}, '-90 days');
+      DELETE FROM legatus_decision_log WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ', ${extract("decision.at")}, '-${LEGATUS_LOG_MAX_AGE_DAYS} days');
       DELETE FROM legatus_decision_log WHERE (at, review_id) < (
         SELECT at, review_id FROM legatus_decision_log ORDER BY at DESC, review_id DESC LIMIT 1 OFFSET ${LEGATUS_LOG_LIMIT - 1}
       );

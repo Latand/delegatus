@@ -93,7 +93,9 @@ export async function collectStageProvenance(
   const changes = await pipelineWorktreeChanges(pipeline, exec, MAX_UNCOMMITTED_PATHS);
   const head = await headOf(pipeline.worktreeDir, exec);
   const outputs = await declaredOutputPresence(pipeline.worktreeDir, declaredOutputs, exec);
-  const forge = await pullRequestOf(pipeline.worktreeDir, branch, exec);
+  const forge = await pullRequestOf(pipeline.worktreeDir, branch, exec).catch(() => ({
+    pullRequest: null, pullRequestState: "unknown" as const,
+  }));
   return {
     state: checkedOut.code === 0 && checkedOut.stdout.trim() && head && changes.ok
       && outputs.every((output) => output.present !== null) && forge.pullRequestState !== "unknown" ? "complete" : "unknown",

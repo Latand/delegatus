@@ -155,7 +155,10 @@ function seatWorkspaceInput(reach: WorkspaceReach): { workspace?: WorkspacePrinc
   return reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {};
 }
 
+class SeatOwnerRequired extends Error {}
+
 export interface SeatLaunchAdmission {
+  assertOwner?: () => void;
   workspaceMemberId?: string;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
@@ -1012,6 +1015,7 @@ async function guardedSeatTransition(
     try {
       return await run(retryingSqliteRequestId);
     } catch (thrown) {
+      if (thrown instanceof SeatOwnerRequired) return { status: 403, body: { error: thrown.message, admission: "refused" } };
       const sqliteBusy = isSqliteBusy(thrown);
       const storeBusy = sqliteBusy || isAccountAdmissionRetryable(thrown);
       if (storeBusy && busy.replay && attempt <= SEAT_STORE_BUSY_REPLAYS) {
@@ -1090,6 +1094,7 @@ export function executeOrchestratorSeatRequest(
   const body = { ...rawBody };
   let identity: { project: string; displayName: string } | null = null;
   return guardedSeatTransition(body, "seat_transition_failed", async (retryingSqliteRequestId) => {
+    admission?.assertOwner?.();
     const named = typeof rawBody.project === "string" ? rawBody.project.trim() : "";
     if (!named) return { status: 400, body: { error: "project is required", admission: "refused" } };
     if (!identity) {
@@ -1116,9 +1121,11 @@ function legatusMandate(): string {
 }
 
 /** Explicit start uses the local service identity and the regular durable intent. */
-export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
+export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, ownerCurrent: () => boolean,
+  dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
+  const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired("only the owner starts Legatus"); };
   return executeOrchestratorSeatRequest({ ...rawBody, project: ensureLegatusProject(),
-    mandate: text(rawBody.mandate) || legatusMandate() }, dependencies);
+    mandate: text(rawBody.mandate) || legatusMandate() }, dependencies, null, { assertOwner });
 }
 
 /** An install that predates the guide has run Delegatus before: it is never on a first run. A marker that cannot be read grants nothing. */
@@ -1191,7 +1198,10 @@ async function runOrchestratorSeatRequest(
   if (reconciliation) await reconciliation;
 
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
-  if (completedReplay) return replayedSeatResponse(completedReplay);
+  if (completedReplay) {
+    admission?.assertOwner?.();
+    return replayedSeatResponse(completedReplay);
+  }
 
   const replacementCheck = admission?.replacementHold?.();
   const replacementHold = replacementCheck instanceof Promise ? await replacementCheck : replacementCheck;
@@ -1241,6 +1251,7 @@ async function runOrchestratorSeatRequest(
     const adopted = adoptedBinding && !adoptedBinding.fromMessage ? { ...inherited, fromMessage: false } : inherited;
     if (adopted.principal && adopted.fromMessage) existingTeamStore()?.admitConversationMember(target.conversationId, adopted.principal.memberId);
     const begun = beginOrchestratorSeatIntent({
+      assertOwner: admission?.assertOwner,
       project,
       mandate,
       ...seatWorkspaceInput(adopted),
@@ -1370,6 +1381,7 @@ async function runOrchestratorSeatRequest(
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
   const begun = beginOrchestratorSeatIntent({
+    assertOwner: admission?.assertOwner,
     project,
     mandate,
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),

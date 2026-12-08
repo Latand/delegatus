@@ -3,21 +3,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 
 import { recordRevision } from "@/lib/mcp/listAnswers";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
-import { readStateCollectionRevision, readStateImport } from "@/lib/state/sqliteStateStore";
+import { readStateCollectionRevision, readStateCollectionRows, readStateImport } from "@/lib/state/sqliteStateStore";
 
 import {
+  changeSeatTickSettings,
   checkpointSeatTickSettingsRollbackMirrorForDemotion,
   defaultSeatTickSettings,
+  effectiveSeatTickSettings,
   importLegacySeatTickSettings,
   readSeatTickSettings,
   readSeatTickSettingsFile,
+  readTurboSettings,
+  updateTurboEpisode,
   writeSeatTickSettings,
   type SeatTickSettings,
+  type SeatTickSettingsActor,
 } from "./seatTickSettings";
+import { turboActive, turboCreditExempt, turboMandate } from "./turbo";
+import { authorizeTurboTier } from "./turboRuntime";
 
 /* #1870 slice 5: per-project tick settings live in the `seat_tick_settings`
    collection of the `state.sqlite` beside `seat-tick-settings.json`. Every
@@ -35,6 +42,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setSystemTime();
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -202,4 +210,163 @@ test("old copied metadata cannot attribute changed text to the operator", () => 
   const operator = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
   writeSeatTickSettings("repo-alpha", { ...QUIET, reason: "Changed by an older writer.", instructionLines: [{ text: "Old operator wording.", author: operator, at: "2026-10-01T12:00:00.000Z" }] });
   expect(readSeatTickSettings("repo-alpha").instructionLines).toEqual([{ text: "Changed by an older writer.", author: null, at: null }]);
+});
+
+const TURBO_PROJECT = "repo-turbo-fixture";
+const TURBO_START = "2026-10-23T10:00:00.000Z";
+const TURBO_EDIT = "2026-10-23T11:00:00.000Z";
+const FIXED_UNTIL = "2026-10-23T12:00:00.000Z";
+const EPISODE_UNTIL = "2026-10-23T18:00:00.000Z";
+const OPERATOR = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+const SEAT: SeatTickSettingsActor = { kind: "manager", project: TURBO_PROJECT, conversationId: "seat_fixture", seatEpoch: 1 };
+
+function readStoredTurboRow(): SeatTickSettings {
+  const rows = readStateCollectionRows(db(), "seat_tick_settings") as { key: string; value: SeatTickSettings }[];
+  return rows.find(row => row.key === `p:${TURBO_PROJECT}`)!.value;
+}
+
+function seedLinkedTurbo(autonomyStart = TURBO_START) {
+  const simultaneous = autonomyStart === TURBO_START;
+  if (!simultaneous) {
+    setSystemTime(new Date(autonomyStart));
+    const started = changeSeatTickSettings(TURBO_PROJECT, { autonomy: { enabled: true } }, { at: autonomyStart, actor: OPERATOR }, file);
+    if (!started.ok) throw new Error(started.error);
+  }
+  setSystemTime(new Date(TURBO_START));
+  const started = changeSeatTickSettings(TURBO_PROJECT, {
+    ...(simultaneous ? { autonomy: { enabled: true } } : {}),
+    turbo: { enabled: true, hours: "episode", credits: true, creditAccounts: ["acct-a"] },
+  }, { at: TURBO_START, actor: OPERATOR, turbo: { allowedAccounts: ["acct-a"], plan: [
+    { accountId: "acct-a", label: "Account A", plan: "pro", tiers: { fixture: "priority" }, hadCredits: true },
+  ] } }, file);
+  if (!started.ok) throw new Error(started.error);
+  updateTurboEpisode(TURBO_PROJECT, TURBO_START, episode => ({ ...episode, switches: [
+    { conversationId: "conversation_fixture", accountId: "acct-a", model: "fixture", from: "default", to: "priority", state: "switched", at: TURBO_START },
+  ] }), file);
+  setSystemTime(new Date(TURBO_EDIT));
+  return readStoredTurboRow();
+}
+
+/** Save the wire shape from a writer that preserves fields it does not interpret. */
+function commitRollbackRow(row: SeatTickSettings, project = row.project) {
+  const key = `p:${project}`;
+  const database = new Database(db());
+  try {
+    expect(database.query("UPDATE state_rows SET value_json = ? WHERE collection = ? AND row_key = ?")
+      .run(JSON.stringify({ key, value: row }), "seat_tick_settings", key).changes).toBe(1);
+  } finally { database.close(); }
+  resetLegacyDocumentStoresForTests();
+}
+
+test.each(["stopped", "replaced"])("roll-forward refuses Turbo when its autonomy episode was %s and keeps restoration work", state => {
+  const raw = seedLinkedTurbo();
+  expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.now())).toBe(true);
+  const autonomy = raw.autonomy!;
+  const stopped = { ...autonomy, enabled: false, endedAt: TURBO_EDIT, endReason: "turned-off" as const, updatedAt: TURBO_EDIT };
+  const rolledBack = state === "stopped" ? { ...raw, autonomy: stopped } : {
+    ...raw, autonomy: { ...autonomy, startedAt: TURBO_EDIT, updatedAt: TURBO_EDIT }, autonomyHistory: [stopped],
+  };
+  commitRollbackRow(rolledBack);
+  const episode = readTurboSettings(TURBO_PROJECT).turbo;
+  expect(episode).toMatchObject({ enabled: false, startedAt: TURBO_START, endedAt: TURBO_EDIT,
+    credits: { approved: false }, switches: [{ state: "switched", from: "default" }] });
+  expect(readSeatTickSettings(TURBO_PROJECT).turbo).toEqual(episode!);
+  expect(readSeatTickSettingsFile()[TURBO_PROJECT]?.turbo).toEqual(episode!);
+  const effective = effectiveSeatTickSettings(readSeatTickSettings(TURBO_PROJECT), Date.now(), 3_600_000);
+  expect(effective.turbo?.enabled).toBe(false);
+  expect(turboMandate(effective.turbo, Date.now())).toEqual([]);
+  expect(turboCreditExempt(episode, "acct-a", Date.now())).toBe(false);
+  expect(() => authorizeTurboTier(TURBO_PROJECT, `turbo:${TURBO_START}`, "conversation_fixture")).toThrow("Turbo episode ended");
+  expect(updateTurboEpisode(TURBO_PROJECT, TURBO_START, current => {
+    expect(current.enabled).toBe(false);
+    return { ...current, revertedAt: TURBO_EDIT };
+  })?.revertedAt).toBe(TURBO_EDIT);
+});
+
+test("roll-forward refuses a successor's copied Turbo and credit grant", () => {
+  const raw = seedLinkedTurbo();
+  const successor = "repo-successor-fixture";
+  writeSeatTickSettings(successor, defaultSeatTickSettings(successor), file);
+  commitRollbackRow({ ...raw, project: successor, turboHistory: [raw.turbo!] });
+
+  expect(turboActive(raw.turbo, Date.now())).toBe(false);
+  expect(turboCreditExempt(raw.turbo, "acct-a", Date.now())).toBe(false);
+  expect(effectiveSeatTickSettings({ ...readSeatTickSettings(TURBO_PROJECT), project: successor }, Date.now(), 3_600_000).turbo).toBeNull();
+  expect(readSeatTickSettings(successor).turbo).toBeUndefined();
+  expect(readSeatTickSettingsFile()[successor]?.turbo).toBeUndefined();
+  expect(readTurboSettings(successor)).toMatchObject({ turbo: undefined, turboHistory: [] });
+  expect(turboCreditExempt(readTurboSettings(successor).turbo, "acct-a", Date.now())).toBe(false);
+  expect(() => authorizeTurboTier(successor, `turbo:${TURBO_START}`, "conversation_fixture")).toThrow("Turbo episode ended");
+  expect(updateTurboEpisode(successor, TURBO_START, () => { throw new Error("foreign restoration work"); })).toBeNull();
+  expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.now())).toBe(true);
+  const enabled = changeSeatTickSettings(successor, { turbo: { enabled: true } }, { at: TURBO_EDIT, actor: OPERATOR }, file);
+  expect(enabled).toMatchObject({ ok: true, settings: { turbo: { startedAt: TURBO_EDIT,
+    autonomyEpisode: { project: successor }, credits: { approved: false }, switches: [] } } });
+});
+
+test("SQLite and the rollback mirror expose linked Turbo and paid approval as off", () => {
+  const raw = seedLinkedTurbo();
+  checkpointSeatTickSettingsRollbackMirrorForDemotion();
+  const mirror = JSON.parse(fs.readFileSync(file, "utf8")) as { projects: Record<string, SeatTickSettings> };
+
+  for (const row of [raw, mirror.projects[TURBO_PROJECT]!]) {
+    // Both rollback revisions gate Turbo and paid credits on these stored flags.
+    expect(row.turbo).toMatchObject({
+      enabled: false, startedAt: TURBO_START, until: EPISODE_UNTIL, credits: { approved: false },
+      switches: [{ state: "switched", from: "default" }],
+    });
+    expect(turboActive(row.turbo, Date.now())).toBe(false);
+    expect(turboCreditExempt(row.turbo, "acct-a", Date.now())).toBe(false);
+  }
+
+  const current = readTurboSettings(TURBO_PROJECT).turbo;
+  expect(turboActive(current, Date.now())).toBe(true);
+  expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(true);
+});
+
+test("a Turbo stop written by a rollback release leaves the linked grant off on return", () => {
+  const raw = seedLinkedTurbo();
+  // An older changeTurbo stamps endedAt even when the stored enabled flag is false.
+  commitRollbackRow({ ...raw, turbo: { ...raw.turbo!, endedAt: TURBO_EDIT,
+    endReason: "turned-off", updatedAt: TURBO_EDIT, setBy: SEAT, why: "Finish the acceleration." } });
+
+  const current = readTurboSettings(TURBO_PROJECT).turbo;
+  expect(current).toMatchObject({ enabled: false, endedAt: TURBO_EDIT,
+    credits: { approved: false }, switches: [{ state: "switched" }] });
+  expect(turboCreditExempt(current, "acct-a", Date.now())).toBe(false);
+});
+
+test("a legacy seat shortening keeps the episode link and ends with its parent", () => {
+  const raw = seedLinkedTurbo();
+  const turbo = readTurboSettings(TURBO_PROJECT).turbo!;
+  const link = { project: TURBO_PROJECT, startedAt: TURBO_START };
+  commitRollbackRow({ ...raw, turbo: { ...turbo, autonomyEpisode: link } });
+
+  const shortened = changeSeatTickSettings(TURBO_PROJECT, { turbo: { hours: 1, why: "Keep within the episode." } },
+    { at: TURBO_EDIT, actor: SEAT }, file);
+  expect(shortened).toMatchObject({ ok: true, settings: { turbo: { until: FIXED_UNTIL, autonomyEpisode: link } } });
+  expect(readTurboSettings(TURBO_PROJECT).turbo?.autonomyEpisode).toEqual(link);
+  const stoppedAt = "2026-10-23T11:15:00.000Z";
+  setSystemTime(new Date(stoppedAt));
+  const stopped = changeSeatTickSettings(TURBO_PROJECT, { autonomy: { enabled: false } }, { at: stoppedAt, actor: OPERATOR }, file);
+  expect(stopped).toMatchObject({ ok: true, settings: { turbo: { enabled: false, endedAt: stoppedAt } } });
+  expect(turboCreditExempt(readTurboSettings(TURBO_PROJECT).turbo, "acct-a", Date.now())).toBe(false);
+});
+
+test("a pre-snapshot deadline remains linked until an explicit operator duration", () => {
+  const parentStart = "2026-10-23T09:59:00.000Z";
+  const raw = seedLinkedTurbo(parentStart);
+  const turbo = readTurboSettings(TURBO_PROJECT).turbo!;
+  // The older row records a different deadline without recording why it changed.
+  commitRollbackRow({ ...raw, turbo: { ...turbo, until: FIXED_UNTIL, updatedAt: TURBO_EDIT,
+    autonomyEpisode: { project: TURBO_PROJECT, startedAt: parentStart } } });
+
+  expect(readTurboSettings(TURBO_PROJECT, file).turbo).toMatchObject({ enabled: true, until: FIXED_UNTIL,
+    autonomyEpisode: { project: TURBO_PROJECT, startedAt: parentStart } });
+  const stop = { autonomy: { enabled: false } };
+  const context = { at: TURBO_EDIT, actor: OPERATOR };
+  const detached = changeSeatTickSettings(TURBO_PROJECT, { ...stop, turbo: { hours: 2 } }, context, file);
+  expect(detached).toMatchObject({ ok: true, settings: { autonomy: { enabled: false },
+    turbo: { enabled: true, startedAt: TURBO_START, until: "2026-10-23T13:00:00.000Z" } } });
+  expect(readTurboSettings(TURBO_PROJECT, file).turbo?.autonomyEpisode).toBeUndefined();
 });

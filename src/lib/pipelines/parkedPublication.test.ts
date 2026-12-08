@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
+import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { isolatedParkedPublicationTest } from "./parkedPublication.fixture";
 
 setDefaultTimeout(30_000);
@@ -18,8 +19,9 @@ const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-parked-publication-"));
 process.env.LLV_STATE_DIR = state;
 seedForgeCommitAccount();
 const { pipelineCorpus } = await import("./fixtures/corpus");
-const { savePipelines, findPipelineRecord } = await import("./store");
+const { savePipelines, findPipelineRecord, pipelineRevision } = await import("./store");
 const { defaultPipelinePorts, patchPipeline, tickPipelines } = await import("./engine");
+const { collectStageProvenance } = await import("./stageProvenance");
 const { realExec } = await import("@/lib/workflows/provision");
 const { prepareStageGitGuard, stageGitReceiptDirectory } = await import("@/lib/git/stageAttemptGuard");
 const { agentPublicationIdentityEnv } = await import("@/lib/git/agentPublicationIdentity");
@@ -151,6 +153,14 @@ function exhaustProducerRepairs(h: ReturnType<typeof fixture>): void {
   savePipelines([h.lane]);
 }
 
+async function observePassedStage(h: ReturnType<typeof fixture>, at: string, exec = h.ports.exec) {
+  const attempt = h.lane.runs[0]!.attempts[0]!;
+  attempt.report = { seq: 1, at, actor: { kind: "agent", role: "worker", conversationId: "fixture-stage" },
+    verdict: { status: "pass" }, summary: "Stage output", calls: 1,
+    provenance: await collectStageProvenance(h.lane, [], exec) };
+  return attempt.report;
+}
+
 if (group === "controls") {
 for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (const shape of ["old-publication", "no-publication"] as const) test(`a passed unsettled committing stage settles (${shape}, ${recovery})`, async () => {
   const h = fixture();
@@ -191,35 +201,26 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
         expect(startPipelineControllerJob(`held-publication-${n}`, () => held, async () => "unchanged")).toBe(true);
         expect(startPipelineControllerJob(`held-publisher-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
       }
-      // The first refusal starts admission's clock. A replacement controller
-      // retains all three retry windows before the preserved pass parks.
+      await tickPipelinesController([], ports);
+      clock = "2026-10-21T11:22:00.000Z";
       await tickPipelinesController([], ports);
       expect(h.current().state).toBe("running");
-      clock = "2026-10-20T10:15:00.000Z";
-      const admissionTimes = [clock, "2026-10-20T10:16:00.000Z", "2026-10-20T10:32:00.000Z",
-        "2026-10-20T10:52:00.000Z", "2026-10-20T11:22:00.000Z"];
-      const script = `const { defaultPipelinePorts } = await import(${JSON.stringify(path.join(import.meta.dir, "engine.ts"))});
-        const { tickPipelinesController } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerPass.ts"))});
-        const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerJobs.ts"))});
-        const { findPipelineRecord } = await import(${JSON.stringify(path.join(import.meta.dir, "store.ts"))});
-        const { registerPipelineTick } = await import(${JSON.stringify(path.join(import.meta.dir, "controllerSignal.ts"))});
-        registerPipelineTick(async () => {});
-        let release; const held = new Promise(resolve => { release = resolve; });
-        try {
-          for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
-            startPipelineControllerJob('held-' + n, () => held, async () => 'unchanged');
-            startPipelineControllerJob('held-publisher-' + n, () => held, async () => 'unchanged', 'publication');
-          }
-          for (const [index, now] of ${JSON.stringify(admissionTimes)}.entries()) {
-            await tickPipelinesController([], { ...defaultPipelinePorts(), now: () => now,
-              conversationAgentActive: async () => false, stageHostResident: async () => false, paneAgentAlive: async () => false });
-            if (index < 4 && findPipelineRecord(${JSON.stringify(h.lane.id)}).state !== 'running') throw new Error('admission parked before its retry bound');
-          }
-        } finally { release(); await settlePipelineControllerJobs(); }`;
-      const restarted = await realExec(process.execPath, ["-e", script], process.cwd(), process.env, { timeoutMs: 30_000 });
-      expect(restarted.code, restarted.stderr).toBe(0);
-      clock = admissionTimes.at(-1)!;
-      expect(h.current().state).toBe("needs_decision");
+      expect(h.current().stateDetail).toContain("settlement pool since");
+      expect(h.current().delivery?.operation).toEqual(queued.delivery?.operation);
+      // Exercise manual recovery from a decision written by an older controller.
+      const legacy = h.current();
+      legacy.state = "needs_decision";
+      legacy.stateDetail = "settling the stage push: no controller job became available for passed-stage settlement within 15 minutes after 3 automatic retries; retry-stage to settle the preserved head";
+      const parked = legacy.runs[0]!.attempts[0]!;
+      parked.state = "needs_decision";
+      parked.error = legacy.stateDetail;
+      parked.settlementAdmissionRetry = { retryAt: now, failures: 3 };
+      const operation = legacy.delivery!.operation;
+      if (operation?.state === "pending") {
+        operation.state = "settled";
+        operation.result = { ok: false, error: "publication admission superseded by the passed-stage settlement decision" };
+      }
+      savePipelines([legacy]);
       expect(h.current().lastPassedCommit).toBe(previous);
       expect(h.current().publishedCommit).toBe(previous);
       expect(h.current().stateDetail).toContain("settling the stage push:");
@@ -252,7 +253,7 @@ for (const recovery of ["automatic", "retry-stage", "publish"] as const) for (co
   } finally { release(); await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-test("admission expiry preserves an executing publisher and an owned settlement job", async () => {
+test("a capacity wait preserves an executing publisher and an owned settlement job", async () => {
   const h = fixture();
   const { startPipelineControllerJob, settlePipelineControllerJobs, PIPELINE_CONTROLLER_MAX_JOBS } = await import("./controllerJobs");
   const { tickPipelinesController } = await import("./controllerPass");
@@ -293,10 +294,11 @@ test("admission expiry preserves an executing publisher and an owned settlement 
     expect(h.current().delivery!.operation!.state).toBe("running");
     release();
     expect(await publication).toMatchObject({ ok: true, remote: "published" });
+    expect(h.pushes()).toBe(1);
   } finally { release(); await publication; await settlePipelineControllerJobs(); h.cleanup(); }
 });
 
-for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses a lane changed before its mutation (${change})`, async () => {
+for (const change of ["epoch", "pause"] as const) test(`a capacity wait preserves a lane changed before its mutation (${change})`, async () => {
   const h = fixture();
   const store = await import("./store");
   const mutate = store.withPipelineMutation;
@@ -311,19 +313,14 @@ for (const change of ["epoch", "pause"] as const) test(`admission expiry refuses
     const attempt = h.lane.runs[0]!.attempts[0]!;
     attempt.state = "committing"; attempt.startedAt = "2026-10-20T10:00:00.000Z"; attempt.completedAt = null;
     savePipelines([h.lane]);
-    let now = Date.parse("2026-10-20T11:00:00.000Z");
-    const ports = { ...h.ports, now: () => new Date(now).toISOString() };
+    const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     expect((await patchPipeline(h.lane.id, { action: "publish" }, ports)).error).toBeUndefined();
     const reservation = h.current().delivery!.operation!.id;
     for (let n = 0; n < PIPELINE_CONTROLLER_MAX_JOBS; n++) {
       expect(startPipelineControllerJob(`racing-job-${n}`, () => held, async () => "unchanged")).toBe(true);
       expect(startPipelineControllerJob(`racing-publication-${n}`, () => held, async () => "unchanged", "publication")).toBe(true);
     }
-    await tickPipelinesController([], ports);
-    expect(h.current().runs[0]!.attempts[0]!.settlementAdmissionRetry?.failures).toBe(0);
-    now += 15 * 60_000;
-    // Interpose a real peer write after selection and before the expiry's
-    // mutation lease. The expiry must retain that writer's epoch or pause.
+    // Change the selected row before the capacity wait acquires its mutation lease.
     mutation = spyOn(store, "withPipelineMutation").mockImplementationOnce(async (apply, observe) => {
       await mutate(async (rows, persist) => {
         const lane = rows.find(row => row.id === h.lane.id)!;
@@ -374,6 +371,7 @@ for (const action of ["publish", "retry-stage"] as const) for (const suffix of [
     const tip = h.git("ls-remote", "origin", `refs/heads/${h.lane.branch}`).split(/\s+/)[0];
     h.lane.baseRef = h.head; h.lane.lastPassedCommit = h.head;
     h.lane.stateDetail = `settling the stage push: commit ${tip} does not descend from the pipeline base; both tips are preserved`;
+    await observePassedStage(h, now);
     savePipelines([h.lane]);
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     expect((await patchPipeline(h.lane.id, { action }, ports)).error).toBeUndefined();
@@ -428,6 +426,7 @@ test("publish acceptedSha accepts a custody-parked head equal to the passed comm
     fs.writeFileSync(path.join(stageGitReceiptDirectory(launchId), "refused"), `${refusal}\n`);
     h.lane.lastPassedCommit = h.head;
     h.lane.stateDetail = `${refusal}\nTo accept the stage's own work without a new lane, review the lane head, then call pipeline_action publish with acceptedSha set to that clean worktree HEAD.`;
+    await observePassedStage(h, now);
     savePipelines([h.lane]);
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
     expect(h.git("rev-parse", "HEAD")).toBe(h.current().lastPassedCommit);
@@ -451,15 +450,19 @@ test("publish acceptedSha accepts a custody-parked head equal to the passed comm
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
-test.each(["stage author", "stage committer", "publication author"] as const)("a refused %s can be repaired in place with the same tree", async mode => {
+test.each(["stage author", "stage committer", "topic branch author", "publication author"] as const)("a refused %s can be repaired in place with the same tree", async mode => {
   const h = fixture();
   const launchId = `mailbox-refusal-${mode.replaceAll(" ", "-")}`;
   try {
     const started = "2026-10-20T10:00:00.000Z";
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
-    const early = mode.startsWith("stage");
+    const early = mode !== "publication author";
+    const topic = mode === "topic branch author" ? "topic/stage-output" : null;
+    const deliveryRef = topic ? "refs/heads/delivery/stage-output" : `refs/heads/${h.lane.branch}`;
     h.git("reset", "--hard", h.passed);
-    h.git("push", "-q", "origin", `HEAD:refs/heads/${h.lane.branch}`);
+    h.lane.delivery!.target.branch = deliveryRef;
+    h.git("push", "-q", "origin", `HEAD:${deliveryRef}`);
+    if (topic) h.git("switch", "-c", topic);
     if (early) await prepareStageGitGuard(launchId, h.repo, realExec, started, async () => {});
 
     const goodMailbox = ["noreply", "example.invalid"].join("@");
@@ -492,7 +495,17 @@ test.each(["stage author", "stage committer", "publication author"] as const)("a
     expect(parked.stateDetail).toContain(`${mode.endsWith("author") ? "author" : "committer"} identity`);
     expect(parked.stateDetail).toContain("pipeline_action publish with acceptedSha");
     expect(parked.stateDetail).not.toContain(refusedMailbox);
-    if (early) expect(parked.delivery!.operation).toBeUndefined();
+    if (early) {
+      expect(parked.delivery!.operation).toBeUndefined();
+      expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: refused }, ports)).toMatchObject({ status: 409,
+        error: expect.stringContaining(`${mode.endsWith("author") ? "author" : "committer"} identity`) });
+    }
+    if (topic) {
+      expect(h.git("branch", "--show-current")).toBe(h.lane.branch);
+      expect(parked.runs[0]!.attempts[0]!.branchAdoption).toMatchObject({
+        branch: topic, head: refused, target: h.lane.branch,
+      });
+    }
     expect(h.pushes()).toBe(0);
 
     fs.writeFileSync(path.join(h.repo, "output.txt"), "different work\n");
@@ -513,38 +526,75 @@ test.each(["stage author", "stage committer", "publication author"] as const)("a
     expect(h.current().runs[0]!.attempts).toHaveLength(1);
     expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "passed", verdict: { status: "pass" } });
     expect(h.pushes()).toBe(1);
+    expect(h.git("ls-remote", "origin", deliveryRef)).toBe(`${repaired}\t${deliveryRef}`);
+    if (topic) expect(h.git("rev-parse", topic)).toBe(refused);
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
-test("custody acceptance can replace a pinned unpublished base with the same reviewed tree", async () => {
+test.each(["timeout", "error", "missing HEAD"] as const)("custody acceptance uses the exact stage tree (provenance: %s)", async evidence => {
   const h = fixture();
   try {
     const base = h.lane.baseRef;
     h.git("push", "-q", "origin", `${base}:refs/heads/${h.lane.branch}`);
+    const predecessorTree = h.git("rev-parse", `${h.passed}^{tree}`);
+    const recreated = h.git("commit-tree", predecessorTree, "-p", base, "-m", "recreate the unpublished base");
+    h.git("reset", "--hard", recreated);
+    fs.writeFileSync(path.join(h.repo, "reviewed.txt"), "legitimate stage output\n");
+    h.git("add", "reviewed.txt");
+    h.git("commit", "-qm", "stage output");
+    const reviewed = h.git("rev-parse", "HEAD");
+    const reviewedTree = h.git("rev-parse", `${reviewed}^{tree}`);
+    expect(reviewedTree).not.toBe(predecessorTree);
     h.lane.baseRef = h.passed;
     h.lane.publishedCommit = base;
     h.lane.stateDetail = "settling the stage push: the replacement dropped its starting history";
     const attempt = h.lane.runs[0]!.attempts[0]!;
     attempt.state = "needs_decision"; attempt.completedAt = null;
     const ports = { ...h.ports, now: () => "2026-10-20T11:00:00.000Z" };
+    const report = await observePassedStage(h, ports.now(), async (...args) => {
+      if (args[0] === "git" && args[1][0] === "rev-parse" && evidence === "missing HEAD") {
+        return { code: 128, stdout: "", stderr: "HEAD unavailable" };
+      }
+      if (args[0] !== "gh") return ports.exec(...args);
+      if (evidence === "error") throw new Error("PR lookup failed");
+      return { code: 137, signal: "SIGKILL", stdout: "", stderr: "" };
+    });
+    expect(report.provenance).toMatchObject({ state: "unknown", head: evidence === "missing HEAD" ? null : reviewed, pullRequestState: "unknown" });
+    const head = h.git("commit-tree", reviewedTree, "-p", recreated, "-m", "same-tree amendment");
+    h.git("reset", "--hard", head);
     savePipelines([h.lane]);
 
-    const changed = h.git("commit-tree", `${h.head}^{tree}`, "-p", base, "-m", "different tree");
+    if (evidence === "missing HEAD") {
+      expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: head }, ports)).toMatchObject({ status: 409,
+        error: expect.stringContaining("use resolve-decision for a fresh attempt and review") });
+      const parked = h.current();
+      expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.passed });
+      expect((await patchPipeline(h.lane.id, { action: "resolve-decision", clientRequestId: "missing-custody-head",
+        answer: "Review the stage output in a fresh attempt.", expectedStageId: "build", expectedAttempt: attempt.n,
+        expectedRevision: pipelineRevision(parked) }, ports, OPERATOR_PAUSE_RESUME_ACTOR)).error).toBeUndefined();
+      expect(h.current().runs[0]!.attempts).toHaveLength(2);
+      expect(h.current().lastPassedCommit).toBe(h.passed);
+      expect(h.git("rev-parse", "HEAD")).toBe(head);
+      expect(h.pushes()).toBe(0);
+      return;
+    }
+    expect(h.current().runs[0]!.attempts[0]!.report?.provenance.head).toBe(reviewed);
+
+    const changed = h.git("commit-tree", predecessorTree, "-p", base, "-m", "drop the stage output");
     h.git("reset", "--hard", changed);
     // A replacement object cannot impersonate the reviewed tree.
-    h.git("replace", h.passed, changed);
+    h.git("replace", reviewed, changed);
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: changed }, ports)).toMatchObject({ status: 409,
       error: expect.stringContaining("changes the reviewed tree") });
-    h.git("replace", "-d", h.passed);
+    h.git("replace", "-d", reviewed);
 
-    const noPublishedParent = h.git("commit-tree", `${h.passed}^{tree}`, "-m", "unrelated same tree");
+    const noPublishedParent = h.git("commit-tree", reviewedTree, "-m", "unrelated same tree");
     h.git("reset", "--hard", noPublishedParent);
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: noPublishedParent }, ports)).toMatchObject({ status: 409,
       error: expect.stringContaining("does not preserve the published commit") });
     expect(h.current()).toMatchObject({ state: "needs_decision", lastPassedCommit: h.passed });
     expect(h.pushes()).toBe(0);
 
-    const head = h.git("commit-tree", `${h.passed}^{tree}`, "-p", base, "-m", "rewrite unpublished commit");
     h.git("reset", "--hard", head);
     const racedPorts = { ...ports, exec: async (...args: Parameters<typeof realExec>) => {
       const result = await ports.exec(...args);
