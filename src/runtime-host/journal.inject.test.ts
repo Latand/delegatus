@@ -163,12 +163,12 @@ test("a registering writer publication protects a pristine injection during star
     const admitted = journal.executeOperation(injectCommand({ operationId: "registering-writer-inject" }));
     journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
       conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
-      hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
-      writerClaim: "owner:1", writerStatus: {
-        sessionKey: { engine: "codex", sessionId: "thread-one" }, writerClaim: "owner:1",
-        host: "registering", turn: "idle", activeTurnId: null,
-      },
+      hostKind: "codex-app-server", host: "registering", turn: "idle", activeTurnId: null,
+      writerClaim: "owner:1",
     } });
+    expect(journal.readSession({ conversationId: "conv-one" })?.writerStatus).toMatchObject({
+      writerClaim: "owner:1", host: "registering", turn: "idle", activeTurnId: null,
+    });
     expect(() => journal.transitionOperation(admitted.operationId, "failed", { reason: "dead recipient" }, {
       fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true,
     })).toThrow("recipient writer custody is pending replacement");
