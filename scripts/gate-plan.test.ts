@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, sym
 import path from "node:path";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import * as platformScopeModule from "./ci-platform-scope";
-import { executedPaths, workflowEntries } from "./ci-platform-scope";
+import { executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
 import { fingerprint, GateCache } from "./gate-cache";
 import * as gateCache from "./gate-cache";
 import { gatePlan } from "./gate-plan";
@@ -213,6 +213,48 @@ test("compiler-free plans tolerate an invalid ignored TypeScript installation", 
   expect(() => gatePlan(f.dir, { profile: "pre-push" }, f.env)).toThrow();
 });
 
+test.skipIf(process.platform !== "linux")("a trailing-slash alias selects the platform checks in both discovery paths", () => {
+  const f = fixture();
+  const workflow = ".github/workflows/platform-tests.yml";
+  const probe = "scripts/probe.ts";
+  const index = "src/utilities/index.ts";
+  const workflowText = [
+    "jobs:",
+    "  windows-platform:",
+    "    steps:",
+    "      - name: Platform tests",
+    "        run: |",
+    "          bun scripts/probe.ts",
+    "          bun test src/platform.test.ts",
+  ].join("\n");
+  write(f, workflow, workflowText);
+  write(f, "tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }));
+  write(f, probe, 'import "@/utilities/";\n');
+  write(f, "src/platform.test.ts");
+  write(f, index);
+  commit(f);
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  write(f, index, "export const value = 2;\n");
+  commit(f);
+
+  const run = spawnSync(process.execPath, [probe], { cwd: f.dir, encoding: "utf8" });
+  expect(run.status, run.stderr).toBe(0);
+  const shared = gatePlan(f.dir, { profile: "pre-push" }, f.env);
+  expect(shared.changedPaths).toEqual([index]);
+  const single = platformScope({ root: f.dir, workflow, prefixes: [], changed: shared.changedPaths });
+  expect({ single: single.run, shared: names(shared).filter(name => name.startsWith("Linux")) })
+    .toEqual({ single: true, shared: ["Linux backend", "Linux tests"] });
+
+  const reads = new Map<string, Buffer | null>();
+  const entries = workflowEntries(workflowText);
+  executedPaths(f.dir, entries, (file, contents) => reads.set(file, contents));
+  expect(reads.get(index)?.toString("utf8")).toBe("export const value = 2;\n");
+  rmSync(f.writablePath(index));
+  reads.clear();
+  expect(executedPaths(f.dir, entries, (file, contents) => reads.set(file, contents))).toContain(index);
+  expect(reads.get(index)).toBeNull();
+});
+
 test("platform helper bytes invalidate cached discovery without changing the Git subject", () => {
   const f = fixture();
   const workflow = f.writablePath(".github/workflows/platform-tests.yml");
@@ -264,6 +306,7 @@ test.skipIf(process.platform !== "linux")("an ignored helper in a new directory 
   const helper = "scripts/ignored-platform-directory/entry.sh";
   const workflow = f.writablePath(".github/workflows/platform-tests.yml");
   writeFileSync(workflow, readFileSync(workflow, "utf8") + `\n# ${helper}\n`);
+  mkdirSync(f.writablePath(".git/info"), { recursive: true });
   writeFileSync(f.writablePath(".git/info/exclude"), "scripts/ignored-platform-directory/\n");
   commit(f);
   f.git("update-ref", "refs/remotes/origin/main", "HEAD");

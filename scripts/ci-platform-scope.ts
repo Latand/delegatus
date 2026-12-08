@@ -35,7 +35,8 @@ import path from "node:path";
 /** Files that change what every path below resolves to, or how it runs. */
 export const ALWAYS_IN_SCOPE = ["package.json", "bun.lock", "bunfig.toml", "tsconfig.json", "tsconfig.production.json", "scripts/ci-platform-scope.ts"];
 
-const SOURCE_EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js"];
+const SOURCE_EXTENSIONS = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json",
+  `${path.sep}index.ts`, `${path.sep}index.tsx`, `${path.sep}index.js`];
 const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["'`]([^"'`$]+)["'`]/g;
 const PATH_LITERAL = /["'`]([\w@.\-/]+\.(?:ts|tsx|mts|cts|js|mjs|cjs|json|py|sh))["'`]/g;
 /** `path.join(import.meta.dir, "fixtures", "child.ts")`: a chain of literals
@@ -61,7 +62,10 @@ function candidates(root: string, from: string, specifier: string): string[] {
   if (bare.startsWith("@/")) base = path.join(root, "src", bare.slice(2));
   else if (bare.startsWith("./") || bare.startsWith("../")) base = path.resolve(path.dirname(from), bare);
   else return [];
-  return SOURCE_EXTENSIONS.map((extension) => base + extension);
+  const files = SOURCE_EXTENSIONS.map((extension) => base + extension);
+  // path.join preserves a trailing separator on aliases like "@/utilities/".
+  // Resolve those candidates before using them as discovery and fingerprint keys.
+  return base.endsWith(path.sep) ? files.map((file) => path.resolve(file)) : files;
 }
 
 /** Repo-relative paths the given entry files execute, followed transitively
