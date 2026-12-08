@@ -358,7 +358,11 @@ turn's transcript records: Claude's `end_turn` record, Codex's
 `task_complete`. A `<relay_reply>` block, `relay_answer` parts or a recorded
 handoff outcome take precedence. A final message that only attempts a frame or
 holds a control on a later line is not a reply. Drafts, tool output and earlier
-turns never supply the text. The same scrub, format checks and length caps
+turns never supply the text. Progress narration does not either: a Claude
+text block written before a tool call ends with `tool_use`, and of the
+`end_turn` records only the last one is read; a Codex `task_complete` whose
+text is the turn's last assistant message in the `commentary` phase leaves the
+turn without final text. The same scrub, format checks and length caps
 apply.
 
 The relay gives the install no private channel to the owner: completions and

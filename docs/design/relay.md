@@ -1526,9 +1526,24 @@ wording of the two frame paragraphs belongs to the install.
 </request>
 [frame: answer with one JSON object that matches the schema; "reply" posts
  text, "ignore" posts nothing; reply_to is an id from <conversation> or null;
- at most answer.max_chars characters. When answer.progress is "notes": first
- write one short line saying what you are about to do.]
+ at most answer.max_chars characters; text is only the message the chat
+ sees, never a note about the work. When answer.progress is "notes", the
+ relay has no progress steps and the round runs locally: before the JSON
+ answer, write one short line as its own message saying what you are about
+ to do; it is a progress note only and never goes into text.]
 ```
+
+The progress line is requested only where the install shows it and can
+remove it: progress steps never show the agent's text, so a relay with
+`progress_steps` gets no such request. A Codex Cloud round gets none either,
+member or owner: the Cloud transport skips commentary messages, so it has no
+note to show or remove. A member round that falls back from Cloud to a local
+run keeps the prompt it was composed with; a later local round of the same
+request asks for the line again. In a local run, the run's first streamed
+message is that progress line. When the answer's `text` opens with lines
+that repeat it, the install removes them (and moves `mentions` offsets with
+the text); a reply that held nothing else has empty `text` and fails the
+checks below, so narration is never posted.
 
 - The JSON sections escape `<` as `\u003c`, so no field can close a section.
 - The prompt reaches the child only on stdin. On a shared host another local
