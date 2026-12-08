@@ -51,15 +51,19 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full",
       target: { repository: projectIdentityFromRemote(REMOTE, "/repo")!.project, remote: REMOTE, branch: BRANCH, pr: PR },
       disposition: "owner", publish: "disabled", ownerId: predecessor.id, epoch: 2, active: false, journal: [],
     };
-    const firstOwner = {
-      ...predecessor, id: "first-owner", createdAt: "2026-11-24T08:00:00.000Z",
-      workLinks: [{ ...issueLink, number: ISSUE - 1 }],
-      delivery: { ...predecessor.delivery, ownerId: "first-owner", epoch: 1 },
-    };
-    const history = scenario === "immediate-owner" ? [firstOwner, predecessor] : [predecessor];
+    const history = [predecessor];
+    if (scenario === "immediate-owner") {
+      const firstOwner = buildPipeline({ id: "first-owner", task: predecessor.task, taskIds: [task.id],
+        project: task.project, repoDir: "/repo", stages: [], srcPath: null, srcConversationId: null, now: "2026-11-24T08:00:00.000Z" });
+      firstOwner.state = "closed";
+      firstOwner.closedAt = predecessor.closedAt;
+      firstOwner.workLinks = [{ ...issueLink, number: ISSUE - 1 }];
+      firstOwner.delivery = { ...predecessor.delivery, ownerId: firstOwner.id, epoch: 1 };
+      history.unshift(firstOwner);
+    }
     savePipelines(history);
     if (scenario === "immediate-owner") {
-      expect(loadPipelinesForTasks([task.id]).map(lane => lane.id)).toEqual([firstOwner.id, predecessor.id]);
+      expect(loadPipelinesForTasks([task.id]).map(lane => lane.id)).toEqual(history.map(lane => lane.id));
     }
 
     const full = scenario === "explicit-full";
