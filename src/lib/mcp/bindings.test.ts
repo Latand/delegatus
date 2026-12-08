@@ -2800,10 +2800,13 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
   write(request, bookkeeping);
   let now = opened + DEFAULT_STALL_AFTER_MS - 1;
   let live = false;
+  let childStartedAt: number | null = null;
   const bindings = viewerMcpBindings(undefined, undefined, {
     livenessSources: () => ({
       now: () => now,
       probe: { now: () => now, pidAlive: () => live, processIdentity: () => "fixture-host" },
+      workProcesses: (pid: number) => pid === 42 && childStartedAt !== null
+        ? [{ startedAt: childStartedAt, command: "bun test fixture.test.ts" }] : [],
       listFiles: async () => [{
         path: transcript, project: "viewer", title: "Claude fixture", engine: "claude",
         mtime: opened / 1000, conversationId: "conversation_request",
@@ -2851,6 +2854,17 @@ test("agent_activity dates a Claude API stall from the request across bookkeepin
     stalledCount: 0, conversations: [{ lifecycle: "running", turnState: "busy" }],
   });
   watchdog.stop();
+  now = opened + DEFAULT_STALL_AFTER_MS + 30_000;
+  write({ type: "user", timestamp: new Date(opened - 60_000).toISOString(),
+    message: { role: "user", content: "Run the check." } }, request);
+  childStartedAt = opened - 30_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 0,
+    conversations: [{ verified: true, lifecycle: "running", activity: { state: "checking", check: "bun test fixture.test.ts" } }],
+  });
+  childStartedAt = opened - 90_000;
+  expect(await bindings.agent_activity({ full: true })).toMatchObject({ stalledCount: 1,
+    conversations: [{ ...stalled, stalledForMs: DEFAULT_STALL_AFTER_MS + 30_000, silentForMs: DEFAULT_STALL_AFTER_MS + 30_000 }],
+  });
 });
 
 test("agent_activity exposes a provider throttle retryAt without journaling a stall", async () => {

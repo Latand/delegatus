@@ -60,7 +60,7 @@ test("adopted consumed inputs do not exhaust the replacement writer admission wi
   }
 }, 30_000);
 
-test.each(["consumed", "digest-mismatch", "writer-unverified", "queued-origin"] as const)(
+test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer-unverified", "queued-origin"] as const)(
   "an adopted Claude broker settles only proven arrival before draining the original queue (%s)", async proof => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stalled-admission-"));
     const sessionId = nativeUuid(990);
@@ -73,11 +73,22 @@ test.each(["consumed", "digest-mismatch", "writer-unverified", "queued-origin"] 
       const ledger = new FileClaudeDeliveryLedger(f.ledgerDirectory);
       const original = { id: "fixture-incumbent", text: "fixture original task" };
       const inputUuid = nativeUuid(991);
-      await ledger.recordNativeIntent(sessionId, original, proof === "queued-origin" ? "queued-next-turn" : "turn-started", {
-        version: 1, intent: "may-have-written", sessionId, inputUuid, writerId: nativeUuid(992),
+      const writer = { sessionId, writerId: nativeUuid(992),
         process: { pid: process.pid, startIdentity: proof === "writer-unverified"
           ? procBackend.processIdentity(process.pid)! : "fixture-retired-process" },
+      };
+      await ledger.recordNativeIntent(sessionId, original, proof === "queued-origin" ? "queued-next-turn" : "turn-started", {
+        ...writer, version: 1, intent: "may-have-written", inputUuid,
       });
+      const originalDigest = ledger.load(sessionId)[0]!.entry.contentDigest;
+      f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: original.id });
+      if (proof === "durable-arrival") expect(await ledger.recordNativeConsumed(sessionId, {
+        ...writer, version: 1, inputUuid, canonicalUuid: inputUuid,
+        entryId: original.id, turnId: original.id, contentDigest: originalDigest,
+      })).toBe("accepted");
+      if (proof === "terminal") expect(await ledger.confirmNativeResult(sessionId, {
+        ...writer, version: 1, resultUuid: nativeUuid(993), inputUuids: [inputUuid], turnId: original.id, status: "completed",
+      })).toBe("accepted");
       const promptAt = Date.parse(ledger.load(sessionId)[0]!.queuedAt!) + 1;
       const requestAt = promptAt + 1;
       now = requestAt + DEFAULT_STALL_AFTER_MS;
@@ -103,14 +114,18 @@ test.each(["consumed", "digest-mismatch", "writer-unverified", "queued-origin"] 
         hostClaim: async () => "fixture-writer",
         transition: async (...args) => { current.transitionOperation(...args); },
       }, () => host!).drain();
-      const accepted = proof === "consumed";
+      const accepted = proof === "consumed" || proof === "durable-arrival" || proof === "terminal";
       host = await f.open(true);
-      expect(host.resumeDeliveryUnresolved).toBe(!accepted);
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal");
       await drain(journal);
       if (accepted) {
         await f.until(() => journal!.operationResult(followup.operationId)?.receipt.status === "delivered");
         expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
         await f.finish(host, [followup.operationId]);
+        // Later progress on a different turn hides the original open request.
+        fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: new Date(now).toISOString(),
+          message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixture follow-up completed." }] } }) + "\n");
       } else {
         expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
           status: "queued", reason: expect.stringContaining("native-evidence-uncertain"),
@@ -120,7 +135,11 @@ test.each(["consumed", "digest-mismatch", "writer-unverified", "queued-origin"] 
       await host.release();
       journal.close();
       journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
+      f.store.invalidate(sessionId);
       host = await f.open(true);
+      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal");
+      const heldTurns = f.store.load(sessionId).filter(event => event.kind === "item" && event.turnId === original.id);
+      expect(heldTurns).toHaveLength(accepted && proof !== "terminal" ? 1 : 0);
       journal.executeOperation(followup);
       await drain(journal);
       expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({

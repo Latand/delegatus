@@ -1572,7 +1572,7 @@ test.skipIf(process.platform !== "linux").each([false, true])(
         registry, client, enabled: () => true, now, kick: () => {}, onResumed: () => {},
         recover: (request, dependencies) => recoverDeadStructuredConversation(request, {
           ...dependencies, client, transportAvailable: () => true, park: () => null,
-          resolveAccount: () => ({ engine: "claude", accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: {} }),
+          resolveAccount: () => ({ engine: "claude", accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
           requestDeliveryDrain: () => {},
           spawn: async input => {
             launches++;

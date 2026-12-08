@@ -1627,8 +1627,7 @@ async function livenessSnapshotWithin(
       now,
       turnVerified: evidence !== null && lastRecordMs !== null,
       activityFacts: evidence?.activityFacts,
-      workProcesses: apiRequestAgeMs !== null && requestAt !== undefined
-        ? workProcesses.filter(process => process.startedAt >= requestAt) : workProcesses,
+      workProcesses,
       unresolvedActivityOwnership: unresolvedCurrentWriters.has(conversationId ?? entry.path),
       launchAgeMs: now - entry.mtimeMs,
       // A recorded PID with an unreadable identity is held until proof of

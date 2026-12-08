@@ -916,42 +916,52 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
   return users;
 }
 
-/** Recover arrival of an idle-origin input when its writer died before the
- * stream echo was durable. The canonical prompt proves this input only.
- * Neither an API request nor a queued echo proves batch membership. */
+/** Identify the idle-origin turn owed by a dead writer and recover its
+ * arrival if the stream echo never became durable. The canonical prompt
+ * proves this input only. */
 async function recoverStalledClaudeInput(sessionId: string, states: ClaudeDeliveryState[],
-  options: ClaudeStreamBrokerHostOptions): Promise<boolean> {
+  options: ClaudeStreamBrokerHostOptions): Promise<{ turnId: string; reload: boolean } | null> {
   const ledger = options.deliveryLedger;
   if (!ledger?.recordNativeConsumed || states.some(state => state.nativeUnverified)
-    || !states.some(state => state.native && !state.delivered && !state.nativeNoWrite && state.disposition === "turn-started")) return false;
+    || !states.some(owesClaudeTurn)) return null;
   const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
   const request = openClaudeApiRequest(tail);
-  if (!request || (options.turnSilence?.now ?? Date.now)() - request.at < DEFAULT_STALL_AFTER_MS) return false;
+  if (!request || (options.turnSilence?.now ?? Date.now)() - request.at < DEFAULT_STALL_AFTER_MS) return null;
   const users = tail.records.slice(0, request.index).map(transcriptUser);
   const prompt = users.findLast(user => user?.prompt);
-  if (!prompt || prompt.mergedSendUuids || users.filter(user => user?.uuid === prompt.uuid).length !== 1) return false;
+  if (!prompt || prompt.mergedSendUuids || users.filter(user => user?.uuid === prompt.uuid).length !== 1) return null;
   const [state] = nativeTranscriptMembers(states, prompt, sessionId) ?? [];
   const promptAt = Date.parse(prompt.timestamp ?? "");
   const queuedAt = Date.parse(state?.queuedAt ?? "");
-  if (!state?.native || state.delivered || state.disposition !== "turn-started"
+  if (!state?.native || !owesClaudeTurn(state)
     || state.entry.contentDigest !== prompt.contentDigest
     || !Number.isFinite(promptAt) || !(queuedAt <= promptAt && promptAt <= request.at)
-    || processIdentityStatus(state.native.process) !== "dead") return false;
+    || processIdentityStatus(state.native.process) !== "dead") return null;
+  if (state.nativeConsumed?.turnId === state.entry.id) return { turnId: state.entry.id, reload: false };
   options.assertCurrent?.();
-  return await ledger.recordNativeConsumed(sessionId, {
+  const recorded = await ledger.recordNativeConsumed(sessionId, {
     ...state.native, canonicalUuid: state.native.inputUuid,
     entryId: state.entry.id, contentDigest: state.entry.contentDigest, turnId: state.entry.id,
-  }, options.assertCurrent) !== "refused";
+  }, options.assertCurrent);
+  return recorded === "refused" ? null : { turnId: state.entry.id, reload: true };
+}
+
+function owesClaudeTurn(state: ClaudeDeliveryState): boolean {
+  return !!state.native && state.disposition === "turn-started" && !state.nativeNoWrite
+    && !state.nativeResult && !state.nativeTerminal && !state.nativeTurnBoundary;
 }
 
 const CLAUDE_BACKGROUND_TURN_PREFIX = "claude-background:";
+const STALLED_TURN_HELD = "claude-stalled-turn-held";
 
 /** One durable writer around a long-lived Claude stream-json process. */
 export class ClaudeStreamBrokerHost implements EngineHost {
   readonly supportsSteer = false;
   private readonly nativeAdmission: boolean;
   get supportsQueuedSend(): boolean { return this.nativeAdmission && !this.nativeUncertain; }
-  get resumeDeliveryUnresolved(): boolean { return this.activeTurnId === null && this.nativeUncertain && !this.nativeIdleSafe(); }
+  get resumeDeliveryUnresolved(): boolean {
+    return this.stalledTurnHeld || (this.activeTurnId === null && this.nativeUncertain && !this.nativeIdleSafe());
+  }
   get usesNativeInputIdentity(): boolean { return this.nativeWriter !== null; }
   readonly coalescesQueuedInput = true;
   // Claude Code answers an interrupt during a tool call by rejecting that tool
@@ -980,6 +990,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private nativeControlPending = 0;
   private stdoutPaused = false;
   private nativeUncertain = false;
+  private stalledTurnHeld = false;
   private nativePersistenceUncertain = false;
   // At most nativeWorkCount entries (the bounded in-flight reducer lane).
   private readonly nativeReducerDeadlines = new Set<Error>();
@@ -1357,14 +1368,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     } else if (options.tools) args.push("--tools", options.tools.join(","));
     let child: ChildProcessWithoutNullStreams;
     let initialDeliveries: ClaudeDeliveryState[];
+    let stalledTurn: string | undefined;
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };
     try {
       const loadDeliveries = async () => options.deliveryLedger!.loadDurable
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       initialDeliveries = await loadDeliveries();
-      if (resume && await recoverStalledClaudeInput(sessionId, initialDeliveries, options)) {
-        initialDeliveries = await loadDeliveries();
+      if (resume) {
+        const recovery = await recoverStalledClaudeInput(sessionId, initialDeliveries, options);
+        if (recovery?.reload) initialDeliveries = await loadDeliveries();
+        stalledTurn = recovery?.turnId;
       }
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
@@ -1383,7 +1397,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     });
     try {
       if (options.claudeConfigDir) await host.verifyViewerMcp();
-      host.restore(initialDeliveries);
+      if (stalledTurn) options.assertCurrent?.();
+      host.restore(initialDeliveries, stalledTurn);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
         : defaultTranscriptUsers(options.cwd, sessionId, options.claudeProjectsDir));
@@ -2383,7 +2398,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return requests;
   }
 
-  private restore(initialDeliveries: ClaudeDeliveryState[]): void {
+  private restore(initialDeliveries: ClaudeDeliveryState[], stalledTurn?: string): void {
     const stored = this.eventStore.load(this.identity.sessionId);
     /* The restore below reads the whole ledger once; only the window stays. */
     this.eventWindow.restore(stored);
@@ -2400,16 +2415,31 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     this.nativeUncertain = this.deliveries.some(state => state.nativeUnverified || state.native && !state.nativeResult && !state.nativeNoWrite && !state.delivered);
     let restoredTurn: string | null = null;
+    const heldTurns = new Set<string>();
     for (const event of stored) {
       if (event.kind === "turn-started") restoredTurn = event.turnId;
       if (event.kind === "turn-ended") this.lastResultUuid = event.claudeResultUuid ?? null;
       if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
       if (event.kind === "attention") this.attentions.set(event.id, record(event.attention) ?? {});
       if (event.kind === "attention-resolved") this.attentions.delete(event.id);
+      if (event.kind === "item" && event.turnId && event.phase === "completed" && record(event.item)?.reason === STALLED_TURN_HELD) {
+        heldTurns.add(event.turnId);
+      }
       if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
         // A host status is not a terminal outcome for its last started turn.
         this.attentions.clear();
       }
+    }
+    const owedTurns = this.deliveries.filter(state => owesClaudeTurn(state) && state.nativeConsumed?.turnId === state.entry.id);
+    this.stalledTurnHeld = owedTurns.some(state => heldTurns.has(state.entry.id));
+    if (stalledTurn && !heldTurns.has(stalledTurn) && owedTurns.some(state => state.entry.id === stalledTurn)) {
+      // Arrival can release queue admission while the interrupted turn still
+      // needs recovery. Keep the held outcome across later broker adoptions.
+      this.emit({ kind: "item", turnId: stalledTurn, phase: "completed", item: {
+        type: "system", reason: STALLED_TURN_HELD, text: "Claude received the original input. Recovery of its unfinished turn is held.",
+      } });
+      if (this.ledgerFailed) throw new Error("Claude recovery ledger is unavailable");
+      this.stalledTurnHeld = true;
     }
     const projected = new Set(stored.filter(event => event.kind === "turn-ended").map(event => event.claudeResultUuid));
     const restoredProofs = new Set<string>();

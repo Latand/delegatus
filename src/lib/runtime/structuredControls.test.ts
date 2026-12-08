@@ -677,9 +677,9 @@ test("stale-live Codex resume recovers the production conversation identity", as
   });
 });
 
-test.each(["expired", "young", "answered", "streaming", "successor"] as const)(
-  "structured resume uses recovery only for the current expired Claude request (%s)", async control => {
-    const fixture = structuredConversation({ engine: "claude", sessionId: `fixture-resume-${control}` });
+test.each([["expired", 1], ["young", 2], ["answered", 3], ["streaming", 4], ["successor", 5]] as const)(
+  "structured resume uses recovery only for the current expired Claude request (%s)", async (control, ordinal) => {
+    const fixture = structuredConversation({ engine: "claude", sessionId: `00000000-0000-4000-8000-00000000000${ordinal}` });
     const id = fixture.conversationId as `conversation_${string}`;
     const generation = fixture.registry.conversation(id)!.generations.at(-1)!;
     const key = { engine: "claude" as const, sessionId: generation.id };
