@@ -1108,7 +1108,7 @@ function withImmediateTransaction<T>(
     throw classifyStateError(error, "state transaction");
   } finally {
     const heldMs = performance.now() - holdStart;
-    if (heldMs >= 50) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
+    if (heldMs >= 1000) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
   }
 }
 
