@@ -6105,7 +6105,8 @@ describe("memory profile kept on this machine", () => {
     { commit: commitId(1), at: "2026-11-28T16:47:00.000Z", machine: "studio", added: 198, changed: 0, removed: 0 },
   ];
 
-  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean }
+  /* `fail` answers 503 from one of the list or file routes, as a store or Git that cannot be read does. */
+  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
   const none = () => ({ state: "none", profile: null, pausedBy: null });
   const local = (change: Partial<LocalProfile> = {}, pausedBy: "memorySource" | "killSwitch" | null = null) => (uk: boolean) => ({ state: "local", pausedBy, profile: kept(uk, change) });
   const failure = (detail: string) => ({ at: "2026-12-01T14:31:00.000Z", outcome: "failed" as const, detail });
@@ -6145,14 +6146,18 @@ describe("memory profile kept on this machine", () => {
     { id: "paused-switch", panel: local({}, "killSwitch"), act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
     { id: "storage", act: go("storage"), define: [TITLE, EXPLAIN, '[data-profile-later="repository"]'] },
     { id: "history", act: go("history"), define: [TITLE, EXPLAIN, `[data-profile-go="commit:${commitId(6)}"]`, `[data-profile-go="commit:${commitId(1)}"]`] },
+    { id: "history-failed", mode: { fail: "history" }, act: go("history"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
     { id: "commit", act: go("history", `commit:${commitId(4)}`), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "commit-latest", act: go("history", `commit:${commitId(6)}`, "[data-settings-details-toggle]"), define: [TITLE, EXPLAIN, "[data-settings-details]"] },
     { id: "not-synced", act: go("excluded"), define: [TITLE, EXPLAIN, '[data-profile-sync-again="r_a2"]', '[data-profile-rule="r_d1"]'] },
     { id: "held-back", act: go("held", '[data-profile-tick="r_h1"]'), define: [TITLE, EXPLAIN, '[data-profile-rule="r_h1"]', '[data-profile-rule="r_h2"]', PRIMARY] },
+    { id: "held-back-stopped", panel: local({ excluded: ["r_a2", "r_d1", "r_h2"] }), act: go("held"), define: [TITLE, EXPLAIN, '[data-profile-stopped="r_h2"]', '[data-profile-sync-again="r_h2"]', PRIMARY] },
+    { id: "held-back-failed", mode: { fail: "rules" }, act: go("held"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
     { id: "held-back-kinds", panel: local({ heldBackCount: 3, heldBack: [{ id: "r_h1", reason: "privacy_hint" }, { id: "r_h2", reason: "privacy_hint" }, { id: "r_d1", reason: "unsupported_scope" }] }), mode: { bound: true }, act: go("held"), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "public-copy", act: go("public"), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "transfer", act: go("transfer"), define: [TITLE, EXPLAIN, '[data-profile-go="save"]', '[data-profile-later="import"]'] },
     { id: "save", panel: local({ dirty: true }), act: go("transfer", "save"), define: [TITLE, EXPLAIN, '[data-profile-later="clean"]', PRIMARY] },
+    { id: "save-failed", mode: { fail: "export" }, act: go("transfer", "save", PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-foot] [role=alert]", PRIMARY] },
     { id: "saved", act: go("transfer", "save", PRIMARY), define: [TITLE, EXPLAIN, PRIMARY] },
   ];
 
@@ -6216,6 +6221,15 @@ describe("memory profile kept on this machine", () => {
       const box = control.getBoundingClientRect();
       if (box.width < floor - 0.5 || box.height < floor - 0.5) say("targets", `${name(control)} ${control.getAttribute("aria-label") ?? ""} ${Math.round(box.width)}×${Math.round(box.height)}`);
     }
+    /* A tap anywhere on a control's painted words reaches that control, never a dot or a row laid over them. */
+    for (const { element, left, right, top, bottom } of shown) {
+      const control = element.closest("button, a, label");
+      if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
+      for (const x of [left + 1, (left + right) / 2, right - 1]) {
+        const hit = document.elementFromPoint(x, (top + bottom) / 2);
+        if (!hit || !control.contains(hit)) say("taps", `${name(control)} at ${Math.round(x)} reaches ${hit ? name(hit) : "nothing"}`);
+      }
+    }
     /* Colours through a canvas: tokens may be written in any notation. */
     const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
     const parse = (value: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
@@ -6273,7 +6287,7 @@ describe("memory profile kept on this machine", () => {
   browserTest("every state S1 reaches is whole, legible and calm at each width, language and theme", async () => {
     const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profile-s1-ui");
     fs.mkdirSync(out, { recursive: true });
-    const base: Mode = { uk: false, panel: local(), status: 200, paused: null, refuse: null, holdPost: Promise.resolve(), bound: false };
+    const base: Mode = { uk: false, panel: local(), status: 200, paused: null, refuse: null, holdPost: Promise.resolve(), bound: false, fail: null };
     let mode = base;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
@@ -6284,9 +6298,10 @@ describe("memory profile kept on this machine", () => {
         if (mode.status === -1) return new Promise<Response>(() => {});
         return mode.status === 200 ? Response.json(mode.panel(mode.uk)) : Response.json({ code: mode.status === 403 ? "owner_required" : "profile_unavailable" }, { status: mode.status });
       },
-      "/api/memory-profile/history": () => Response.json({ commits: HISTORY, nextCursor: null }),
-      "/api/memory-profile/export": () => new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
+      "/api/memory-profile/history": () => mode.fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
+      "/api/memory-profile/export": () => mode.fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
       "/api/memory-profile/rules": (request: Request) => {
+        if (mode.fail === "rules") return Response.json({ code: "profile_unavailable" }, { status: 503 });
         const held = new URL(request.url).searchParams.get("kind") === "heldBack";
         const item = (id: string, reason: string) => { const [, scope, en, uk, why, whyUk] = textOf(id); return { id, reason, rule: mode.uk ? uk : en, why: mode.uk ? whyUk : why, scope, ...(reason === "privacy_hint" ? { review: "a".repeat(64), acknowledged: false } : {}) }; };
         return Response.json({ items: held ? [item("r_h1", "privacy_hint"), item("r_h2", "privacy_hint"), ...(mode.bound ? [item("r_d1", "unsupported_scope")] : [])] : [item("r_a2", "excluded"), item("r_d1", "excluded")], nextCursor: null });
@@ -6316,7 +6331,13 @@ describe("memory profile kept on this machine", () => {
         expect(await read()).toEqual({});
         await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}" });
         const planted = await read();
-        for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+      });
+      /* The entry's label pulled back under its dot's 44 px target, as it stood before, is reported: the dot takes the label's first letters. */
+      if (!wanted) await draw(STATES.find((state) => state.id === "entry-local")!, 390, "en", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.evaluate(() => { document.querySelector<HTMLElement>("[data-profile-entry] button > span[aria-hidden]")!.style.width = "7px"; });
+        expect((await read()).taps?.join(" | ") ?? "").toContain("reaches button");
       });
       /* A popover moved over its own row's label, and one moved out of the window, are both reported. */
       if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "entry-popover")!, 820, "uk", "light", async (page, read) => {

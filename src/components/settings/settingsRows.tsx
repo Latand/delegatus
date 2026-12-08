@@ -158,7 +158,11 @@ export function ChoiceRow({ label, ariaLabel = label, hint, value, options, disa
   );
 }
 
-export interface RowDot { tone: DotTone; note: string; layer?: Layer }
+export interface RowDot {
+  tone: DotTone; note: string; layer?: Layer;
+  /** On a phone the label starts after the dot's whole 44 px target, so a tap on the label's first letters opens the row. */
+  clear?: boolean;
+}
 
 /**
  * A row with a label, a short muted word and a chevron when it opens something.
@@ -186,7 +190,7 @@ export function LinkRow({ label, hint, value, dot, onOpen, attrs, buttonAttrs, s
   const body = (
     <>
       <span data-settings-line="" className="flex w-full items-center gap-2">
-        {dot ? <span aria-hidden className="block h-[7px] w-[7px] shrink-0" /> : null}
+        {dot ? <span aria-hidden className={`block h-[7px] shrink-0 ${sheet && dot.clear ? "w-5" : "w-[7px]"}`} /> : null}
         <span data-settings-row-label="" className={`min-w-0 flex-1 truncate font-semibold text-primary ${d.label}`}>{label}</span>
         {value !== undefined && value !== null ? <span className={`shrink-0 font-medium text-muted ${d.hint}`} data-settings-row-value="">{value}</span> : null}
         {onOpen ? <ChevronRight data-settings-chevron="" className="h-4 w-4 shrink-0 text-muted" aria-hidden /> : value !== undefined && value !== null ? <span className="w-4 shrink-0" aria-hidden /> : null}

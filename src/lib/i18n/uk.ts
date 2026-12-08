@@ -8558,6 +8558,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "profilePage.held.add": "Додати до профілю",
   "profilePage.held.changed": "Правило змінилося, відколи ви його відкрили. Прочитайте ще раз.",
   "profilePage.held.waits": "Увійде з наступним записом.",
+  "profilePage.held.stopped": "Ви вимкнули синхронізацію цього правила, тож воно лишається поза профілем, навіть коли прочитане.",
   "profilePage.held.bound": "Поки не можна зберегти",
   "profilePage.held.boundText": "Назва їхнього проєкту або ролі не вкладається у формат профілю. На цій машині вони працюють далі.",
   "profilePage.public": "Публічна копія",

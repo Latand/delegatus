@@ -8629,6 +8629,7 @@ export const en = {
   "profilePage.held.add": "Add to the profile",
   "profilePage.held.changed": "A rule changed since you opened it. Read it again.",
   "profilePage.held.waits": "Goes in with the next recording.",
+  "profilePage.held.stopped": "You stopped syncing this rule, so it stays out of the profile even once read.",
   "profilePage.held.bound": "Cannot be stored yet",
   "profilePage.held.boundText": "The name of their project or role does not fit the profile’s format. They keep working on this machine.",
   "profilePage.public": "Public copy",

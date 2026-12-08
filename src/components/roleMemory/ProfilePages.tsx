@@ -67,7 +67,8 @@ export function ProfileEntry({ profile, mobile, onOpen }: { profile: LocalProfil
   return <div ref={row} data-profile-entry={kind} className={`relative flex shrink-0 ${mobile ? "border-b border-border" : "max-w-[52%]"}`}>
     <button type="button" data-profile-go="panel" onClick={onOpen} title={held?.name}
       className={`flex min-w-0 flex-1 items-center gap-2 text-left text-ui font-semibold text-secondary hover:bg-sunken active:bg-sunken ${FOCUS} ${mobile ? "min-h-11 px-4" : "min-h-8 rounded-control px-2"}`}>
-      <span aria-hidden className="block h-[7px] w-[7px] shrink-0" />
+      {/* The label starts after the dot's whole target (44 px on a phone), so the two never share a tap. */}
+      <span aria-hidden className={`block h-[7px] shrink-0 ${mobile ? "w-5" : "w-2"}`} />
       <span data-settings-row-label="" className={`flex min-w-0 ${mobile ? "flex-1" : ""}`}>
         <span className="min-w-0 truncate">{words ? `${label}: ${held ? held.name : t(words)}` : label}</span>
         {words && held ? <span className="shrink-0 whitespace-pre">{` · ${t(words)}`}</span> : null}
@@ -275,7 +276,7 @@ function PanelPage({ profile, name, go, back, closeWindow, mobile }: Named) {
     code ? { label: t("profilePage.details.error"), value: <Literal text={code} /> } : null,
   ]} />;
   if (kind === "retryable") return <Page {...frame} id="retryable" title={held.name} explain={<StatusLine mobile={mobile} tone="warn" words={t("profilePage.retryable")} more={`: ${errorWords(t, code)}`} note={t("profilePage.unchanged")} />} foot={{ note: t("profilePage.unchanged"), primary: again }}>{details}</Page>;
-  const privacy = held.heldBack.some((item) => item.reason === "privacy_hint");
+  const privacy = readable(held).length > 0;
   const status = {
     unrecorded: { words: t("profilePage.unrecorded"), more: `: ${errorWords(t, code)}`, note: t("profilePage.unchanged") },
     memorySource: { words: t("profilePage.paused.source"), more: undefined, note: t("profilePage.paused.note") },
@@ -286,7 +287,7 @@ function PanelPage({ profile, name, go, back, closeWindow, mobile }: Named) {
   const foot: PageFoot = kind === "unrecorded" ? { note: t("profilePage.unchanged"), primary: again }
     : kind === "memorySource" ? { note: t("profilePage.paused.settings"), primary: { id: "settings", label: t("profilePage.openSettings"), onPress: () => { closeWindow(); openSettings("memory"); } }, secondary: held.dirty ? record : undefined }
     : { note, primary: record };
-  const row = (page: ProfilePage, label: string, value?: ReactNode, dot?: { tone: DotTone; note: string }) => <LinkRow label={label} value={value} dot={dot ? { ...dot, layer: DOT_LAYER } : undefined} buttonAttrs={{ "data-profile-go": page }} onOpen={() => go(page)} />;
+  const row = (page: ProfilePage, label: string, value?: ReactNode, dot?: { tone: DotTone; note: string }) => <LinkRow label={label} value={value} dot={dot ? { ...dot, layer: DOT_LAYER, clear: true } : undefined} buttonAttrs={{ "data-profile-go": page }} onOpen={() => go(page)} />;
   return <Page {...frame} id={kind} title={name} explain={<StatusLine mobile={mobile} tone={TONE[kind]} {...status} />} foot={{ ...foot, refusal: kind === "unrecorded" ? undefined : refused }}>
     {row("storage", t("profilePage.storage"), kind === "local" ? undefined : t("profilePage.thisMachine"))}
     {row("history", t("profilePage.history"), held.commitCount)}
@@ -335,6 +336,7 @@ function StoragePage({ name, back, mobile }: Named) {
 }
 
 type HistoryState = ReturnType<typeof useProfileList<"history">>;
+type HistoryEntry = NonNullable<HistoryState["items"]>[number];
 
 /** What a list shows until it has its rows, and the way to the rows after them. */
 function ListState({ list, mobile }: { list: { items: unknown[] | null; more: boolean; failed: boolean; busy: boolean; loadMore: () => void; reload: () => void }; mobile: boolean }) {
@@ -366,12 +368,19 @@ function HistoryList({ name, go, back, mobile, history }: Named & { history: His
 
 function CommitPage({ back, mobile, history, commit, head }: Named & { history: HistoryState; commit: string; head: string | null }) {
   const { t, locale } = useLocale();
-  const entry = history.items?.find((item) => item.commit === commit);
+  /* A recording from another window moves the head and the history reads again from its first page,
+     which may no longer hold this commit; a commit never changes, so the page keeps what it was opened with. */
+  const [kept, setKept] = useState<{ entry: HistoryEntry; created: boolean } | null>(null);
+  const found = history.items?.find((item) => item.commit === commit);
+  const created = commit === createdBy(history) || (kept?.entry.commit === commit && kept.created);
+  if (found && (kept?.entry !== found || kept.created !== created)) setKept({ entry: found, created });
+  const shown = found ? { entry: found, created } : kept?.entry.commit === commit ? kept : null;
   const frame = { id: "commit", mobile, back: t("profilePage.history"), onBack: back };
-  if (!entry) return <Page {...frame} title={t("profilePage.history")}><ListState list={history} mobile={mobile} /></Page>;
+  if (!shown) return <Page {...frame} title={t("profilePage.history")}><ListState list={history} mobile={mobile} /></Page>;
+  const { entry } = shown;
   const rows = ([["added", entry.added], ["changed", entry.changed], ["removed", entry.removed]] as const).filter(([, count]) => count > 0);
   return <Page {...frame} title={commitTitle(entry, locale, t("memoryProfile.today"))}
-    explain={`${t(commit === createdBy(history) ? "profilePage.commit.createdOn" : "profilePage.commit.recordedOn", { machine: entry.machine })}${rows.length ? "" : ` ${t("profilePage.commit.noRulesText")}`}`}
+    explain={`${t(shown.created ? "profilePage.commit.createdOn" : "profilePage.commit.recordedOn", { machine: entry.machine })}${rows.length ? "" : ` ${t("profilePage.commit.noRulesText")}`}`}
     foot={commit === head ? undefined : { note: t("profilePage.commit.later"), primary: { id: "restore", label: t("profilePage.commit.restore"), disabled: true, onPress: () => {} } }}>
     {rows.map(([key, count]) => <LinkRow key={key} label={t(`profilePage.commit.${key}`)} value={count} />)}
     <div className={rows.length ? "h-5" : ""} />
@@ -409,6 +418,9 @@ function ExcludedPage({ profile, project, projectNames, name, back, mobile, held
   </Page>;
 }
 
+/** Privacy holds the rule has besides a stop the owner set: a stopped rule stays out even once read, so it cannot be added from here. */
+const readable = (held: LocalProfile) => { const stopped = new Set(held.excluded); return held.heldBack.filter((item) => item.reason === "privacy_hint" && !stopped.has(item.id)); };
+
 function HeldPage({ profile, project, projectNames, name, back, home, mobile, held }: Named & { held: LocalProfile }) {
   const { t } = useLocale();
   const list = useProfileList("rules?kind=heldBack", true, held.base ?? "");
@@ -416,9 +428,10 @@ function HeldPage({ profile, project, projectNames, name, back, home, mobile, he
   const { send, forget, sending, refusal } = profile;
   const { reload } = list;
   useEffect(() => forget, [forget]);
-  const addable = list.items?.filter((item) => item.reason === "privacy_hint") ?? [];
+  const stopped = new Set(held.excluded);
+  const privacy = list.items?.filter((item) => item.reason === "privacy_hint") ?? [];
   const bound = list.items?.filter((item) => item.reason !== "privacy_hint") ?? [];
-  const chosen = addable.filter((item) => ticked.has(item.id) && item.review && !item.acknowledged);
+  const chosen = privacy.filter((item) => ticked.has(item.id) && !stopped.has(item.id) && item.review && !item.acknowledged);
   const add = async () => {
     for (const item of chosen) {
       /* The text changed after it was read: read it again before it can be ticked. */
@@ -428,29 +441,36 @@ function HeldPage({ profile, project, projectNames, name, back, home, mobile, he
     home();
   };
   const reasons = held.heldBack.filter((item) => item.reason === "privacy_hint").length;
+  const open = readable(held).length;
   return <Page id="held" mobile={mobile} back={name} onBack={back} title={t("profilePage.held")} explain={t(reasons ? "profilePage.held.text" : "profilePage.held.boundText")}
-    foot={reasons ? { note: t("profilePage.held.note"), refusal: refusal ? t(refusal.code === "review_changed" ? "profilePage.held.changed" : "profilePage.refused") : undefined,
-      primary: { id: "add-held", label: t("profilePage.held.add"), disabled: !chosen.length || sending !== null, onPress: () => void add() } } : undefined}>
-    {addable.length ? <ul className="m-0 flex list-none flex-col p-0">
-      {addable.map((item) => {
-        const open = !!item.review && !item.acknowledged;
+    foot={open ? { note: t("profilePage.held.note"), refusal: refusal ? t(refusal.code === "review_changed" ? "profilePage.held.changed" : "profilePage.refused") : undefined,
+      primary: { id: "add-held", label: t("profilePage.held.add"), disabled: !chosen.length || sending !== null, onPress: () => void add() } }
+      : refusal?.action === "exclude" ? { refusal: t("profilePage.refused") } : undefined}>
+    {privacy.length ? <ul className="m-0 flex list-none flex-col p-0">
+      {privacy.map((item) => {
+        const out = stopped.has(item.id);
+        const tick = !out && !!item.review && !item.acknowledged;
         const words = <span className="flex min-w-0 flex-col gap-0.5">
           {item.scope ? <span className="text-label leading-4 text-muted">{scopeWords(t, item.scope, project, projectNames)}</span> : null}
           <span className="text-pretty text-body leading-[19px] text-primary">{item.rule ?? t("profilePage.list.gone")}</span>
           {item.why ? <span className="text-pretty text-ui leading-4 text-secondary">{t("roleMemory.why")} {item.why}</span> : null}
-          {item.acknowledged ? <span className="text-ui leading-4 text-muted">{t("profilePage.held.waits")}</span> : null}
+          {out ? <span data-profile-stopped={item.id} className="text-pretty text-ui leading-4 text-muted">{t("profilePage.held.stopped")}</span>
+            : item.acknowledged ? <span className="text-ui leading-4 text-muted">{t("profilePage.held.waits")}</span> : null}
         </span>;
         return <li key={item.id} data-profile-rule={item.id}>
-          {open ? <label className={`flex items-start gap-2 hover:bg-sunken ${mobile ? "min-h-11 px-4 py-2.5" : "px-5 py-2"}`}>
+          {tick ? <label className={`flex items-start gap-2 hover:bg-sunken ${mobile ? "min-h-11 px-4 py-2.5" : "px-5 py-2"}`}>
             <input type="checkbox" data-profile-tick={item.id} checked={ticked.has(item.id)} disabled={sending !== null} onChange={(event) => setTicked((before) => { const next = new Set(before); if (event.target.checked) next.add(item.id); else next.delete(item.id); return next; })}
               className={`${MARK} !mt-0 grid place-content-center rounded-[4px] checked:border-accent checked:bg-accent after:-mt-0.5 after:h-2 after:w-1 after:rotate-45 after:border-b-2 after:border-r-2 after:border-transparent after:content-[''] checked:after:border-card`} />
             {words}
-          </label> : <div className={mobile ? "px-4 py-2.5" : "px-5 py-2"}>{words}</div>}
+          </label> : <div className={mobile ? "px-4 py-2.5" : "px-5 py-2"}>
+            {words}
+            {out ? <span className="flex settings-sheet:-mb-2"><button type="button" data-profile-sync-again={item.id} disabled={sending !== null} onClick={() => void send({ action: "exclude", id: item.id, excluded: false })} className={`${TEXT_ACTION} -ml-1`}>{t("profilePage.excluded.again")}</button></span> : null}
+          </div>}
         </li>;
       })}
     </ul> : null}
-    {bound.length ? <div className={addable.length ? "mt-6" : ""}>
-      {addable.length ? <><SectionHead title={t("profilePage.held.bound")} count={held.heldBack.length - reasons} /><TextRow tone="muted">{t("profilePage.held.boundText")}</TextRow></> : null}
+    {bound.length ? <div className={privacy.length ? "mt-6" : ""}>
+      {privacy.length ? <><SectionHead title={t("profilePage.held.bound")} count={held.heldBack.length - reasons} /><TextRow tone="muted">{t("profilePage.held.boundText")}</TextRow></> : null}
       <ul className="m-0 mt-1 flex list-none flex-col gap-3 p-0">{bound.map((item) => <li key={item.id} data-profile-rule={item.id}><RuleText mobile={mobile} rule={item.rule} why={null} scope={null} /></li>)}</ul>
     </div> : null}
     <ListState list={list} mobile={mobile} />

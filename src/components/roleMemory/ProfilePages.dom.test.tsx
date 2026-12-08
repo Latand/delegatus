@@ -256,6 +256,33 @@ test("the history reads page by page, and a commit opens with its counts and a r
   });
 });
 
+test("a commit opened from a later history page stays readable when another window records a change", () => {
+  const NEW = "d".repeat(40);
+  const commit = (id: string, change: Partial<HistoryPage["commits"][number]> = {}) => ({ commit: id, at: "2026-01-01T10:00:00.000Z", machine: "studio", added: 0, changed: 0, removed: 0, ...change });
+  const asked: (string | null)[] = [];
+  let head = HEAD;
+  return withWindow({ panel: local(), history: (cursor) => {
+    asked.push(cursor);
+    if (cursor === FIRST) return { commits: [commit(FIRST, { added: 4 })], nextCursor: null };
+    return head === NEW ? { commits: [commit(NEW, { changed: 1 })], nextCursor: HEAD } : { commits: [commit(HEAD, { added: 1 })], nextCursor: FIRST };
+  } }, async ({ $, press, poll, server, page, text }) => {
+    await press(OPEN); await press('[data-profile-go="history"]'); await press("[data-profile-more]");
+    await press(`[data-profile-go="commit:${FIRST}"]`);
+    const opened = text();
+    expect(opened).toContain(en("profilePage.commit.createdOn", { machine: "studio" }));
+    head = NEW;
+    server.panel = local({ base: NEW, commitCount: 3 });
+    await poll();
+    /* The history was read again from its first page, which no longer holds the open commit. */
+    expect(asked).toEqual([null, FIRST, null]);
+    expect(page()).toBe("commit");
+    expect(text()).toBe(opened);
+    expect(($('[data-profile-primary="restore"]') as HTMLButtonElement).disabled).toBe(true);
+    await press("[data-profile-back]");
+    expect($(`[data-profile-go="commit:${NEW}"]`)).not.toBeNull();
+  });
+});
+
 test("a rule is left out of the profile after one question, and comes back from the rules or from the list", () => withWindow({
   panel: local(),
   act: (action, server) => {
@@ -311,7 +338,9 @@ test("held-back rules go in only once ticked, with the text that was read, and a
     act: (action) => action.action === "acknowledge" ? local({ dirty: true, heldBack: held, heldBackCount: 3 }) : local({ commitCount: 3, heldBack: held.slice(1), heldBackCount: 2 }),
     list: () => ({ items: held.map(({ id, reason }) => ({ id, reason, rule: `Rule ${id}.`, why: `Why ${id}.`, scope: "machine", ...(reason === "privacy_hint" ? { review: `seen-${id}`, acknowledged: false } : {}) })) as RuleListPage["items"], nextCursor: null }),
   }, async ({ $, press, posts, page }) => {
-    await press(OPEN); await press('[data-profile-go="held"]');
+    await press(OPEN);
+    expect($('[data-settings-dot="warn"]')).not.toBeNull();
+    await press('[data-profile-go="held"]');
     expect(($("[data-profile-primary]") as HTMLButtonElement).disabled).toBe(true);
     expect($('[data-profile-tick="r_odd"]')).toBeNull();
     await press('[data-profile-tick="r_one"]');
@@ -319,6 +348,37 @@ test("held-back rules go in only once ticked, with the text that was read, and a
     expect(posts).toEqual([{ action: "acknowledge", id: "r_one", review: "seen-r_one" }, { action: "record" }]);
     expect(page()).toBe("local");
     expect($('[data-profile-go="held"]')!.textContent).toContain("2");
+  });
+});
+
+test("a held-back rule that was also stopped offers no tick, says why, and can be synced again from there", () => {
+  const held = [{ id: "r_one", reason: "privacy_hint" as const }, { id: "r_two", reason: "privacy_hint" as const }];
+  const panel = (excluded: string[], change: Partial<LocalProfile> = {}) => local({ heldBack: held, heldBackCount: 2, excluded, ...change });
+  return withWindow({
+    panel: panel(["r_one", "r_two"]),
+    act: (action, server) => {
+      const before = (server.panel as ProfilePanel).profile!.excluded;
+      if (action.action === "exclude") return panel(before.filter((id) => id !== action.id), { dirty: true });
+      return action.action === "acknowledge" ? panel(before, { dirty: true }) : panel(before, { commitCount: 3, heldBack: held.slice(0, 1), heldBackCount: 1 });
+    },
+    list: () => ({ items: held.map(({ id, reason }) => ({ id, reason, rule: `Rule ${id}.`, why: `Why ${id}.`, scope: "machine", review: `seen-${id}`, acknowledged: false })), nextCursor: null }),
+  }, async ({ $, press, posts, page, text }) => {
+    await press(OPEN);
+    /* A rule that stays out whatever is read leaves nothing waiting to be read. */
+    expect($('[data-settings-dot="warn"]')).toBeNull();
+    await press('[data-profile-go="held"]');
+    expect($("[data-profile-tick]")).toBeNull();
+    expect($("[data-profile-primary]")).toBeNull();
+    expect($('[data-profile-stopped="r_one"]')!.textContent).toBe(en("profilePage.held.stopped"));
+    expect(text()).toContain("Rule r_two.");
+    await press('[data-profile-sync-again="r_two"]');
+    expect(posts).toEqual([{ action: "exclude", id: "r_two", excluded: false }]);
+    expect($('[data-profile-tick="r_one"]')).toBeNull();
+    expect($('[data-profile-stopped="r_two"]')).toBeNull();
+    await press('[data-profile-tick="r_two"]');
+    await press("[data-profile-primary]");
+    expect(posts.slice(1)).toEqual([{ action: "acknowledge", id: "r_two", review: "seen-r_two" }, { action: "record" }]);
+    expect(page()).toBe("local");
   });
 });
 
