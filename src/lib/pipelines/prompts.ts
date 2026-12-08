@@ -16,8 +16,17 @@ const RELAY_PLACEHOLDER = "{{prev.output}}";
 
 export function acceptedSkipInputHead(pipeline: Pipeline, activation: PipelineEdgeActivation | null | undefined): string | undefined {
   if (activation?.edge !== "pass") return undefined;
-  return pipeline.runs.find(run => run.stageId === activation.stageId)?.attempts
+  const acceptedSha = pipeline.runs.find(run => run.stageId === activation.stageId)?.attempts
     .find(attempt => !attempt.historical && attempt.n === activation.attempt)?.acceptedSkipSha;
+  if (!acceptedSha) return undefined;
+  const successor = pipeline.cursor && pipeline.runs.find(run => run.stageId === pipeline.cursor!.stageId);
+  if (!successor) return acceptedSha;
+  const activationAttempts = successor.attempts.filter(attempt => !attempt.historical
+    && attempt.activatedBy?.stageId === activation.stageId
+    && attempt.activatedBy.attempt === activation.attempt
+    && attempt.activatedBy.edge === activation.edge);
+  if (activationAttempts.length > 1 || activationAttempts.some(attempt => attempt.restartContext)) return undefined;
+  return acceptedSha;
 }
 
 export function pipelineDeliveryGuidance(pipeline: Pipeline): string[] {

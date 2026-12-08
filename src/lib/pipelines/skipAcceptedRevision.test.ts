@@ -219,3 +219,34 @@ test("a changed checkout cannot launch the reviewer after exact skip settlement"
     expect(await f.git(f.worktree, "rev-parse", "HEAD")).toBe(moved);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 }, 60_000);
+
+test("an exact skip constrains the first successor launch and retry-stage continues on its own head", async () => {
+  const f = await fixture();
+  try {
+    expect((await f.admit(f.base)).error).toBeUndefined();
+    await settlePendingRemoteActions(f.h.ports);
+    await tickPipelines([], f.h.ports);
+    const first = f.current().runs[1]!.attempts[0]!;
+    expect(first.state).toBe("running");
+    expect(f.reviewerInputs()[0]?.prompt).toContain(`Start from exactly commit ${f.base}`);
+
+    await f.git(f.worktree, "commit", "--allow-empty", "-m", "successor work");
+    const successorHead = await f.git(f.worktree, "rev-parse", "HEAD");
+    const parked = f.current();
+    parked.state = "needs_decision";
+    parked.cursor!.state = "running";
+    parked.runs[1]!.attempts[0]!.state = "needs_decision";
+    parked.runs[1]!.attempts[0]!.completedAt = f.h.ports.now();
+    parked.runs[1]!.attempts[0]!.error = "test retry";
+    parked.stateDetail = "test retry";
+    savePipelines([parked]);
+
+    expect((await patchPipeline(f.id, { action: "retry-stage", expectedStageId: "review", expectedAttempt: 1 }, f.h.ports)).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    const retried = f.current();
+    expect(await f.git(f.worktree, "rev-parse", "HEAD")).toBe(successorHead);
+    expect(retried.runs[1]!.attempts).toHaveLength(2);
+    expect(f.reviewerInputs()).toHaveLength(2);
+    expect(f.reviewerInputs()[1]?.prompt).not.toContain("Start from exactly commit");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+}, 60_000);
