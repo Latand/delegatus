@@ -5876,6 +5876,8 @@ describe("memory profile kept on this machine", () => {
     { id: "entry-none", panel: none, define: ["[data-profile-entry] button"], ruleView: true },
     { id: "entry-local", define: ["[data-profile-entry] button"], ruleView: true },
     { id: "entry-popover", panel: local({ dirty: true }), act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
+    { id: "entry-popover-recorded", act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
+    { id: "entry-popover-none", panel: none, act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
     { id: "entry-unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), define: ["[data-profile-entry] button"], ruleView: true },
     { id: "entry-long-name", panel: local({ name: "Greenhouse notes of the whole spring season and the autumn after it" }), define: ["[data-profile-entry] button"], ruleView: true },
     { id: "rule-open", act: ruleOpen, define: ['[data-rule-sync-toggle="r_a1"]', '[data-rule-sync="off"]'], ruleView: true },
@@ -5951,11 +5953,16 @@ describe("memory profile kept on this machine", () => {
     const bubble = document.querySelector("[data-settings-dot-popover]")?.getBoundingClientRect();
     if (bubble) {
       if (bubble.left < 0 || bubble.right > innerWidth || bubble.top < 0 || bubble.bottom > innerHeight) say("popover", "leaves the viewport");
+      /* VISUAL.md §5, check 13: inside the window, over no words at all, and clear of every dot and chevron, its own row's included. */
+      const shell = document.querySelector("[data-rules-window]")!.getBoundingClientRect();
+      if (bubble.left < shell.left - 0.5 || bubble.right > shell.right + 0.5 || bubble.top < shell.top - 0.5 || bubble.bottom > shell.bottom + 0.5) say("popover", "leaves the window");
       const center = document.elementFromPoint((bubble.left + bubble.right) / 2, (bubble.top + bubble.bottom) / 2);
       if (!center?.closest("[data-settings-dot-popover]")) say("popover", "is under the window");
-      for (const rect of flat) if (bubble.left < rect.right - 1 && bubble.right > rect.left + 1 && bubble.top < rect.bottom - 1 && bubble.bottom > rect.top + 1
-        /* Where its own row leaves no room beside the words, the popover covers that row's words whole (StatusDot.tsx). */
-        && !(rect.element.closest("[data-profile-entry]") && bubble.left <= rect.left + 0.5 && bubble.right >= rect.right - 0.5 && bubble.top <= rect.top + 0.5 && bubble.bottom >= rect.bottom - 0.5)) say("popover", `covers ${name(rect.element)}`);
+      for (const rect of flat) if (bubble.left < rect.right - 1 && bubble.right > rect.left + 1 && bubble.top < rect.bottom - 1 && bubble.bottom > rect.top + 1) say("popover", `covers ${name(rect.element)}`);
+      for (const mark of document.querySelectorAll("[data-settings-dot] > span, [data-settings-chevron]")) {
+        const box = mark.getBoundingClientRect();
+        if (box.width > 0 && bubble.left < box.right && bubble.right > box.left && bubble.top < box.bottom && bubble.bottom > box.top) say("popover", `covers ${mark.matches("[data-settings-chevron]") ? "a chevron" : "a dot"}`);
+      }
     }
     const floor = touch ? 44 : 24;
     for (const control of scope.querySelectorAll("button, a, select, input:not([type=radio]):not([type=checkbox]), label")) {
@@ -6064,6 +6071,16 @@ describe("memory profile kept on this machine", () => {
         await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}" });
         const planted = await read();
         for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+      });
+      /* A popover moved over its own row's label, and one moved out of the window, are both reported. */
+      if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "entry-popover")!, 820, "uk", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.evaluate((plant) => {
+          const bubble = document.querySelector<HTMLElement>("[data-settings-dot-popover]")!;
+          const label = document.querySelector("[data-profile-entry] [data-settings-row-label]")!.getBoundingClientRect();
+          Object.assign(bubble.style, plant === "label" ? { left: `${label.left}px`, top: `${label.top}px` } : { top: "4px" });
+        }, plant);
+        expect((await read()).popover?.join(" | ") ?? "").toContain(plant === "label" ? "covers" : "leaves the window");
       });
       for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of STATES) {
         if (wanted && !wanted.includes(state.id) && !wanted.includes(`${state.id}@${width}`)) continue;

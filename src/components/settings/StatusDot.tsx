@@ -24,8 +24,8 @@ const MIN_WIDTH = 96;
 /* NodeFilter.SHOW_TEXT, which not every DOM a test runs in defines globally. */
 const SHOW_TEXT = 4;
 
-/** A place to try: `cover` is the size the box takes so the row's lines under it are hidden whole. */
-interface Candidate { left: number; top: number; width: number; topOf?: (height: number) => number; cover?: { width: number; height: number } }
+/** A place to try: `cover` is the size the box takes so the row's lines under it are hidden whole; `leftOf` and `topOf` place it by its measured size. */
+interface Candidate { left: number; top: number; width: number; leftOf?: (width: number) => number; topOf?: (height: number) => number; cover?: { width: number; height: number } }
 
 /** Every line of words under `root` that `keep` admits, as boxes on the screen. */
 function textBoxes(root: Element, keep: (node: Node) => boolean): DOMRect[] {
@@ -88,6 +88,10 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
    * fragment of a word stands beside it. It opens between the label's words and the row's state word, over the
    * row's muted line, under or above the row, or over the row from the dot on, in that order. Each place is tried
    * by its real size against the words around it; one of two lines at most.
+   *
+   * In a window that marks itself `data-status-surface` the popover stays inside the window, and the row's own
+   * dot, label and chevron stay in view (docs/design/prototypes/memory-profiles/VISUAL.md §5, check 13): under
+   * the row it may also end at the row's right edge, it may stand before the dot, and it never covers the row.
    */
   const measure = useCallback(() => {
     const button = trigger.current;
@@ -105,13 +109,19 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
       range.selectNodeContents(floating);
       return new Set([...(range.getClientRects?.() ?? [])].filter((box) => box.width > 0).map((box) => Math.round(box.top))).size;
     };
+    const surface = button.closest<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body], [data-status-surface]");
+    const frame = surface?.matches("[data-status-surface]") ? surface.getBoundingClientRect() : null;
+    const area = {
+      left: Math.max(EDGE, frame ? frame.left + EDGE : EDGE), top: Math.max(EDGE, frame ? frame.top + EDGE : EDGE),
+      right: Math.min(window.innerWidth - EDGE, frame ? frame.right - EDGE : Infinity), bottom: Math.min(window.innerHeight - EDGE, frame ? frame.bottom - EDGE : Infinity),
+    };
     const fallback = () => {
       const size = place(0, 0, POPOVER_WIDTH);
       const below = row.bottom + 4;
-      const top = below + size.height > window.innerHeight - EDGE ? Math.max(EDGE, row.top - size.height - 4) : below;
-      return { left: Math.max(EDGE, Math.min(glyph.left, window.innerWidth - EDGE - size.width)), top, width: POPOVER_WIDTH } as Candidate;
+      const above = row.top - size.height - 4;
+      const top = below + size.height <= area.bottom || (frame && above < area.top) ? below : Math.max(area.top, above);
+      return { left: Math.max(area.left, Math.min(glyph.left, area.right - size.width)), top: Math.max(area.top, Math.min(top, area.bottom - size.height)), width: POPOVER_WIDTH } as Candidate;
     };
-    const surface = button.closest<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body], [data-status-surface]");
     let chosen: Candidate = fallback();
     if (surface && rowElement !== button) {
       const foreign = textBoxes(surface, (node) => !rowElement.contains(node));
@@ -119,7 +129,7 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
       const label = rowElement.querySelector<HTMLElement>("[data-settings-row-label]");
       const value = rowElement.querySelector<HTMLElement>("[data-settings-row-value]");
       const chevron = rowElement.querySelector<Element>("[data-settings-chevron]");
-      const right = Math.min(row.right - EDGE, window.innerWidth - EDGE);
+      const right = Math.min(row.right - EDGE, area.right);
       const labelBox = label?.getBoundingClientRect();
       /* The muted line under the label: its words, whichever element holds them. */
       const muted = labelBox ? own.filter((box) => box.top >= labelBox.bottom - 1) : [];
@@ -138,20 +148,28 @@ export function StatusDot({ tone, note, label, hit = "h-6 w-6 justify-center", d
           cover: { width: Math.ceil(Math.max(...muted.map((box) => box.right)) - left + 4), height: Math.ceil(Math.max(...muted.map((box) => box.bottom)) - top + 1) },
         });
       }
-      const edge = Math.max(EDGE, Math.min(glyph.left, window.innerWidth - EDGE - POPOVER_WIDTH));
+      const edge = Math.max(area.left, Math.min(glyph.left, area.right - POPOVER_WIDTH));
       candidates.push({ left: edge, width: POPOVER_WIDTH, top: Math.round(row.bottom + 4) });
+      if (frame) {
+        const end = Math.min(row.right, area.right);
+        candidates.push({ left: 0, leftOf: (width) => Math.floor(end - width), width: POPOVER_WIDTH, top: Math.round(row.bottom + 4) });
+        const before = Math.floor(glyph.left - 6);
+        candidates.push({ left: 0, leftOf: (width) => before - Math.ceil(width), width: Math.min(POPOVER_WIDTH, Math.floor(before - area.left)), top: 0, topOf: (height) => Math.round(row.top + row.height / 2 - height / 2) });
+      }
       candidates.push({ left: edge, width: POPOVER_WIDTH, top: 0, topOf: (height) => Math.round(row.top - height - 4) });
       const over = Math.ceil(glyph.right + 6);
-      candidates.push({ left: over, width: Math.floor(right - over), top: Math.round(row.top + 2), cover: own.length ? { width: Math.ceil(Math.max(...own.map((box) => box.right)) - over + 4), height: Math.ceil(Math.max(...own.map((box) => box.bottom)) - row.top - 2 + 1) } : undefined });
+      if (!frame) candidates.push({ left: over, width: Math.floor(right - over), top: Math.round(row.top + 2), cover: own.length ? { width: Math.ceil(Math.max(...own.map((box) => box.right)) - over + 4), height: Math.ceil(Math.max(...own.map((box) => box.bottom)) - row.top - 2 + 1) } : undefined });
       const touches = (ink: DOMRect, box: DOMRect) => ink.left < box.right - 0.5 && ink.right > box.left + 0.5 && ink.top < box.bottom - 0.5 && ink.bottom > box.top + 0.5;
       const whole = (ink: DOMRect, box: DOMRect) => ink.left >= box.left - 0.5 && ink.right <= box.right + 0.5 && ink.top >= box.top - 0.5 && ink.bottom <= box.bottom + 0.5;
-      const clear = (box: DOMRect) => box.top >= EDGE && box.bottom <= window.innerHeight - EDGE && box.right <= window.innerWidth - EDGE + 0.5
+      const clear = (box: DOMRect) => box.top >= area.top - 0.5 && box.bottom <= area.bottom + 0.5 && box.left >= area.left - 0.5 && box.right <= area.right + 0.5
         && !foreign.some((ink) => touches(ink, box))
         && !own.some((ink) => touches(ink, box) && !whole(ink, box));
       for (const candidate of candidates) {
         if (candidate.width < MIN_WIDTH || (candidate.cover && candidate.cover.width > candidate.width)) continue;
-        const top = candidate.topOf ? candidate.topOf(place(0, 0, candidate.width, candidate.cover).height) : candidate.top;
-        if (clear(place(candidate.left, top, candidate.width, candidate.cover)) && lines() <= 2) { chosen = { ...candidate, top }; break; }
+        const size = candidate.topOf || candidate.leftOf ? place(0, 0, candidate.width, candidate.cover) : null;
+        const top = candidate.topOf ? candidate.topOf(size!.height) : candidate.top;
+        const left = candidate.leftOf ? candidate.leftOf(size!.width) : candidate.left;
+        if (clear(place(left, top, candidate.width, candidate.cover)) && lines() <= 2) { chosen = { ...candidate, left, top }; break; }
       }
     }
     /* Placed once it can be measured, by hand: it stays hidden until then. */
