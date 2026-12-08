@@ -1,10 +1,14 @@
-import { expect, test, fs, path, Database, loadPipelines, realWorktreeLane, finishReported, createPipelineFromRequest, pipelineIdentity, boardTask, loadTasks, saveTasks } from "./engine.fixture";
+import {
+  expect, test, fs, path, Database, loadPipelines, realWorktreeLane, finishReported, createPipelineFromRequest,
+  pipelineIdentity, boardTask, loadTasks, saveTasks, harness, create, publishHarness, PUBLISH_STAGES, REMOTE_BRANCH,
+  tickPipelines, frozenWallClock,
+} from "./engine.fixture";
 import { spyOn } from "bun:test";
 import * as stateStore from "@/lib/state/sqliteStateStore";
 import * as pipelineStore from "./store";
 import { withControllerPipelineScope, withoutControllerPipelineScope } from "./controllerScope";
 import { patchPipeline, settlePendingStageGit } from "./engine";
-import { publishPipelineBranch } from "./git";
+import { currentPipelineBranchHead, publishPipelineBranch } from "./git";
 import { takeoverPipelineDelivery, withPipelineMutation } from "./store";
 import { tickPipelinesController } from "./controllerPass";
 import { waitForPipelineControllerJob, settlePipelineControllerJobs, startPipelineControllerJob, PIPELINE_CONTROLLER_MAX_JOBS } from "./controllerJobs";
@@ -1024,6 +1028,112 @@ test("a fresh preparation advances the original published pass exactly once", as
     expect(box.pushes()).toBe(1);
     expect(await box.git(box.worktree, "rev-parse", "HEAD")).toBe(box.publication.sha);
   } finally { await settlePipelineControllerJobs(); fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test("pausing and resuming a published build admits review once", async () => {
+  const h = harness();
+  const git = publishHarness(h);
+  const { id } = await create(h.ports, PUBLISH_STAGES as never, REMOTE_BRANCH);
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const advance = frozenWallClock(h);
+  const current = () => loadPipelines().find(row => row.id === id)!;
+  const tick = () => tickPipelinesController([], h.ports);
+  const settlement = () => waitForPipelineControllerJob(id, "settlement");
+  await tickPipelinesController([finishReported(h, "/codex/stage-1.jsonl", "pass", "Finished")], h.ports);
+  await settlement();
+
+  const accepted = structuredClone(current());
+  const sha = git.passedSha;
+  const operation = accepted.delivery!.operation!;
+  const owner = { disposition: "owner", publish: "enabled", active: true, ownerId: id, epoch: 1 };
+  const committing = { stageId: "build", state: "committing" };
+  const [build, review] = accepted.runs;
+  const pass = build!.attempts[0]!;
+  expect(loadPipelines().map(row => row.id)).toEqual([id]);
+  expect(accepted).toMatchObject({ state: "running", cursor: committing, lastPassedCommit: sha, publishedCommit: sha, delivery: owner });
+  expect(operation).toMatchObject({ requestKey: "pass:build:1", epoch: 1, sha, state: "settled",
+    result: { ok: true, remote: "published", sha } });
+  expect(build!.attempts).toHaveLength(1);
+  expect(pass).toMatchObject({ n: 1, state: "passed", verdict: { status: "pass" } });
+  expect(pass.settlementPreparationWait).toBeUndefined();
+  expect(review!.attempts).toHaveLength(0);
+  expect(h.spawnInputs.map(input => input.membership.slot)).toEqual(["build:1"]);
+  expect(git.order).toEqual(["commit", `push:${sha}`]);
+  expect(await currentPipelineBranchHead(accepted, h.ports.exec)).toEqual({ ok: true, sha });
+  expect(git.remote()).toBe(sha);
+
+  const stale = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+  const fresh = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+  const barriers = [stale, fresh];
+  const compact = stateStore.readCompactPipelineEvidence;
+  const read = spyOn(stateStore, "readCompactPipelineEvidence").mockImplementation(async (...args) => {
+    const ownership = new Error().stack?.includes("stageBranch.ts");
+    const result = await compact(...args);
+    // Hold each selected job after its real compact read, before it can use that proof.
+    const barrier = ownership ? barriers.shift() : undefined;
+    if (barrier) {
+      barrier.entered.resolve();
+      await barrier.release.promise;
+    }
+    return result;
+  });
+  const holdSelection = async (barrier: typeof stale, selection: string) => {
+    await tick();
+    await Promise.race([barrier.entered.promise, settlement().then(() => {
+      throw new Error(`${selection} settlement did not reach ownership preparation`);
+    })]);
+  };
+  try {
+    await holdSelection(stale, "stale");
+    expect((await patchPipeline(id, { action: "pause", reason: "Fixture resource hold" }, h.ports)).error).toBeUndefined();
+    const paused = current();
+    expect(paused).toMatchObject({ state: "paused", cursor: committing, delivery: { ...owner, operation } });
+    expect(paused.controlGeneration).not.toBe(accepted.controlGeneration);
+    advance(60 * 60_000);
+    expect((await patchPipeline(id, { action: "resume" }, h.ports)).error).toBeUndefined();
+    const resumed = current();
+    expect(resumed).toMatchObject({ state: "running", cursor: committing, delivery: { ...owner, operation } });
+    expect(resumed.controlGeneration).not.toBe(paused.controlGeneration);
+
+    stale.release.resolve();
+    await settlement();
+    const afterStale = current();
+    expect(afterStale).toMatchObject({ state: "running", cursor: committing, delivery: { ...owner, operation },
+      controlGeneration: resumed.controlGeneration, stateDetail: resumed.stateDetail });
+    expect(afterStale.runs[0]!.attempts[0]!.settlementPreparationWait).toBeUndefined();
+    expect(afterStale.runs[1]!.attempts).toHaveLength(0);
+    expect(h.spawnInputs).toHaveLength(1);
+
+    await holdSelection(fresh, "fresh");
+    expect(current().cursor).toMatchObject(committing);
+    fresh.release.resolve();
+    await settlement();
+    const advanced = current();
+    expect(advanced).toMatchObject({ state: "running", stateDetail: null, lastPassedCommit: sha, publishedCommit: sha,
+      controlGeneration: resumed.controlGeneration, delivery: { ...owner, operation, target: accepted.delivery!.target },
+      cursor: { stageId: "review", state: "pending", admittedAt: h.ports.now(), activatedBy: { stageId: "build", attempt: 1, edge: "pass" } } });
+    expect(advanced.runs[0]!.attempts).toHaveLength(1);
+    expect(advanced.runs[0]!.attempts[0]).toMatchObject({ n: 1, state: "passed", verdict: pass.verdict, output: pass.output,
+      launchId: pass.launchId, conversationId: pass.conversationId, completedAt: pass.completedAt });
+    expect(advanced.runs[0]!.attempts[0]!.settlementPreparationWait).toBeUndefined();
+
+    await tick();
+    await tick();
+    const reviewed = current();
+    expect(reviewed.cursor).toMatchObject({ stageId: "review", state: "running" });
+    expect(reviewed.runs[1]!.attempts).toHaveLength(1);
+    expect(h.spawnInputs.map(input => input.membership.slot)).toEqual(["build:1", "review:1"]);
+    expect(reviewed.delivery!.operation).toEqual(operation);
+    expect(git.order).toEqual(["commit", `push:${sha}`]);
+    expect(await currentPipelineBranchHead(reviewed, h.ports.exec)).toEqual({ ok: true, sha });
+    expect(git.remote()).toBe(sha);
+  } finally {
+    stale.release.resolve();
+    fresh.release.resolve();
+    await settlement();
+    read.mockRestore();
+  }
 });
 
 test("a foreign head after a preparation failure cannot replace the verified publication", async () => {

@@ -1032,7 +1032,7 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {seat ? t(seatTitleKey(file.project)) : cleanTitle(renamed ?? file.title, 90)}
         </span>
-        {seat ? null : <ChatAccountTag file={file} />}
+        {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
       {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
         <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
@@ -1098,7 +1098,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {entry.label}
         </span>
-        {entry.file ? <ChatAccountTag file={entry.file} /> : null}
+        {entry.file && entry.file.engine !== "opencode" ? <ChatAccountTag file={entry.file} /> : null}
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
