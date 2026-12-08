@@ -1361,13 +1361,14 @@ function viewerReceiptIdentity(dependencies: ViewerMcpDomainDependencies): strin
 }
 
 /** MCP mutations always remain agent-attributed, including an unidentified caller. */
-function pauseResumeActorOf(dependencies: ViewerMcpDomainDependencies): PauseResumeActor {
+function pauseResumeActorOf(dependencies: ViewerMcpDomainDependencies, includeSeatDesignation = false): PauseResumeActor {
   const attribution = attributionOf(dependencies);
   return {
     kind: "agent",
     role: attribution.role ?? (attribution.kind === "manager" ? "orchestrator" : attribution.kind === "gateway" ? "gateway" : null),
     conversationId: attribution.conversationId,
     ...(attribution.via ? { via: { deputy: attribution.via.deputy } } : {}),
+    ...(includeSeatDesignation && attribution.kind === "manager" ? { designatedSeat: true as const } : {}),
   };
 }
 
@@ -3071,7 +3072,8 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   if (action === "retry-stage") retryStageLaunch(request, before);
   /* Decisions, pause/resume and graph edits carry the server-attributed actor. */
   const result = action === "skip-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
-    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, pauseResumeActorOf(dependencies), assertWorkspaceMcpCall)
+    ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
+      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
@@ -8191,7 +8193,11 @@ async function agentActivity(
   // Live-only reads resolve retained rows by key under the 800ms answer budget.
   // Full inventories include gone rows and prepare the global view cooperatively.
   const liveOnly = args.liveOnly === true && args.includeGone !== true;
-  const fullInventory = !liveOnly && fullAnswer(args) && !text(args.conversationId) && !text(args.transcriptPath) && !text(args.path);
+  const conversationId = text(args.conversationId) || undefined;
+  const transcriptPath = text(args.transcriptPath) || text(args.path) || undefined;
+  const inventory = !conversationId && !transcriptPath;
+  const fullInventory = inventory && !liveOnly && fullAnswer(args);
+  const allowPendingHeadlessFlows = inventory && liveOnly && !fullAnswer(args);
   const readBudgetMs = fullInventory ? Math.min(MCP_ACTIVITY_FULL_INVENTORY_BUDGET_MS, remainingMs) : remainingMs;
   const deadline = deadlineSignal(readBudgetMs, {
     signal: context.signal,
@@ -8205,8 +8211,8 @@ async function agentActivity(
       catalogBudgetMs: MCP_ACTIVITY_CATALOG_BUDGET_MS,
     });
     const snapshot = await agentLivenessSnapshot({
-      conversationId: text(args.conversationId) || undefined,
-      transcriptPath: (text(args.transcriptPath) || text(args.path)) || undefined,
+      conversationId,
+      transcriptPath,
       project: text(args.project) || undefined,
       liveOnly,
       stallAfterMs: typeof args.stallAfterMs === "number" ? args.stallAfterMs : undefined,
@@ -8214,6 +8220,7 @@ async function agentActivity(
       signal: deadline.signal,
       answerBudgetMs: fullInventory ? readBudgetMs : MCP_ACTIVITY_ANSWER_BUDGET_MS,
       prepareRegistrySnapshot: fullInventory,
+      allowPendingHeadlessFlows,
       /* A call with less time left than the standard evidence budget degrades
          the remaining rows to the scan projection rather than spending a budget
          its caller will not be there to receive. */
@@ -8252,7 +8259,8 @@ async function agentActivity(
          registry names. `stale`: the rows are an earlier generation's while a
          newer one is still being read. */
       ...(catalog === "pending" || catalog === "stale" ? { catalog } : {}),
-      ...(unverifiedCount > 0 || snapshot.selection.recoveryPending > 0
+      ...(unverifiedCount > 0 || snapshot.selection.recoveryPending > 0 ||
+        (allowPendingHeadlessFlows && snapshot.selection.budget === "projection_pending")
         ? { evidence: "pending", unverifiedCount, ...undescribed }
         : {}),
       ...answerHint(args, "includeGone:true includes dead hosts; compact:false or full:true returns evidence fields. Narrow by conversationId or project when unselectedCount is positive.") });
@@ -9713,9 +9721,13 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: "more than one launch receipt claims this key; the match is ambiguous", ids: {}, ...(legacy ? { ownership: "unknown" as const } : {}) };
   }
   const receipt = receipts[0]!;
-  /* A deputy's launch is parented to its seat (docs/design/ghost-seat.md §4),
-     so the parent that proves this caller's ownership is the seat's. */
-  const callerParent = binding.caller.conversationId !== null ? spawnParentForCaller(binding.caller.conversationId) : null;
+  /* The MCP attestation binds the receipt to the original claim, including
+     calls that carry no launcher for completion notices. Older receipts use
+     the launcher or parent evidence available when they were written. */
+  const dispatchId = receipt.mcpDispatchId;
+  const launcher = legacy ? null : receipt.launcher?.conversationId;
+  const callerParent = dispatchId === undefined && !launcher && binding.caller.conversationId !== null
+    ? spawnParentForCaller(binding.caller.conversationId) : null;
   const ownership = legacy
     ? (callerParent !== null && receipt.parentConversationId === callerParent ? "established" : "unknown")
     : undefined;
@@ -9729,7 +9741,10 @@ async function recoverSpawn(
   if (binding.caller.kind === "unidentified") {
     return refused("caller authority is unavailable; restore the caller's MCP registration before inspecting this original launch. No redispatch is permitted");
   }
-  if (receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent) {
+  const ownerContradicts = (dispatchId !== undefined && dispatchId !== controlRequestId(binding, "/api/spawn"))
+    || (launcher ? launcher !== binding.caller.conversationId
+      : dispatchId === undefined && receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent);
+  if (ownerContradicts) {
     return refused("the durable launch owner contradicts the bound request");
   }
   if (binding.target.identity && path.resolve(receipt.cwd) !== binding.target.identity) {
