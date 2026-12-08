@@ -4840,7 +4840,7 @@ test("older kill acknowledgements preserve the newer idle stop at the same times
   } finally { journal.close(); }
 });
 
-test("a legacy stop before a fresh semantic idle publication does not cancel it, while a later stop survives reopen", () => {
+test("older and newer stop ordering survives compaction and journal reopen", () => {
   const filename = path.join(sandbox("semantic-stop-order"), "events.sqlite");
   const conversationId = "conversation_semantic_stop_order";
   const key = { engine: "codex" as const, sessionId: "semantic-stop-generation" };
@@ -4851,16 +4851,9 @@ test("a legacy stop before a fresh semantic idle publication does not cancel it,
     capabilities: { steer: true, structuredAttention: true },
   } });
   let journal = new RuntimeJournal(filename, { structuredHosts: true });
-  publish(journal);
   journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "old-stop", idempotencyKey: "old-stop",
     origin: { kind: "operator" } });
   journal.transitionOperation("old-stop", "failed", { reason: "termination unavailable" });
-  const db = new Database(filename);
-  db.query("UPDATE outbox SET payload_json = json_remove(payload_json, '$.sessionRevision') WHERE kind = 'runtime.stop-boundary'").run();
-  db.close();
-  journal.close();
-
-  journal = new RuntimeJournal(filename, { structuredHosts: true });
   try {
     publish(journal, "hosted", "fresh-writer:2");
     const fence = runtimeIdleFence(journal.readSession({ conversationId })!, "fresh-writer:2");
@@ -4868,12 +4861,20 @@ test("a legacy stop before a fresh semantic idle publication does not cancel it,
     const fresh = journal.executeOperation({ kind: "send", conversationId, operationId: "fresh-continuation",
       idempotencyKey: "fresh-continuation", text: "continue", policy: "queue", turnId: null, onlyIfIdle: fence });
     expect(fresh.receipt).toMatchObject({ status: "queued" });
-
-    journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "new-stop", idempotencyKey: "new-stop",
-      origin: { kind: "operator" } });
+    journal.compact(1);
     journal.close();
     journal = new RuntimeJournal(filename, { structuredHosts: true });
-    expect(journal.transitionOperation("fresh-continuation", "delivering").receipt).toMatchObject({
+    expect(journal.transitionOperation("fresh-continuation", "delivering").receipt.status).toBe("delivering");
+    journal.transitionOperation("fresh-continuation", "failed", { reason: "test settled" });
+
+    expect(journal.executeOperation({ kind: "send", conversationId, operationId: "after-old-stop",
+      idempotencyKey: "after-old-stop", text: "continue after old stop", policy: "queue", turnId: null, onlyIfIdle: fence }).receipt.status).toBe("queued");
+    journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId: "new-stop", idempotencyKey: "new-stop",
+      origin: { kind: "operator" } });
+    journal.compact(1);
+    journal.close();
+    journal = new RuntimeJournal(filename, { structuredHosts: true });
+    expect(journal.transitionOperation("after-old-stop", "delivering").receipt).toMatchObject({
       status: "failed", reason: "idle-continuation-pre-execution-refused",
     });
     expect(journal.executeOperation({ kind: "send", conversationId, operationId: "after-new-stop",

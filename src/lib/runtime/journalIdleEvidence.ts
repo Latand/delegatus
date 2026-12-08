@@ -38,12 +38,13 @@ export function idleContinuationStopped(db: Database, conversationId: string, fe
       AND (json_extract(boundary.payload_json, '$.sessionRevision') BETWEEN ? AND ?
         OR json_extract(boundary.payload_json, '$.sessionRevision') IS NULL
           AND COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) >
-            COALESCE((SELECT MAX(seq) FROM events
+            COALESCE((SELECT json_extract(state_json, '$.sessionStatusEventSeq') FROM entities
+              WHERE kind = 'session' AND id = ?), (SELECT MAX(seq) FROM events
               WHERE scope = 'session:' || ? AND kind = 'session-status'
                 AND revision <= COALESCE((SELECT revision FROM entities WHERE kind = 'session' AND id = ?), 0)), 0))
     LIMIT 1
   `).get(...ids, conversationId, idleFenceRevision(fence), fence.revision ??
-    journalSession(db, conversationId)?.revision ?? idleFenceRevision(fence), conversationId, conversationId);
+    journalSession(db, conversationId)?.revision ?? idleFenceRevision(fence), conversationId, conversationId, conversationId);
 }
 
 /** Keyed, durable work evidence; the eight displayed receipts cannot prove

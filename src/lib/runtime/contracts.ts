@@ -729,6 +729,9 @@ export interface RuntimeSession {
   idleBoundary?: string;
   idleWitness?: number;
   idleWitnessHead?: number;
+  /** Latest session-status event sequence, retained in the entity across
+      event compaction for ordering stop admissions against idle witnesses. */
+  sessionStatusEventSeq?: number;
   semanticIdleFence?: true;
   idleContinuationCurrent?: boolean;
   /** Sticky dispatch evidence survives compaction of the turn event pair. */

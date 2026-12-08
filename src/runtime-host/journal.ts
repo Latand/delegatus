@@ -3463,6 +3463,7 @@ export class RuntimeJournal {
     if (event.kind === "session-status") {
       const previous = this.entity<JournalSession>("session", scope.id);
       const merged = baseSession(scope.id, { ...(previous ?? {}), ...payload }, event.revision);
+      merged.sessionStatusEventSeq = event.seq;
       merged.attentionIds = strings(payload.attentionIds ?? previous?.attentionIds);
       merged.recentReceipts = receipts(previous?.recentReceipts);
       // An unbound publication falls back to exact-revision fencing. The
