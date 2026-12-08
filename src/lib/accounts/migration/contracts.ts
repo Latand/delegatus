@@ -379,6 +379,10 @@ export interface DurableQuotaObservation {
   /** The provider said the limit is reached whatever the windows show; see
       `QuotaObservation.limitReached`. Absent when the reading did not say. */
   limitReached?: boolean;
+  /** Independent provenance for a provider-wide Codex hold, retained while
+      transcript quota windows advance after a failed live probe. */
+  limitReachedObservedAt?: string;
+  limitReachedSource?: "live" | "transcript" | "cache" | "unavailable";
   /** Unix-second watermark of the newest actual quota exhaustion event ever
       recorded for this account (Antigravity). Preserved across empty polls and
       expired windows so older transcripts cannot resurrect an already-reset window. */

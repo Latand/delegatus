@@ -7,7 +7,7 @@ import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
 import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
-import { gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
+import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
 import { forgetCachedLimits } from "@/lib/limits";
@@ -141,7 +141,7 @@ export function exhaustionNeedsLiveRead(
   now: number,
   model?: string | null,
 ): boolean {
-  if (!observation?.authenticated || !observation.limits) return false;
+  if (!observation || !observation.limits || observation.authenticated === false && codexSignOutConfirmed(observation)) return false;
   const threshold = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits) ? creditGuardUsedPercent() : 100;
   const exhausted = gatingWindows(observation.engine, observation.limits, model)
     .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry.value] : []);

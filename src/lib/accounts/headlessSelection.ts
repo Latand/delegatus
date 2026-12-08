@@ -87,7 +87,11 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   /* The provider's own word that the limit is reached holds without a window
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
-  const reached = observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
+  const reachedAt = Date.parse(observation.limitReachedObservedAt ?? observation.observedAt);
+  const reachedSource = observation.limitReachedSource ?? observation.provenance.source;
+  const reached = observation.engine === "codex" && observation.limitReached === true
+    ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
+    : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (!observation.limits) return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   if (codex && !codexWindowsAreLive(observation.limits, observedAt, now)) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };

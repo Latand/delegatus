@@ -99,6 +99,10 @@ export function durableQuotaObservation(observation: QuotaObservation, bootId: s
     bootId,
     resetCredits: observation.resetCredits ?? null,
     ...(observation.limitReached === undefined ? {} : { limitReached: observation.limitReached }),
+    ...(observation.limitReached === undefined ? {} : {
+      limitReachedObservedAt: new Date(observation.observedAt).toISOString(),
+      limitReachedSource: observation.provenance.source,
+    }),
     ...(observation.lastQuotaEventAt === undefined ? {} : { lastQuotaEventAt: observation.lastQuotaEventAt }),
   };
 }
@@ -162,6 +166,17 @@ export function reconcileCodexQuota(
       session: codexWindow(previous, "session"), weekly: codexWindow(previous, "weekly") };
     next.limits = retainCreditGuardEvidence(prior, next.limits,
       observation.authenticated === true && observation.provenance.source === "live");
+  }
+  if (!keepQuota && observation.provenance.source === "live") {
+    if (incoming.limitReached === undefined) {
+      delete next.limitReached;
+      delete next.limitReachedObservedAt;
+      delete next.limitReachedSource;
+    }
+  } else if (previous.limitReached === true && incoming.limitReached === undefined) {
+    next.limitReached = true;
+    next.limitReachedObservedAt = previous.limitReachedObservedAt ?? previous.observedAt;
+    next.limitReachedSource = previous.limitReachedSource ?? previous.provenance.source;
   }
   if (next.limits && (next.limits.session?.observedAt != null || next.limits.weekly?.observedAt != null)) {
     const times = [next.limits.session, next.limits.weekly].flatMap(window =>
@@ -322,6 +337,8 @@ const productionProbe: QuotaProbePort = {
       const capturedAt = Math.round(data.capturedAt * 1_000);
       // A rejection can update one window while capturedAt still names the older one.
       const windowTimes = [data.session, data.weekly].flatMap(window => window ? [quotaWindowTime(window, capturedAt)] : []);
+      // Future transcript evidence cannot supersede a current observation.
+      if (capturedAt > now || windowTimes.some(at => at > now)) throw error;
       return {
         engine,
         accountId: candidate.id,
