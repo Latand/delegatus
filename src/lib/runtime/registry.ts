@@ -3,7 +3,7 @@ import { registryHostWork } from "@/lib/agentState/work";
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { currentTerminationCaptureId, recordHostStop, withHostStopOrigin } from "./hostExit";
+import { currentTerminationCaptureId, ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -1240,7 +1240,7 @@ export async function stopOrphanedStructuredHost(
     }
   }
   options.recheck?.();
-  const stopped = await endRecordedStructuredTree(registry, key, engine, "structured-orphan-owner-gone",
+  const stopped = await endRecordedStructuredTree(registry, key, engine, ORPHANED_HOST_REAP,
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
     current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null

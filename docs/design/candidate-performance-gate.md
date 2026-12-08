@@ -476,7 +476,21 @@ Controls (§10): an envelope whose report counts 0 rows is refused naming the
 row minimum; an envelope with `dataset.scale` 0.1 is refused; a rehearsal over
 a copy whose snapshot holds entries but answers no rows is refused.
 
-## 7. Automatic updates, exact deploys and retries
+## 7. Managed Update, automatic updates, exact deploys and retries
+
+- **The managed Update button selects a verified revision.** The Viewer checks
+  up to ten first-parent commits on tracked main, newest first. The serving
+  web, runtime host and release pointer revisions must be ancestors of the
+  candidate. The artifact producer and tree must pass §2, and required CI must
+  pass on the same SHA. A newer measurement in progress leaves an older verified revision
+  eligible. If no candidate qualifies, the Viewer returns its selection state
+  without requesting a build. The request includes tracked-branch containment.
+- **An owner can launch a deployer after a failure.** The signed-in owner
+  browser sends the failed update ID to `POST /api/self-update/agent`. The
+  Viewer verifies the target, records the launch intent and grants the
+  deployer that SHA for six hours or until its host exits. The launch prompt
+  asks the deployer to get the owner's approval before each mutating step.
+  While that agent is live, the route returns its conversation ID.
 
 - **Automatic updates wait for evidence before they drain.** The green check
   for a managed install (`src/lib/selfUpdate/green.ts`) also requires, when
@@ -496,9 +510,9 @@ a copy whose snapshot holds entries but answers no rows is refused.
   last reason, as any failure does today. A refused candidate (regression,
   failed checks, incompatible storage, rollback unavailable) switches them off
   as today.
-- **No visible change.** The update dialog already shows the deployment's
-  error text. If the builder adds text to the dialog, it owes rendered
-  evidence in English and Ukrainian, light and dark.
+- **Update panel states.** The dialog shows the deployment's error text.
+  The selection and recovery states have their own English and Ukrainian
+  copy and browser coverage. See [the Update panel brief](update-newest-verified-agent-fallback.md).
 
 ## 8. Transition and undo
 

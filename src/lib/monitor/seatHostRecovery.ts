@@ -4,6 +4,8 @@ import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { checkpointHostHasWork, registryHostWork } from "@/lib/agentState/work";
+import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
+import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { statePath } from "@/lib/configDir";
@@ -20,6 +22,7 @@ import type { executeOrchestratorRotation } from "@/lib/orchestrator/seatCommand
 import type { recoverDeadStructuredConversation } from "@/lib/runtime/structuredRecovery";
 import type { SeatTickCard } from "./types";
 import { redactMonitorText } from "./redact";
+import { seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 
 export interface SeatHostRecovery {
   id: string;
@@ -46,6 +49,40 @@ export interface SeatHostRecovery {
   /** When a check saw the revived host still alive a settle window after the
       revival. Only a confirmed revival ends its episode. */
   confirmedAt?: string;
+}
+
+const RECOVERY_ALARM_REASONS = ["orphan-retirement", "host-claim", "unverified-delivery"] as const;
+
+/** The first recorded block of a designated seat's recovery. The operator's words
+    for it come from `seatRecoveryAlarmView`; this row keeps only the evidence. */
+export interface SeatHostRecoveryAlarm {
+  conversationId: string;
+  seatEpoch: number;
+  /** First check that saw the block. */
+  since: string;
+  reason: typeof RECOVERY_ALARM_REASONS[number];
+  card?: "owed" | "open";
+  /** First loss of response: the host's exit receipt when one dates it, else the first check. Set once per episode. */
+  lostAt?: string;
+  /** The latest check that still found the session silent. */
+  lastLostAt?: string;
+  /** The check that found a live, identity-matched host after the loss and no open revival record. */
+  recoveredAt?: string;
+}
+
+export const seatHostRecoveryLossReason = (reason: SeatHostRecoveryAlarm["reason"]) => reason !== "unverified-delivery";
+
+export function normalizeSeatHostRecoveryAlarm(value: unknown): SeatHostRecoveryAlarm | undefined {
+  if (!value || typeof value !== "object") return;
+  const row = value as SeatHostRecoveryAlarm;
+  const date = (at: unknown): at is string => typeof at === "string" && Number.isFinite(Date.parse(at));
+  if (typeof row.conversationId !== "string" || !Number.isSafeInteger(row.seatEpoch)
+    || !date(row.since) || !RECOVERY_ALARM_REASONS.includes(row.reason)) return;
+  return { conversationId: row.conversationId, seatEpoch: row.seatEpoch, since: row.since, reason: row.reason,
+    ...(row.card === "owed" || row.card === "open" ? { card: row.card } : {}),
+    ...(date(row.lostAt) ? { lostAt: row.lostAt } : {}),
+    ...(date(row.lastLostAt) ? { lastLostAt: row.lastLostAt } : {}),
+    ...(date(row.recoveredAt) ? { recoveredAt: row.recoveredAt } : {}) };
 }
 
 export interface SeatHostRecoveryPorts {
@@ -75,7 +112,7 @@ export type SeatHostRevival = typeof recoverDeadStructuredConversation;
     from the `SEAT_HOST_REVIVAL_LOST_BOUND`-th lost revival on, its record is
     `unstable` and its card stays open. */
 export const SEVERING_HOST_STOPS: ReadonlySet<string> = new Set(["deploy-cut", "startup-adoption-cleanup", "host-checkpoint-failure",
-  "claude-host-fault", "codex-host-fault", "structured-orphan-stop"]);
+  "claude-host-fault", "codex-host-fault", "structured-orphan-stop", ORPHANED_HOST_REAP]);
 
 /** The wait before the next host-loss revival: one check interval, doubling
     with each attempt in the episode, never more than an hour. */
@@ -127,7 +164,8 @@ export function normalizeSeatHostRecovery(value: unknown): SeatHostRecovery | un
     ...(attempts ? { attempts } : {}), ...(retryAt ? { retryAt } : {}), ...(lost ? { lost } : {}), ...(confirmedAt ? { confirmedAt } : {}) };
 }
 
-export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "en"): SeatTickCard {
+export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "en",
+  context?: { project: string; projectName: string; lostAt?: string }): SeatTickCard {
   const title = locale === "uk" ? "Відновлення оркестратора" : "Orchestrator recovery";
   const states = locale === "uk"
     ? { revived: "Сесію відновлено. Стан MCP перевірено повторно; повідомлення зберігає початковий ключ.",
@@ -157,8 +195,12 @@ export function seatHostRecoveryCard(record: SeatHostRecovery, locale: "uk" | "e
           : record.incoming.phase === "cleanup" ? "Контрольне пробудження не дійшло. Відновлюємо хост сесії після перевірки її роботи."
             : "Хост сесії завершено. Піднімаємо його знову; недоставлена робота залишається в обліку."
     : record.incoming ? record.detail : null;
+  /* A failed start has its own words: who is silent, since when, and what waits. */
+  const failedStart = record.state === "unrevived" && context && !record.incoming
+    ? seatRecoveryAlarmBoardText({ conversationId: record.conversationId, seatEpoch: record.seatEpoch, reason: "host-claim",
+      since: context.lostAt ?? record.at, lostAt: context.lostAt ?? record.at }, context.project, context.projectName, Date.parse(record.at), locale) : null;
   return { ref: record.state === "revived" ? "seat-host-recovery-success" : "seat-host-recovery", kind: "host-recovery", instance: record.id, state: record.state === "revived" ? "resolved" : "open",
-    detail: `${title}\n${incomingText ?? states[record.state]}`, record: `${record.at}: ${record.state}; ${record.detail}${record.retryAt && hostLossNoticeOpen(record.state) ? `; next attempt ${record.retryAt}` : ""}` };
+    detail: failedStart ?? `${title}\n${incomingText ?? states[record.state]}`, record: `${record.at}: ${record.state}; ${record.detail}${record.retryAt && hostLossNoticeOpen(record.state) ? `; next attempt ${record.retryAt}` : ""}` };
 }
 
 /** Incoming failures enter the existing hostRecovery owner before ordinary
@@ -422,7 +464,8 @@ export async function recoverFailedSeatDeliveries(context: {
         return tell("host loss verified before nudge; captured cleanup is next");
       }
     }
-    return tell("held by active or unverified work");
+    const uncertain = registry.incomingDeliveryHealth(seat.conversationId!)?.uncertain ?? 0;
+    return tell(uncertain ? `held by ${uncertain} unverified delivery outcomes` : "held by active or unverified work");
   }
   if (!same()) return null;
   if (phase === "cleanup") {

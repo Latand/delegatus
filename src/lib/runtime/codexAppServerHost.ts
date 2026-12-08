@@ -27,6 +27,7 @@ import { parseAppServerMessage } from "@/lib/accounts/codexAppServerProtocol";
 import { decodeCodexServerRequest, encodeCodexServerResponse, resolveCodexAttentionResponse } from "./codexServerRequests";
 import { bindGateCheckRoot, gateCheckTool, GATE_CHECK_ROOT_IDENTITY_ENV, prepareGateCheckTool, runGateCheckTool, socketGateCheckRoot, type GateCheckRoot } from "./gateCheckTool";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV } from "./gateCheckRecord";
+import { gateCheckResultForRequest, type GateCheckResult } from "./gateCheckResult";
 import { codexAnswerMatchesDispatch, codexRequestDigest, codexRequestIdentity, sameCodexRequest, type CodexRequestReceipt } from "./codexRequestReceipt";
 import { normalizeCodexProtocolReceipt } from "./codexProtocolReceipt";
 import { assertCatalogOffersTier, codexTurnProfile } from "./codexTurnProfile";
@@ -4959,7 +4960,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (!this.ledgerFailed) this.startGateCheck(attentionId, attention);
   }
 
-  private startGateCheck(attentionId: string, attention: PendingAttention, replayResult?: NonNullable<CodexRequestReceipt["gateWait"]>["result"]): void {
+  private startGateCheck(attentionId: string, attention: PendingAttention, replayResult?: GateCheckResult): void {
     const { rpcId: id, params } = attention;
     if (this.gateCheckRequests.has(id) || attention.receipt?.dispatch && !replayResult || attention.receipt?.serverResolution) return;
     const waitAbort = new AbortController();
@@ -4971,19 +4972,20 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // Resume replays can precede reconciliation of the active turn.
       await Promise.resolve();
       const runId = attention.receipt?.gateWait?.runId ?? "unavailable";
-      let result: NonNullable<NonNullable<CodexRequestReceipt["gateWait"]>["result"]>;
+      const refuse = (text: string) => gateCheckResultForRequest(params, { success: false, contentItems: [{ type: "inputText", text }] });
+      let result: GateCheckResult;
       try {
         this.openingAuthority?.();
         decodeCodexServerRequest(this.protocol, id, attention.method, params);
         if (!current()) throw new Error("gate wait does not belong to the current native turn");
-        result = replayResult ?? await runGateCheckTool(params.arguments, this.gateCheckRoot,
-          AbortSignal.any([this.gateCheckAbort.signal, waitAbort.signal]), attention.receipt?.gateWait?.runId);
+        result = replayResult ?? gateCheckResultForRequest(params, await runGateCheckTool(params.arguments, this.gateCheckRoot,
+          AbortSignal.any([this.gateCheckAbort.signal, waitAbort.signal]), attention.receipt?.gateWait?.runId));
       } catch (error) {
-        result = { success: false, contentItems: [{ type: "inputText", text: `Check result unknown (runId=${runId}): ${safeError(error)}` }] };
+        result = refuse(`Check result unknown (runId=${runId}): ${safeError(error)}`);
       }
       if (!connected() || this.attentions.get(attentionId) !== attention || attention.receipt?.serverResolution) return;
       this.openingAuthority?.();
-      if (!current()) result = { success: false, contentItems: [{ type: "inputText", text: `gate wait owner changed; result unknown (runId=${runId})` }] };
+      if (!current()) result = refuse(`gate wait owner changed; result unknown (runId=${runId})`);
       encodeCodexServerResponse(this.protocol, attention.method, result, params);
       attention.receipt = { ...attention.receipt!, gateWait: { ...attention.receipt?.gateWait, result },
         dispatch: { digest: codexRequestDigest(result), at: new Date().toISOString() } };
@@ -5038,6 +5040,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const params = record(message.params) ?? {};
     if (typeof id === "number" || typeof id === "string") {
       if (method === "item/tool/call" && params.tool === gateCheckTool.name) {
+        try { decodeCodexServerRequest(this.protocol, id, method, params); }
+        catch (error) {
+          this.protocolAnomalies++;
+          this.notifyStateListeners();
+          this.write({ jsonrpc: "2.0", id, error: { code: -32602, message: safeError(error) } });
+          return;
+        }
         this.acceptGateCheck(id, params, receivedAt);
         return;
       }

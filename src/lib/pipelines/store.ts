@@ -29,7 +29,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -996,10 +996,7 @@ export function pipelineLockWaitMs(): number {
  * earlier persist may have committed. Lease release never throws; failed
  * releases are retried in the background. */
 export async function withPipelineMutation<T>(
-  mutate: (pipelines: Pipeline[], persist: {
-    (): Promise<void>;
-    (records: readonly Pipeline[]): Promise<void>;
-  }) => Promise<T> | T,
+  mutate: (pipelines: Pipeline[], persist: (records?: readonly Pipeline[], withCommit?: StateCommitFence) => Promise<void>) => Promise<T> | T,
   observeHold?: (heldMs: number) => void,
 ): Promise<T> {
   return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(async (admitted) => (await waitForStateLock("pipelines.open", pipelineStore, { waitMs: pipelineLockWaitMs() })).mutate((pipelines, persist) => {
@@ -1170,6 +1167,25 @@ export async function withDeliveryMutationAsync<R>(operation: (tx: StateBoundedT
     admitted();
     return operation(tx);
   }, remaining()));
+}
+
+/** Update one record in place. Holding both leases keeps archival from moving
+ * the row between the lookup and the write. Active records take precedence. */
+export function withPipelineRecordMutation<R>(id: string, change: (pipeline: Pipeline | null, persist: () => void) => R): Promise<R> {
+  return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(admitted =>
+    waitForStateLock("pipelines.record-mutation", () => {
+      const { active, archive } = stores();
+      const archived: Pipeline[] = [];
+      return active.boundedPatch(2, tx => {
+        admitted();
+        const current = tx.get(id);
+        const pipeline = current ?? archive.get(id);
+        return change(pipeline, () => {
+          if (current) tx.put(current);
+          else if (pipeline) archived.push(pipeline);
+        });
+      }, undefined, { collection: archive, prepare: () => ({ records: archived }) });
+    }, { waitMs: pipelineLockWaitMs(), subject: id })));
 }
 
 /** Checkpoint callbacks are replayable. SQLite rolls the whole patch back on

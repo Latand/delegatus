@@ -1,6 +1,7 @@
 import { AUTO_BALANCE_THRESHOLD, gatingWindows } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
+import { liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = 5 * 60 * 1_000;
 
@@ -136,6 +137,7 @@ export function selectHeadlessAccount(
   model?: string | null,
   /** Project-scoped approval, supplied only by the project account selector. */
   paidCredits?: (accountId: string) => boolean,
+  ranking?: "weekly",
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
@@ -144,6 +146,23 @@ export function selectHeadlessAccount(
     .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id)) }))
     .filter((candidate) => candidate.capacity.kind !== "unavailable");
   if (!candidates.length) return { kind: "unavailable" };
+  if (ranking === "weekly") {
+    const ranked = candidates.flatMap(({ account, capacity: verdict }) => {
+      const sample = byAccount.get(account.id);
+      if (verdict.kind !== "available" || !sample || !liveFreshObservation(sample, now)) return [];
+      const weekly = gatingWindows(sample.engine, sample.limits, model)
+        .flatMap(({ window, value }) => window !== "session" && value ? [value.usedPercent] : []);
+      if (weekly.some(used => !Number.isFinite(used) || used < 0 || used > 100)) return [];
+      // Approved credits can supply capacity even when no weekly allowance remains.
+      const credits = paidCredits?.(account.id) || accountHasSpendableCredits(sample.engine, account.id, sample.limits);
+      if (!weekly.length && !credits) return [];
+      return [{ account, remaining: weekly.length ? 100 - Math.max(...weekly) : 0 }];
+    }).sort((left, right) => Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
+      || right.remaining - left.remaining
+      || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
+      || left.account.id.localeCompare(right.account.id));
+    return ranked[0] ? { kind: "available", accountId: ranked[0].account.id } : { kind: "unavailable" };
+  }
   for (const attempted of [false, true]) {
     const tier = candidates.filter((candidate) => excluded.has(candidate.account.id) === attempted);
     const available = tier

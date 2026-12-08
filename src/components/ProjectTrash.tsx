@@ -6,6 +6,7 @@ import { Archive, GitBranch, Trash2 } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 import { refusalText, type ProjectActionResult } from "./projectActions/rights";
+import { isDeletableProjectTranscript } from "@/lib/scanner/deleteSafety";
 import type { FileEntry } from "@/lib/types";
 
 import { cleanTitle } from "@/lib/title";
@@ -34,7 +35,7 @@ export async function loadProjectConversations(project: string, fetcher: Project
     if (!response.ok) throw new Error(`conversation catalog request failed: ${response.status}`);
     const page = await response.json() as { items?: FileEntry[]; nextCursor?: string | null };
     if (!Array.isArray(page.items)) throw new Error("conversation catalog response is invalid");
-    items.push(...page.items);
+    items.push(...page.items.filter(isDeletableProjectTranscript));
     cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
     if (cursor && cursors.has(cursor)) throw new Error("conversation catalog cursor repeated");
     if (cursor) cursors.add(cursor);

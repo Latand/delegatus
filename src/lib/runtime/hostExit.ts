@@ -8,6 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 
 export interface HostStopOrigin { path: string; operationId: string }
+export const ORPHANED_HOST_REAP = "structured-orphan-owner-gone";
 export interface HostExitRecord {
   process: ProcessIdentity;
   stop: (HostStopOrigin & { at: string; signal: string }) | null;

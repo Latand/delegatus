@@ -43,6 +43,8 @@ test("cold and warm decision reads skip unrelated dismissals and keep each respo
       schemaVersion: 1, revision: 1, updatedAt: at, records: [...unrelated, direct, aliased],
     }));
     const read = () => readPrototypeReviews(task).rounds[0]!.hidden?.by;
+    const keyed = () => dismissals.existingPrototypeDismissal(review);
+    expect(keyed()?.by).toEqual(author);
     expect(read()).toEqual(author);
     dismissals.importLegacyAttentionDismissals();
     let unrelatedCopies = 0;
@@ -62,6 +64,15 @@ test("cold and warm decision reads skip unrelated dismissals and keep each respo
     if (held?.kind !== "manager") throw new Error("missing dismissal owner");
     held.via!.deputy = "client edit";
 
+    const copy = spyOn(globalThis, "structuredClone");
+    try {
+      const by = keyed()?.by;
+      if (by?.kind !== "manager") throw new Error("missing keyed owner");
+      by.via!.deputy = "edited copy";
+      expect(keyed()?.by).toEqual(author);
+      expect(dismissals.existingPrototypeDismissal("absent")).toBeUndefined();
+      expect(copy.mock.calls.some(([value]) => value instanceof Map)).toBe(false);
+    } finally { copy.mockRestore(); }
     const fresh = countedRead();
     expect(fresh).toEqual(author);
     const peer = new SqliteStateCollection<{ key: string; value: unknown }>(path.join(dir, "state.sqlite"), {
@@ -72,8 +83,10 @@ test("cold and warm decision reads skip unrelated dismissals and keep each respo
       // Even an ordinary dismissal can shadow a prototype subject through its path.
       peer.boundedPatch(1, tx => tx.put({ key: "d:alias-owner", value: { ...aliased, kind: undefined } }));
       expect(countedRead()).toBeUndefined();
+      expect(keyed()?.taskId).toBeUndefined();
       peer.boundedPatch(1, tx => tx.put({ key: "d:alias-owner", value: { ...aliased, restoredAt: at, restoredBy: { kind: "operator" } } }));
     } finally { peer.close(); }
+    expect(keyed()?.by).toEqual({ kind: "operator" });
     expect(countedRead()).toEqual({ kind: "operator" });
     expect(fresh).toEqual(author);
     expect(held.via!.deputy).toBe("client edit");
