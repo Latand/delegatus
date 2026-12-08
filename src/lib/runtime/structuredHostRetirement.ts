@@ -1335,7 +1335,7 @@ export async function runStructuredHostRetirementSweep(
   };
   const journalWork = dependencies.journalWork ?? journalHostWorkReader();
   const journalRefusal = (subject: StructuredHostRetirementSubject) => {
-    const work = subject.conversationId ? journalWork(subject.conversationId, subject.key) : null;
+    const work = subject.conversationId ? journalWork(subject.conversationId, subject.key, subject.abandonedTurn) : null;
     return work === false ? null : { retire: false as const, clause: "no-open-operation" as const,
       reason: work ? "runtime journal records unfinished work" : "generation-bound journal evidence unavailable",
       ...(work == null ? { undetermined: true as const } : {}) };

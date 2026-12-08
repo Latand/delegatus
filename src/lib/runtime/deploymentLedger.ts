@@ -77,7 +77,7 @@ export function readIdleJournalSession(conversationId: string, continuationId?: 
  * still match the idle boundary at the first successful observation. */
 export function journalHostWorkReader() {
   const fences = new Map<string, RuntimeIdleKillFence>();
-  return (conversationId: string, key: SessionKey): boolean | null => {
+  return (conversationId: string, key: SessionKey, allowProvenAbandonedTurn = false): boolean | null => {
     const session = readIdleJournalSession(conversationId);
     if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
     if (!Array.isArray(session.nativeTurnClaims)) return null;
@@ -91,6 +91,7 @@ export function journalHostWorkReader() {
     const expectedWriter = fence.releasedSession === true ? null : fence.writerClaim;
     if (session.pendingReconfigure || session.writerClaim !== expectedWriter || !currentWitness
       || !Array.isArray(session.nativeTurnClaims) || session.nativeTurnClaims.length > 0
+      || session.turn === "running" && !allowProvenAbandonedTurn
       || session.retirementBlocked === true
       || runtimeControlFacts(session).attentionPending) return true;
     fences.set(conversationId, fence);
