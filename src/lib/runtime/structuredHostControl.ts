@@ -393,6 +393,9 @@ export interface StructuredHostTerminationDependencies {
   /** Persist every verified identity in the captured tree before any runtime
       release or process signal can make a child disappear from observation. */
   persistCapturedTree?(identities: readonly ProcessIdentity[]): boolean | Promise<boolean>;
+  /** The receipt returned by that capture, carried into the native host's
+      stop context so its callback can reuse the same registry evidence. */
+  capturedTreeId?(): string | undefined;
   /** Undo that capture. Called once, and only when the termination was refused
       before its first effect: the runtime released nothing and nothing was
       signalled, so the row owes the capture nothing. */
@@ -536,6 +539,7 @@ export async function retireMigratedStructuredHost(
   let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
   const outcome = await terminateStructuredHostTree(ref, {
     stopOrigin: { path: "migration-retire-writer", operationId },
+    capturedTreeId: () => capture?.captureId,
     orphanAlarmRegistry: registry,
     fenceWaitMs: TERMINATION_DEADLINE_MS,
     registryCustody: custody,
@@ -835,7 +839,7 @@ async function terminateStructuredHostTreeFenced(
           () => terminateOwned(key, expected, async () => await readAuthority() ?? authorityRefusal(), () => {
             stoppedVia = "runtime";
             markStarted();
-          }))) {
+          }), dependencies.capturedTreeId?.())) {
           stoppedVia = "runtime";
           markStarted();
         }

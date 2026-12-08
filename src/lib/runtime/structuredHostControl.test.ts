@@ -732,6 +732,28 @@ test("termination refuses to act when the captured tree was not durably recorded
   expect(effects).toEqual(["persist:6050,6051"]);
 });
 
+test("native release carries the persisted capture receipt into the host callback", async () => {
+  const { currentTerminationCaptureId } = await import("./hostExit");
+  let captureId: string | undefined;
+  let alive = true;
+  const outcome = await terminateStructuredHostTree(
+    ref({ pid: 6_055, startIdentity: "6055:start", sessionId: CLAUDE_SESSION }),
+    {
+      processIdentity: pid => alive ? `${pid}:start` : null,
+      pidAlive: () => alive,
+      ppidMap: () => new Map(),
+      processGroupId: () => null,
+      protectedPids: () => new Set(),
+      persistCapturedTree: () => true,
+      capturedTreeId: () => "capture-receipt",
+      terminateOwnedHost: async () => { captureId = currentTerminationCaptureId(); alive = false; return true; },
+      retireRegistryEntry: () => true,
+    },
+  );
+  expect(outcome.ok).toBe(true);
+  expect(captureId).toBe("capture-receipt");
+});
+
 test("a termination refused before its first effect withdraws its capture, and one that began does not", async () => {
   const run = async (refuseAt: number, released = true) => {
     const effects: string[] = [];
