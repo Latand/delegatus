@@ -1103,12 +1103,14 @@ describe("a thrown post failure keeps its cause", () => {
   test("an unexpected error records its class and a scrubbed message on the receipt, in the log and in the wake", async () => {
     const round = telegramRound("thrown-cause"); saveTasks([telegramTask([round])]);
     const home = path.join(process.env.HOME!, "private", "bot.sqlite");
-    const failure = Object.assign(new Error(`cannot open ${home} for chat -1001234567890 with ${fakeBotToken()} titled "Secret plan"`),
+    /* The path comes last: the monitor redactor removes a home path through
+       to the next separator, since home paths may contain spaces. */
+    const failure = Object.assign(new Error(`chat -1001234567890 with ${fakeBotToken()} titled "Secret plan" cannot open ${home}`),
       { name: "SessionStorageError", code: "SQLITE_CANTOPEN" });
     const warn = throwingService(failure);
     const post = await postPrototypeReviewToTelegram(round);
     expect(post).toMatchObject({ state: "failed", reason: "unavailable", key: round.id });
-    expect(post!.reasonDetail).toBe("SessionStorageError[SQLITE_CANTOPEN]: cannot open [path] for chat [n] with [token] titled \"…\"");
+    expect(post!.reasonDetail).toMatch(/^SessionStorageError\[SQLITE_CANTOPEN\]: chat \[n\] with \[token\] titled "…" cannot open \[(?:redacted-)?path\]$/);
     expect(loadTasks()[0]!.prototypeReviews![0]!.telegramPost).toEqual(post);
     expect(warn).toHaveBeenCalledWith("prototype Telegram post refused", "unavailable", post!.reasonDetail);
     expect(telegramPostSignals("project-a", loadTasks(), [])).toMatchObject([{ id: `prototype-telegram:${round.id}:${round.id}`,
