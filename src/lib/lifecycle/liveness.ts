@@ -8,6 +8,7 @@ import { withoutExitBookkeeping } from "@/lib/pipelines/durableEvidence";
 import { isTaskNotificationRecord } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
 import { livenessProbe, receiptIsLive, receiptProcessEvidence, type LivenessProbe } from "@/lib/agent/accountLiveness";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry, RegistryFile } from "@/lib/agent/registry";
 import { agentRegistry, conversationIdsResolvingTo, resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryHasPathIndex, registryLivenessRows, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
@@ -1271,7 +1272,36 @@ async function livenessSnapshotWithin(
           ?? sources.transcriptEvidence(entry.engine as "claude" | "codex", entry.path, { signal: readSignal });
         const evidence = await answer.within(read);
         if (evidence === ANSWER_SPENT && identity !== null && !carried) carryEvidence(entry.path, identity, read);
-        if (evidence === ANSWER_SPENT || request.reconcileStructuredIdle !== true) return evidence;
+        if (evidence === ANSWER_SPENT) return evidence;
+        const open = evidence?.claudeApiRequest;
+        if (open && evidence?.nativeTail && now - open.at >= stallAfterMs) {
+          const row = entryAtPath(entry.path);
+          const host = row?.structuredHost;
+          if (row?.key.engine === "claude" && row.status === "idle" && row.claimOwner && row.pendingAction === null
+            && host?.kind === "claude-broker" && host.writerClaimEpoch === row.claimEpoch
+            && host.activeTurnRef === null && host.pendingAttention.length === 0
+            && host.process?.startIdentity && sources.probe.pidAlive(host.process.pid)
+            && sources.probe.processIdentity(host.process.pid) === host.process.startIdentity) {
+            const tail = evidence.nativeTail;
+            const terminal = await answer.within(import("@/lib/runtime/claudeStreamBrokerHost")
+              .then(({ claudeApiRequestHasTerminalReceipt }) => claudeApiRequestHasTerminalReceipt(row.key.sessionId, host.process, null, tail, open))
+              .catch(() => false));
+            if (terminal === true && await answer.within(identityOf(entry.path)) === evidence.identity) {
+              const id = conversationForPath(entry.path);
+              const latest = (id ? sources.registrySnapshotForConversation?.(id) : null) ?? sources.registrySnapshot();
+              const current = latest.entries[sessionKeyId(row.key)];
+              const writer = current?.structuredHost;
+              if (current?.artifactPath === entry.path && current.claimOwner === row.claimOwner
+                && current.claimEpoch === row.claimEpoch && current.pendingAction === null && current.status === "idle"
+                && writer?.kind === "claude-broker" && writer.writerClaimEpoch === host.writerClaimEpoch
+                && writer.eventCursor === host.eventCursor && writer.activeTurnRef === null
+                && writer.process?.pid === host.process.pid && writer.process.startIdentity === host.process.startIdentity) {
+                return { ...evidence, claudeApiRequest: null, turn: "idle" };
+              }
+            }
+          }
+        }
+        if (request.reconcileStructuredIdle !== true) return evidence;
         const reconciled = await answer.within(reconcileWriterIdle(evidence, entry.path, registry, sources));
         return reconciled === ANSWER_SPENT ? evidence : reconciled;
       } catch (error) {

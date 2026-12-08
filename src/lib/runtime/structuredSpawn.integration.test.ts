@@ -25,7 +25,8 @@ import { RuntimeHost } from "@/runtime-host/host";
 import { serveRuntimeHost } from "@/runtime-host/socket";
 
 import { RuntimeHostUnavailableError, UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
-import { terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import { FileClaudeDeliveryLedger, terminalClaudeExitReason } from "./claudeStreamBrokerHost";
+import type { ClaudeNativeInput } from "./claudeNativeDelivery";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { StructuredHostAdoptionCleanupError, type DeliveryReceipt, type HostState, type QueueEntry, type RuntimeEvent } from "./engineHost";
 import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost } from "./structuredDeliveryController";
@@ -1515,11 +1516,12 @@ class RoundTripHost implements SpawnedStructuredHost {
   }
 }
 
-test.skipIf(process.platform !== "linux").each([false, true])(
-  "explicit Claude stall resume fences the recorded process before replacement (response during capture: %s)", async lateResponse => {
-    const cwd = path.join(sandbox, `claude-api-resume-${lateResponse}`);
+test.skipIf(process.platform !== "linux").each(["stalled", "late transcript", "late receipt"] as const)(
+  "explicit Claude stall resume fences the recorded process before replacement (%s)", async control => {
+    const cwd = path.join(sandbox, `claude-api-resume-${control}`);
     fs.mkdirSync(cwd);
-    const sessionId = ["00000000", "0000", "4000", "8000", "000000000337"].join("-");
+    const uuid = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const sessionId = uuid(control === "late receipt" ? 338 : 337);
     const key = { engine: "claude" as const, sessionId };
     const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
     const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
@@ -1529,9 +1531,10 @@ test.skipIf(process.platform !== "linux").each([false, true])(
     });
     const predecessor = captureProcessIdentity(child.pid);
     const owner = captureProcessIdentity(process.pid);
-    const opened = Date.now() + 1_000;
+    let opened = Date.now() + 1_000;
     const now = () => opened + DEFAULT_STALL_AFTER_MS;
-    fs.writeFileSync(artifactPath, JSON.stringify({ type: "api-request", id: "fixture-open-api", timestamp: new Date(opened).toISOString() }) + "\n");
+    const apiRequest = () => ({ type: "api-request", id: "fixture-open-api", timestamp: new Date(opened).toISOString() });
+    fs.writeFileSync(artifactPath, JSON.stringify(apiRequest()) + "\n");
     const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
     const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
     const client = runtimeClient(journal);
@@ -1556,14 +1559,38 @@ test.skipIf(process.platform !== "linux").each([false, true])(
     const capture = registry.captureStructuredTerminationSurvivors.bind(registry);
     const write = spyOn(registry, "captureStructuredTerminationSurvivors").mockImplementation((...args) => {
       const receipt = capture(...args);
-      if (receipt && lateResponse) fs.appendFileSync(artifactPath, JSON.stringify({
+      if (receipt && control === "late transcript") fs.appendFileSync(artifactPath, JSON.stringify({
         type: "assistant", timestamp: new Date(now()).toISOString(),
         message: { role: "assistant", content: [{ type: "text", text: "Fixture late response." }] },
       }) + "\n");
       return receipt;
     });
+    const ledger = new FileClaudeDeliveryLedger();
+    const inputUuid = uuid(339);
+    const native: ClaudeNativeInput = { sessionId, process: { pid: child.pid, startIdentity: predecessor.startIdentity! },
+      writerId: uuid(340), inputUuid, version: 1, intent: "may-have-written" };
+    const admit = registry.deliveryWriteOrBusy.bind(registry);
+    let terminalWritten = false;
+    const admission = spyOn(registry, "deliveryWriteOrBusy").mockImplementation(async (correlation, action) => {
+      const result = await admit(correlation, action);
+      if (control === "late receipt" && correlation.label === "claude-api-stall-recovery" && result === true && !terminalWritten) {
+        expect(await ledger.confirmNativeResult(sessionId, { ...native, turnId: "fixture-incumbent", status: "completed",
+          resultUuid: uuid(341), inputUuids: [inputUuid] })).toBe("accepted");
+        terminalWritten = true;
+      }
+      return result;
+    });
     let launches = 0;
     try {
+      if (control === "late receipt") {
+        const text = "Fixture prompt.";
+        await ledger.recordNativeIntent(sessionId, { id: "fixture-incumbent", text }, "turn-started", native);
+        opened = Date.now() + 1_000;
+        fs.writeFileSync(artifactPath, [
+          { type: "user", sessionId, uuid: inputUuid, timestamp: new Date(opened - 500).toISOString(), message: { role: "user", content: text } },
+          apiRequest(),
+        ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      }
       await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
       await publishStructuredDeliveryHost({ key, host: broker });
       const result = await dispatchStructuredControl({
@@ -1583,8 +1610,12 @@ test.skipIf(process.platform !== "linux").each([false, true])(
           },
         }),
       });
-      if (lateResponse) {
-        expect(result).toMatchObject({ status: 503 });
+      if (control !== "stalled") {
+        if (control === "late transcript") expect(result).toMatchObject({ status: 503 });
+        else {
+          expect(terminalWritten).toBeTrue();
+          expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: false } });
+        }
         expect(child.exitCode).toBeNull();
         expect(child.signalCode).toBeNull();
         expect(registry.hostEntry(key)?.structuredTerminationSurvivors ?? []).toEqual([]);
@@ -1592,8 +1623,9 @@ test.skipIf(process.platform !== "linux").each([false, true])(
         expect(result).toMatchObject({ status: 200, body: { target: conversation.id, outcome: "resumed", spawned: true } });
       }
       expect(write).toHaveBeenCalled();
-      expect(launches).toBe(lateResponse ? 0 : 1);
+      expect(launches).toBe(control === "stalled" ? 1 : 0);
     } finally {
+      admission.mockRestore();
       write.mockRestore();
       await releaseStructuredDeliveryHost(key, broker);
       await bindStructuredDeliveryQueue([], { client: null });

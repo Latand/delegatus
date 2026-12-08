@@ -3,8 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
-import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { NextRequest } from "next/server";
 
+import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
+import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { accountProjectOverrides } from "@/lib/accounts/accountOverrides";
 import { createManagedCopilotAccount } from "@/lib/accounts/copilot";
@@ -12,8 +15,12 @@ import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import { procBackend } from "@/lib/proc";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { agentLivenessSnapshot } from "@/lib/lifecycle/liveness";
+import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { TurnSilence } from "./turnSilence";
-import type { HostState } from "./engineHost";
+import { normalizeQueueEntry, type HostState } from "./engineHost";
+import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
+import type { ClaudeNativeInput } from "./claudeNativeDelivery";
 
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -727,6 +734,80 @@ test.each([["expired", 1], ["young", 2], ["answered", 3], ["streaming", 4], ["su
       path: fixture.path, conversationId: id, operationId: "fixture-resume-command",
       stalledClaudeRequest: { id: "fixture-api-request", at, claimEpoch: entry.claimEpoch, transcriptIdentity: expect.any(String) },
     }] : []);
+  },
+);
+
+test.each([["completed", 1], ["previous writer", 2], ["arrival only", 3], ["different prompt", 4]] as const)(
+  "conversation-host resume reconciles the exact Claude terminal receipt (%s)", async (control, ordinal) => {
+    const uuid = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const sessionId = uuid(20 + ordinal);
+    const inputUuid = uuid(24);
+    const fixture = structuredConversation({ engine: "claude", sessionId });
+    const key = { engine: "claude" as const, sessionId };
+    const entry = fixture.registry.hostEntry(key)!;
+    const at = Date.parse("2026-11-25T07:00:00.000Z");
+    const now = at + DEFAULT_STALL_AFTER_MS;
+    const owner = { pid: process.pid, startIdentity: `fixture:${(at - 5_000) / 1000}:0` };
+    const native: ClaudeNativeInput = { sessionId, process: control === "previous writer" ? { ...owner, pid: owner.pid + 1 } : owner,
+      writerId: uuid(25), inputUuid, version: 1, intent: "may-have-written" };
+    fixture.registry.setStructuredHostClaimed(key, { ...entry.structuredHost!, process: owner, activeTurnRef: null },
+      "idle", entry.claimOwner!, entry.claimEpoch);
+    const input = normalizeQueueEntry({ id: "fixture-claude-input", text: "Fixture prompt." });
+    const ledger = new FileClaudeDeliveryLedger();
+    const promptUuid = control === "different prompt" ? uuid(27) : inputUuid;
+    try {
+      setSystemTime(new Date(at - 2_000));
+      await ledger.recordNativeIntent(sessionId, input, "turn-started", native);
+      fs.writeFileSync(fixture.path, [
+        { type: "user", sessionId, uuid: promptUuid, timestamp: new Date(at - 1_000).toISOString(),
+          message: { role: "user", content: input.content.text } },
+        { type: "api-request", id: "fixture-api-request", timestamp: new Date(at).toISOString() },
+      ].map(record => JSON.stringify(record)).join("\n") + "\n");
+      setSystemTime(new Date(at + 1));
+      if (control === "arrival only") {
+        expect(await ledger.recordNativeConsumed(sessionId, { ...native, canonicalUuid: inputUuid,
+          entryId: input.id, contentDigest: input.contentDigest, turnId: input.id })).toBe("accepted");
+      } else {
+        expect(await ledger.confirmNativeResult(sessionId, { ...native, resultUuid: uuid(26),
+          inputUuids: [inputUuid], turnId: input.id, status: "completed" })).toBe("accepted");
+      }
+    } finally { setSystemTime(); }
+    const completed = control === "completed";
+    const activity = await agentLivenessSnapshot({ transcriptPath: fixture.path }, {
+      now: () => now,
+      probe: { now: () => now, pidAlive: pid => pid === owner.pid, processIdentity: pid => pid === owner.pid ? owner.startIdentity : null },
+      describeTranscript: async () => ({ path: fixture.path, engine: "claude", title: "Fixture", project: "fixture",
+        mtimeMs: at, conversationId: fixture.conversationId, activity: null, activityReason: null }),
+      registrySnapshot: () => fixture.registry.readOnlySnapshot(), pipelines: () => [], workProcesses: () => [],
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    });
+    expect(activity).toMatchObject({ stalledCount: completed ? 0 : 1,
+      conversations: [completed ? { turnState: "idle" } : {
+        reason: "claude_api_request_stalled", apiRequestAt: new Date(at).toISOString(), stalledForMs: DEFAULT_STALL_AFTER_MS,
+      }] });
+    let replacements = 0;
+    let publications = 0;
+    setConversationHostDependenciesForTests({
+      applyConversationAction: request => applyConversationAction(request, {
+        registry: () => fixture.registry, structuredEnabled: () => true,
+        resumeConversation: async () => { throw new Error("unexpected canonical resume"); },
+        dispatchStructuredControl: request => dispatchStructuredControl(request, {
+          registry: fixture.registry, enabled: () => true, hostProcessAlive: () => true, now: () => now,
+          onResumed: () => {}, republish: async () => { publications++; return true; },
+          recover: async () => { replacements++; return null; },
+        }),
+      }),
+    });
+    try {
+      const response = await conversationHostPOST(new NextRequest("http://localhost/api/conversation-host", {
+        method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: fixture.conversationId, action: "resume", operationId: "fixture-resume-command" }),
+      }));
+      expect(response.status).toBe(completed ? 200 : 503);
+      if (completed) expect(await response.json()).toMatchObject({ outcome: "resumed", spawned: false });
+      expect(replacements).toBe(completed ? 0 : 1);
+      expect(publications).toBe(completed ? 1 : 0);
+    } finally { setConversationHostDependenciesForTests(null); }
   },
 );
 

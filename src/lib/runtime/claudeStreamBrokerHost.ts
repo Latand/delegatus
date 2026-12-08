@@ -30,7 +30,8 @@ import { engineMemoryOff } from "@/lib/memory/source";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus } from "@/lib/processIdentity";
-import { readStableTailRecords } from "@/lib/scanner/activity";
+import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
+import { globalCache } from "@/lib/scanner/caches";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { openClaudeApiRequest } from "./claudeApiRequest";
 import { captureProcessTree, signalDetachedProcessGroup, type ProcessSignal, type ProcessTreeCapture } from "@/lib/processGroup";
@@ -187,6 +188,17 @@ export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
       if (seedNativeCache) this.rememberNativeStates(sessionId, states);
       return states;
     } finally { await file.close(); }
+  }
+
+  async revision(sessionId: string): Promise<string | null> {
+    const filename = this.filename(sessionId);
+    try {
+      const stat = await fs.promises.stat(filename, { bigint: true });
+      return `${filename}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
   }
 
   private readonly nativeSessions = new Map<string, ClaudeDeliveryState[]>();
@@ -885,6 +897,54 @@ function transcriptUser(value: JsonObject): ClaudeTranscriptUser | null {
   };
 }
 
+function claudeApiRequestPrompt(tail: StableTailRead, request: NonNullable<ReturnType<typeof openClaudeApiRequest>>) {
+  const users = tail.records.slice(0, request.index).map(transcriptUser);
+  const prompt = users.findLast(user => user?.prompt);
+  const at = Date.parse(prompt?.timestamp ?? "");
+  return prompt && Number.isFinite(at) && at <= request.at && users.filter(user => user?.uuid === prompt.uuid).length === 1
+    ? { prompt, at } : null;
+}
+
+const API_REQUEST_RECEIPT_CACHE_CAP = 1_024;
+const apiRequestReceiptCache = globalCache<Promise<boolean>>("claude-api-request-terminal-receipt-v1");
+
+/** The transcript can lag the broker's fsynced terminal proof for the same input. */
+export async function claudeApiRequestHasTerminalReceipt(sessionId: string, process: ProcessIdentity | null,
+  activeTurnRef: string | null, tail: StableTailRead, request: NonNullable<ReturnType<typeof openClaudeApiRequest>>): Promise<boolean> {
+  const input = claudeApiRequestPrompt(tail, request);
+  if (!process?.startIdentity || !input || input.prompt.sessionId !== sessionId || !claudeNativeUuid(input.prompt.uuid)) return false;
+  const ledger = new FileClaudeDeliveryLedger();
+  const revision = await ledger.revision(sessionId);
+  if (revision === null) return false;
+  const cacheKey = JSON.stringify([revision, process.pid, process.startIdentity, activeTurnRef, input.at,
+    input.prompt.uuid, input.prompt.mergedSendUuids, input.prompt.nativeIdentityInvalid, input.prompt.contentDigest]);
+  const cached = apiRequestReceiptCache.get(cacheKey);
+  if (cached) {
+    apiRequestReceiptCache.delete(cacheKey);
+    apiRequestReceiptCache.set(cacheKey, cached);
+    return cached;
+  }
+  const matched = ledger.loadDurable(sessionId).then(async states => {
+    const members = nativeTranscriptMembers(states, input.prompt, sessionId);
+    const first = members?.[0];
+    const terminal = first?.nativeResult ?? first?.nativeTerminal ?? first?.nativeTurnBoundary;
+    if (!first || !members || !terminal || terminal.process.pid !== process.pid || terminal.process.startIdentity !== process.startIdentity
+      || activeTurnRef !== null && terminal.turnId !== activeTurnRef) return false;
+    const contentDigest = members.length === 1 ? first.entry.contentDigest : nativeMergedContent(members).contentDigest;
+    return contentDigest === input.prompt.contentDigest && members.every(state => Date.parse(state.queuedAt ?? "") <= input.at
+      && (state.nativeResult ?? state.nativeTerminal ?? state.nativeTurnBoundary)?.resultUuid === terminal.resultUuid)
+      && revision === await ledger.revision(sessionId);
+  }).catch(error => {
+    apiRequestReceiptCache.delete(cacheKey);
+    throw error;
+  });
+  if (apiRequestReceiptCache.size >= API_REQUEST_RECEIPT_CACHE_CAP) {
+    apiRequestReceiptCache.delete(apiRequestReceiptCache.keys().next().value!);
+  }
+  apiRequestReceiptCache.set(cacheKey, matched);
+  return matched;
+}
+
 /** Canonical user records shared by adoption and delivery settlement. */
 export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUser[] {
   let contents: string;
@@ -927,15 +987,14 @@ async function recoverStalledClaudeInput(sessionId: string, states: ClaudeDelive
   const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
   const request = openClaudeApiRequest(tail);
   if (!request || (options.turnSilence?.now ?? Date.now)() - request.at < DEFAULT_STALL_AFTER_MS) return null;
-  const users = tail.records.slice(0, request.index).map(transcriptUser);
-  const prompt = users.findLast(user => user?.prompt);
-  if (!prompt || prompt.mergedSendUuids || users.filter(user => user?.uuid === prompt.uuid).length !== 1) return null;
+  const input = claudeApiRequestPrompt(tail, request);
+  if (!input || input.prompt.mergedSendUuids) return null;
+  const { prompt, at: promptAt } = input;
   const [state] = nativeTranscriptMembers(states, prompt, sessionId) ?? [];
-  const promptAt = Date.parse(prompt.timestamp ?? "");
   const queuedAt = Date.parse(state?.queuedAt ?? "");
   if (!state?.native || !owesClaudeTurn(state)
     || state.entry.contentDigest !== prompt.contentDigest
-    || !Number.isFinite(promptAt) || !(queuedAt <= promptAt && promptAt <= request.at)
+    || !(queuedAt <= promptAt)
     || processIdentityStatus(state.native.process) !== "dead") return null;
   if (state.nativeConsumed?.turnId === state.entry.id) return { turnId: state.entry.id, reload: false };
   options.assertCurrent?.();
@@ -2294,6 +2353,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     return { activeTurnRef: this.activeTurnId, pendingAttention: [...this.attentions.keys()], eventCursor: this.cursor,
       nativeTurnId: this.activeTurnId ? this.agentStateNativePromptId : null, startedAt: this.agentStateTurnStartedAt,
       lastActivityAt: this.turnSilence?.activityAtFor(this.activeTurnId),
+      terminalPending: this.nativeBoundaryPending > 0,
       deliveredNativeTurnId: this.agentStateDeliveredNativePromptId,
       attentionUnverified: [...this.attentions.values()].some(request => !this.agentStateLiveAttentions.has(request)) };
   }

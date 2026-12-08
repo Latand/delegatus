@@ -25,6 +25,7 @@ import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 
 import { isRuntimeHostTransportFailure, runtimeHostClient, type RuntimeHostClient } from "./client";
+import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { newOperationId, runtimeCompactCapability, type RuntimeControlCapability, type RuntimeKillTarget, type RuntimeOperationCommand } from "./contracts";
 import { recordedAgentScope, recordedScopeProcess } from "./agentScope";
 import { republishStructuredDeliveryHost, structuredDeliveryRegistration } from "./structuredDeliveryController";
@@ -386,10 +387,11 @@ export async function dispatchStructuredControl(
             const now = dependencies.now ?? Date.now;
             const launchedAt = processLaunchedAt(entry.structuredHost.process?.startIdentity ?? null);
             const turnRef = entry.structuredHost.activeTurnRef;
-            if (open && evidence?.identity && (launchedAt === null || open.at >= launchedAt)
+            if (open && evidence?.identity && evidence.nativeTail && (launchedAt === null || open.at >= launchedAt)
               && !entry.structuredHost.pendingAttention.length && !hostProviderRetryAt(entry.structuredHost.providerRetry, now())
               && now() - open.at >= DEFAULT_STALL_AFTER_MS
-              && (!turnRef || (turnSilenceProgress("claude", generation.id, turnRef) ?? open.at) <= open.at)) {
+              && (!turnRef || (turnSilenceProgress("claude", generation.id, turnRef) ?? open.at) <= open.at)
+              && !await claudeApiRequestHasTerminalReceipt(generation.id, entry.structuredHost.process, turnRef, evidence.nativeTail, open)) {
               const recovered = await (dependencies.recover ?? recoverDeadStructuredConversation)({
                 path: generation.path, conversationId: conversation.id, operationId: request.operationId,
                 ...(request.actor?.kind === "agent" ? { origin: { kind: "agent", conversationId: request.actor.conversationId } } : {}),

@@ -236,6 +236,8 @@ After host death, reopen the existing journal and ledger and resume only through
 
 `agent_activity` reports `claude_api_request_stalled` when a stable Claude tail still ends at a timestamped API request after the existing stall interval, ten minutes by default. The compact and full answers carry `apiRequestAt` and measure `stalledForMs` from that request. Newer streamed activity supersedes the request-only tail. Provider retry, operator attention and known tool work retain their own activity states.
 
+An exact native terminal receipt also closes the request for the current writer. It must match the canonical prompt preceding the request and the registered process. Activity can report the proven idle turn, and resume reuses the broker without requesting a replacement. Recovery repeats the receipt check before signalling, including after survivor capture.
+
 Explicit resume can replace the owned Claude process after verifying the same generation, request, process and captured tree through the existing termination path. Live termination requires the Linux process-tree proof used by host retirement. On adoption, an exact canonical prompt can confirm a dead writer's idle-origin native input under its original receipt. The saved UUID, session, payload digest and request ordering all have to agree. A queued-origin echo or an unresolved input keeps its fence. When arrival is proven and the original turn still lacks a terminal result, resume reports `held` with `claude-delivery-unresolved` across retries and adoption. Independent follow-ups can drain under their existing operations.
 
 ## Parallel changes and implementation base

@@ -51,6 +51,7 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
@@ -505,7 +506,7 @@ async function stopStalledClaudeHost(
   registry: AgentRegistry,
   candidate: RecoveryCandidate,
   now: () => number,
-): Promise<void> {
+): Promise<boolean> {
   const stall = request.stalledClaudeRequest!;
   const key = candidate.key;
   const entry = () => registry.structuredRecoveryFacts(key, { conversationId: candidate.conversationId }).entries[sessionKeyId(key)];
@@ -536,6 +537,7 @@ async function stopStalledClaudeHost(
   if (!built.ok || !custody.process || !sameRecordedProcessIdentity(custody.process, process)
     || !sameRecordedProcessIdentity(built.ref, process)) throw new Error("stalled Claude process identity is unavailable");
   let stopping = false;
+  let terminal = false;
   let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
   const changed = { status: 409 as const, error: "stalled Claude request or host custody changed before recovery" };
   const authorize = () => {
@@ -563,7 +565,7 @@ async function stopStalledClaudeHost(
     const memory = host.agentStateMemory?.();
     const registration = structuredDeliveryRegistration(registry, key);
     if (registration?.host !== host || !matchesStructuredHostCustody(registration.custody, current)
-      || !memory || memory.attentionUnverified
+      || !memory || memory.attentionUnverified || memory.terminalPending
       || memory.eventCursor !== health.eventCursor || memory.activeTurnRef !== health.activeTurnRef
       || (memory.lastActivityAt ?? stall.at) > stall.at || memory.pendingAttention.length
       || !treeHasOnlyMcpChildren(process, current.structuredTerminationSurvivors?.filter(identity =>
@@ -585,11 +587,16 @@ async function stopStalledClaudeHost(
       || hostProviderRetryAt(health.providerRetry, at) !== null
       || launchAt === null || stall.at < launchAt || at - stall.at < DEFAULT_STALL_AFTER_MS
       || evidence?.identity !== stall.transcriptIdentity || evidence.claudeApiRequest?.id !== stall.id
-      || evidence.claudeApiRequest.at !== stall.at || evidence.activityFacts?.backgroundVerified !== true
+      || evidence.claudeApiRequest.at !== stall.at || !evidence.nativeTail || evidence.activityFacts?.backgroundVerified !== true
       || evidence.activityFacts.openCall || evidence.activityFacts.background?.length) return changed;
+    if (await claudeApiRequestHasTerminalReceipt(key.sessionId, process, health.activeTurnRef, evidence.nativeTail, evidence.claudeApiRequest)) {
+      terminal = true;
+      return changed;
+    }
     return authorize();
   };
   const refusal = await authorizeAsync();
+  if (terminal) return false;
   if (refusal) throw new Error(refusal.error);
   const source = "claude-api-stall-recovery";
   const write = <T>(action: () => T) => registry.deliveryWriteOrBusy({ label: source, operationId: request.operationId }, action);
@@ -614,8 +621,12 @@ async function stopStalledClaudeHost(
         { ...expectedCustody, claimOwner }, confirmedScope);
     }),
   });
-  if (!outcome.ok) throw new Error(outcome.error);
+  if (!outcome.ok) {
+    if (terminal && !stopping) return false;
+    throw new Error(outcome.error);
+  }
   await releaseStructuredDeliveryHost(key, host);
+  return true;
 }
 
 async function recoverCandidate(
@@ -643,11 +654,14 @@ async function recoverCandidate(
     if (request.stalledClaudeRequest && current.hostLive && !current.ownerOrphaned) {
       if (current.park) return liveHostResult(current);
       if (!client) throw new Error("structured recovery runtime host is unavailable");
-      await stopStalledClaudeHost(request, registry, current, dependencies.now ?? Date.now);
+      const stopped = await stopStalledClaudeHost(request, registry, current, dependencies.now ?? Date.now);
       await assertOwnership();
       current = candidateFor(registry, request, Boolean(ownership), park);
-      if (!current || current.key.sessionId !== candidate.key.sessionId || current.path !== candidate.path
-        || current.hostProcessLive) throw new Error("stalled Claude host termination is unconfirmed");
+      if (!current || current.key.sessionId !== candidate.key.sessionId || current.path !== candidate.path) {
+        throw new StructuredRecoverySupersededError();
+      }
+      if (!stopped && current.hostLive && !current.ownerOrphaned) return liveHostResult(current);
+      if (!stopped || current.hostProcessLive) throw new Error("stalled Claude host termination is unconfirmed");
     }
     if (request.reconnectLiveHost && !ownership && client && current.engine === "codex") {
       const entry = registry.structuredRecoveryFacts(current.key, { conversationId: current.conversationId })
