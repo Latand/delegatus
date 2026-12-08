@@ -461,3 +461,101 @@ test("reader is absent for guests and loops that do not admit page reading", asy
     expect(loop.results[0]?.code).toBe("not_permitted");
   }
 });
+
+const getMessageTool = { name: "get_message", summary: "Read one message this request names.", mode: "direct" as const, effect: "read" as const,
+  parameters: { type: "object", required: ["message_id"], additionalProperties: false, properties: { message_id: { type: "string" } } } };
+/** The trigger replies to a message outside the window; one earlier row is in it. */
+function replyTargetRequest(requestId = "reply_targets_a", delivery?: "guest") {
+  const request = x1Request("member");
+  request.request_id = requestId;
+  const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
+  trigger.reply_to = "m_outside_window";
+  request.input.conversation.unshift({ ...trigger, id: "m_in_window", reply_to: "m_older_outside", text: "Earlier row" });
+  request.input.tools = [...request.input.tools!, getMessageTool];
+  if (delivery) request.delivery = delivery;
+  return request;
+}
+const messageCall = (message_id: unknown, extra: Record<string, unknown> = {}) =>
+  ({ tool: "get_message", arguments: JSON.stringify({ message_id, ...extra }), cursor: null });
+async function messageLoopCase(request: ReturnType<typeof replyTargetRequest>, rows: Record<string, unknown> = {}) {
+  const posts: { tool: string; arguments?: { message_id?: string } }[] = [];
+  const server = await startTestRelay((_req, body) => {
+    const call = body as { call_id: string; tool: string; arguments?: { message_id?: string } };
+    posts.push(call);
+    const row = rows[call.arguments?.message_id ?? ""];
+    return { body: { ...x1Results.ok, call_id: call.call_id, tool: call.tool, calls_remaining: 16 - posts.length,
+      ...(row ? { output: JSON.stringify(row) } : { status: "error", output: "not_found" }) } };
+  });
+  const controller = new AbortController();
+  const loop = createToolLoop({ api_base: `${server.origin}/v1`, credential: "x".repeat(43), features: ["relay_reply_targets"] } as unknown as PairedRelay,
+    request, { signal: controller.signal, ack: async () => true, lose: () => controller.abort() });
+  return { loop, posts, close: () => server.close() };
+}
+
+test("get_message sends a window row id, a dangling reply_to and an id an earlier result returned", async () => {
+  const request = replyTargetRequest();
+  const outside = { id: "m_outside_window", author: { key: "u_other", name: "Other", self: false }, sent_at: "2026-10-06T11:00:00Z",
+    text: "The feature being asked about", reply_to: "m_second_hop" };
+  const run = await messageLoopCase(request, { m_in_window: { id: "m_in_window" }, m_outside_window: outside, m_older_outside: { id: "m_older_outside" },
+    m_second_hop: { id: "m_second_hop", reply_to: null } });
+  try {
+    await run.loop.runCalls([messageCall("m_in_window"), messageCall("m_outside_window"), messageCall("m_older_outside")], 1);
+    expect(run.posts.map(post => post.arguments?.message_id)).toEqual(["m_in_window", "m_outside_window", "m_older_outside"]);
+    expect(run.loop.results.find(result => result.arguments?.message_id === "m_outside_window")).toMatchObject({ status: "ok", output: JSON.stringify(outside) });
+    // The second hop was unknown before the first fetch returned it.
+    await run.loop.runCalls([messageCall("m_second_hop")], 2);
+    expect(run.posts.map(post => post.arguments?.message_id)).toContain("m_second_hop");
+    expect(run.loop.results.at(-1)).toMatchObject({ tool: "get_message", status: "ok" });
+  } finally { await run.close(); }
+});
+
+test("get_message refuses another request's, another chat's and malformed ids locally without reaching the service", async () => {
+  const run = await messageLoopCase(replyTargetRequest("reply_targets_b"));
+  try {
+    // m_other_chat_row stands for a row another request (or chat) carried; this request never named it.
+    const refused = [messageCall("m_other_chat_row"), messageCall(""), messageCall(42),
+      messageCall("m_outside_window", { chat_id: "another-chat" })];
+    await run.loop.runCalls(refused, 1);
+    expect(run.posts).toHaveLength(0);
+    expect(run.loop.results).toHaveLength(4);
+    for (const result of run.loop.results) expect(result).toMatchObject({ tool: "get_message", status: "denied", code: "invalid_arguments" });
+    expect(run.loop.records.every(record => record.local)).toBe(true);
+    expect(run.loop.callsLeft()).toBe(16);
+  } finally { await run.close(); }
+});
+
+test("an id returned by a truncated, failed or withheld result does not extend the ledger", async () => {
+  const request = replyTargetRequest("reply_targets_d");
+  const posts: string[] = [];
+  const server = await startTestRelay((_req, body) => {
+    const call = body as { call_id: string; tool: string; arguments: { message_id: string } };
+    posts.push(call.arguments.message_id);
+    const output = JSON.stringify({ id: call.arguments.message_id, reply_to: `m_hidden_${posts.length}` });
+    const variant = [{ truncated: true }, { status: "error" }, { audience: "admin" }][posts.length - 1] ?? {};
+    return { body: { ...x1Results.ok, call_id: call.call_id, tool: call.tool, output, calls_remaining: 16 - posts.length, ...variant } };
+  });
+  const controller = new AbortController();
+  const loop = createToolLoop({ api_base: `${server.origin}/v1`, credential: "x".repeat(43), features: [] } as unknown as PairedRelay,
+    request, { signal: controller.signal, ack: async () => true, lose: () => controller.abort() });
+  try {
+    for (const [round, id] of ["m_in_window", "m_outside_window", "m_older_outside"].entries()) await loop.runCalls([messageCall(id)], round + 1);
+    expect(posts).toEqual(["m_in_window", "m_outside_window", "m_older_outside"]);
+    await loop.runCalls([messageCall("m_hidden_1"), messageCall("m_hidden_2"), messageCall("m_hidden_3")], 4);
+    expect(posts).toHaveLength(3);
+    expect(loop.results.slice(-3).map(result => result.code)).toEqual(["invalid_arguments", "invalid_arguments", "invalid_arguments"]);
+  } finally { await server.close(); }
+});
+
+test("a guest request cannot call get_message, and a request without the tool answers not_permitted", async () => {
+  const untooled = replyTargetRequest("reply_targets_untooled");
+  untooled.input.tools = untooled.input.tools!.filter(tool => tool.name !== "get_message");
+  for (const request of [replyTargetRequest("reply_targets_guest", "guest"), untooled]) {
+    const run = await messageLoopCase(request);
+    try {
+      expect(run.loop.tools.some(tool => tool.name === "get_message")).toBe(false);
+      await run.loop.runCalls([messageCall("m_outside_window")], 1);
+      expect(run.posts).toHaveLength(0);
+      expect(run.loop.results[0]).toMatchObject({ status: "denied", code: "not_permitted" });
+    } finally { await run.close(); }
+  }
+});

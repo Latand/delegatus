@@ -147,7 +147,8 @@ test("owner action state rejects a final handoff after a successful service acti
 async function withAdapter(id: string, handler: Parameters<typeof startTestRelay>[0],
   work: (ctx: { own: ReturnType<typeof binding>; request: ReturnType<typeof ownerRequest>; relay: ReturnType<typeof destinationRelay>;
     abort: AbortController; adapter: Awaited<ReturnType<typeof import("./ownerServiceTools")["openOwnerServiceTools"]>>;
-    op: (args: unknown, wait?: number) => Promise<unknown> }) => Promise<void>, runtime: import("./toolLoop").ToolLoopRuntime = {}, ack = async () => true) {
+    op: (args: unknown, wait?: number) => Promise<unknown> }) => Promise<void>, runtime: import("./toolLoop").ToolLoopRuntime = {}, ack = async () => true,
+  prepare: (request: ReturnType<typeof ownerRequest>) => void = () => {}) {
   const { openOwnerServiceTools, relayServiceToolsOp } = await import("./ownerServiceTools");
   const { externalRelayFile } = await import("./store");
   const { procBackend } = await import("@/lib/proc");
@@ -158,6 +159,7 @@ async function withAdapter(id: string, handler: Parameters<typeof startTestRelay
   });
   const server = await startTestRelay(handler);
   const request = ownerRequest(id); request.input.tool_guidance = "Check the requested target before acting.";
+  prepare(request);
   const relay = { ...destinationRelay([destinationTarget(request.target_id, true)]), api_base: `${server.origin}/v1` };
   const abort = new AbortController();
   updateRelayStore(store => ({ ...store, relays: [relay] }));
@@ -382,5 +384,29 @@ test("terminal call limits preserve the loop's denial even for earlier logical c
     expect(await op({ op: "call", calls: [{ tool: "get_media", arguments: { page: 1 } }, { tool: "get_media", arguments: { page: 2 } }] }))
       .toMatchObject({ results: [{ status: "denied", code: "too_many_calls" }, { status: "denied", code: "too_many_calls" }] });
     expect(posts).toBe(1);
+  });
+});
+
+test("relay_service_tools reads a dangling reply target only through this request's ledger and only while the lease lives", async () => {
+  const fetched: string[] = [];
+  const outside = { id: "m_outside_window", author: { key: "u_other", name: "Other", self: false }, sent_at: "2026-10-06T11:00:00Z",
+    text: "The replied-to message", reply_to: null };
+  await withAdapter("reply-target-ledger", (_req, body) => {
+    const call = body as { tool: string; call_id: string; arguments: { message_id: string } };
+    fetched.push(call.arguments.message_id);
+    return { body: okResult(body, { ...x1Results.ok!, output: JSON.stringify(outside) }) };
+  }, async ({ op, abort }) => {
+    expect(await op(args("get_message", { message_id: "m_outside_window" }))).toMatchObject({ status: "completed",
+      results: [{ tool: "get_message", status: "ok", output: JSON.stringify(outside) }] });
+    expect(await op(args("get_message", { message_id: "m_other_chat_row" }))).toMatchObject({ status: "completed",
+      results: [{ tool: "get_message", status: "denied", code: "invalid_arguments" }] });
+    expect(fetched).toEqual(["m_outside_window"]);
+    abort.abort();
+    expect(await op(args("get_message", { message_id: "m_outside_window", note: "after lease end" }))).toBeNull();
+    expect(fetched).toEqual(["m_outside_window"]);
+  }, {}, async () => true, request => {
+    request.input.conversation.find(message => message.id === request.input.respond_to)!.reply_to = "m_outside_window";
+    request.input.tools = [...request.input.tools!, { name: "get_message", summary: "Read one message this request names.", mode: "direct", effect: "read",
+      parameters: { type: "object", required: ["message_id"], properties: { message_id: { type: "string" } } } }];
   });
 });
