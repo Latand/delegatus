@@ -49,7 +49,7 @@ import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadiness, type EngineReadiness } from "@/lib/accounts/engineConnection";
 import { assertDarwinStructuredRuntime } from "@/lib/proc/darwinIdentity";
-import { spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
+import { MCP_SPAWN_REQUESTER_HEADER, spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
 import { resolveSpawnLineageOffLoop, SpawnParentError } from "@/lib/agent/spawnParent";
 import { LaunchMembershipError } from "@/lib/tasks/launchMembership";
 import {
@@ -573,6 +573,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
+  const requesterHeader = req.headers.get(MCP_SPAWN_REQUESTER_HEADER);
+  // Only the MCP service can attest which durable claim dispatched this launch.
+  const requesterService = clientAttemptId && requesterHeader && /^[a-f0-9]{64}$/.test(requesterHeader)
+    ? internalServiceClaim(req, { readOnly: true }) : null;
+  const mcpRequesterDigest = requesterService?.claim === "valid" && requesterService.service === "mcp" ? requesterHeader : null;
   if (!explicitTitle && !derivedTitle && !existingAttempt) {
     return NextResponse.json({ error: SPAWN_TITLE_REQUIRED_ERROR }, { status: 400 });
   }
@@ -954,6 +959,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       launcher: launcher.value,
       launchProfile,
       clientAttemptId,
+      ...(mcpRequesterDigest ? { mcpRequesterDigest } : {}),
       scheduledCleanerRunId: scheduledCleanerRunProvenance(clientAttemptId, body),
       requestDigest,
       ...(taskIds?.length ? { taskIds } : {}),

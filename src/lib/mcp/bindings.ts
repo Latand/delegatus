@@ -267,7 +267,7 @@ import type { ViewerDeploymentStatus, ViewerDeploymentSummary } from "@/lib/runt
 import { messageOriginRole, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { ledgerDeployment, ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { resolveOriginalSend, resolveSendReceipt, sendSettlementDue, type SendSettlementPorts } from "@/lib/runtime/sendSettlement";
-import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
+import { MCP_SPAWN_REQUESTER_HEADER, spawnAdmissionBodyDigest, spawnContentDigest } from "@/lib/agent/spawnIdentity";
 import {
   SELECTED_TAIL_MAX_BYTES,
   SELECTED_TAIL_MAX_LINES,
@@ -1925,6 +1925,12 @@ function requireMcpDeployerConfirmation(args: McpToolArgs): void {
   if (!role.ok) throw new McpToolRefusal(role.error, { status: 400 });
 }
 
+function spawnRequesterDigest(binding: McpRequestBinding): string {
+  const { caller, owner } = binding;
+  return spawnContentDigest([binding.downstreamKey, binding.claimedAt, owner.pid, owner.startIdentity,
+    caller.kind, caller.conversationId, caller.project]);
+}
+
 async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   if (dependencies) args = await namedLaunchProject(args, dependencies, "cwd");
   const retiredWorkerLimit = text(args.role) === "orchestrator" && objectRecord(args.roleParams) && "maxWorkers" in args.roleParams
@@ -1990,6 +1996,7 @@ async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies,
   const launcher = mcpSpawnLauncher(dependencies);
   const result = await dispatchControl(control)("/api/spawn", spawnDispatchBody(args, clientAttemptId, launcher, deployerLauncher), {
     ...spawnControlHeaders(), ...(autonomous ? { [VIEWER_AUTONOMOUS_SPAWN_HEADER]: "1" } : {}),
+    ...(context?.binding ? { [MCP_SPAWN_REQUESTER_HEADER]: spawnRequesterDigest(context.binding) } : {}),
   });
   const terminalFailure = ["failed", "conflict"].includes(result.state as string);
   // A readable body alone establishes no acceptance. Validate the fields
@@ -9656,12 +9663,12 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: "more than one launch receipt claims this key; the match is ambiguous", ids: {}, ...(legacy ? { ownership: "unknown" as const } : {}) };
   }
   const receipt = receipts[0]!;
-  /* Bound claims identify the requester. The route records that actor as the
-     launcher, even when the request gives the child a different parent.
-     Parent evidence still applies to legacy claims and unstamped receipts.
-     For a deputy, that fallback parent is the seat. */
-  const requester = legacy ? null : receipt.launcher?.conversationId;
-  const callerParent = !requester && binding.caller.conversationId !== null
+  /* The MCP attestation binds the receipt to the original claim, including
+     calls that carry no launcher for completion notices. Older receipts use
+     the launcher or parent evidence available when they were written. */
+  const requesterDigest = receipt.mcpRequesterDigest;
+  const launcher = legacy ? null : receipt.launcher?.conversationId;
+  const callerParent = requesterDigest === undefined && !launcher && binding.caller.conversationId !== null
     ? spawnParentForCaller(binding.caller.conversationId) : null;
   const ownership = legacy
     ? (callerParent !== null && receipt.parentConversationId === callerParent ? "established" : "unknown")
@@ -9676,9 +9683,9 @@ async function recoverSpawn(
   if (binding.caller.kind === "unidentified") {
     return refused("caller authority is unavailable; restore the caller's MCP registration before inspecting this original launch. No redispatch is permitted");
   }
-  const ownerContradicts = requester
-    ? requester !== binding.caller.conversationId
-    : receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent;
+  const ownerContradicts = (requesterDigest !== undefined && requesterDigest !== spawnRequesterDigest(binding))
+    || (launcher ? launcher !== binding.caller.conversationId
+      : requesterDigest === undefined && receipt.parentConversationId !== null && receipt.parentConversationId !== callerParent);
   if (ownerContradicts) {
     return refused("the durable launch owner contradicts the bound request");
   }

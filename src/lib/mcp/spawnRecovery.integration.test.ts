@@ -11,6 +11,7 @@ import { executeSpawnAdmissionValidation } from "@/lib/agent/spawnAdmissionValid
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
+import { MCP_SPAWN_REQUESTER_HEADER } from "@/lib/agent/spawnIdentity";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { executeSpawnRequest, type SpawnCommandDependencies } from "@/lib/agent/spawnCommand";
 import { resolveSpawnLineage } from "@/lib/agent/spawnParent";
@@ -637,9 +638,19 @@ test.each(["hello", "hello\n", "  hello\r\n  "])("original-key spawn recovery re
   }
 });
 
-test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester recovers a completed %s launch", async shape => {
+test.each([
+  ["worker", "ordinary", false],
+  ["worker", "explicit-parent", false],
+  ["worker", "reviewer", false],
+  ["native", "explicit-parent", false],
+  ["native", "reviewer", true],
+  ["root", "explicit-parent", true],
+  ["root", "reviewer", false],
+] as const)("the %s requester recovers a completed %s launch (lost response: %s)", async (authority, shape, loseResponse) => {
   const cwd = fs.mkdtempSync(path.join(sandbox, "requester-replay-"));
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registryPath = path.join(cwd, "registry.json");
+  const storage = { sqliteMode: "sqlite" } as const;
+  let registry = new AgentRegistry(registryPath, undefined, undefined, storage);
   const storePath = path.join(cwd, "receipts.sqlite");
   let store = new SqliteMcpReceiptStore(storePath);
   try {
@@ -647,12 +658,15 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
     const other = registry.ensureConversation("codex", path.join(cwd, "other.jsonl"), null);
     const caller = (conversationId: typeof requester.id): ViewerMcpDomainDependencies => ({
       ...domainDependencies(registry),
-      attentionAuthority: () => ({ kind: "worker", conversationId, role: null }),
+      attentionAuthority: () => authority === "root"
+        ? { kind: "root", conversationId }
+        : { kind: "worker", conversationId, role: null,
+          ...(authority === "native" ? { evidence: "native-session", nativeProof: `proof-${conversationId}` } as const : {}) },
       recoveryPredecessors: () => [],
     });
     const dispatches = { count: 0 };
     const control = routeControl(spawnDependencies(registry, cwd), dispatches);
-    const clientRequestId = `requester-replay-${shape}`;
+    const clientRequestId = `requester-replay-${authority}-${shape}`;
     const args = {
       clientRequestId, engine: "codex", cwd, prompt: "Inspect the export result", title: "Export result review",
       notifyLauncher: false,
@@ -660,8 +674,15 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
         ? { role: "reviewer", reviews: other.id, roleParams: { diffSource: "origin/main...HEAD" } }
         : { parentConversationId: shape === "ordinary" ? requester.id : other.id }),
     };
-    const initial = service(registry, store, control, caller(requester.id));
-    expect(await initial.callTool("spawn_agent", args)).toMatchObject({ ok: true, state: "starting" });
+    const initial = service(registry, store, loseResponse ? {
+      ...control,
+      dispatch: async (...parameters) => {
+        await control.dispatch!(...parameters);
+        throw new McpDispatchUncertainError("launch accepted but its response was lost");
+      },
+    } : control, caller(requester.id));
+    const initialAnswer = await initial.callTool("spawn_agent", args);
+    expect(initialAnswer).toMatchObject(loseResponse ? { ok: true, outcome: "accepted" } : { ok: true, state: "starting" });
     const claimKey = `spawn_agent:${clientRequestId}`;
     const claim = await store.lookup(claimKey);
     expect(claim?.binding?.caller.conversationId).toBe(requester.id);
@@ -669,11 +690,13 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
     const receipt = registry.spawnReceiptForClientAttempt(claim.binding.downstreamKey);
     if (!receipt) throw new Error("missing durable spawn receipt");
     const { launchId, conversationId } = receipt;
-    expect(claim.result).toMatchObject({ ok: true, launchId, conversationId });
+    if (loseResponse) expect(claim).toMatchObject({ stage: "dispatching", result: null });
+    else expect(claim.result).toMatchObject({ ok: true, launchId, conversationId });
     const parentId = shape === "ordinary" ? requester.id : other.id;
     expect(receipt).toMatchObject({
       parentConversationId: parentId,
-      launcher: { conversationId: requester.id, notify: false },
+      mcpRequesterDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      launcher: authority === "worker" ? { conversationId: requester.id, notify: false } : null,
     });
     expect(registry.readOnlySnapshot().lineageEdges[conversationId]).toMatchObject({
       parentConversationId: parentId, reviewsConversationId: shape === "reviewer" ? other.id : null,
@@ -688,6 +711,8 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
 
     store.close();
     store = new SqliteMcpReceiptStore(storePath);
+    registry.close();
+    registry = new AgentRegistry(registryPath, undefined, undefined, storage);
     const owner = service(registry, store, control, caller(requester.id));
     const foreign = service(registry, store, control, caller(other.id));
     for (const recoveryOnly of [true, false]) {
@@ -700,9 +725,12 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
       .toMatchObject({ ok: false, code: "idempotency_conflict" });
 
     const completed = { ok: true, replayed: true, outcome: "settled", state: "completed", launched: true, launchId, conversationId };
-    expect(await owner.callTool("spawn_agent", { ...args, recoveryOnly: true })).toMatchObject(completed);
-    expect(await owner.callTool("spawn_agent", args)).toMatchObject(completed);
-    expect(await store.lookup(claimKey)).toMatchObject({ stage: "settled", binding: claim.binding, recoveryResult: completed });
+    const replayModes = loseResponse ? [false, true] : [true, false];
+    for (const recoveryOnly of replayModes) {
+      expect(await owner.callTool("spawn_agent", { ...args, recoveryOnly })).toMatchObject(completed);
+    }
+    expect(await store.lookup(claimKey)).toMatchObject({ stage: "settled", binding: claim.binding,
+      ...(loseResponse ? { result: completed } : { recoveryResult: completed }) });
     expect(dispatches.count).toBe(1);
     expect(Object.keys(registry.readOnlySnapshot().receipts)).toEqual([launchId]);
   } finally {
@@ -711,7 +739,7 @@ test.each(["ordinary", "explicit-parent", "reviewer"] as const)("the requester r
   }
 });
 
-test.each(["owner", "cwd", "prompt", "authority"])("spawn recovery identifies a genuine %s mismatch", async field => {
+test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "authority"])("spawn recovery refuses contradictory %s evidence", async field => {
   const cwd = fs.mkdtempSync(path.join(sandbox, "mismatch-recovery-"));
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   try {
@@ -720,18 +748,25 @@ test.each(["owner", "cwd", "prompt", "authority"])("spawn recovery identifies a 
     const tools = viewerMcpRecoverableTools(domain);
     const input = await tools.spawn_agent!.bindForRecovery!(args);
     const parent = registry.ensureConversation("codex", path.join(cwd, "parent.jsonl"), null);
+    const requesterHeader = { [MCP_SPAWN_REQUESTER_HEADER]: "a".repeat(64) };
     const response = await executeSpawnRequest(routeRequest("/api/spawn", {
       ...args, clientAttemptId: input.downstreamKey,
       ...(field === "owner" ? { parentConversationId: parent.id, launcherConversationId: "conversation_original" } : {}),
-    }, internalServiceHeaders("mcp")), spawnDependencies(registry, cwd));
+      ...(field === "historical parent" ? { parentConversationId: parent.id } : {}),
+    }, field === "historical parent" ? requesterHeader : {
+      ...internalServiceHeaders("mcp"), ...(field === "requester proof" ? requesterHeader : {}),
+    }), spawnDependencies(registry, cwd));
     expect(response.status).toBe(202);
+    const receipt = registry.spawnReceiptForClientAttempt(input.downstreamKey);
+    expect(receipt?.mcpRequesterDigest).toBe(field === "requester proof" ? requesterHeader[MCP_SPAWN_REQUESTER_HEADER] : undefined);
     const binding: McpRequestBinding = { ...input, version: 1, toolName: "spawn_agent", clientRequestId: args.clientRequestId,
       owner: { pid: process.pid, startIdentity: null }, claimedAt: new Date().toISOString() };
     if (field === "owner") binding.caller = { kind: "worker", conversationId: parent.id, project: null };
     if (field === "authority") binding.caller = { kind: "unidentified", conversationId: null, project: null };
     if (field === "cwd") binding.target.identity = path.join(cwd, "other");
     const recovered = await tools.spawn_agent!.recover(binding, { legacy: false, args: field === "prompt" ? { ...args, prompt: "different" } : args });
-    expect(recovered).toMatchObject({ outcome: "unknown", ids: {}, reason: expect.stringContaining(field), facts: { nextAction: "correct-request" } });
+    const reason = field === "requester proof" || field === "historical parent" ? "owner" : field;
+    expect(recovered).toMatchObject({ outcome: "unknown", ids: {}, reason: expect.stringContaining(reason), facts: { nextAction: "correct-request" } });
   } finally {
     registry.close();
   }
