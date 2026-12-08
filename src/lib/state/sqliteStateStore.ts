@@ -6,6 +6,7 @@ import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskList
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
 import { blockingWaitRole, type StateLockHolder } from "@/lib/blockingWaits";
@@ -28,7 +29,7 @@ import { rememberRecordBytes } from "./registryRecords";
 import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
-import { installPipelineControllerSchedule, pipelineControllerScheduleIndexes, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
+import { installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
 import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
@@ -673,6 +674,7 @@ const stateSchema = [
     FOREIGN KEY(collection) REFERENCES state_collections(collection) ON DELETE CASCADE
   )`,
   ...legatusTimerSchema,
+  ...rolePanelSchema,
   `CREATE INDEX IF NOT EXISTS role_memory_merge_target ON state_rows(json_extract(value_json,'$.mergedInto'), row_key)
     WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
       AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL`,
@@ -710,6 +712,10 @@ const stateSchema = [
   `CREATE TABLE IF NOT EXISTS pipeline_control_ownership (
     control_key TEXT PRIMARY KEY,
     binding_json TEXT NOT NULL CHECK(json_valid(binding_json))
+  )`,
+  `CREATE TABLE IF NOT EXISTS task_append_receipts (
+    claim_generation TEXT PRIMARY KEY,
+    answer_json TEXT NOT NULL CHECK(json_valid(answer_json))
   )`,
   `CREATE TABLE IF NOT EXISTS pipeline_request_receipts (
     collection TEXT NOT NULL,
@@ -972,6 +978,7 @@ function openRawDatabase(filename: string): Database {
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
+          && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
@@ -1002,6 +1009,7 @@ function openRawDatabase(filename: string): Database {
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
+        backfillRolePanel(db, names);
         installTaskTimes(db);
         if (!names.has("role_memory_snapshot_wording")) backfillRuleSnapshotHashes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
@@ -1061,7 +1069,16 @@ function isBusyError(error: unknown): boolean {
   return /database is (?:locked|busy)|SQLITE_BUSY/i.test(message);
 }
 
-function withImmediateTransaction<T>(db: Database, busyMessage: string, operation: () => T, collection?: string): T {
+/** Runs with the state writer admitted. Commit synchronously or throw to roll back. */
+export type StateCommitFence = (commit: () => void, databaseFilename: string) => void;
+
+function withImmediateTransaction<T>(
+  db: Database,
+  busyMessage: string,
+  operation: () => T,
+  collection?: string,
+  withCommit?: StateCommitFence,
+): T {
   assertOperationLease();
   stateLockAttempt(`state.transaction.${collection ?? "import"}`, () => db.exec("BEGIN IMMEDIATE"), collection);
   noteWriterAdmitted();
@@ -1079,8 +1096,12 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
     }
     const after = db.query<{ changes: number }, []>("SELECT total_changes() AS changes").get()!.changes;
     injectWriteFault("commit", collection);
-    assertOperationLease();
-    db.exec("COMMIT");
+    const commit = () => {
+      assertOperationLease();
+      db.exec("COMMIT");
+    };
+    if (withCommit) withCommit(commit, db.filename);
+    else commit();
     if (after > before) noteStateCommit();
     return result;
   } catch (error) {
@@ -1090,13 +1111,19 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
     throw classifyStateError(error, "state transaction");
   } finally {
     const heldMs = performance.now() - holdStart;
-    if (heldMs >= 50) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
+    if (heldMs >= 1000) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
   }
 }
 
-export async function stateTransactionAsync<T>(filename: string, collection: string, operation: (db: Database) => T, afterCommit?: (result: T) => void): Promise<T> {
+export async function stateTransactionAsync<T>(
+  filename: string,
+  collection: string,
+  operation: (db: Database) => T,
+  afterCommit?: (result: T) => void,
+  withCommit?: StateCommitFence,
+): Promise<T> {
   return waitForStateLock(`state.transaction.${collection}`, () => withStateWriter(filename, (db) => {
-    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection);
+    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection, withCommit);
     // Apply the committed baseline before yielding to queued edits. Keep
     // bookkeeping failures from replaying a transaction that already committed.
     try { afterCommit?.(result); }
@@ -2539,8 +2566,12 @@ export class SqliteStateCollection<T> {
     return rows;
   }
 
-  pipelineTickWork(now: number, excluded: readonly string[], limit = 4): PipelineTickWork[] {
-    return selectPipelineTickWork(sharedStateReadonlyDatabase(this.filename), now, excluded, limit);
+  pipelineTickWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []): PipelineTickWork[] {
+    return selectPipelineTickWork(sharedStateReadonlyDatabase(this.filename), now, excluded, limit, preferred);
+  }
+
+  pipelineHandoffWaits(prefix: string, excluded: readonly string[], limit: number) {
+    return selectPipelineHandoffWaits(sharedStateReadonlyDatabase(this.filename), prefix, excluded, limit);
   }
 
   dueExcludedProvisioning(now: number, excluded: readonly string[]): PipelineTickWork | null {
@@ -3335,6 +3366,7 @@ export class SqliteStateCollection<T> {
         : db.query<{ value_json: string }, [string, string, string]>(`SELECT value_json FROM state_rows
             WHERE collection = ? AND collection IN ('pipelines', 'pipelines_archive') AND json_valid(value_json) AND json_extract(value_json, '$.delivery.target.repository') = ?
             AND json_extract(value_json, '$.delivery.target.branch') = ?
+            AND json_extract(value_json, '$.delivery.disposition') = 'owner'
             ${query.active ? "AND json_extract(value_json, '$.delivery.active') = 1 AND json_extract(value_json, '$.delivery.disposition') = 'owner'" : ""}
             ORDER BY json_extract(value_json, '$.delivery.epoch') DESC LIMIT 1`).get(collection, query.repository, query.branch);
       if (!row) return [];
@@ -3349,6 +3381,24 @@ export class SqliteStateCollection<T> {
 
   pipelineLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): T | null {
     return this.lookupPipeline(this.readDb, query);
+  }
+
+  hasLaterArchivedDeliveryOwner(repository: string, branch: string, epoch: number, matches: (row: T) => boolean): boolean {
+    if (this.options.collection !== "pipelines") throw new Error("delivery history requires the pipeline collection");
+    const db = this.readDb;
+    const rows = db.query<{ value_json: string }, [string, string, number]>(`
+      SELECT value_json FROM state_rows INDEXED BY pipeline_delivery_history
+      WHERE collection = 'pipelines_archive' AND collection IN ('pipelines', 'pipelines_archive') AND json_valid(value_json)
+        AND json_extract(value_json, '$.delivery.target.repository') = ?
+        AND json_extract(value_json, '$.delivery.target.branch') = ?
+        AND json_extract(value_json, '$.delivery.epoch') > ?
+        AND json_extract(value_json, '$.delivery.disposition') = 'owner'
+    `).all(repository, branch, epoch);
+    return rows.some(row => {
+      const decoded = this.decodeRow(row.value_json, db);
+      if (!decoded) throw new Error("invalid indexed pipeline owner");
+      return matches(decoded);
+    });
   }
 
   unclaimedPipelinePublications(): T[] {
@@ -3732,7 +3782,7 @@ export class SqliteStateCollection<T> {
   }
 
   async mutate<R>(
-    operation: (records: T[], persist: (records?: readonly T[]) => Promise<void>) => Promise<R> | R,
+    operation: (records: T[], persist: (records?: readonly T[], withCommit?: StateCommitFence) => Promise<void>) => Promise<R> | R,
     beforePersist?: (context: StateMutationContext<T>) => void,
     controllerOnly = false,
     lockWaitMs?: number,
@@ -3746,9 +3796,9 @@ export class SqliteStateCollection<T> {
       const source = keys ? keys.flatMap(key => { const row = this.get(key); return row ? [row] : []; })
         : controllerOnly ? this.loadControllerReadonly() : this.loadReadonly();
       const session = this.track(source);
-      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records) => {
+      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records, withCommit) => {
         await stateTransactionAsync(this.filename, this.options.collection,
-          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply());
+          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply(), withCommit);
       }));
     } finally {
       await this.releaseLease(lease);

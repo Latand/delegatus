@@ -777,29 +777,39 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
   /* A text equal to the one in force is not an earlier text: returning to it would change nothing. */
   const earlier = (row.versions ?? []).flatMap(id => {
     const prior = byId.get(id);
-    return prior && !(prior.rule === row.rule && prior.why === row.why)
-      ? [{ id: prior.id, rule: prior.rule, why: prior.why, hints: prior.hints, createdAt: prior.createdAt,
-        ...(prior.source.origin === "decision" && !prior.wordingRevision && prior.revisedBy?.by !== "agent" ? { decisionAuthor: prior.source.author } : {}),
-        ...((prior.source.origin === "decision" ? prior.wordingRevision ?? prior.revisedBy : prior.revisedBy)
-          ? { revisedBy: revisionView(prior.source.origin === "decision" ? prior.wordingRevision ?? prior.revisedBy! : prior.revisedBy!) } : {}) }] : [];
+    return prior && !(prior.rule === row.rule && prior.why === row.why) ? [ruleVersionView(prior)] : [];
   });
   return {
-    id: row.id, rule: row.rule, why: row.why, state: row.state, hints: row.hints, tasks,
+    ...ruleViewDetails(row, now), tasks,
     ...(operatorAccepted(withDecisionAncestry(row, id => byId.get(id))) ? { operatorAccepted: true } : {}),
+    awaitingCuration: !!awaitingCuration,
+    ...(row.mergedFrom ? { mergedFrom: row.mergedFrom } : {}),
+    ...(earlier.length ? { versions: earlier } : {}),
+  };
+}
+
+export function ruleVersionView(row: RoleMemoryRule): NonNullable<RuleView["versions"]>[number] {
+  const revisedBy = row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy : row.revisedBy;
+  return {
+    id: row.id, rule: row.rule, why: row.why, hints: row.hints, createdAt: row.createdAt,
+    ...(row.source.origin === "decision" && !row.wordingRevision && row.revisedBy?.by !== "agent" ? { decisionAuthor: row.source.author } : {}),
+    ...(revisedBy ? { revisedBy: revisionView(revisedBy) } : {}),
+  };
+}
+
+/** Details shared by the history view and the bounded panel. */
+export function ruleViewDetails(row: RoleMemoryRule, now: number): RuleView {
+  return {
+    ...ruleVersionView(row), state: row.state,
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
     roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === undefined || row.source.origin === "stage" ? row.source.stageId : row.source.origin,
-    ...(row.source.origin === "decision" && !row.wordingRevision && row.revisedBy?.by !== "agent" ? { decisionAuthor: row.source.author } : {}),
     ...(row.source.origin === "import" ? { importSource: { candidate: row.source.candidate, occurrences: row.source.occurrences, engine: row.source.engine, sha256: row.source.sha256, importId: row.source.importId } } : {}),
-    fresh: now - Date.parse(row.createdAt) < DAY_MS, createdAt: row.createdAt, changedAt: row.changedAt,
-    ...((row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy : row.revisedBy)
-      ? { revisedBy: revisionView(row.source.origin === "decision" ? row.wordingRevision ?? row.revisedBy! : row.revisedBy!) } : {}),
+    fresh: now - Date.parse(row.createdAt) < DAY_MS, changedAt: row.changedAt,
     ...(row.curatedAt ? { curatedAt: row.curatedAt } : {}),
-    awaitingCuration: !!awaitingCuration,
     ...(row.keptByOperatorAt ? { keptByOperatorAt: row.keptByOperatorAt } : {}),
     ...(row.note ? { note: row.note } : {}), ...(row.where ? { where: row.where } : {}), ...(row.against ? { against: row.against } : {}),
-    ...(row.mergedFrom ? { mergedFrom: row.mergedFrom } : {}), ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
-    ...(earlier.length ? { versions: earlier } : {}),
+    ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
   };
 }
 

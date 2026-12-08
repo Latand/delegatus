@@ -63,7 +63,7 @@ const remoteBinding = bindingFields.extend({
 // Every apply writes the complete merged shape in the same transaction.
 const mergedBinding = bindingFields.extend({
   ...transportMetadata, storage: z.union([localStorage, remoteStorage]), localHead: ref.nullable().optional(),
-  base: ref, baseDatabase: database, pendingIds: ids, acknowledgements, lastSync: outcome,
+  base: ref, pendingIds: ids, acknowledgements, lastSync: outcome,
   lastMerge: z.string().min(1), autoApply: z.boolean(), converged: z.boolean(), pendingPush: z.boolean(),
   conflictCount: count, sharedRuleCount: count, deferredCount: count, keptBoth: keyedMap(ruleId, id),
   creator: z.undefined().optional(), plan: z.undefined().optional(),

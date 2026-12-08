@@ -6,6 +6,7 @@ import { claimTestTempRoot } from "../src/lib/tempDirs";
 export const homeKeys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "LLV_CLAUDE_HOME", "LLV_CODEX_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "OPENCLAW_STATE_DIR", "CLAUDE_CODE_TMPDIR"] as const;
 export const accountAliasKeys = ["DELEGATUS_CLAUDE_HOME", "DELEGATUS_CODEX_HOME"] as const;
 export function isolateHomes(root: string, env: NodeJS.ProcessEnv): void {
+  delete env.OPENCODE_DB;
   for (const key of homeKeys) {
     env[key] = path.join(root, key.toLowerCase());
     fs.mkdirSync(env[key]!, { recursive: true, mode: 0o700 });

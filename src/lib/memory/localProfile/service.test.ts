@@ -16,8 +16,9 @@ import { leaveSeatLessons, roleMemoryCollection } from "../roleStore";
 import * as source from "../roleViewSource";
 import { parseManifest, parseProfileTree, writeRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
-import { acknowledgeRule, createProfile, exportProfile, listedRules, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
+import { acknowledgeRule, createProfile, exportProfile, getBinding, listedRules, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
 import { blobId, ProfileRepository } from "./repository";
+import { applyProfileMerge } from "./sync";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trimEnd();
 test("round trips the four active levels through a private bare repo and a file containing history", () => inProfileInstall(async root => {
@@ -266,14 +267,22 @@ test("reopening the profile after the creator exits can finish the first commit"
   expect(await recordChanges()).toMatchObject({ state: "local", profile: { profileId: panel.profile!.profileId, commitCount: 1 } });
 }), 30_000);
 
-test.each(["history", "export", "record"])("%s reconciles a restored state database and preserves the later Git history", action => inProfileInstall(async root => {
+test.each([
+  ["history with a legacy backup", "history", true, false],
+  ["export", "export", false, false],
+  ["record", "record", false, false],
+  ["history after idle apply", "history", false, true],
+  ["export after idle apply", "export", false, true],
+  ["history after idle apply with a legacy backup", "history", true, true],
+  ["export after idle apply with a legacy backup", "export", true, true],
+] as const)("%s reconciles a restored state database and preserves the later Git history", (_case, action, legacy, idleApply) => inProfileInstall(async root => {
   const rule = example(1, "machine");
   seed([rule]);
   const first = (await createProfile("Tiles", "en", [])).profile!;
   const stateDirectory = process.env.LLV_STATE_DIR!;
   const database = stateDatabases(stateDirectory).find(db => db.name === "state.sqlite")!;
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
-  if (action === "history") {
+  if (legacy) {
     // Backups written before the profile recorded its database identity.
     const db = new Database(database.filename);
     try {
@@ -293,13 +302,22 @@ test.each(["history", "export", "record"])("%s reconciles a restored state datab
   expect((await profilePanel()).profile?.base).toBe(first.base);
   const bare = new ProfileRepository(first.profileId).directory;
   expect(git(bare, "rev-parse", "main")).toBe(second.base!);
+  if (idleApply) {
+    const { id, scope, rule: wording, why } = rule;
+    const snapshot = { ref: first.base!, rules: new Map([[id, { id, scope, rule: wording, why }]]) };
+    const applied = await applyProfileMerge({ base: snapshot, remote: snapshot });
+    expect(applied.tree).toEqual(snapshot.rules);
+    expect(applied.record).toMatchObject({ scopes: [], automatic: [], conflicts: [] });
+    expect(git(bare, "rev-parse", "main")).toBe(second.base!);
+  }
   if (action === "record") expect((await recordChanges()).profile?.commitCount).toBe(3);
   const download = action === "export" ? await (await exportProfile()).arrayBuffer() : null;
   const history = await profileHistory(null);
   const restored = history.commits[0].commit;
   expect(history.commits.map(entry => entry.commit)).toEqual([restored, second.base!, first.base!]);
   expect(history.commits[0]).toMatchObject({ added: 0, changed: 1, removed: 0 });
-  expect((await recordChanges()).profile).toMatchObject({ base: restored, commitCount: 3, dirty: false });
+  expect((await recordChanges()).profile).toMatchObject({ base: idleApply ? first.base : restored, commitCount: 3, dirty: false });
+  expect((await getBinding()).localHead).toBe(restored);
   fs.writeFileSync(path.join(root, "saved.bundle"), Buffer.from(download ?? await (await exportProfile()).arrayBuffer()));
   git(root, "clone", "--bare", "saved.bundle", "saved.git");
   const copy = path.join(root, "saved.git");

@@ -241,7 +241,7 @@ test("a hidden group is in no column and in the desktop's hidden list", () => {
   expect(model.hiddenGroups.map((card) => card.task?.id)).toEqual(["hidden"]);
 });
 
-test("a card shows the pipeline that needs the operator, else the newest unfinished one, and counts the others", () => {
+test("a card shows the parked pipeline, else the newest unfinished one, and counts the others", () => {
   const stageFile = working(1);
   const files = [stageFile, file(2)];
   const pipelines = [
@@ -251,10 +251,13 @@ test("a card shows the pipeline that needs the operator, else the newest unfinis
     lane("parked", "needs_decision", ["t"]),
   ];
   const model = desktop([task("t", "assigned", [files[1]!.path])], files, { pipelines });
-  const card = buildPhoneKanban({ model, attention: [attentionKey.pipeline("parked")], now: NOW }).columns.assigned.pinned[0]!;
+  const column = buildPhoneKanban({ model, attention: [attentionKey.pipeline("parked")], now: NOW }).columns.assigned;
+  /* The parked lane is its seat's: the card shows it, unpinned, without a need. */
+  expect(column.pinned).toEqual([]);
+  const card = column.cards[0]!;
   expect(card.shown?.pipeline.id).toBe("parked");
-  expect(card.need).toMatchObject({ kind: "pipeline" });
-  expect(card.edge).toBe("warning");
+  expect(card.need).toBeNull();
+  expect(card.edge).toBeNull();
   expect(card.others).toEqual({ needs: 0, running: 1, paused: 1 });
   expect(card.finished).toBe(false);
 
@@ -307,17 +310,17 @@ test("an empty column points at the nearest column with work, the earlier one on
   expect(KANBAN_STATUSES.every((status) => columnEmpty(empty.columns[status]))).toBe(true);
 });
 
-test("a lane the operator set aside asks nothing here, as in the ⚠ queue, and a closing lane no task owns leaves on the tap", () => {
+test("a parked lane asks nothing here, set aside or not, and a closing lane no task owns leaves on the tap", () => {
   const stage = working(1);
   const looseStage = working(2);
   const hidden = { ...lane("hidden", "needs_decision", ["t"]), dismissedAt: new Date((NOW + 60) * 1000).toISOString() } as Pipeline;
   const loose = lane("loose", "needs_decision", [], { agentPath: looseStage.path, stageState: "needs_decision" });
   const pipelines = [hidden, lane("running", "running", ["t"], { agentPath: stage.path }), loose];
   const model = desktop([task("t", "assigned")], [stage, looseStage], { pipelines });
-  /* The desktop reads the same dismissal (docs/design/needs-attention.md §2):
-     the hidden lane asks nothing there either, and the card says it was cleared. */
+  /* «Needs you» holds forms only (operator, 2026-12-04): a parked lane is its
+     seat's, so the desktop card neither asks nor keeps a cleared line for it. */
   expect(model.columns.assigned.cards[0]!.needsYou).toBe(false);
-  expect(model.columns.assigned.cards[0]!.cleared.map((entry) => entry.need.key)).toEqual(["pipeline:hidden"]);
+  expect(model.columns.assigned.cards[0]!.cleared).toEqual([]);
 
   const phone = buildPhoneKanban({ model, attention: [attentionKey.pipeline("loose")], now: NOW });
   const card = phone.columns.assigned.cards[0]!;
@@ -325,9 +328,13 @@ test("a lane the operator set aside asks nothing here, as in the ⚠ queue, and 
   expect(phone.columns.assigned.needsYou).toBe(0);
   expect(card.need).toBeNull();
   expect(card.edge).toBeNull();
-  expect(keys(phone.columns.inbox.pinned)).toEqual(["pipeline:loose"]);
+  /* The loose lane stays on the board, unpinned and without a need. */
+  expect(phone.columns.inbox.pinned).toEqual([]);
+  expect(phone.columns.inbox.needsYou).toBe(0);
+  expect(keys(phone.columns.inbox.unlinked)).toEqual(["pipeline:loose"]);
+  expect(phone.columns.inbox.unlinked[0]!.need).toBeNull();
 
-  /* Closing: the loose lane is gone from Inbox and from its ⚠ at once. */
+  /* Closing: the loose lane is gone from Inbox at once. */
   const closing = buildPhoneKanban({ model, attention: [], closing: ["loose"], now: NOW });
   expect(closing.columns.inbox.pinned).toEqual([]);
   expect(closing.columns.inbox.unlinked).toEqual([]);
@@ -374,7 +381,8 @@ test("a phone card carries the reasons its Dismiss clears, and a cleared card sa
   const byId = new Map([...phone.columns.assigned.pinned, ...phone.columns.assigned.cards].map((item) => [item.card.task!.id, item] as const));
 
   const ask = byId.get("t-ask")!;
-  expect(ask.reasons.map((need) => need.key).sort()).toEqual(["pipeline:parked", "tool-1"]);
+  /* The parked lane is no reason: its stop goes to its project's seat. */
+  expect(ask.reasons.map((need) => need.key).sort()).toEqual(["tool-1"]);
   /* The one the queue ranks first names the badge. */
   expect(ask.need).toMatchObject({ kind: "conversation", reason: { key: "tool-1" } });
   expect(ask.cleared).toBeNull();
@@ -386,11 +394,12 @@ test("a phone card carries the reasons its Dismiss clears, and a cleared card sa
   expect(phone.columns.assigned.needsYou).toBe(1);
 });
 
-test("a closing lane is not among the reasons a card's Dismiss would clear", () => {
+test("a parked lane, closing or not, is not among the reasons a card's Dismiss would clear", () => {
   const parked = lane("parked", "needs_decision", ["t"]);
   const model = desktop([task("t", "assigned")], [], { pipelines: [parked] });
   const open = buildPhoneKanban({ model, now: NOW });
-  expect(open.columns.assigned.pinned[0]!.reasons.map((need) => need.key)).toEqual(["pipeline:parked"]);
+  expect(open.columns.assigned.pinned).toEqual([]);
+  expect(open.columns.assigned.cards[0]!.reasons).toEqual([]);
   const closing = buildPhoneKanban({ model, closing: ["parked"], now: NOW });
   expect(closing.columns.assigned.pinned).toEqual([]);
   expect(closing.columns.assigned.cards[0]!.reasons).toEqual([]);

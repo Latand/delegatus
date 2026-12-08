@@ -12,7 +12,7 @@ import { setSharedMemoryEnabled } from "./settings";
 import { offerForHook as prepareForHook } from "./controller";
 import { memoryHookSource } from "./hook";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
-import { writeAsksYouSettings } from "@/lib/asks/settings";
+import { setMemorySpendCapForTests } from "./spendCap.fixture";
 import { encodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText.server";
 import { localRepositoryProjectId, directoryProjectId } from "@/lib/projects/identity";
 import { OPERATOR_ASKS_COLLECTION, readOperatorAsks } from "@/lib/asks/store";
@@ -58,7 +58,7 @@ for (const engine of ["claude", "codex"] as const) for (const { state, change } 
     return { path: file, engine: "claude" as const, sourceKind: "claude_memory" as const, project };
   });
   await memoryIndex().refresh(sources);
-  chooseSource(state); writeAsksYouSettings({ capUsd: 1 });
+  chooseSource(state); setMemorySpendCapForTests(1);
   const index = memoryIndex();
   const query = index.injectionCandidates.bind(index);
   const candidates = spyOn(index, "injectionCandidates").mockImplementation(async (...args) => {
@@ -294,7 +294,7 @@ test("real controller joins queued operator authorship, calls grounded Jev once,
   expect(memoryIndex().turnOffers(receipt.conversationId)).toMatchObject([{ requestId: "operator", score: .8 }]);
   expect(readOperatorAsks().spend.usd).toBeCloseTo(.0001, 8);
   expect(await offerForHook(request, { ...input, delegatus_delivery_id: "operator" })).toBe(""); expect(calls).toBe(1);
-  writeAsksYouSettings({ capUsd: 0 });
+  setMemorySpendCapForTests(0);
   ledger.recordQueued(session, { id: "capped", text: prompt + " again", origin: { kind: "operator" } }, "queued-next-turn");
   expect(await offerForHook(request, { ...input, prompt: prompt + " again", delegatus_delivery_id: "capped" })).toBe(""); expect(calls).toBe(1);
 });
@@ -572,12 +572,12 @@ for (const oldKey of ["directory", "local repository", "path", "alias", "unlinke
     const fresh = path.join(root, "fresh.md");
     fs.writeFileSync(fresh, "---\nname: Widget integrity\ndescription: Widget checksum protects immutable release manifests.\ntype: project\n---\nWidget integrity validates sealed package manifests before promotion.\n");
     await memoryIndex().refresh([{ path: fresh, engine: "claude", sourceKind: "claude_memory", project }]);
-    writeAsksYouSettings({ capUsd: 0 });
+    setMemorySpendCapForTests(0);
     ledger.recordQueued(session, { id: "fixture-capped", text: prompt, origin: { kind: "operator" } }, "queued-next-turn");
     expect(await offerForHook(request, { ...input, prompt, delegatus_delivery_id: "fixture-capped" })).toBe("");
     expect(memoryIndex().lastTurn(project)).toBe("capped"); expect(decisionCalls).toBe(1);
     expect(readOperatorAsks().spend.capped).toBe(1);
-    writeAsksYouSettings({ capUsd: 1 }); failDecision = true;
+    setMemorySpendCapForTests(1); failDecision = true;
     ledger.recordQueued(session, { id: "fixture-failed", text: prompt, origin: { kind: "operator" } }, "queued-next-turn");
     expect(await offerForHook(request, { ...input, prompt, delegatus_delivery_id: "fixture-failed" })).toBe("");
     expect(memoryIndex().lastTurn(project)).toBe("failed"); expect(decisionCalls).toBe(2);

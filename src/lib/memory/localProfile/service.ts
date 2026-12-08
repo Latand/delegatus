@@ -45,6 +45,8 @@ export interface Binding extends Partial<Omit<MergeState, "pendingPush">> {
   generation: string;
   base: string | null;
   parent: string | null;
+  // Identity recorded with localHead. Shared-base updates preserve it so an
+  // unsettled local ref can still recognize that SQLite was restored.
   baseDatabase?: string | null;
   commitCount: number;
   creator?: { pid: number; expiresAt: number };

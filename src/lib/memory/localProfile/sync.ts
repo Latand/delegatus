@@ -182,7 +182,7 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
     incoming: binding.incoming === input.remote.ref ? null : binding.incoming,
     generation: id, lastMerge: id, conflictCount: plan.conflicts.length, sharedRuleCount: plan.tree.size,
     pendingPush, converged: binding.converged || (!pendingPush && !plan.deferredImports.length && !plan.conflicts.length),
-    deferredCount: plan.deferredRows.length, baseDatabase: database, projection: delta.projection, pendingIds: [],
+    deferredCount: plan.deferredRows.length, projection: delta.projection, pendingIds: [],
     acknowledgements: delta.reviewed, heldBack, autoApply: binding.autoApply || needsReview,
     lastSync: { at, outcome: plan.conflicts.length ? "conflicts" : "synced" } };
   await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, [...changedConflicts, ...changedDeferred], removedDeferred, delta);

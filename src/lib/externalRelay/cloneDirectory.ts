@@ -212,22 +212,6 @@ export class CloneDirectory {
       ...(preferred ? { preferred: { ...preferred } } : {}),
       ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
   }
-  confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
-    const covered = this.coveredTarget(chatId, false, preferred);
-    if (covered) return cloneSenderIdentity({ relay: covered.relay, targetId: covered.target.target_id });
-    if (!chatId.startsWith("-")) return null;
-    // A cold group lookup can bind an approval to the only configured sender.
-    // The live route must still prove that sender covers the chat before dispatch.
-    let sender: string | null = null;
-    for (const relay of this.relays()) {
-      for (const target of relay.targets) {
-        if (!target.enabled) continue;
-        if (sender) return null;
-        sender = cloneSenderIdentity({ relay, targetId: target.id });
-      }
-    }
-    return sender;
-  }
   async route(chatId: string, options: CloneRouteOptions = {}): Promise<CloneRoute | null> {
     // A cold lookup has one five-second budget across pairings, not per pairing.
     const live = await this.refreshAuthority();

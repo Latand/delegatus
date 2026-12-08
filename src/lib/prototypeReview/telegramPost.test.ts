@@ -356,7 +356,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
       preferred: { relayId: relay.id, targetId: "first" } });
     const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
       supportsPublicationKind: route => clones.supportsPublicationKind(route),
-      valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      valid: (route, chat) => clones.valid(route, chat), invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     let posted = await postPrototypeReviewToTelegram(round);
     const sent = mode === "complete" || rollback || bodyLimit;
@@ -458,7 +458,7 @@ test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)
     const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => cloneMethodsNow, origin: server.origin });
     const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
       supportsPublicationKind: route => clones.supportsPublicationKind(route),
-      valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      valid: (route, chat) => clones.valid(route, chat), invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) });
     const result = await postPrototypeReviewToTelegram(round);
     if (mode === "impossible limit") {
@@ -499,7 +499,7 @@ test("clone carousel batches preserve variant frame order across ten image bound
     updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
     const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => now, origin: server.origin });
     await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
-      valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat),
+      valid: (route, chat) => clones.valid(route, chat),
       invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     expect((await postPrototypeReviewToTelegram(round))?.state).toBe("sent");

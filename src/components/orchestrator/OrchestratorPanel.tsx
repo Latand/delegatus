@@ -36,11 +36,14 @@ import { ProcessStatusControls } from "../TaskHeader";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, useOrchestratorDraftReveal, usePendingSeatConfirm } from "./draftPrefill";
 import { FailureTime } from "./FailureTime";
 import { IncumbentHeader } from "./IncumbentHeader";
+import { SeatRecoveryAlarm } from "./SeatRecoveryAlarm";
+import { takeSeatReplaceRequest, useSeatReplaceRequest } from "./seatReplaceRequest";
 import { MandateDiff } from "./MandateDiff";
 import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
 import { DeputyTwin, liveSeatDeputy, SeatDeputyChip } from "./SeatDeputyChip";
 import { OrchestratorConversation } from "./OrchestratorConversation";
 import { PreviousSeatsControl } from "./PreviousSeats";
+import { SeatSettings } from "./SeatSettings";
 import { RunsOnRow } from "./RunsOnRow";
 import {
   deriveOrchestratorPanelState,
@@ -54,6 +57,7 @@ import {
   SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
+  seatIncidentShows,
   seatFailureCopy,
   seatRequestSettled,
   vacatedSeatReplacement,
@@ -182,14 +186,18 @@ const flowStorage = (flow: string, project: string): LaunchDraftStorage => ({
  */
 /** What the Legatus screen hands its seat (docs/design/legatus/build-plan.md, slice 4). */
 export interface LegatusSeatSlots {
-  /** Under the header: the state and next wake, the load gauge, the autonomy disclosure. */
+  /** Under the header: the incident when one is open, the next wake, the load gauge, the autonomy disclosure. */
   belowHeader: ReactNode;
   /** The column beside the chat: every project's forms, the reports, «Answered for you». */
   column: (tab: DecisionTab, onTab: (tab: DecisionTab) => void, focus: { reviewId?: string; nonce: number } | null) => ReactNode;
   /** The forms waiting across projects: the header button's own number. */
   count: number;
-  /** The machine's workers, in the header's facts row beside the engine and the tick. */
-  workersFact?: ReactNode;
+  /** The header's second row, the phone card's own: the tick's schedule, the
+      engine, the machine's workers. The seat's controls stand behind the
+      header's settings button. */
+  facts: ReactNode;
+  /** An incident is open: the header's word and dot say so. */
+  incident?: boolean;
 }
 
 export function OrchestratorPanel({
@@ -449,7 +457,8 @@ export function OrchestratorPanel({
   const rotating = rotatingLive || rotatingVacant;
   /* The seat's state as one word and one tone: the head's word, the side
      rail's dot and the header toggle's dot all read this. */
-  const signal = seatWordOf(t, state);
+  const incident = seatIncidentShows(state, legatus?.incident);
+  const signal: { label: string; tone: SeatWordTone } = incident ? { label: t("legatus.incident.word"), tone: "failed" } : seatWordOf(t, state);
   const seatEngine = file?.engine ?? status?.seat?.engine ?? null;
   const signalRef = useRef(onSeatSignal);
   signalRef.current = onSeatSignal;
@@ -523,6 +532,23 @@ export function OrchestratorPanel({
     }
   };
 
+  /* The alarm's Replace: the draft is the seat's own, so a folded seat unfolds
+     first. Folded, the draft would be drawn inside a seat that shows only its
+     header, and the press would have taken the alarm away and shown nothing. */
+  const replaceFromAlarm = (conversationId: string) => {
+    if (collapsed && variant === "seat") onClose();
+    void openRotate(conversationId);
+  };
+  /* «Replace Legatus» pressed on a project board lands here and opens this
+     seat's draft once, for the conversation it was pressed for. */
+  const replaceRequest = useSeatReplaceRequest();
+  const liveConversation = state.kind === "live" && !rotating ? state.conversationId : null;
+  useEffect(() => {
+    if (!replaceRequest || !liveConversation || !takeSeatReplaceRequest(project, liveConversation)) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- a Replace pressed on another screen opens this draft once */
+    replaceFromAlarm(liveConversation);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens the draft once
+  }, [replaceRequest, liveConversation, project]);
   /* A press on «Needs you» anywhere opens the Legatus column on its first tab. */
   const needsNonce = useLegatusNeedsRequest();
   const isLegatus = Boolean(legatus);
@@ -611,7 +637,9 @@ export function OrchestratorPanel({
           <span className="seat-title">
             <strong>{t(seatTitleKey(project))}</strong>
             {collapsed || legatus ? null : <span className="proj" title={projectName}>{projectName}</span>}
-            <StateBadge state={state} file={file} word />
+            {incident ? (
+              <span className="state failed" data-orchestrator-badge="incident"><i aria-hidden />{signal.label}</span>
+            ) : <StateBadge state={state} file={file} word />}
             {liveDeputy && !collapsed ? <SeatDeputyChip project={project} deputy={liveDeputy} /> : null}
           </span>
           {state.kind === "loading" || failed ? null : (
@@ -625,7 +653,7 @@ export function OrchestratorPanel({
               more in Ukrainian. */}
           {state.kind === "live" && !rotating && !collapsed ? (
             <span className="seat-meta">
-              <IncumbentHeader
+              {legatus ? legatus.facts : <IncumbentHeader
                 inline
                 project={project}
                 projectName={projectName}
@@ -638,8 +666,7 @@ export function OrchestratorPanel({
                 opening={rotateOpening}
                 onRotate={() => void openRotate(state.conversationId)}
                 hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
-                {...(legatus?.workersFact ? { workersFact: legatus.workersFact } : {})}
-              />
+              />}
             </span>
           ) : null}
           {state.kind === "live" && !collapsed && file && rotating ? <ProcessStatusControls file={file} hideChip compact /> : null}
@@ -680,6 +707,20 @@ export function OrchestratorPanel({
             >
               <Maximize2 aria-hidden />
             </button>
+          ) : null}
+          {legatus && state.kind === "live" && !rotating && !collapsed ? (
+            <SeatSettings
+              project={project}
+              projectName={projectName}
+              incumbent={incumbent}
+              file={file}
+              catalog={catalog}
+              predecessorConversationId={state.seat.predecessorConversationId}
+              promptVersion={state.seat.promptVersion}
+              opening={rotateOpening}
+              onRotate={() => void openRotate(state.conversationId)}
+              hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
+            />
           ) : null}
           {/* The fold is the control the operator reaches for before a stream,
               so it is a labelled button rather than a bare chevron (#1802). */}
@@ -727,6 +768,22 @@ export function OrchestratorPanel({
       </header>
       )}
       {legatus && !collapsed ? legatus.belowHeader : null}
+      {/* A blocked recovery stays above everything else, folded or not, with
+          its action beside it. Folded at the side the seat is a 44 px rail:
+          the alarm waits for the rail to open, and the rail's dot says
+          «not responding» meanwhile. */}
+      {state.kind === "live" && !rotating && state.recoveryAlarm && !(collapsed && variant === "seat" && placement === "side") ? (
+        <SeatRecoveryAlarm
+          alarm={state.recoveryAlarm}
+          project={project}
+          opening={rotateOpening}
+          onReplace={() => replaceFromAlarm(state.conversationId)}
+          onOpenConversation={(from) => {
+            if (windowFile && onOpenWindow) onOpenWindow(windowFile, from, t("composer.placeholderOrchestrator", { project: projectName }));
+            else window.location.hash = "c=" + encodeURIComponent(state.conversationId);
+          }}
+        />
+      ) : null}
 
       {state.kind === "loading" ? (
         /* The conversation it will show, in its shape (#2071). */
@@ -1359,6 +1416,8 @@ const WARNING_BADGE = "border-warning/45 bg-warning-soft text-warning";
 const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
   "needs-you": { tone: WARNING_BADGE, key: SEAT_BADGE_WORD["needs-you"] },
   working: { tone: "border-success/45 bg-success-soft text-success", key: SEAT_BADGE_WORD.working },
+  /* The recovery alarm stands: the seat has not answered since the time it names. */
+  unresponsive: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.unresponsive },
   /* Hosted and idle. Not green: green is the word for a turn that is running,
      and an agent awaiting input is a state the operator may want to act on. */
   waiting: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.waiting },
