@@ -1,8 +1,30 @@
+import { Database } from "bun:sqlite";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { installPipelineControllerIndex } from "@/lib/state/pipelineControllerIndex";
 import { closeAndDrain, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
 
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
 const commit = ["commit", "--no-verify", "--allow-empty", "-m", "Fixture stage commit"];
+
+test("a fresh controller database indexes terminal stage Git bindings on first startup", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec("CREATE TABLE state_rows(collection TEXT, row_key TEXT, value_json TEXT, row_order INTEGER)");
+    db.run("INSERT INTO state_rows VALUES ('pipelines','pipeline-fixture',?,1)", [JSON.stringify({
+      state: "running", runs: [{ attempts: [{ state: "failed", launchId: "fixture-launch" }] }],
+    })]);
+
+    installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
+    const candidates = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='stage-git-retirement'").all();
+    expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
+    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 2 });
+    installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
+    expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
+
+    db.run("UPDATE state_rows SET value_json=?", [JSON.stringify({ state: "running", runs: [] })]);
+    expect(candidates()).toEqual([]);
+  } finally { db.close(); }
+});
 
 async function lane(launchError?: string) {
   const fixture = await realWorktreeLane("stage-git-lifecycle", stages, undefined, false, false, { launchError });

@@ -134,16 +134,16 @@ export function installPipelineControllerIndex(db: Database, directory: string):
   const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
   if (objects.size === 5 && version === 2) return;
   const installed = objects.size === 5 && version === 2;
+  db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
+    kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
+    PRIMARY KEY(kind, row_key)
+  )`);
   if (version !== 2) {
     db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
       DROP TRIGGER IF EXISTS pipeline_controller_work_update;
       DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
       DELETE FROM pipeline_controller_work`);
   }
-  db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
-    kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
-    PRIMARY KEY(kind, row_key)
-  )`);
   db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
   const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
     .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
