@@ -2557,6 +2557,7 @@ test.each([
   ["base rewound during receipt gate", true],
   ["PR retargeted inside final Git read", false],
   ["PR base repository changed inside final Git read", false],
+  ["base rewound during final forge confirmation", false],
   ["fetch rewrites after URL probe", false],
   ["HEAD moved during final PR read (legacy)", false],
   ["HEAD moved during final PR read (receipt)", true],
@@ -2622,6 +2623,8 @@ test.each([
       'fi',
       'if [[ -f "$FIXTURE_OPENED" ]]; then',
       '  case "$FIXTURE_MODE" in',
+      '    "base rewound during final forge confirmation")',
+      '      if [[ -f "$FIXTURE_TRANSPORT_PROBED" ]]; then "$FIXTURE_GIT" --git-dir="$FIXTURE_ORIGIN" update-ref "$FIXTURE_BASE_REF" "$FIXTURE_INTEGRATION" "$FIXTURE_LIVE_BASE"; fi ;;',
       '    "HEAD moved during final PR read"*)',
       '      if [[ -f "$FIXTURE_TRANSPORT_PROBED" ]]; then "$FIXTURE_GIT" update-ref HEAD "$FIXTURE_NEWER" "$FIXTURE_ACCEPTED"; fi ;;',
       '    "fetch rewrites after URL probe")',
@@ -2804,6 +2807,10 @@ test.each([
         expect(JSON.stringify(result)).not.toContain(personal);
       } else if (mode === "base rewound during receipt gate" || mode === "fetch rewrites after URL probe") {
         expect(result).toMatchObject({ ok: false, error: expect.stringContaining("live pull request base changed after attribution checks") });
+        expect(await git(box.origin, "rev-parse", baseRef)).toBe(integration);
+        expect(await git(box.origin, "rev-parse", topicRef)).toBe(destination);
+      } else if (mode === "base rewound during final forge confirmation") {
+        expect(result).toMatchObject({ ok: false, error: expect.stringContaining("live pull request base changed during verification") });
         expect(await git(box.origin, "rev-parse", baseRef)).toBe(integration);
         expect(await git(box.origin, "rev-parse", topicRef)).toBe(destination);
       } else if (headMoved) {

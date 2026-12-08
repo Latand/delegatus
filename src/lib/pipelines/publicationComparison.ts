@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { boundedRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { appendGitConfigOverride } from "@/lib/git/commandConfig";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { runGithubCliRead } from "@/lib/forge/githubCli";
+import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
 
@@ -65,7 +67,8 @@ async function readPullRequestRef(run: GithubRunner, repository: string, number:
 /** The PR identifies the repository and ref. Git supplies their live tips,
  * since the PR payload can report an older base SHA. */
 export async function readPublicationPullRequestBase(cwd: string, target: PublicationPullRequest,
-  remoteSha: string, exec: ExecPort): Promise<
+  remoteSha: string, exec: ExecPort,
+  { platform = process.platform, findBinary = findAgentBinary }: { platform?: NodeJS.Platform; findBinary?: typeof findAgentBinary } = {}): Promise<
     ({ ok: true } & PublicationBaseEvidence) | { ok: false; error: string; unavailable?: true }
   > {
   const { repository, pr: number, remote, branch: destination } = target;
@@ -88,9 +91,20 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
       if (overlay) {
         for (const key of Object.keys(process.env)) if (!(key in overlay)) overlay[key] = undefined;
       }
-      const result = await exec("gh", args, cwd, overlay, { timeoutMs, maxOutputBytes: 1_048_576 });
-      if (result.code !== 0) throw Object.assign(new Error("GitHub read failed"), result);
-      return result.stdout;
+      return runGithubCliRead(args, { cwd, timeout: timeoutMs, maxBuffer: 1_048_576, env: overlay }, {
+        platform,
+        findBinary,
+        execFile: async (binary, cliArgs, options) => {
+          const result = await exec(binary, cliArgs, cwd, options.env, { timeoutMs: options.timeout, maxOutputBytes: options.maxBuffer });
+          if (result.code !== 0) {
+            const missing = result.code === null && /\bENOENT\b/.test(result.stderr);
+            throw Object.assign(new Error(result.stderr || "GitHub read failed"), {
+              code: missing ? "ENOENT" : result.code, stdout: result.stdout, stderr: result.stderr,
+            });
+          }
+          return { stdout: result.stdout, stderr: result.stderr };
+        },
+      });
     },
   });
   const initial = await readPullRequestRef(run, repository, number, destination, remoteSha);
@@ -108,17 +122,26 @@ export async function readPublicationPullRequestBase(cwd: string, target: Public
   if (!appendGitConfigOverride(config, `url.${endpoint}.insteadOf`, alias)) {
     return refuse("the publication comparison remote could not be bound to the ref read");
   }
-  const probe = await exec("git", ["ls-remote", "--heads", "--", alias, destination, ref], cwd, config,
-    { timeoutMs: REMOTE_READ_TIMEOUT_MS });
-  if (probe.code !== 0) return unavailable(probe) ? retry : refuse("the live pull request base tip could not be verified");
-  const tips = exactBranchTips(probe.stdout, [destination, ref]);
-  const sha = tips?.get(ref);
-  if (!sha) return refuse("the live pull request base tip could not be verified");
-  if (tips?.get(destination) !== remoteSha) return refuse("the publication destination changed during pull request verification");
+  const readTips = async () => {
+    const probe = await exec("git", ["ls-remote", "--heads", "--", alias, destination, ref], cwd, config,
+      { timeoutMs: REMOTE_READ_TIMEOUT_MS });
+    if (probe.code !== 0) return { error: unavailable(probe) ? retry : refuse("the live pull request base tip could not be verified") } as const;
+    const tips = exactBranchTips(probe.stdout, [destination, ref]);
+    if (!tips?.get(ref)) return { error: refuse("the live pull request base tip could not be verified") } as const;
+    if (tips.get(destination) !== remoteSha) return { error: refuse("the publication destination changed during pull request verification") } as const;
+    return { tips } as const;
+  };
+  const beforeConfirmation = await readTips();
+  if ("error" in beforeConfirmation) return beforeConfirmation.error;
   const confirmed = await readPullRequestRef(run, repository, number, destination, remoteSha);
   if (!confirmed.ok) return confirmed;
   if (confirmed.ref !== ref) return refuse("the live pull request base changed during verification");
-  return { ok: true, ref, sha };
+  const afterConfirmation = await readTips();
+  if ("error" in afterConfirmation) return afterConfirmation.error;
+  if (beforeConfirmation.tips.get(ref) !== afterConfirmation.tips.get(ref)) {
+    return refuse("the live pull request base changed during verification");
+  }
+  return { ok: true, ref, sha: afterConfirmation.tips.get(ref)! };
 }
 
 export function publicationComparisonChanged(expected: PublicationBaseEvidence, current: PublicationBaseEvidence): boolean {

@@ -9,16 +9,17 @@ const execFileAsync = promisify(execFile);
 export async function runGithubCliRead(
   args: string[],
   options: { cwd?: string; timeout: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
-  { platform = process.platform } = {},
+  { platform = process.platform, execFile: execute = execFileAsync, findBinary = findAgentBinary }:
+    { platform?: NodeJS.Platform; execFile?: typeof execFileAsync; findBinary?: typeof findAgentBinary } = {},
 ): Promise<string> {
   try {
-    return (await execFileAsync("gh", args, options)).stdout;
+    return (await execute("gh", args, options)).stdout;
   } catch (error) {
     if (platform !== "darwin" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     // A launch agent may have only system directories on PATH. Use the same
     // install locations as the agent CLIs, including both Homebrew prefixes.
-    const binary = findAgentBinary("gh", { platform, home: options.env?.HOME, envPath: "" });
+    const binary = findBinary("gh", { platform, home: options.env?.HOME, envPath: "" });
     if (!binary) throw error;
-    return (await execFileAsync(binary, args, options)).stdout;
+    return (await execute(binary, args, options)).stdout;
   }
 }
