@@ -1348,6 +1348,10 @@ async function main() {
         await stopAll(viewer, tailscaleProcessRef.current, runtimeHostSupervisor);
         return 0;
       }
+      if (process.connected && typeof process.send === "function") {
+        try { process.send({ kind: "delegatus-launcher-stopping-agents" }, () => {}); }
+        catch { /* The forwarding launcher may have already exited. */ }
+      }
       const { stopLauncherAgents } = await import("./stop-all.mjs");
       result = await stopLauncherAgents(runtimeHostConfig, { pid: viewer.child.pid, startIdentity: viewer.state.startIdentity }, () => stopChild(viewer));
     } finally {
@@ -1743,24 +1747,27 @@ function handOffLauncher({ checkout, entry, record }) {
     let deadlineHandling = false;
     let signalStopTimer;
     let signalKillTimer;
+    let drainingAgents = false;
+    const armSignalStop = () => {
+      clearTimeout(signalStopTimer);
+      signalStopTimer = setTimeout(() => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        child.kill("SIGKILL");
+        signalKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.unref();
+          finish(true);
+        }, STOP_TIMEOUT_MS);
+        signalKillTimer.unref?.();
+      }, drainingAgents ? FORWARDED_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS);
+      signalStopTimer.unref?.();
+    };
     const forward = (signal) => {
       if (forwarded) return;
       forwarded = true;
       shutdownRequested = true;
       if (child.exitCode === null && child.signalCode === null) {
         child.kill(signal);
-        if (startupSettled) {
-          signalStopTimer = setTimeout(() => {
-            if (child.exitCode !== null || child.signalCode !== null) return;
-            child.kill("SIGKILL");
-            signalKillTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) child.unref();
-              finish(true);
-            }, STOP_TIMEOUT_MS);
-            signalKillTimer.unref?.();
-          }, FORWARDED_STOP_TIMEOUT_MS);
-          signalStopTimer.unref?.();
-        }
+        if (startupSettled) armSignalStop();
       }
     };
     process.on("SIGINT", forward);
@@ -1775,6 +1782,10 @@ function handOffLauncher({ checkout, entry, record }) {
     };
     child.on("message", message => {
       if (message?.kind === "delegatus-launcher-healthy") settled();
+      if (message?.kind === "delegatus-launcher-stopping-agents" && !drainingAgents) {
+        drainingAgents = true;
+        if (signalStopTimer && !signalKillTimer) armSignalStop();
+      }
     });
     let finished = false;
     const finish = started => {

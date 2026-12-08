@@ -509,6 +509,7 @@ test.each([
   { ending: "crash", status: 3 },
   { ending: "restart request", status: 75 },
   { ending: "stop", status: 137 },
+  { ending: "agent drain", status: 0 },
 ])("a forwarded replacement that outlived its handoff deadline ends the launcher: $ending", async ({ ending, status }) => {
   const fixture = install(), settledFile = path.join(fixture.root, "handoff-settled");
   const releaseFile = path.join(fixture.root, "replacement-exit"), pidFile = path.join(fixture.root, "replacement.pid");
@@ -516,7 +517,12 @@ test.each([
   writeFileSync(path.join(replacement.dir, "bin/cli.mjs"), `
     import { existsSync, writeFileSync } from "node:fs";
     const handoffProtocol = "delegatus-checkout-launcher-v2";
-    process.on("SIGTERM", () => {});
+    process.on("SIGTERM", () => {
+      if (${ending === "agent drain"}) {
+        process.send({ kind: "delegatus-launcher-stopping-agents" });
+        setTimeout(() => process.exit(0), 1000);
+      }
+    });
     writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
     process.send({ kind: "delegatus-launcher-healthy" });
     setInterval(() => { if (existsSync(${JSON.stringify(releaseFile)})) process.exit(${status}); }, 25);
@@ -530,7 +536,8 @@ test.each([
   const entry = path.join(fixture.checkout, "bin/cli.mjs"), source = readFileSync(entry, "utf8");
   const seam = "const settled = () => {\n      startupSettled = true;";
   expect(source).toContain(seam);
-  writeFileSync(entry, source.replace(seam, `${seam}\n      writeFileSync(${JSON.stringify(settledFile)}, "settled");`));
+  writeFileSync(entry, source.replace(seam, `${seam}\n      writeFileSync(${JSON.stringify(settledFile)}, "settled");`)
+    .replace("FORWARDED_STOP_TIMEOUT_MS = 60_000", "FORWARDED_STOP_TIMEOUT_MS = 2_000"));
   const parent = spawn(process.execPath, ["--bun", entry, "--no-open"], { cwd: fixture.checkout, env: fixture.env, stdio: "ignore" });
   children.add(parent);
   const exited = new Promise<number | null>(resolve => parent.once("exit", code => resolve(code)));
@@ -538,7 +545,7 @@ test.each([
     await until(() => existsSync(settledFile) && existsSync(pidFile), HANDOFF_BUDGET_MS);
     await Bun.sleep(HANDOFF_BUDGET_MS + 100);
     expect(parent.exitCode).toBeNull();
-    if (ending === "stop") parent.kill("SIGTERM");
+    if (ending === "stop" || ending === "agent drain") parent.kill("SIGTERM");
     else writeFileSync(releaseFile, "exit");
     expect(await Promise.race([exited, Bun.sleep(5000).then(() => "unresolved")])).toBe(status);
     expect(isAlive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
