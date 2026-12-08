@@ -58,7 +58,7 @@ function fixture(lanes = [lane()]) {
 
 test("reported title closes the delivered issue as completed once, independently of PR body", async () => {
   const f = fixture();
-  f.lanes[0]!.workLinks = creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf });
+  f.lanes[0]!.workLinks = creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] });
   await f.sweep();
   expect(f.comments.map(c => c.body)).toEqual(["Landed in #3909."]);
   expect(f.writes.at(-1)).toContain("state_reason=completed");
@@ -69,24 +69,49 @@ test("reported title closes the delivered issue as completed once, independently
 
 test.each(["#3900 Build", "acme/widgets#3900 Build", "Issue #3900: Build", "Build (#3900)"])("creation accepts first-line issue reference %s", title => {
   const f = fixture(); f.lanes[0]!.task = `${title}\nDetails #7`;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toMatchObject([{ number: 3900 }]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] })).toMatchObject([{ number: 3900 }]);
 });
 test.each(["PR #3900 Build", "Build #3900 controls", "Build\n#3900", "other/widgets#3900 Build"])("creation ignores %s", title => {
   const f = fixture(); f.lanes[0]!.task = title;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toEqual([]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] })).toEqual([]);
 });
 function cached(f: ReturnType<typeof fixture>, n: number, state: "open" | "merged" | "closed", title = "Widget work", head = "pipeline/lane") {
   f.data.repositories[REPO]!.prs[String(n)] = { url: `https://github.com/${REPO}/pull/${n}`, state, headRefName: head, createdAt: AT, checkedAt: AT, closes: [], title, ...(state === "merged" ? { mergedAt: AT } : {}) };
 }
-test("cached PR titles copy only the same-task predecessor and preserve partial markers", () => {
+test.each([false, true])("creation copies the recorded same-task predecessor with a warm cache=%s", warm => {
   const source = lane("source", 3845); source.workLinks = [link(7, true)];
   const unrelated = lane("unrelated", 3846); unrelated.workLinks = [link(8)];
-  const next = lane("next"); next.task = "#3845 successor";
-  const f = fixture([unrelated, source, next]); cached(f, 3845, "merged");
-  const opts = { repository: REPO, cache: forgeViewOf(f.data), lanes: f.lanes, pullRequestOf: f.ports.pullRequestOf };
+  const next = lane("next"); next.task = "#3845 successor"; next.createdAt = new Date(NOW).toISOString();
+  const f = fixture([unrelated, source, next]); if (warm) cached(f, 3845, "merged");
+  const opts = { repository: REPO, cache: forgeViewOf(f.data), lanes: f.lanes };
   expect(creationIssueLinks(next, opts)).toEqual([link(7, true)]);
-  source.taskIds = ["other"]; expect(creationIssueLinks(next, opts)).toEqual([]);
+  source.taskIds = ["other"]; expect(creationIssueLinks(next, opts)).toEqual(warm ? [] : [
+    { ...link(3845), kind: null, addedAt: next.createdAt },
+  ]);
   expect(creationIssueLinks(next, { ...opts, predecessorId: "source" })).toEqual([link(7, true)]);
+});
+test.each([
+  { warm: false, predecessor: true }, { warm: true, predecessor: true },
+  { warm: false, predecessor: false }, { warm: true, predecessor: false },
+])("legacy issue intent depends on its predecessor ($predecessor) with a warm cache=$warm", async ({ warm, predecessor }) => {
+  const current = lane();
+  current.task = predecessor ? "#3845: Continue widget work" : "#3909: Deliver widget controls";
+  const source = lane("source", 3845);
+  source.createdAt = "2026-11-01T10:00:00.000Z";
+  source.workLinks = [];
+  const later = lane("later");
+  later.createdAt = new Date(NOW).toISOString();
+  later.workLinks = [];
+  const f = fixture(predecessor ? [source, current] : [current, later]);
+  if (warm) cached(f, predecessor ? 3845 : 3909, "merged");
+  await f.sweep();
+  expect(f.issue.state).toBe(predecessor ? "open" : "closed");
+  expect(f.comments.map(c => c.body)).toEqual([predecessor
+    ? "Part of this issue landed in #3909: Deliver widget controls" : "Landed in #3909."]);
+  expect(current.issueDelivery).toMatchObject([{ mode: predecessor ? "part" : "close", state: predecessor ? "noted" : "closed" }]);
+  const io = [f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([f.reads.length, f.writes.length]).toEqual(io);
 });
 test.each(["pr", "404"])("uncached title that resolves to %s is skipped without writes", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks![0]!.kind = null;
@@ -155,6 +180,46 @@ test("a successor claim during credential acquisition supersedes the old lane's 
   expect(f.comments.map(c => c.body)).toEqual(["Part of this issue landed in #3909: Deliver widget controls"]);
   expect(f.issue.state).toBe("open");
   expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+});
+
+test.each([
+  { warm: false, before: true }, { warm: true, before: true }, { warm: false, before: false },
+])("the verified carrier landing fences an earlier claim ($before) with a warm cache=$warm", async ({ warm, before }) => {
+  const old = lane(), successor = lane("successor");
+  const f = fixture([old, successor]);
+  const workClosedAt = "2026-11-01T10:00:00.000Z";
+  const claimAt = before ? "2026-11-01T11:00:00.000Z" : new Date(NOW).toISOString();
+  for (const p of f.lanes) {
+    p.merge = undefined;
+    p.closedAt = workClosedAt;
+    p.delivery!.target.branch = old.delivery!.target.branch;
+  }
+  successor.createdAt = claimAt;
+  successor.delivery!.epoch = 2;
+  successor.delivery!.journal = [{ at: claimAt, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  cached(f, 3909, "closed");
+  if (warm) cached(f, 4000, "merged", "Merge batch: #3909", "merge-batch/widgets");
+  f.primary.merged_at = null;
+  f.primary.base.ref = "integration/widgets";
+  const run = f.ports.run;
+  f.ports.run = args => args[1]!.endsWith("/pulls/4000") ? Promise.resolve(JSON.stringify({
+    ...f.primary, number: 4000, merged_at: AT, base: { ref: "main", repo: { default_branch: "main" } },
+    head: { ref: "merge-batch/widgets" }, title: "Merge batch: #3909",
+  })) : run(args);
+  f.ports.carriedLanding = async () => ({ state: "landed", batch: 4000, mergedAt: AT, commit: "c".repeat(40) });
+  await f.sweep();
+  expect(f.issue.state).toBe(before ? "open" : "closed");
+  expect(f.writes.filter(args => args.includes("state=closed"))).toHaveLength(before ? 0 : 1);
+  expect(f.comments.map(c => c.body)).toEqual([
+    ...(before ? [] : ["Landed in #4000 (carrying #3909)."]),
+    "Part of this issue landed in #4000 (carrying #3909): Deliver widget controls",
+  ]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: before ? "skipped" : "closed", batch: 4000 }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted", batch: 4000 }]);
+  const io = [f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([f.reads.length, f.writes.length]).toEqual(io);
 });
 test.each(["open", "own-close", "other-close", "full-close"])("partial delivery handles %s and deduplicates the note", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks = [link(3900, true)];
@@ -223,7 +288,7 @@ test("old deliveries make no issue writes, and Git-only lanes make no forge call
   expect(f.writes).toEqual([]);
   delete f.lanes[0]!.delivery; f.ports.since = () => AT;
   const reads = f.reads.length;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: null, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toEqual([]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: null, cache: forgeViewOf(f.data), lanes: [] })).toEqual([]);
   await f.sweep(); expect(f.reads).toHaveLength(reads); expect(f.writes).toEqual([]);
 });
 test.each(["comment", "close", "reopen"])("a timed-out %s is reconciled before retry", async kind => {
@@ -356,12 +421,11 @@ test.each(["git-only", "ordinary", "issue", "refresh"])("creation reads only the
   const links = creationIssueLinks(p, {
     repository: kind === "git-only" ? null : REPO,
     cache: () => { reads.cache++; return forgeViewOf(f.data); },
-    lanes: () => { reads.lanes++; throw new Error("Creation must not scan unrelated lanes"); },
+    lanes: () => { reads.lanes++; expect(kind).toBe("issue"); return []; },
     ...(kind === "refresh" ? { predecessorId: "prior" } : {}),
     predecessor: id => { expect(id).toBe("prior"); reads.predecessor++; return { ...p, id, workLinks: [link(3900, true)] }; },
-    pullRequestOf: f.ports.pullRequestOf,
   });
-  expect(reads).toEqual({ cache: ["issue", "refresh"].includes(kind) ? 1 : 0, lanes: 0, predecessor: kind === "refresh" ? 1 : 0 });
+  expect(reads).toEqual({ cache: ["issue", "refresh"].includes(kind) ? 1 : 0, lanes: kind === "issue" ? 1 : 0, predecessor: kind === "refresh" ? 1 : 0 });
   expect(links).toHaveLength(["issue", "refresh"].includes(kind) ? 1 : 0);
   if (kind === "refresh") expect(links[0]?.part).toBe(true);
 });

@@ -2,7 +2,7 @@ import "./engineEnvironment.fixture";
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { boardTask, BUILD_ONLY, createPipelineFromRequest, harness, loadPipelines, ORIGIN_MAIN_SHA, rawPatchPipeline, savePipelines, saveTasks } from "./engine.fixture";
-import { buildPipeline, findPipelineRecord, withPipelineMutation } from "./store";
+import { buildPipeline, findPipelineRecord, hasLaterArchivedDeliveryOwner, loadPipelinesForTasks, withPipelineMutation } from "./store";
 import { emptyRepositoryEntry, forgeViewOf, type ForgeCacheFile } from "@/lib/forge/cache";
 import { sweepIssueDelivery, type IssueDeliveryPorts } from "@/lib/forge/issueDelivery";
 import { lanePullRequest, pipelineRepository } from "@/lib/forge/resolve";
@@ -97,6 +97,7 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
     const fakeForge: IssueDeliveryPorts = {
       now: () => Date.parse(LANDED) + 1000, since: () => CREATED,
       loadPipelines, loadTasks: loadTasksByIds, repositoryOf: pipelineRepository,
+      loadTaskHistory: loadPipelinesForTasks, hasArchivedOwner: hasLaterArchivedDeliveryOwner,
       pullRequestOf: lanePullRequest, cache: () => ({ data, view: forgeViewOf(data) }),
       mutate: (laneId, change) => withPipelineMutation(async (lanes, persist) => {
         const live = lanes.find(lane => lane.id === laneId);
@@ -135,7 +136,7 @@ test.each(["inherited", "legacy", "task-only", "explicit-part", "explicit-full"]
     expect(creation.delivery).toMatchObject({ epoch: 3, disposition: "owner", target: { branch: BRANCH, pr: PR } });
     expect(creation.workLinks ?? []).toEqual(scenario === "task-only" ? [] : [{ ...issueLink, part: true }]);
     expect(current().issueDelivery).toMatchObject([{ number: ISSUE, pr: PR, mode: full ? "close" : "part", state: full ? "closed" : "noted" }]);
-    expect(findPipelineRecord(predecessor.id)?.issueDelivery).toBeUndefined();
+    expect(findPipelineRecord(predecessor.id)?.issueDelivery).toMatchObject([{ number: ISSUE, pr: PR, state: "skipped" }]);
     const io = [reads.length, writes.length];
     await sweepIssueDelivery(fakeForge);
     expect([reads.length, writes.length]).toEqual(io);

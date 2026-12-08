@@ -1145,6 +1145,10 @@ export function pipelineDeliveryLookup(query: { requestKey: string } | { reposit
   return pipelineStore().pipelineLookup(query);
 }
 
+export function hasLaterArchivedDeliveryOwner(target: PipelineDeliveryTarget, epoch: number, matches: (lane: Pipeline) => boolean): boolean {
+  return pipelineStore().hasLaterArchivedDeliveryOwner(target.repository, target.branch, epoch, matches);
+}
+
 export function unclaimedPipelinePublications(): Pipeline[] {
   return pipelineStore().unclaimedPipelinePublications();
 }
@@ -1536,7 +1540,7 @@ export function loadPipelinesForTask(taskId: string): Pipeline[] {
   });
 }
 
-export function loadPipelinesForSeatAgenda(taskIds: readonly string[], laneIds: readonly string[]): Pipeline[] {
+export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[]): Pipeline[] {
   const lanes = new Map<string, Pipeline>();
   for (const row of readPipelineRowsForTasks(stateDatabaseFile(), taskIds, laneIds)) {
     const lane = decodePipeline(row);

@@ -114,8 +114,8 @@ The set is the union of four sources:
    ignored.
 3. **A predecessor's links (new).** Some lanes continue another lane's work:
    - a lane created with `refreshOf`;
-   - a lane whose title leads with a PR number that the cache maps, through
-     `lanePullRequest`, to a hot lane sharing one of its tasks;
+   - a lane whose title references a PR recorded by an earlier lane sharing
+     one of its tasks, including an archived lane;
    - a new owner of a delivery branch, when its previous lane shares a task
      or owns the same pull request.
 
@@ -162,9 +162,14 @@ title was the only place the reported lanes named their issue.
 Both values are stored on lane links. At settlement, a successor defaults to
 partial for unmarked links from its lane and tasks, including links stored before
 the change. The sweep uses a refresh reference, a delivery ownership epoch above
-one, or a same-repository PR reference in the task title to identify that case.
+one, or an earlier same-task lane with a recorded PR matching the title's
+repository and number. A reference to the current lane's own PR supplies no
+predecessor evidence.
 When several lanes claim the same PR on the same delivery branch, a higher
-ownership epoch taken before landing supersedes the earlier lane's delivery.
+ownership epoch taken by the verified landing time supersedes the earlier
+lane's delivery. Issuing that decision includes archived ownership records and
+uses the carrier's confirmed merge time where applicable. The earlier lane
+records a final `skipped` outcome without an issue write.
 
 **On landing.** The step posts `Part of this issue landed in #P: <PR title>.`
 and leaves the issue open. If the PR's own closing reference closed the issue,
