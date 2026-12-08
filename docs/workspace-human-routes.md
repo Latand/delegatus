@@ -244,6 +244,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/search/transcripts` | GET | owner |
 | `/api/self-update` | GET | owner |
 | `/api/self-update/action` | POST | owner |
+| `/api/self-update/agent` | POST | owner |
 | `/api/self-update/auto` | POST | owner |
 | `/api/self-update/check` | POST | owner |
 | `/api/self-update/events` | GET | owner |

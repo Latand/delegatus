@@ -7903,6 +7903,24 @@ export class AgentRegistry {
     });
   }
 
+  /** Host liveness paired with an idempotent launch receipt. Setup completion
+      alone never proves that the structured agent has exited. */
+  spawnHostStateForClientAttempt(clientAttemptId: string): "live" | "dead" | "unknown" {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt) return "unknown";
+      if (receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted") return "dead";
+      if (!receipt.key) return "unknown";
+      const entry = file.entries[sessionKeyId(receipt.key)];
+      if (!entry || entry.status === "dead" || entry.status === "unhosted") return "dead";
+      const host = entry.structuredHost;
+      const identity = host?.exitProcess ?? host?.process ?? entry.hostExitProcess;
+      if (!identity) return "unknown";
+      const status = processIdentityStatus(identity);
+      return status === "alive" ? "live" : status === "dead" ? "dead" : "unknown";
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Bounded original operations for an explicit pipeline history repair.
       This is not a dispatch grant; the caller must validate every receipt. */
   pipelineSpawnHistory(base: string): SpawnReceipt[] {
