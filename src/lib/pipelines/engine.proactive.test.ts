@@ -84,6 +84,39 @@ test("the first prompt uses its receipt account before a native generation exist
   expect(registry.spawnReceipt(begun.receipt.launchId)!.proactiveTaskIds).toEqual([f.task.id]);
 });
 
+test("a running review keeps its next turn after a governor reduction that fences fresh starts", async () => {
+  const f = await fixture("capacity-continuation");
+  await f.tick();
+  const lane = f.current();
+  const registry = agentRegistry();
+  const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: lane.worktreeDir, taskIds: [f.task.id], accountId: "account-limited",
+    conversationId: "conversation_capacity_review", role: "reviewer", origin: { kind: "container", container: "pipeline", containerId: f.id, creatorConversationId: null },
+    memberships: [{ kind: "pipeline", containerId: f.id, role: "reviewer", slot: "scope:1", stageId: "scope", stageOrder: 0, round: 1, parentConversationId: null }],
+    launchProfile: emptyLaunchProfile({ cwd: lane.worktreeDir, readOnly: true }) });
+  if (begun.kind !== "created") throw new Error("expected a fresh receipt");
+  const attempt = lane.runs[0]!.attempts.at(-1)!;
+  attempt.conversationId = begun.receipt.conversationId;
+  attempt.launchId = begun.receipt.launchId;
+  attempt.state = "running";
+  savePipelines([lane]);
+  mutateTasks(tasks => {
+    const created = createTask(tasks, { project: f.project, text: "Accepted work", placement: "unplaced" }, [],
+      { id: () => "accepted-capacity", now: () => f.at });
+    if (!created.ok) throw new Error(created.error);
+    const assigned = patchTask(created.tasks, created.task.id, { status: "assigned" }, f.at);
+    if (!assigned.ok) throw new Error(assigned.error);
+    assigned.task.assignments = ["conversation_capacity_one", "conversation_capacity_two"].map(conversationId =>
+      ({ conversationId, state: "linked", path: null, panePid: null, at: f.at, error: null }));
+    return { tasks: assigned.tasks, result: undefined };
+  });
+  setProjectWorkerLimit(f.project, 2, { kind: "legatus", via: "capacity-governor" }, "CPU pressure at or above 50%");
+  expect(() => assertProactivePipelineExecution(lane, "dispatch")).toThrow("worker capacity is exhausted");
+  const check = () => assertProactiveTaskExecution([f.task.id], undefined, () => proactiveConversationContext(begun.receipt.conversationId, registry));
+  expect(check).not.toThrow();
+  setProjectWorkerLimit(f.project, 2, { kind: "operator", via: "settings" }, null);
+  expect(check).toThrow("worker capacity is exhausted");
+});
+
 test("the production scope launch writes a profile the engine reads as read-only", async () => {
   const { root, repo, git } = await realProvisioningRepo("scope-launch-profile");
   let restore = () => {};

@@ -64,6 +64,35 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
       ...(record?.taskId === taskId ? { hidden: { at: record.at, by: record.by } } : {}) };
   });
 }
+/** Expose only the selected round through the existing public media and decision projection. */
+export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: string, kind: "image" | "video") => string) {
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision ? null : round.id };
+}
+
+/** Replays keep the original form and decision. The live read owns availability
+ * and URLs, including whether this invocation is using native media grants. */
+export function refreshFormReceiptMedia(saved: PrototypeRoundRead[], current: PrototypeRoundRead[]): PrototypeRoundRead[] {
+  const live = current[0];
+  const media = new Map<string, PrototypeMediaView>();
+  for (const variant of live?.variants ?? []) {
+    for (const frame of variant.frames) {
+      media.set(frame.image.id, frame.image);
+      if (frame.original) media.set(frame.original.id, frame.original);
+    }
+    for (const video of variant.videos) media.set(video.media.id, video.media);
+  }
+  return saved.map(round => {
+    const refresh = (item: PrototypeMediaView) => {
+      const current = round.id === live?.id ? media.get(item.id) : undefined;
+      return { ...item, available: current?.available ?? false, url: current?.url ?? null };
+    };
+    return { ...round, variants: round.variants.map(variant => ({ ...variant,
+      frames: variant.frames.map(frame => ({ ...frame, image: refresh(frame.image), ...(frame.original ? { original: refresh(frame.original) } : {}) })),
+      videos: variant.videos.map(video => ({ ...video, media: refresh(video.media) })),
+    })) };
+  });
+}
+
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
   if (!task.prototypeReviews?.length && task.prototypeReviewReplica) {
     const summary = withPrototypeReviewSummaries([task], index)[0]!.prototypeReview!;
@@ -79,7 +108,7 @@ export function readPrototypeReviews(task: BoardTask, index = prototypeDismissal
 /** Rounds stored here, with the URLs their copies answer at. A seat's round
     has no task: its pictures answer by round alone, and its videos are not
     served (docs/design/operator-decision-forms.md, Deferred). */
-export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null): PrototypeRoundRead[] {
+export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null, mediaUrl?: (id: string, kind: "image" | "video") => string): PrototypeRoundRead[] {
   // The media route's own test: a regular file at its place under the resolved root.
   let realRoot: string | null = null;
   try { realRoot = fs.realpathSync(prototypeRoot()); } catch { /* No copy was ever stored here. */ }
@@ -99,7 +128,7 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
     const mediaView = (media: PrototypeMediaView) => {
       const image = media.mime.startsWith("image/");
       const available = !round.mediaRemovedAt && (image || taskId !== null) && held(round.id,media);
-      const url = !available ? null : image
+      const url = !available ? null : mediaUrl ? mediaUrl(media.id, image ? "image" : "video") : image
         ? `/api/image?${taskId === null ? "" : `taskId=${encodeURIComponent(taskId)}&`}prototype=${round.id}&media=${media.id}`
         : `/api/tasks/${encodeURIComponent(taskId!)}/prototypes/${round.id}/video/${media.id}`;
       return { ...media, available, url };

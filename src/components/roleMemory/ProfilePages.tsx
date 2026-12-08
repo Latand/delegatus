@@ -15,7 +15,8 @@ import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { CommitCounts, LocalProfile } from "@/lib/memory/localProfile/contract";
 import { isCrossProjectRoleScope, scopeProject } from "@/lib/memory/roleScopes";
 import descriptor from "../../../bin/memory-profile-format.json";
-import { SCROLL_FADE, stamp } from "./MemoryProfile";
+import { SCROLL_FADE } from "@/components/scrollFade";
+import { stamp } from "./MemoryProfile";
 import { PROFILE_FILE, saveProfileFile, useProfileList, type LocalProfileState } from "./useLocalProfile";
 
 /*

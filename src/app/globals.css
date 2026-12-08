@@ -21,6 +21,9 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
+@import "../components/onboarding/explainers/explainers.css";
+
 /* Role frames on agent conversations: drawn only under
    `html[data-role-frame]`, see src/lib/roleFrames.ts. */
 @import "../styles/roleFrames.css";

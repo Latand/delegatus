@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
-import { ALWAYS_IN_SCOPE, executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
+import { ALWAYS_IN_SCOPE, executedPathGroups, executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
 import { cacheDirectory, checkEnvironment, contentsFingerprint, dependencyTreeFingerprint, environmentFingerprint, fileFingerprint, fingerprint, GateCache } from "./gate-cache";
 
 export type Mode = "pre-commit" | "pre-push";
@@ -347,21 +347,66 @@ interface DetectorSelection {
 }
 export type TreeTestFile = TreeTestEntry & { file: string };
 
+interface DiscoveryInputs {
+  readonly present: readonly (readonly [file: string, digest: string])[];
+  readonly missing: readonly (readonly [directory: string, names: readonly string[]])[];
+}
+
 export interface GatePlan extends PlanInputs {
   readonly planId: string;
   readonly requestId: string;
-  readonly discoveryInputs: readonly (readonly [string, string])[];
+  readonly discoveryInputs: DiscoveryInputs;
   readonly checks: readonly GateCheck[];
   readonly detectors?: DetectorSelection;
 }
 
 const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
+function validDiscoveryInputs(inputs: DiscoveryInputs | undefined): boolean {
+  return !!inputs && Array.isArray(inputs.present) && Array.isArray(inputs.missing) &&
+    inputs.present.every(row => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" && sha(row[1])) &&
+    inputs.missing.every(row => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" && strings(row[1]));
+}
+
+/** Most import candidates are absent. Record each directory once while
+ * retaining the exact candidates that would invalidate this selection. */
+function packDiscoveryInputs(rows: Iterable<readonly [string, string]>): DiscoveryInputs {
+  const present: [string, string][] = [];
+  const missing = new Map<string, string[]>();
+  for (const [file, digest] of rows) {
+    if (digest !== "missing") {
+      present.push([file, digest]);
+    } else {
+      const directory = path.dirname(file);
+      const name = path.basename(file);
+      const names = missing.get(directory);
+      if (names) names.push(name);
+      else missing.set(directory, [name]);
+    }
+  }
+  return { present, missing: [...missing] };
+}
+
+function changedDiscoveryInput(root: string, inputs: DiscoveryInputs, observed?: ReadonlyMap<string, string>): string | undefined {
+  for (const [file, digest] of inputs.present) {
+    if ((!observed || observed.has(file)) && fileFingerprint(path.join(root, file)) !== digest) return file;
+  }
+  for (const [directory, names] of inputs.missing) {
+    const absolute = path.join(root, directory);
+    // Absent parent directories account for candidates such as module/index.ts.
+    // For existing directories, probe exact paths, including symlink targets.
+    if (!existsSync(absolute)) continue;
+    for (const name of names) {
+      const file = path.join(directory, name);
+      if ((!observed || observed.has(file)) && fileFingerprint(path.join(absolute, name)) !== "missing") return file;
+    }
+  }
+}
+
 function validPlan(value: unknown): value is GatePlan {
   if (!value || typeof value !== "object") return false;
   const plan = value as GatePlan;
-  return plan.version === VERSION && sha(plan.planId) && sha(plan.requestId) && Array.isArray(plan.discoveryInputs) &&
-    plan.discoveryInputs.every(row => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" && (sha(row[1]) || row[1] === "missing")) &&
+  return plan.version === VERSION && sha(plan.planId) && sha(plan.requestId) && validDiscoveryInputs(plan.discoveryInputs) &&
     Array.isArray(plan.checks) && plan.checks.length > 0 &&
     plan.checks.every(check => check && sha(check.checkKey) && check.step && typeof check.step.name === "string" &&
       strings(check.step.command) && check.step.command.length > 0 && strings(check.after) && strings(check.files)) &&
@@ -393,7 +438,13 @@ function freezePlan(plan: GatePlan): GatePlan {
   }
   Object.freeze(plan.checks);
   Object.freeze(plan.changedPaths);
-  plan.discoveryInputs.forEach(Object.freeze);
+  plan.discoveryInputs.present.forEach(Object.freeze);
+  for (const entry of plan.discoveryInputs.missing) {
+    Object.freeze(entry[1]);
+    Object.freeze(entry);
+  }
+  Object.freeze(plan.discoveryInputs.present);
+  Object.freeze(plan.discoveryInputs.missing);
   Object.freeze(plan.discoveryInputs);
   return Object.freeze(plan);
 }
@@ -536,7 +587,7 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
     if (cached && cached.planId === expectedPlanId && cached.profile === profile && cached.requestId === requestId) {
       const { planId: cachedId, requestId, discoveryInputs, checks, detectors, ...header } = cached;
       if (fingerprint([fingerprint(header), requestId, discoveryInputs, checks, detectors]) === cachedId &&
-        discoveryInputs.every(([file, digest]) => fileFingerprint(path.join(root, file)) === digest)) return freezePlan(cached);
+        changedDiscoveryInput(root, discoveryInputs) === undefined) return freezePlan(cached);
     }
   }
   const observed = new Map<string, string>();
@@ -553,10 +604,11 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
   };
   const platformText = batch ? undefined : readSelection(platformWorkflow);
   const runtimeText = batch ? undefined : readSelection(runtimeWorkflow);
-  const platformInputs = platformText === undefined ? new Set<string>() : executedPaths(root, workflowEntries(platformText), capture);
   const privacyTests = siblings.filter(file => /^scripts\/privacy-.*\.test\.ts$/.test(file));
-  const privacyInputs = !batch && profile === "pre-push" && privacyTests.length
-    ? executedPaths(root, [...privacyTests, "test-preload.ts"], capture) : new Set<string>();
+  const [platformInputs, privacyInputs] = executedPathGroups(root, [
+    platformText === undefined ? [] : workflowEntries(platformText),
+    profile === "pre-push" && privacyTests.length ? [...privacyTests, "test-preload.ts"] : [],
+  ], capture);
   let bunPin: string | undefined;
   if (!batch && profile === "pre-push" && runtime) {
     // Keep the required check when pin preparation will report invalid input.
@@ -566,14 +618,13 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
       try { bunPin = pinnedBunVersion(contents); } catch { /* Invalid pin. */ }
     } else capture("Dockerfile", null);
   }
-  const sourceInputs = [...new Set([...dirty.filter(file => batchSource.test(file)), ...observed.keys(),
+  const sourceInputs = packDiscoveryInputs([...new Set([...dirty.filter(file => batchSource.test(file)), ...observed.keys(),
     "Dockerfile", "bun.lock", "package.json", ...(batch ? [] : ["node_modules/typescript/package.json", "node_modules/eslint/package.json"])])]
-    .map(file => [file, observed.get(file) ?? fileFingerprint(path.join(root, file))] as const);
+    .map(file => [file, observed.get(file) ?? fileFingerprint(path.join(root, file))] as const));
   // Validate what selection actually read, including absent candidates.
   // Publish these captured digests even if a file moves after verification.
-  for (const [file, digest] of observed) {
-    if (fileFingerprint(path.join(root, file)) !== digest) throw retry(file);
-  }
+  const changed = observed.size ? changedDiscoveryInput(root, sourceInputs, observed) : undefined;
+  if (changed !== undefined) throw retry(changed);
   const bindings = fingerprint([runtimeBinding, sourceInputs]);
   const reviewed = batch?.reviewed?.map(row => ({ number: row.number, base: commitAt(root, row.base), head: commitAt(root, row.head) }));
   const changeClass = profile === "pre-commit" ? "staged" : !files.length ? "empty"

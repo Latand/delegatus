@@ -1,6 +1,7 @@
 import type { EngineLimits } from "@/lib/types";
 import type { TurboTier } from "@/lib/accounts/codexServiceTiers";
-import type { SeatTickSettingsActor } from "./seatTickSettings";
+import { autonomyActive, type AutonomySetting } from "./autonomy";
+import type { SeatTickSettings, SeatTickSettingsActor } from "./seatTickSettings";
 
 /**
  * Turbo mode (docs/design/turbo-mode.md): a per-project switch beside Full
@@ -28,6 +29,8 @@ export interface TurboCredits {
   /** The accounts the dialog named as paying. Only these may spend credits. */
   accounts: string[];
   approvedAt: string | null;
+  /** A default paid confirmation may expire before an episode-linked Turbo. */
+  until?: string;
   withdrawnAt: string | null;
   withdrawnBy: SeatTickSettingsActor | null;
   withdrawnWhy: string | null;
@@ -67,6 +70,8 @@ export interface TurboSetting {
   /** Episode key: `turbo:<startedAt>`. */
   startedAt: string;
   until: string | null;
+  /** Pre-snapshot links stay attached when the seat shortens Turbo. */
+  autonomyEpisode?: { project: string; startedAt: string; boundUntil?: string | null };
   endedAt: string | null;
   endReason: "expired" | "turned-off" | null;
   updatedAt: string;
@@ -85,8 +90,8 @@ export interface TurboSetting {
 
 export interface TurboChange {
   enabled?: boolean;
-  /** 1, 2, 4 or 8 hours from now, or null for «until turned off». */
-  hours?: number | null;
+  /** Fixed hours from now, null for until off, or "episode" to follow full autonomy. */
+  hours?: number | null | "episode";
   /** The separate paid-credit approval. True only with an enable or extension. */
   credits?: boolean;
   /** The accounts the dialog listed as paying. */
@@ -125,15 +130,86 @@ export function turboActive(setting: TurboSetting | null | undefined, now: numbe
 /** Expiry is evaluated on every read, so a stopped Viewer cannot keep a past deadline alive. */
 export function endedTurbo(setting: TurboSetting | null | undefined, now: number): TurboSetting | null {
   if (!setting) return null;
-  if (!setting.enabled || setting.until === null || Date.parse(setting.until) > now) return setting;
-  return { ...setting, enabled: false, endedAt: setting.until, endReason: "expired", credits: endCredits(setting.credits, setting.until, null, null) };
+  if (!setting.enabled) return setting;
+  const paidUntil = turboPaidDeadline(setting);
+  const credits = paidUntil && Date.parse(paidUntil) <= now
+    ? endCredits(setting.credits, paidUntil, null, null) : setting.credits;
+  if (setting.until !== null && Date.parse(setting.until) <= now) {
+    return { ...setting, enabled: false, endedAt: setting.until, endReason: "expired", credits: endCredits(credits, setting.until, null, null) };
+  }
+  return credits === setting.credits ? setting : { ...setting, credits };
 }
 
 function endCredits(credits: TurboCredits, at: string, by: SeatTickSettingsActor | null, why: string | null): TurboCredits {
   return credits.approved ? { ...credits, approved: false, withdrawnAt: at, withdrawnBy: by, withdrawnWhy: why } : credits;
 }
 
+function turboPaidDeadline(setting: TurboSetting): string | null {
+  const cap = setting.credits.until;
+  if (cap === undefined) return setting.until;
+  if (!Number.isFinite(Date.parse(cap))) return null;
+  return setting.until === null || Date.parse(cap) < Date.parse(setting.until) ? cap : setting.until;
+}
+
 const NO_CREDITS: TurboCredits = { approved: false, accounts: [], approvedAt: null, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null };
+
+function laterTurboDeadline(until: string | null, previous: string | null): boolean {
+  return previous !== null && (until === null || Date.parse(until) > Date.parse(previous));
+}
+
+function operatorMayBind(actor: SeatTickSettingsActor): boolean {
+  return actor.kind === "gateway" && actor.conversationId === null;
+}
+
+export function turboBelongsToProject(turbo: TurboSetting, project: string): boolean {
+  const link = turbo.autonomyEpisode;
+  return link === undefined || (link?.project === project && Number.isFinite(Date.parse(link.startedAt)));
+}
+
+/** Project the stored authority before using it or applying an edit to it. */
+export function projectTurboAutonomy({ turbo, autonomy, autonomyHistory, project }:
+  Pick<SeatTickSettings, "turbo" | "autonomy" | "autonomyHistory" | "project">, now: number): TurboSetting | null {
+  if (!turbo || !turboBelongsToProject(turbo, project)) return null;
+  const link = turbo.autonomyEpisode;
+  if (!turbo.enabled || !link) return turbo;
+  const parent = link.startedAt === autonomy?.startedAt ? autonomy : null;
+  const previousParent = parent ? undefined : autonomyHistory?.find(episode => episode.startedAt === link.startedAt && !episode.enabled);
+  const replacementAt = !parent && autonomy && Date.parse(autonomy.startedAt) <= now ? autonomy.startedAt : undefined;
+  return limitTurboToAutonomy(turbo, parent ?? previousParent ?? null, now, replacementAt);
+}
+
+function limitTurboToAutonomy(turbo: TurboSetting, parent: AutonomySetting | null, now: number,
+  replacementAt?: string, actor: SeatTickSettingsActor | null = null): TurboSetting {
+  if (parent && autonomyActive(parent, now)) {
+    return laterTurboDeadline(turbo.until, parent.until) ? { ...turbo, until: parent.until } : turbo;
+  }
+  const expiry = parent?.enabled && parent.until && Date.parse(parent.until) <= now ? parent.until : null;
+  const endedAt = expiry ?? parent?.endedAt ?? replacementAt ?? new Date(now).toISOString();
+  const ended = endedTurbo(turbo, Date.parse(endedAt))!;
+  if (!ended.enabled) return ended;
+  return { ...ended, until: endedAt, enabled: false, endedAt,
+    endReason: expiry ? "expired" : parent?.endReason ?? "turned-off", updatedAt: endedAt,
+    credits: endCredits(ended.credits, endedAt, actor, null) };
+}
+
+/** Update the materialized deadline in the same write as an authorized autonomy edit. */
+export function syncTurboAutonomy(turbo: TurboSetting | null, previousAutonomy: AutonomySetting | null, autonomy: AutonomySetting | null,
+  at: string, actor: SeatTickSettingsActor): TurboSetting | null {
+  if (!turbo?.enabled || !turbo.autonomyEpisode) return turbo;
+  const parent = turbo.autonomyEpisode.startedAt === autonomy?.startedAt ? autonomy : null;
+  if (!parent || !autonomyActive(parent, Date.parse(at))) return limitTurboToAutonomy(turbo, parent, Date.parse(at), at, actor);
+  if (turbo.until === parent.until) return turbo;
+  const extending = laterTurboDeadline(parent.until, turbo.until);
+  if (extending && (!previousAutonomy || !operatorMayBind(actor)
+    || !laterTurboDeadline(parent.until, previousAutonomy.until)
+    || (turbo.autonomyEpisode.boundUntil === undefined && turbo.until !== previousAutonomy.until))) return turbo;
+  let credits = turbo.credits;
+  // A separate finite approval keeps its own cutoff when only autonomy changes.
+  if (extending && credits.approved && (credits.until === undefined || !Number.isFinite(Date.parse(credits.until)))) {
+    credits = endCredits(credits, at, actor, "extended without paid-credit approval");
+  }
+  return { ...turbo, until: parent.until, updatedAt: at, credits };
+}
 
 /**
  * Apply one change. Only the operator (`gateway`) enables, extends or approves
@@ -141,7 +217,8 @@ const NO_CREDITS: TurboCredits = { approved: false, accounts: [], approvedAt: nu
  * always with a why. Everyone else is refused.
  */
 export function changeTurbo(current: TurboSetting | null | undefined, raw: TurboChange,
-  context: { at: string; actor: SeatTickSettingsActor; turbo?: TurboChangeContext }, project: string): TurboSetting | null {
+  context: { at: string; actor: SeatTickSettingsActor; instructionActor?: SeatTickSettingsActor; turbo?: TurboChangeContext },
+  project: string, autonomy?: AutonomySetting | null): TurboSetting | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("turbo must be an object");
   const { actor, at } = context;
   const operator = actor.kind === "gateway";
@@ -154,22 +231,34 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
   const enabled = Object.hasOwn(raw, "enabled") ? raw.enabled : previous?.enabled ?? false;
   if (typeof enabled !== "boolean") throw new Error("turbo.enabled must be a boolean");
   const starting = enabled && !previous?.enabled;
-  let until = previous?.enabled ? previous.until : new Date(now + TURBO_DEFAULT_HOURS * HOUR).toISOString();
+  const defaultUntil = new Date(now + TURBO_DEFAULT_HOURS * HOUR).toISOString();
+  let until = previous?.enabled ? previous.until : defaultUntil;
   const timed = Object.hasOwn(raw, "hours");
-  if (timed) {
+  const mayBind = operatorMayBind(actor) && operatorMayBind(context.instructionActor ?? actor);
+  const bind = raw.hours === "episode" || (!timed && starting && mayBind && autonomyActive(autonomy, now));
+  let autonomyEpisode = starting ? undefined : previous?.autonomyEpisode;
+  if (bind) {
+    if (!mayBind) throw new Error("only the operator may bind Turbo to an autonomy episode");
+    if (!enabled || !autonomy || !autonomyActive(autonomy, now)) throw new Error("turbo.hours 'episode' requires enabled Turbo and active full autonomy");
+    until = autonomy.until;
+    autonomyEpisode = { project, startedAt: autonomy.startedAt, boundUntil: until };
+  } else if (timed) {
+    if (operator || autonomyEpisode?.boundUntil !== undefined) autonomyEpisode = undefined;
     if (raw.hours === null) until = null;
-    else if (typeof raw.hours !== "number" || !(TURBO_HOURS as readonly number[]).includes(raw.hours)) throw new Error("turbo.hours must be 1, 2, 4 or 8, or null for until turned off");
+    else if (typeof raw.hours !== "number" || !(TURBO_HOURS as readonly number[]).includes(raw.hours)) throw new Error("turbo.hours must be 1, 2, 4 or 8, 'episode', or null for until turned off");
     else until = new Date(now + raw.hours * HOUR).toISOString();
   }
-  const extending = enabled && !!previous?.enabled && timed
-    && (previous.until !== null && (until === null || Date.parse(until) > Date.parse(previous.until)));
+  const extending = enabled && !!previous?.enabled && timed && laterTurboDeadline(until, previous.until);
   if (!operator && (starting || extending)) throw new Error("only the operator may turn Turbo on or extend it; the seat may only shorten or turn it off");
 
   if (Object.hasOwn(raw, "credits") && typeof raw.credits !== "boolean") throw new Error("turbo.credits must be a boolean");
+  // Omitting hours still confirms only the default paid window.
+  const separatePaidWindow = bind && !timed;
+  const paidUntil = separatePaidWindow && laterTurboDeadline(until, defaultUntil) ? defaultUntil : until;
   if (raw.credits === true) {
     if (!operator) throw new Error("only the operator may approve paid credits");
     if (!(starting || (enabled && timed))) throw new Error("paid credits are approved only when the operator enables or extends Turbo");
-    if (until === null) throw new Error("paid credits need a finite Turbo of 1–8 h; «until turned off» is not offered with credits");
+    if (paidUntil === null || Date.parse(paidUntil) - now > 8 * HOUR) throw new Error("paid credits need a finite Turbo of 1–8 h; «until turned off» is not offered with credits");
     const accounts = Array.isArray(raw.creditAccounts) ? [...new Set(raw.creditAccounts.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()))] : [];
     if (!accounts.length) throw new Error("turbo.creditAccounts must name the accounts that would spend credits");
     const allowed = context.turbo?.allowedAccounts;
@@ -190,7 +279,8 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
 
   let credits = starting ? NO_CREDITS : previous!.credits;
   if (raw.credits === true) {
-    credits = { approved: true, accounts: [...new Set(raw.creditAccounts!.map(id => id.trim()))], approvedAt: at, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null };
+    credits = { approved: true, accounts: [...new Set(raw.creditAccounts!.map(id => id.trim()))], approvedAt: at, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null,
+      ...(separatePaidWindow && paidUntil ? { until: paidUntil } : {}) };
   } else if (raw.credits === false) {
     credits = endCredits(credits, at, actor, why);
   } else if (extending || (timed && until === null)) {
@@ -199,10 +289,13 @@ export function changeTurbo(current: TurboSetting | null | undefined, raw: Turbo
   }
   if (starting) {
     const startedAt = previous && Date.parse(previous.startedAt) >= now ? new Date(Date.parse(previous.startedAt) + 1).toISOString() : at;
-    return { enabled: true, startedAt, until, endedAt: null, endReason: null, updatedAt: at, setBy: actor, why,
+    return { enabled: true, startedAt, until, ...(autonomyEpisode ? { autonomyEpisode } : {}), endedAt: null, endReason: null, updatedAt: at, setBy: actor, why,
       plan: context.turbo?.plan ?? [], credits, switches: [] };
   }
-  return { ...previous!, until, updatedAt: at, setBy: actor, why, credits };
+  const next = { ...previous!, until, updatedAt: at, setBy: actor, why, credits };
+  if (autonomyEpisode) next.autonomyEpisode = autonomyEpisode;
+  else delete next.autonomyEpisode;
+  return next;
 }
 
 /** The episode's key, also the prefix of its notice keys. */
@@ -210,10 +303,12 @@ export function turboEpisodeKey(setting: Pick<TurboSetting, "startedAt">): strin
 
 /** Whether the guard should let this account spend credits for this project's conversations now. */
 export function turboCreditExempt(setting: TurboSetting | null | undefined, accountId: string | null | undefined, now: number): boolean {
-  if (!accountId || !turboActive(setting, now) || !setting?.credits.approved || !setting.until || !setting.credits.approvedAt) return false;
+  if (!accountId || !turboActive(setting, now) || !setting?.credits.approved || !setting.credits.approvedAt) return false;
+  const deadline = turboPaidDeadline(setting);
+  if (!deadline) return false;
   const approvedAt = Date.parse(setting.credits.approvedAt);
-  const until = Date.parse(setting.until);
-  return approvedAt <= now && until > approvedAt && until - approvedAt <= 8 * HOUR && setting.credits.accounts.includes(accountId);
+  const until = Date.parse(deadline);
+  return approvedAt <= now && now < until && until - approvedAt <= 8 * HOUR && setting.credits.accounts.includes(accountId);
 }
 
 export type TurboAccountReading = { limits: EngineLimits | null; stale: boolean } | null;
@@ -272,18 +367,20 @@ function tierSummary(plan: readonly TurboPlanAccount[], label: (id: string) => s
 
 /** The overlay every wake carries while Turbo is on (§2.4). `unchanged`: the seat already saw this revision. */
 export function turboMandate(setting: TurboSetting | null | undefined, now: number, unchanged = false, label?: (id: string) => string, compact = false): string[] {
-  if (!turboActive(setting, now)) return [];
-  label ??= planLabel(setting!.plan);
-  const until = setting!.until ?? "turned off";
-  const approved = setting!.credits.approved ? setting!.credits.accounts.map(label) : [];
+  setting = endedTurbo(setting, now);
+  if (!setting || !turboActive(setting, now)) return [];
+  label ??= planLabel(setting.plan);
+  const until = setting.until ?? "turned off";
+  const approved = setting.credits.approved ? setting.credits.accounts.map(label) : [];
+  const paidUntil = turboPaidDeadline(setting) ?? until;
   if (unchanged) {
-    return ["", `Turbo on until ${until}, ${approved.length ? `paid credits approved (${approved.join(", ")})` : "no paid credits"}; fastest tier per allowed Codex account; seat_tick_settings turbo has the table and progress.`];
+    return ["", `Turbo on until ${until}, ${approved.length ? `paid credits approved (${approved.join(", ")}) until ${paidUntil}` : "no paid credits"}; fastest tier per allowed Codex account; seat_tick_settings turbo has the table and progress.`];
   }
   const credits = approved.length
-    ? `Paid credits: approved for ${approved.join(", ")} on this project until ${until}.`
+    ? `Paid credits: approved for ${approved.join(", ")} on this project until ${paidUntil}.`
     : `Paid credits: not approved; Delegatus ends Turbo on a credit-holding account at ${TURBO_CREDIT_MARGIN_PERCENT} %.`;
-  if (compact) return ["", `Turbo on until ${until} (operator): allowed Codex accounts use included limits faster, fastest catalog tier (${tierSummary(setting!.plan, label)}). ${credits} Delegatus switches live Codex. Set serviceTier for upcoming stages (override-stage, no applyNow) and launches (spawn/create). Accounts/bindings/worker limits/Claude unchanged.`];
-  return ["", `Turbo on until ${until} (operator). Allowed Codex accounts may spend included limits faster: each runs its fastest catalog tier (${tierSummary(setting!.plan, label)}). ${credits} Delegatus switches live Codex conversations itself. You decide upcoming Codex stages and new Codex launches: set serviceTier (override-stage, no applyNow; spawn/create). Accounts, bindings, worker limits and Claude unchanged.`];
+  if (compact) return ["", `Turbo on until ${until} (operator): allowed Codex accounts use included limits faster, fastest catalog tier (${tierSummary(setting.plan, label)}). ${credits} Delegatus switches live Codex. Set serviceTier for upcoming stages (override-stage, no applyNow) and launches (spawn/create). Accounts/bindings/worker limits/Claude unchanged.`];
+  return ["", `Turbo on until ${until} (operator). Allowed Codex accounts may spend included limits faster: each runs its fastest catalog tier (${tierSummary(setting.plan, label)}). ${credits} Delegatus switches live Codex conversations itself. You decide upcoming Codex stages and new Codex launches: set serviceTier (override-stage, no applyNow; spawn/create). Accounts, bindings, worker limits and Claude unchanged.`];
 }
 
 /** Revision of the overlay the seat holds; a change shows the full text again. */

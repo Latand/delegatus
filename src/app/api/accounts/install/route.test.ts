@@ -25,7 +25,7 @@ const HELD = `#!/usr/bin/env bash
 echo "Unpacking"
 while [ ! -e "$HOME/go" ]; do sleep 0.05; done
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\\necho "2.1.332 (Claude Code)"\\n' > "$HOME/.local/bin/claude"
+printf '#!/bin/sh\\necho "2.1.334 (Claude Code)"\\n' > "$HOME/.local/bin/claude"
 chmod +x "$HOME/.local/bin/claude"
 `;
 

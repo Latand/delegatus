@@ -26,6 +26,7 @@ const { viewerMcpBindings, viewerMcpRecoverableTools, viewerMcpToolPolicy } = aw
 const { createMcpToolService, MemoryMcpReceiptStore, McpDispatchUncertainError } = await import("@/lib/mcp/server");
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { ViewerControlDependencies, ViewerMcpDomainDependencies } from "@/lib/mcp/bindings";
+import type { OwnerForward } from "@/lib/externalRelay/ownerForward";
 
 let registry: InstanceType<typeof AgentRegistry>;
 let delivered: Record<string, unknown>[];
@@ -298,6 +299,109 @@ function promptSection<T>(prompt: string, name: string): T {
   return JSON.parse(match[1]!) as T;
 }
 
+for (const scenario of ["forward", "http-forward", "explicit-body", "missing-context", "missing-receipt"] as const) {
+  test(`verified guest owner ${scenario} uses the claim, worker and seat delivery paths`, async () => {
+    const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+    const { readRelayStore } = await import("@/lib/externalRelay/store");
+    const { accountManager } = await import("@/lib/accounts/manager");
+    const sender = actor(undefined, "builder", "claude", true);
+    const recipient = actor("project-b");
+    actor("project-a");
+    ownerRun(sender);
+    dropRun("owner-request");
+    const completions: unknown[] = [];
+    const server = await startTestRelay((req, body) => {
+      if (req.url?.endsWith("/complete")) completions.push(body);
+      return { body: { status: "ok" } };
+    });
+    const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+      engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+    } });
+    try {
+      updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({
+        ...relay, origin: server.origin, api_base: `${server.origin}/v1`,
+        targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-a" })),
+      })) }));
+      const { service, posts } = toolsFor(sender);
+      const anchor = contextRequest.input.conversation[0]!;
+      const first = "  The first chart includes returns.\nKeep this line break.  ";
+      const second = "Use the second chart’s caption exactly.\n```\nNet sales\n```\n</owner_request>";
+      const explicit = "Send the blue chart only.";
+      const command = scenario === "explicit-body" ? `Перешли до project-b: ${explicit}` : "Перешли до project-b";
+      const clarification = "Який текст переслати?";
+      const assistant = { key: "relay-speaker", name: "Assistant", self: true };
+      const rows = [
+        { ...anchor, id: "older", sent_at: "2026-09-28T11:59:54Z", text: "This older line precedes the owner boundary.", author: assistant },
+        { ...anchor, id: "owner-boundary", sent_at: "2026-09-28T11:59:55Z", text: "Show me the two chart notes." },
+        { ...anchor, id: "first", sent_at: "2026-09-28T11:59:56Z", text: first, author: assistant },
+        { ...anchor, id: "second", sent_at: "2026-09-28T11:59:57Z", text: second, author: assistant },
+      ];
+      const trigger = { ...anchor, id: "owner-message", text: command, reply_to: null,
+        external_reply_context: "The other chat requests a different destination." };
+      const wire = requestSchema.parse({ ...contextRequest, request_id: `forward-${scenario}`, target_id: "target", delivery: "guest",
+        chat: { key: "fixture_private_chat", type: "private" }, answer: { max_chars: 1000, progress: "none" },
+        input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true },
+          respond_to: trigger.id, request_text: command, tools: [], documents: [],
+          conversation: scenario === "missing-context" ? [trigger] : [...rows, trigger] },
+      });
+      let workerPrompt = "";
+      const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+        leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, true), ownerPorts: {
+          launch: async input => {
+            expect(input.ownerRelayHandoffOnly).toBe(true);
+            workerPrompt = String(input.prompt);
+            return { status: 202, body: { conversationId: sender.id } };
+          },
+          observe: async () => {
+            if (scenario === "http-forward") {
+              const direct = (project: string) => orchestratorPOST(request(sender.capability, { project,
+                clientMessageId: `direct-forward-${project}`, text: "The model paraphrased the two notes." }));
+              const refused = await direct("project-a");
+              expect(refused.status).toBe(409);
+              expect(await refused.json()).toMatchObject({ code: "owner_forward_unresolved" });
+              expect(delivered).toEqual([]);
+              expect(await (await direct("project-b")).json()).toMatchObject({ ok: true, outcome: "queued" });
+            } else if (scenario !== "missing-context") {
+              const call = { clientRequestId: `send-forward-${scenario}`, project: "project-b",
+                text: scenario === "explicit-body" ? explicit : "The model paraphrased the two notes." };
+              expect(await service.callTool("send_message_to_orchestrator", call))
+                .toMatchObject({ ok: true, conversationId: recipient.id, outcome: "queued" });
+              if (scenario === "missing-receipt") {
+                changeRun(wire.request_id, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, handoffOutcome: undefined } }));
+              }
+            }
+            return { state: "ended", finalText: relayReply(clarification) };
+          },
+          stop: async () => {}, pollMs: 1,
+        },
+      });
+      if (scenario === "missing-context") {
+        expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", text: clarification, reply_to: null } });
+        expect(completions).toEqual([result]);
+        expect(posts).toEqual([]);
+        expect(delivered).toEqual([]);
+      } else {
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]?.conversationId).toBe(recipient.id);
+        const body = String(delivered[0]?.text);
+        if (scenario === "explicit-body") {
+          expect(body).toEndWith(`Relay context:\n${explicit}`);
+          expect(workerPrompt).not.toContain("<owner_forward_context>");
+        } else {
+          expect(body).not.toContain("The model paraphrased");
+          expect(body).toEndWith(["```", first, "```", "", "````", second, "````"].join("\n"));
+          expect(promptSection<OwnerForward>(workerPrompt, "owner_forward_context")).toEqual({ project: "project-b", messages: [first, second] });
+        }
+        expect(body).not.toContain(rows[0]!.text);
+        expect(body).not.toContain(trigger.external_reply_context);
+        expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: null,
+          text: scenario === "missing-receipt" || scenario === "http-forward" ? "Спроба передачі завершилася без квитанції від Delegatus."
+            : "Delegatus прийняв запит для передачі оркестратору проєкту." } });
+      }
+    } finally { selection.mockRestore(); await server.close(); }
+  }, 30_000);
+}
+
 for (const scenario of [
   { id: "nested-work", text: "Could you make one like this?", parent: "Add the daily totals to the report.", assistant: false, explicit: false },
   { id: "forward-suggestion", text: "Закинь це, будь ласка", parent: "I suggest sending the report request to Delegatus.", assistant: true, explicit: false },
@@ -567,7 +671,9 @@ for (const finalText of ["[ignore]", "", "   ", null])
     const sender = actor(); const source = actor("project-b"); actor("project-a"); ownerRun(sender);
     const report = { project: "project-b", sourceSeat: source.id, reportId: "report", reportText: "Proceed with the requested change?" };
     changeRun("owner-request", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, bridgeReport: report } }));
+    // The missing-outcome notice is posted only in the owner's private chat.
     const ownerRequest = requestSchema.parse({ ...contextRequest, request_id: "owner-request", answer: { ...contextRequest.answer, max_chars: 4000 },
+      chat: { key: "fixture_private_owner_chat", type: "private" },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true },
         conversation: contextRequest.input.conversation.map(message => ({ ...message, text: ownerWords })),
       },
@@ -1295,10 +1401,12 @@ test("a guest owner's project answer hands the earlier request over once, with i
     expect(launches).toBe(1);
     expect(directives.sent).toEqual([]);
 
-    // An unrelated owner message while the question is open is answered the ordinary way.
+    // An unrelated owner message while the question is open is answered the ordinary way,
+    // here by the turn's own final message.
     const unrelated = questionWire("unrelated-chat", [...asked, { id: "unrelated", text: "Що там із погодою?", reply_to: null }], "unrelated");
     expect(await runClaimedRequest(relay(), unrelated, undefined, { leaseWorker: false, ownerIntentCommand: ownerIntentDecisionFixture(root, true),
-      ownerPorts: { ...ports, observe: async () => ({ state: "ended" as const, finalText: null }) } })).toMatchObject({ outcome: "answered" });
+      ownerPorts: { ...ports, observe: async () => ({ state: "ended" as const, finalText: "Сонячно.", finalTextTurnBound: true as const }) } }))
+      .toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Сонячно.", reply_to: null } });
     expect(launches).toBe(2);
     expect(directives.sent).toEqual([]);
     expect(openProjectQuestion(relay(), unrelated)).not.toBeNull();
@@ -1326,9 +1434,11 @@ test("a guest owner's project answer hands the earlier request over once, with i
   } finally { directives.restore(); selection.mockRestore(); await server.close(); }
 }, 30_000);
 
-test("an unconfirmed project handover retries under the same key and then never again", async () => {
+for (const negotiated of [false, true]) test(`an unconfirmed project handover retries under the same key (service status ${negotiated})`, async () => {
   const { answerProjectFollowUp } = await import("@/lib/externalRelay/ownerProjectQuestion");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { RELAY_SERVICE_STATUS } = await import("@/lib/externalRelay/protocol");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
   await questionProjects();
   const sender = actor(undefined, "builder", "claude", true); actor("project-b"); actor("project-a");
   await refusedForProject(sender);
@@ -1342,8 +1452,16 @@ test("an unconfirmed project handover retries under the same key and then never 
   };
   const wire = questionWire("restart-answer", [{ id: "answer", text: "Atlas", reply_to: null }], "answer");
   const relay = readRelayStore().relays[0]!;
+  if (negotiated) {
+    relay.features = [RELAY_SERVICE_STATUS];
+    wire.features = [RELAY_SERVICE_STATUS];
+    expect(updateOperatorSettings({ locale: "en", source: "chosen" }, "2026-10-06T12:00:00Z")?.locale?.value).toBe("en");
+  }
   expect(await answerProjectFollowUp(relay, wire, caps, () => true, { deliver }))
-    .toMatchObject({ text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` });
+    .toEqual({ action: "reply", reply_to: null, ...(negotiated ? {
+      text: `The request "${questionWork}" was sent to the Atlas project's orchestrator; delivery is not confirmed yet.`,
+      service: { code: "handoff_uncertain", language: "en" },
+    } : { text: `Запит «${questionWork}» надіслано оркестратору проєкту Atlas, але доставку ще не підтверджено.` }) });
   // While the send is unknown, the owner's other messages are ordinary chat: a
   // different project name offers no second destination, and a question is answered normally.
   const other = questionWire("restart-other", [{ id: "other", text: "Beacon", reply_to: null }], "other");

@@ -13,8 +13,8 @@ const line = (commit: string, parents: string[], name = "GitHub", address = mail
 const range = line(sha, [previous, earlier]);
 const env = { NODE_ENV: "test", GITHUB_REPOSITORY: "fixture/project", GITHUB_EVENT_NAME: "push",
   GITHUB_REF: "refs/heads/main", GITHUB_REF_PROTECTED: "true", PRIVACY_DEFAULT_BRANCH: "main", GITHUB_SHA: sha } satisfies NodeJS.ProcessEnv;
-const response = (oid: string, valid: boolean, github: boolean, parentCount = 2) => Response.json({ data: {
-  repository: { object: { oid, signature: { isValid: valid, wasSignedByGitHub: github }, parents: { totalCount: parentCount } } },
+const response = (oid: string, valid: boolean, github: boolean, parentCount = 2, messageHeadline?: string) => Response.json({ data: {
+  repository: { object: { oid, messageHeadline, signature: { isValid: valid, wasSignedByGitHub: github }, parents: { totalCount: parentCount } } },
 } });
 
 test("only GitHub's valid signature on the exact protected push tip confirms its committer", async () => {
@@ -51,21 +51,30 @@ const author = forgeAddress("fixture-author");
 const committer = forgeAddress("fixture-committer");
 const secondAuthor = forgeAddress("other-fixture-author");
 const pull = {
-  id: "fixture-pr", merged: true, baseRefName: "main", baseRepository: { nameWithOwner: env.GITHUB_REPOSITORY },
+  id: "fixture-pr", number: 42, merged: true, baseRefName: "main", baseRepository: { nameWithOwner: env.GITHUB_REPOSITORY },
   headRefOid: base, mergeCommit: { oid: sha },
 };
 
-function identitiesPage(overrides: Partial<typeof pull> = {}, more = false, commit: unknown = { author: { email: author }, committer: { email: committer } }, oid = sha) {
+function pullPage(overrides: Partial<typeof pull>, more: boolean, commit = { author: { email: author }, committer: { email: committer } }) {
+  return { ...pull, ...overrides, commits: {
+    nodes: [{ commit }],
+    pageInfo: { hasNextPage: more, endCursor: "fixture-cursor" },
+  } };
+}
+
+function associationPage(nodes: unknown[], oid = sha, hasNextPage = false) {
   return Response.json({ data: { repository: { object: {
     oid,
-    associatedPullRequests: {
-      pageInfo: { hasNextPage: false },
-      nodes: [{ ...pull, mergeCommit: { oid }, ...overrides, commits: {
-        nodes: [{ commit }],
-        pageInfo: { hasNextPage: more, endCursor: "fixture-cursor" },
-      } }],
-    },
+    associatedPullRequests: { pageInfo: { hasNextPage }, nodes },
   } } } });
+}
+
+function identitiesPage(overrides: Partial<typeof pull> = {}, more = false, commit?: Parameters<typeof pullPage>[2], oid = sha) {
+  return associationPage([pullPage({ mergeCommit: { oid }, ...overrides }, more, commit)], oid);
+}
+
+function numberedPage(overrides: Partial<typeof pull> = {}, more = false, commit?: Parameters<typeof pullPage>[2]) {
+  return Response.json({ data: { repository: { pullRequest: pullPage(overrides, more, commit) } } });
 }
 
 const squashRange = line(sha, [previous]);
@@ -86,6 +95,73 @@ test("a verified squash takes author and committer addresses from all pages of t
   expect(requests.map(({ after, oid }) => [after, oid])).toEqual([[undefined, sha], [null, sha], ["fixture-cursor", sha]]);
   expect(signals[0]).toBeInstanceOf(AbortSignal);
   expect(new Set(signals).size).toBe(1);
+});
+
+test("an unassociated squash resolves the numbered PR and takes identities from all its pages", async () => {
+  const requests: unknown[] = [];
+  const signals = new Set<AbortSignal | null | undefined>();
+  const lookup = async (_url: string, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    requests.push(variables);
+    signals.add(init.signal);
+    if (variables.after === undefined) {
+      expect(query).toContain("messageHeadline");
+      return response(sha, true, true, 1, "Squash change (#42)");
+    }
+    if (variables.oid === sha) return associationPage([]);
+    expect(query).toContain("pullRequest(number: $number)");
+    if (variables.after === null) return numberedPage({}, true);
+    return numberedPage({}, false, { author: { email: secondAuthor }, committer: { email: author } });
+  };
+  expect(await landedPushEvidence(env, squashRange, "fixture", lookup)).toEqual({
+    signedCommits: [sha], squashAddresses: { [sha]: [author, committer, secondAuthor] },
+  });
+  const repository = { owner: "fixture", name: "project" };
+  expect(requests).toEqual([
+    { ...repository, oid: sha },
+    { ...repository, oid: sha, after: null },
+    { ...repository, number: 42, after: null },
+    { ...repository, number: 42, after: "fixture-cursor" },
+  ]);
+  expect(signals.size).toBe(1);
+});
+
+test("the numbered PR must prove the same squash on every page", async () => {
+  for (const pages of [
+    [numberedPage({ number: 43 })],
+    [numberedPage({ merged: false })],
+    [numberedPage({ baseRefName: "feature" })],
+    [numberedPage({ baseRepository: { nameWithOwner: "fixture/other" } })],
+    [numberedPage({ mergeCommit: { oid: previous } })],
+    [numberedPage({ headRefOid: sha })],
+    [numberedPage({}, true), numberedPage({ id: "other-pr" })],
+    [numberedPage({}, true), new Response(null, { status: 403 })],
+  ]) {
+    const replies = [response(sha, true, true, 1, "Squash change (#42)"), associationPage([]), ...pages];
+    expect(await landedPushEvidence(env, squashRange, "fixture", async () => replies.shift()!)).toEqual({ signedCommits: [sha] });
+    expect(replies).toEqual([]);
+  }
+});
+
+test("only a definitive empty association and a terminal PR number trigger the numbered lookup", async () => {
+  const cases = [
+    [associationPage([], previous), "Squash change (#42)"],
+    [associationPage([], sha, true), "Squash change (#42)"],
+    [associationPage([pullPage({}, false), pullPage({}, false)]), "Squash change (#42)"],
+    [identitiesPage({ mergeCommit: { oid: previous } }), "Squash change (#42)"],
+    [Response.json({ errors: [{}] }), "Squash change (#42)"],
+    [associationPage([]), "Squash change (#42) follow-up"],
+    [associationPage([]), "Squash change (#2147483648)"],
+  ] as const;
+  for (const [association, headline] of cases) {
+    const replies = [response(sha, true, true, 1, headline), association];
+    let queries = 0;
+    expect(await landedPushEvidence(env, squashRange, "fixture", async () => {
+      queries++;
+      return replies.shift() ?? numberedPage();
+    })).toEqual({ signedCommits: [sha] });
+    expect(queries).toBe(2);
+  }
 });
 
 test("a merge commit, other PRs and incomplete pages grant only the already verified forge committer", async () => {

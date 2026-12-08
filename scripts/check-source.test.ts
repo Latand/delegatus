@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { checkSource } from "./check-source";
 import { isolatedEnvironment } from "./local-gate";
 import { fixtureGitEnv } from "./local-gate.fixture";
@@ -63,6 +64,56 @@ test.each([0, 7])("the documented source-check CLI passes arguments and cleans u
   expect(exit).toBe(code === 0 ? 0 : 1);
   if (code) expect(error).toContain(`failed (${code})`);
   expect(fs.existsSync(path.dirname(result.cwd))).toBeFalse();
+}, 30_000);
+
+test("source exports and test startup homes exclude an inherited OpenCode store", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "source-check-opencode-"));
+  roots.push(root);
+  const source = path.join(root, "source");
+  fs.mkdirSync(source);
+  execFileSync("git", ["init", "-q"], { cwd: source, env: fixtureGitEnv() });
+  const outside = path.join(root, "outside.db");
+  const scanner = path.join(import.meta.dir, "../src/lib/scanner");
+  {
+    using db = new Database(outside);
+    db.exec(fs.readFileSync(path.join(scanner, "fixtures/opencode-v2.4.5.sql"), "utf8"));
+    db.query("INSERT INTO project VALUES ('global', ?, NULL)").run(root);
+    db.query("INSERT INTO session_v2 VALUES ('ses_outer', 'global', 'outer', ?, NULL, 'Fictional outer session', '2.4.5', 1, 1)").run(root);
+    db.exec(`INSERT INTO session_message VALUES ('msg_outer', 'ses_outer', 'user', 1, 1, 1, '{"text":"Fictional fixture note."}')`);
+  }
+  const command = [process.execPath, "-e", `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import path from "node:path";
+    import { openCodeDatabasePath, readOpenCodeInventory, readOpenCodeNativeSession } from ${JSON.stringify(path.join(scanner, "opencodeNative.ts"))};
+    assert.equal(process.env.OPENCODE_DB, undefined);
+    assert.deepEqual(readOpenCodeInventory()?.sessions, []);
+    const local = path.join(process.env.XDG_DATA_HOME, "fixture.db");
+    fs.copyFileSync(process.argv[1], local);
+    process.env.OPENCODE_DB = local;
+    assert.equal(openCodeDatabasePath(), local);
+    assert.equal(readOpenCodeInventory()?.sessions[0]?.id, "ses_outer");
+    assert.match(readOpenCodeNativeSession(local, "ses_outer", () => true)?.value?.toString(), /Fictional fixture note/);
+  `, outside];
+  const inherited: NodeJS.ProcessEnv = { ...isolatedEnvironment(path.join(root, "environment"), process.env), OPENCODE_DB: outside };
+  delete inherited.LLV_TEST_STARTUP_HOME;
+  const exported = Bun.spawn([process.execPath, path.join(import.meta.dir, "check-source.ts"), "--", ...command], {
+    cwd: source, env: inherited, stdout: "pipe", stderr: "pipe",
+  });
+  children.push(exported);
+  const [error, exit] = await Promise.all([new Response(exported.stderr).text(), exported.exited]);
+  expect(exit, error).toBe(0);
+
+  const startup = Bun.spawnSync([process.execPath, "-e", `
+    import { prepareTestHome } from ${JSON.stringify(path.join(import.meta.dir, "check-test-home.ts"))};
+    const prepared = prepareTestHome();
+    if (!prepared) throw new Error("test home did not prepare");
+    try {
+      const child = Bun.spawnSync(${JSON.stringify(command)}, { env: prepared.env, stdout: "inherit", stderr: "inherit" });
+      process.exitCode = child.exitCode;
+    } finally { prepared.release(); }
+  `], { cwd: source, env: inherited });
+  expect(startup.exitCode, startup.stderr.toString()).toBe(0);
 }, 30_000);
 
 // Review regression: the admission worker reports a signalled command as the
