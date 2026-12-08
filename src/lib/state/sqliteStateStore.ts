@@ -6,6 +6,7 @@ import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskList
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
 import { blockingWaitRole, type StateLockHolder } from "@/lib/blockingWaits";
@@ -673,6 +674,7 @@ const stateSchema = [
     FOREIGN KEY(collection) REFERENCES state_collections(collection) ON DELETE CASCADE
   )`,
   ...legatusTimerSchema,
+  ...rolePanelSchema,
   `CREATE INDEX IF NOT EXISTS role_memory_merge_target ON state_rows(json_extract(value_json,'$.mergedInto'), row_key)
     WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
       AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL`,
@@ -710,6 +712,10 @@ const stateSchema = [
   `CREATE TABLE IF NOT EXISTS pipeline_control_ownership (
     control_key TEXT PRIMARY KEY,
     binding_json TEXT NOT NULL CHECK(json_valid(binding_json))
+  )`,
+  `CREATE TABLE IF NOT EXISTS task_append_receipts (
+    claim_generation TEXT PRIMARY KEY,
+    answer_json TEXT NOT NULL CHECK(json_valid(answer_json))
   )`,
   `CREATE TABLE IF NOT EXISTS pipeline_request_receipts (
     collection TEXT NOT NULL,
@@ -1003,6 +1009,7 @@ function openRawDatabase(filename: string): Database {
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
+        backfillRolePanel(db, names);
         installTaskTimes(db);
         if (!names.has("role_memory_snapshot_wording")) backfillRuleSnapshotHashes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
@@ -1062,7 +1069,16 @@ function isBusyError(error: unknown): boolean {
   return /database is (?:locked|busy)|SQLITE_BUSY/i.test(message);
 }
 
-function withImmediateTransaction<T>(db: Database, busyMessage: string, operation: () => T, collection?: string): T {
+/** Runs with the state writer admitted. Commit synchronously or throw to roll back. */
+export type StateCommitFence = (commit: () => void, databaseFilename: string) => void;
+
+function withImmediateTransaction<T>(
+  db: Database,
+  busyMessage: string,
+  operation: () => T,
+  collection?: string,
+  withCommit?: StateCommitFence,
+): T {
   assertOperationLease();
   stateLockAttempt(`state.transaction.${collection ?? "import"}`, () => db.exec("BEGIN IMMEDIATE"), collection);
   noteWriterAdmitted();
@@ -1080,8 +1096,12 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
     }
     const after = db.query<{ changes: number }, []>("SELECT total_changes() AS changes").get()!.changes;
     injectWriteFault("commit", collection);
-    assertOperationLease();
-    db.exec("COMMIT");
+    const commit = () => {
+      assertOperationLease();
+      db.exec("COMMIT");
+    };
+    if (withCommit) withCommit(commit, db.filename);
+    else commit();
     if (after > before) noteStateCommit();
     return result;
   } catch (error) {
@@ -1091,13 +1111,19 @@ function withImmediateTransaction<T>(db: Database, busyMessage: string, operatio
     throw classifyStateError(error, "state transaction");
   } finally {
     const heldMs = performance.now() - holdStart;
-    if (heldMs >= 50) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
+    if (heldMs >= 1000) console.warn(`[state transaction-hold] ${JSON.stringify({ collection, heldMs: Math.round(heldMs), pid: process.pid, role: blockingWaitRole() })}`);
   }
 }
 
-export async function stateTransactionAsync<T>(filename: string, collection: string, operation: (db: Database) => T, afterCommit?: (result: T) => void): Promise<T> {
+export async function stateTransactionAsync<T>(
+  filename: string,
+  collection: string,
+  operation: (db: Database) => T,
+  afterCommit?: (result: T) => void,
+  withCommit?: StateCommitFence,
+): Promise<T> {
   return waitForStateLock(`state.transaction.${collection}`, () => withStateWriter(filename, (db) => {
-    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection);
+    const result = withImmediateTransaction(db, "state transaction is busy", () => operation(db), collection, withCommit);
     // Apply the committed baseline before yielding to queued edits. Keep
     // bookkeeping failures from replaying a transaction that already committed.
     try { afterCommit?.(result); }
@@ -3737,7 +3763,7 @@ export class SqliteStateCollection<T> {
   }
 
   async mutate<R>(
-    operation: (records: T[], persist: (records?: readonly T[]) => Promise<void>) => Promise<R> | R,
+    operation: (records: T[], persist: (records?: readonly T[], withCommit?: StateCommitFence) => Promise<void>) => Promise<R> | R,
     beforePersist?: (context: StateMutationContext<T>) => void,
     controllerOnly = false,
     lockWaitMs?: number,
@@ -3751,9 +3777,9 @@ export class SqliteStateCollection<T> {
       const source = keys ? keys.flatMap(key => { const row = this.get(key); return row ? [row] : []; })
         : controllerOnly ? this.loadControllerReadonly() : this.loadReadonly();
       const session = this.track(source);
-      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records) => {
+      return await awaitLeasedOperation("state.mutation-callback", () => operation(session.records, async (records, withCommit) => {
         await stateTransactionAsync(this.filename, this.options.collection,
-          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply());
+          db => this.persistSession(lease, session, beforePersist, records, db), apply => apply(), withCommit);
       }));
     } finally {
       await this.releaseLease(lease);

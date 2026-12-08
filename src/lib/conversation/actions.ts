@@ -22,6 +22,7 @@ export type ConversationActionRequest = {
   operationId?: string;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
   providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
+  admissionGuard?: () => Promise<boolean>;
   conversationId: string;
   transcriptPath: string;
   action: string;
@@ -45,6 +46,7 @@ type ConversationActionBody =
   | { ok: false; outcome: "failed"; code: typeof BRANCH_SHARED_HOST_CODE; error: string }
   | { ok: false; outcome: "failed"; code: typeof DEPUTY_CONVERSATION_CLOSED; error: string; seatConversationId: string }
   | { ok: false; outcome: "failed"; code: "no_structured_host"; error: string }
+  | { ok: false; outcome: "failed"; code: "provider_recovery_admission_refused"; error: string }
   | { error: string };
 
 export const NO_STRUCTURED_HOST_CODE = "no_structured_host";
@@ -117,6 +119,15 @@ export async function applyConversationAction(
     }
   }
   const conversation = byId ?? byPath;
+  if (request.providerRecovery?.sessionId || request.providerRecovery?.transcriptPath) {
+    const original = conversation?.generations.at(-1);
+    if (!request.providerRecovery.sessionId || !request.providerRecovery.transcriptPath
+      || request.transcriptPath !== request.providerRecovery.transcriptPath
+      || original?.id !== request.providerRecovery.sessionId || original.path !== request.providerRecovery.transcriptPath) {
+      return { status: 409, body: { ok: false, outcome: "failed", code: "provider_recovery_admission_refused",
+        error: "provider recovery launch changed before action admission" } };
+    }
+  }
   const transcriptPath = conversation?.generations.at(-1)?.path ?? request.transcriptPath;
 
   /* A resume or a compaction starts a turn, and a seat's deputy has had its
@@ -157,6 +168,7 @@ export async function applyConversationAction(
       ...(request.controlOrigin ? { controlOrigin: request.controlOrigin } : {}),
       ...(request.action === "kill" && request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
       ...(request.action === "kill" && request.providerRecovery ? { providerRecovery: request.providerRecovery } : {}),
+      ...(request.action === "kill" && request.admissionGuard ? { admissionGuard: request.admissionGuard } : {}),
       ...(request.action === "permission" ? { decision: request.decision, requestId: request.requestId } : {}),
     });
     if (structured) return structured;

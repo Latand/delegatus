@@ -84,6 +84,7 @@ export function isolatedEnvironment(root: string, inherited: NodeJS.ProcessEnv):
   delete env.LLV_GATE_STATE_DIR;
   delete env.LLV_INBOX_DIR;
   delete env.DELEGATUS_STATE_DIR;
+  delete env.OPENCODE_DB;
   // A Viewer that pushes for a lane carries its own interface language, its
   // launcher handoff and its token. Tests assert the defaults.
   for (const key of ["LLV_LANG", "LLV_LAUNCHER_REEXEC", "LLV_LAUNCHER_CHECKOUT", "LLV_TOKEN", "LLV_DEBUG", "DELEGATUS_DEBUG"]) delete env[key];

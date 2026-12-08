@@ -30,7 +30,7 @@ async function releaseHolder(root: string) {
   const file = path.join(root, "holder-pid");
   if (fs.existsSync(file)) await until(() => gone(Number(fs.readFileSync(file, "utf8"))));
 }
-function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean } = {}) {
+function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[]; recorded?: boolean; version?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-codex-")); roots.push(root);
   const binary = path.join(root, "codex");
   fs.writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dir, "codexProvider.fixture.mjs")}' "$@"\n`, { mode: 0o700 });
@@ -39,7 +39,7 @@ function fixture(mode = "sdp", now?: () => number, picks: { accounts?: string[];
   // `recorded` hands the pick what this provider recorded, as the registry would.
   const options = { accounts: () => accounts.ids.map(id => ({ id, kind: "managed" as const, authPresent: true, home: root })),
     observations: () => picks.recorded ? observations.map(observation => durableQuotaObservation(observation, "fixture")) : [], bindings: () => [], recordObservation: (observation: QuotaObservation) => { observations.push(observation); }, now,
-    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
+    environment: { ...process.env, LLV_CODEX_BINARY: binary, VOICE_STUB_ROOT: root, VOICE_STUB_MODE: mode, VOICE_STUB_VERSION: picks.version, OPENAI_API_KEY: "synthetic", OTHER_API_KEY: "synthetic" } };
   // `fresh` is the provider a restarted Viewer builds: it knows only what was recorded.
   return { root, binary, provider: new CodexLiveProvider(options), fresh: () => new CodexLiveProvider(options), observations, accounts };
 }
@@ -63,6 +63,18 @@ function codexUsage(storage: CompanionStorage, id: string) {
   return usage;
 }
 const wire = (root: string) => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+
+test.each(["0.173.0", "0.174.0"])("the companion starts its voice session with Codex %s", async version => {
+  const f = fixture("sdp", undefined, { version });
+  fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  const { service } = sessions(f.root, f.provider);
+  const session = await service.start({ project: "fixture", locale: "en", sdp: "v=0" });
+  try {
+    expect(session.sdp).toBe("v=0\r\nanswer\r\n");
+    const params = wire(f.root).find(row => row.method === "thread/realtime/start")!.params!;
+    expect(params.voice).toBe(version === "0.174.0" ? undefined : "cove");
+  } finally { await service.close(session.sessionId); }
+});
 
 test("usage carries the call's seconds on the server clock, the plan type and both windows, and keeps sparse updates' earlier values", async () => {
   let clock = Date.UTC(2026, 9, 11, 12);
