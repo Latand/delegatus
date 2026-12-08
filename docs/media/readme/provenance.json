@@ -1,8 +1,10 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "classification": "synthetic",
+  "runId": "llv-readme-SbVgBp",
+  "capturedAt": "2026-12-03T11:48:24.681Z",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "60cf2f0e9fb276c1e3fb28f9958ff035354032d8b4ecaf7660dde117317dbf55",
+  "generatorSha256": "7e3cdba6b687662c4e7ef692719ac36208de578bf7aa7b6dd8b8720e2155395a",
   "seed": "scripts/readme-demo-state.ts",
   "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
@@ -28,7 +30,7 @@
         "meanDifference": 0.228,
         "ringsClipped": 1
       },
-      "sha256": "75e9cb849e08afdc26fbfa450540b7f2833d9763176d601cf927326aa259cd9e"
+      "sha256": "5ef6b18039cdda5114f6a3b38dc268cf54e5bdc2ab160b6b8021b758518a566f"
     },
     {
       "path": "orchestrator.svg",
@@ -48,10 +50,10 @@
       "renderBack": {
         "worstTileMean": 13.513,
         "changedTileShare": 0.033,
-        "meanDifference": 0.617,
+        "meanDifference": 0.616,
         "ringsClipped": 1
       },
-      "sha256": "16b941cc1d88039d6d1cbe66d6633f333e55e3487bddf03e34e7d2814a484309"
+      "sha256": "9501846e62c9acc90f8a55cc34ace4c4f2cb7c11be48d009b475e00a0e39fd11"
     },
     {
       "path": "conversation.svg",
@@ -74,7 +76,7 @@
         "meanDifference": 0.351,
         "ringsClipped": 2
       },
-      "sha256": "b7f8ae7933481871930800835207b5f1c792c5db18ff8af52b2236e6009fba17"
+      "sha256": "82bc8b959ae0ac133dc1bc9c6a6becb1882d78fb2d533321da36e9d34462878d"
     },
     {
       "path": "pipeline.svg",
@@ -94,10 +96,10 @@
       "renderBack": {
         "worstTileMean": 8.39,
         "changedTileShare": 0,
-        "meanDifference": 0.165,
+        "meanDifference": 0.164,
         "ringsClipped": 1
       },
-      "sha256": "056384007efe0857cb05c64aaca6843b8f208b68c5f16521dddc39a573c874e7"
+      "sha256": "cb63f9366c35c05c09a20486c6280c04b942d7beffbbd67de057c497ea77ef98"
     },
     {
       "path": "card-menu.svg",
@@ -120,7 +122,7 @@
         "meanDifference": 0.282,
         "ringsClipped": 1
       },
-      "sha256": "9a6a14e8c61bda28e36e327dff62fe43d1d1354e55689b70e95d6c121736f790"
+      "sha256": "85284c977e8a45d017212928df5072050e193f03eef056e81d0e581fdad32f1c"
     },
     {
       "path": "accounts.svg",
@@ -140,10 +142,10 @@
       "renderBack": {
         "worstTileMean": 2.702,
         "changedTileShare": 0,
-        "meanDifference": 0.217,
+        "meanDifference": 0.214,
         "ringsClipped": 1
       },
-      "sha256": "bc5331a4e9a263ebb8ca759ac023fc678684cda66ee5e21c10e5af64592ee25f"
+      "sha256": "de706c8b88260cb462a11382a36a4dd95c24f34fe44cc277363a1e3a96db00a2"
     },
     {
       "path": "phone-conversation.svg",
@@ -160,7 +162,7 @@
         "meanDifference": 0.735,
         "ringsClipped": 0
       },
-      "sha256": "74ed9b3d4e9f4381033c8e43919811fec089acc0f30cc4d3250d8d776a134d8f"
+      "sha256": "6e377d5a061b31316407d38d9fb73a8ab67d4862c0e4698ee44b172e7bef4acb"
     },
     {
       "path": "phone-board.svg",
