@@ -15,6 +15,7 @@ import { maintenanceAnnouncements } from "./seatMaintenanceDelivery";
 
 import {
   emptySeatTickState,
+  SEAT_QUOTA_WAIT_REASONS,
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
   SEAT_TICK_CHILDREN_SHOWN_LIMIT,
   SEAT_TICK_RETIRED_WAKE_LIMIT,
@@ -339,6 +340,11 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     localFinishedLaneCursor: typeof raw.localFinishedLaneCursor === "string" && raw.localFinishedLaneCursor.length <= 200
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
+    ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
+    ...(raw.quotaAlarm && typeof raw.quotaAlarm === "object" && "seatEpoch" in raw.quotaAlarm && "reason" in raw.quotaAlarm
+      && typeof raw.quotaAlarm.seatEpoch === "number" && Number.isSafeInteger(raw.quotaAlarm.seatEpoch)
+      && SEAT_QUOTA_WAIT_REASONS.some(reason => reason === (raw.quotaAlarm as { reason: unknown }).reason)
+      ? { quotaAlarm: raw.quotaAlarm as SeatTickProjectState["quotaAlarm"] } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -467,6 +473,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
   return {
     ...emptySeatTickState(),
     seatEpoch,
+    ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),

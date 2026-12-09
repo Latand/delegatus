@@ -17,6 +17,7 @@ import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
 import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
+import { isTelegramBotError } from "@/lib/telegram/bot/http";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -362,9 +363,13 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     // reconciles it under this same key without issuing a duplicate send.
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
+    const priorReceiptMayBeUnresolved = !(current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited");
     const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"], reasonDetail?: string) => {
+      const reconcileClientRequestId = current.telegramPost?.reconcileClientRequestId
+        ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined);
       const needsFailureId = (state === "failed" || state === "uncertain") && !isTelegramDestinationConfigurationReason(reason);
-      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(), ...(reason ? { reason } : {}),
+      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(),
+        ...(reconcileClientRequestId ? { reconcileClientRequestId } : {}), ...(reason ? { reason } : {}),
         ...(needsFailureId ? { failureId: crypto.randomUUID() } : {}),
         ...(destinationDetail ? { destinationDetail } : {}), ...(reasonDetail ? { reasonDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
@@ -378,13 +383,20 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
+        reconcileClientRequestId: current.telegramPost?.reconcileClientRequestId
+          ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined),
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
+        plainReview: () => ({ link: prototypeTelegramLink(current),
+          text: renderReview({ ...copy, slides: [] }, true, false, false).plainText ?? "" }),
         limitFallback: renderCompact(copy, true), cloneParts: (limits, fitsMarked) => renderRelayReview(copy, limits, fitsMarked) },
         failure => { unavailable = failure; });
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
-      const reason = error instanceof TelegramBotError ? error.code : "unavailable";
+      let reason = "unavailable";
+      try {
+        if (error instanceof TelegramBotError || isTelegramBotError(error)) reason = error.code;
+      } catch { /* An uninspectable refusal must still settle the pending receipt. */ }
       const detail = telegramPostFailureDetail(reason);
       console.warn("prototype Telegram post refused", reason, detail);
       return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason, undefined, detail);
