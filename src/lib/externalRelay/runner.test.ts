@@ -2368,7 +2368,9 @@ test("both owner switches preserve non-owner relay runs and reject offered owner
       const on = await runLoopCase({ ...options, ownerTier: true });
       expect(on.completion).toMatchObject({ outcome: "answered" });
       expect({ ...on.completion, duration_ms: 0 }).toEqual({ ...off.completion, duration_ms: 0 });
-      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt, schema }));
+      // The two runs read the wall clock a moment apart; the rest of each surface must match exactly.
+      const withoutClock = (text: string) => text.replace(/<owner_clock>\n[^\n]*\n<\/owner_clock>/u, "<owner_clock/>");
+      const surfaces = (run: typeof on) => run.rounds.map(({ prompt, schema }) => ({ prompt: withoutClock(prompt), schema }));
       expect(surfaces(on)).toEqual(surfaces(off));
       expect(on.calls).toEqual([]);
       expect(on.record!.profile).not.toHaveProperty("owner");
