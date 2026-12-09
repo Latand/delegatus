@@ -144,9 +144,9 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
     codex: { id: "codex-fixture", kind: "managed", authPresent: true },
   };
   let observed = 0;
-  const quota = new QuotaController(registry, {
+  const quotaProbe: QuotaProbePort = {
     list: engine => engine === "claude" || engine === "codex" ? [accounts[engine] as never] : [],
-    active: engine => engine === "claude" || engine === "codex" ? accounts[engine].id : null,
+    active: engine => engine === "claude" || engine === "codex" ? accounts[engine].id : "",
     credentialIdentity: () => "stable-fixture",
     async probe(engine, account, now) {
       observed++;
@@ -154,7 +154,8 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
         limits: { session: { usedPercent: observed, resetsAt: null } },
         provenance: { source: "live", reason: null, staleSince: null }, observedAt: now } as never;
     },
-  } as unknown as QuotaProbePort);
+  };
+  const quota = new QuotaController(registry, quotaProbe);
   let scheduled: (() => void) | undefined;
   const stop = pollAccountQuota(registry, quota, run => {
     scheduled = run;
