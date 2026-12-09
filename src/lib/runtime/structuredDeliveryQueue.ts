@@ -3004,7 +3004,9 @@ export class StructuredDeliveryQueue {
         // can refuse that same turn as backpressure and accept on the next pass.
         if ((effect.kind === "send" && effect.policy !== "steer-if-active") || context.steerByInterrupt) {
           await this.transitionUnlessSettled(effect.operationId, "queued", { reason: refusal });
-          this.noteWait(effect, "awaiting-turn", { detail: receipt.refusal ?? "the turn changed before the hand-over" });
+          const evidenceUnresolved = receipt.refusal?.startsWith("claude-native-broker/admission: native-evidence-uncertain");
+          this.noteWait(effect, evidenceUnresolved ? "evidence-unreadable" : "awaiting-turn",
+            { detail: receipt.refusal ?? "the turn changed before the hand-over" });
           return "stop";
         }
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason: refusal });

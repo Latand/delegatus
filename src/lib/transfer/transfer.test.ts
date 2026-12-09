@@ -106,7 +106,7 @@ describe("export", () => {
     expect((failure as TransferSecretError).key).toBe(`r:${seededSecret.ruleIds.at(-1)}`);
     expect((failure as Error).message).not.toContain(SECRET_SHAPED_VALUE);
     // Leaving the section out exports the rest.
-    expect((await exportFrom(other, { sections: ["settings.operator"] })).sections).toEqual([{ name: "settings.operator", records: 6 }]);
+    expect((await exportFrom(other, { sections: ["settings.operator"] })).sections).toEqual([{ name: "settings.operator", records: 4 }]);
   }, 60_000);
 
   test("names engine memory never imported, and after the switch to Delegatus memory the files added since; carries neither", async () => {
@@ -196,7 +196,7 @@ describe("round trip into an empty install", () => {
     expect(targetView.manual).toEqual([{ project: targetFolderKey, displayName: "beta" }]);
     expect(targetView.operator.locale?.value).toBe("uk");
     expect(targetView.operator.timeZone?.value).toBe("Europe/Kyiv");
-    expect(targetView.asks).toMatchObject({ enabled: true, capUsd: 3 });
+    expect(targetView.memoryCap).toBe(3);
     expect(targetView.tts).toBe("elevenlabs");
     expect(targetView.transcribe).toBe("soniox");
     expect(targetView.forge).toEqual(["owner/alpha"]);
@@ -375,7 +375,7 @@ describe("apply refusals", () => {
     try {
       const plan = await within(target, () => previewTransferImport(bundle, { mappings: mappingFor(target) }));
       const reasons = (name: string) => plan.sections.find(section => section.name === name)!.skippedReasons["target-file-unreadable"];
-      expect([reasons("memory.settings"), reasons("settings.operator")]).toEqual([1, 5]);
+      expect([reasons("memory.settings"), reasons("settings.operator")]).toEqual([1, 3]);
       expect(Object.entries(plan.revisions).filter(([store]) => /shared-memory-settings|asks-you-settings|operator-settings/.test(store)).map(([, revision]) => revision).sort())
         .toEqual(["unsupported:link", "unsupported:not-a-file", "unsupported:too-large"]);
       const { report } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions, mappings: mappingFor(target) }));
@@ -406,7 +406,7 @@ describe("apply refusals", () => {
 
     const plan = await within(target, () => previewTransferImport(bundle, { mappings: mappingFor(target), replace: ["settings.operator"] }));
     const operator = plan.sections.find(section => section.name === "settings.operator")!;
-    expect([operator.new, operator.skippedReasons["target-file-unreadable"]]).toEqual([0, 5]);
+    expect([operator.new, operator.skippedReasons["target-file-unreadable"]]).toEqual([0, 3]);
     const { report } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions, mappings: mappingFor(target), replace: ["settings.operator"] }));
     expect(report.sections.find(section => section.name === "settings.operator")!.balanced).toBe(true);
     expect({ oversized: hash(oversized), elsewhere: hash(elsewhere) }).toEqual(before);
@@ -547,7 +547,7 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
     writeTtsBackend("soniox");
     await writeKey("openai", credential);
     await chooseService("read", "openai");
-    await chooseService("asks", "openai");
+    await chooseService("memory", "openai");
     return (await exportFrom(source, { sections: ["settings.voice"], exportId: "services-transfer" })).bytes;
   });
   expect(zlib.gunzipSync(bytes).toString("utf8")).not.toContain(credential);
@@ -555,7 +555,7 @@ test("OpenAI service choices transfer with voice baselines and hold until the ta
     const plan = await previewTransferImport(bytes);
     await applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions });
     expect(resolveService("read")).toMatchObject({ requested: "openai", effective: "soniox", held: true, available: false });
-    expect(resolveService("asks")).toMatchObject({ requested: "openai", effective: "openrouter", held: true, available: false });
+    expect(resolveService("memory")).toMatchObject({ requested: "openai", effective: "openrouter", held: true, available: false });
     await writeKey("openai", credential);
     expect(resolveService("read")).toMatchObject({ effective: "openai", held: false, available: true });
   });

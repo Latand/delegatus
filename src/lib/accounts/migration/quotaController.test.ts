@@ -872,16 +872,13 @@ test("a failed probe keeps the last known limits instead of blanking them", asyn
       },
     }, "boot-carry-forward-test", () => current);
     await controller.tick("codex");
-    const firstObservedAt = registry.snapshot().quotaObservations.codex.default!.observedAt;
+    const first = registry.snapshot().quotaObservations.codex.default!;
     fail = true;
     current += 120_000;
     await controller.tick("codex");
     const carried = registry.snapshot().quotaObservations.codex.default!;
-    expect(carried.limits?.session?.usedPercent).toBe(30);
-    expect(carried.authenticated).toBeTrue();
-    expect(carried.provenance).toMatchObject({ source: "cache", reason: "quota-probe-failed" });
-    expect(carried.provenance.staleSince).toBe(firstObservedAt);
-    expect(carried.observedAt).toBe(firstObservedAt);
+    expect(first).toMatchObject({ authenticated: true, limits: { session: { usedPercent: 30 } }, provenance: { source: "live" } });
+    expect(carried).toEqual(first);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -995,7 +992,8 @@ test("a failed home records a closed code while the controller sweeps later home
     }, "boot-sweep-test", () => Date.parse("2026-07-10T12:00:00.000Z"));
     await controller.tick("codex");
     expect(visited.sort()).toEqual(["default", "managed"]);
-    expect(registry.snapshot().quotaObservations.codex.default?.provenance.reason).toBe("quota-probe-failed");
+    expect(registry.snapshot().quotaObservations.codex.default).toMatchObject({ authenticated: null, authCheckedAt: null,
+      limits: null, provenance: { source: "unavailable", reason: "quota-probe-failed" } });
     expect(JSON.stringify(registry.snapshot())).not.toContain("secret");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -1080,7 +1078,7 @@ test("the controller records the probe's reset credits and carries them through 
     fail = true;
     await controller.tick("codex");
     const carried = registry.quotaObservations("codex")[0]!;
-    expect(carried.provenance.source).toBe("cache");
+    expect(carried.provenance.source).toBe("live");
     expect(carried.resetCredits).toMatchObject({ availableCount: 1 });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

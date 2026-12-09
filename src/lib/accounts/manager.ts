@@ -33,6 +33,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     resetsAt: value?.resetsAt ?? null,
   })).slice(0, 3);
   const verdict = accountQuotaVerdict(observations, accountId, now, model);
+  const authAge = now - Date.parse(observation?.authCheckedAt ?? "");
   return {
     model: model ?? null,
     selectedAccountId: accountId,
@@ -42,7 +43,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     observationAt: observation?.observedAt ?? null,
     authCheckedAt: observation?.authCheckedAt ?? null,
     observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= 300_000,
-    authFresh: !!observation && now >= Date.parse(observation.authCheckedAt) && now - Date.parse(observation.authCheckedAt) <= 300_000,
+    authFresh: authAge >= 0 && authAge <= 300_000,
     windows,
   };
 }

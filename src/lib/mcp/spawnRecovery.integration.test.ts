@@ -8,6 +8,7 @@ import { NextRequest } from "next/server";
 import { isAgentInitiatedSpawn, spawnLineageSelectorForCaller } from "@/app/api/spawn/admission";
 import { POST as spawnAdmissionPost } from "@/app/api/spawn/validate/route";
 import { executeSpawnAdmissionValidation } from "@/lib/agent/spawnAdmissionValidation";
+import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -23,11 +24,13 @@ import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/s
 
 import {
   productionDomainDependencies,
+  productionViewerControlDependencies,
   viewerMcpBindings,
   viewerMcpRecoverableTools,
   type ViewerControlDependencies,
   type ViewerMcpDomainDependencies,
 } from "./bindings";
+import { CONTROL_REQUEST_HEADER, controlRequestId } from "./controlRequest";
 import {
   createMcpToolService,
   McpDispatchVerdictError,
@@ -636,31 +639,145 @@ test.each(["hello", "hello\n", "  hello\r\n  "])("original-key spawn recovery re
   }
 });
 
-test.each(["owner", "cwd", "prompt", "authority"])("spawn recovery identifies a genuine %s mismatch", async field => {
+test.each([
+  ["worker", "ordinary", false],
+  ["worker", "explicit-parent", false],
+  ["worker", "reviewer", false],
+  ["native", "explicit-parent", false],
+  ["native", "reviewer", true],
+  ["root", "explicit-parent", true],
+  ["root", "reviewer", false],
+] as const)("the %s requester recovers a completed %s launch (lost response: %s)", async (authority, shape, loseResponse) => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "requester-replay-"));
+  const registryPath = path.join(cwd, "registry.json");
+  const storage = { sqliteMode: "sqlite" } as const;
+  let registry = new AgentRegistry(registryPath, undefined, undefined, storage);
+  const storePath = path.join(cwd, "receipts.sqlite");
+  let store = new SqliteMcpReceiptStore(storePath);
+  let dispatches = 0;
+  const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+    if (new URL(request.url).pathname !== "/api/spawn") return new Response(null, { status: 404 });
+    dispatches += 1;
+    return executeSpawnRequest(new NextRequest(request), spawnDependencies(registry, cwd));
+  } });
+  const previousControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+  try {
+    const requester = registry.ensureConversation("codex", path.join(cwd, "requester.jsonl"), null);
+    const other = registry.ensureConversation("codex", path.join(cwd, "other.jsonl"), null);
+    const caller = (conversationId: typeof requester.id): ViewerMcpDomainDependencies => ({
+      ...domainDependencies(registry),
+      attentionAuthority: () => authority === "root"
+        ? { kind: "root", conversationId }
+        : { kind: "worker", conversationId, role: null,
+          ...(authority === "native" ? { evidence: "native-session", nativeProof: `proof-${conversationId}` } as const : {}) },
+      recoveryPredecessors: () => [],
+    });
+    const control = productionViewerControlDependencies();
+    const clientRequestId = `requester-replay-${authority}-${shape}`;
+    const args = {
+      clientRequestId, engine: "codex", cwd, prompt: "Inspect the export result", title: "Export result review",
+      notifyLauncher: false,
+      ...(shape === "reviewer"
+        ? { role: "reviewer", reviews: other.id, roleParams: { diffSource: "origin/main...HEAD" } }
+        : { parentConversationId: shape === "ordinary" ? requester.id : other.id }),
+    };
+    const initial = service(registry, store, loseResponse ? {
+      ...control,
+      dispatch: async (...parameters) => {
+        await control.dispatch!(...parameters);
+        throw new McpDispatchUncertainError("launch accepted but its response was lost");
+      },
+    } : control, caller(requester.id));
+    const initialAnswer = await initial.callTool("spawn_agent", args);
+    expect(initialAnswer).toMatchObject(loseResponse ? { ok: true, outcome: "accepted" } : { ok: true, state: "starting" });
+    const claimKey = `spawn_agent:${clientRequestId}`;
+    const claim = await store.lookup(claimKey);
+    expect(claim?.binding?.caller.conversationId).toBe(requester.id);
+    if (!claim?.binding) throw new Error("missing durable spawn claim");
+    const receipt = registry.spawnReceiptForClientAttempt(claim.binding.downstreamKey);
+    if (!receipt) throw new Error("missing durable spawn receipt");
+    const { launchId, conversationId } = receipt;
+    if (loseResponse) expect(claim).toMatchObject({ stage: "dispatching", result: null });
+    else expect(claim.result).toMatchObject({ ok: true, launchId, conversationId });
+    const parentId = shape === "ordinary" ? requester.id : other.id;
+    expect(receipt).toMatchObject({
+      parentConversationId: parentId,
+      mcpDispatchId: controlRequestId(claim.binding, "/api/spawn"),
+      launcher: authority === "worker" ? { conversationId: requester.id, notify: false } : null,
+    });
+    expect(registry.readOnlySnapshot().lineageEdges[conversationId]).toMatchObject({
+      parentConversationId: parentId, reviewsConversationId: shape === "reviewer" ? other.id : null,
+    });
+
+    const sessionId = conversationId.slice("conversation_".length);
+    registry.completeSpawn(launchId, {
+      key: { engine: "codex", sessionId }, artifactPath: path.join(cwd, `rollout-${sessionId}.jsonl`), cwd,
+      accountId: receipt.accountId, status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
+    });
+    expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "completed", conversationId });
+
+    store.close();
+    store = new SqliteMcpReceiptStore(storePath);
+    registry.close();
+    registry = new AgentRegistry(registryPath, undefined, undefined, storage);
+    const owner = service(registry, store, control, caller(requester.id));
+    const foreign = service(registry, store, control, caller(other.id));
+    for (const recoveryOnly of [true, false]) {
+      const denied = await foreign.callTool("spawn_agent", { ...args, recoveryOnly });
+      expect(denied).toMatchObject({ ok: false, code: "recovery_not_permitted" });
+      expect(JSON.stringify(denied)).not.toContain(launchId);
+      expect(JSON.stringify(denied)).not.toContain(conversationId);
+    }
+    expect(await owner.callTool("spawn_agent", { ...args, recoveryOnly: true, prompt: "Inspect another result" }))
+      .toMatchObject({ ok: false, code: "idempotency_conflict" });
+
+    const completed = { ok: true, replayed: true, outcome: "settled", state: "completed", launched: true, launchId, conversationId };
+    const replayModes = loseResponse ? [false, true] : [true, false];
+    for (const recoveryOnly of replayModes) {
+      expect(await owner.callTool("spawn_agent", { ...args, recoveryOnly })).toMatchObject(completed);
+    }
+    expect(await store.lookup(claimKey)).toMatchObject({ stage: "settled", binding: claim.binding,
+      ...(loseResponse ? { result: completed } : { recoveryResult: completed }) });
+    expect(dispatches).toBe(1);
+    expect(Object.keys(registry.readOnlySnapshot().receipts)).toEqual([launchId]);
+  } finally {
+    viewer.stop(true);
+    if (previousControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = previousControlUrl;
+    store.close();
+    registry.close();
+  }
+});
+
+test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "authority"])("spawn recovery refuses contradictory %s evidence", async field => {
   const cwd = fs.mkdtempSync(path.join(sandbox, "mismatch-recovery-"));
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   try {
     const args = { clientRequestId: "field-mismatch-recovery", engine: "codex", cwd, prompt: "hello", title: "Inspect recovery mismatch" };
     const domain = { ...domainDependencies(registry), attentionAuthority: () => ({ kind: "root" as const, conversationId: null, role: null }) };
-    const tools = viewerMcpRecoverableTools({ ...domain,
-      registrySnapshot: () => {
-        const snapshot = registry.readOnlySnapshot();
-        return field === "owner" ? { ...snapshot, receipts: Object.fromEntries(Object.entries(snapshot.receipts).map(([key, receipt]) =>
-          [key, { ...receipt, parentConversationId: "conversation_original" }])) } : snapshot;
-      },
-    });
+    const tools = viewerMcpRecoverableTools(domain);
     const input = await tools.spawn_agent!.bindForRecovery!(args);
+    const parent = registry.ensureConversation("codex", path.join(cwd, "parent.jsonl"), null);
+    const requesterHeader = { [CONTROL_REQUEST_HEADER]: `1796740000000-${"a".repeat(64)}` };
     const response = await executeSpawnRequest(routeRequest("/api/spawn", {
       ...args, clientAttemptId: input.downstreamKey,
+      ...(field === "owner" ? { parentConversationId: parent.id, launcherConversationId: "conversation_original" } : {}),
+      ...(field === "historical parent" ? { parentConversationId: parent.id } : {}),
+    }, field === "historical parent" ? requesterHeader : {
+      ...internalServiceHeaders("mcp"), ...(field === "requester proof" ? requesterHeader : {}),
     }), spawnDependencies(registry, cwd));
     expect(response.status).toBe(202);
+    const receipt = registry.spawnReceiptForClientAttempt(input.downstreamKey);
+    expect(receipt?.mcpDispatchId).toBe(field === "requester proof" ? requesterHeader[CONTROL_REQUEST_HEADER] : undefined);
     const binding: McpRequestBinding = { ...input, version: 1, toolName: "spawn_agent", clientRequestId: args.clientRequestId,
       owner: { pid: process.pid, startIdentity: null }, claimedAt: new Date().toISOString() };
-    if (field === "owner") binding.caller = { kind: "worker", conversationId: "conversation_other", project: null };
+    if (field === "owner") binding.caller = { kind: "worker", conversationId: parent.id, project: null };
     if (field === "authority") binding.caller = { kind: "unidentified", conversationId: null, project: null };
     if (field === "cwd") binding.target.identity = path.join(cwd, "other");
     const recovered = await tools.spawn_agent!.recover(binding, { legacy: false, args: field === "prompt" ? { ...args, prompt: "different" } : args });
-    expect(recovered).toMatchObject({ outcome: "unknown", ids: {}, reason: expect.stringContaining(field), facts: { nextAction: "correct-request" } });
+    const reason = field === "requester proof" || field === "historical parent" ? "owner" : field;
+    expect(recovered).toMatchObject({ outcome: "unknown", ids: {}, reason: expect.stringContaining(reason), facts: { nextAction: "correct-request" } });
   } finally {
     registry.close();
   }

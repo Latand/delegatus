@@ -33,8 +33,6 @@ export const WORKSPACE_ROUTES = {
   "/api/agent/snapshot": "owner",
   "/api/artifact": "project",
   "/api/artifact/frame/[...rest]": "capability",
-  "/api/asks-you": "owner",
-  "/api/asks-you/key": "owner",
   "/api/attach-command": "project",
   "/api/attention": "owner",
   "/api/attention/[id]": "owner",

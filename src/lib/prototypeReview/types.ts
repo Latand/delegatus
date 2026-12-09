@@ -205,6 +205,9 @@ export interface PrototypeReviewRead {
 }
 export interface PrototypeReviewReplica { summary: PrototypeReviewSummary; rounds: PrototypeRoundView[]; historyTruncated?: true }
 export interface PrototypeReviewSummary {
+  /** The task runs on another installation, which answers its rounds: its
+      waiting round is no form here (the decisions read leaves it out too). */
+  elsewhere?: true;
   /** Local attention obligations, including older decided rounds. */
   undelivered?: Array<{ reviewId: string; title: string; at: string }>;
   asks?: "questions";

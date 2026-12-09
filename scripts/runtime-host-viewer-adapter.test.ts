@@ -48,6 +48,7 @@ import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
 import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
+import { RUNTIME_HOST_REHEARSAL_REPORT_PREFIX } from "../src/runtime-host/hostRehearsal";
 import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
 import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
@@ -2255,6 +2256,183 @@ exit 1
   const evidence = JSON.parse(result.stdout) as Record<string, unknown>;
   expect(evidence.detail).toBe("candidate container exited before readiness");
   expect(evidence).not.toHaveProperty("containerLog");
+});
+
+const provisioningReceipt = {
+  workerEntry: ".next/server/provision-toolchain-worker.js",
+  runtime: "bun-container",
+  readyFrame: true,
+  graph: "a".repeat(64),
+};
+const provisioningLine = (fields = {}) => `provisioning-release ${JSON.stringify({ ...provisioningReceipt, ...fields })}`;
+const provisioningCases = [
+  { name: "nonzero exit", code: 23,
+    stdout: ["discarded stdout", ...Array(10).fill("earlier line"), provisioningLine(), `long stdout ${"x".repeat(2000)}`, "last stdout"].join("\n"),
+    stderr: ["discarded stderr", ...Array(10).fill("earlier line"), `long stderr ${"y".repeat(2000)}`,
+      `last stderr ${["registry-fixture", "invalid"].join(".")} ENOTFOUND cachebox getaddrinfo EAI_AGAIN privatehost /home/fixture owner/private cache /root/fixture owner/private cache`].join("\n"),
+    expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr", "ENOTFOUND [redacted-host]", "EAI_AGAIN [redacted-host]", "[redacted-path]"] },
+  { name: "timeout", stdout: "started receiving receipt", stderr: "still waiting",
+    expected: ["timed out after 100s", "stdout:", "started receiving receipt", "stderr:", "still waiting"] },
+  { name: "timeout exit zero without receipt", stdout: "descendant holds the output pipe", code: 0,
+    expected: ["timed out after 100s", "missing the provisioning-release report line"] },
+  { name: "timeout exit zero with valid receipt", stdout: provisioningLine(), code: 0, expected: [] },
+  { name: "missing report", stdout: "stdout without a receipt", stderr: provisioningLine(),
+    expected: ["missing the provisioning-release report line", "stdout without a receipt"] },
+  { name: "workerEntry mismatch", stdout: provisioningLine({ workerEntry: "wrong-worker.js" }),
+    expected: ['workerEntry expected ".next/server/provision-toolchain-worker.js", got "wrong-worker.js"'] },
+  { name: "runtime mismatch", stdout: `${provisioningLine()}\n${provisioningLine({ runtime: "bun-container " })}`,
+    expected: ['runtime expected "bun-container", got "bun-container "'] },
+  { name: "runtime mismatch preserves significant spaces", stdout: provisioningLine({ runtime: "bun  container" }),
+    expected: ['runtime expected "bun-container", got "bun  container"'] },
+  { name: "readyFrame mismatch", stdout: provisioningLine({ readyFrame: false }),
+    expected: ["readyFrame expected true, got false"] },
+  { name: "graph mismatch", stdout: provisioningLine({ graph: `bad digest ${"z".repeat(2000)}` }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got "bad digest'] },
+  { name: "structured graph mismatch", stdout: provisioningLine({ graph: { actual: "bad digest", nested: [1, true] } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"actual":"bad digest","nested":[1,true]}'] },
+  { name: "structured graph mismatch redacts path and preserves JSON", stdout: provisioningLine({ graph: { path: '/home/fixture owner/cache/quoted\\"name', extra: "  keep spaces  " } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"path":"[redacted-path]","extra":"  keep spaces  "}'] },
+  { name: "structured mismatch redacts DNS strings before JSON serialization", stdout: provisioningLine({ graph: { error: "getaddrinfo EAI_AGAIN privatehost" } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"error":"getaddrinfo EAI_AGAIN [redacted-host]"}'] },
+  { name: "invalid JSON", stdout: 'provisioning-release {"workerEntry":',
+    expected: ["invalid provisioning-release report", "JSON"] },
+  { name: "null report", stdout: "provisioning-release null",
+    expected: ["invalid provisioning-release report", "null"] },
+  { name: "command exception", expected: ["could not run", "fixture could not launch the command"] },
+  { name: "valid last report", stdout: `provisioning-release null\n${provisioningLine()}\nfinished`, expected: [] },
+] satisfies Array<{ name: string; stdout?: string; stderr?: string; code?: number; expected: string[] }>;
+
+test.each(provisioningCases)("candidate provisioning reports $name", async ({ name, stdout = "", stderr = "", code = 0, expected }) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provisioning-adapter-"));
+  mirrorSandboxes.push(sandbox);
+  const mcp = path.join(sandbox, "mcp");
+  fs.mkdirSync(path.join(mcp, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(mcp, "bin", "mcp-server.mjs"), `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+        : method === "tools/list"
+          ? { tools: ["deployment_status", "board_snapshot"].map(name => ({ name, inputSchema: { type: "object" } })) }
+          : { content: [], structuredContent: { ok: true } };
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }
+  `);
+  const ready = path.join(sandbox, "timeout-ready");
+  const timeoutFired = path.join(sandbox, "timeout-fired");
+  const preload = path.join(sandbox, "provisioning-preload.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      const fault = ${JSON.stringify(name)};
+      if (fault === "command exception") {
+        const spawn = Bun.spawn;
+        Bun.spawn = (argv, options) => {
+          if (Array.isArray(argv) && argv.at(-1) === "scripts/verify-provisioning-release.mjs") {
+            throw new Error("fixture could not launch the command");
+          }
+          return spawn(argv, options);
+        };
+      }
+      if (fault.startsWith("timeout")) {
+        const schedule = setTimeout;
+        globalThis.setTimeout = (expire, delay) => {
+          if (delay !== 100_000) return schedule(expire, delay);
+          const timer = setInterval(() => {
+            if (!fs.existsSync(${JSON.stringify(ready)})) return;
+            clearInterval(timer);
+            fs.writeFileSync(${JSON.stringify(timeoutFired)}, "fired");
+            expire();
+          }, 5);
+          return timer;
+        };
+      }
+    }
+  `);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1")
+      return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+    return new Response('<script src="/_next/static/app.js"></script>');
+  } });
+  const candidate = { ...release, endpoint: server.url.origin, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "provisioning-fixture",
+    artifactDigest: "b".repeat(64), stagedAt: "2026-01-01T00:00:00Z",
+  } };
+  const count = { windowMs: 15_000, polls: 30, answered: 30, abandoned: 15 };
+  const hostReport = RUNTIME_HOST_REHEARSAL_REPORT_PREFIX + JSON.stringify({
+    checkedAt: "2026-01-01T00:00:00Z", runtime: "bun-container", ok: true,
+    succession: { predecessorReadyMs: 100, successorTookOverMs: 200, completed: true },
+    listener: count, socket: count,
+  });
+  const verifyCandidate = async (input: Record<string, unknown>) => {
+    const result = await runAction({
+      action: "verify-candidate", input, sandbox, preserveSandbox: true, snapshots: [candidate.container],
+      environment: { BUN_OPTIONS: `--preload=${preload}`, LLV_MCP_RUNTIME_ROOT: mcp,
+        FIXTURE_STDOUT: stdout, FIXTURE_STDERR: stderr, FIXTURE_READY: ready },
+      dockerScript: `#!/bin/sh
+set -eu
+if [ "$1 $2" = "container inspect" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+case "$*" in
+  *hostRehearsalRun.ts) printf '%s\\n' '${hostReport}' ;;
+  *verify-provisioning-release.mjs)
+    printf '%s\\n' "$FIXTURE_STDOUT"
+    printf '%s\\n' "$FIXTURE_STDERR" >&2
+    ${name === "timeout exit zero without receipt" || name === "timeout exit zero with valid receipt"
+    ? 'sleep 10 & : > "$FIXTURE_READY"; exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    expectAdapterSuccess(result);
+    expect(result.stdout).not.toContain("cachebox");
+    expect(result.stdout).not.toContain("/home/fixture owner/private cache");
+    if (name.startsWith("timeout exit zero")) expect(fs.existsSync(timeoutFired)).toBe(true);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    if (expected.length === 0) {
+      const evidence = await verifyCandidate({ candidate });
+      expect(evidence).toMatchObject({
+        provisioning: { ok: true, workerEntry: provisioningReceipt.workerEntry, runtime: "bun-container", readyFrame: true },
+        detail: expect.stringContaining("the saved envelope is missing"),
+      });
+      return;
+    }
+    const adapter = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+      if (action === "resolve-revision") return { revision: candidate.revision };
+      if (action === "build-candidate") return candidate;
+      if (action === "start-candidate" || action === "retire") return null;
+      if (action === "verify-candidate") return verifyCandidate(input);
+      throw new Error(`unexpected action ${action}`);
+    });
+    const journalFile = path.join(sandbox, "runtime.sqlite");
+    const journal = new RuntimeJournal(journalFile);
+    let deploymentId: string;
+    try {
+      const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 10, startIdentity: "10:1" }, { log: () => {} });
+      const receipt = await coordinator.requestViewerDeployment({ revision: candidate.revision, idempotencyKey: "provisioning-fixture" });
+      deploymentId = receipt.deploymentId;
+      await coordinator.waitForDeployment(deploymentId);
+    } finally { journal.close(); }
+    const reader = new RuntimeJournal(journalFile);
+    try {
+      const record = reader.viewerDeployment(deploymentId);
+      const detail = record?.error ?? "";
+      expect(record).toMatchObject({ phase: "failed", terminal: true, error: detail,
+        health: [{ ok: false, detail, localChecks: { readiness: { ok: false, detail } } }] });
+      if (name === "timeout exit zero without receipt")
+        expect(detail).toStartWith("candidate provisioning rehearsal: timed out after 100s |");
+      for (const fragment of expected) expect(detail).toContain(fragment);
+      expect(detail.length).toBeLessThan(1000);
+      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner", "cachebox", "privatehost", "/home/fixture owner", "/root/fixture owner"])
+        expect(detail).not.toContain(privateText);
+    } finally { reader.close(); }
+  } finally {
+    await server.stop(true);
+  }
 });
 
 test("rollback forensics reads the candidate's last 200 lines before retirement", async () => {

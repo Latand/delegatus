@@ -369,6 +369,8 @@ export interface SpawnReceipt {
   launchId: string;
   /** Client-owned idempotency key. Legacy callers leave this null. */
   clientAttemptId: string | null;
+  /** The authenticated MCP control request that reserved this launch. */
+  mcpDispatchId?: string;
   /** Controller provenance for a scheduled Cleaner launch, derived by the
       spawn route from its durable run record and retained for recovery. */
   scheduledCleanerRunId?: string;
@@ -651,6 +653,7 @@ export interface SpawnRequest {
   ownStartingActuation?: boolean;
   launchProfile?: Partial<LaunchProfile>;
   clientAttemptId?: string | null;
+  mcpDispatchId?: string;
   /** Trusted in-process marker; request bodies cannot set receipt provenance. */
   scheduledCleanerRunId?: string | null;
   requestDigest?: string | null;
@@ -5645,6 +5648,24 @@ function normalizeQuotaObservations(value: Partial<RegistryFile["quotaObservatio
     const stored = value[engine];
     if (stored && typeof stored === "object") observations[engine] = stored;
   }
+  // Older Codex failures could record sign-out without provider proof. Treat
+  // those ambiguous negatives as unknown; live and explicit sign-outs survive.
+  for (const [id, row] of Object.entries(observations.codex)) {
+    if (row?.authenticated !== false || row.confirmedSignOut === true || !row.provenance) continue;
+    const { source, reason } = row.provenance;
+    if (reason === "transcript-fallback" || reason === "quota-probe-failed" || reason === "quota-probe-timeout"
+      || source === "transcript" && reason?.includes("fallback")) {
+      const capturedAt = row.limits?.capturedAt;
+      const observedAt = source === "transcript" && reason === "transcript-fallback" && typeof capturedAt === "number"
+        && capturedAt >= 0 && capturedAt <= 8.64e12
+        ? new Date(Math.round(capturedAt * 1_000)).toISOString()
+        : row.observedAt;
+      if (observations.codex === value.codex) observations.codex = { ...observations.codex };
+      const normalized = { ...row, authenticated: null, authCheckedAt: null, observedAt };
+      delete normalized.confirmedSignOut;
+      observations.codex[id] = normalized;
+    }
+  }
   return observations;
 }
 
@@ -9148,6 +9169,7 @@ export class AgentRegistry {
         ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
+        ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,

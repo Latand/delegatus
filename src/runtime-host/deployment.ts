@@ -24,6 +24,7 @@ import type {
 import { CandidateBuildRefusal, RuntimeIdempotencyConflictError } from "@/lib/runtime/contracts";
 
 import { stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { RuntimeJournal } from "./journal";
 
 /** The generation identity the running runtime-host process booted from.
@@ -109,7 +110,30 @@ function validRequestedRevision(revision: string): boolean {
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "viewer deployment failed";
-  return message.replace(/[\r\n]+/g, " ").slice(0, 500);
+  const redacted = redactMonitorText(message
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\/(?:home\/[^/\s]+|Users\/[^/\s]+|root|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
+    .replace(/\b(?:getaddrinfo\s+)?(?:ENOTFOUND|EAI_AGAIN)\s+[^\s,;]+/gi, match => `${match.slice(0, match.lastIndexOf(" "))} [redacted-host]`)
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]"));
+  return redacted.slice(0, 500);
+}
+
+class RefusalTransitionWriteError extends Error {
+  constructor(readonly writeError: unknown) {
+    super("candidate refusal journal transition could not be committed");
+  }
+}
+
+async function writeRefusalTransition<T>(write: () => T): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try { return write(); }
+    catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise<void>(resolve => setTimeout(resolve, 20));
+    }
+  }
+  throw new RefusalTransitionWriteError(lastError);
 }
 
 /** Journal rows written before a field existed replay through here, so every
@@ -499,17 +523,32 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "candidate-health") {
           if (!status.candidate) throw new Error("candidate identity is missing");
-          const evidence = await this.adapter.verifyCandidate(status.candidate);
-          const health = [...status.health, evidence];
+          // A crash after persisting a refusal and before retirement must
+          // resume cleanup from that durable decision, never verify again.
+          const priorRefusal = status.error && status.health.at(-1)?.ok === false
+            ? status.health.at(-1) : undefined;
+          const evidence = priorRefusal ?? await this.adapter.verifyCandidate(status.candidate);
+          const health = priorRefusal ? status.health : [...status.health, evidence];
           if (!evidence.ok) {
-            await this.adapter.retire(status.candidate);
-            status = this.journal.updateViewerDeployment(status.deploymentId, {
+            const refusal = priorRefusal
+              ? status.error!
+              : evidence.detail ?? "candidate health gate failed";
+            /* Keep the diagnosis and its evidence durable before retirement:
+               image cleanup can fail, and must never replace the reason the
+               candidate was refused. */
+            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
               health,
+              error: refusal,
+              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
+            }));
+            let error = refusal;
+            try { await this.adapter.retire(status.candidate!); }
+            catch (cleanupError) { error += `; candidate cleanup failed: ${safeError(cleanupError)}`; }
+            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
               phase: "failed",
               terminal: true,
-              error: evidence.detail ?? "candidate health gate failed",
-              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
-            });
+              error,
+            }));
             continue;
           }
           const previous = await this.adapter.currentRelease();
@@ -617,6 +656,13 @@ export class ViewerDeploymentCoordinator {
         throw new Error(`unsupported deployment phase: ${status.phase}`);
       }
     } catch (error) {
+      if (error instanceof RefusalTransitionWriteError) {
+        /* Keep the refusal path active for recovery. In particular, never let
+           generic failure cleanup retire a candidate before its diagnosis is
+           durable, or replace a saved refusal after terminal-write contention. */
+        this.log(`[viewer deployment] ${status.deploymentId} refusal transition deferred: ${safeError(error.writeError)}`);
+        return;
+      }
       const message = safeError(error);
       const latest = this.journal.viewerDeployment(status.deploymentId) ?? status;
       if (latest.terminal || !this.owns(latest)) return;

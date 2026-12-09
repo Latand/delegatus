@@ -25,6 +25,9 @@ async function runGate(args: string[], env: Record<string, string> = {}): Promis
     stderr: "pipe",
   });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (process.env.LLV_CANDIDATE_CASE_REPORTS === "1") {
+    console.log(`candidate gate exit ${code}\n${stdout.trimEnd()}`);
+  }
   if (!stdout.includes(CANDIDATE_PERFORMANCE_REPORT_PREFIX)) throw new Error(`the gate printed no report (exit ${code}): ${stderr.slice(-2_000)}`);
   const report = parseCandidatePerformanceReport(stdout);
   if (!report.measurements) console.error(report.detail);
@@ -36,9 +39,10 @@ function expectEvidenceIntact(report: CandidatePerformanceEvidence): void {
   const measured = report.measurements!;
   expect(measured.grantWrites.mismatches + measured.externalWrites.mismatches).toBe(0);
   expect(measured.sqliteBusy).toBe(0);
-  expect(measured.deliveryEvidence).toMatchObject({ pending: 16, uncertain: 8, preserved: true });
   expect(measured.stability).toMatchObject({ emptyResponses: 0, missingRows: 0, extraRows: 0, reattributedRows: 0, missingPins: 0 });
   expect(measured.stability.rounds).toBeGreaterThanOrEqual(8);
+  expect(report.breaches).not.toContain("retained launch or delivery evidence changed");
+  expect(measured.deliveryEvidence).toMatchObject({ pending: 16, uncertain: 8, preserved: true });
 }
 
 /* The full verdict: four minutes of a loaded machine's CPU, and the same run
@@ -143,11 +147,10 @@ test("a live worker killed after the hand-over is refused", async () => {
   expectEvidenceIntact(report);
 }, 400_000);
 
-/* The reviewer's reproduction of a stalled runtime host: every call the
-   releases make through the production client goes unanswered for the whole
-   warm operation. The client's own deadlines time them out, the gate counts
-   each one, and the verdict, read by the real host-command adapter and acted
-   on by the coordinator, retires the candidate: promote is never called and
+/* The reviewer's reproduction of a stalled runtime host: calls on reused
+   connections go unanswered through warm operation. The client's own
+   deadlines time them out, and the gate counts each one. The host-command
+   adapter reads the verdict and the coordinator retires the candidate while
    the serving release keeps serving. */
 test("a runtime host that stops answering is refused through the adapter and the coordinator, and the serving release is kept", async () => {
   const { code, stdout, report } = await runGate(["--scale", "0.1", "--induce", "runtime-stall"]);

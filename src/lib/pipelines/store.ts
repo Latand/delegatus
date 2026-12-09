@@ -8,7 +8,7 @@ import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { assertPipelineNotRetiring, admitAttemptRetirement } from "./retirementClaim";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { agentRegistry } from "@/lib/agent/registry";
-import { defaultStageFailEdge } from "./failEdgeBudget";
+import { defaultStageFailEdge, failEdgeExhaustion, passedBudgetFix } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { deepFreeze } from "@/lib/deepFreeze";
@@ -1125,21 +1125,32 @@ function releaseTerminalDelivery(pipeline: Pipeline): void {
   deliveryJournal(pipeline, "release", `pipeline ${pipeline.state}`);
 }
 
-/** A completed comparison can resume delivery at its passed terminal stage,
- * without repeating the work or inventing a review verdict. */
+/** Resume delivery at the passed attempt that completed a comparison. */
 export function completedComparisonPass(pipeline: Pipeline): string | null {
   if (pipeline.state !== "completed" || pipeline.delivery?.disposition !== "comparison"
     || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
-  const terminal = pipeline.stages.filter(stage => {
+  const terminal = new Set<string>();
+  for (const stage of pipeline.stages) {
+    if (stage.next !== null) continue;
     const attempt = pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1);
-    return stage.next === null && attempt?.state === "passed" && attempt.verdict?.status === "pass"
-      && attempt.completedAt && !attempt.historical;
-  });
-  return terminal.length === 1 ? terminal[0]!.id : null;
+    if (!attempt?.completedAt || attempt.historical) continue;
+    if (attempt.state === "passed" && attempt.verdict?.status === "pass") terminal.add(stage.id);
+    if (!stage.onFail || failEdgeExhaustion(stage.onFail) !== "advance") continue;
+    const fix = passedBudgetFix(pipeline, stage, attempt);
+    if (fix?.completedAt && fix.verdict?.status === "pass") {
+      const run = pipeline.runs.find(run => run.attempts.at(-1) === fix);
+      if (run) terminal.add(run.stageId);
+    }
+  }
+  return terminal.size === 1 ? [...terminal][0]! : null;
 }
 
 export function pipelineDeliveryLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): Pipeline | null {
   return pipelineStore().pipelineLookup(query);
+}
+
+export function hasLaterArchivedDeliveryOwner(target: PipelineDeliveryTarget, epoch: number, matches: (lane: Pipeline) => boolean): boolean {
+  return pipelineStore().hasLaterArchivedDeliveryOwner(target.repository, target.branch, epoch, matches);
 }
 
 export function unclaimedPipelinePublications(): Pipeline[] {
@@ -1552,7 +1563,7 @@ export function loadPipelinesForTask(taskId: string): Pipeline[] {
   });
 }
 
-export function loadPipelinesForSeatAgenda(taskIds: readonly string[], laneIds: readonly string[]): Pipeline[] {
+export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[]): Pipeline[] {
   const lanes = new Map<string, Pipeline>();
   for (const row of readPipelineRowsForTasks(stateDatabaseFile(), taskIds, laneIds)) {
     const lane = decodePipeline(row);

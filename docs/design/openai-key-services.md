@@ -1,5 +1,11 @@
 # OpenAI key services: build contract and variant 3 brief
 
+> **«Asks you» retired 2026-12-04.** The operator asked that the paid
+> «Asks you» classifier go, so the key serves five features: memory, learned
+> rules, dictation, read aloud and voice. A saved `asks` choice is dropped
+> when `openai-services.json` is read. The «Asks you» rows below record the
+> design as it was built; everything else stands.
+
 The learned-rules default was updated on 2026-11-03: an unsaved choice follows
 the connected OpenAI key, then OpenRouter. An explicit saved choice wins.
 See [role-memory selection](role-memory-selector-observations.md) for delivery,

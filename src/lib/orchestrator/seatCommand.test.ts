@@ -125,6 +125,10 @@ test("Legatus start and rotation deliver the seat mandate without worker complet
     if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
     const prompt = roleSpawnPrompt(role.value, body.prompt);
     expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
+    expect(body.prompt).toContain("one final fix, merge after the project's required hosted checks are green");
+    expect(body.prompt).toContain("then file any remaining findings as board tasks");
+    expect(body.prompt).toContain("Never propose or approve another review round through a decision form, a question or a successor lane");
+    expect(role.value.scaffold).toContain("accept-head for a legacy failed terminal re-check");
     expect(prompt).not.toContain("Verdict:");
     expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
   }
