@@ -8873,7 +8873,8 @@ describe("Legatus «Answered for you» on the phone", () => {
           await page.click('[data-legatus-column] [data-decision-tab="answered"]');
           await page.waitForSelector("[data-decision-answered] [data-answered-list], [data-decision-answered] [data-answered-state]:not([data-answered-state=loading])", { timeout: 20_000 });
           const row = (id: string, part: string) => `[data-answered-row="${id}"] ${part}`;
-          let defining = "[data-answered-list]";
+          /* The list outgrows a screen: its newest row is what the plain list state shows. */
+          let defining = `[data-answered-row="${first}"]`;
           let expected: string | null = null;
           if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
           if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
