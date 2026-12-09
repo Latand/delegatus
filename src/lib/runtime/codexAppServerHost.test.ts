@@ -1,5 +1,5 @@
 import { wakeResponseEvidenceFromEvents } from "../monitor/seatWakeResponse";
-import { CODEX_SLEEP_GRACE_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON } from "./turnSilence";
+import { CODEX_SLEEP_GRACE_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON, turnSilenceProgress } from "./turnSilence";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readNativeTiming } from "./attemptTiming";
 import { splitAttemptTime } from "@/lib/pipelines/accounting";
@@ -44,7 +44,7 @@ import { NativeCodexQueue } from "./nativeCodexQueue";
 import { gateCheckTool, GATE_CHECK_ROOT_IDENTITY_ENV } from "./gateCheckTool";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, recorderGatePaths } from "./gateCheckRecord";
 import { cpuOwnerIdentity } from "./signalSandboxContext";
-import { stopFixtureProcess } from "../testing/fixtureProcess";
+import { ownFixtureTree, stopFixtureProcess } from "../testing/fixtureProcess";
 import { custodyClock, physical } from "../recordedChecks/wire";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
 import { STRUCTURED_IMAGE_CAPABILITY, structuredContent, type StructuredImageRef } from "./structuredContent";
@@ -4441,21 +4441,22 @@ describe("CodexAppServerHost", () => {
       state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
       current: () => true, expire: () => {}, hold: () => {} }, { now: () => now, schedule: () => () => {} });
     prior.observe({ kind: "turn-started", turnId }); prior.stop();
-    const item = { type: "sleep", id: "native-sleep", startedAtMs: base, durationMs, completedAtMs: null };
+    const wireItem = { type: "sleep", id: "native-sleep", durationMs };
+    const item = { ...wireItem, startedAtMs: base, completedAtMs: null };
     const eventStore = new MemoryEventStore();
     eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
     if (source === "ledger-start") eventStore.append(threadId, {
       kind: "item", turnId, phase: "started", item, seq: 2, accountingAt: new Date(base).toISOString(),
     });
     const items = source === "snapshot" || source === "buffered-completion" ? [item] : [];
-    const buffered = source === "buffered-start" ? { method: "item/started", params: { threadId, turnId, item } }
-      : source === "buffered-completion" ? { method: "item/completed", params: { threadId, turnId, item: { ...item, completedAtMs } } }
+    const buffered = source === "buffered-start" ? { method: "item/started", params: { threadId, turnId, startedAtMs: base, item: wireItem } }
+      : source === "buffered-completion" ? { method: "item/completed", params: { threadId, turnId, completedAtMs, item: wireItem } }
       : null;
     const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items }],
       { type: "active", activeFlags: ["running"] }, buffered);
     now = completedAtMs;
     const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
-      pidAlive: () => false, signalProcess: () => {},
+      pidAlive: () => false, signalProcess: () => {}, readProtocolVersion: () => "0.174.0",
       turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } } });
     try {
       const deadline = source === "buffered-completion" ? completedAtMs + TURN_SILENCE_MS : base + durationMs + CODEX_SLEEP_GRACE_MS;
@@ -4468,6 +4469,69 @@ describe("CodexAppServerHost", () => {
       expect(eventStore.load(threadId)).toContainEqual(expect.objectContaining({
         kind: "item", item: expect.objectContaining({ reason: TURN_SILENCE_REASON, lastItemKind: "sleep" }),
       }));
+    } finally { await host.release(); }
+  });
+
+  test("a second adoption restores an appended native sleep after the first exits before checkpointing", async () => {
+    const threadId = "sleep-adoption-after-append", turnId = "active-turn";
+    const base = Date.parse("2026-11-01T00:00:00Z");
+    const durationMs = 1_800_000;
+    let wall = base, elapsed = 10_000, check: (() => Promise<void>) | undefined;
+    const turnSilence = {
+      now: () => wall, elapsedClock: { bootEpoch: "fixture-boot", now: () => elapsed },
+      schedule: (callback: () => Promise<void>) => { check = callback; return () => { if (check === callback) check = undefined; }; },
+    };
+    const prior = new TurnSilence({ engine: "codex", artifactPath: () => null,
+      state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
+      current: () => true, expire: () => {}, hold: () => {} }, turnSilence);
+    prior.observe({ kind: "turn-started", turnId });
+    prior.stop();
+    const directory = path.join(metadataState, "native-sleep-ledger");
+    const item = { type: "sleep", id: "native-sleep", durationMs };
+    class InterruptedStore extends FileRuntimeEventStore {
+      append(id: string, event: RuntimeEvent): void {
+        super.append(id, event);
+        if (event.kind === "item" && event.phase === "started" && (event.item as { type?: string }).type === "sleep") {
+          throw new Error("fixture interruption after durable sleep append");
+        }
+      }
+    }
+    const interruptedStore = new InterruptedStore(directory);
+    interruptedStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
+    // A replayed terminal item lacks native observation provenance.
+    interruptedStore.append(threadId, { kind: "item", turnId, phase: "completed", seq: 2,
+      item: { ...item, completedAtMs: base } });
+    wall += 60_000;
+    elapsed += 60_000;
+    const startedAtMs = wall;
+    const snapshot = [{ id: turnId, status: "inProgress", items: [] }];
+    const status = { type: "active", activeFlags: ["running"] };
+    const first = new FakeAppServer(threadId, threadId, false, snapshot, status,
+      { method: "item/started", params: { threadId, turnId, startedAtMs, item } });
+    const adopt = (server: FakeAppServer, eventStore: RuntimeEventStore) => CodexAppServerHost.adopt(threadId, {
+      cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server), readProtocolVersion: () => "0.174.0",
+      pidAlive: () => false, signalProcess: () => {}, turnSilence,
+    });
+    await expect(adopt(first, interruptedStore)).rejects.toThrow("fixture interruption after durable sleep append");
+    expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base);
+    const store = new FileRuntimeEventStore(directory);
+    const appended = store.load(threadId).at(-1);
+    expect(appended).toMatchObject({ kind: "item", phase: "started", item: { ...item, startedAtMs },
+      codexSleepObservation: { wallAt: startedAtMs, elapsedAt: 70_000, bootEpoch: "fixture-boot" } });
+    expect(appended).not.toHaveProperty("accountingAt");
+
+    elapsed += 300_000;
+    wall += 3_900_000;
+    const host = await adopt(new FakeAppServer(threadId, threadId, false, snapshot, status), store);
+    try {
+      const deadline = 70_000 + durationMs + CODEX_SLEEP_GRACE_MS;
+      const advanceTo = (target: number) => { wall += target - elapsed; elapsed = target; };
+      advanceTo(deadline - 1);
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
+      advanceTo(deadline);
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "dead" });
     } finally { await host.release(); }
   });
 
@@ -7505,7 +7569,7 @@ test("Codex records its stop before EOF can end the native host", async () => {
   } finally { end.mockRestore(); await host.release(); }
 });
 
-test.each(["sleep", "silent"])("live Codex %s expiry records the reason and last item in the signal and exit receipts", async scenario => {
+test.each(["sleep", "completed", "streamed", "silent"])("live Codex %s expiry records the reason and last item in the signal and exit receipts", async scenario => {
   const threadId = `codex-watchdog-receipt-${scenario}`;
   const server = new FakeAppServer(threadId, threadId, true);
   const events = new MemoryEventStore();
@@ -7515,6 +7579,7 @@ test.each(["sleep", "silent"])("live Codex %s expiry records the reason and last
   const signals: { signal: NodeJS.Signals; stop: NonNullable<ReturnType<typeof readHostExit>>["stop"] }[] = [];
   const host = await CodexAppServerHost.start({
     cwd: metadataState, eventStore: events, spawnProcess: fakeSpawn(server), shutdownGraceMs: 1,
+    readProtocolVersion: () => "0.174.0",
     processIdentity: () => `fixture-watchdog-receipt-${scenario}`, pidAlive: () => true,
     signalProcess: (_pid, signal) => {
       signals.push({ signal, stop: readHostExit(exitProcess)?.stop ?? null });
@@ -7528,29 +7593,111 @@ test.each(["sleep", "silent"])("live Codex %s expiry records the reason and last
     const turnId = state.activeTurnRef;
     exitProcess = state.exitProcess;
     expect(turnId).toBe("turn-1");
-    const durationMs = 1_500_000;
-    if (scenario === "sleep") {
-      server.notify("item/started", { threadId, turnId, item: {
-        type: "sleep", id: "fixture-sleep", startedAtMs: base, durationMs, completedAtMs: null,
-      } });
+    const durationMs = 1_800_000;
+    const sleepDeadline = base + durationMs + CODEX_SLEEP_GRACE_MS;
+    let expiry = base + TURN_SILENCE_MS;
+    let lastItemKind = "userMessage";
+    if (scenario !== "silent") {
+      const item = { type: "sleep", id: "fixture-sleep", durationMs };
+      server.notify("item/started", { threadId, turnId, startedAtMs: base, item });
       await waitForCondition(() => events.load(threadId).some(event => event.kind === "item"
         && (event.item as { type?: string }).type === "sleep"), "native sleep start");
+      now = sleepDeadline - 1;
+      await check!();
+      expect(signals).toEqual([]);
+      expiry = sleepDeadline;
+      lastItemKind = "sleep";
+      if (scenario === "completed" || scenario === "streamed") {
+        server.notify("item/completed", { threadId, turnId, completedAtMs: now, item });
+        await waitForCondition(() => events.load(threadId).some(event => event.kind === "item" && event.phase === "completed"
+          && (event.item as { type?: string }).type === "sleep"), "native sleep completion");
+        expect(turnSilenceProgress("codex", threadId, turnId!)).toBe(now);
+        expiry = now + TURN_SILENCE_MS;
+        if (scenario === "streamed") {
+          now += 31_000;
+          const agentItem = { type: "agentMessage", id: "fixture-answer", text: "" };
+          server.notify("item/started", { threadId, turnId, startedAtMs: now, item: agentItem });
+          await waitForCondition(() => events.load(threadId).some(event => event.kind === "item"
+            && (event.item as { type?: string }).type === "agentMessage"), "empty native message start");
+          expect(turnSilenceProgress("codex", threadId, turnId!)).toBe(expiry - TURN_SILENCE_MS);
+          server.notify("item/agentMessage/delta", { threadId, turnId, itemId: agentItem.id, delta: "Working" });
+          await waitForCondition(() => events.load(threadId).some(event => event.kind === "delta"), "native message delta");
+          expect(turnSilenceProgress("codex", threadId, turnId!)).toBe(now);
+          expiry = now + TURN_SILENCE_MS;
+          lastItemKind = "agentMessage";
+        }
+      }
     }
-    const expiry = base + (scenario === "sleep" ? durationMs + CODEX_SLEEP_GRACE_MS : TURN_SILENCE_MS);
     now = expiry - 1;
     await check!();
     expect(signals).toEqual([]);
     now = expiry;
     await check!();
     await host.release();
-    const diagnostic = { reason: TURN_SILENCE_REASON, lastItemKind: scenario === "sleep" ? "sleep" : null };
+    const diagnostic = { reason: TURN_SILENCE_REASON, lastItemKind };
     expect(signals.map(event => event.signal)).toEqual(["SIGTERM", "SIGKILL"]);
     for (const { signal, stop } of signals) expect(stop).toMatchObject({ path: "codex-host-fault", signal, ...diagnostic });
     const evidence = readHostExit(exitProcess);
     expect(evidence?.exit).toMatchObject({ code: null, signal: "SIGKILL" });
     expect(evidence?.stop).toMatchObject({ path: "codex-host-fault", signal: "SIGKILL", ...diagnostic });
-    expect(hostExitText(evidence)).toContain(`reason: ${TURN_SILENCE_REASON}; last item: ${scenario === "sleep" ? "sleep" : "none"}`);
+    expect(hostExitText(evidence)).toContain(`reason: ${TURN_SILENCE_REASON}; last item: ${lastItemKind}`);
   } finally { await host.release(); }
+});
+
+test.skipIf(process.platform === "win32")("Codex socket direct signal retains the watchdog receipt when the group signal fails", async () => {
+  const threadId = "codex-watchdog-socket-fallback", turnId = "active-turn";
+  const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
+    { type: "active", activeFlags: ["running"] });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "cb-"));
+  fs.chmodSync(directory, 0o700);
+  const socket = path.join(directory, "rpc.sock");
+  const listener = Bun.serve({
+    unix: socket,
+    fetch(request, server) { return server.upgrade(request) ? undefined : new Response(null, { status: 400 }); },
+    websocket: {
+      open(connection) { server.stdout.on("data", chunk => { connection.send(String(chunk).trimEnd()); }); },
+      message(_connection, message) { server.stdin.write(String(message) + "\n"); },
+    },
+  });
+  fs.chmodSync(socket, 0o600);
+  const child = ownFixtureTree(spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { stdio: "ignore" }));
+  const owner = captureProcessIdentity(child.pid!);
+  const groupSignals: { pid: number; signal: NodeJS.Signals }[] = [];
+  const directReceipts: NonNullable<ReturnType<typeof readHostExit>>["stop"][] = [];
+  const send = process.kill;
+  const direct = spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid === owner.pid && signal === "SIGTERM") directReceipts.push(readHostExit(owner)?.stop ?? null);
+    return send(pid, signal);
+  });
+  const base = Date.parse("2026-11-01T00:00:00Z");
+  let now = base, check: (() => Promise<void>) | undefined;
+  const events = new MemoryEventStore();
+  let host: CodexAppServerHost | undefined;
+  try {
+    host = await CodexAppServerHost.adopt(threadId, {
+      cwd: metadataState, eventStore: events, socketOwner: { endpoint: `codex-unix:${socket}`, process: owner },
+      shutdownGraceMs: 250, readProtocolVersion: () => "0.174.0",
+      signalProcess: (pid, signal) => { groupSignals.push({ pid, signal }); throw new Error("fixture group signal failure"); },
+      turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } },
+    });
+    server.notify("item/started", { threadId, turnId, startedAtMs: base, item: { type: "sleep", id: "fixture-sleep", durationMs: 1_800_000 } });
+    await waitForCondition(() => events.load(threadId).some(event => event.kind === "item" && event.codexSleepObservation !== undefined),
+      "socket native sleep start");
+    now = base + 1_800_000 + CODEX_SLEEP_GRACE_MS;
+    await check!();
+    expect(groupSignals[0]).toEqual({ pid: -owner.pid, signal: "SIGTERM" });
+    const diagnostic = { path: "codex-host-fault", reason: TURN_SILENCE_REASON, lastItemKind: "sleep" };
+    expect(directReceipts).toEqual([expect.objectContaining({ signal: "SIGTERM", ...diagnostic })]);
+    await host.release();
+    expect(readHostExit(owner)?.stop).toMatchObject(diagnostic);
+  } finally {
+    direct.mockRestore();
+    try { await host?.release(); } finally {
+      await stopFixtureProcess(child);
+      listener.stop(true);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
 });
 
 for (const ending of ["release", "external", "code"] as const) test(`Codex host exit observer retains ${ending} status and source after release`, async () => {

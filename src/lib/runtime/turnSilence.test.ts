@@ -103,7 +103,7 @@ test("malformed sleeps and items for another turn leave the silence checkpoint a
   f.start();
   await f.runUntil(800_000);
   const item = sleepItem("invalid", 800_000, 1_500_000);
-  for (const fields of [{ durationMs: 0 }, { durationMs: NaN }, { durationMs: -1 }, { durationMs: Infinity },
+  for (const fields of [{ durationMs: undefined }, { durationMs: NaN }, { durationMs: -1 }, { durationMs: Infinity },
     { durationMs: "1500000" }, { startedAtMs: CLOCK_START + 800_001 }, { completedAtMs: CLOCK_START }, { id: "" }]) {
     f.emit({ kind: "item", turnId: "turn", phase: "started", item: { ...item, ...fields } });
   }
@@ -143,18 +143,20 @@ test.each(["completion", "revocation"])("sleep expiry rechecks eligibility after
   f.watchdog.stop();
 });
 
-test("the sleep deadline and diagnostic survive watchdog process restarts", async () => {
+test.each([-3_600_000, 3_600_000])("same-boot watchdog restarts retain the sleep deadline after a %d ms wall-clock step", async step => {
   const duration = 1_500_000;
   const deadline = duration + CODEX_SLEEP_GRACE_MS;
-  for (const elapsed of [0, TURN_SILENCE_MS + 30_000, deadline]) {
+  for (const elapsed of [0, 300_000, deadline - 1, deadline]) {
     const code = `
       import { TurnSilence } from ${JSON.stringify(import.meta.dir + "/turnSilence.ts")};
-      const base = ${CLOCK_START}, elapsed = ${elapsed}, now = base + elapsed;
-      const state = { sessionKey: "codex-sleep-process-restart", activeTurnRef: "turn", status: "active", pendingAttention: [] };
+      const base = ${CLOCK_START}, elapsed = ${elapsed}, now = base + elapsed + (elapsed ? ${step} : 0);
+      const state = { sessionKey: "codex-sleep-process-restart-${step}", activeTurnRef: "turn", status: "active", pendingAttention: [] };
       const stops = [];
+      let delay;
       const watchdog = new TurnSilence({ engine: "codex", artifactPath: () => null, state: () => state,
         current: () => true, expire: (turn, kind) => stops.push([turn, kind]), hold: () => {} }, {
-        now: () => now, schedule: () => () => {},
+        now: () => now, elapsedClock: { bootEpoch: "fixture-boot", now: () => 10_000 + elapsed },
+        schedule: (_callback, ms) => { delay = ms; return () => {}; },
       });
       watchdog.observe({ kind: "turn-started", turnId: "turn" });
       if (elapsed === 0) watchdog.observe({ kind: "item", turnId: "turn", phase: "started",
@@ -162,11 +164,52 @@ test("the sleep deadline and diagnostic survive watchdog process restarts", asyn
       await watchdog.check();
       const expected = elapsed === ${deadline} ? [["turn", "sleep"]] : [];
       if (JSON.stringify(stops) !== JSON.stringify(expected)) throw new Error("sleep deadline or diagnostic lost on restart");
+      if (!stops.length && delay !== ${deadline} - elapsed) throw new Error("remaining sleep protection changed");
       watchdog.stop();`;
     const child = Bun.spawn([process.execPath, "-e", code], { cwd: process.cwd(), env: process.env, stdout: "pipe", stderr: "pipe" });
     const stderr = await new Response(child.stderr).text();
     expect(await child.exited, stderr).toBe(0);
   }
+});
+
+test.skipIf(process.platform !== "linux")("the default Codex clock retains sleep protection across real Viewer processes", async () => {
+  for (const restore of [false, true]) {
+    const code = `
+      import { TurnSilence } from ${JSON.stringify(import.meta.dir + "/turnSilence.ts")};
+      const state = { sessionKey: "codex-sleep-default-boot-clock", activeTurnRef: "turn", status: "active", pendingAttention: [] };
+      const duration = 1_800_000;
+      const wall = Date.now();
+      if (${restore}) Date.now = () => wall + 3_600_000;
+      let delay;
+      const watchdog = new TurnSilence({ engine: "codex", artifactPath: () => null, state: () => state,
+        current: () => true, expire: () => { throw new Error("sleep expired after a wall-clock step"); }, hold: () => {} }, {
+        schedule: (_callback, ms) => { delay = ms; return () => {}; },
+      });
+      watchdog.observe({ kind: "turn-started", turnId: "turn" });
+      if (!${restore}) watchdog.observe({ kind: "item", turnId: "turn", phase: "started",
+        item: { type: "sleep", id: "sleep", startedAtMs: wall, durationMs: duration, completedAtMs: null } });
+      await watchdog.check();
+      if (delay < duration) throw new Error("remaining sleep protection was lost across processes");
+      watchdog.stop();`;
+    const child = Bun.spawn([process.execPath, "-e", code], { cwd: process.cwd(), env: process.env, stdout: "pipe", stderr: "pipe" });
+    const stderr = await new Response(child.stderr).text();
+    expect(await child.exited, stderr).toBe(0);
+  }
+});
+
+test("overlapping sleeps retain only their own extension", async () => {
+  const f = fixture("codex-overlapping-sleeps", "codex");
+  f.start();
+  const first = sleepItem("first", 0, 1_500_000);
+  f.emit({ kind: "item", turnId: "turn", phase: "started", item: first });
+  f.advance(60_000);
+  f.emit({ kind: "item", turnId: "turn", phase: "started", item: sleepItem("longer", 60_000, 3_100_000) });
+  f.advance(60_000);
+  f.emit({ kind: "item", turnId: "turn", phase: "completed", item: sleepItem("longer", 60_000, 3_100_000, 120_000) });
+  await f.runUntil(first.durationMs + CODEX_SLEEP_GRACE_MS - 1);
+  expect(f.expired).toEqual([]);
+  await f.runUntil(first.durationMs + CODEX_SLEEP_GRACE_MS);
+  expect(f.expiredWith).toEqual([{ at: first.durationMs + CODEX_SLEEP_GRACE_MS, lastItemKind: "sleep" }]);
 });
 
 // Relative millisecond offsets from the five audit checkpoints.

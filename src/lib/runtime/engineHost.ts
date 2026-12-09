@@ -136,6 +136,8 @@ export type RuntimeEvent =
   | { kind: "turn-started"; turnId: string; seq: number; accountingAt?: string }
   | { kind: "delta"; turnId: string; text: string; seq: number }
   | { kind: "item"; accountingAt?: string; viewerMcp?: ViewerMcpObservation; turnId: string | null; item: unknown; phase: "started" | "completed"; voiceResponse?: RuntimeVoiceResponse | null;
+    /** Receipt clock for a native Codex sleep, including buffered notifications excluded from accounting. */
+    codexSleepObservation?: import("./turnSilence").CodexSleepObservation;
     /** Explicit identity from a Codex user-message or Viewer MCP notification; projection fallbacks supply none. */
     codexItemIdentity?: { threadId: string; turnId: string };
     /** Raw live user-echo observation, retained through event replay. */
