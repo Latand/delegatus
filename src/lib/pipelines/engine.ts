@@ -208,7 +208,9 @@ import { findControllerPipeline, controllerAttemptWindow, controllerOtherTermina
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { mergeOnReviewEnabled } from "@/lib/projects/settings";
+import { readWorkQueue } from "@/lib/workQueue/store";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
@@ -18644,6 +18646,10 @@ async function applyPipelinePatch(
       if (project !== pipeline.project) {
         const movedAccountRefusal = stageAccountRefusal(pipeline.stages, project, ports, memberBoundEdit(pipeline));
         if (movedAccountRefusal) return movedAccountRefusal;
+        if (canonicalProject(project) !== canonicalProject(pipeline.project)
+          && readWorkQueue(store => store?.hasLivePipelineEntry(pipeline.id, unixMs(ports.now())))) {
+          return { error: "Withdraw the draft's live WORK entries before moving it to another project.", status: 409 };
+        }
       }
       pipeline.task = task;
       if (spec) pipeline.spec = spec;

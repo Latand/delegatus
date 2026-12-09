@@ -54,6 +54,18 @@ export type AttemptTempOwner = {
   createdAt: number;
 };
 type Row = AttemptTempOwner & { identity: string; released: number; checkedAt: number; bytes: number; measuredAt?: number; allocationAttemptAt?: number };
+const findAttemptTempOwner = (db: Database, directory: string) =>
+  db.query<Row, [string]>("SELECT * FROM roots WHERE directory=?").get(directory);
+
+/** Prove scratch ownership without initializing or repairing a ledger. */
+export function readAttemptTempOwner(directory: string, filename = statePath("attempt-temp.sqlite")) {
+  if (!fs.existsSync(filename)) return null;
+  const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
+  if (!sqlite) throw new Error("Attempt temp retention requires Bun");
+  const db = new sqlite.Database(filename, { readonly: true });
+  try { return findAttemptTempOwner(db, directory); }
+  finally { db.close(); }
+}
 type ScheduledRoot = Row & { expiresAt: number; failure?: string | null };
 type AllocationRoot = Row;
 export type EvidenceCopy = { destination: string; pipelineId: string | null; launchId: string; kind: "lane" | "agent" | "unattributed";
@@ -400,7 +412,7 @@ export class AttemptTempStore implements CheckoutLinkProgress {
   recoveredTrash(directory: string) { return this.recovery.restored(directory); }
   trashRecoveryOwnerWasBound(directory: string) { return this.recovery.ownerWasBound(directory); }
   has(directory: string) { return !!this.db.query("SELECT 1 FROM roots WHERE directory=?").get(directory); }
-  owner(directory: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM roots WHERE directory=?").get(directory); }
+  owner(directory: string): Row | null { return findAttemptTempOwner(this.db, directory); }
   /** Serialize a synchronous scratch claim or ledger cleanup with register().
    * The remover renames before its first await. Its child runs outside this transaction. */
   withUnattributedRoot<T>(directory: string, identity: string, action: (adopted: boolean) => T): T | null {

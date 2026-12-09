@@ -2046,6 +2046,7 @@ describe("MCP tool service", () => {
       const listed = await client.listTools();
       expect(listed.tools.map((tool) => tool.name)).toEqual([
         "grant_agent_browser_access",
+        "work_queue", "work_queue_request", "work_queue_decide",
         "voice_tools",
         "spawn_agent",
         "send_message",

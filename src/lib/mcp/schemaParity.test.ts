@@ -1,10 +1,25 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { NextRequest } from "next/server";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 registerPipelineTick(async () => {});
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+
+import { POST as workQueuePost } from "@/app/api/work-queue/route";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { installSpawnCapabilityResolver, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
+import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests, type RegistryConversation, type SpawnReceipt } from "@/lib/agent/registry";
+import * as legatusSeat from "@/lib/orchestrator/legatusSeat";
+import { WORK_QUEUE_WIRE_BYTES } from "@/lib/workQueue/input";
+import { viewerMcpBindings } from "./bindings";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
 import { listRoles, resolveRole } from "@/lib/roles/registry";
@@ -34,6 +49,114 @@ function inertBindings(overrides: Partial<McpToolBindings> = {}): McpToolBinding
     ...overrides,
   } as McpToolBindings;
 }
+
+test("WORK queue schemas agree with the real bindings and route", async () => {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "work-queue-schema-")));
+  const previous = process.env.LLV_STATE_DIR;
+  const previousCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
+  const capability = "c".repeat(43);
+  const capabilityHash = spawnCapabilityDigest(capability);
+  const conversationId = "conversation_fixture";
+  const launchId = "launch_fixture";
+  const project = "fixture-project";
+  const profile = emptyLaunchProfile({ cwd: directory, project });
+  const key = { engine: "codex" as const, sessionId: "fixture" };
+  const launch = { key, launchId, conversationId, launchProfile: profile, state: "completed", spawnCapabilityDigest: capabilityHash } as SpawnReceipt;
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const lookups = [
+    spyOn(registry, "conversation").mockImplementation(id => id === conversationId ? {
+      id, engine: "codex", projectOwnership: { project }, generations: [{ id: key.sessionId, launchProfile: profile }],
+    } as RegistryConversation : null),
+    spyOn(registry, "spawnReceipt").mockImplementation(id => id === launchId ? launch : null),
+    spyOn(registry, "spawnReceiptForHost").mockImplementation(host => host.sessionId === key.sessionId ? launch : null),
+    spyOn(registry, "hostEntry").mockReturnValue(null),
+    spyOn(registry, "conversationIdForSpawnCapabilityDigest").mockImplementation(digest => digest === capabilityHash ? conversationId : null),
+    spyOn(legatusSeat, "currentLegatusSeat").mockImplementation(id => id === conversationId ? {
+      project: "legatus:fixture", conversationId, seatEpoch: 1, state: "active",
+    } as NonNullable<ReturnType<typeof legatusSeat.currentLegatusSeat>> : null),
+  ];
+  try {
+    process.env.LLV_STATE_DIR = directory;
+    process.env[VIEWER_SPAWN_CAPABILITY_ENV] = capability;
+    setAgentRegistryForTests(registry);
+    installSpawnCapabilityResolver(digest => digest === capabilityHash ? conversationId : null);
+
+    const manifestRoot = path.join(directory, "evidence", "agents", createHash("sha256").update(launchId).digest("hex").slice(0, 32));
+    fs.mkdirSync(manifestRoot, { recursive: true });
+    const manifestPath = path.join(manifestRoot, "work.md");
+    const manifestText = "Run the focused check.\n";
+    fs.writeFileSync(manifestPath, manifestText);
+    const sha256 = createHash("sha256").update(manifestText).digest("hex");
+    const route = (pathname: string, body: Record<string, unknown>, headers?: Record<string, string>) =>
+      workQueuePost(new NextRequest("http://127.0.0.1:8898" + pathname, {
+        method: "POST", headers: { host: "127.0.0.1:8898", "content-type": "application/json", ...headers }, body: JSON.stringify(body),
+      }));
+    const direct = (input: Record<string, unknown>) => route("/api/work-queue", { tool: "work_queue_request", input },
+      { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    let routeCalls = 0;
+    const bindings = viewerMcpBindings(undefined, { post: async (pathname, body, headers) => {
+      routeCalls++;
+      const response = await route(pathname, body, headers);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      return result;
+    } });
+    const requestTool = "work_queue_request";
+    const decideTool = "work_queue_decide";
+    const request = { action: "enqueue", clientRequestId: "work-request", estimateMinutes: 2, limitMinutes: 4,
+      manifest: { path: manifestPath, sha256, summary: "Run the check" } };
+    const badEnqueue = { action: "enqueue", clientRequestId: "missing-manifest" };
+    await withProtocolClient(bindings, async client => {
+      const tools = (await client.listTools()).tools;
+      const validator = new AjvJsonSchemaValidator();
+      const requestSchema = tools.find(tool => tool.name === requestTool)!.inputSchema;
+      const decideSchema = tools.find(tool => tool.name === decideTool)!.inputSchema;
+      const acceptsRequest = validator.getValidator(requestSchema);
+      const acceptsDecision = validator.getValidator(decideSchema);
+      expect(requestSchema["x-delegatus-maxWireBytes"]).toBe(WORK_QUEUE_WIRE_BYTES);
+      expect(acceptsRequest(badEnqueue).valid).toBe(false);
+      expect(acceptsRequest(request).valid).toBe(true);
+      const callRequest = (args: Record<string, unknown>) => client.callTool({ name: requestTool, arguments: args });
+      const callDecision = (args: Record<string, unknown>) => client.callTool({ name: decideTool, arguments: args });
+      expect((await callRequest(badEnqueue)).isError).toBe(true);
+      await expect(bindings.work_queue_request(badEnqueue)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+      expect((await direct(badEnqueue)).status).toBe(400);
+      expect(routeCalls).toBe(0);
+      const enqueued = (await callRequest(request)).structuredContent;
+      expect(enqueued).toMatchObject({ status: "queued", revision: 1 });
+      const entryId = enqueued!.entryId as string;
+      const admit = { action: "admit", clientRequestId: "work-admit", entryId, expectedRevision: 1 };
+      expect(acceptsDecision(admit).valid).toBe(true);
+      expect(acceptsDecision({ ...admit, action: "cancel" }).valid).toBe(false);
+      expect((await callDecision({ ...admit, action: "cancel" })).isError).toBe(true);
+      expect((await callDecision(admit)).structuredContent).toMatchObject({ status: "admitted", revision: 2 });
+      expect((await callRequest({ action: "start", clientRequestId: "work-start", entryId, expectedRevision: 2 })).structuredContent)
+        .toMatchObject({ status: "running", revision: 3 });
+      const receipt = { action: "receipt", clientRequestId: "work-receipt", entryId, expectedRevision: 3, summary: "Finished" };
+      const oversized = { ...receipt, thermal: { policy: { text: "x".repeat(WORK_QUEUE_WIRE_BYTES + 1) }, reading: {} } };
+      expect(acceptsRequest(oversized).valid).toBe(false);
+      expect((await callRequest(oversized)).isError).toBe(true);
+      const aggregate = { ...receipt, thermal: { policy: { text: "雪".repeat(24_000) }, reading: {} } };
+      expect((await callRequest(aggregate)).isError).toBe(true);
+      await expect(bindings.work_queue_request(aggregate)).rejects.toMatchObject({ details: { status: 413 } });
+      expect((await direct(aggregate)).status).toBe(413);
+      expect(routeCalls).toBe(3);
+      const thermal = { policy: { limit: 90 }, reading: { samples: [71, 72] } };
+      expect(acceptsRequest({ ...receipt, thermal }).valid).toBe(true);
+      expect((await callRequest({ ...receipt, thermal })).structuredContent).toMatchObject({ status: "settled", revision: 4 });
+      expect((await client.callTool({ name: "work_queue", arguments: { entryId, settled: 1 } })).structuredContent)
+        .toMatchObject({ settled: [{ id: entryId, manifestSha256: sha256, receipt: { thermal } }] });
+      expect(routeCalls).toBe(5);
+    });
+  } finally {
+    for (const lookup of lookups) lookup.mockRestore();
+    closeAgentRegistryForTests();
+    installSpawnCapabilityResolver(null);
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    if (previousCapability === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV]; else process.env[VIEWER_SPAWN_CAPABILITY_ENV] = previousCapability;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test.each([100, 101])("pipeline_action account id with %i supplementary characters keeps its UTF-16 bound before dispatch", async count => {
   const received: unknown[] = [];

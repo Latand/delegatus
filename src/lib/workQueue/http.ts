@@ -1,0 +1,535 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { open } from "node:fs/promises";
+import path from "node:path";
+import { NextResponse, type NextRequest } from "next/server";
+import { readRequestBody } from "@modelcontextprotocol/sdk/server/requestBody.js";
+
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { agentRegistry, type SpawnReceipt } from "@/lib/agent/registry";
+import { agentCapabilityClaim, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { callerConversationId, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
+import { statePath } from "@/lib/configDir";
+import { projectTitle } from "@/lib/displayNames";
+import { ensureSelf, readSelf } from "@/lib/links/self";
+import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { currentSeat } from "@/lib/orchestrator/seatChannel";
+import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { findPipelineRecord, withPipelineProjectAdmission } from "@/lib/pipelines/store";
+import type { Pipeline } from "@/lib/pipelines/types";
+import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { projectPresentationSnapshot, presentationName } from "@/lib/projects/presentation";
+import { localTimerForm } from "@/lib/prototypeReview/formDeadlines";
+import { createOwnedDirectory, evidenceStamp, ownedFile, physical, removeOwnedFile } from "@/lib/recordedChecks/wire";
+import { recordedAgentScope } from "@/lib/runtime/agentScope";
+import { readAttemptTempOwner } from "@/lib/runtime/attemptTempRetention";
+import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
+import { loadTasksByIds } from "@/lib/tasks/store";
+import { teamActor } from "@/lib/team/actor";
+import { requestWorkspaceScope, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
+import { existingTeamStore } from "@/lib/team/store";
+import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { WORK_QUEUE_WIRE_BYTES, workQueueDecideInput, workQueueReadInput, workQueueRequestInput, type WorkQueueDecideInput,
+  type WorkQueueReadInput, type WorkQueueRequestInput } from "./input";
+import { emptyWorkQueue, newWorkEntryId, readWorkQueue, readWorkQueueAsync, WorkQueueError, WorkQueueStore,
+  workMutationReceipt, WORK_START_WINDOW_MS, type MutationReceipt, type WorkActor, type WorkEntry, type WorkSelection } from "./store";
+
+const MANIFEST_BYTES = 256 * 1024;
+type RequestAction = WorkQueueRequestInput;
+type DecideAction = WorkQueueDecideInput;
+type Mutation = RequestAction | DecideAction;
+type ManifestInput = Extract<RequestAction, { action: "enqueue" }>["manifest"];
+type Binding = Pick<WorkEntry, "attempt" | "launchId" | "capabilityDigest" | "scopeUnit" | "scopeBoot">;
+type Caller = {
+  actor: WorkActor;
+  memberId: string | null;
+  launch: SpawnReceipt | null;
+  stage: { pipeline: Pipeline; stageId: string; binding: Binding | null } | null;
+  allows(project: string): boolean;
+};
+
+function refuse(message: string): never { throw new WorkQueueError("workspace_forbidden", message, 403); }
+function invalid(message: string): never { throw new WorkQueueError("invalid-request", message, 400); }
+function hash(data: string | Buffer) { return createHash("sha256").update(data).digest("hex"); }
+function minutes(value: number) { return Math.round(value * 60_000); }
+
+function activeBinding(pipeline: Pipeline, stageId: string): Binding | null {
+  if (!["running", "needs_decision"].includes(pipeline.state) || pipeline.cursor?.stageId !== stageId
+    || pipeline.closedAt || pipeline.activationCloseRequested) return null;
+  const attempt = latestOperationalStageAttempt(pipeline, stageId);
+  if (!attempt?.launchId || !["running", "reviewing", "committing", "needs_decision"].includes(attempt.state)
+    || attempt.historical || attempt.retry) return null;
+  const launch = agentRegistry().spawnReceipt(attempt.launchId);
+  if (!launch?.key || launch.conversationId !== attempt.conversationId || launch.key.sessionId !== attempt.sessionId
+    || !launch.spawnCapabilityDigest || launch.hostExit || agentRegistry().spawnReceiptForHost(launch.key)?.launchId !== launch.launchId) return null;
+  return launchBinding(launch, attempt.n);
+}
+
+function launchBinding(launch: SpawnReceipt, attempt: number | null): Binding {
+  const scope = recordedAgentScope(launch.key ? agentRegistry().hostEntry(launch.key)?.structuredHost : null);
+  return { attempt, launchId: launch.launchId, capabilityDigest: launch.spawnCapabilityDigest, scopeUnit: scope?.unit ?? null, scopeBoot: scope?.bootEpoch ?? null };
+}
+
+function resolveCaller(request: NextRequest): Caller {
+  const capability = request.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)?.trim();
+  const scope = requestWorkspaceScope(request);
+  if (!capability) {
+    const human = teamActor(request);
+    if (!requireOperatorAuthority(request).ok
+      || human.kind !== "operator" && !(human.kind === "member" && scope?.owner)) refuse("The operator or an identified launch is required.");
+    return { actor: { role: "operator", project: null, conversationId: null },
+      memberId: human.kind === "member" ? human.memberId : null, launch: null, stage: null, allows: () => true };
+  }
+  if (agentCapabilityClaim(request) !== "valid") refuse("The launch capability is unavailable.");
+  const conversationId = callerConversationId(request) as `conversation_${string}` | null;
+  if (!conversationId) refuse("The launch capability is unavailable.");
+  const registry = agentRegistry();
+  const conversation = registry.conversation(conversationId);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || conversation.supersededBy || !generation) refuse("The current launch is unavailable.");
+  const launch = registry.spawnReceiptForHost({ engine: conversation.engine, sessionId: generation.id });
+  if (!launch || launch.conversationId !== conversation.id || launch.spawnCapabilityDigest !== spawnCapabilityDigest(capability)
+    || launch.hostExit || ["failed", "conflicted"].includes(launch.state)) refuse("The current launch is unavailable.");
+
+  let project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
+  const legatus = currentLegatusSeat(conversation.id);
+  if (legatus) {
+    const reaches = legatusSeatProjectAccess(legatus);
+    return { actor: { role: "legatus", project, conversationId: conversation.id }, memberId: null, launch, stage: null,
+      allows: target => reaches(target) && (!scope || scope.canAct(target)) };
+  }
+
+  const members = registry.conversationMemberships(conversation.id).filter(member => member.kind === "pipeline");
+  const member = members.length === 1 ? members[0] : null;
+  const pipeline = member && findPipelineRecord(member.containerId);
+  if (pipeline) project = canonicalProject(pipeline.project);
+  const seat = project ? currentSeat(project) : null;
+  const isSeat = seat?.conversationId === conversation.id;
+  const seatAllows = isSeat && seat?.workspace ? legatusSeatProjectAccess(seat) : () => true;
+  let stage: Caller["stage"] = null;
+  if (member?.stageId && pipeline?.stages.some(item => item.id === member.stageId)) {
+    const binding = activeBinding(pipeline, member.stageId);
+    stage = { pipeline, stageId: member.stageId, binding: binding && binding.attempt === member.round
+      && member.slot === member.stageId + ":" + member.round && binding.launchId === launch.launchId ? binding : null };
+  }
+  return { actor: { role: isSeat ? "seat" : members.length ? "stage" : "agent", conversationId: conversation.id, project },
+    memberId: null, launch, stage,
+    allows: target => project !== null && canonicalProject(target) === project && seatAllows(target) && (!scope || scope.canAct(target)) };
+}
+
+function checkEntry(caller: Caller, entry: WorkEntry | null, install: string | undefined): WorkEntry {
+  if (!entry || entry.install !== install || !caller.allows(entry.project))
+    refuse("The WORK entry is unavailable to this caller.");
+  return entry;
+}
+
+function requestAuthority(caller: Caller, entry: WorkEntry, action: RequestAction["action"]) {
+  const { actor, stage, launch } = caller;
+  const boundStage = stage?.binding && stage.pipeline.id === entry.pipelineId && stage.stageId === entry.stageId;
+  const boundLaunch = launch && (boundStage || actor.role !== "stage" && entry.kind === "launch" && launch.launchId === entry.launchId);
+  const bound = Boolean(boundLaunch && (!entry.launchId || entry.launchId === launch.launchId)
+    && (!entry.capabilityDigest || entry.capabilityDigest === launch.spawnCapabilityDigest));
+  const owner = actor.conversationId && entry.requestedBy.conversationId === actor.conversationId;
+  const requester = owner && (actor.role !== "stage" || boundStage);
+  if (action === "start") {
+    if (!bound) refuse("Starting requires the entry's bound attempt or launch.");
+  } else if (action === "receipt") {
+    if (!bound && actor.role !== "seat") refuse("A receipt requires the bound attempt, launch or project seat.");
+  } else if (!requester && actor.role !== "seat") {
+    refuse("The entry may be changed by its requester or project seat.");
+  }
+}
+
+function enqueueTarget(caller: Caller, input: Extract<RequestAction, { action: "enqueue" }>) {
+  const { actor, stage } = caller;
+  if (!["seat", "legatus", "stage"].includes(actor.role)) refuse("Enqueue requires a project seat, a stage or Legatus.");
+  if (input.estimateMinutes > input.limitMinutes) invalid("The estimate must fit within the limit.");
+  const priority = input.priority ?? "normal";
+  if (priority === "incident" || priority === "operator-request") {
+    if (actor.role === "stage") refuse("Elevated priority requires a project seat or Legatus.");
+    if (!input.priorityReason) invalid("Supply a reason for elevated priority.");
+  }
+  const kind = input.kind ?? (input.pipelineId || actor.role === "stage" ? "stage" : "launch");
+  if (kind === "publication") invalid("Publication entries are created by the publication controller.");
+  const pipelineId = input.pipelineId ?? (actor.role === "stage" ? stage?.pipeline.id : undefined);
+  const stageId = input.stageId ?? (actor.role === "stage" ? stage?.stageId : undefined);
+  if (actor.role === "stage" && (!stage?.binding || pipelineId !== stage.pipeline.id || stageId !== stage.stageId || kind !== "stage"))
+    refuse("A stage may enqueue only for its own current stage.");
+  const pipeline = pipelineId ? (stage?.pipeline.id === pipelineId ? stage.pipeline : findPipelineRecord(pipelineId)) : null;
+  if (kind === "stage" && (!pipeline || pipeline.closedAt || pipeline.activationCloseRequested
+    || !pipeline.stages.some(item => item.id === stageId))) refuse("The target stage is unavailable.");
+  if (kind === "launch" && (pipelineId || stageId) || kind === "stage" && input.launchId) invalid("The fields do not match the entry kind.");
+  const launchId = kind === "launch" ? input.launchId ?? caller.launch?.launchId : undefined;
+  const targetLaunch = launchId ? agentRegistry().spawnReceipt(launchId) : null;
+  if (launchId && (!targetLaunch?.key || !targetLaunch.spawnCapabilityDigest || targetLaunch.hostExit
+    || ["failed", "conflicted"].includes(targetLaunch.state))) refuse("The target launch is unavailable.");
+  const targetProject = targetLaunch && conversationProjectKey(agentRegistry().conversation(targetLaunch.conversationId)?.projectOwnership, targetLaunch.launchProfile);
+  const project = input.project ? canonicalProject(input.project) : pipeline ? canonicalProject(pipeline.project) : targetProject ?? actor.project;
+  if (!project || !caller.allows(project) || pipeline && canonicalProject(pipeline.project) !== project || targetLaunch && targetProject !== project)
+    refuse("The caller cannot enqueue for that project.");
+  const taskIds = [...new Set(input.taskIds ?? pipeline?.taskIds ?? [])];
+  const tasks = loadTasksByIds(new Set(taskIds));
+  if (tasks.length !== taskIds.length || tasks.some(task => canonicalProject(task.project) !== project))
+    refuse("The request names a task outside the target project.");
+  return { kind, project, taskIds, priority, pipelineId: pipelineId ?? null, stageId: stageId ?? null, launchId: launchId ?? null } as const;
+}
+
+function launchEvidence(launch: SpawnReceipt, pipelineId: string | undefined) {
+  const relative = pipelineId ?? "agents/" + hash(launch.launchId).slice(0, 32);
+  if (!/^[\w-]+(?:\/[\w-]+)?$/.test(relative)) refuse("The launch evidence directory is unavailable.");
+  return relative;
+}
+
+function verifySource(caller: Caller, source: string) {
+  const launch = caller.launch;
+  if (!launch || !path.isAbsolute(source) || path.normalize(source) !== source) refuse("Use an absolute manifest path in your scratch or evidence directory.");
+  const evidence = statePath("evidence", launchEvidence(launch, caller.stage?.pipeline.id));
+  const relativeEvidence = path.relative(evidence, source);
+  if (relativeEvidence && !relativeEvidence.startsWith(".." + path.sep) && relativeEvidence !== ".." && !path.isAbsolute(relativeEvidence))
+    return ownedFile(evidence, relativeEvidence);
+  const scratch = statePath("scratch");
+  const relative = path.relative(scratch, source);
+  const [directory, ...rest] = relative.split(path.sep);
+  if (!directory || directory === ".." || path.isAbsolute(relative) || !rest.length)
+    refuse("The manifest must be in the caller's scratch or evidence directory.");
+  const root = path.join(scratch, directory);
+  const owner = readAttemptTempOwner(root);
+  if (!owner || owner.launchId !== launch.launchId || owner.released || owner.identity !== physical(root))
+    refuse("The manifest scratch directory is outside this launch.");
+  return ownedFile(root, rest.join(path.sep));
+}
+
+async function readManifest(caller: Caller, input: ManifestInput) {
+  try {
+    const source = verifySource(caller, input.path);
+    const before = fs.lstatSync(source);
+    if (before.size > MANIFEST_BYTES) throw new WorkQueueError("manifest-too-large", "The manifest exceeds 256 KB.", 413);
+    const fd = await open(source, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const current = await fd.stat();
+      const named = fs.lstatSync(verifySource(caller, input.path));
+      if (!current.isFile() || current.nlink !== 1 || current.ino !== before.ino || current.dev !== before.dev
+        || current.ino !== named.ino || current.dev !== named.dev) refuse("The manifest changed while it was opened.");
+      const buffer = Buffer.alloc(MANIFEST_BYTES + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await fd.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset > MANIFEST_BYTES) throw new WorkQueueError("manifest-too-large", "The manifest exceeds 256 KB.", 413);
+      const data = buffer.subarray(0, offset);
+      if (hash(data) !== input.sha256) throw new WorkQueueError("manifest-sha-mismatch", "The manifest SHA-256 does not match.", 400);
+      return data;
+    } finally { await fd.close(); }
+  } catch (error) {
+    if (error instanceof WorkQueueError) throw error;
+    refuse("The manifest must be a readable regular file in this launch's scratch or evidence directory.");
+  }
+}
+
+function retainManifest(components: string[], filename: string, sha256: string, data: Buffer) {
+  const root = statePath("evidence");
+  fs.mkdirSync(root, { mode: 0o700, recursive: true });
+  const directory = createOwnedDirectory(root, components);
+  const file = path.join(directory, filename);
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+    const existing = ownedFile(directory, filename);
+    if (fs.statSync(existing).size > MANIFEST_BYTES || hash(fs.readFileSync(existing)) !== sha256)
+      throw new Error("The retained manifest does not match.");
+    return undefined;
+  }
+  const temporary = path.join(directory, ".manifest-" + randomUUID() + ".tmp");
+  const fd = fs.openSync(temporary, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  const stamp = evidenceStamp(directory, filename);
+  return () => removeOwnedFile(file, stamp);
+}
+
+function settingsApproval(caller: Caller, input: Extract<DecideAction, { action: "settings" }>, changes: object) {
+  if (caller.actor.role === "operator") return;
+  const seat = caller.actor.role === "legatus" ? currentLegatusSeat(caller.actor.conversationId) : null;
+  if (!seat || legatusReachableProjects(seat)?.length === 0) refuse("Machine settings require the operator or a Legatus seat with project access.");
+  if (Object.keys(changes).length === 1 && input.enforcement === "observe") return;
+  const form = input.formId ? localTimerForm(input.formId)?.round : undefined;
+  const decision = form?.decision;
+  const author = decision?.decidedBy;
+  const owner = author?.kind === "member" ? existingTeamStore()?.member(author.memberId) : null;
+  if (!form || !decision || decision.rejected || form.source.conversationId !== caller.actor.conversationId
+    || !(author?.kind === "operator" || owner?.role === "owner" && owner.status === "active"))
+    refuse("Changing these settings requires a settled operator form for this Legatus seat.");
+  const selected = new Set((decision.answers ?? []).flatMap(answer => {
+    const question = form.questions?.find(item => item.id === answer.questionId);
+    return answer.options.map(index => question?.options[index]?.label);
+  }));
+  if (!Object.entries(changes).every(([key, value]) => selected.has("work queue " + key + "=" + value)))
+    refuse("The operator form must select a work queue key=value option for each changed setting.");
+}
+
+function decideRole(caller: Caller, action: DecideAction) {
+  if (caller.actor.role !== "operator" && caller.actor.role !== "legatus") refuse("Decisions require Legatus or the operator.");
+  if (action.action === "admit" && action.force && caller.actor.role !== "operator") refuse("Only the operator can force concurrency.");
+}
+
+function readProjection(request: NextRequest, caller: Caller, input: WorkQueueReadInput, now: number) {
+  const install = readSelf()?.installId;
+  const { actor, stage, launch } = caller;
+  const scope = input.scope ?? (actor.role === "operator" || actor.role === "legatus" ? "machine" : actor.role === "seat" ? "project" : "mine");
+  const filter: WorkSelection = { entryId: input.entryId };
+  if (scope !== "machine") {
+    filter.install = install;
+    if (!install || actor.project && !caller.allows(actor.project) || scope === "project" && !actor.project)
+      filter.projects = [];
+    else if (scope === "project") filter.projects = projectAliasKeys(actor.project!);
+    else if (stage) {
+      filter.pipelineId = stage.pipeline.id;
+      filter.stageId = stage.stageId;
+    } else if (actor.conversationId) {
+      filter.conversationId = actor.conversationId;
+      filter.launchId = launch?.launchId;
+    }
+  }
+  return withViewerOperation("work-queue.read", () => readWorkQueueAsync(async store => {
+    const read = store ? await store.read(now, filter, input.settled, request.signal) : emptyWorkQueue();
+    const current = resolveCaller(request);
+    if (current.actor.role !== actor.role || current.actor.project !== actor.project
+      || current.launch?.launchId !== launch?.launchId) refuse("The caller changed while reading the queue.");
+    const entries = [...read.active, ...read.queued.map(row => row.entry), ...read.settled];
+    return projectQueue(read, current, install, now, scope, store?.priorityActors(entries.map(entry => entry.id)) ?? new Map());
+  }));
+}
+
+function visibleActor(actor: WorkActor | null) {
+  return actor && { role: actor.role, conversationId: actor.conversationId };
+}
+
+function projectQueue(read: ReturnType<typeof emptyWorkQueue>, caller: Caller, install: string | undefined, now: number,
+  scope: string, priorityActors: Map<string, WorkActor>) {
+  const aliases = projectAliasSnapshot();
+  const names = projectPresentationSnapshot();
+  const visible = read.active.concat(read.queued.map(row => row.entry));
+  const readable = (entry: WorkEntry) => caller.allows(entry.project) && (caller.actor.role === "operator" || entry.install === install);
+  const taskIds = new Set(visible.filter(readable).flatMap(entry => entry.taskIds));
+  const done = new Set(loadTasksByIds(taskIds).filter(task => task.status === "done").map(task => task.id));
+  const closed = new Map<string, boolean>();
+  const row = (entry: WorkEntry, position?: number) => {
+    if (!readable(entry)) {
+      const project = canonicalProject(entry.project);
+      const name = projectTitle(project, aliases.displayNames[project]) ?? "Unnamed project";
+      return { projectName: presentationName(names[project], name), priority: entry.priority, status: entry.status, estimateMs: entry.estimateMs, position };
+    }
+    const { capabilityDigest: _capability, scopeUnit: _unit, scopeBoot: _boot, rank: _rank, requestedBy, goBy, ...answer } = entry;
+    const live = ["queued", "admitted", "running"].includes(entry.status);
+    if (live && entry.pipelineId && !closed.has(entry.pipelineId)) {
+      const pipeline = findPipelineRecord(entry.pipelineId);
+      closed.set(entry.pipelineId, Boolean(pipeline?.closedAt));
+    }
+    const stale = entry.status === "queued" && now - entry.updatedAt >= 86_400_000
+      || entry.status === "admitted" && now - entry.goAt! > entry.startWindowMs / 2
+      || entry.status === "running" && now - entry.startedAt! > entry.estimateMs * 1.5
+      || live && ((entry.pipelineId && closed.get(entry.pipelineId)) || entry.taskIds.some(id => done.has(id)));
+    return { ...answer, requestedBy: visibleActor(requestedBy), goBy: visibleActor(goBy),
+      priorityBy: visibleActor(priorityActors.get(entry.id) ?? requestedBy), position, stale: Boolean(stale) };
+  };
+  const { mode, enforcement, concurrency, unmanaged, revision } = read.settings;
+  const ownEntryIds = [...visible, ...read.settled].filter(entry => readable(entry) &&
+    (caller.stage ? entry.pipelineId === caller.stage.pipeline.id && entry.stageId === caller.stage.stageId
+      : caller.actor.conversationId && (entry.requestedBy.conversationId === caller.actor.conversationId
+        || entry.launchId === caller.launch?.launchId))).map(entry => entry.id);
+  return { scope, machine: { mode, enforcement, concurrency, unmanaged, revision,
+    conditions: [{ name: "concurrency", ok: read.concurrencyAvailable, reason: read.concurrencyAvailable ? "Admission capacity available." : "All admission lanes are occupied." }] },
+  ownEntryIds,
+  active: read.active.map(entry => row(entry)),
+  queued: read.queued.map(({ entry, position, etaStartAt, etaEndAt, basis }) => readable(entry)
+    ? { ...row(entry, position), etaStartAt, etaEndAt, basis } : row(entry, position)),
+  settled: read.settled.map(entry => row(entry)) };
+}
+
+function authorize(caller: Caller, tool: "work_queue_request" | "work_queue_decide", input: Mutation, store: WorkQueueStore | null, install: string | undefined, now: number) {
+  if (tool === "work_queue_decide") decideRole(caller, input as DecideAction);
+  if (input.action === "enqueue") return { enqueue: enqueueTarget(caller, input) };
+  if (input.action === "settings") {
+    const { mode, enforcement, unmanaged, concurrency } = input;
+    const changes = { ...(mode !== undefined && { mode }), ...(enforcement !== undefined && { enforcement }),
+      ...(unmanaged !== undefined && { unmanaged }), ...(concurrency !== undefined && { concurrency }) };
+    if (!Object.keys(changes).length) invalid("Supply at least one setting.");
+    settingsApproval(caller, input, changes);
+    return { changes };
+  }
+  const entry = checkEntry(caller, store?.get(input.entryId, now) ?? null, install);
+  if (tool === "work_queue_request") requestAuthority(caller, entry, input.action as RequestAction["action"]);
+  return { entry };
+}
+
+async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_request" | "work_queue_decide", input: Mutation) {
+  if (tool === "work_queue_decide") decideRole(caller, input as DecideAction);
+  const digest = hash(JSON.stringify(input));
+  const operation = (install: string) => ({
+    key: hash(JSON.stringify([install, caller.memberId, caller.actor.conversationId, tool, input.clientRequestId])), digest,
+  });
+  const replayAuthority = (who: Caller, store: WorkQueueStore, now: number, install: string) => (answer: MutationReceipt) => {
+    if ("entryId" in answer) {
+      const entry = checkEntry(who, store.get(answer.entryId, now), install);
+      if (input.action === "enqueue" && entry.requestedBy.conversationId !== who.actor.conversationId) refuse("The request belongs to another caller.");
+      if (tool === "work_queue_request" && input.action !== "enqueue") requestAuthority(who, entry, input.action as RequestAction["action"]);
+    }
+    if (tool === "work_queue_decide") decideRole(who, input as DecideAction);
+    if (input.action === "settings") authorize(who, tool, input, store, install, now);
+  };
+  const now = Date.now();
+  const existingInstall = readSelf()?.installId;
+  let pipelineId: string | null | undefined;
+  const preflight = readWorkQueue(store => {
+    if (store && existingInstall) {
+      const previous = store.replay(operation(existingInstall), replayAuthority(caller, store, now, existingInstall));
+      if (previous) return previous;
+    }
+    const authorized = authorize(caller, tool, input, store, existingInstall, now);
+    pipelineId = authorized.enqueue?.pipelineId;
+    if (input.action === "settings" && input.expectedRevision !== (store?.settings().revision ?? 0))
+      throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
+    if (input.action === "enqueue" && (!store || !existingInstall) && input.supersedes)
+      throw new WorkQueueError("invalid-supersedes", "The replaced entry must be an expired or refused entry for this work.");
+    return null;
+  });
+  if (preflight) return preflight;
+  const manifest = input.action === "enqueue" || input.action === "amend" ? input.manifest : undefined;
+  const data = manifest ? await readManifest(caller, manifest) : undefined;
+  const apply = () => {
+    const current = manifest ? resolveCaller(request) : caller;
+    if (manifest && (current.launch?.launchId !== caller.launch?.launchId || current.actor.role !== caller.actor.role
+      || current.actor.project !== caller.actor.project))
+      refuse("The caller changed while reading the manifest.");
+    const at = Date.now();
+    // Recheck the target after file I/O and pipeline admission, before making
+    // the installation identity or opening a writable queue on first use.
+    if (manifest) readWorkQueue(store => authorize(current, tool, input, store, readSelf()?.installId, at));
+    const install = (readSelf() ?? ensureSelf())?.installId;
+    if (!install) throw new WorkQueueError("install-unavailable", "The installation identity is unavailable.", 503);
+    const store = new WorkQueueStore();
+    let cleanup: (() => void) | undefined;
+    let publish: (() => void) | undefined;
+    const run = (): MutationReceipt => {
+      const { enqueue, entry, changes } = authorize(current, tool, input, store, install, at);
+      const actor = current.actor;
+      const manifestFields = (id: string, pipelineId: string | null, revision: number) => {
+        const directory = [...launchEvidence(current.launch!, pipelineId ?? undefined).split("/"), "work-queue"];
+        const extension = path.extname(manifest!.path).slice(1);
+        // A new name on amendment keeps the previous revision readable until
+        // the transaction that points at the replacement commits.
+        const version = revision > 1 ? "." + revision + "." + manifest!.sha256 : "";
+        const filename = id + version + "." + (/^[\da-z]{1,12}$/i.test(extension) ? extension : "manifest");
+        publish = () => { cleanup = retainManifest(directory, filename, manifest!.sha256, data!); };
+        return { manifestRef: [...directory, filename].join("/"), manifestSha256: manifest!.sha256,
+          manifestSummary: manifest!.summary, tree: manifest!.tree ?? null };
+      };
+      if (input.action === "settings") {
+        const { revision, mode, enforcement, unmanaged, concurrency } = store.updateSettings(input.expectedRevision, actor, at, changes!, input.formId);
+        return { revision, settings: { mode, enforcement, unmanaged, concurrency } };
+      }
+      if (input.action === "enqueue") {
+        const id = newWorkEntryId();
+        const { launchId, ...target } = enqueue!;
+        const result = store.enqueue({ ...target, id, install, ...manifestFields(id, target.pipelineId, 1),
+          estimateMs: minutes(input.estimateMinutes), limitMs: minutes(input.limitMinutes), cpuSet: input.cpuSet ?? null, workers: input.workers ?? null,
+          priorityReason: input.priorityReason ?? null, supersedes: input.supersedes ?? null,
+          startWindowMs: input.startWindowMinutes === undefined ? WORK_START_WINDOW_MS : minutes(input.startWindowMinutes) }, actor, at, launchId);
+        publish?.();
+        return workMutationReceipt(result);
+      }
+      const { entryId, expectedRevision } = input;
+      if (entry!.revision !== expectedRevision) throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
+      switch (input.action) {
+        case "amend": {
+          const patch = {
+            ...(input.estimateMinutes !== undefined && { estimateMs: minutes(input.estimateMinutes) }),
+            ...(input.limitMinutes !== undefined && { limitMs: minutes(input.limitMinutes) }),
+            ...(input.cpuSet !== undefined && { cpuSet: input.cpuSet }), ...(input.workers !== undefined && { workers: input.workers }),
+            ...(input.priority !== undefined && { priority: input.priority }),
+            ...(input.priorityReason !== undefined && { priorityReason: input.priorityReason }),
+            ...(manifest && entry!.status === "queued" && manifestFields(entryId, entry!.pipelineId, expectedRevision + 1)),
+          };
+          if (!Object.keys(patch).length && entry!.status === "queued") invalid("Supply at least one amendment.");
+          const result = store.amend(entryId, expectedRevision, actor, at, patch);
+          publish?.();
+          return workMutationReceipt(result);
+        }
+        case "withdraw": return workMutationReceipt(store.refuse(entryId, expectedRevision, actor, at, { code: "withdrawn", text: input.reason ?? "Withdrawn by the requester." }));
+        case "start": return workMutationReceipt(store.start(entryId, expectedRevision, actor, at,
+          entry!.kind === "launch" ? launchBinding(current.launch!, null) : current.stage!.binding!));
+        case "receipt":
+        case "release": return workMutationReceipt(store.release(entryId, expectedRevision, actor, at, input));
+        case "admit": {
+          const pipeline = entry!.pipelineId ? findPipelineRecord(entry!.pipelineId) : null;
+          if (entry!.pipelineId && (!pipeline || pipeline.closedAt || pipeline.activationCloseRequested
+            || canonicalProject(pipeline.project) !== canonicalProject(entry!.project) || !pipeline.stages.some(stage => stage.id === entry!.stageId)))
+            refuse("The target stage is unavailable.");
+          const targetLaunch = entry!.launchId ? agentRegistry().spawnReceipt(entry!.launchId) : null;
+          if (entry!.launchId && (!targetLaunch?.key || !targetLaunch.spawnCapabilityDigest || targetLaunch.hostExit
+            || agentRegistry().spawnReceiptForHost(targetLaunch.key)?.launchId !== targetLaunch.launchId))
+            refuse("The target launch is unavailable.");
+          const binding = pipeline ? activeBinding(pipeline, entry!.stageId!) : targetLaunch ? launchBinding(targetLaunch, null) : null;
+          return workMutationReceipt(store.admit(entryId, expectedRevision, actor, at, { ...input, binding: binding ?? undefined }));
+        }
+        case "reorder":
+          if ((input.before && input.after) || (!input.before && !input.after && !input.priority)) invalid("Supply one neighbour or a priority.");
+          return workMutationReceipt(store.reorder(entryId, expectedRevision, actor, at, input, target =>
+            target.install === install && current.allows(target.project)));
+        case "cancel": return workMutationReceipt(store.cancel(entryId, expectedRevision, actor, at, input.reason));
+        case "extend": return workMutationReceipt(store.extend(entryId, expectedRevision, actor, at, minutes(input.extraMinutes), input.reason));
+      }
+    };
+    try { return store.perform(operation(install), run, replayAuthority(current, store, at, install), () => cleanup?.()); }
+    finally { store.close(); }
+  };
+  return pipelineId ? withPipelineProjectAdmission(apply) : apply();
+}
+
+const headers = { "cache-control": "private, no-store" };
+
+function workQueueFailure(error: unknown) {
+  if (error instanceof WorkspaceRefusal) error = new WorkQueueError("workspace_forbidden", error.message, 403);
+  if (error instanceof WorkQueueError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status, headers });
+  return NextResponse.json({ error: "WORK queue is temporarily unavailable.", code: "work-queue-unavailable" }, { status: 503, headers });
+}
+
+export async function workQueueGet(request: NextRequest) {
+  const foreignHost = rejectForeignHost(request);
+  if (foreignHost) return foreignHost;
+  try {
+    const caller = resolveCaller(request);
+    if (caller.actor.role !== "operator") refuse("The browser queue read requires operator authority.");
+    return NextResponse.json(await readProjection(request, caller, {}, Date.now()), { headers });
+  } catch (error) { return workQueueFailure(error); }
+}
+
+export async function workQueuePost(request: NextRequest) {
+  const crossOrigin = rejectCrossOrigin(request);
+  if (crossOrigin) return crossOrigin;
+  try {
+    const body = await readRequestBody(request, WORK_QUEUE_WIRE_BYTES);
+    if (body.tooLarge) return NextResponse.json({ error: "The WORK queue request exceeds its size bound." }, { status: 413, headers });
+    let wire;
+    try { wire = JSON.parse(body.text); } catch { invalid("A JSON request is required."); }
+    const caller = resolveCaller(request);
+    if (wire?.tool === "work_queue") {
+      const input = workQueueReadInput.safeParse(wire.input);
+      if (!input.success) invalid("Invalid WORK queue read.");
+      return NextResponse.json(await readProjection(request, caller, input.data, Date.now()), { headers });
+    }
+    const tool = wire?.tool;
+    if (tool !== "work_queue_request" && tool !== "work_queue_decide") invalid("Unknown WORK queue tool.");
+    const input = (tool === "work_queue_request" ? workQueueRequestInput : workQueueDecideInput).safeParse(wire.input);
+    if (!input.success) invalid("Invalid WORK queue action or arguments.");
+    return NextResponse.json(await mutate(request, caller, tool, input.data), { headers });
+  } catch (error) { return workQueueFailure(error); }
+}
