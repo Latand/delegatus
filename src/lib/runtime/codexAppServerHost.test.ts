@@ -4613,9 +4613,11 @@ describe("CodexAppServerHost", () => {
       });
     };
     tick = outputAt;
-    await expect(adopt(interrupted)).rejects.toThrow("fixture interruption after durable delta append");
+    await expect(adopt(interrupted)).rejects.toThrow("Codex app-server host is unavailable");
     expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base);
     const store = new FileRuntimeEventStore(directory);
+    expect(store.load(threadId).at(-1)).toMatchObject({ kind: "delta", turnId, text: "Working",
+      codexSilence: { wallAt: base + outputAt, elapsedAt: outputAt + 10_000, bootEpoch: "fixture-boot", output: true } });
     tick += 60_000;
     const recovered = await adopt(store);
     try {
@@ -4678,7 +4680,7 @@ describe("CodexAppServerHost", () => {
       cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server), readProtocolVersion: () => "0.174.0",
       pidAlive: () => false, signalProcess: () => {}, turnSilence,
     });
-    await expect(adopt(first, interruptedStore)).rejects.toThrow("fixture interruption after durable sleep append");
+    await expect(adopt(first, interruptedStore)).rejects.toThrow("Codex app-server host is unavailable");
     expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base);
     const store = new FileRuntimeEventStore(directory);
     const appended = store.load(threadId).at(-1);
@@ -5216,6 +5218,7 @@ describe("CodexAppServerHost", () => {
   test("deduplicates a buffered lifecycle overlap against the durable crash prefix", async () => {
     const threadId = `${["019f66b5", "8694", "7410", "8671", "fbec75484a86"].join("-")}-overlap`;
     const turnId = "turn-overlapping-942";
+    const now = Date.parse("2026-11-01T00:00:00Z");
     const item = { type: "agentMessage", id: "item-overlapping-942", text: "resumed response" };
     const eventStore = new MemoryEventStore();
     for (let seq = 1; seq <= 940; seq += 1) {
@@ -5239,10 +5242,12 @@ describe("CodexAppServerHost", () => {
       eventStore,
       initialEventCursor: 942,
       spawnProcess: fakeSpawn(server),
+      turnSilence: { now: () => now },
     });
 
     expect(eventStore.load(threadId).slice(942)).toEqual([
-      { kind: "item", turnId, item, phase: "completed", seq: 943 },
+      { kind: "item", turnId, item, phase: "completed", seq: 943, accountingAt: undefined,
+        codexSilence: { wallAt: now, elapsedAt: now, bootEpoch: null, output: true } },
       { kind: "turn-ended", turnId, status: "completed", seq: 944 },
       { kind: "session-status", status: "idle", seq: 945 },
     ]);
@@ -8186,13 +8191,16 @@ test.each(["item/reasoning/summaryTextDelta", "item/reasoning/textDelta"])("live
     const store = new MemoryEventStore();
     const server = new FakeAppServer(threadId, threadId, false,
       adopt ? [{ id: turnId, status: "inProgress", items: [] }] : [], adopt ? { type: "active", activeFlags: ["running"] } : { type: "idle" },
-      adopt ? { method, params: { threadId, turnId, itemId: "old-thought", delta: "Replayed reasoning" } } : null);
+      adopt ? { method, params: { threadId, turnId, itemId: "buffered-thought", delta: "Buffered reasoning" } } : null);
     const opts = { cwd: metadataState, eventStore: store, spawnProcess: fakeSpawn(server),
       turnSilence: { now: () => now, schedule: (callback: () => Promise<void>) => { deadline = callback; return () => {}; } } };
     const host = adopt ? await CodexAppServerHost.adopt(threadId, opts) : await CodexAppServerHost.start(opts);
     try {
       if (!adopt) await host.send({ id: "reasoning-request", text: "reason through the request" });
-      expect(store.load(threadId).some(event => event.kind === "item" && (event.item as { text?: string }).text === "Replayed reasoning")).toBe(false);
+      const bufferedOutput = store.load(threadId).filter(event => event.kind === "item"
+        && (event.item as { text?: string }).text === "Buffered reasoning");
+      expect(bufferedOutput).toHaveLength(adopt ? 1 : 0);
+      if (adopt) expect(bufferedOutput[0]).toMatchObject({ codexSilence: { wallAt: now, output: true } });
       now += 14 * 60_000;
       server.notify(method, { threadId, turnId, itemId: "thought", summaryIndex: 0, contentIndex: 0, delta: "Fresh reasoning" });
       await waitForCondition(() => store.load(threadId).some(event => event.kind === "item" && (event.item as { text?: string }).text === "Fresh reasoning"), "reasoning activity");

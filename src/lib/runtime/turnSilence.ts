@@ -279,7 +279,10 @@ export class TurnSilence {
       if (!adoption) this.arm();
     }
     if (!adoption) {
-      this.persist(kindChanged && this.ports.engine === "codex" || beforeWait !== this.tools.size + ":" + this.background.size || wasHolding && progress);
+      // The ledger already records native item kinds. An empty start must
+      // leave room to checkpoint the output that follows it.
+      this.persist(kindChanged && progress && this.ports.engine === "codex"
+        || beforeWait !== this.tools.size + ":" + this.background.size || wasHolding && progress);
     }
   }
 
