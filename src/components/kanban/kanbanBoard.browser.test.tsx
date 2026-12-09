@@ -45696,6 +45696,166 @@ describe("relay reply-chain conversation list", () => {
 });
 
 
+/*
+ * Project names from the transcript to the list and the details (#37): the
+ * payload is the production scan of seeded Codex transcripts
+ * (`projectNames.fixture.ts`), so a name drawn here went the whole way. Frames
+ * go to LLV_PROJECT_NAMES_OUT, or `.artifacts/project-names/`.
+ */
+describe("project names: a Unicode folder, sibling worktrees and folders that share a name", () => {
+  browserTest("every project reads as its folder is named, namesakes say where they live, and the details give the whole path", async () => {
+    const out = path.resolve(process.env.LLV_PROJECT_NAMES_OUT ?? ".artifacts/project-names");
+    fs.mkdirSync(out, { recursive: true });
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-project-names-"));
+    const at = (name: string) => path.join(sandbox, name);
+    for (const name of ["home", "state", "tmp"]) fs.mkdirSync(at(name));
+    const scan = Bun.spawnSync([process.execPath, path.resolve("src/components/kanban/projectNames.fixture.ts"), at("files.json")], {
+      stdout: "pipe", stderr: "pipe",
+      env: { PATH: process.env.PATH, HOME: at("home"), XDG_CONFIG_HOME: at("home/.config"), XDG_CACHE_HOME: at("home/.cache"), LLV_STATE_DIR: at("state"), TMPDIR: at("tmp") },
+    });
+    if (scan.exitCode !== 0) throw new Error(`the scan failed: ${scan.stderr.toString()}`);
+    const payload = JSON.parse(fs.readFileSync(at("files.json"), "utf8")) as { files: FileEntry[]; projectCwds: Record<string, string> };
+    fs.rmSync(sandbox, { recursive: true, force: true });
+
+    const lectures = "Конспекти лекцій з теорії ймовірностей";
+    const documents = "/Users/user/Documents";
+    /* What the list must say, in the order of the newest work: name, place, folder. */
+    const expected: [name: string, place: string | null, folder: string][] = [
+      ["Мої нотатки", null, `${documents}/Мої нотатки`],
+      ["new-chat", "2026-07-09", `${documents}/Codex/2026-07-09/new-chat`],
+      ["new-chat", "2026-07-10", `${documents}/Codex/2026-07-10/new-chat`],
+      [lectures, "Осінній семестр", `${documents}/Навчання/Осінній семестр/${lectures}`],
+      [lectures, "Весняний семестр", `${documents}/Навчання/Весняний семестр/${lectures}`],
+      ["harbor", null, "/Users/user/work/studio/harbor"],
+    ];
+    const keys = expected.map(([, , folder]) => Object.entries(payload.projectCwds).find(([, cwd]) => cwd === folder)?.[0] ?? "");
+    expect(new Set(keys.filter(Boolean)).size).toBe(expected.length);
+    expect(payload.files.filter((file) => file.project === keys.at(-1)).map((file) => file.worktree ?? null)).toEqual([null, "harbor-search", "harbor-export"]);
+
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/files": payload, "/api/tasks": { tasks: [] },
+      "/api/conversations": (request: Request) => {
+        const project = new URL(request.url).searchParams.get("project");
+        const items = payload.files.filter((file) => !project || file.project === project);
+        return Response.json({ items, total: items.length, nextCursor: null });
+      },
+      "/api/orchestrator/seat": { seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: true, previous: [], currentTask: null, all: { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } } },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* Each text's own ranges against the window and every box that clips it. */
+    const cut = (page: Page, selector: string) => page.evaluate((selector) => {
+      const problems: string[] = [];
+      for (const root of document.querySelectorAll<HTMLElement>(selector)) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (!rect.width) continue;
+            let inside = rect.left >= -0.5 && rect.right <= innerWidth + 0.5 && rect.top >= -0.5 && rect.bottom <= innerHeight + 0.5;
+            for (let parent = node.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+              const style = getComputedStyle(parent);
+              if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+              const box = parent.getBoundingClientRect();
+              if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.top < box.top - 0.5 || rect.bottom > box.bottom + 0.5) inside = false;
+            }
+            if (!inside) problems.push(node.textContent.trim());
+          }
+        }
+      }
+      return [...new Set(problems)];
+    }, selector);
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [820, 900], [390, 844]] as const) {
+        const phone = width === 390;
+        const tag = `${lang}-${theme}-${width}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${keys[0]}`, { width, height }, theme, lang, "reduce", phone);
+        const rowOf = (key: string) => (phone ? `[data-mobile2-project='${key}']` : `[data-rail-project='${key}']`);
+        const placeOf = phone ? "[data-mobile2-project-place]" : "[data-rail-place]";
+        const openList = async () => { if (phone && !(await page.locator("[data-mobile2-sheet='projects']").count())) await page.locator("[data-mobile2-open='projects']").first().click(); };
+        const shot = (state: string) => page.screenshot({ path: path.join(out, `${tag}-${state}.png`) });
+        try {
+          await openList();
+          await page.locator(rowOf(keys.at(-1)!)).waitFor();
+          const rows = await page.evaluate(({ rows, placeOf }) => rows.map((selector) => {
+            const row = document.querySelector<HTMLElement>(selector)!;
+            return { text: row.innerText, place: row.querySelector(placeOf)?.textContent ?? null, height: row.getBoundingClientRect().height };
+          }), { rows: keys.map(rowOf), placeOf });
+          const listed = await page.locator(phone ? "[data-mobile2-project-row]" : "[data-rail-project]").count();
+          if (listed !== expected.length) failures.push(`${tag}: ${listed} projects are listed`);
+          expected.forEach(([name, place], index) => {
+            const row = rows[index]!;
+            if (!row.text.includes(name) || row.place !== place) failures.push(`${tag}: «${name}» in «${place}» is drawn as ${JSON.stringify(row)}`);
+            if (phone && row.height < 43.5) failures.push(`${tag}: the row of «${name}» is ${row.height} px tall`);
+          });
+          /* An encoded path, or a key, anywhere on the page. */
+          const encoded = await page.evaluate(() => document.body.innerText.match(/-Users-\S*|\b(?:dir|repo)-[0-9a-f]{16,}/g));
+          if (encoded) failures.push(`${tag}: encoded names on screen ${JSON.stringify(encoded)}`);
+          for (const text of await cut(page, phone ? placeOf : `[data-rail-name], ${placeOf}`)) failures.push(`${tag} list: «${text}» is cut`);
+          await shot("list");
+          readings.push({ tag, rows });
+
+          /* The details of one folder of each kind: its project's own screen, then its name and whole path. */
+          for (const [state, index] of [["unicode", 0], ["namesake", 2], ["worktrees", 5]] as const) {
+            const [name, , folder] = expected[index]!;
+            await openList();
+            await page.locator(rowOf(keys[index]!)).click();
+            await page.waitForFunction((key) => location.hash.includes(key), keys[index]!);
+            if (phone) await page.locator("[data-mobile2-sheet='projects']").waitFor({ state: "detached" });
+            const title = page.locator(phone ? "[data-mobile2-title]" : "h1").first();
+            await title.waitFor();
+            if (!(await title.innerText()).includes(name)) failures.push(`${tag} ${state}: the project's screen is titled «${await title.innerText()}»`);
+            await page.waitForTimeout(250);
+            await shot(`${state}-project`);
+            /* Both worktrees' conversations are in the repository's project, and each one's window names its worktree. */
+            if (state === "worktrees" && !phone) {
+              await page.locator("[data-bar-recent-toggle]").click();
+              const rows = page.locator("[data-desktop-conversations-row]");
+              await rows.first().waitFor();
+              if (await rows.count() !== 3) failures.push(`${tag} ${state}: the project lists ${await rows.count()} conversations`);
+              await shot(`${state}-conversations`);
+              await page.locator("[data-desktop-conversations-row]", { hasText: "Додай пошук за назвою" }).locator("button, a").first().click();
+              const tree = page.locator(".ch-tree").first();
+              await tree.waitFor();
+              if ((await tree.innerText()).trim() !== "harbor-search") failures.push(`${tag} ${state}: the conversation names «${await tree.innerText()}»`);
+              for (const text of await cut(page, ".ch-tree")) failures.push(`${tag} ${state}: «${text}» is cut`);
+              await shot(`${state}-conversation`);
+              await page.keyboard.press("Escape");
+              await tree.waitFor({ state: "hidden" });
+            }
+            if (phone) {
+              await openList();
+              await page.locator(`[data-mobile2-project-menu='${keys[index]}']`).click();
+            } else {
+              await page.locator(rowOf(keys[index]!)).hover();
+              await page.locator(`[data-rail-row-menu='${keys[index]}']`).click();
+            }
+            await page.locator("[data-row-menu-item='rename']").click();
+            const details = page.locator("[data-project-rename-folder]");
+            await details.waitFor();
+            if (!(await details.innerText()).includes(folder)) failures.push(`${tag} ${state}: the details say «${await details.innerText()}»`);
+            if (await page.locator("[data-project-rename-input]").inputValue() !== name) failures.push(`${tag} ${state}: the details name another project`);
+            for (const text of await cut(page, "[data-project-rename-folder]")) failures.push(`${tag} ${state}: «${text}» is cut`);
+            await shot(`${state}-details`);
+            await page.locator("[data-project-rename-cancel]").click();
+            await details.waitFor({ state: "detached" });
+            await page.keyboard.press("Escape");
+          }
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await shot("failure");
+          throw error;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+});
+
 describe("finished work leaves In progress", () => {
   browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1")("terminal containers withdraw stale asks and retain the live ask", async () => {
     const before = process.env.FINISHED_WORK_STAMP === "before";
