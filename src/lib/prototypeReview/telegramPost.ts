@@ -376,6 +376,7 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
+        reconcileClientRequestId: current.telegramPost?.key !== key ? current.telegramPost?.key : undefined,
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
         plainReview: () => ({ link: prototypeTelegramLink(current),
           text: renderReview({ ...copy, slides: [] }, true, false, false).plainText ?? "" }),

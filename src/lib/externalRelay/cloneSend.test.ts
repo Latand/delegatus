@@ -108,6 +108,32 @@ test("a lost marked request keeps its key and payload even after unused malforme
   expect(await sendAsClone(relay, "fixture-clone", marked, { now: () => now, sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
   expect(attempts).toEqual([marked, marked]);
 });
+test("an unmarked rate-limited plan is persisted before dispatch and leads cooldown recovery", async () => {
+  const attempts: CloneSendInput[] = [];
+  let persisted: CloneSendInput | undefined;
+  const relay = await server((_req, body) => {
+    const request = body as CloneSendInput;
+    attempts.push(request);
+    if (attempts.length === 1) return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+    if (attempts.length === 2) {
+      expect(persisted).toEqual(request);
+      return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    }
+    return { body: cloneReceipt(101) };
+  });
+  const marked = input({ chat_id: Number(relay.owner.id), publication_kind: "report" });
+  const first = await sendAsClone(relay, "fixture-clone", marked, {
+    onPublicationRefused: request => { persisted = request; },
+  });
+  expect(first).toMatchObject({ kind: "refused", code: "rate_limited" });
+  expect(persisted).toEqual({ ...input({ chat_id: Number(relay.owner.id) }),
+    client_key: cloneClientKey(relay.id, "clone-publication-fallback", marked.client_key, 0) });
+  expect(attempts[0]).toEqual(marked);
+  expect(attempts[1]).toEqual(persisted);
+
+  expect(await sendAsClone(relay, "fixture-clone", persisted!)).toMatchObject({ kind: "sent", messageId: 101 });
+  expect(attempts[2]).toEqual(attempts[1]);
+});
 test.each(["unused", "pending", "absent"] as const)("marked malformed with key state %s only downgrades on proof", async state => {
   const attempts: unknown[] = [];
   const relay = await server((_req, body) => {

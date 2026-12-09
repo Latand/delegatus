@@ -16,6 +16,7 @@ export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
   publicationKind?: ClonePublicationKind;
   legacyReview?: { marked: boolean };
+  publicationFallbacks?: Record<number, string>;
   beforeBot?: (bot: PostingBot) => Promise<void>;
   senderId?: string;
 }
@@ -357,14 +358,29 @@ export class BotSelector {
           candidates.length = 0;
         } else if (usable) {
           const clone: PostingBot = { id: route.id, name: route.name, username: null, receiving: false, tokenState: "ok", clone: route,
-            transport: cloneTransport(this.clones, route, caller, key, async () => authorize(clone, chat.chatId), async (input, part) => {
+            transport: cloneTransport(this.clones, route, caller, key, async () => authorize(clone, chat.chatId), async (input, part, publicationFallback = false) => {
               await outboundState(this.store.filename, true, db => {
-                const row = db.query<{ clone_keys: string }, [string, string]>("SELECT clone_keys FROM sends WHERE caller_key=? AND client_request_id=? AND state='pending'").get(caller, key);
+                const row = db.query<{ clone_keys: string; resume_plan: string | null }, [string, string]>("SELECT clone_keys, resume_plan FROM sends WHERE caller_key=? AND client_request_id=? AND state='pending'").get(caller, key);
                 if (!row) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
                 const keys = parseSqliteJson(row.clone_keys, db) as Record<string, string>;
-                if (keys[part] && keys[part] !== input.client_key) throw new TelegramBotError("send_uncertain", "the clone send key changed");
+                if (!publicationFallback && keys[part] && keys[part] !== input.client_key)
+                  throw new TelegramBotError("send_uncertain", "the clone send key changed");
                 keys[part] = input.client_key;
-                db.query("UPDATE sends SET clone_keys=? WHERE caller_key=? AND client_request_id=? AND state='pending'").run(JSON.stringify(keys), caller, key);
+                if (publicationFallback) {
+                  const saved = keys.__publication_fallbacks ? parseSqliteJson(keys.__publication_fallbacks, db) as Record<string, string> : {};
+                  saved[String(part)] = input.client_key;
+                  keys.__publication_fallbacks = JSON.stringify(saved);
+                }
+                let resumePlan = row.resume_plan;
+                if (publicationFallback && resumePlan) {
+                  try {
+                    const plan = JSON.parse(resumePlan) as Record<string, unknown>;
+                    if (plan.method === "sendMessage" && typeof plan.text === "string" && typeof plan.marked === "boolean")
+                      resumePlan = JSON.stringify({ ...plan, marked: false, fallbackKey: input.client_key });
+                  } catch { /* Non-JSON plans retain their immutable digest; the fallback key still records the exact wire variant. */ }
+                }
+                db.query("UPDATE sends SET clone_keys=?, resume_plan=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
+                  .run(JSON.stringify(keys), resumePlan, caller, key);
               });
             }, async () => {
               if (!authority || !("notice" in authority) || !authority.notice) return;
@@ -372,7 +388,7 @@ export class BotSelector {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }, publicationKind, authority?.legacyReview) };
+            }, publicationKind, authority?.legacyReview, authority?.publicationFallbacks) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;

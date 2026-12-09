@@ -105,6 +105,7 @@ export type SendRow = {
   sentAt: string | null;
   errorCode: string | null;
   cloneDispatchStarted: boolean;
+  cloneKeys: Record<string, string>;
 };
 
 /** Private durable inbound obligation. Completed rows remain as dedup tombstones. */
@@ -784,8 +785,8 @@ export class TelegramBotStore {
   }
 
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
-    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number }, [string, string]>(
-      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
+    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
+      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
     ).get(callerKey, clientRequestId);
     if (!row) return null;
     let messageIds: number[] = [];
@@ -793,7 +794,7 @@ export class TelegramBotStore {
     return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null,
       cloneSenderId: row.clone_sender_id, resumePlan: row.resume_plan, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"],
       state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code,
-      cloneDispatchStarted: row.clone_dispatch_started !== 0 };
+      cloneDispatchStarted: row.clone_dispatch_started !== 0, cloneKeys: parseSqliteJson(row.clone_keys, this.db) as Record<string, string> };
   }
 
   retainSendForever(callerKey: string, clientRequestId: string): void {
