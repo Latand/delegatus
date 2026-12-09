@@ -547,6 +547,20 @@ function runningLegatus(incident: LegatusScreenRead["incident"]): { read: Legatu
 }
 const INCIDENT = { since: "2026-12-01T11:26:00.000Z", what: "Viewer memory grows 1.2 GB an hour.", doing: "holds two new lanes on that server.", form: { reviewId: FORM, title: "Roll the release back?" } };
 
+test.each([false, true])("the standing quota reason follows recovery and a second episode (phone=%s)", async phone => {
+  const { read, files } = runningLegatus(null);
+  const screen = (quotaWait: LegatusScreenRead["quotaWait"]) => ({ read: { ...read, quotaWait }, failed: false, refresh: async () => {} });
+  const view = (quotaWait: LegatusScreenRead["quotaWait"]) => <LegatusScreen {...screenProps} files={files} phone={phone}
+    screen={screen(quotaWait)} initialSystem={null} />;
+  const host = await render(view("no-candidate"));
+  const reason = () => host.querySelector('[data-legatus-quota-wait][role="status"]');
+  expect(reason()?.textContent).toContain("No allowed account has verified quota headroom");
+  await act(async () => root?.render(view(null)));
+  expect(reason()).toBeNull();
+  await act(async () => root?.render(view("no-candidate")));
+  expect(reason()?.textContent).toContain("No allowed account has verified quota headroom");
+});
+
 test("phone: an open incident is its own section under the card's action, takes the state word, and its link opens the blocking form in the column", async () => {
   const { read, files } = runningLegatus(INCIDENT);
   const host = await render(<LegatusScreen {...screenProps} files={files} waitingCount={2} phone initial={read} initialSystem={null} />);
