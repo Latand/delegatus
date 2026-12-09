@@ -4,6 +4,9 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { dictationTraceSchema } from "@/lib/transcribe/dictationTraceStore";
+import { DICTATION_BUFFER_SAMPLES, DICTATION_STALL_MS } from "@/lib/transcribe/dictationSession";
+import { DICTATION_RECONNECT_MS } from "@/lib/transcribe/dictationBuffer";
+import { translate } from "@/lib/i18n/core";
 import { invalidateLiveToken, useDictation, type UseDictationResult } from "./useDictation";
 
 const dom = new Window();
@@ -33,7 +36,8 @@ const mediaDevices = { getUserMedia: async () => stream };
 Object.defineProperty(dom.navigator, "mediaDevices", { value: mediaDevices });
 class AudioFixture {
   static processors: Array<{ onaudioprocess: ((e: unknown) => void) | null; connect(): void; disconnect(): void }> = [];
-  sampleRate = 16000; destination = {};
+  static rate = 16000;
+  sampleRate = AudioFixture.rate; destination = {};
   createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
   createScriptProcessor() { const p = { onaudioprocess: null, connect() {}, disconnect() {} }; AudioFixture.processors.push(p); return p; }
   createAnalyser() { return { frequencyBinCount: 64, getByteFrequencyData() {} }; }
@@ -69,7 +73,7 @@ let current: UseDictationResult;
 const commits: string[] = []; const unclaimed: string[] = []; const errors: string[] = [];
 function Harness() { const result = useDictation({ onError: e => errors.push(e), onLiveCommit: text => commits.push(text), onUnclaimedText: text => unclaimed.push(text) }); useLayoutEffect(() => { current = result; }); return null; }
 function mount() {
-  invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; uploads.length = traces.length = commits.length = unclaimed.length = errors.length = 0;
+  invalidateLiveToken(); AudioFixture.processors = []; AudioFixture.rate = 16000; Socket.latest = undefined; uploads.length = traces.length = commits.length = unclaimed.length = errors.length = 0;
   tokenAnswer = async () => Response.json({ provider: "soniox", token: "fixture" }); batchAnswer = () => Response.json({ text: "recovered tail" });
   const host = dom.document.createElement("div"); dom.document.body.append(host); root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<Harness />));
 }
@@ -148,11 +152,11 @@ test("connect deadline batches first and last samples and ignores a late open", 
 
 test("a long session stops at the bounded buffer and recovers without eviction", async () => {
   mount(); await current.start(); Socket.latest!.open();
-  for (let i = 0; i < 120; i++) audio(16000);
+  for (let i = 0; i < DICTATION_BUFFER_SAMPLES / 16000; i++) audio(16000);
   audio(16000); await tick();
-  expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + 1920000 * 2);
+  expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + DICTATION_BUFFER_SAMPLES * 2);
   expect(unclaimed).toEqual(["recovered tail"]); expect(errors).toHaveLength(1);
-  expect(traces.at(-1)).toMatchObject({ capturedSamples: 1920000, peakBufferedSamples: 1920000, outcome: "buffer-limit" });
+  expect(traces.at(-1)).toMatchObject({ capturedSamples: DICTATION_BUFFER_SAMPLES, peakBufferedSamples: DICTATION_BUFFER_SAMPLES, outcome: "buffer-limit" });
 });
 
 test.each(["error", "close"])("%s plus close causes one recovery, even while Stop waits", async kind => {
@@ -238,8 +242,8 @@ test("a close during Stop shares its original eight-second deadline", async () =
 
 test("a full buffer whose batch fails reports missing words and cannot claim recovery", async () => {
   mount(); batchAnswer = () => new Response(null, { status: 503 }); await current.start(); Socket.latest!.open();
-  audio(1920000); await tick(); expect(unclaimed).toEqual([]); expect(errors).toHaveLength(1);
-  expect(traces.at(-1)).toMatchObject({ batchOutcome: "error", outcome: "incomplete", peakBufferedSamples: 1920000 });
+  audio(DICTATION_BUFFER_SAMPLES); await tick(); expect(unclaimed).toEqual([]); expect(errors).toHaveLength(1);
+  expect(traces.at(-1)).toMatchObject({ batchOutcome: "error", outcome: "incomplete", peakBufferedSamples: DICTATION_BUFFER_SAMPLES });
 });
 
 
@@ -596,9 +600,9 @@ test.each(["offer-created", "local-description", "offer-response", "answer-body"
 
 test("ElevenLabs queue overflow records its bound and stops explicitly", async () => {
   mount(); tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
-  await current.start(); const ws = Socket.latest!; audio(1920000); audio();
-  expect(traces.at(-1)).toMatchObject({ capturedSamples: 1921600, bufferedSamples: 1920000,
-    peakBufferedSamples: 1920000, sentSamples: 0, outcome: "incomplete" });
+  await current.start(); const ws = Socket.latest!; audio(DICTATION_BUFFER_SAMPLES); audio();
+  expect(traces.at(-1)).toMatchObject({ capturedSamples: DICTATION_BUFFER_SAMPLES + 1600, bufferedSamples: DICTATION_BUFFER_SAMPLES,
+    peakBufferedSamples: DICTATION_BUFFER_SAMPLES, sentSamples: 0, outcome: "incomplete" });
   expect(errors).toHaveLength(1); expect(ws.readyState).toBe(3);
 });
 
@@ -719,4 +723,160 @@ test("the microphone begins only after its recorder is ready, including a slow m
     if (oldNode) Object.defineProperty(globalThis, "AudioWorkletNode", oldNode);
     else Reflect.deleteProperty(globalThis, "AudioWorkletNode");
   }
+});
+
+
+/* Reconnects (acceptance 2–4 of the dictation reconnect work): the transport is replaced, never the recording. */
+const pcmOf = (ws: Socket) => ws.sent.filter((v): v is ArrayBuffer => v instanceof ArrayBuffer).flatMap(v => [...new Int16Array(v)]);
+/* React commits state outside act on its scheduler's own macrotask. */
+const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)); };
+const samplesOf = (file: File) => (file.size - 44) / 2;
+
+test("reconnect: a dropped socket is replaced and resends the unconfirmed audio once, in order", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(1600, 0.25); audio(1600, 0.5);
+  first.emit(segment("opening", 0, 100));
+  first.drop(); await settle();
+  expect(current.reconnecting).toBe(true); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+  audio(1600, 0.75);
+  await advance(1000); await tick();
+  const second = Socket.latest!; expect(second).not.toBe(first); second.open();
+  // Only the audio after the confirmed seam, including what was spoken while disconnected.
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(16383), ...Array(1600).fill(24575)]);
+  // The new stream's timestamps start at the seam.
+  second.emit(segment("middle", 0, 100)); await settle();
+  expect(current.reconnecting).toBe(false);
+  audio(1600, 0.25); expect(pcmOf(second)).toHaveLength(4800);
+  const stopped = current.stop(); second.emit(segment("end", 100, 300)); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["opening", "middle", "end"]);
+  expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
+  expect(traces.at(-1)).toMatchObject({ reconnects: 1, outcome: "complete", capturedSamples: 6400 });
+});
+
+test("reconnect: a late frame or close from the replaced socket changes nothing", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio(1600, 0.25);
+  first.drop(); await advance(1000); await tick();
+  const second = Socket.latest!; second.open();
+  first.emit(segment("stale", 0, 100)); first.drop();
+  expect(commits).toEqual([]); expect(Socket.latest).toBe(second); expect(second.readyState).toBe(Socket.OPEN);
+  const stopped = current.stop(); second.emit(segment("fresh", 0, 100)); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["fresh"]); expect(uploads).toHaveLength(0);
+});
+
+test("reconnect: a socket that stays open but answers nothing is replaced", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(1600, 0.25); await advance(DICTATION_STALL_MS - 1); audio(1600, 0.5);
+  expect(Socket.latest).toBe(first); expect(first.readyState).toBe(Socket.OPEN);
+  await advance(1); audio(1600, 0.75);
+  expect(first.readyState).toBe(3); await settle(); expect(current.reconnecting).toBe(true);
+  await advance(1000); await tick();
+  const second = Socket.latest!; expect(second).not.toBe(first); second.open();
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(8191), ...Array(1600).fill(16383), ...Array(1600).fill(24575)]);
+  const stopped = current.stop(); second.emit(segment("whole", 0, 300)); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["whole"]); expect(uploads).toHaveLength(0);
+});
+
+test("reconnect: an answering socket never counts as stalled during a pause", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 4; i++) { audio(1600); await advance(DICTATION_STALL_MS - 1); ws.emit({ tokens: [] }); }
+  audio(1600); expect(Socket.latest).toBe(ws); expect(ws.readyState).toBe(Socket.OPEN);
+  const stopped = current.stop(); ws.emit({ finished: true }); expect(await stopped).toBe("");
+});
+
+test("reconnect: once the budget is spent the recording stops with recovered text and says why", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  // A minute of speech the provider has not confirmed yet, then the connection drops for good.
+  for (let i = 0; i < 60; i++) audio(16000, 0.25);
+  tokenAnswer = async () => new Response(null, { status: 503 });
+  first.drop();
+  for (let second = 1; second < DICTATION_RECONNECT_MS / 1000; second++) { await advance(1000); audio(16000, 0.5); }
+  await settle();
+  expect(current.phase).toBe("rec"); expect(current.reconnecting).toBe(true);
+  expect(errors).toEqual([]); expect(uploads).toHaveLength(0); expect(Socket.latest).toBe(first);
+  await advance(1000); await tick(); await tick(); await settle();
+  // Every sample of the minute and the outage reaches the recovery; the buffer never filled.
+  expect(uploads).toHaveLength(1); expect(samplesOf(uploads[0])).toBe((60 + 89) * 16000);
+  expect(unclaimed).toEqual(["recovered tail"]);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
+  expect(errors).toHaveLength(1); expect(current.phase).toBe("idle"); expect(current.reconnecting).toBe(false);
+  expect(traces.at(-1)).toMatchObject({ outcome: "reconnect-limit", path: "live-batch", batchOutcome: "ok" });
+  expect((traces.at(-1) as { reconnects: number }).reconnects).toBeGreaterThan(10);
+});
+
+test("reconnect: Stop while reconnecting recovers the retained audio at once", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio(3200, 0.25);
+  first.emit(segment("kept", 0, 100)); first.drop(); audio(1600, 0.5);
+  expect(await current.stop()).toBe("recovered tail");
+  expect(uploads).toHaveLength(1); expect(samplesOf(uploads[0])).toBe(3200);
+  await advance(DICTATION_RECONNECT_MS); expect(Socket.latest).toBe(first); expect(errors).toEqual([]);
+});
+
+test("batch: a long recording transcribes in segments ending in a pause and never fills the buffer", async () => {
+  mount(); let call = 0; batchAnswer = () => Response.json({ text: `part ${++call}` });
+  tokenAnswer = async () => new Response(null, { status: 409 });
+  await current.start(); await tick();
+  const seconds = 200;
+  for (let second = 0; second < seconds; second++) { audio(16000, second === 55 ? 0 : 0.25); await tick(); }
+  // The first segment ends in the middle of the first silent 100 ms of its last ten seconds.
+  expect(samplesOf(uploads[0])).toBe(55 * 16000 + 800);
+  await settle();
+  const last = await current.stop();
+  expect(errors).toEqual([]); expect(unclaimed).toEqual([]);
+  expect(uploads.length).toBeGreaterThan(2);
+  expect([...commits, last]).toEqual(uploads.map((_, index) => `part ${index + 1}`));
+  // Every captured sample was transcribed exactly once.
+  expect(uploads.reduce((sum, file) => sum + samplesOf(file), 0)).toBe(seconds * 16000);
+  expect(traces.at(-1)).toMatchObject({ outcome: "complete", path: "batch", capturedSamples: seconds * 16000 });
+});
+
+test("batch: a failed segment retries on the budget and a Stop during its upload sends that audio once", async () => {
+  mount(); tokenAnswer = async () => new Response(null, { status: 409 });
+  batchAnswer = () => new Response(null, { status: 503 });
+  await current.start(); await tick();
+  for (let second = 0; second < 60; second++) { audio(16000, 0.25); await tick(); }
+  await settle();
+  expect(uploads).toHaveLength(1); expect(commits).toEqual([]); expect(current.reconnecting).toBe(true); expect(errors).toEqual([]);
+  let resolve!: (r: Response) => void; const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    if (String(url).endsWith("/transcribe") && uploads.length === 1) {
+      uploads.push((init!.body as FormData).get("file") as File); return new Promise<Response>(r => { resolve = r; });
+    }
+    return oldFetch(url as string, init);
+  }) as typeof fetch;
+  try {
+    await advance(1000); expect(uploads).toHaveLength(2);
+    audio(16000, 0.5); batchAnswer = () => Response.json({ text: "whole" });
+    const stopped = current.stop(); await tick();
+    resolve(Response.json({ text: "late segment" })); await tick();
+    expect(await stopped).toBe("whole"); expect(commits).toEqual([]);
+    expect(uploads).toHaveLength(3); expect(samplesOf(uploads[2])).toBe(61 * 16000); expect(errors).toEqual([]);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test("a 48 kHz capture uploads at 16 kHz so the whole retry span fits the batch route", async () => {
+  mount(); AudioFixture.rate = 48000; tokenAnswer = async () => new Response(null, { status: 409 });
+  await current.start(); audio(4800, 0.25); audio(4800, 0.5);
+  expect(await current.stop()).toBe("recovered tail");
+  const wav = await uploads[0].arrayBuffer();
+  expect(new DataView(wav).getUint32(24, true)).toBe(16000);
+  expect(new Int16Array(wav, 44)).toEqual(Int16Array.from([...Array(1600).fill(8191), ...Array(1600).fill(16383)]));
+  expect(traces.at(-1)).toMatchObject({ sampleRate: 48000, capturedSamples: 9600 });
+});
+
+test("reconnect: a resent backlog waits on a full socket instead of reconnecting, and a socket full past the stall limit is replaced", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio(1600, 0.25);
+  first.drop(); audio(1600, 0.5); await advance(1000); await tick();
+  const second = Socket.latest!; second.bufferedAmount = 300000; second.open();
+  expect(pcmOf(second)).toEqual([]); audio(1600, 0.75);
+  expect(Socket.latest).toBe(second); expect(second.readyState).toBe(Socket.OPEN);
+  second.bufferedAmount = 0; audio(1600, 0.25);
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(8191), ...Array(1600).fill(16383), ...Array(1600).fill(24575), ...Array(1600).fill(8191)]);
+  second.emit(segment("all four", 0, 400));
+  second.bufferedAmount = 300000; audio(1600, 0.5); await advance(DICTATION_STALL_MS); audio(1600, 0.75);
+  expect(second.readyState).toBe(3);
+  await advance(1000); await tick();
+  const third = Socket.latest!; expect(third).not.toBe(second); third.open();
+  expect(pcmOf(third)).toEqual([...Array(1600).fill(16383), ...Array(1600).fill(24575)]);
+  const stopped = current.stop(); third.emit(segment("rest", 0, 200)); third.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["all four", "rest"]); expect(uploads).toHaveLength(0);
 });

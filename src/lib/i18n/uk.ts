@@ -2275,6 +2275,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "mic.timeLeft": "до автостопу {time}",
   "mic.capStopped": "зупинено на 10:00",
   "mic.connecting": "Під'єдную мікрофон — секунду…",
+  "mic.reconnecting": "Перепідключаю…",
   "mic.menuTitle": "Спосіб розпізнавання",
   "mic.menuLoading": "перевіряю, що доступно…",
   "mic.menuLocked": "Заблоковано змінною середовища LLV_TRANSCRIBE_BACKEND",
@@ -4439,6 +4440,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "dictation.liveError": "помилка live-транскрипції",
   "dictation.tailMissing": "Останні слова не отримано. Підтверджений текст залишився в чернетці. Перевірте його перед надсиланням.",
   "dictation.bufferLimit": "Диктовку зупинено: буфер аудіо заповнено. Відновлений текст у чернетці. Перевірте його перед продовженням.",
+  "dictation.reconnecting": "Зʼєднання втрачено. Перепідключаюсь; запис триває, аудіо не втрачається.",
+  "dictation.reconnectFailed": "Диктовку зупинено: зʼєднання не відновилось за {seconds} секунд. Відновлений текст у чернетці. Перевірте його перед продовженням.",
   "dictation.connectionLost": "зʼєднання з транскрипцією обірвалось",
   "dictation.noMic": "немає доступу до мікрофона",
 

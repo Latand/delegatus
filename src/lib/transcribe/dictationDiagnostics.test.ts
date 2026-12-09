@@ -6,6 +6,7 @@ import { NextRequest } from "next/server";
 import { POST } from "@/app/api/transcribe/diagnostics/route";
 import { newDictationTrace, publishDictationTrace, type DictationTrace } from "./dictationTrace";
 import { dictationTraceSchema, recordDictationTrace } from "./dictationTraceStore";
+import { dictationBufferSamples } from "./dictationBuffer";
 
 const roots: string[] = [];
 const priorState = process.env.LLV_STATE_DIR;
@@ -27,6 +28,14 @@ test("the real client writer's snapshots pass the persisted reader schema", () =
     tokenMs: 25, connectMs: 50, sampleRate: 16000, capturedSamples: 3200, sentSamples: 3200, bufferedSamples: 1600, peakBufferedSamples: 3200,
     finalSegments: 2, commits: 1, replayedFinals: 1, closeCode: 1006, closeReason: "abnormal", tokenOutcome: "ok", connectOutcome: "ok", drainOutcome: "error", batchOutcome: "ok", outcome: "complete" };
   expect(dictationTraceSchema.parse(completed)).toEqual(completed);
+});
+
+test("snapshots written before reconnects existed, and a 48 kHz full buffer, still pass the reader", () => {
+  const legacy: Record<string, unknown> = trace(); delete legacy.reconnects;
+  expect(dictationTraceSchema.parse(legacy)).toEqual({ ...legacy, reconnects: 0 });
+  const full = dictationBufferSamples(48_000);
+  const limited = { ...trace(), sampleRate: 48_000, bufferedSamples: full, peakBufferedSamples: full, reconnects: 14, outcome: "reconnect-limit" as const };
+  expect(dictationTraceSchema.parse(limited)).toEqual(limited);
 });
 
 test("the route persists only strict diagnostics and rejects hostile payloads before writes", async () => {

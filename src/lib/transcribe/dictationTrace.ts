@@ -17,19 +17,21 @@ export interface DictationTrace {
   finalSegments: number;
   commits: number;
   replayedFinals: number;
+  /** Reconnect attempts scheduled after a dropped or stalled connection or a failed segment upload. */
+  reconnects: number;
   closeCode: number | null;
   closeReason: "none" | "normal" | "abnormal" | "error";
   tokenOutcome: "pending" | "ok" | "deadline" | "unavailable";
   connectOutcome: "unused" | "pending" | "ok" | "deadline" | "error";
   drainOutcome: "unused" | "pending" | "ok" | "deadline" | "error";
   batchOutcome: "unused" | "pending" | "ok" | "deadline" | "error";
-  outcome: "recording" | "complete" | "incomplete" | "discarded" | "buffer-limit" | "no-microphone";
+  outcome: "recording" | "complete" | "incomplete" | "discarded" | "buffer-limit" | "reconnect-limit" | "no-microphone";
 }
 export function newDictationTrace(): DictationTrace {
   return { id: crypto.randomUUID(), revision: 0, startedAt: Date.now(), stoppedAt: null, endedAt: null,
     path: "pending", provider: "pending", tokenMs: null, connectMs: null, sampleRate: 0,
     capturedSamples: 0, sentSamples: 0, bufferedSamples: 0, peakBufferedSamples: 0,
-    finalSegments: 0, commits: 0, replayedFinals: 0, closeCode: null, closeReason: "none",
+    finalSegments: 0, commits: 0, replayedFinals: 0, reconnects: 0, closeCode: null, closeReason: "none",
     tokenOutcome: "pending", connectOutcome: "unused", drainOutcome: "unused", batchOutcome: "unused", outcome: "recording" };
 }
 const STORAGE_KEY = "delegatus.dictation.diagnostics";

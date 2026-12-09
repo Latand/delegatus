@@ -7665,7 +7665,7 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail and buffer stop remain readable with the draft", async () => {
+  browserTest("the missing tail, the buffer stop, the reconnect stop and reconnecting remain readable with the draft", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
@@ -7673,11 +7673,23 @@ describe("dictation recovery status", () => {
     let browser: Browser | null = null;
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 1280]) for (const issue of ["tail", "buffer"] as const) {
+      const issues = ["tail", "buffer", "reconnect", "reconnecting"] as const;
+      const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "tail" ? translate(lang, "dictation.tailMissing")
+        : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
+          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 }) : translate(lang, "mic.reconnecting");
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {
-          const message = page.getByText(translate(lang, issue === "tail" ? "dictation.tailMissing" : "dictation.bufferLimit"), { exact: true });
+          const message = page.getByText(text(lang, issue), { exact: true });
           await message.waitFor();
+          if (issue === "reconnecting") {
+            // Recording continues: the stop control and its running timer stay beside the notice, inside the row.
+            const chip = page.locator("[data-mic-reconnecting]");
+            expect(await chip.getAttribute("aria-label")).toBe(translate(lang, "mic.stopRecognize"));
+            expect(await chip.innerText()).toContain("1:13");
+            const row = await chip.boundingBox(); expect(row).not.toBeNull();
+            expect(row!.x).toBeGreaterThanOrEqual(0); expect(row!.x + row!.width).toBeLessThanOrEqual(width);
+          }
           expect(await page.locator("textarea").inputValue()).toBe("Confirmed opening words remain in the draft.");
           const bounds = await message.boundingBox(); expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(0); expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);

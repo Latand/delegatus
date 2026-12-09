@@ -24,20 +24,45 @@ A browser that cannot reach the Viewer leaves only its last delivered checkpoint
 on the server. There is no diagnostics UI or command-line command.
 
 Capture starts after microphone permission, while the temporary key and socket
-are still pending. The PCM16 buffer holds at most 1,920,000 samples (3,840,000
-bytes, 120 seconds at 16 kHz; less time at a higher actual context rate). A full
+are still pending. The PCM16 buffer is sized from the capture rate
+(`src/lib/transcribe/dictationBuffer.ts`): 180 seconds, 2,880,000 samples or
+5,760,000 bytes at 16 kHz. That covers 60 seconds of audio the provider has not
+confirmed, the 90-second reconnect budget and a 30-second last attempt. A full
 buffer stops capture, uploads the retained audio and reports the stop through
 the existing dictation error surface. It never evicts the oldest words silently.
-When the buffer fills, the microphone stops while the result is recovered;
-the user reviews the draft and starts another dictation to continue.
+Uploads are averaged down to 16 kHz, so the whole span stays under the route's
+16 MB limit at any capture rate.
 
-The token wait and socket connect each have a 10-second client deadline. A token
-deadline or connection failure switches to batch capture until Stop. Capture
-continues through the failure, preserving words spoken after the socket drops. Batch uses the existing `/api/transcribe`
-route with a WAV file and a 120-second client deadline. This avoids a second
-live connection and its replay protocol. A failed recovery preserves committed
-text, reports the missing tail and returns an incomplete result that blocks
-one-tap voice send.
+The token wait and the first socket connect each have a 10-second client
+deadline. A token deadline switches to batch capture until Stop. A Soniox
+connection that fails to open, closes, reports an error frame, ends its stream
+early, breaks a timestamp-identity check or stalls is replaced. A stall is a
+socket with no frame for 15 seconds after audio was sent, or one whose send
+buffer stays above 256 KiB for 15 seconds. Replacement uses backoff (1, 2, 4,
+then every 8 seconds) for up to 90 seconds. Each attempt mints a fresh
+single-use token. Capture continues throughout. The mic chip shows
+**Reconnecting…** and a polite status announces it. A new connection starts at
+the last confirmed endpoint and receives every retained sample after it once,
+in order. Its timestamps count from that seam. Unconfirmed finals from the old
+connection are dropped and recognized again from the resent audio, so the
+draft has no gap or duplicate. A frame from the new connection resets the
+budget. Late frames and closes from a replaced socket are ignored. Stop during
+reconnection recovers the retained audio through one batch upload at once. When
+the budget is spent, the recording stops. The retained audio goes through one
+batch upload, the recovered text enters the draft and the status names the
+lost connection. Its record has outcome `reconnect-limit` and counts
+`reconnects`. Snapshots written before that field existed read as zero.
+
+Batch recordings (no live token, or an ElevenLabs or OpenAI token that arrived
+after capture began) upload a segment whenever 60 seconds are retained. The
+segment ends in the middle of the quietest 100 ms of its last ten seconds. The
+transcribed segment enters the draft and its audio is released. A failed
+segment upload is retried on the same 90-second budget, with a 30-second
+deadline per attempt. Stop during a segment upload aborts it and uploads all
+retained audio once. A late segment answer is ignored. The final batch uses the
+existing `/api/transcribe` route with a 120-second client deadline. A failed
+final recovery preserves committed text, reports the missing tail and returns an
+incomplete result that blocks one-tap voice send.
 
 When an ElevenLabs or OpenAI token arrives after PCM capture has begun, the
 session keeps recording for batch. Those live transports cannot replay the
@@ -68,18 +93,18 @@ Stop shares that Stop's original deadline.
 Final token identities use provider audio timestamp ranges; the last committed
 segment boundary is a monotone watermark. Replaying those finals does not
 insert another segment. Identical words at later timestamps remain intact.
-Recovery uploads PCM strictly after the last committed token end, so previously
-committed speech is excluded. Missing, impossible or ambiguous timestamps trigger batch recovery before that
-segment is committed. Distinct subwords sharing a range are recovered from
-retained audio; their recognized words are never compared to decide uniqueness. The active token identity set is
+Reconnects and recovery send PCM strictly after the last committed token end,
+so previously committed speech is excluded. Missing, impossible or ambiguous
+timestamps replace the connection before that segment is committed. Distinct
+subwords sharing a range are recognized again from retained audio; their recognized words are never compared to decide uniqueness. The active token identity set is
 bounded to 8,192 entries. The same limit applies to all pending final tokens,
 including tokens without timestamps, and to the token array in one frame.
 Retained final and partial text together is capped at 65,536 UTF-16 code units
 (128 KiB); incoming frame strings are capped at 1,048,576 code units (2 MiB)
-before JSON parsing. Exceeding a limit switches the retained PCM to batch.
+before JSON parsing. Exceeding a limit replaces the connection and resends the retained PCM.
 A standalone endpoint after a committed segment has no identity distinguishing
-it from a replay. If newer finals are pending, it triggers batch recovery
-before committing text or trimming audio. The protocol contracts are the Soniox
+it from a replay. If newer finals are pending, the connection is replaced
+before text is committed or audio trimmed. The protocol contracts are the Soniox
 [WebSocket API](https://docs.soniox.com/api-reference/stt/websocket-api),
 [timestamps](https://docs.soniox.com/stt/concepts/timestamps) and
 [endpoint detection](https://docs.soniox.com/stt/rt/endpoint-detection).

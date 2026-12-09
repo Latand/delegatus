@@ -2302,6 +2302,7 @@ export const en = {
   "mic.timeLeft": "{time} left before auto-stop",
   "mic.capStopped": "stopped at 10:00",
   "mic.connecting": "Connecting the microphone — a moment…",
+  "mic.reconnecting": "Reconnecting…",
   "mic.menuTitle": "Transcription method",
   "mic.menuLoading": "checking what's available…",
   "mic.menuLocked": "Locked by the LLV_TRANSCRIBE_BACKEND environment variable",
@@ -4462,6 +4463,8 @@ export const en = {
   "dictation.liveError": "live transcription error",
   "dictation.tailMissing": "Final words were not received. Confirmed text remains in the draft. Review it before sending.",
   "dictation.bufferLimit": "Dictation stopped: the audio buffer filled. Recovered text is in the draft. Review it before continuing.",
+  "dictation.reconnecting": "Connection lost. Reconnecting; recording continues and no audio is lost.",
+  "dictation.reconnectFailed": "Dictation stopped: the connection did not come back within {seconds} seconds. Recovered text is in the draft. Review it before continuing.",
   "dictation.connectionLost": "transcription connection dropped",
   "dictation.noMic": "no microphone access",
 

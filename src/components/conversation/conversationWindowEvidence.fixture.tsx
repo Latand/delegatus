@@ -2638,13 +2638,18 @@ function mountMemberAccounts(root: HTMLElement) {
   );
 }
 
-/** Existing composer error surface with the preserved draft, in both failure outcomes. */
+/** Existing composer error surface with the preserved draft, in each failure outcome, and the
+    recording that keeps running while its connection is re-established. */
 function DictationStatusFixture() {
   const { t } = useLocale();
   const composer = useComposer({ initialText: () => "Confirmed opening words remain in the draft.", persistText() {}, submit() {} });
-  const status = { kind: "err" as const, text: t(params.get("issue") === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
+  const issue = params.get("issue");
+  const reconnecting = issue === "reconnecting";
+  const status = reconnecting ? composer.status : { kind: "err" as const, text: issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: 90 })
+    : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
+  const dictation = reconnecting ? { ...composer.dictation, phase: "rec" as const, reconnecting: true, elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
-    <ComposerBar composer={{ ...composer, status }} placeholder={t("composer.placeholderSend")}
+    <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: reconnecting || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}
       textareaAriaLabel={t("composer.sendStructuredAria")} imageAriaLabel={t("composer.addAttachments")}
       leftSlot={null} sendSlot={{ kind: "send", label: t("composer.sendToAgent") }}
       sendLabelIdle={t("composer.sendToAgent")} sendLabelRecording={t("composer.sendToAgent")}

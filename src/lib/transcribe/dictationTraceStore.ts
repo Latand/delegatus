@@ -2,24 +2,29 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
+import { dictationBufferSamples, DICTATION_MAX_SAMPLE_RATE } from "./dictationBuffer";
 import type { DictationTrace } from "./dictationTrace";
 
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const time = count.nullable();
+/* The largest buffer any accepted sample rate can hold. */
+const buffered = count.max(dictationBufferSamples(DICTATION_MAX_SAMPLE_RATE));
 export const dictationTraceSchema = z.object({
   id: z.string().uuid(), revision: count,
   startedAt: count, stoppedAt: time, endedAt: time,
   path: z.enum(["pending", "live", "batch", "live-batch"]),
   provider: z.enum(["pending", "soniox", "elevenlabs", "openai", "batch"]),
-  tokenMs: time, connectMs: time, sampleRate: count.max(384_000),
-  capturedSamples: count, sentSamples: count, bufferedSamples: count.max(1_920_000), peakBufferedSamples: count.max(1_920_000),
+  tokenMs: time, connectMs: time, sampleRate: count.max(DICTATION_MAX_SAMPLE_RATE),
+  capturedSamples: count, sentSamples: count, bufferedSamples: buffered, peakBufferedSamples: buffered,
   finalSegments: count, commits: count, replayedFinals: count,
+  /* Absent from snapshots written before reconnects existed. */
+  reconnects: count.default(0),
   closeCode: count.max(4999).nullable(), closeReason: z.enum(["none", "normal", "abnormal", "error"]),
   tokenOutcome: z.enum(["pending", "ok", "deadline", "unavailable"]),
   connectOutcome: z.enum(["unused", "pending", "ok", "deadline", "error"]),
   drainOutcome: z.enum(["unused", "pending", "ok", "deadline", "error"]),
   batchOutcome: z.enum(["unused", "pending", "ok", "deadline", "error"]),
-  outcome: z.enum(["recording", "complete", "incomplete", "discarded", "buffer-limit", "no-microphone"]),
+  outcome: z.enum(["recording", "complete", "incomplete", "discarded", "buffer-limit", "reconnect-limit", "no-microphone"]),
 }).strict();
 
 export const DICTATION_TRACE_LIMIT = 100;
