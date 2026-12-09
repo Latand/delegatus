@@ -156,8 +156,8 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
-  /** Exhausted-seat replacement requires measured weekly headroom or approved credits. */
-  ranking?: "weekly";
+  /** Automatic seat replacement requires fresh usage below the seat threshold. */
+  ranking?: "seat";
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
