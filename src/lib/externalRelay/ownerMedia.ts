@@ -13,7 +13,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { ExternalRelayError, relayStreamGet } from "./client";
 import { ownerMediaPreparingSchema, ownerMediaRefusalSchema } from "./protocol";
-import { assertOwnerHistoryCooldown, ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason,
+import { assertOwnerHistoryCooldown, ownerChatMembershipNote, ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason,
   OWNER_HISTORY_PRIVACY, setOwnerHistoryCooldown, type OwnerHistoryPorts } from "./ownerHistory";
 import type { PairedRelay } from "./store";
 import { MAX_LARGE_MEDIA_FILE_BYTES } from "./mediaInputValidation";
@@ -44,8 +44,8 @@ const notes: Record<string, string> = {
   switch_off: "The installation's owner-tools switch is off.",
 };
 function refused(reason: string, extra: Partial<Failure> = {}): Failure {
-  return { available: false, status: "refused", reason, note: notes[reason] ?? `History media unavailable: ${reason}.`,
-    retryAfterSeconds: null, privacy, ...extra };
+  const note = reason === "not_in_owner_chat" ? ownerChatMembershipNote() : notes[reason] ?? `History media unavailable: ${reason}.`;
+  return { available: false, status: "refused", reason, note, retryAfterSeconds: null, privacy, ...extra };
 }
 class MediaFailure extends Error {
   constructor(readonly outcome: Failure, readonly code: string | null = null) { super(outcome.reason); }
@@ -182,6 +182,8 @@ export class OwnerMediaRegistry {
   private failure(error: unknown): Failure {
     if (error instanceof MediaFailure) return error.outcome;
     if (error instanceof ExternalRelayError) {
+      // An empty 404 can arrive from the stream parser as malformed_response.
+      if (error.status === 404) return refused(ownerHistoryReason(error));
       if (error.status === 413) {
         const parsed = ownerMediaRefusalSchema.safeParse(error.payload);
         if (parsed.success && parsed.data.error.code === "too_large" && parsed.data.error.limit_bytes !== undefined) {

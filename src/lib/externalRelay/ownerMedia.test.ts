@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { destinationRelay } from "./ownerDestination.fixture";
 import { readOwnerHistory } from "./ownerHistory";
+import { ownerMediaRefusalSchema } from "./protocol";
 import { OperationLease } from "@/lib/operationLease";
 import type { OwnerMediaOptions } from "./ownerMedia";
 const OWNER_MEDIA_LIMIT = 2 * 1024 ** 3;
@@ -171,6 +172,32 @@ test("A3: only evidence directories, feature and owner switch admit a read; serv
       expect(await f.done({ ...f.input, messageId: status })).toMatchObject({ available: false, reason: code });
     }
     expect(await fs.readdir(f.directory)).toEqual(["escape"]);
+  } finally { await f.close(); }
+});
+
+test("the media refusal schema accepts the clone membership code", () => {
+  expect(ownerMediaRefusalSchema.parse({ error: { code: "not_in_owner_chat" } }).error.code).toBe("not_in_owner_chat");
+});
+
+test("media retains the clone membership refusal only on HTTP 404", async () => {
+  const f = await fixture();
+  const body = { error: { code: "not_in_owner_chat", message: "Synthetic private sentinel" } };
+  try {
+    Object.assign(f.state, { status: 404, body });
+    const refused = await f.done();
+    expect(refused).toMatchObject({ available: false, status: "refused", reason: "not_in_owner_chat",
+      note: "The selected Celestia clone is not in this Telegram group.", retryAfterSeconds: null });
+    expect(JSON.stringify(refused)).not.toContain("Synthetic private sentinel");
+
+    for (const [messageId, status, responseBody, reason] of [
+      [2, 404, { error: { code: "not_found" } }, "not_found"],
+      [3, 404, undefined, "not_found"],
+      [4, 403, body, "forbidden"],
+    ] as const) {
+      Object.assign(f.state, { status, body: responseBody });
+      expect(await f.done({ ...f.input, messageId })).toMatchObject({ available: false, status: "refused", reason });
+    }
+    expect(await fs.readdir(f.directory)).toEqual([]);
   } finally { await f.close(); }
 });
 

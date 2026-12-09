@@ -582,6 +582,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "externalRelay.reason.hardCap": "запуск досяг ліміту часу",
   "externalRelay.reason.profileViolation": "агент спробував скористатися забороненим інструментом",
   "externalRelay.reason.installRestarted": "Delegatus перезапустився під час запуску",
+  "externalRelay.history.notInOwnerChat": "Обраного клона Celestia немає в цій групі Telegram.",
   "externalRelay.noTargets": "Сервіс ще не показує для вас жодної цілі.",
   "externalRelay.review.no_relay": "Рев’ю в Telegram вимкнено: спершу під’єднайте Celestia.",
   "externalRelay.review.paused": "Рев’ю в Telegram вимкнено: ретранслятор Celestia на паузі.",

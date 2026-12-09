@@ -2,7 +2,8 @@ import { redactRequesterCodeText } from "./requesterEnrolmentContract";
 import { z } from "zod";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withHistoryDeadline, type HistoryClock } from "./historyDeadline";
-import { isTimeZone, operatorTimeZone } from "@/lib/operator/settings";
+import { isTimeZone, operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { translate } from "@/lib/i18n/core";
 import { ExternalRelayError, relayCall } from "./client";
 import { ownerHistoryGroupsSchema, ownerHistoryPageSchema, type OwnerHistoryPage } from "./protocol";
 import { selectOwnerDestination, type OwnerDestinationReason } from "./ownerDestination";
@@ -11,8 +12,8 @@ import { readRelaySwitches } from "./switches";
 import { cloneDirectory } from "./cloneDirectory";
 
 export const OWNER_HISTORY_PRIVACY = "Use this history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A bridge report may say that the answer is in this conversation.";
-export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
-const notes: Record<OwnerHistoryReason, string> = {
+export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "not_in_owner_chat" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
+const notes: Record<Exclude<OwnerHistoryReason, "not_in_owner_chat">, string> = {
   switch_off: "Telegram group history is disabled by this installation's owner-tools switch.",
   no_relay: "Pair Celestia with this installation first.", paused: "The Celestia pairing is paused.",
   no_target: "No enabled Celestia target is answered by this installation.", invalid_owner: "The pairing has no valid Telegram owner.",
@@ -35,8 +36,12 @@ const notes: Record<OwnerHistoryReason, string> = {
   http_error: "Celestia returned an HTTP error while reading group history.",
   malformed_response: "Celestia returned an invalid group history response.",
 };
+export function ownerChatMembershipNote(): string {
+  return translate(operatorLocale() ?? "en", "externalRelay.history.notInOwnerChat");
+}
 const unavailable = (reason: OwnerHistoryReason, retryAfterSeconds: number | null = null) =>
-  ({ available: false as const, reason, retryAfterSeconds, note: notes[reason] });
+  ({ available: false as const, reason, retryAfterSeconds,
+    note: reason === "not_in_owner_chat" ? ownerChatMembershipNote() : notes[reason] });
 // Next instrumentation and route bundles must share the cooldown.
 const gateKey = Symbol.for("delegatus.ownerHistory.notBefore");
 const shared = globalThis as typeof globalThis & { [gateKey]?: Map<string, number> };
@@ -131,7 +136,7 @@ export function ownerHistoryReason(error: unknown): OwnerHistoryReason {
   if ([400, 422].includes(error.status)) return "invalid_arguments";
   if (error.status === 403) return "forbidden";
   if (error.status === 401) return "unauthorized";
-  if (error.status === 404) return "not_found";
+  if (error.status === 404) return error.code === "not_in_owner_chat" ? "not_in_owner_chat" : "not_found";
   if (error.status === 426) return "unsupported_version";
   if (error.status === 429) return "rate_limited";
   if (error.status === 408) return "request_timeout";

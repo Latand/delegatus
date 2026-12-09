@@ -7,6 +7,7 @@ import { historyDouble } from "./ownerHistory.fixture";
 import { readOwnerHistory, readOwnerGroups, readOwnerGroupMessages } from "./ownerHistory";
 import { CloneDirectory } from "./cloneDirectory";
 import { knownRelay } from "./knownRelays";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import os from "node:os";
 
 const double = await historyDouble();
@@ -112,6 +113,34 @@ test("HTTP refusals discard wire bodies, and 429 gates both reads until Retry-Af
   expect(double.state.requests).toBe(before); now += 2000;
   expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: true });
 });
+test("messages retain the clone membership refusal only on HTTP 404", async () => {
+  reset();
+  const input = { action: "messages", chat: "-101" };
+  const body = { error: { code: "not_in_owner_chat", message: "Synthetic private sentinel" } };
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "owner-history-locale-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = sandbox;
+  try {
+    double.state.forced = { status: 404, body };
+    expect(await readOwnerHistory(input, ports)).toEqual({ available: false, reason: "not_in_owner_chat", retryAfterSeconds: null,
+      note: "The selected Celestia clone is not in this Telegram group. HTTP 404." });
+    updateOperatorSettings({ locale: "uk", source: "chosen" }, "2026-10-12T09:00:00.000Z");
+    expect(await readOwnerHistory(input, ports)).toMatchObject({ reason: "not_in_owner_chat",
+      note: "Обраного клона Celestia немає в цій групі Telegram. HTTP 404." });
+
+    for (const otherBody of [{ error: { code: "not_found" } }, undefined]) {
+      double.state.forced = { status: 404, body: otherBody };
+      expect(await readOwnerHistory(input, ports)).toMatchObject({ available: false, reason: "not_found" });
+    }
+    double.state.forced = { status: 403, body };
+    expect(await readOwnerHistory(input, ports)).toMatchObject({ available: false, reason: "forbidden" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
 test("strict response schema fails closed", async () => {
   reset(); const base = await readOwnerGroupMessages(double.relay, "first", "-101", { tz: "Europe/Kyiv" });
   for (const body of [{ ...base, extra: true }, { ...base, next_cursor: 12 }, { ...base, messages: [{ ...base.messages[0], file_id: "synthetic" }] }]) {
