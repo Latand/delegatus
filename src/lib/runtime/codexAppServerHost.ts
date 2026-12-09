@@ -5,7 +5,7 @@ import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "./engineHost";
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
-import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin } from "./hostExit";
+import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
@@ -1338,6 +1338,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly eventStore: RuntimeEventStore;
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
+  private silenceStop?: HostStopDiagnostic;
   private readonly effort: string | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
@@ -1554,9 +1555,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       artifactPath: () => this.identity.path ?? null,
       state: () => this.currentState(),
       current: () => !this.dead && !this.releasing && !this.released && this.writerFence?.() !== false,
-      expire: turnId => {
+      expire: (turnId, lastItemKind) => {
+        this.silenceStop = { reason: TURN_SILENCE_REASON, lastItemKind };
         this.emit({ kind: "item", turnId, phase: "completed", item: { type: "system", reason: TURN_SILENCE_REASON,
-          text: "The turn ended after 15 minutes without model output or tool activity. Owned process cleanup uses the existing host termination fence." } });
+          lastItemKind, text: "The turn exceeded its silence deadline. Owned process cleanup uses the existing host termination fence." } });
         this.fail(new Error(TURN_SILENCE_REASON));
       },
       hold: (turnId, reason) => this.emit({ kind: "item", turnId, phase: "completed", item: { type: "system", reason: "turn-silence-held", wait: reason, text: `Turn silence recovery is held: ${reason}.`, nextCheckAt: new Date(Date.now() + 30_000).toISOString() } }),
@@ -1876,18 +1878,21 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const previousTurn = provisional.turnBoundaries.at(-1);
       const deliberatelyPaused = previousTurn?.kind === "turn-ended" && previousTurn.status === "interrupted"
         && previousTurn.interruptionSource !== "history";
-      const completedDuringResume: JsonObject[] = [
-        ...provisional.preRestoreEvents.flatMap(event => event.kind === "item" && event.phase === "completed"
-          ? [{ threadId: identity.threadId, turnId: event.turnId, item: event.item }] : []),
-        ...provisional.preRestoreMessages.flatMap(({ message }) => message.method === "item/completed" && record(message.params)
-          ? [record(message.params)!] : []),
+      const itemsDuringResume: { phase: "started" | "completed"; params: JsonObject }[] = [
+        ...provisional.preRestoreEvents.flatMap(event => event.kind === "item"
+          ? [{ phase: event.phase, params: { threadId: identity.threadId, turnId: event.turnId, item: event.item } }] : []),
+        ...provisional.preRestoreMessages.flatMap(({ message }) => {
+          const params = record(message.params);
+          if (!params || message.method !== "item/started" && message.method !== "item/completed") return [];
+          return [{ phase: message.method === "item/started" ? "started" as const : "completed" as const, params }];
+        }),
       ];
       provisional.beginBufferedNotificationReconciliation();
       provisional.flushPreRestoreEvents();
       provisional.flushPreRestoreMessages(threadId ? result : null);
       if (threadId) provisional.reconcileThreadHistory(result);
       provisional.reconcileAfterOpen(threadStatus(result), resumedActiveTurnId(result));
-      provisional.restoreSilenceTools(result, completedDuringResume);
+      provisional.restoreSilenceTools(result, itemsDuringResume);
       provisional.endBufferedNotificationReconciliation();
       provisional.releaseRestoredHistory();
       await provisional.verifyViewerMcp();
@@ -3988,7 +3993,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (this.terminationStarted) return true;
     let withdrawEof: (() => void) | undefined;
     if (!this.reaped && this.childProcessOwnership() === "owned" && !procBackend.processExited(nativeProcessId(this.child)!)) {
-      withdrawEof = recordHostStop(this.exitProcess, "EOF", this.dead ? "codex-host-fault" : "codex-host-release");
+      withdrawEof = this.recordTerminationIntent("EOF");
     }
     try { this.child.stdin.end(); } catch { withdrawEof?.(); }
     const ownership = this.childProcessOwnership();
@@ -4032,7 +4037,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private signalTermination(signal: NodeJS.Signals): TerminationSignalResult {
     // Fatal OOM cleanup is owned by the cell, without legacy group signals.
     if (this.memoryCell?.fatalMemoryExit) return "attempted";
-    const protectedSignal = signalAgentDomain(this.child, signal, () => recordHostStop(this.exitProcess, signal, this.dead ? "codex-host-fault" : "codex-host-release"));
+    const protectedSignal = signalAgentDomain(this.child, signal, () => this.recordTerminationIntent(signal));
     if (protectedSignal !== undefined) return protectedSignal ? "attempted" : "unsafe";
     const ownership = this.childProcessOwnership();
     if (ownership === "gone") {
@@ -4040,10 +4045,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return "attempted";
     }
     if (this.reaped || ownership !== "owned") return "unsafe";
-    const withdraw = recordHostStop(this.exitProcess, signal, this.dead ? "codex-host-fault" : "codex-host-release");
+    const withdraw = this.recordTerminationIntent(signal);
     if (this.childProcessOwnership() !== "owned") { withdraw?.(); return "unsafe"; }
     if (!signalDetachedProcessGroup(this.child, signal, this.signalProcess)) withdraw?.();
     return "attempted";
+  }
+
+  private recordTerminationIntent(signal: string): (() => void) | undefined {
+    return recordHostStop(this.exitProcess, signal, this.dead ? "codex-host-fault" : "codex-host-release", this.silenceStop);
   }
 
   private async waitForReap(timeoutMs: number): Promise<boolean> {
@@ -4331,24 +4340,33 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       : resumedStatus);
   }
 
-  private restoreSilenceTools(result: unknown, completedDuringResume: readonly JsonObject[]): void {
+  private restoreSilenceTools(result: unknown, itemsDuringResume: readonly { phase: "started" | "completed"; params: JsonObject }[]): void {
     const turnId = this.activeTurnId;
     if (!turnId) return;
+    const sleeps: { phase: "started" | "completed"; item: JsonObject }[] = [];
     const turn = resumedTurns(result).find(row => stringField(row, "id") === turnId);
     if (Array.isArray(turn?.items)) for (const item of turn.items) {
-      this.turnSilence.observe({ kind: "item", turnId, phase: "completed", item }, true);
+      const native = record(item);
+      if (native?.type === "sleep") sleeps.push({ phase: native.completedAtMs === null ? "started" : "completed", item: native });
+      else this.turnSilence.observe({ kind: "item", turnId, phase: "completed", item }, true);
     }
     // Live completions received around the resume snapshot outrank its older
     // in-progress item. Replayed history has no native accounting timestamp.
-    for (const event of this.events) if (event.kind === "item" && event.turnId === turnId && event.phase === "completed"
-      && typeof event.accountingAt === "string" && !["inProgress", "in_progress", "running", "pending"].includes(String(record(event.item)?.status))) {
-      this.turnSilence.observe(event, true);
+    for (const event of this.events) if (event.kind === "item" && event.turnId === turnId && typeof event.accountingAt === "string") {
+      const item = record(event.item);
+      if (item?.type === "sleep") sleeps.push({ phase: event.phase, item });
+      else if (event.phase === "completed" && !["inProgress", "in_progress", "running", "pending"].includes(String(item?.status))) {
+        this.turnSilence.observe(event, true);
+      }
     }
     // Buffered native notifications intentionally have no accountingAt. Their
     // bounded admission buffer still proves completion after that snapshot.
-    for (const params of completedDuringResume) if (stringField(params, "threadId") === this.identity.threadId && turnIdFromParams(params) === turnId) {
-      this.turnSilence.observe({ kind: "item", turnId, phase: "completed", item: params.item }, true);
+    for (const { phase, params } of itemsDuringResume) if (stringField(params, "threadId") === this.identity.threadId && turnIdFromParams(params) === turnId) {
+      const item = record(params.item);
+      if (item?.type === "sleep") sleeps.push({ phase, item });
+      else if (phase === "completed") this.turnSilence.observe({ kind: "item", turnId, phase, item: params.item }, true);
     }
+    this.turnSilence.restoreCodexSleeps(turnId, sleeps);
   }
 
   private reconcileThreadHistory(result: unknown): void {

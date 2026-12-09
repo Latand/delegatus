@@ -7,6 +7,11 @@ import type { HostState, RuntimeEvent } from "./engineHost";
 
 export const TURN_SILENCE_MS = 15 * 60_000;
 export const TURN_SILENCE_REASON = "turn-silence-timeout";
+export const CODEX_SLEEP_GRACE_MS = 120_000;
+export const CODEX_SLEEP_MAX_MS = 3 * 60 * 60_000;
+const MAX_SLEEP_ITEMS = 128;
+const MAX_SLEEP_ID_LENGTH = 256;
+
 function checkpointPath(engine: string, session: string): string {
   return statePath("turn-silence", crypto.createHash("sha256").update(`${engine}:${session}`).digest("hex") + ".json");
 }
@@ -24,6 +29,9 @@ export interface TurnSilenceOptions {
 }
 type Event = RuntimeEvent extends infer E ? E extends RuntimeEvent ? Omit<E, "seq"> : never : never;
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
+const itemKind = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(value);
+const timestamp = (value: unknown, now: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= now;
 
 /** Native message envelopes can precede their content. Only actual text or
  * thoughts refresh activity; tool transitions are handled by their owner. */
@@ -59,6 +67,9 @@ export class TurnSilence {
   private backgroundRead: Promise<"absent" | "pending" | "unknown"> | null = null;
   private readonly tools = new Set<string>();
   private readonly background = new Set<string>();
+  // Zero marks a terminal item so a replayed start cannot resurrect it.
+  private readonly sleeps = new Map<string, number>();
+  private lastItemKind: string | null = null;
   private overflow = false;
   private holding: string | null = null;
   private readonly now: () => number;
@@ -68,7 +79,7 @@ export class TurnSilence {
     artifactPath: () => string | null;
     state: () => HostState;
     current: () => boolean;
-    expire: (turn: string) => void;
+    expire: (turn: string, lastItemKind: string | null) => void;
     hold: (turn: string, reason: string) => void;
   }, options: TurnSilenceOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -81,6 +92,14 @@ export class TurnSilence {
   activityAtFor(turn: string | null): number | undefined {
     return turn !== null && this.turn === turn ? this.activityAt : undefined;
   }
+
+  restoreCodexSleeps(turn: string, items: readonly { phase: "started" | "completed"; item: Record<string, unknown> }[]): void {
+    if (this.ports.engine !== "codex" || this.turn !== turn || !this.current()) return;
+    const revision = this.revision;
+    for (const { phase, item } of items) this.observeSleep(item, phase, true);
+    if (this.revision !== revision) this.checkpointSleeps();
+  }
+
   observe(event: Event, restored = false): void {
     if (!this.current()) { this.stop(); return; }
     if (event.kind === "turn-started") {
@@ -104,11 +123,20 @@ export class TurnSilence {
           this.holding = saved.waiting === true ? "restored wait awaiting ownership verification" : null;
           for (const id of saved.tools) this.tools.add(id);
           for (const id of saved.background) this.background.add(id);
+          if (itemKind(saved.lastItemKind)) this.lastItemKind = saved.lastItemKind;
+          if (this.ports.engine === "codex" && Array.isArray(saved.sleeps) && saved.sleeps.length <= MAX_SLEEP_ITEMS) {
+            for (const entry of saved.sleeps) {
+              if (!Array.isArray(entry) || entry.length !== 2) continue;
+              const [id, deadline] = entry;
+              if (typeof id === "string" && id.length > 0 && id.length <= MAX_SLEEP_ID_LENGTH
+                && timestamp(deadline, saved.progressAt + CODEX_SLEEP_MAX_MS + CODEX_SLEEP_GRACE_MS)) this.sleeps.set(id, deadline);
+            }
+          }
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
       }
-      this.persist(); this.arm(this.holding !== null ? 0 : Math.max(0, TURN_SILENCE_MS - (this.now() - this.progressAt))); return;
+      this.persist(); this.arm(this.holding !== null ? 0 : undefined); return;
     }
     if (event.kind === "turn-ended" && event.turnId === this.turn
       || event.kind === "session-status" && ["dead", "unhosted"].includes(event.status)) { this.stop(); return; }
@@ -121,6 +149,10 @@ export class TurnSilence {
     let progress = event.kind === "delta" && !!event.text.trim();
     if (event.kind === "item") {
       const item = object(event.item);
+      if (this.ports.engine === "codex" && item.type === "sleep") {
+        if (!restored) this.observeSleep(item, event.phase, false);
+        return;
+      }
       const message = object(item.message);
       const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
       // Claude provider failures have assistant-shaped envelopes too.
@@ -154,17 +186,75 @@ export class TurnSilence {
     }
     if (progress || beforeWait !== this.tools.size + ":" + this.background.size) {
       this.revision++; this.progressAt = this.checkpointProgressAt = this.activityAt = this.now(); this.holding = null; this.arm();
+      if (progress && event.kind === "item") {
+        const item = object(event.item);
+        const type = item.sessionUpdate ?? item.type;
+        if (itemKind(type)) this.lastItemKind = type;
+      }
     }
     this.persist(beforeWait !== this.tools.size + ":" + this.background.size || wasHolding && progress);
   }
+
+  private observeSleep(item: Record<string, unknown>, phase: "started" | "completed", restored: boolean): void {
+    const { id, startedAtMs, durationMs, completedAtMs } = item;
+    if (typeof id !== "string" || !id || id.length > MAX_SLEEP_ID_LENGTH) return;
+    const previous = this.sleeps.get(id);
+    if (previous === 0 || phase === "started" && previous !== undefined) return;
+
+    const now = this.now();
+    let deadline = 0;
+    let at: number | undefined;
+    if (phase === "started") {
+      if (!timestamp(startedAtMs, now) || typeof durationMs !== "number" || !Number.isSafeInteger(durationMs)
+        || durationMs <= 0 || completedAtMs !== null) return;
+      at = startedAtMs;
+      deadline = at + Math.min(durationMs, CODEX_SLEEP_MAX_MS) + CODEX_SLEEP_GRACE_MS;
+    } else {
+      if (timestamp(completedAtMs, now)) at = completedAtMs;
+      else if (previous !== undefined && !restored) at = now;
+      else if (previous === undefined) return;
+    }
+
+    if (previous === undefined && this.sleeps.size >= MAX_SLEEP_ITEMS) {
+      for (const [oldId, wakeAt] of this.sleeps) {
+        if (wakeAt > now) continue;
+        this.sleeps.delete(oldId);
+        break;
+      }
+      if (this.sleeps.size >= MAX_SLEEP_ITEMS) return;
+    }
+    this.sleeps.set(id, deadline);
+    this.revision++;
+    if (at !== undefined && at >= this.activityAt) {
+      this.activityAt = at;
+      this.progressAt = Math.max(this.progressAt, at);
+      this.checkpointProgressAt = Math.max(this.checkpointProgressAt, at);
+      this.lastItemKind = "sleep";
+      if (!restored) this.holding = null;
+    }
+    if (!restored) this.checkpointSleeps();
+  }
+
+  private checkpointSleeps(): void {
+    this.persist(true);
+    this.arm(this.holding === null ? undefined : 0);
+  }
+
   private persist(force = false): void {
     if (!force && this.persistedAt !== null && this.checkpointProgressAt <= this.persistedAt) return;
     if (this.overflow || !this.checkpoint || !this.turn || !force && this.persistedAt !== null && this.now() - this.persistedAt < 30_000) return;
-    try { writeJsonDurably(this.checkpoint, { version: 1, turn: this.turn, progressAt: this.checkpointProgressAt, activityAt: this.activityAt, waiting: this.holding !== null, tools: [...this.tools], background: [...this.background] }); this.persistedAt = this.now(); }
+    try { writeJsonDurably(this.checkpoint, { version: 1, turn: this.turn, progressAt: this.checkpointProgressAt, activityAt: this.activityAt,
+      waiting: this.holding !== null, tools: [...this.tools], background: [...this.background], lastItemKind: this.lastItemKind,
+      ...(this.sleeps.size ? { sleeps: [...this.sleeps] } : {}) }); this.persistedAt = this.now(); }
     catch { this.overflow = true; this.ports.hold(this.turn, "silence checkpoint unavailable; ownership retained"); }
   }
   private current(): boolean { try { return this.ports.current(); } catch { return false; } }
-  private arm(delay = TURN_SILENCE_MS): void {
+  private deadline(): number {
+    let deadline = this.progressAt + TURN_SILENCE_MS;
+    for (const wakeAt of this.sleeps.values()) deadline = Math.max(deadline, wakeAt);
+    return deadline;
+  }
+  private arm(delay = Math.max(0, this.deadline() - this.now())): void {
     this.cancel?.();
     this.cancel = this.schedule(() => this.check(), delay);
   }
@@ -211,15 +301,15 @@ export class TurnSilence {
     if (this.holding !== null) {
       this.holding = null; this.progressAt = this.checkpointProgressAt = this.now(); this.persist(true); this.arm(); return;
     }
-    const remaining = TURN_SILENCE_MS - (this.now() - this.progressAt);
+    const remaining = this.deadline() - this.now();
     if (remaining > 0) { this.arm(remaining); return; }
     // All checks and the terminal transition are synchronous: no await can
     // replace the turn or writer between the fence and termination.
-    if (this.current() && this.ports.state().activeTurnRef === turn) this.ports.expire(turn);
+    if (this.current() && this.ports.state().activeTurnRef === turn) this.ports.expire(turn, this.lastItemKind);
     this.stop();
   }
   stop(): void {
     this.cancel?.(); this.cancel = null; this.turn = null; this.revision++; this.persistedAt = null; this.checkpoint = null;
-    this.tools.clear(); this.background.clear(); this.overflow = false; this.holding = null;
+    this.tools.clear(); this.background.clear(); this.sleeps.clear(); this.lastItemKind = null; this.overflow = false; this.holding = null;
   }
 }
