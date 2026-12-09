@@ -23902,8 +23902,9 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           try {
             await page.waitForSelector("[data-needs-you-fixture-ready]", { state: "attached" });
             await page.evaluate(() => {
-              const fixtureFetch = window.fetch;
-              window.fetch = async (input, init) => {
+              const browserWindow: Window = window;
+              const fixtureFetch = browserWindow.fetch;
+              browserWindow.fetch = async (input, init) => {
                 const response = await fixtureFetch(input, init);
                 if (input !== "/api/legatus" || !response.ok || (init?.method ?? "GET") !== "GET") return response;
                 const waiting = document.documentElement.hasAttribute("data-fixture-quota-wait");

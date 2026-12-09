@@ -1182,10 +1182,11 @@ test.each([
       await tick();
       await tick();
       await tick();
-      const replacement = orchestratorSeatFor(project).active;
-      expect(replacement?.conversationId).not.toBe(incumbent);
+      const replacementId = orchestratorSeatFor(project).active?.conversationId;
+      if (!replacementId) throw new Error("expected a materialized replacement");
+      expect(replacementId).not.toBe(incumbent);
       expect(launches.map(launch => launch.accountId)).toEqual([alternate, best]);
-      expect(continuations).toEqual([{ conversationId: replacement?.conversationId, text: expect.stringContaining(original.command.operationId) }]);
+      expect(continuations).toEqual([{ conversationId: replacementId, text: expect.stringContaining(original.command.operationId) }]);
       expect(readSeatQuotaObligation(project)).toMatchObject({ id: request.id, state: "settled" });
       return;
     }
