@@ -24227,7 +24227,7 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
    * (`list`, one «Why» open, «Change» open under its row, «Change» gone to
    * Legatus's chat, «It's mine» saved, `empty`, `owner-only`, `failed`, and
    * `long` with its older page), at 1440, 1200, 1000, 880 and 768 px, in uk and
-   * en, light and dark. Each frame is read before it is shot: the state's
+   * en, light and dark; 1000 px is shot at 700 px tall. Each frame is read before it is shot: the state's
    * defining text is on the first screen, every line of the list is whole
    * inside the column (measured from text ranges), and the row actions overlap
    * no text. The phone's widths are the phone driver's.
@@ -24257,7 +24257,7 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
       for (const [state, read] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const name = `${width}-${lang}-${theme}-answered-${state}`;
         if (only.length && !only.some((term) => name.includes(term))) continue;
-        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`, { width, height: width === 1000 ? 700 : 900 }, theme, lang, "reduce");
         try {
           const page = opened.page;
           const fail = (what: string) => failures.push(`${name}: ${what}`);
