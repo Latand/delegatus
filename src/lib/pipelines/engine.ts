@@ -153,7 +153,7 @@ import { hasLocalPipelineController, requestPipelineTick } from "./controllerSig
 import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCapabilities";
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
-import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalReviewBudgetSpent } from "./failEdgeBudget";
+import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
 import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
@@ -5263,13 +5263,13 @@ async function advancePipeline(
   accepted = false,
 ): Promise<void> {
   await retireAttemptGitBinding(pipeline, attempt?.launchId);
-  const successor = passSuccessor(pipeline, stage, attempt);
-  /* #1938, #2187: a fix that took a spent budget's last findings and wrote a
-     new head leaves a head nobody reviewed. Under the default `advance` the
-     terminal gate re-checks the final fix once, while a nonterminal gate takes
-     its pass edge and relays the findings as unreviewed. Only an edge that
-     asked for `stop-after-fix` stops in needs_review for the operator; a fix
-     that wrote nothing new moves on under either. */
+  const legacyPark = accepted && pipeline.reviewPending?.terminalRecheck ? pipeline.reviewPending : null;
+  const acceptedReview = legacyPark ? pipeline.stages.find(candidate => candidate.id === legacyPark.stageId) : null;
+  const successor: ReturnType<typeof passSuccessor> = acceptedReview
+    ? { next: null, handoff: { source: acceptedReview, attempt: currentAttempt(pipeline, acceptedReview.id) } }
+    : passSuccessor(pipeline, stage, attempt);
+  /* Advance follows the spent gate's pass edge after the fix. An explicit
+     stop-after-fix waits for head acceptance when the fix changed the head. */
   if (
     !accepted
     && successor.handoff
@@ -5327,8 +5327,8 @@ function outstandingCriticBefore(pipeline: Pipeline, next: string | null): Pipel
   return null;
 }
 
-/** A terminal advance gate owes one check of its final fix. Nonterminal gates
-    follow their pass edge; explicit grants retain their validation ancestry. */
+/** A spent gate takes its pass edge after the final fix. Explicit grants
+    recorded by older controllers retain their validation ancestry. */
 function passSuccessor(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -5357,34 +5357,11 @@ function passSuccessor(
     };
   }
 
-  const terminal = attempt && !terminalGrant ? terminalAdvanceGateForAttempt(pipeline, stage, attempt) : null;
-  if (terminal) return { next: terminal.id, handoff: null, recheck: true };
+  const terminal = attempt && !terminalGrant ? terminalAdvanceHandoff(pipeline, stage.id, attempt) : null;
+  if (terminal) return { next: null, handoff: terminal };
 
   if (!source || !activation) return { next: stage.next, handoff: null };
   return { next: source.next, handoff: { source, attempt: sourceAttempt } };
-}
-
-/** The obligation belongs to the spent fail activation, so retries and repairs
-    retain it through their durable ancestry.
-    A completed re-check discharges it even when older activations remain. */
-function terminalAdvanceGateForAttempt(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): PipelineStage | null {
-  let current: PipelineStageAttempt | undefined = attempt;
-  let currentStage = stage.id;
-  const checked = new Set<string>();
-  const visited = new Set<string>();
-  while (current?.activatedBy) {
-    const activation: PipelineStageAttempt["activatedBy"] = current.activatedBy;
-    if (current.activatedBy.budgetRecheck) checked.add(currentStage);
-    const source = pipeline.stages.find(candidate => candidate.id === activation.stageId);
-    if (activation.edge === "fail" && activation.budgetSpent && source?.next === null
-      && source.onFail && failEdgeExhaustion(source.onFail) === "advance" && !checked.has(source.id)) return source;
-    const key = `${activation.stageId}:${activation.attempt}`;
-    if (visited.has(key)) break;
-    visited.add(key);
-    currentStage = activation.stageId;
-    current = runFor(pipeline, currentStage)?.attempts.find(candidate => candidate.n === activation.attempt && !candidate.historical);
-  }
-  return null;
 }
 
 /** A terminal continuation owns one return to its reviewer after the complete
@@ -5499,31 +5476,17 @@ async function parkForReview(
   await writeEngineParkedTaskNote(pipeline, pipeline.stateDetail, fixAttempt);
 }
 
-/** Recover terminal parks written before resumable budget metadata existed.
-    The settled verdict and its passed predecessor are the durable evidence;
-    a blocked reviewer or a transport-only failure has no spent review here. */
-function terminalReviewPendingFromAttempt(
-  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
-): NonNullable<Pipeline["reviewPending"]> | null {
-  const activation = attempt.activatedBy;
-  if (!stage.onFail || stage.next !== null || activation?.edge !== "pass" || !activation.budgetRecheck
-    || !attempt.verdict || attempt.verdict.blocked === true || !attempt.completedAt
-    || !["failed", "needs_decision"].includes(attempt.state)
-    || !verdictRoutesAsFail({ verdict: attempt.verdict, output: attempt.output ?? "" })) return null;
-  const fix = runFor(pipeline, activation.stageId)?.attempts.find((candidate) =>
-    candidate.n === activation.attempt && !candidate.historical);
-  if (fix?.state !== "passed") return null;
-  return {
-    terminalRecheck: true, stageId: stage.id, attempt: attempt.n,
-    fixStageId: activation.stageId, fixAttempt: fix.n,
-    reviewedHead: attempt.reviewHeadSha ?? pipeline.lastPassedCommit,
-    currentHead: pipeline.lastPassedCommit, verdict: attempt.verdict.status,
-    findings: attempt.verdict.findings?.length ?? 0, at: attempt.completedAt,
-  };
-}
-
 async function reconcileTerminalReviewPending(pipeline: Pipeline): Promise<boolean> {
-  if (pipeline.reviewPending || (pipeline.state !== "needs_decision" && pipeline.pausedState !== "needs_decision")) return false;
+  if (pipeline.reviewPending) {
+    if (!pipeline.stateDetail?.includes("resolve the retained review or close the lane")) return false;
+    const pending = terminalReviewPark(pipeline);
+    if (!pending) return false;
+    pipeline.stateDetail = reviewPendingDetail(pending);
+    const attempt = currentAttempt(pipeline, pending.stageId);
+    await writeParkedTaskNote(pipeline, pipeline.stateDetail, attempt, { kind: "review-budget" }, taskNoteAuthority.get(pipeline));
+    return true;
+  }
+  if (pipeline.state !== "needs_decision" && pipeline.pausedState !== "needs_decision") return false;
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
   const pending = stage && attempt ? terminalReviewPendingFromAttempt(pipeline, stage, attempt) : null;
@@ -5539,6 +5502,35 @@ async function reconcileTerminalReviewPending(pipeline: Pipeline): Promise<boole
 /** An old default-advance stop after a passed fix still owes its successor.
     A failed terminal re-check retains its exhausted-budget decision. */
 async function reconcileDefaultAdvanceBudgetPark(pipeline: Pipeline, ports: PipelinePorts): Promise<boolean> {
+  /* Older controllers persisted a pending reviewer cursor after the spent
+     terminal fix. Upgrade that unstarted re-check directly to the completed
+     handoff, retaining the original review and its findings as lane history. */
+  const cursor = pipeline.cursor;
+  if (pipeline.state === "running" && cursor?.state === "pending" && cursor.activatedBy?.budgetRecheck) {
+    const activation = cursor.activatedBy;
+    const fixStage = pipeline.stages.find(stage => stage.id === activation.stageId);
+    const fix = fixStage && runFor(pipeline, fixStage.id)?.attempts.find(attempt => attempt.n === activation.attempt && !attempt.historical);
+    const handoff = fixStage && fix ? terminalAdvanceHandoff(pipeline, fixStage.id, fix) : null;
+    const reviewStage = handoff?.source ?? pipeline.stages.find(stage => stage.id === cursor.stageId);
+    const reviewRun = reviewStage && runFor(pipeline, reviewStage.id);
+    const spentReview = handoff?.attempt ?? reviewRun?.attempts.find(attempt => !attempt.historical && attempt.budgetSpent);
+    const routableReview = !!spentReview?.verdict && !spentReview.verdict.blocked
+      && verdictRoutesAsFail({ verdict: spentReview.verdict, output: spentReview.output ?? "" });
+    const reviewerStarted = reviewRun?.attempts.some(attempt => !attempt.historical
+      && attempt.activatedBy?.budgetRecheck === true
+      && attempt.activatedBy.stageId === activation.stageId
+      && attempt.activatedBy.attempt === activation.attempt);
+    if (reviewStage?.next === null && reviewStage.onFail
+      && failEdgeExhaustion(reviewStage.onFail) === "advance"
+      && activation.edge === "pass" && fix?.state === "passed"
+      && fix.n === activation.attempt && handoff?.source.id === reviewStage.id
+      && spentReview?.budgetSpent === true && routableReview
+      && !reviewerStarted && cursor.stageId === reviewStage.id && !pipelineSurvivorRefusal(pipeline)) {
+      await advancePipeline(pipeline, fixStage!, ports, fix);
+      await clearEngineTaskNote(pipeline);
+      return true;
+    }
+  }
   if (pipeline.state !== "needs_decision" && pipeline.state !== "needs_review") return false;
   const pending = pipeline.reviewPending;
   if (!pending || pending.terminalRecheck) return false;
@@ -5565,22 +5557,20 @@ function currentTerminalReviewPending(pipeline: Pipeline, pending = pipeline.rev
     && currentAttempt(pipeline, pending.stageId)?.n === pending.attempt;
 }
 
-/** A settled terminal re-check spent its round. Only a revision-checked
-    continuation grant can send its findings through another fix and review.
-    A transport failure without a verdict, or an explicitly blocked reviewer,
-    still retries the same activation without spending a completed review. */
+/** A settled legacy re-check can be accepted as-is. Transport failures and
+    explicitly blocked reviewers may retry the original activation. */
 function terminalBudgetDecisionRefusal(
   attempt: PipelineStageAttempt | null, allowBlockedRetry = false,
 ): PipelinePatchResult | null {
   if (terminalReviewBudgetSpent(attempt, allowBlockedRetry)) {
-    return { error: "Review budget is fixed; resolve the retained terminal review or close the lane", status: 409 };
+    return { error: "Review budget is fixed. Use accept-head to deliver the retained head or close the lane.", status: 409 };
   }
   return null;
 }
 
 function reviewPendingDetail(pending: NonNullable<Pipeline["reviewPending"]>): string {
   const short = (sha: string | null) => shortId(sha ?? "unknown");
-  if (pending.terminalRecheck) return `budget spent: ${pending.findings} findings left (${pending.stageId}), head ${short(pending.currentHead)} failed terminal re-check. review budget is fixed; resolve the retained review or close the lane`;
+  if (pending.terminalRecheck) return `budget spent: ${pending.findings} findings left (${pending.stageId}), head ${short(pending.currentHead)} failed terminal re-check. Use accept-head to deliver the retained head.`;
   return `review budget spent (onExhausted: stop-after-fix): last review failed (${pending.verdict}, ${pending.findings} finding${pending.findings === 1 ? "" : "s"}), head ${short(pending.currentHead)} unreviewed; reviewed ${short(pending.reviewedHead)}. review budget is fixed; accept the head or close the lane`;
 }
 
@@ -6219,7 +6209,7 @@ async function routeFailedAttempt(
   const used = failEdgeRoundsUsed(pipeline, stage);
   /* Under the default `advance` (#1868) `maxRounds` is also how many reviews
      the source gets: the fail of its last one is the handoff below, so the
-     budget runs N reviews and N fixes, followed by one terminal re-check.
+     budget runs N reviews and N fixes.
      `stop-after-fix` counts and
      hands off the same way and differs only after that fix (#2187). `park`
      keeps today's count, which reviews once more and then stops. */
@@ -7631,7 +7621,7 @@ async function settleStageVerdict(
        A spent budget (#1868) hands the findings to the target once more under
        the edge's default `onExhausted: "advance"` and under `stop-after-fix`,
        and parks under `park`. After that last fix `advance` follows the
-       source's pass edge, re-checking a terminal gate once; `stop-after-fix`
+       source's pass edge and completes at a terminal gate; `stop-after-fix`
        waits in needs_review when the fix wrote a new head (#2187). */
     if (parsed.verdict.blocked === true) {
       await park(pipeline, parsed.verdict.blockedReason!, attempt);
@@ -7685,7 +7675,7 @@ async function fixerSelfFailCanGoToReview(
   ports: PipelinePorts,
 ): Promise<boolean | null> {
   if (parsed.verdict.status !== "fail" || parsed.verdict.blocked === true
-    || !fixerHasNextReviewer(pipeline, stage, attempt)) return false;
+    || !fixerHasNextReviewer(pipeline, stage, attempt) || terminalAdvanceHandoff(pipeline, stage.id, attempt)) return false;
   const head = ports.deferStageGit ? ports.reviewIngressHead?.(pipeline) : await currentPipelineBranchHead(pipeline, ports.exec);
   if (!head) return null;
   return head.ok && head.sha !== pipeline.lastPassedCommit;
@@ -17865,12 +17855,9 @@ function continueReview(
 }
 
 /**
- * Accept the head a `stop-after-fix` lane stopped on (#2187 §3.4): the
- * creator or the operator takes the last fix without another review, and the
- * lane goes on along the review stage's pass edge exactly as `advance` would
- * have, completing when that edge is null. Admitted only in needs_review, with
- * continue-review's actor rule; the acceptance is recorded, and a replay of
- * the same clientRequestId answers with it. No host or Git work here.
+ * Accept the retained head of a stop-after-fix or legacy terminal re-check
+ * park. Follow the review's pass edge and record the guarded acceptance for
+ * replay. No host or Git work here.
  */
 async function acceptHead(
   pipeline: Pipeline, req: PatchPipelineRequest, actor: PauseResumeActor | null, ports: PipelinePorts,
@@ -17892,9 +17879,9 @@ async function acceptHead(
     }
     return { pipeline, reviewAcceptance: prior, replayed: true };
   }
-  const pending = pipeline.reviewPending;
-  if (pipeline.state !== "needs_review" || !pending) {
-    return { error: `accept-head requires a pipeline in needs_review; this one is ${pipeline.state}`, status: 409 };
+  const pending = pipeline.state === "needs_review" ? pipeline.reviewPending : terminalReviewPark(pipeline);
+  if (!pending) {
+    return { error: `accept-head requires a stop after the final fix or a failed legacy terminal re-check; this one is ${pipeline.state}`, status: 409 };
   }
   if (!matchesShortId(pipelineRevision(pipeline), req.expectedRevision!)) {
     return { error: "the pipeline changed since it was read; read it again before accepting its head", status: 409, code: "STAGE_CHANGED", field: "expectedRevision" };
@@ -17921,8 +17908,9 @@ async function acceptHead(
     at: ports.now(),
   };
   pipeline.reviewAcceptances = [...(pipeline.reviewAcceptances ?? []), acceptance];
-  delete pipeline.reviewPending;
+  pipeline.reviewPending = pending;
   await advancePipeline(pipeline, fixStage, ports, fix, true);
+  delete pipeline.reviewPending;
   recordHandLaunch(pipeline, actor, acceptance.at);
   return { pipeline, reviewAcceptance: acceptance, replayed: false };
 }
