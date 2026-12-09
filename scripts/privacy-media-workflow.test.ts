@@ -336,11 +336,23 @@ for (const [index, job] of jobs.entries()) {
       writeFileSync(join(candidate, "README.md"), "fixture\n");
       git("add", "."); git("commit", "-m", "baseline");
       const base = git("rev-parse", "HEAD");
+      const ownerRepair = [
+        ".github/workflows/privacy-publication.yml", ".github/workflows/privacy-tracker-audit.yml",
+        ".githooks/pre-push", "AGENTS.md", "scripts/privacy-publication-gate.ts", "scripts/privacy-publication-gate.test.ts",
+        "scripts/privacy-publication-owner.ts", "scripts/privacy-media-workflow.test.ts", "scripts/gate-slot.sh",
+        "scripts/local-gate.ts", "scripts/local-gate.hooks.test.ts", "scripts/gate-runner/client.ts",
+        "scripts/gate-runner/env-classes.ts", "scripts/gate-runner/remotePrivacy.test.ts", "src/lib/git/agentPublicationIdentity.ts",
+        "src/lib/git/forgeCommitAccount.ts", "src/lib/git/repositoryCommitIdentity.ts", "src/lib/pipelines/git.ts",
+      ];
       const cases: [string[], number][] = [
         [[".github/workflows/privacy-publication.yml"], 0],
         [[".github/workflows/privacy-tracker-audit.yml", ".github/workflows/dependabot-lockfile.yml", "scripts/privacy-fixture.test.ts"], 0],
         [["scripts/privacy-publication-gate.ts", "src/lib/privacy/mailbox.ts"], 0],
         [["scripts/generate-privacy-known-value-fingerprints.ts"], 0],
+        [ownerRepair, 0],
+        [[...ownerRepair, "src/lib/git/unrelated.ts"], 1],
+        [[...ownerRepair, "scripts/gate-runner/unrelated.ts"], 1],
+        [["AGENTS.md", "src/lib/git/repositoryCommitIdentity.ts", "src/product.ts"], 0],
         [["src/product.ts"], 0],
         [[".github/workflows/privacy-publication.yml", "src/product.ts"], 1],
         [[".github/workflows/privacy-tracker-audit.yml", "README.md"], 1],

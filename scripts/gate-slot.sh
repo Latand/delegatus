@@ -179,7 +179,7 @@ if [[ ${LLV_GATE_RUNNER:-} != off && ${NODE_ENV:-} != test && -f $runner_client 
   runner_decision=$(mktemp "${TMPDIR:-/tmp}/gate-runner-decision.XXXXXXXX")
   # The client runs as a job so a TERM or INT sent to this shell reaches it:
   # it stops the remote run and confirms the stop before it exits.
-  LLV_GATE_RUNNER_DECISION=$runner_decision "$gate_bun" "$runner_client" "$@" <&0 &
+  LLV_GATE_RUNNER_DECISION=$runner_decision BUN_OPTIONS="${BUN_OPTIONS:+$BUN_OPTIONS }--no-env-file" "$gate_bun" "$runner_client" "$@" <&0 &
   runner_pid=$!
   trap 'kill -TERM "$runner_pid" 2>/dev/null || true' TERM
   trap 'kill -INT "$runner_pid" 2>/dev/null || true' INT

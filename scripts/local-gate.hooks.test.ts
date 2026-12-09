@@ -135,6 +135,33 @@ test("pre-push hook on a branch behind main that changed nothing runs privacy on
   expect(execFileSync("git", ["--git-dir", remote, "rev-parse", "refs/heads/lane"], { encoding: "utf8", env: f.env }).trim()).toBe(f.git("rev-parse", "HEAD").toString().trim());
 });
 
+test("the pre-push hook takes owner evidence from the launcher and ignores checkout dotenv", () => {
+  const f = hookFixture();
+  const name = "Fixture Hook Owner";
+  const address = ["4242+fixture-hook", "users.noreply.github.com"].join("@");
+  execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership"], {
+    cwd: f.dir, env: f.env, stdio: "pipe",
+  });
+  const shim = path.join(f.dir, "shims", "bun");
+  writeFileSync(shim, readFileSync(shim, "utf8").replace("#!/bin/bash\n",
+    '#!/bin/bash\nif [[ "$1" == scripts/privacy-publication-gate.ts ]]; then shift; exec "$HOOK_BUN" "$HOOK_PRIVACY" "$@"; fi\n'));
+  const binding = JSON.stringify({ policy: "repository", env: {
+    GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: address, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: address,
+  } });
+  writeFileSync(path.join(f.dir, ".env"), `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'\n`);
+  const run = (owner?: string) => spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, encoding: "utf8", env: {
+    ...f.env, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner,
+    LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
+    HOOK_PRIVACY: path.join(root, "scripts/privacy-publication-gate.ts"),
+  } });
+  const candidate = run();
+  expect(candidate.status).toBe(1);
+  expect(candidate.stdout + candidate.stderr).toContain("author identity contains known_value");
+  const launcher = run(binding);
+  expect(launcher.status, launcher.stdout + launcher.stderr).toBe(0);
+  expect(launcher.stdout + launcher.stderr).toContain("PRIVACY GATE: PASS");
+}, 60_000);
+
 test("canonical publication transport rejects a changed remote ref before consuming its receipt", () => {
   const f = hookFixture();
   const env = { ...f.env, LLV_GATE_CANONICAL_TOOLS: "1", LLV_GATE_PUBLICATION_RECEIPT: path.join(f.dir, "receipt.json"),

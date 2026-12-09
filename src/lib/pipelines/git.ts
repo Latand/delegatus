@@ -2936,7 +2936,8 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
         }
       }
       const checkStarted = performance.now();
-      const checked = await exec(gateRuntime, [canonicalTools ? canonicalGate : "scripts/local-gate.ts", "pre-push", "--publication-prepare"], pipeline.worktreeDir, pushEnv, { timeoutMs: budget.ms });
+      const checked = await exec(gateRuntime, [canonicalTools ? canonicalGate : "scripts/local-gate.ts", "pre-push", "--publication-prepare"], pipeline.worktreeDir,
+        { ...pushEnv, BUN_OPTIONS: [process.env.BUN_OPTIONS, "--no-env-file"].filter(Boolean).join(" ") }, { timeoutMs: budget.ms });
       if (checked.code !== 0) return { ...failure("checking the publication before transport", checked), phaseTimings: { ...phaseTimings, preparationMs: Math.max(0, Math.round(performance.now() - checkStarted)) } };
       const elapsed = performance.now() - checkStarted;
       const preparationElapsed = Math.max(0, Math.round(elapsed));

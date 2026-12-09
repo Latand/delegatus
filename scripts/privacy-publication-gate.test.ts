@@ -392,9 +392,10 @@ function installTool(directory: string, name: string, body = "exit 0"): Record<s
   return { PATH: `${directory}:${process.env.PATH ?? ""}` };
 }
 
-async function runGateArguments(arguments_: string[], environment: Record<string, string> = {}, cwd = join(import.meta.dir, "..")) {
+async function runGateArguments(arguments_: string[], environment: Record<string, string | undefined> = {}, cwd = join(import.meta.dir, ".."),
+  runtimeOptions: string[] = ["--no-env-file"]) {
   return runPrivacyTestProcess({
-    cmd: [process.execPath, gate, ...arguments_],
+    cmd: [process.execPath, ...runtimeOptions, gate, ...arguments_],
     cwd,
     env: { ...process.env, ...environment, NO_COLOR: "1" },
     stderr: "pipe",
@@ -4966,6 +4967,10 @@ describe("mergeBoundaryReview", () => {
     const personalAddress = ["fixture-private", "example.invalid"].join("@");
     const roleAddress = ["noreply", "example.invalid"].join("@");
     const quietIdentity = { name: "Fixture Automation", email: roleAddress };
+    const binding = JSON.stringify({ policy: "repository", env: {
+      GIT_AUTHOR_NAME: canonicalIdentity.name, GIT_AUTHOR_EMAIL: canonicalIdentity.email,
+      GIT_COMMITTER_NAME: canonicalIdentity.name, GIT_COMMITTER_EMAIL: canonicalIdentity.email,
+    } });
 
     async function ownerFixture() {
       const repo = await gitRepo();
@@ -5027,13 +5032,40 @@ describe("mergeBoundaryReview", () => {
       const result = await runGateArguments(check, {
         ...environment,
         LLV_GATE_STATE_DIR: "",
-        LLV_REPOSITORY_PUBLICATION_IDENTITY: JSON.stringify({ policy: "repository", env: {
-          GIT_AUTHOR_NAME: canonicalIdentity.name, GIT_AUTHOR_EMAIL: canonicalIdentity.email,
-          GIT_COMMITTER_NAME: canonicalIdentity.name, GIT_COMMITTER_EMAIL: canonicalIdentity.email,
-        } }),
+        LLV_REPOSITORY_PUBLICATION_IDENTITY: binding,
       }, repo);
       expect(result.exitCode).toBe(0);
       expect(result.stdout.toString()).toBe("PRIVACY GATE: PASS\n");
+    });
+
+    test("checkout dotenv alone cannot bind an owner", async () => {
+      const { repo, environment } = await ownerFixture();
+      await commitWithIdentities(repo, "Fixture subject", canonicalIdentity, canonicalIdentity);
+      writeFileSync(join(repo, ".env"), [
+        `LLV_GATE_STATE_DIR=${environment.LLV_GATE_STATE_DIR}`,
+        `LLV_REPOSITORY_PUBLICATION_IDENTITY='${binding}'`,
+      ].join("\n"));
+      for (const runtime of [[], ["--no-env-file"], ["--env-file=.env", "--no-env-file"]]) {
+        const result = await runGateArguments(check, {
+          ...environment, BUN_OPTIONS: "", LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: undefined,
+        }, repo, runtime);
+        expect(result.exitCode).toBe(1);
+        expect(result.stdout.toString()).toContain("author identity contains known_value");
+      }
+    });
+
+    test("checkout dotenv cannot override the publisher's Git display name", async () => {
+      const { repo, environment } = await ownerFixture();
+      await runGit(repo, ["config", "--unset", "user.name"]);
+      await commitWithIdentities(repo, "Fixture subject", canonicalIdentity, canonicalIdentity);
+      const candidate = join(repo, "candidate-git-config");
+      writeFileSync(candidate, `[user]\nname = ${canonicalIdentity.name}\n`);
+      // This file is untracked like a local dotenv. Its selected Git name
+      // would match the commit if Bun supplied the config path.
+      writeFileSync(join(repo, ".env"), `GIT_CONFIG_GLOBAL=${candidate}\n`);
+      const result = await runGateArguments(check, { ...environment, GIT_CONFIG_GLOBAL: undefined }, repo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toContain("author identity contains known_value");
     });
 
     test("an origin alone does not establish the owner", async () => {
@@ -5057,7 +5089,7 @@ describe("mergeBoundaryReview", () => {
     for (const [label, extraValue, blocks] of [
       ["passes when the fallback name also appears as the mailbox login", undefined, false],
       ["reports an independently protected mailbox with the fallback name", canonicalIdentity.email, true],
-      ["passes when only the synthetic attribution joins the name to the account number", `${owner} 4242`, false],
+      ["reports a fingerprint spanning the owner name and the account number", `${owner} 4242`, true],
     ] as const) {
       test(label, async () => {
         const { repo, environment } = await ownerFixture();
@@ -5077,27 +5109,33 @@ describe("mergeBoundaryReview", () => {
       });
     }
 
-    for (const label of ["commit body", "co-author trailer", "sign-off trailer", "file content"] as const) {
+    for (const label of ["commit body", "co-author trailer", "sign-off trailer", "file content", "added lines"] as const) {
       test(`still reports the owner name in ${label}`, async () => {
         const { repo, environment } = await ownerFixture();
         const name = canonicalIdentity.name;
         const body = {
           "commit body": name,
-          "co-author trailer": `Co-Authored-By: ${name} <${roleAddress}>`,
-          "sign-off trailer": `Signed-Off-By: ${name} <${roleAddress}>`,
+          "co-author trailer": `Co-Authored-By: ${name} <${canonicalIdentity.email}>`,
+          "sign-off trailer": `Signed-Off-By: ${name} <${canonicalIdentity.email}>`,
           "file content": "Fixture body",
+          "added lines": "Fixture body",
         }[label];
-        if (label === "file content") {
+        if (label === "file content" || label === "added lines") {
           writeFileSync(join(repo, "publication.txt"), name);
           await runGit(repo, ["add", "publication.txt"]);
         }
         await commitWithIdentities(repo, `Fixture subject\n\n${body}`, canonicalIdentity, canonicalIdentity);
         const result = await runGateArguments(
-          label === "file content" ? [...check, "--added-lines"] : check, environment, repo,
+          label === "added lines" ? [...check, "--added-lines"] : check, environment, repo,
         );
         expect(result.exitCode).toBe(1);
         expect(result.stdout.toString()).toContain("known_value: 1\n");
-        expect(result.stdout.toString()).toContain(label === "file content" ? "commit_content:" : "commit_message:");
+        if (label === "added lines") expect(result.stdout.toString()).toContain("commit_content:");
+        else if (label === "file content") {
+          const digest = createHash("sha256").update("publication.txt").digest("hex");
+          expect(result.stdout.toString()).toContain(`file-sha256:${digest}:1 known_value`);
+        }
+        else expect(result.stdout.toString()).toContain("commit_message:");
         expect(result.stdout.toString()).not.toContain("merge_boundary:");
       });
     }

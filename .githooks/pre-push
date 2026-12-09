@@ -60,4 +60,4 @@ if [ "${LLV_GATE_CANONICAL_TOOLS:-0}" = "1" ]; then
     *) echo "pre-push: invalid canonical Bun selection" >&2; exit 1 ;;
   esac
 fi
-exec "$gate_bun" "$gate_entry" pre-push
+BUN_OPTIONS="${BUN_OPTIONS:+$BUN_OPTIONS }--no-env-file" exec "$gate_bun" "$gate_entry" pre-push

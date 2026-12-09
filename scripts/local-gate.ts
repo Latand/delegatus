@@ -17,6 +17,7 @@ import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicati
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
+import { ownerEnvironmentIsInherited, publicationOwnerEnvironment } from "./privacy-publication-owner";
 import { ciPublicationPlan, gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
@@ -880,6 +881,18 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 }
 
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
+  const noDotenv = process.execArgv.includes("--no-env-file");
+  if (mode === "pre-push" && !ownerEnvironmentIsInherited()) {
+    // A manually started gate can have loaded candidate dotenv already.
+    for (const key of Object.keys(publicationOwnerEnvironment())) delete process.env[key];
+  }
+  if (noDotenv && process.env.BUN_OPTIONS !== undefined) {
+    // The launcher adds the option for the hook and privacy scanner. Keep
+    // independent check inputs and their receipts on the caller's options.
+    const callerOptions = process.env.BUN_OPTIONS.replace(/(?:^| )--no-env-file$/, "");
+    if (callerOptions) process.env.BUN_OPTIONS = callerOptions;
+    else delete process.env.BUN_OPTIONS;
+  }
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
@@ -988,8 +1001,14 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       env.LLV_OWNED_RUN_TIMEOUT_MS = String(Number.isFinite(inherited) && inherited > 0 ? Math.min(inherited, allowance) : allowance);
       env.LLV_GATE_PUSH_DEADLINE = String(deadline.at);
     }
+    // Keep the native admission command shape and carry the runtime option
+    // through the environment for the owned hook re-entry.
+    if (noDotenv) {
+      env.BUN_OPTIONS = [env.BUN_OPTIONS, "--no-env-file"].filter(Boolean).join(" ");
+    }
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "owned-runner.ts"),
-      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, ...process.execArgv, entry, ...process.argv.slice(2)],
+      ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath,
+      ...process.execArgv.filter(arg => arg !== "--no-env-file"), entry, ...process.argv.slice(2)],
       { cwd: root, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     const code = await child.exited;
     if (code !== 0) throw new AdmittedGateFailed(code);
@@ -1009,6 +1028,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     const isolated = isolatedEnvironment(sandbox, mode === "pre-push" ? checkEnvironment(workerEnv) : process.env);
     const privacyEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      BUN_OPTIONS: "--no-env-file",
       LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(root, "scripts/privacy-known-value-fingerprints.json"),
     };
     const prepare = async (step: Step, until: number, cancel?: AbortSignal, waitEnv = process.env) => {

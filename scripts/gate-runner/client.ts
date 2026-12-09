@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
+import { ownerEnvironmentIsInherited, publicationOwner, publicationOwnerEnvironment, type PublicationOwner } from "../privacy-publication-owner";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
 
@@ -362,12 +363,13 @@ function writePrivacyCache(env: Env, cache: Record<string, { ok: boolean; at: nu
   } catch { /* uncached */ }
 }
 
-function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
+function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env, owner?: PublicationOwner): string {
   const knownValues = env.LLV_PRIVACY_KNOWN_VALUES_FILE;
   let digest = "none";
   try { if (knownValues) digest = createHash("sha256").update(fs.readFileSync(knownValues)).digest("hex"); } catch { digest = "unreadable"; }
   const inline = createHash("sha256").update(`${env.LLV_PRIVACY_KNOWN_VALUES ?? ""}\0${env.LLV_PRIVACY_KNOWN_VALUES_FORMAT ?? ""}`).digest("hex");
-  return privacyKey([tree.kind, shipment.commit, shipment.head ?? "", shipment.base ?? shipment.parent ?? "", shipment.prerequisite, digest, inline]);
+  return privacyKey([tree.kind, shipment.commit, shipment.head ?? "", shipment.base ?? shipment.parent ?? "",
+    shipment.prerequisite, digest, inline, owner?.name ?? "", owner?.address ?? ""]);
 }
 
 /** The tree's own privacy gate, here, before anything leaves this machine.
@@ -377,10 +379,11 @@ function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
  * captured tree's own, and in a git work tree the scan's `HEAD` is the head
  * the bundle carries. Every blob the bundle carries outside that scan (an
  * earlier version a later commit replaced or deleted) and every path name it
- * carries are scanned as well. The cache key names only object ids, so an
- * edit made after capture can neither change the subject nor seed an entry. */
+ * carries are scanned as well. The cache key binds the captured objects and
+ * the local privacy inputs, including the resolved owner pair. */
 export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; line: string; unfinished?: true }> {
-  let key = shipmentPrivacyKey(tree, shipment, env);
+  let owner = tree.kind === "git" ? publicationOwner(tree.root, env) : undefined;
+  let key = shipmentPrivacyKey(tree, shipment, env, owner);
   const hit = readPrivacyCache(env)[key];
   if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
   const budget = scanBudgetMs(env);
@@ -391,9 +394,12 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
   }
   let verdict: ScanVerdict;
   try {
-    // Catalog files may have refreshed while waiting for machine admission.
-    if (slot) key = shipmentPrivacyKey(tree, shipment, env);
-    verdict = scanShipment(tree, shipment, env, Date.now() + budget, budget, slot?.fd);
+    // The catalog or owner configuration may have changed during admission.
+    if (slot) {
+      owner = tree.kind === "git" ? publicationOwner(tree.root, env) : undefined;
+      key = shipmentPrivacyKey(tree, shipment, env, owner);
+    }
+    verdict = scanShipment(tree, shipment, { ...env, ...publicationOwnerEnvironment(owner) }, Date.now() + budget, budget, slot?.fd);
   } finally { slot?.release(); }
   // A configuration error, an unreadable capture or a scan that ran out of
   // time says nothing about the tree.
@@ -452,10 +458,10 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
     const gate = (args: string[]): ScanVerdict => {
       const left = until - Date.now();
       if (left <= 0) return unfinished();
-      const result = spawnSync(process.execPath, [path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], {
+      const result = spawnSync(process.execPath, ["--no-env-file", path.join(scan, "scripts", "privacy-publication-gate.ts"), ...args], {
         cwd: scan, encoding: "utf8", timeout: left, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe", ...(slotFd === undefined ? [] : [slotFd])],
-        env: asProcessEnv({ ...gitEnvironment(env), ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
+        env: asProcessEnv({ ...gitEnvironment(env), BUN_OPTIONS: undefined, ...(slotFd === undefined ? {} : { LLV_GATE_LOCK_DIR: scratch }),
           LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: path.join(scan, "scripts", "privacy-known-value-fingerprints.json"), LLV_GATE_RUNNER: "off" }),
       });
       if (result.status === 0) return { ok: true };
@@ -788,7 +794,7 @@ function sshSync(env: Env, alias: string, command: string, timeout: number, inpu
 }
 
 async function main(argv: string[]): Promise<number> {
-  const env = process.env;
+  const env = ownerEnvironmentIsInherited() ? process.env : { ...process.env, ...publicationOwnerEnvironment() };
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
   let shapeName = "-", kind = "-";

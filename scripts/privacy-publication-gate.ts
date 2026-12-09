@@ -15,7 +15,7 @@ import { canonicalSensitiveText, decodeSensitiveText } from "../src/lib/privacy/
 import { mailboxPattern } from "../src/lib/privacy/mailbox";
 import { privacyGeneratorRuntime } from "./privacy-generator-runtime";
 import { staticSensitiveClasses } from "../src/lib/privacy/staticDetectors";
-import { isOwnerNoreplyAddress, ownerNoreplyAddress, readCachedForgeCommitAccount, validRepositoryAuthorName } from "../src/lib/git/forgeCommitAccount";
+import { ownerEnvironmentIsInherited, publicationOwner } from "./privacy-publication-owner";
 
 export { canonicalSensitiveText };
 
@@ -1569,7 +1569,17 @@ export function matchesFingerprintWindows(text: string, length: number, hashes: 
 const negativeFingerprintCache = fingerprintNegativeCache(import.meta.path, matchesFingerprintWindows.toString());
 const fingerprintPlans = new Map<boolean, { raw: string[]; hashed: Map<number, Set<string>>; policy: string }>();
 
-function matchesKnownFingerprint(text: string, exactOnly = false): boolean {
+type ExemptOccurrence = (start: number, end: number) => boolean;
+
+function hasKnownSubstring(text: string, value: string, exempt?: ExemptOccurrence): boolean {
+  if (!exempt) return text.includes(value);
+  for (let start = text.indexOf(value); start >= 0; start = text.indexOf(value, start + 1)) {
+    if (!exempt(start, start + value.length)) return true;
+  }
+  return false;
+}
+
+function matchesKnownFingerprint(text: string, exactOnly = false, exempt?: ExemptOccurrence): boolean {
   let plan = fingerprintPlans.get(exactOnly);
   if (!plan) {
     const fingerprintsByLength = new Map<number, Set<string>>();
@@ -1602,8 +1612,19 @@ function matchesKnownFingerprint(text: string, exactOnly = false): boolean {
     plan = { raw: rawValues, hashed: fingerprintsByLength, policy };
     fingerprintPlans.set(exactOnly, plan);
   }
-  if (plan.raw.some((raw) => text.includes(raw))) return true;
+  if (plan.raw.some((raw) => hasKnownSubstring(text, raw, exempt))) return true;
   if (plan.hashed.size === 0) return false;
+  // Recorded owner attributions are short. Scan their unexempted windows
+  // directly, without sharing negatives with scans that exempt other spans.
+  if (exempt) {
+    for (const [length, hashes] of plan.hashed) {
+      for (let start = 0; start + length <= text.length; start += 1) {
+        const end = start + length;
+        if (!exempt(start, end) && hashes.has(fingerprintWindowDigest(text.slice(start, end)))) return true;
+      }
+    }
+    return false;
+  }
   const cacheKey = negativeFingerprintCache?.key(text, plan.policy);
   if (cacheKey && negativeFingerprintCache?.has(cacheKey)) return false;
   for (const [length, hashes] of plan.hashed) {
@@ -1976,12 +1997,14 @@ function matchesStandaloneIdentity(sourceViews: string): boolean {
   return false;
 }
 
-function matchesContextualIdentity(text: string, sourceViews: string): boolean {
+function matchesContextualIdentity(text: string, sourceViews: string, exempt?: ExemptOccurrence): boolean {
   if (matchesStandaloneIdentity(sourceViews)) return true;
   for (const pattern of contextualIdentityPatterns) {
     for (const match of text.matchAll(pattern)) {
       const value = compactSensitiveText(match[1]);
-      if (value.length === 10 && createHash("sha256").update(value).digest("hex") === contextualIdentityDigest) return true;
+      const end = match.index + match[0].length;
+      if (value.length === 10 && !exempt?.(end - match[1].length, end)
+        && createHash("sha256").update(value).digest("hex") === contextualIdentityDigest) return true;
     }
   }
   return false;
@@ -2997,70 +3020,57 @@ function branchIdentities(repository: string, base: string): CommitIdentity[] | 
 /* Read recorded identity fields in an attribution trailer. Field boundaries
    stay whitespace: synthetic angle brackets would hide a Markdown-obfuscated
    address as an HTML tag in the rendered-text inspection. */
+const attributionPrefix = `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: `;
+
 function composedAttributionMessage(identity: CommitIdentity): string {
-  return `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: ${identity.name} ${identity.address}\n`;
+  return `${attributionPrefix}${identity.name} ${identity.address}\n`;
 }
 
-function ownerNameAccountsForKnownValue(identity: CommitIdentity): boolean {
-  const { name, address } = identity;
-  if (!sensitiveClasses(name).has("known_value")) return false;
-  // Inspect the mailbox on its own. The synthetic attribution can join the
-  // approved name to the account number into a value absent from both fields.
-  if (!sensitiveClasses(address).has("known_value")) return true;
-  // The launcher falls back to the login for the display name. A distinct
-  // protected value in the bound mailbox remains a finding.
-  const [accountId, login, host] = address.split(/[+@]/);
-  if (login !== name || [accountId, host].some(part => sensitiveClasses(part).has("known_value"))) return false;
-  const mailbox = normalizedSensitiveText(maskApprovedPublicValues(address));
-  const label = normalizedSensitiveText(maskApprovedPublicValues(name));
-  const mailboxPlain = mailbox.searchable.toLocaleLowerCase("en-US");
-  const labelPlain = label.searchable.toLocaleLowerCase("en-US");
-  for (const entry of knownValues.values) {
-    const mailboxText = entry.exactOnly ? mailbox.exactSearchable : mailboxPlain;
-    const labelText = entry.exactOnly ? label.exactSearchable : labelPlain;
-    if (mailboxText.includes(entry.primary) && !labelText.includes(entry.primary)) return false;
-  }
-  for (const { length, sha256, exactOnly } of knownValues.fingerprints) {
-    const hash = new Set([sha256]);
-    const mailboxText = exactOnly ? mailbox.exactSearchable : mailbox.compact;
-    const labelText = exactOnly ? label.exactSearchable : label.compact;
-    if (matchesFingerprintWindows(mailboxText, length, hash) && !matchesFingerprintWindows(labelText, length, hash)) return false;
-  }
-  return !matchesContextualIdentity(mailbox.searchable, mailbox.exactSearchable)
-    || matchesContextualIdentity(label.searchable, label.exactSearchable);
-}
+function knownValueOutsideOwnerName(identity: CommitIdentity, attribution: string): boolean {
+  const full = sensitiveTextViews(maskApprovedPublicValues(attribution));
+  const name = sensitiveTextViews(maskApprovedPublicValues(identity.name));
+  const suffix = ` ${identity.address}\n`;
+  const [accountId, login] = identity.address.split(/[+@]/);
+  const lower = (text: string) => text.toLocaleLowerCase("en-US");
+  const exact = (text: string) => lower(text.normalize("NFKC"));
 
-function publicationOwner(repository: string): Pick<CommitIdentity, "name" | "address"> | undefined {
-  // The publisher supplies its state directory. The account cache records its
-  // authenticated forge account and the lane launcher uses the same Git name.
-  const stateDirectory = process.env.LLV_GATE_STATE_DIR;
-  if (stateDirectory) {
-    if (!isAbsolute(stateDirectory)) return;
-    const account = readCachedForgeCommitAccount(stateDirectory);
-    if (!account) return;
-    const env = withoutUnsupportedApiCredentials(process.env);
-    for (const key of ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]) delete env[key];
-    const configured = Bun.spawnSync({
-      cmd: ["git", "-C", repository, "config", "--null", "--get", "user.name"],
-      env, stdout: "pipe", stderr: "pipe", timeout: 5_000,
+  function project(views: string[], nameViews: string[], transform: (text: string) => string, separator: string) {
+    const prefix = transform(attributionPrefix);
+    const ending = transform(suffix);
+    const labels = new Set(nameViews.map(transform));
+    const ranges: Array<[number, number]> = [];
+    let offset = 0;
+    const projected = views.map((view) => {
+      const text = transform(view);
+      const end = text.length - ending.length;
+      // A projection may change markup across field boundaries. Only exempt
+      // ranges whose boundaries and standalone name both survive intact.
+      if (text.startsWith(prefix) && text.endsWith(ending) && labels.has(text.slice(prefix.length, end))) {
+        ranges.push([offset + prefix.length, offset + end]);
+        if (login === identity.name) {
+          const start = offset + end + transform(` ${accountId}+`).length;
+          ranges.push([start, start + transform(login).length]);
+        }
+      }
+      offset += text.length + separator.length;
+      return text;
     });
-    if (configured.exitCode !== 0 && configured.exitCode !== 1) return;
-    const name = configured.stdout.toString().replace(/\0$/, "").trim();
-    return { name: validRepositoryAuthorName(name) ? name : account.login, address: ownerNoreplyAddress(account) };
+    return {
+      text: projected.join(separator),
+      exempt: (start: number, end: number) => ranges.some(([from, to]) => start >= from && end <= to),
+    };
   }
-  // Inside a stage the launcher passes its resolved pair in the launch
-  // environment. The checkout and its remote cannot supply owner evidence.
-  try {
-    const binding = JSON.parse(process.env.LLV_REPOSITORY_PUBLICATION_IDENTITY ?? "null");
-    const name = binding?.env?.GIT_AUTHOR_NAME;
-    const address = binding?.env?.GIT_AUTHOR_EMAIL;
-    if (binding?.policy === "repository" && binding.refusal === undefined
-      && typeof name === "string" && validRepositoryAuthorName(name)
-      && typeof address === "string" && isOwnerNoreplyAddress(address)
-      && name === binding.env.GIT_COMMITTER_NAME && address === binding.env.GIT_COMMITTER_EMAIL) {
-      return { name, address };
-    }
-  } catch { /* Missing or invalid owner evidence leaves normal inspection in place. */ }
+
+  const plain = project(full.views, name.views, lower, "\n");
+  const compact = project(full.views, name.views, compactSensitiveText, "\0");
+  const literal = project(full.sourceViews, name.sourceViews, exact, "\0");
+  if (knownValues.values.some(({ primary, exactOnly }) => {
+    const view = exactOnly ? literal : plain;
+    return hasKnownSubstring(view.text, primary, view.exempt);
+  }) || matchesKnownFingerprint(compact.text, false, compact.exempt)
+    || matchesKnownFingerprint(literal.text, true, literal.exempt)) return true;
+  const contextual = project(full.views, name.views, text => text, "\n");
+  return matchesContextualIdentity(contextual.text, literal.text, contextual.exempt);
 }
 
 /**
@@ -3098,13 +3108,17 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     notices.push("merge_boundary: range unreadable");
     return { findings, notices };
   }
-  const owner = identities.length ? publicationOwner(repository) : undefined;
+  // Without this runtime option the launcher environment and candidate
+  // dotenv have already been merged, so no owner exemption is available.
+  const owner = identities.length && ownerEnvironmentIsInherited()
+    ? publicationOwner(repository, process.env) : undefined;
+  let ownerHasOtherMatch: boolean | undefined;
   for (const identity of identities) {
     const attribution = composedAttributionMessage(identity);
     for (const finding of sensitiveClasses(attribution)) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
       if (finding === "known_value" && owner?.name === identity.name && owner.address === identity.address
-        && ownerNameAccountsForKnownValue(identity)) continue;
+        && !(ownerHasOtherMatch ??= knownValueOutsideOwnerName(identity, attribution))) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }

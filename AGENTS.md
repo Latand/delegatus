@@ -112,7 +112,7 @@ The same command accepts `eslint`, `touched tests`, `Linux backend` and
 `Linux tests` when the plan includes them. Quote names containing spaces.
 
 For a manual privacy check, run
-`bun scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
+`bun --no-env-file scripts/privacy-publication-gate.ts --require-known-values --check-commits --base origin/main`.
 The command defaults to the committed `scripts/privacy-known-value-fingerprints.json`
 beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
 an empty value disables the default and still requires another known-value source.
@@ -270,9 +270,11 @@ Local commit inspection allows a known-value match in the recorded author or
 committer name when the same identity matches the lane owner's configured
 display name and forge-issued no-reply mailbox. The gate uses the launcher's
 bound identity or the publisher's authenticated account cache and Git name.
+The hook and shipment client disable Bun's checkout dotenv loading before
+reading that evidence. Manual checks use `bun --no-env-file` for the same scope.
 When the login supplies the display name, the same label in the bound mailbox
 counts as that name match. The gate still reports independently protected
-values in the mailbox.
+values in the mailbox and matches that extend beyond the name.
 
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.

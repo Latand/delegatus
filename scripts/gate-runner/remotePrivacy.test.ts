@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { reviewExport } from "../review-export";
 import { privacy, ship, type Tree } from "./client";
-import { makeHarness, privateValue, type Harness } from "./harness.fixture";
+import { git, makeHarness, privateValue, type Harness } from "./harness.fixture";
+import { publicationOwnerEnvironment } from "../privacy-publication-owner";
 
 const linux = process.platform === "linux";
 /** Each scan runs the tree's own privacy gate several times; slow under load. */
@@ -13,6 +14,24 @@ const TIMEOUT = 240_000;
 const harnesses: Harness[] = [];
 afterEach(() => { for (const h of harnesses.splice(0)) h.cleanup(); });
 function harness(): Harness { const h = makeHarness(); harnesses.push(h); return h; }
+
+test.if(linux)("the same shipment is rescanned when the trusted owner changes", async () => {
+  const h = harness();
+  const name = `Fixture ${Bun.hash("shipment owner").toString(16)}`;
+  const address = ["4242+fixture-shipment", "users.noreply.github.com"].join("@");
+  git(h.fixture, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership");
+  const checkout: Tree = { kind: "git", root: h.fixture };
+  const scratch = path.join(h.root, "shipment");
+  fs.mkdirSync(scratch);
+  const captured = ship(checkout, scratch, h.base);
+  const env = h.env({ LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain" });
+  const scan = (ownerName: string) => privacy(checkout, captured, { ...env, ...publicationOwnerEnvironment({ name: ownerName, address }) });
+  expect(await scan(name)).toEqual({ ok: true });
+  expect(await scan("Fixture Replacement Owner")).toEqual({
+    ok: false, line: `merge_boundary: ${captured.head!.slice(0, 12)} author identity contains known_value (value withheld)`,
+  });
+  expect(await scan(name)).toEqual({ ok: true });
+}, TIMEOUT);
 
 // T27
 test.if(linux)("an edit after capture neither hides a private value from the scan nor seeds a cached pass, in a checkout and in an export", async () => {
@@ -125,7 +144,7 @@ test.if(linux)("the packaged runner scans without a slot helper and stops on a h
   };
   const clean = capture("clean");
   const known = path.join(h.root, "known-values.txt");
-  const value = ["packaged", "runner", "fixture"].join("-");
+  const value = `fixture-${Bun.hash("packaged runner").toString(16)}`;
   fs.writeFileSync(known, value + "\n");
   fs.writeFileSync(path.join(h.fixture, "sample.txt"), value + "\n");
   const privateShipment = capture("private-shipment");
