@@ -993,7 +993,7 @@ test.each([
           frozenPrompt.resolve();
           await releaseReadiness.promise;
         }
-        return "connected";
+        return "connected" as const;
       },
       startBoardReport: undefined,
       spawn: async (body, _autonomous, admission) => {
@@ -1158,13 +1158,15 @@ test.each([
     }
     expect(active.seatEpoch).toBe(sourceEpoch + (failedManual ? 2 : 1));
     expect(active.predecessorConversationId).toBe(incumbent);
+    const successor = active.conversationId;
+    if (!successor) throw new Error("replacement has no successor conversation");
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
     expect(String(launches[0]?.prompt)).not.toContain(original.command.operationId);
     if (scenario !== "reservation-threshold") {
       await tick();
       await tick();
       if (reactiveWithoutRequest || scenario === "manual-frozen-cancelled") expect(continuations).toEqual([]);
-      else expect(continuations).toEqual([{ conversationId: scenario === "manual-frozen-delivered" ? incumbent : active.conversationId,
+      else expect(continuations).toEqual([{ conversationId: scenario === "manual-frozen-delivered" ? incumbent : successor,
         text: expect.stringContaining(original.command.operationId) }]);
       expect(readSeatQuotaObligation(project)?.state ?? null).toBe(reactiveWithoutRequest ? null
         : scenario === "manual-frozen-cancelled" ? "cancelled" : "settled");
@@ -1189,7 +1191,7 @@ test.each([
     expect(registry.heldDeliveryById(original.id)?.state).toBe(unattributed ? "failed" : "delivered");
     expect(registry.heldDeliveryById(queued.id)).toMatchObject({ state: "failed", error: SEND_SEAT_REVOKED_REASON });
     expect(journal.operationResult(queued.command.operationId)?.receipt).toMatchObject({ status: "failed", reason: SEND_SEAT_REVOKED_REASON });
-    expect(seatChannelRecord(queued.command.operationId)).toMatchObject({ outcome: "redirected", toConversationId: active.conversationId });
+    expect(seatChannelRecord(queued.command.operationId)).toMatchObject({ outcome: "redirected", toConversationId: successor });
   } finally {
     journal.close();
     registry.close();
