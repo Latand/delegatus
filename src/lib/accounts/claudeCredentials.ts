@@ -19,7 +19,7 @@ export interface ClaudeCredentialPorts {
 }
 export interface ClaudeCredentialAsyncPorts {
   platform: string;
-  security(args: string[], timeoutMs?: number): Promise<AsyncCommandResult>;
+  security(args: string[], timeoutMs?: number, input?: string): Promise<AsyncCommandResult>;
 }
 
 const productionPorts: ClaudeCredentialPorts = {
@@ -35,8 +35,8 @@ const productionPorts: ClaudeCredentialPorts = {
   },
 };
 
-const productionAsyncSecurity = (args: string[], timeoutMs = 2_000): Promise<AsyncCommandResult> => new Promise(resolve => {
-  const child = spawn("/usr/bin/security", args, { stdio: ["ignore", "pipe", "ignore"] });
+const productionAsyncSecurity = (args: string[], timeoutMs = 2_000, input?: string): Promise<AsyncCommandResult> => new Promise(resolve => {
+  const child = spawn("/usr/bin/security", args, { stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] });
   let stdout = "";
   let settled = false;
   const finish = (result: AsyncCommandResult) => {
@@ -47,8 +47,12 @@ const productionAsyncSecurity = (args: string[], timeoutMs = 2_000): Promise<Asy
   };
   const timer = setTimeout(() => { child.kill("SIGKILL"); finish({ status: null, stdout: "" }); }, timeoutMs);
   timer.unref?.();
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", chunk => {
+  if (input !== undefined) {
+    child.stdin?.once("error", () => {});
+    child.stdin?.end(input);
+  }
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", chunk => {
     stdout += String(chunk);
     if (stdout.length > 1024 * 1024) { child.kill("SIGKILL"); finish({ status: null, stdout: "" }); }
   });
@@ -116,9 +120,8 @@ export function readClaudeCredentials(home: string, ports = productionPorts): Cl
 
 /** Async twin for event-loop paths that must inspect several account homes.
  * Keychain discovery stays bounded and can never stall Viewer request handling. */
-export async function readClaudeCredentialsAsync(home: string, ports: ClaudeCredentialAsyncPorts = {
-  platform: process.platform, security: productionAsyncSecurity,
-}): Promise<ClaudeCredentialRead> {
+const productionAsyncPorts: ClaudeCredentialAsyncPorts = { platform: process.platform, security: productionAsyncSecurity };
+export async function readClaudeCredentialsAsync(home: string, ports = productionAsyncPorts): Promise<ClaudeCredentialRead> {
   const fileState = claudeCredentialFileState(home);
   if (fileState === "unsafe" || fileState === "unknown") return { state: fileState };
   if (ports.platform === "darwin") {
@@ -165,15 +168,37 @@ export function replaceClaudeCredentials(
     || JSON.stringify(current.document) !== JSON.stringify(expected.document)) return false;
   const text = JSON.stringify(document);
   if (expected.source === "keychain") {
-    const command = `add-generic-password -U -a "${keychainAccount()}" -s "${claudeKeychainService(home)}" -X "${Buffer.from(text).toString("hex")}"\n`;
-    // security -i has a bounded input line. Fail closed instead of the CLI's
-    // large-payload argv fallback, which would expose the token to ps.
-    if (Buffer.byteLength(command) > 4032) return false;
+    const command = keychainReplaceCommand(home, text);
+    if (!command) return false;
     if (ports.security(["-i"], command).status !== 0) return false;
     const verified = readClaudeCredentials(home, ports);
     return verified.state === "present" && verified.source === "keychain"
       && JSON.stringify(verified.document) === text;
   }
+  return replaceCredentialFile(home, text);
+}
+
+export async function replaceClaudeCredentialsAsync(home: string,
+  expected: Extract<ClaudeCredentialRead, { state: "present" }>, document: ClaudeCredentialDocument,
+  ports = productionAsyncPorts): Promise<boolean> {
+  const current = await readClaudeCredentialsAsync(home, ports);
+  if (current.state !== "present" || current.source !== expected.source
+    || JSON.stringify(current.document) !== JSON.stringify(expected.document)) return false;
+  const text = JSON.stringify(document);
+  if (expected.source === "file") return replaceCredentialFile(home, text);
+  const command = keychainReplaceCommand(home, text);
+  if (!command || (await ports.security(["-i"], 2_000, command)).status !== 0) return false;
+  const verified = await readClaudeCredentialsAsync(home, ports);
+  return verified.state === "present" && verified.source === "keychain" && JSON.stringify(verified.document) === text;
+}
+
+function keychainReplaceCommand(home: string, text: string): string | null {
+  const command = `add-generic-password -U -a "${keychainAccount()}" -s "${claudeKeychainService(home)}" -X "${Buffer.from(text).toString("hex")}"\n`;
+  // The bounded interactive line avoids putting credential material in argv.
+  return Buffer.byteLength(command) <= 4032 ? command : null;
+}
+
+function replaceCredentialFile(home: string, text: string): boolean {
   const file = path.join(home, ".credentials.json");
   const temporary = path.join(home, `.credentials.${crypto.randomUUID()}.tmp`);
   try {

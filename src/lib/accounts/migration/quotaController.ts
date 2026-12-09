@@ -389,9 +389,9 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
 }
 
 export class QuotaController {
-  /** Timed-out provider promises remain owned until they actually settle. A
-   * later poll skips that engine instead of overlapping the abandoned call. */
-  private readonly pendingProbes = new Map<QuotaEngine, Set<Promise<void>>>();
+  /** A timed-out provider retains only its own account's probe slot until
+   * it settles, so a held account cannot starve the next readings for spares. */
+  private readonly pendingProbes = new Map<string, Promise<QuotaObservation>>();
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
@@ -428,8 +428,8 @@ export class QuotaController {
     };
   }
 
-  async tick(engine: QuotaEngine): Promise<"done" | "deferred"> {
-    if (this.pendingProbes.get(engine)?.size) return "deferred";
+  async tick(engine: QuotaEngine, remainingMs = () => Infinity): Promise<"done" | "deferred"> {
+    if (remainingMs() <= 0) return "deferred";
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -440,22 +440,24 @@ export class QuotaController {
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot) return "deferred"; // The next tick reads the catalog that won.
+    if (!snapshot || remainingMs() <= 0) return "deferred";
     const now = this.now();
     const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
+      const owner = JSON.stringify([engine, account.id]);
+      if (this.pendingProbes.has(owner) || remainingMs() <= 0) return null;
       const credentialIdentity = this.probe.credentialIdentity?.(engine, account);
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let owners = this.pendingProbes.get(engine);
-      if (!owners) this.pendingProbes.set(engine, owners = new Set());
-      const probing = Promise.resolve().then(() => this.probe.probe(engine, account, now));
-      let tracked!: Promise<void>;
-      tracked = probing.then(() => undefined, () => undefined).finally(() => owners!.delete(tracked));
-      owners.add(tracked);
+      // Leave time in the cycle for catalog revalidation and the commit.
+      const probeMs = Math.min(this.probeTimeoutMs, remainingMs() - Math.min(250, remainingMs() / 2));
+      if (probeMs <= 0) return null;
+      const probing = Promise.resolve().then(() => this.probe.probe(engine, account, now))
+        .finally(() => { this.pendingProbes.delete(owner); });
+      this.pendingProbes.set(owner, probing);
       try {
         const observation = await Promise.race([
           probing,
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("quota-probe-timeout")), this.probeTimeoutMs);
+            timer = setTimeout(() => reject(new Error("quota-probe-timeout")), probeMs);
             timer.unref?.();
           }),
         ]);
@@ -466,17 +468,18 @@ export class QuotaController {
         clearTimeout(timer);
       }
     }));
+    if (remainingMs() <= 0 || !results.some(result => result !== null)) return "deferred";
     // Keychain reads may start a child; do them before admission. A Viewer
     // login during admission is also fenced by the collection revision below.
-    const credentialsUnchanged = results.map(({ account, credentialIdentity }) => credentialIdentity !== null
-      && credentialIdentity === this.probe.credentialIdentity?.(engine, account));
+    const credentialsUnchanged = results.map(result => result !== null && result.credentialIdentity !== null
+      && result.credentialIdentity === this.probe.credentialIdentity?.(engine, result.account));
     const currentRevision = accountsCollectionRevision();
     const current = new Map(this.probe.list(engine).map((account) => [account.id, account]));
     const active = this.probe.active(engine);
     const accepted = await withViewerOperation("registry.write", () => this.registry.accountMutationWrite("quota.commit", () => {
       // A switch (including switch-away-and-back), removal or login mutation
       // invalidates the read. Never let an old probe restore retired state.
-      if (currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
+      if (remainingMs() <= 0 || currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
         || snapshot.routing !== this.registry.engineRouting(engine).revision
         || snapshot.active !== active) return null;
       const readings: { probe: QuotaObservation; durable: DurableQuotaObservation }[] = [];
@@ -485,6 +488,7 @@ export class QuotaController {
       };
       const previousByAccount = new Map(this.registry.quotaObservations(engine).map(row => [row.accountId, row]));
       for (const [index, result] of results.entries()) {
+        if (!result) continue;
         const account = current.get(result.account.id);
         if (!credentialsUnchanged[index] || !account || snapshot.accounts[index]!.identity !== accountProbeIdentity(account)) continue;
         const previous = previousByAccount.get(account.id);
@@ -559,6 +563,7 @@ export class QuotaController {
           record(observation.authenticated === null ? { ...observation, ...carriedQuotaAuth(previous) } : observation);
         }
       }
+      if (remainingMs() <= 0) return null;
       if (readings.length) {
         const durable = readings.map(reading => reading.durable);
         const changed = durable.filter(observation => !isDeepStrictEqual(previousByAccount.get(observation.accountId), observation));
@@ -580,7 +585,7 @@ export class QuotaController {
       return readings;
     }));
     if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
-    if (accepted.value === null) return "deferred";
+    if (accepted.value === null || remainingMs() <= 0) return "deferred";
     const readings = accepted.value;
     if (engine === "codex") {
       recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && probe.limits

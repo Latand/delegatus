@@ -322,6 +322,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     localFinishedLaneCursor: typeof raw.localFinishedLaneCursor === "string" && raw.localFinishedLaneCursor.length <= 200
       ? raw.localFinishedLaneCursor : null,
     ...(isoOrNull(raw.wakeDecidedSince) ? { wakeDecidedSince: isoOrNull(raw.wakeDecidedSince) } : {}),
+    ...(typeof raw.quotaAlarmPending === "boolean" ? { quotaAlarmPending: raw.quotaAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmPending === "boolean" ? { checkErrorAlarmPending: raw.checkErrorAlarmPending } : {}),
     ...(typeof raw.checkErrorAlarmEpisodeActive === "boolean" ? { checkErrorAlarmEpisodeActive: raw.checkErrorAlarmEpisodeActive } : {}),
     ...(Number.isSafeInteger(raw.checkErrorAlarmVersion) && Number(raw.checkErrorAlarmVersion) >= 0 ? { checkErrorAlarmVersion: Number(raw.checkErrorAlarmVersion) } : {}),
@@ -450,6 +451,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
   return {
     ...emptySeatTickState(),
     seatEpoch,
+    ...(row.quotaAlarmPending !== undefined ? { quotaAlarmPending: row.quotaAlarmPending } : {}),
     ...(row.checkErrorAlarmPending !== undefined ? { checkErrorAlarmPending: row.checkErrorAlarmPending } : {}),
     ...(row.checkErrorAlarmEpisodeActive !== undefined ? { checkErrorAlarmEpisodeActive: row.checkErrorAlarmEpisodeActive } : {}),
     ...(row.checkErrorAlarmVersion !== undefined ? { checkErrorAlarmVersion: row.checkErrorAlarmVersion } : {}),

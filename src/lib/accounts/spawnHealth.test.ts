@@ -37,7 +37,7 @@ const { NextRequest } = await import("next/server");
 const { POST } = await import("@/app/api/spawn/route");
 const credentials = await import("./claudeCredentials");
 const originalReadCredentials = credentials.readClaudeCredentials;
-const originalReplaceCredentials = credentials.replaceClaudeCredentials;
+const originalReplaceCredentials = credentials.replaceClaudeCredentialsAsync;
 const filePorts = { platform: "linux", security: () => { throw new Error("unexpected Keychain access"); } };
 const readFileCredentials = (home: string) => originalReadCredentials(home, filePorts);
 let restoreCredentials = () => {};
@@ -48,9 +48,10 @@ const admissionCleanups: (() => Promise<void>)[] = [];
 // on the runner's Keychain latency, even when the requested item is absent.
 beforeEach(() => {
   const reader = spyOn(credentials, "readClaudeCredentials").mockImplementation(readFileCredentials);
-  const writer = spyOn(credentials, "replaceClaudeCredentials").mockImplementation((home, expected, document) =>
+  const asyncReader = spyOn(credentials, "readClaudeCredentialsAsync").mockImplementation(async home => readFileCredentials(home));
+  const writer = spyOn(credentials, "replaceClaudeCredentialsAsync").mockImplementation((home, expected, document) =>
     originalReplaceCredentials(home, expected, document, filePorts));
-  restoreCredentials = () => { reader.mockRestore(); writer.mockRestore(); };
+  restoreCredentials = () => { reader.mockRestore(); asyncReader.mockRestore(); writer.mockRestore(); };
 });
 
 /** Join outstanding admission work before restoring shared hooks or state.
@@ -384,7 +385,7 @@ for (const state of ["unknown", "unsafe", "absent"] as const) {
       const project = "repo-credential-diagnosis";
       if (scope !== "unbound") expect(bindAccountToProject("claude", scope === "allowed" ? "default" : "not-listed", project,
         () => new Date(NOW).toISOString()).ok).toBe(true);
-      const read = spyOn(credentials, "readClaudeCredentials").mockReturnValue({ state });
+      const read = spyOn(credentials, "readClaudeCredentialsAsync").mockResolvedValue({ state });
       const readsBefore = providerReads;
       try {
         await expect(resolveHealthySpawnAccount("claude", undefined, project)).rejects.toMatchObject({

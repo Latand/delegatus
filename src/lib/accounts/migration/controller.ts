@@ -71,7 +71,7 @@ export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result:
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity"): Promise<void | "done" | "deferred"> };
+type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred"> };
 type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
@@ -99,8 +99,9 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = 
         return;
       }
       const started = Date.now();
+      const deadline = performance.now() + deadlineMs;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)))
+      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine, () => deadline - performance.now())))
         .then((value): QuotaOutcome => ({ status: "fulfilled", value }), (error): QuotaOutcome => {
           console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
           return { status: "rejected", reason: error };

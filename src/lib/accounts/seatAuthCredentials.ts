@@ -91,10 +91,10 @@ export function seatAuthCredentialStamp(engine: "claude" | "codex", accountId: s
   } catch { return null; }
 }
 
-async function seatAuthCredentialStampAsync(engine: "claude" | "codex", accountId: string, incidentId: string,
+export async function seatAuthCredentialStampAsync(engine: "claude" | "codex", accountId: string, incidentId: string,
   knownAccount?: ReturnType<typeof credentialAccounts>[number]): Promise<string | null> {
   const account = knownAccount ?? (engine === "claude"
-    ? (await listClaudeAccountsAsync()).find(row => row.id === accountId)
+    ? (await listClaudeAccountsAsync(new Set([accountId])))[0]
     : listCodexAccounts().find(row => row.id === accountId));
   if (!account) return null;
   const fingerprint = (value: unknown) => createHmac("sha256", incidentId).update(JSON.stringify(value)).digest("hex");

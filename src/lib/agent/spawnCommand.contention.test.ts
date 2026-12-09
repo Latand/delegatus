@@ -558,13 +558,14 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
   // The retained direct facade also measures the reviewed code's inherited
   // callback when this same case runs against the captured commit.
   const commitSpy = typeof prepare === "function"
-    ? spyOn(seats, "prepareOrchestratorSeatAuthCredentialBaseline").mockImplementation((...args) => {
-      const commit = prepare(...args); return () => timeCommit(commit);
+    ? spyOn(seats, "prepareOrchestratorSeatAuthCredentialBaseline").mockImplementation(async (...args) => {
+      const commit = await prepare(...args);
+      return () => timeCommit(commit);
     })
     : spyOn(seats, "recordOrchestratorSeatAuthCredentialBaseline").mockImplementation((...args) => timeCommit(() => record(...args)));
   let neighbors: { exitCode: number; results: unknown; stderr: string } | undefined;
   const stamp = `1:file:${"a".repeat(64)}`;
-  const capture = spyOn(auth, "seatAuthCredentialStamp").mockImplementation(() => {
+  const capture = spyOn(auth, "seatAuthCredentialStampAsync").mockImplementation(async () => {
     const started = performance.now();
     observations.push(fs.existsSync(statePath("account-selection.lock")));
     const child = Bun.spawnSync([process.execPath, "-e", `
@@ -605,6 +606,64 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
   }
 }, 10_000);
 
+test("Claude replacement leaves the Viewer responsive while the reservation discovers Keychain credentials", async () => {
+  const credentials = await import("@/lib/accounts/claudeCredentials");
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const { executeOrchestratorRotation, productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
+  const { productionSpawnCommandDependencies } = await import("./spawnCommand");
+  const { GET } = await import("@/app/api/ready/route");
+  const limits = await import("@/lib/limits");
+  const cwd = statePath("seat-keychain-cwd");
+  fs.mkdirSync(cwd, { recursive: true });
+  const project = "seat-keychain-fixture";
+  const requestId = "seat-keychain-replacement";
+  const spare = createManagedClaudeAccount("Spare");
+  const incumbent = agentRegistry().ensureConversation("claude", path.join(cwd, "incumbent.jsonl"), "default");
+  beginOrchestratorSeatIntent({ project, clientRequestId: "seat-keychain-incumbent", mandate: "Coordinate the board.", mode: "existing" });
+  completeOrchestratorSeatIntent({ project, clientRequestId: "seat-keychain-incumbent", conversationId: incumbent.id, path: incumbent.generations[0]!.path });
+  const original = { ...productionSpawnCommandDependencies };
+  Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {},
+    resolveSpawnAccount: original.resolveSpawnAccount, resolveHealthySpawnAccount: original.resolveHealthySpawnAccount,
+    engineReadiness: () => "connected",
+  });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = credentials.readClaudeCredentialsAsync;
+  const expiresAt = Date.now() + 60_000;
+  const keychain = spyOn(credentials, "readClaudeCredentialsAsync").mockImplementation(async home => {
+    if (home !== spare.home) return { state: "absent" };
+    return read(home, { platform: "darwin", security: async () => {
+      entered.resolve();
+      await release.promise;
+      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt } }) };
+    } });
+  });
+  const usage = spyOn(limits, "fetchClaudeLimits").mockResolvedValue({
+    data: { session: { usedPercent: 20, resetsAt: null }, weekly: null, plan: null, capturedAt: null },
+    source: "live", reason: null,
+  });
+  const rotation = executeOrchestratorRotation({ project, cwd, engine: "claude", model: "sonnet",
+    accountId: spare.id, clientRequestId: requestId }, {
+    ...productionSeatCommandDependencies, engineReadiness: () => "connected", runtimeIdentity: () => ({ engine: null, model: null }),
+    startBoardReport: () => {},
+  });
+  try {
+    expect(await Promise.race([entered.promise.then(() => "reading"), rotation.then(() => "finished")])).toBe("reading");
+    const concurrent = await new Promise<Response>(resolve => setImmediate(() => resolve(GET(new Request("http://localhost/api/ready")))));
+    expect(concurrent.status).toBe(400);
+    expect(agentRegistry().spawnReceiptForClientAttempt(requestId)).toBeNull();
+    release.resolve();
+    expect((await rotation).status).toBe(202);
+    expect(agentRegistry().spawnReceiptForClientAttempt(requestId)?.accountId).toBe(spare.id);
+  } finally {
+    release.resolve();
+    await rotation;
+    keychain.mockRestore(); usage.mockRestore();
+    Object.assign(productionSpawnCommandDependencies, original);
+  }
+});
+
 test.each(["catalog", "credentials"] as const)("seat spawn revalidates %s changed during credential capture before committing a baseline or receipt", async change => {
   const auth = await import("@/lib/accounts/seatAuthCredentials");
   const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
@@ -618,7 +677,7 @@ test.each(["catalog", "credentials"] as const)("seat spawn revalidates %s change
   const project = `seat-${change}-race`;
   const clientRequestId = `seat_${crypto.randomUUID()}`;
   let captures = 0;
-  const capture = spyOn(auth, "seatAuthCredentialStamp").mockImplementation(() => {
+  const capture = spyOn(auth, "seatAuthCredentialStampAsync").mockImplementation(async () => {
     captures++;
     if (change === "catalog") createManagedCodexAccount("Concurrent catalog change");
     else fs.writeFileSync(path.join(cwd, "account", ".credentials.json"), JSON.stringify({ fixture: "x".repeat(captures) }), { mode: 0o600 });

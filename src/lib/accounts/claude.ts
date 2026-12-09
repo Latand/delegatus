@@ -397,7 +397,16 @@ export function activeClaudeAccountId(): string {
   return fallbackAccountId(registry, DEFAULT_ID) ?? DEFAULT_ID;
 }
 export function claudeAccountsMutationLocked(): boolean { return readRegistry().corrupt; }
-export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> { const found = listClaudeAccounts().find((item) => item.id === (requested ?? activeClaudeAccountId())); if (!found) throw new UnknownClaudeAccountError(requested ?? ""); if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true) || (found.provider ? !found.authPresent : !managedClaudeCredentialIsSafe(found.home)))) throw new UnsafeClaudeHomeError(); return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider }; }
+export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> {
+  const id = requested ?? activeClaudeAccountId();
+  const found = listedClaudeLocations(new Set([id]))[0];
+  if (!found) throw new UnknownClaudeAccountError(id);
+  if (found.kind === "managed" && (!managedClaudeHomeIsSafe(found.id, true)
+    || (found.provider ? readClaudeProviderToken(found.home) === null : !managedClaudeCredentialIsSafe(found.home)))) {
+    throw new UnsafeClaudeHomeError();
+  }
+  return { id: found.id, kind: found.kind, home: found.home, projectsDir: found.projectsDir, provider: found.provider };
+}
 export function setActiveClaudeAccount(id: string): void {
   withAccountMutationLock(() => {
     const registry = mutable();
@@ -1007,13 +1016,13 @@ export function claudeAccountEnvironment(account: Pick<ClaudeAccount, "home" | "
   return env;
 }
 export function claudeProviderForHome(home: string): ClaudeProviderConfig | null {
-  const account = listClaudeAccounts().find((item) => item.home === home);
-  if (account?.provider && !account.authPresent) throw new UnsafeClaudeHomeError();
+  const account = listedClaudeLocations().find((item) => item.home === home);
+  if (account?.provider && readClaudeProviderToken(account.home) === null) throw new UnsafeClaudeHomeError();
   return account?.provider ?? null;
 }
 /** Publish the secret-free launcher into the account home shared by host and Viewer. */
 export function claudeProviderLauncherPath(home: string): string {
-  const owner = listClaudeAccounts().find((item) => item.home === home && item.provider);
+  const owner = listedClaudeLocations().find((item) => item.home === home && item.provider);
   if (!owner || !managedClaudeHomeIsSafe(owner.id, true)) throw new UnsafeClaudeHomeError();
   const directory = path.join(home, ".llv");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -1030,4 +1039,4 @@ export function claudeProviderLauncherPath(home: string): string {
   }
   return path.join(directory, "claude-provider-launch.mjs");
 }
-export function isManagedClaudeHome(home: string): boolean { return listClaudeAccounts().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }
+export function isManagedClaudeHome(home: string): boolean { return listedClaudeLocations().some((item) => item.kind === "managed" && item.home === home && managedClaudeHomeIsSafe(item.id, true)); }

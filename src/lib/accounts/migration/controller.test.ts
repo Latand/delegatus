@@ -143,46 +143,47 @@ test("quota observations keep advancing for Claude and Codex while inventory is 
     claude: { id: "claude-fixture", kind: "managed", authPresent: true },
     codex: { id: "codex-fixture", kind: "managed", authPresent: true },
   };
-  let observed = 0;
+  let sampledAt = Date.parse("2026-07-12T10:00:00Z");
   const quotaProbe: QuotaProbePort = {
     list: engine => engine === "claude" || engine === "codex" ? [accounts[engine] as never] : [],
     active: engine => engine === "claude" || engine === "codex" ? accounts[engine].id : "",
     credentialIdentity: () => "stable-fixture",
     async probe(engine, account, now) {
-      observed++;
       return { engine, accountId: account.id, authenticated: true, authCheckedAt: now,
-        limits: { session: { usedPercent: observed, resetsAt: null } },
+        limits: { session: { usedPercent: 20, resetsAt: null } },
         provenance: { source: "live", reason: null, staleSince: null }, observedAt: now } as never;
     },
   };
-  const quota = new QuotaController(registry, quotaProbe);
+  const quota = new QuotaController(registry, quotaProbe, "quota-progress", () => sampledAt);
+  const committed = new Map<string, Set<string>>();
+  const bothCommitted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const realCommit = registry.recordQuotaEvaluation.bind(registry);
+  const capture = spyOn(registry, "recordQuotaEvaluation").mockImplementation(input => {
+    const result = realCommit(input);
+    let engines = committed.get(input.now);
+    if (!engines) committed.set(input.now, engines = new Set());
+    engines.add(input.engine);
+    if (engines.has("claude") && engines.has("codex")) bothCommitted[committed.size - 1]?.resolve();
+    return result;
+  });
   let scheduled: (() => void) | undefined;
   const stop = pollAccountQuota(registry, quota, run => {
     scheduled = run;
     return () => { scheduled = undefined; };
   });
   try {
-    scheduled!();
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < 100; i++) {
-        if (registry.quotaObservations("claude")[0]?.observedAt && registry.quotaObservations("codex")[0]?.observedAt) break;
-        await new Promise(resolve => setTimeout(resolve, 5));
+    for (const committedPass of bothCommitted) {
+      scheduled!();
+      await committedPass.promise;
+      for (const engine of ["claude", "codex"] as const) {
+        expect(registry.quotaObservations(engine)[0]?.observedAt).toBe(new Date(sampledAt).toISOString());
       }
-      if (pass === 0) {
-        const before = [registry.quotaObservations("claude")[0]?.observedAt, registry.quotaObservations("codex")[0]?.observedAt];
-        scheduled!();
-        for (let i = 0; i < 100; i++) {
-          const current = [registry.quotaObservations("claude")[0]?.observedAt, registry.quotaObservations("codex")[0]?.observedAt];
-          if (current[0] !== before[0] && current[1] !== before[1]) break;
-          await new Promise(resolve => setTimeout(resolve, 5));
-        }
-        expect(registry.quotaObservations("claude")[0]!.observedAt).not.toBe(before[0]);
-        expect(registry.quotaObservations("codex")[0]!.observedAt).not.toBe(before[1]);
-      }
+      // Completion of the scheduler's original work releases the engine owner.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      sampledAt += 1_000;
     }
-    expect(observed).toBeGreaterThanOrEqual(4);
   } finally {
-    stop(); inventoryRelease.resolve(); await inventoryPass; registry.close();
+    capture.mockRestore(); stop(); inventoryRelease.resolve(); await inventoryPass; registry.close();
   }
 });
 

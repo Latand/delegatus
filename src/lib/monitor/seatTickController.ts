@@ -2727,16 +2727,26 @@ async function check(
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
 
+  const quotaCard = (open: boolean, detail: string, at: string) => {
+    if (legatus) return;
+    const state = readState(canonical);
+    if (!open && !state.quotaAlarmPending) return;
+    // Record the obligation before the board write so an interruption or a
+    // refused close can be reconciled on the next tick.
+    if (open && !state.quotaAlarmPending) writeState(canonical, { ...state, quotaAlarmPending: true });
+    const updated = ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail }, at);
+    if (!open && updated) writeState(canonical, { ...readState(canonical), quotaAlarmPending: undefined });
+  };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
     const active = sources.seatFor(canonical).active;
-    const replaced = quotaIncumbent && active && active.seatEpoch !== quotaIncumbent.seatEpoch;
+    const replaced = quotaIncumbent && active?.path && active.seatEpoch !== quotaIncumbent.seatEpoch;
     const owed = quota?.state === "owed" || quota?.state === "submitted";
     const detail = replaced ? "Seat changed during quota recovery. Pending input follows the normal seat handoff."
       : [SEAT_QUOTA_WAIT, quotaDiagnostic ?? (owed ? quota.reason : "Capacity or control evidence pending."),
         owed ? `The unanswered request is retained. Provider reset ${quota.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}.` : null].filter(Boolean).join(" ");
     const at = new Date(sources.now()).toISOString();
-    ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: replaced ? "resolved" : "open", detail }, at);
+    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at));
     if (legatus && !replaced && active?.conversationId && quotaDiagnostic) {
       try { await reportLegatusQuotaWait(canonical, active.seatEpoch, active.conversationId, quotaDiagnostic, at); }
       catch (error) {
@@ -2748,11 +2758,8 @@ async function check(
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
     appendRecord(record); return record;
   }
-  if (sources.recoverQuota && !legatus) {
-    // Close from the durable standing card condition on every clear tick. The
-    // journal may have advanced through an error, and a refused close must be
-    // retried even when that error is now the latest row.
-    ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: "resolved", detail: "" }, new Date(sources.now()).toISOString());
+  if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending) {
+    await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
   }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;

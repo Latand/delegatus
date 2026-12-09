@@ -43,37 +43,71 @@ test("controller keeps a successful provider authentication with unknown limits"
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a timed-out provider remains owned across polls and cannot commit a late result", async () => {
+test("a timed-out account retains its probe slot while a spare keeps committing fresh observations", async () => {
   jest.useFakeTimers();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-probe-owner-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"));
   const account: CodexAccount = { id: "slow-account", label: "Fixture", kind: "managed", home: path.join(root, "account"),
     sessionsDir: path.join(root, "account", "sessions"), authPresent: true, loginPane: null, createdAt: 1 };
-  let release!: (value: Awaited<ReturnType<QuotaProbePort["probe"]>>) => void;
-  let calls = 0;
-  const lateObservation = (now: number) => ({ engine: "codex" as const, accountId: account.id, authenticated: true, authCheckedAt: now,
-    limits: { session: { usedPercent: 99, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
+  const spare = { ...account, id: "spare-account" };
+  const late = Promise.withResolvers<Awaited<ReturnType<QuotaProbePort["probe"]>>>();
+  const entered = Promise.withResolvers<void>();
+  let now = Date.parse("2026-07-12T10:00:00Z");
+  let slowCalls = 0;
+  const reading = (accountId: string, usedPercent: number) => ({ engine: "codex" as const, accountId,
+    authenticated: true, authCheckedAt: now,
+    limits: { session: { usedPercent, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
     provenance: { source: "live" as const, reason: null, staleSince: null }, observedAt: now });
-  const controller = new QuotaController(registry, { list: () => [account], active: () => account.id, credentialIdentity: () => "stable",
-    probe: async (_engine, _account, now) => {
-      calls++;
-      if (calls === 1) return new Promise(resolve => { release = resolve; });
-      return lateObservation(now);
+  const controller = new QuotaController(registry, { list: () => [account, spare], active: () => account.id, credentialIdentity: () => "stable",
+    probe: async (_engine, candidate) => {
+      if (candidate.id === spare.id) return reading(spare.id, 25);
+      slowCalls++;
+      entered.resolve();
+      return late.promise;
     },
-  }, "quota-owner-fixture", () => Date.now(), 5);
+  }, "quota-owner-fixture", () => now, 5);
   try {
     const first = controller.tick("codex");
+    await entered.promise;
     await jest.advanceTimersByTimeAsync(5);
     expect(await first).toBe("done");
-    const revision = registry.storageDiagnostics().revision;
-    expect(await controller.tick("codex")).toBe("deferred");
-    expect(calls).toBe(1);
-    release(lateObservation(Date.now()));
-    await Promise.resolve(); await Promise.resolve();
-    expect(registry.storageDiagnostics().revision).toBe(revision);
+    const observation = (id: string) => registry.quotaObservations("codex").find(sample => sample.accountId === id);
+    expect(observation(spare.id)?.observedAt).toBe(new Date(now).toISOString());
+    now += 1_000;
     expect(await controller.tick("codex")).toBe("done");
-    expect(calls).toBe(2);
+    expect(observation(spare.id)?.observedAt).toBe(new Date(now).toISOString());
+    expect(slowCalls).toBe(1);
+    const revision = registry.storageDiagnostics().revision;
+    late.resolve(reading(account.id, 99));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(observation(account.id)?.limits).toBeNull();
+    expect(registry.storageDiagnostics().revision).toBe(revision);
   } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
+});
+
+test("expiry at the registry writer fences a reading that completed inside its provider timeout", async () => {
+  const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-commit-cutoff-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const account: CodexAccount = { id: "quota-account", label: "Fixture", kind: "managed", home: root,
+    sessionsDir: root, authPresent: true, loginPane: null, createdAt: 1 };
+  let remaining = 20_000;
+  const writer = registry.accountMutationWrite.bind(registry);
+  const commit = spyOn(registry, "accountMutationWrite").mockImplementation(async (label, operation, ...args) =>
+    writer(label, () => {
+      if (label === "quota.commit") remaining = 0;
+      return operation();
+    }, ...args));
+  const quota = new QuotaController(registry, { list: () => [account], active: () => account.id,
+    async probe(engine, candidate, now) {
+      return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, limits: null,
+        provenance: { source: "live", reason: null, staleSince: null }, observedAt: now };
+    },
+  });
+  try {
+    expect(await quota.tick("codex", () => remaining)).toBe("deferred");
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(registry.quotaObservations("codex")).toEqual([]);
+  } finally { commit.mockRestore(); registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("quota probes wait behind account deletion mutations", async () => {

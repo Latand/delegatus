@@ -1247,6 +1247,8 @@ export interface SeatTickProjectState {
   /** Last finished lane examined for local ancestry, persisted across checks. */
   localFinishedLaneCursor?: string | null;
   wakeDecidedSince?: string | null;
+  /** The standing quota card still needs a confirmed close. */
+  quotaAlarmPending?: boolean;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */

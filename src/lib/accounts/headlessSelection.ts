@@ -44,14 +44,19 @@ export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined
  * windows. A partial refresh may leave its companion window stale; that stale
  * value cannot veto a fresh crossing. Target ranking keeps using the stricter
  * all-windows freshness check above. */
-export function seatQuotaTriggerUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
-  if (!sample || sample.authenticated !== true || !currentObservation(sample, now)) return null;
-  const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
-  const fresh = windows.filter(window => {
-    const age = now - quotaWindowTime(window, Date.parse(sample.observedAt));
-    return validWindow(window) && (window.source ?? sample.provenance.source) === "live"
-      && age >= 0 && age <= FRESH_QUOTA_MS;
+export function seatQuotaFreshWindows(sample: DurableQuotaObservation | undefined, now: number, model?: string | null) {
+  if (!sample || sample.authenticated !== true || !currentObservation(sample, now)) return [];
+  return gatingWindows(sample.engine, sample.limits, model).flatMap(({ window, value }) => {
+    if (!value) return [];
+    const observedAt = quotaWindowTime(value, Date.parse(sample.observedAt));
+    const age = now - observedAt;
+    return validWindow(value) && (value.source ?? sample.provenance.source) === "live"
+      && age >= 0 && age <= FRESH_QUOTA_MS ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
   });
+}
+
+export function seatQuotaTriggerUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
+  const fresh = seatQuotaFreshWindows(sample, now, model);
   return fresh.length ? Math.max(...fresh.map(window => window.usedPercent)) : null;
 }
 

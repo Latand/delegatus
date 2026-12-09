@@ -47,7 +47,7 @@ import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunc
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadiness, type EngineReadiness } from "@/lib/accounts/engineConnection";
+import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadinessAsync, type EngineReadiness } from "@/lib/accounts/engineConnection";
 import { assertDarwinStructuredRuntime } from "@/lib/proc/darwinIdentity";
 import { spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
 import { resolveSpawnLineageOffLoop, SpawnParentError } from "@/lib/agent/spawnParent";
@@ -221,7 +221,7 @@ export interface SpawnCommandDependencies {
   /** Whether an engine's command resolves and it has a signed-in account
       (#1876). A role-shaped launch onto an engine that is not ready is refused
       before any receipt exists; absent means no check. */
-  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness;
+  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness | Promise<EngineReadiness>;
   /** Why a Copilot launch cannot start here (the CLI is missing), or null.
       Injected by tests; production probes the binary. */
   copilotBinaryGap?(): string | null;
@@ -239,6 +239,7 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
+  assertLaunchReservation?(): void;
   prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
 }
 
@@ -268,7 +269,7 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
     .flatMap(pipeline => pipeline.taskIds))],
 
   recordOperatorRequest,
-  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadiness(engine, project) : "connected",
+  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadinessAsync(engine, project) : "connected",
 };
 
 /** Record a request-bound pre-reservation refusal. The shared durable fence is
@@ -505,9 +506,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (diskCleaner && body.allowSubagents === true) return refuse("disk cleaner cannot enable subagents");
   /* #1876: a role's launch onto an engine nobody is signed in to is refused in
      words, before a receipt exists, and never moved onto the other engine. */
-  const readiness = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
+  const readinessCheck = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
     ? dependencies.engineReadiness?.(engine, typeof body.project === "string" ? body.project : null) ?? "connected"
     : "connected";
+  const readiness = readinessCheck instanceof Promise ? await readinessCheck : readinessCheck;
   if (role.value && (engine === "claude" || engine === "codex" || engine === "antigravity") && readiness !== "connected") {
     const refusal = { role: role.value.role, engine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1010,7 +1012,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ...(explicitProject ? { project: explicitProject } : {}),
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
-      try { return await registry.beginSpawnRequestAsync(request, guard); }
+      try { return await registry.beginSpawnRequestAsync(request, () => {
+        dependencies.assertLaunchReservation?.();
+        guard?.();
+      }); }
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.

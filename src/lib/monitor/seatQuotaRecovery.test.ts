@@ -246,6 +246,7 @@ test("a proactive no-candidate alarm survives stale probes and clears only on fr
   f.h.observation.usedPercent = 95;
   const baseline = { ...f.h.observation };
   f.ports.reportRotationWait = () => {};
+  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
   expect(await f.recover()).toBe(true);
   expect(f.read()).toBeNull();
   f.h.observation = null as never;
@@ -291,10 +292,11 @@ test("operator-cancelled request does not suppress the 95% capacity alarm or rep
   expect(f.read()).toBeNull();
 });
 
-test("an owned pending quota intent is reconciled by its original key before reselection", async () => {
+test.each(["fresh", "missing"] as const)("an owned pending quota intent is reconciled before selection with %s telemetry", async telemetry => {
   const f = harness();
   f.h.observation.request = null;
   f.h.observation.usedPercent = 95;
+  if (telemetry === "missing") f.ports.observe = async () => null;
   const prefix = `quota-reserve-${crypto.createHash("sha256").update(JSON.stringify(["fixture", f.h.seat])).digest("hex")}-`;
   expect(beginOrchestratorSeatIntent({ project: "fixture", mandate: "quota rotation", clientRequestId: `${prefix}pending`,
     mode: "spawn", engine: "claude", now: new Date(CUT).toISOString() }).kind).toBe("begun");
