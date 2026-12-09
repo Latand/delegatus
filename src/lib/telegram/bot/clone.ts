@@ -154,7 +154,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         const part = (options?.partIndex ?? 0) * 10 + index;
         const itemKey = cloneClientKey(route.relay.id, caller, key, part);
         const fallbackKey = publicationFallbacks[part];
-        const kind = fallbackKey ? undefined : currentPublication();
+        const kind = fallbackKey ? undefined : currentPublication(part);
         const itemCommon = { ...common, client_key: fallbackKey ?? itemKey,
           ...(!fallbackKey && kind ? { publication_kind: kind } : {}) };
         const itemParams = { chat_id: params.chat_id, [item.type]: file.blob,

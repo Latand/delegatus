@@ -472,7 +472,7 @@ test("a rich owner review restores its per-part wire plan after publication capa
     expect(sends).toHaveLength(3);
     expect(sends[2]!.input).toEqual(limitedContinuation.input);
     expect(sends[2]!.raw).toEqual(limitedContinuation.raw);
-    expect(sends[2]!.input.rich_message.markdown).toBe("Original review continuation");
+    expect(sends[2]!.input).toMatchObject({ rich_message: { markdown: "Original review continuation" } });
   } finally { known.mockRestore(); }
 });
 test("a same-key report retry restores the persisted publication fallback key", async () => {
