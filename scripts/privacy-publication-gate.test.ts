@@ -4960,6 +4960,139 @@ describe("mergeBoundaryReview", () => {
     return result.stdout.toString().trim();
   }
 
+  describe("owner display name in commit metadata", () => {
+    const otherName = "Fixture Private Contributor";
+    const otherAccountId = [`4243+${owner}`, forgeAccountDomain].join("@");
+    const otherAccountLogin = ["4242+privacy-gate-fixture-other", forgeAccountDomain].join("@");
+    const personalAddress = ["fixture-private", "example.invalid"].join("@");
+    const roleAddress = ["noreply", "example.invalid"].join("@");
+    const quietIdentity = { name: "Fixture Automation", email: roleAddress };
+
+    async function ownerFixture() {
+      const repo = await gitRepo();
+      const state = mkdtempSync(join(tmpdir(), "llv-privacy-owner-state-"));
+      temporaryDirectories.push(state);
+      writeFileSync(join(state, "forge-commit-account.json"), JSON.stringify({
+        schemaVersion: 1, host: "github.com", id: 4242, login: owner, resolvedAt: 1, checkedAt: 1,
+      }));
+      await runGit(repo, ["config", "user.name", canonicalIdentity.name]);
+      return {
+        repo,
+        environment: {
+          LLV_GATE_STATE_DIR: state,
+          LLV_REPOSITORY_PUBLICATION_IDENTITY: "",
+          LLV_PRIVACY_KNOWN_VALUES: [canonicalIdentity.name, otherName].join("\n"),
+          LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
+          LLV_PRIVACY_KNOWN_VALUES_FILE: "",
+          LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: "",
+        },
+      };
+    }
+
+    const check = ["--base", "main", "--check-commits"];
+
+    for (const field of ["author", "committer"] as const) {
+      test(`passes with the bound owner name and address in the ${field} field`, async () => {
+        const { repo, environment } = await ownerFixture();
+        await commitWithIdentities(repo, "Fixture subject",
+          field === "author" ? canonicalIdentity : quietIdentity,
+          field === "committer" ? canonicalIdentity : quietIdentity);
+        const result = await runGateArguments(check, environment, repo);
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout.toString()).toBe("PRIVACY GATE: PASS\n");
+      });
+
+      for (const [label, invalid] of [
+        ["another known name at the owner address", { ...canonicalIdentity, name: otherName }],
+        ["the owner name at a different forge account id", { ...canonicalIdentity, email: otherAccountId }],
+        ["the owner name at a different forge login", { ...canonicalIdentity, email: otherAccountLogin }],
+        ["the owner name at a non-noreply address", { ...canonicalIdentity, email: personalAddress }],
+        ["the owner name at a machine address", { ...canonicalIdentity, email: roleAddress }],
+      ] as const) {
+        test(`reports ${label} in the ${field} field`, async () => {
+          const { repo, environment } = await ownerFixture();
+          await commitWithIdentities(repo, "Fixture subject",
+            field === "author" ? invalid : canonicalIdentity,
+            field === "committer" ? invalid : canonicalIdentity);
+          const result = await runGateArguments(check, environment, repo);
+          expect(result.exitCode).toBe(1);
+          expect(result.stdout.toString()).toContain(`${field} identity contains known_value`);
+          expect(result.stdout.toString()).toContain("known_value: 1\n");
+        });
+      }
+    }
+
+    test("uses the owner identity bound at lane launch when run in the stage", async () => {
+      const { repo, environment } = await ownerFixture();
+      await commitWithIdentities(repo, "Fixture subject", canonicalIdentity, canonicalIdentity);
+      const result = await runGateArguments(check, {
+        ...environment,
+        LLV_GATE_STATE_DIR: "",
+        LLV_REPOSITORY_PUBLICATION_IDENTITY: JSON.stringify({ policy: "repository", env: {
+          GIT_AUTHOR_NAME: canonicalIdentity.name, GIT_AUTHOR_EMAIL: canonicalIdentity.email,
+          GIT_COMMITTER_NAME: canonicalIdentity.name, GIT_COMMITTER_EMAIL: canonicalIdentity.email,
+        } }),
+      }, repo);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString()).toBe("PRIVACY GATE: PASS\n");
+    });
+
+    test("an origin alone does not establish the owner", async () => {
+      const { repo, environment } = await ownerFixture();
+      await commitWithIdentities(repo, "Fixture subject", canonicalIdentity, canonicalIdentity);
+      const result = await runGateArguments(check, { ...environment, LLV_GATE_STATE_DIR: "" }, repo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toContain("author identity contains known_value");
+    });
+
+    test("a known value in the owner address still produces a finding", async () => {
+      const { repo, environment } = await ownerFixture();
+      await commitWithIdentities(repo, "Fixture subject", canonicalIdentity, canonicalIdentity);
+      const result = await runGateArguments(check, {
+        ...environment, LLV_PRIVACY_KNOWN_VALUES: [canonicalIdentity.name, canonicalIdentity.email].join("\n"),
+      }, repo);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toContain("author identity contains known_value");
+    });
+
+    for (const label of ["commit body", "co-author trailer", "sign-off trailer", "file content"] as const) {
+      test(`still reports the owner name in ${label}`, async () => {
+        const { repo, environment } = await ownerFixture();
+        const name = canonicalIdentity.name;
+        const body = {
+          "commit body": name,
+          "co-author trailer": `Co-Authored-By: ${name} <${roleAddress}>`,
+          "sign-off trailer": `Signed-Off-By: ${name} <${roleAddress}>`,
+          "file content": "Fixture body",
+        }[label];
+        if (label === "file content") {
+          writeFileSync(join(repo, "publication.txt"), name);
+          await runGit(repo, ["add", "publication.txt"]);
+        }
+        await commitWithIdentities(repo, `Fixture subject\n\n${body}`, canonicalIdentity, canonicalIdentity);
+        const result = await runGateArguments(
+          label === "file content" ? [...check, "--added-lines"] : check, environment, repo,
+        );
+        expect(result.exitCode).toBe(1);
+        expect(result.stdout.toString()).toContain("known_value: 1\n");
+        expect(result.stdout.toString()).toContain(label === "file content" ? "commit_content:" : "commit_message:");
+        expect(result.stdout.toString()).not.toContain("merge_boundary:");
+      });
+    }
+
+    test("without commit checks the gate reads files and ignores commit metadata", async () => {
+      const { repo, environment } = await ownerFixture();
+      await commitWithIdentities(repo, otherName, { ...canonicalIdentity, name: otherName }, quietIdentity);
+      const clean = await runGateArguments(["--base", "main"], environment, repo);
+      expect(clean.exitCode).toBe(0);
+      expect(clean.stdout.toString()).toBe("PRIVACY GATE: PASS\n");
+      writeFileSync(join(repo, "publication.txt"), canonicalIdentity.name);
+      const file = await runGateArguments(["--paths", "publication.txt"], environment, repo);
+      expect(file.exitCode).toBe(1);
+      expect(file.stdout.toString()).toContain("known_value: 1\n");
+    });
+  });
+
   async function identityField(repo: string, format: string): Promise<string> {
     const result = await runPrivacyTestProcess({
       cmd: ["git", "-C", repo, "log", "-1", `--format=${format}`, "HEAD"],

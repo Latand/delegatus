@@ -266,6 +266,12 @@ the forge issues it so an account's own address is not what its commits carry.
 That reading is the merge boundary only — it changes nothing about what you may
 write into a message, a doc or a fixture, where the paragraph above still holds.
 
+Local commit inspection allows a known-value match in the recorded author or
+committer name when the same identity matches the lane owner's configured
+display name and forge-issued no-reply mailbox. The gate uses the launcher's
+bound identity or the publisher's authenticated account cache and Git name.
+This applies only to the name field in commit metadata.
+
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.
 The local hooks use the same fingerprints with `--require-known-values`.
