@@ -155,12 +155,11 @@ export interface PrototypeTelegramPost {
   reason?: string;
   /** The selection's privacy-safe subreason when reason is no_target. */
   destinationDetail?: OwnerDestinationDetail;
-  /** For a thrown failure: the error class and a short message with tokens,
-      ids, paths and quoted text removed (telegramPostFailureDetail). */
+  /** Fixed diagnostic for a thrown failure. */
   reasonDetail?: string;
-  /** The seat wake that carried this failure to the project seat. A failure is
-      announced once per receipt key, so a successor seat does not receive it
-      again; a resend writes a new receipt without this mark. */
+  /** Identifies a wake-eligible failure occurrence across same-key retries. */
+  failureId?: string;
+  /** The seat wake that carried this failure occurrence to the project seat. */
   seatNotified?: { at: string; conversationId: string; seatEpoch: number | null };
 }
 export interface PrototypeMediaView extends PrototypeMedia { available: boolean; url: string | null }

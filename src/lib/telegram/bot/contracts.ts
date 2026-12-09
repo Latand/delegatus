@@ -32,45 +32,52 @@ export type TelegramBotMemberStatus = "creator" | "administrator" | "member" | "
 
 /** Refusals and failures the bot surfaces. The operator route, the agent route
     and the MCP tools share this one vocabulary. */
-export type TelegramBotErrorCode =
-  | "invalid_token"
-  | "not_a_bot"
-  | "bot_already_connected"
-  | "bot_not_connected"
-  | "token_rejected"
-  | "chat_unknown"
-  | "chat_reference_invalid"
-  | "chat_not_allowed"
-  | "bot_not_in_chat"
-  | "clone_files_unsupported"
-  | "alias_invalid"
-  | "alias_taken"
-  | "text_empty"
-  | "text_too_long"
-  | "photo_invalid"
-  | "document_invalid"
-  | "document_outside_roots"
-  | "document_forbidden_path"
-  | "document_type"
-  | "document_too_large"
-  | "document_secret"
-  | "document_roots_invalid"
-  | "format_invalid"
-  | "reaction_invalid"
-  | "reaction_not_allowed"
-  | "reaction_limit_reached"
-  | "reaction_paid_unsupported"
-  | "reaction_uncertain"
-  | "not_enough_rights"
-  | "forbidden"
-  | "rate_limited"
-  | "send_uncertain"
-  | "send_partial"
-  | "bad_request"
-  | "network_failed"
-  | "timed_out"
-  | "telegram_failed"
-  | "storage_unsafe";
+export const TELEGRAM_BOT_ERROR_TEXT = Object.freeze({
+  invalid_token: "The bot token is invalid",
+  not_a_bot: "The credential does not identify a bot",
+  bot_already_connected: "A bot is already connected",
+  bot_not_connected: "No eligible Telegram bot is connected",
+  token_rejected: "Telegram rejected the bot token",
+  chat_unknown: "The chat could not be found",
+  chat_reference_invalid: "The chat reference is invalid",
+  chat_not_allowed: "Posting to the chat is not allowed",
+  bot_not_in_chat: "The bot cannot access the chat",
+  clone_files_unsupported: "The clone cannot send files",
+  alias_invalid: "The chat alias is invalid",
+  alias_taken: "The chat alias is already in use",
+  text_empty: "The message is empty",
+  text_too_long: "The message exceeds the text limit",
+  photo_invalid: "The photo is invalid",
+  document_invalid: "The document is invalid",
+  document_outside_roots: "The document is outside the allowed folders",
+  document_forbidden_path: "The document path is forbidden",
+  document_type: "The document type is unsupported",
+  document_too_large: "The document exceeds the size limit",
+  "document_secret": "The document contains private material",
+  document_roots_invalid: "The allowed document folders are invalid",
+  format_invalid: "Telegram could not parse the message formatting",
+  reaction_invalid: "The reaction is invalid",
+  reaction_not_allowed: "The reaction is not allowed",
+  reaction_limit_reached: "The reaction limit was reached",
+  reaction_paid_unsupported: "Bots cannot set paid reactions",
+  reaction_uncertain: "Telegram did not confirm the reaction",
+  not_enough_rights: "The bot lacks permission to post",
+  forbidden: "Telegram refused permission to post",
+  rate_limited: "Telegram is rate-limiting this send",
+  send_uncertain: "Telegram did not confirm the send",
+  send_partial: "Telegram confirmed only part of the send",
+  bad_request: "Telegram refused the message",
+  network_failed: "The connection to Telegram failed",
+  timed_out: "Telegram did not answer in time",
+  telegram_failed: "Telegram failed to handle the request",
+  storage_unsafe: "The Telegram store is unsafe",
+});
+
+export type TelegramBotErrorCode = keyof typeof TELEGRAM_BOT_ERROR_TEXT;
+
+export function isTelegramBotErrorCode(value: unknown): value is TelegramBotErrorCode {
+  return typeof value === "string" && Object.hasOwn(TELEGRAM_BOT_ERROR_TEXT, value);
+}
 
 /** The codes a caller may retry under a NEW clientRequestId. Everything else
     either needs the operator or would post twice. */

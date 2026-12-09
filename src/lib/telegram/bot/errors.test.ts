@@ -35,3 +35,24 @@ test("a subclass keeps its own prototype check", async () => {
   const copy = await bundleCopy();
   expect(new copy.TelegramBotError("chat_not_allowed", "refused") instanceof BridgeReportTelegramAdmissionRefusal).toBe(false);
 });
+
+test("the shared brand requires a native error, an own marker and an own allowlisted code", () => {
+  const brand = Symbol.for("delegatus.telegram.bot.error");
+  const branded = { [brand]: true, code: "forbidden" };
+  const getter = () => { throw new Error("accessor was invoked"); };
+  const marked = (error: Error) => Object.defineProperty(error, brand, { value: true });
+  const inherited = Object.setPrototypeOf(new Error(), Object.assign(new Error(), branded));
+  Object.defineProperty(inherited, "code", { value: "forbidden" });
+  const inheritedCode = Object.setPrototypeOf(marked(new Error()), Object.assign(new Error(), { code: "forbidden" }));
+  const cases = [
+    branded,
+    Object.assign(Object.create(TelegramBotError.prototype), branded),
+    inherited,
+    inheritedCode,
+    Object.assign(marked(new Error()), { code: "constructor" }),
+    Object.assign(marked(new Error()), { code: 429 }),
+    Object.defineProperty(marked(new Error()), "code", { get: getter }),
+    Object.defineProperty(Object.assign(new Error(), { code: "forbidden" }), brand, { get: getter }),
+  ];
+  for (const value of cases) expect(value instanceof TelegramBotError).toBe(false);
+});

@@ -610,14 +610,15 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
   const { clearSeatRoundsForTests, insertSeatRound, findSeatRound } = await import("@/lib/prototypeReview/seatRounds");
   const { mutatePrototypeRound } = await import("@/lib/prototypeReview/store");
   const { seatTickStateForEpoch } = await import("./seatTickState");
-  const failed = (key: string) => {
+  const failed = (key: string, failureId: string) => {
     const round = { ...telegramRound(key), taskId: null, project: PROJECT };
-    round.telegramPost = { key: round.id, state: "failed" as const, reason: "unavailable", reasonDetail: "SessionStorageError: refused", at: new Date(NOW).toISOString() };
+    round.telegramPost = { key: round.id, state: "failed" as const, reason: "unavailable",
+      failureId, reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly", at: new Date(NOW).toISOString() };
     return round;
   };
   const raised = (input: Awaited<ReturnType<typeof gather>>) => input.signals.filter(s => s.id.startsWith("prototype-telegram:")).map(s => s.id).sort();
-  const id = (round: { id: string }) => `prototype-telegram:${round.id}:${round.id}`;
-  const carried = failed("carried-form"), later = failed("later-form"), answered = failed("answered-form");
+  const id = (round: ReturnType<typeof failed>) => `prototype-telegram:failure:${round.id}:${round.telegramPost.failureId}`;
+  const carried = failed("carried-form", "first"), later = failed("later-form", "second"), answered = failed("answered-form", "answered");
   answered.decision = { chosen: [1], comment: "", at: new Date(NOW).toISOString(),
     delivery: { state: "acknowledged", clientMessageId: "answer", conversationId: CONVERSATION, text: "Answer" } };
   clearSeatRoundsForTests();
@@ -627,7 +628,7 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
     expect(raised(first)).toEqual([id(carried)]);
     const decision = seatTickDecision(first);
     expect(decision.verdict.kind).toBe("wake");
-    expect(JSON.stringify(decision.verdict)).toContain("SessionStorageError: refused");
+    expect(JSON.stringify(decision.verdict)).toContain("UnknownError[unavailable]: Telegram post failed unexpectedly");
     // The wake lands on the seat: its shown items are committed as production does.
     const landed = seatTickWakeCommit({ ...decision.state, outstandingWake: { clientMessageId: "wake-7", conversationId: CONVERSATION, seatEpoch: 7,
       operationId: null, commit: { proposal: false, reasons: [], fingerprint: "f", eventsThrough: 0, children: [] } } },
@@ -649,10 +650,11 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
 
     // A resend that fails again writes a new receipt, which is a new failure.
     mutatePrototypeRound(null, carried.id, held => {
-      held.telegramPost = { key: `${carried.id}:resend:again`, state: "failed", reason: "unavailable", at: new Date(NOW).toISOString() };
+      held.telegramPost = { key: `${carried.id}:resend:again`, state: "failed", reason: "unavailable",
+        failureId: "resend", at: new Date(NOW).toISOString() };
     });
     const resent = await gather({ seatConversationId: successor, seatEpoch: 8 }, seatTickStateForEpoch(landed, 8));
-    expect(raised(resent)).toEqual([`prototype-telegram:${carried.id}:${carried.id}:resend:again`, id(later)].sort());
+    expect(raised(resent)).toEqual([`prototype-telegram:failure:${carried.id}:resend`, id(later)].sort());
   } finally {
     clearSeatRoundsForTests();
   }

@@ -4,20 +4,11 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { linkedContext, runsElsewhere } from "@/lib/links/linked";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { SeatTickSignalInput } from "@/lib/monitor/types";
-import type { OwnerDestinationReason } from "@/lib/externalRelay/ownerDestination";
 import type { PrototypeReviewRound } from "./types";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { mutatePrototypeRound } from "./store";
-
-// Configuration refusals cannot improve on resend. Keep their durable receipts
-// readable without creating a new wake obligation for every form and post key.
-const destinationConfigurationReasons = {
-  no_relay: true, paused: true, no_target: true, not_configured: true, invalid_owner: true,
-} satisfies Record<OwnerDestinationReason, true>;
-
-export function isTelegramDestinationConfigurationReason(reason: string | undefined): boolean {
-  return Object.hasOwn(destinationConfigurationReasons, reason ?? "");
-}
+import { isTelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
+import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
 
 /** A dismissed round, read as the review list reads it: the dismissal names
     this round and the same task (or none). An unreadable store dismisses nothing. */
@@ -40,14 +31,17 @@ export interface TelegramPostSignalDelivery {
   acknowledge?: (round: PrototypeReviewRound, recipient: TelegramPostSignalRecipient) => boolean;
 }
 
-/** Mark this receipt key as announced, unless a resend replaced it meanwhile. */
+/** Mark the observed failure, provided it still occupies the receipt. */
 export function markTelegramPostSeatNotified(round: PrototypeReviewRound, recipient: TelegramPostSignalRecipient, at = new Date()): boolean {
-  const key = round.telegramPost?.key;
-  if (!key) return false;
+  const post = round.telegramPost;
+  if (!post) return false;
   try {
     return mutatePrototypeRound(round.taskId, round.id, held => {
-      if (held.telegramPost?.key !== key || !["failed", "uncertain"].includes(held.telegramPost.state)) return false;
-      if (!held.telegramPost.seatNotified) held.telegramPost.seatNotified = { at: at.toISOString(), ...recipient };
+      const current = held.telegramPost;
+      if (!current || (current.state !== "failed" && current.state !== "uncertain")) return false;
+      if (current.failureId !== post.failureId || current.key !== post.key || current.at !== post.at
+        || current.state !== post.state || current.reason !== post.reason) return false;
+      if (!current.seatNotified) current.seatNotified = { at: at.toISOString(), ...recipient };
       return true;
     });
   } catch { return false; /* A busy or missing store keeps the signal for the next check. */ }
@@ -86,13 +80,16 @@ function telegramFailureSignals(rounds: readonly PrototypeReviewRound[], deliver
   const acknowledge = delivery?.acknowledge ?? markTelegramPostSeatNotified;
   return failing.filter(round => telegramFailureRaised(round, dismissed)).flatMap(r => {
     const post = r.telegramPost!;
-    // Records written before the cause was kept retain their exact label, so
-    // the version a seat was already shown still matches it.
-    const cause = post.reasonDetail ? ` (${post.reasonDetail})` : "";
-    const signal = { id: `prototype-telegram:${r.id}:${post.key}`, actionable: true,
-      label: `Prototype Telegram post ${post.state}: ${post.reason ?? "unavailable"}${cause}; reviewId ${r.id}. ${post.state === "uncertain"
-        ? "Check which parts reached Telegram using the existing receipt."
-        : "Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId."}` };
+    const reason = isTelegramBotErrorCode(post.reason) || post.reason === "destination_unavailable" ? post.reason : "unavailable";
+    const detail = post.failureId && post.reasonDetail ? telegramPostFailureDetail(reason) : undefined;
+    const guidance = post.state === "uncertain" ? "Check which parts reached Telegram using the existing receipt."
+      : "Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId.";
+    const label = (code: string, cause?: string) =>
+      `Prototype Telegram post ${post.state}: ${code}${cause ? ` (${cause})` : ""}; reviewId ${r.id}. ${guidance}`;
+    const signal = {
+      id: post.failureId ? `prototype-telegram:failure:${r.id}:${post.failureId}` : `prototype-telegram:${r.id}:${post.key}`,
+      actionable: true, label: label(reason, detail),
+    };
     // A landed wake carried it: its landing recorded the signal, and that
     // record survives rotation, so no seat is woken for it again. It is also
     // written on the round, which outlives the bounded record.
@@ -101,9 +98,12 @@ function telegramFailureSignals(rounds: readonly PrototypeReviewRound[], deliver
       if (landed.conversationId) acknowledge(r, { conversationId: landed.conversationId, seatEpoch: landed.seatEpoch });
       return [];
     }
-    // A wake this seat was shown before landings were recorded.
-    if (delivery?.recipient && delivery.versionOf && delivery.shown?.includes(delivery.versionOf(signal))
-      && acknowledge(r, delivery.recipient)) return [];
+    // Older rows can have only the current seat's version of the original
+    // label. Hash it for matching without returning its stored prose in a wake.
+    if (!post.failureId && delivery?.recipient && delivery.versionOf && delivery.shown?.length) {
+      const legacy = { ...signal, label: label(post.reason ?? "unavailable", post.reasonDetail) };
+      if (delivery.shown.includes(delivery.versionOf(legacy)) && acknowledge(r, delivery.recipient)) return [];
+    }
     return [signal];
   });
 }

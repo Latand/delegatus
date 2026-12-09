@@ -1,6 +1,6 @@
-import { RETRYABLE_TELEGRAM_BOT_CODES, type TelegramBotErrorCode, type TelegramBotRefusal } from "./contracts";
+import { types } from "node:util";
+import { isTelegramBotErrorCode, RETRYABLE_TELEGRAM_BOT_CODES, TELEGRAM_BOT_ERROR_TEXT, type TelegramBotErrorCode, type TelegramBotRefusal } from "./contracts";
 import type { BotCallResult } from "./transport";
-import type { ChatRow } from "./store";
 
 /* The production build compiles this module more than once: the
    instrumentation bundle (which creates the shared bot service on globalThis
@@ -13,10 +13,11 @@ const TELEGRAM_BOT_ERROR_BRAND = Symbol.for("delegatus.telegram.bot.error");
 
 export class TelegramBotError extends Error {
   static [Symbol.hasInstance](value: unknown): boolean {
-    // Subclasses keep ordinary prototype checks; only the base class is shared.
-    if (this !== TelegramBotError) return Function.prototype[Symbol.hasInstance].call(this, value);
-    return typeof value === "object" && value !== null
-      && (value as { [TELEGRAM_BOT_ERROR_BRAND]?: unknown })[TELEGRAM_BOT_ERROR_BRAND] === true;
+    if (!types.isNativeError(value)) return false;
+    // Subclasses still require their own prototype as well as a valid brand.
+    if (this !== TelegramBotError && !Function.prototype[Symbol.hasInstance].call(this, value)) return false;
+    return Object.getOwnPropertyDescriptor(value, TELEGRAM_BOT_ERROR_BRAND)?.value === true
+      && isTelegramBotErrorCode(Object.getOwnPropertyDescriptor(value, "code")?.value);
   }
 
   constructor(
@@ -34,34 +35,34 @@ export class TelegramBotError extends Error {
   }
 }
 
-/** Telegram's refusal of a send, as one of our codes. */
-export function sendFailure(result: Extract<BotCallResult, { ok: false }>, chat: ChatRow): TelegramBotError {
-  if (result.classified) return new TelegramBotError(result.classified.code,
-    result.classified.code === "rate_limited" ? `Celestia is rate-limiting sends; retry after ${result.retryAfterSeconds ?? 1} s`
-      : result.classified.code === "send_uncertain" ? "Celestia could not confirm the send; keep the same send key to avoid a duplicate"
-        : result.description ?? `Celestia refused the clone send to ${chat.alias ?? chat.chatId} (${result.classified.code})`,
-    result.retryAfterSeconds === null ? {} : { retryAfterSeconds: result.retryAfterSeconds });
-  // Keep the cause ahead of titles and advice in bounded bridge diagnostics.
-  const detail = result.description ? `Telegram: ${result.description}; ` : "";
+/** Classify the provider response and expose only controlled messages. */
+export function sendFailure(result: Extract<BotCallResult, { ok: false }>): TelegramBotError {
+  if (result.classified) {
+    const { code } = result.classified;
+    const seconds = result.retryAfterSeconds;
+    const message = code === "rate_limited" ? `Celestia is rate-limiting sends; retry after ${seconds ?? 1} s`
+      : code === "send_uncertain" ? "Celestia could not confirm the send; keep the same send key to avoid a duplicate"
+        : TELEGRAM_BOT_ERROR_TEXT[code];
+    return new TelegramBotError(code, message, seconds === null ? {} : { retryAfterSeconds: seconds });
+  }
   if (result.kind === "unreachable") return new TelegramBotError("network_failed", "Telegram could not be reached, so nothing was sent");
-  /* A connection that failed after it opened may have carried the post. */
-  if (result.kind === "network_failed") return new TelegramBotError("network_failed", "the connection to Telegram failed; the message may or may not have been posted");
-  if (result.kind === "timed_out") return new TelegramBotError("timed_out", "Telegram did not answer in time; the message may or may not have been posted");
+  if (result.kind === "network_failed") return new TelegramBotError("network_failed", "The connection to Telegram failed. The post may have reached Telegram");
+  if (result.kind === "timed_out") return new TelegramBotError("timed_out", "Telegram did not answer in time. The post may have reached Telegram");
   if (result.status === 429) {
-    return new TelegramBotError("rate_limited", `${detail}Telegram is rate-limiting this bot; retry after ${result.retryAfterSeconds ?? 1} s`, { retryAfterSeconds: result.retryAfterSeconds ?? 1 });
+    const seconds = result.retryAfterSeconds ?? 1;
+    return new TelegramBotError("rate_limited", `Telegram is rate-limiting this bot; retry after ${seconds} s`, { retryAfterSeconds: seconds });
   }
-  if (result.status === 401 || result.status === 404) return new TelegramBotError("token_rejected", `${detail}Telegram rejected the bot token; the operator must paste a new one in the Telegram panel`);
-  if (result.status === 403) {
-    return new TelegramBotError("forbidden", `${detail}Telegram refused the post to ${chat.title}: the bot was blocked or removed, lacks the right to post, or the user never wrote to it`);
+  if (result.status === 401 || result.status === 404) return new TelegramBotError("token_rejected", "Telegram rejected the bot token. Replace it in the Telegram panel");
+  if (result.status === 403) return new TelegramBotError("forbidden", "Telegram refused the post: the bot was blocked or removed, lacks the right to post, or the user never wrote to it");
+  if (result.status === 400 && /CHANNEL_PRIVATE|can't access the chat|cannot access the chat|chat not found/i.test(result.description ?? "")) {
+    return new TelegramBotError("bot_not_in_chat", TELEGRAM_BOT_ERROR_TEXT.bot_not_in_chat);
   }
-  if (result.status === 400 && /CHANNEL_PRIVATE|can't access the chat|cannot access the chat/i.test(result.description ?? "")) {
-    return new TelegramBotError("bot_not_in_chat", `${detail}the bot cannot access this chat`);
+  if (result.status === 400 && /not enough rights|have no rights|CHAT_WRITE_FORBIDDEN|CHAT_SEND_.*_FORBIDDEN|TOPIC_CLOSED/i.test(result.description ?? "")) {
+    return new TelegramBotError("not_enough_rights", TELEGRAM_BOT_ERROR_TEXT.not_enough_rights);
   }
-  if (result.status === 400 && /chat not found/i.test(result.description ?? "")) return new TelegramBotError("bot_not_in_chat", `${detail}the bot cannot see this chat`);
-  if (result.status === 400 && /not enough rights|have no rights|CHAT_WRITE_FORBIDDEN|CHAT_SEND_.*_FORBIDDEN|TOPIC_CLOSED/i.test(result.description ?? "")) return new TelegramBotError("not_enough_rights", `${detail}the bot may not post here`);
   if (result.status === 400 && /parse entities|can't parse|unsupported start tag|unexpected end tag/i.test(result.description ?? "")) {
-    return new TelegramBotError("format_invalid", `${detail}Telegram could not parse the HTML formatting`);
+    return new TelegramBotError("format_invalid", TELEGRAM_BOT_ERROR_TEXT.format_invalid);
   }
-  if (result.status !== null && result.status >= 500) return new TelegramBotError("telegram_failed", `${detail}Telegram failed to handle the request`);
-  return new TelegramBotError("bad_request", `${detail}Telegram refused the message`);
+  if (result.status !== null && result.status >= 500) return new TelegramBotError("telegram_failed", TELEGRAM_BOT_ERROR_TEXT.telegram_failed);
+  return new TelegramBotError("bad_request", TELEGRAM_BOT_ERROR_TEXT.bad_request);
 }

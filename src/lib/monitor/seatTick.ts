@@ -2574,8 +2574,8 @@ export function seatTickWakeCommit(
   };
 }
 
-/** The Telegram failure signals this landing showed, with the seat it showed
-    them to, merged into the bounded record a rotation keeps. */
+/** Credit the failure occurrence carried by the wake, even if the form has
+    since retried under the same send key. Rotation keeps this bounded ledger. */
 function telegramFailuresLanded(state: SeatTickProjectState, commit: SeatTickWakeCommit, agendaVersions: readonly string[]): Pick<SeatTickProjectState, "telegramFailuresShown"> {
   const landed = (commit.telegramFailuresShown ?? []).filter(entry => agendaVersions.includes(entry.version)).map(entry => entry.id);
   if (!landed.length) return {};

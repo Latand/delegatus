@@ -64,7 +64,7 @@ export class BotSelector {
       let member: boolean | null = null;
       let reason: string | null = null;
       if (!result.ok) {
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
         if (!mayFallback(result, error.code)) return null;
         reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
@@ -86,7 +86,7 @@ export class BotSelector {
           const full = await bot.transport.call<{ permissions?: Record<string, unknown> }>("getChat", { chat_id: Number(chat.chatId) }, { timeoutMs: 5000 });
           if (full.ok) rights = full.result?.permissions ?? {};
           else {
-            const error = sendFailure(full, chat);
+            const error = sendFailure(full);
             if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
             if (!mayFallback(full, error.code)) return null;
             reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
@@ -331,7 +331,7 @@ export class BotSelector {
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
-            const error = sendFailure(result, chat);
+            const error = sendFailure(result);
             await record(selected, error, "send");
             if (!selected.clone && mayFallback(result, error.code)) await refreshRefusal(selected, result, error);
             await delivery("refused");
@@ -453,7 +453,7 @@ export class BotSelector {
           return result;
         }
         if (result.migrateToChatId) { retryBot = bot.id; return result; }
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (!mayFallback(result, error.code)) {
           await record(bot, error, "send");
           await delivery("refused");
