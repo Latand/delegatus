@@ -39,8 +39,10 @@ export interface CodexSleepEvent {
   phase: "started" | "completed";
   item: Record<string, unknown>;
   observation?: CodexSleepObservation;
+  legacyReceivedAt?: string;
 }
 type Event = RuntimeEvent extends infer E ? E extends RuntimeEvent ? Omit<E, "seq"> : never : never;
+type ObservationSource = "live" | "history" | "buffered";
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
 const itemKind = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(value);
 const timestamp = (value: unknown, now: number): value is number =>
@@ -120,11 +122,20 @@ export class TurnSilence {
   restoreCodexSleeps(turn: string, items: readonly CodexSleepEvent[]): void {
     if (this.ports.engine !== "codex" || this.turn !== turn || !this.current()) return;
     const revision = this.revision;
-    for (const event of items) this.observeSleep(event, true);
-    if (this.revision !== revision) this.checkpointSleeps();
+    for (const event of items) this.observeSleep(event, "history");
+    if (this.revision !== revision) this.checkpointAndArm();
   }
 
-  observe(event: Event, restored = false): void {
+  observeBufferedCodexEvents(turn: string, events: readonly Event[]): void {
+    if (this.ports.engine !== "codex" || this.turn !== turn || !this.current()) return;
+    const revision = this.revision;
+    const lastItemKind = this.lastItemKind;
+    for (const event of events) this.observe(event, "buffered");
+    if (this.turn === turn && (this.revision !== revision || this.lastItemKind !== lastItemKind)) this.checkpointAndArm();
+  }
+
+  observe(event: Event, source: ObservationSource = "live"): void {
+    const restored = source === "history";
     if (!this.current()) { this.stop(); return; }
     if (event.kind === "turn-started") {
       if (this.turn === event.turnId) return;
@@ -189,7 +200,9 @@ export class TurnSilence {
     if (event.kind === "item") {
       const item = object(event.item);
       if (this.ports.engine === "codex" && item.type === "sleep") {
-        if (!restored) this.observeSleep({ item, phase: event.phase, observation: event.codexSleepObservation }, false);
+        if (!restored) this.observeSleep({
+          item, phase: event.phase, observation: event.codexSleepObservation ?? this.captureCodexSleepObservation(),
+        }, source);
         return;
       }
       const message = object(item.message);
@@ -211,7 +224,7 @@ export class TurnSilence {
         if (event.phase === "completed" && !["inProgress", "in_progress", "running", "pending"].includes(String(item.status))) this.tools.delete(id); else this.tools.add(id);
       }
       progress ||= meaningfulModelProgress(item);
-      if (!restored && (progress || this.ports.engine === "codex" && event.accountingAt !== undefined)) {
+      if (!restored && (progress || this.ports.engine === "codex" && (source === "buffered" || event.accountingAt !== undefined))) {
         kindChanged = this.rememberItemKind(type);
       }
       if (item.type === "system" && typeof item.task_id === "string") {
@@ -227,9 +240,12 @@ export class TurnSilence {
       return;
     }
     if (progress || beforeWait !== this.tools.size + ":" + this.background.size) {
-      this.revision++; this.resetProgress(); this.activityAt = this.progressWallAt; this.holding = null; this.arm();
+      this.revision++; this.resetProgress(); this.activityAt = this.progressWallAt; this.holding = null;
+      if (source !== "buffered") this.arm();
     }
-    this.persist(kindChanged && this.ports.engine === "codex" || beforeWait !== this.tools.size + ":" + this.background.size || wasHolding && progress);
+    if (source !== "buffered") {
+      this.persist(kindChanged && this.ports.engine === "codex" || beforeWait !== this.tools.size + ":" + this.background.size || wasHolding && progress);
+    }
   }
 
   private rememberItemKind(kind: unknown): boolean {
@@ -243,32 +259,41 @@ export class TurnSilence {
     this.progressAt = this.checkpointProgressAt = this.elapsedNow();
   }
 
-  private observeSleep({ item, phase, observation }: CodexSleepEvent, restored: boolean): void {
+  private observeSleep({ item, phase, observation, legacyReceivedAt }: CodexSleepEvent, source: ObservationSource): void {
+    const restored = source === "history";
     const { id, startedAtMs, durationMs, completedAtMs } = item;
     if (typeof id !== "string" || !id || id.length > MAX_SLEEP_ID_LENGTH) return;
     const previous = this.sleeps.get(id);
     if (previous === 0 || phase === "started" && previous !== undefined) return;
 
-    const now = this.elapsedNow();
-    const clock = observation ?? this.captureCodexSleepObservation();
-    if (clock.bootEpoch !== this.bootEpoch || !timestamp(clock.elapsedAt, now) || !timestamp(clock.wallAt, Number.MAX_SAFE_INTEGER)) return;
-    let at: number | undefined;
-    let duration = 0;
-    if (phase === "started") {
-      if (!timestamp(startedAtMs, clock.wallAt) || typeof durationMs !== "number" || !Number.isInteger(durationMs)
-        || durationMs < 0 || completedAtMs !== null) return;
-      at = startedAtMs;
-      duration = Math.min(durationMs, CODEX_SLEEP_MAX_MS);
+    const clock = this.captureCodexSleepObservation();
+    const now = clock.elapsedAt;
+    let wallAt: number;
+    let elapsedAt: number;
+    if (observation) {
+      if (observation.bootEpoch !== this.bootEpoch || !timestamp(observation.elapsedAt, now)
+        || !timestamp(observation.wallAt, Number.MAX_SAFE_INTEGER)) return;
+      // The native wall clock can step before receipt. A native notification
+      // grants its bounded interval from its original Viewer receipt.
+      ({ wallAt, elapsedAt } = observation);
     } else {
-      if (timestamp(completedAtMs, clock.wallAt)) at = completedAtMs;
-      else if (previous !== undefined && !restored) at = clock.wallAt;
-      else if (previous === undefined) return;
+      // Older ledgers kept a wall receipt only. A resume snapshot that lacks
+      // both receipt provenance and lifecycle timestamps cannot start a wait.
+      const nativeAt = phase === "started" ? startedAtMs : completedAtMs;
+      const at = legacyReceivedAt === undefined ? nativeAt : Date.parse(legacyReceivedAt);
+      if (!timestamp(at, legacyReceivedAt === undefined ? clock.wallAt : Number.MAX_SAFE_INTEGER)) return;
+      wallAt = at;
+      elapsedAt = now - Math.max(0, clock.wallAt - wallAt);
     }
-    // Measure the native event's age against its original receipt clock, so
-    // draining a buffer or reopening the ledger cannot renew its protection.
-    const elapsedAt = at === undefined ? undefined : clock.elapsedAt - (clock.wallAt - at);
-    const deadline = phase === "started" && elapsedAt !== undefined ? elapsedAt + duration + CODEX_SLEEP_GRACE_MS : 0;
-    if (phase === "started" && deadline <= 0) return;
+
+    let deadline = 0;
+    if (phase === "started") {
+      if (startedAtMs !== undefined && !timestamp(startedAtMs, Number.MAX_SAFE_INTEGER)
+        || typeof durationMs !== "number" || !Number.isInteger(durationMs) || durationMs < 0
+        || completedAtMs != null) return;
+      deadline = elapsedAt + Math.min(durationMs, CODEX_SLEEP_MAX_MS) + CODEX_SLEEP_GRACE_MS;
+      if (deadline <= 0) return;
+    }
 
     if (previous === undefined && this.sleeps.size >= MAX_SLEEP_ITEMS) {
       for (const [oldId, wakeAt] of this.sleeps) {
@@ -280,19 +305,19 @@ export class TurnSilence {
     }
     this.sleeps.set(id, deadline);
     this.revision++;
-    if (!restored || this.lastItemKind === null || elapsedAt !== undefined && elapsedAt > this.checkpointProgressAt) {
+    if (!restored || this.lastItemKind === null || elapsedAt > this.checkpointProgressAt) {
       this.lastItemKind = "sleep";
     }
-    if (at !== undefined && elapsedAt !== undefined && elapsedAt >= this.checkpointProgressAt) {
-      this.activityAt = this.progressWallAt = at;
+    if (elapsedAt >= this.checkpointProgressAt) {
+      this.activityAt = this.progressWallAt = wallAt;
       this.progressAt = Math.max(this.progressAt, elapsedAt);
       this.checkpointProgressAt = elapsedAt;
       if (!restored) this.holding = null;
     }
-    if (!restored) this.checkpointSleeps();
+    if (source === "live") this.checkpointAndArm();
   }
 
-  private checkpointSleeps(): void {
+  private checkpointAndArm(): void {
     this.persist(true);
     this.arm(this.holding === null ? undefined : 0);
   }

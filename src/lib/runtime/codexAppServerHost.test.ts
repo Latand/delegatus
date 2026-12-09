@@ -4459,7 +4459,8 @@ describe("CodexAppServerHost", () => {
       pidAlive: () => false, signalProcess: () => {}, readProtocolVersion: () => "0.174.0",
       turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } } });
     try {
-      const deadline = source === "buffered-completion" ? completedAtMs + TURN_SILENCE_MS : base + durationMs + CODEX_SLEEP_GRACE_MS;
+      const deadline = source === "buffered-completion" ? completedAtMs + TURN_SILENCE_MS
+        : (source === "buffered-start" ? completedAtMs : base) + durationMs + CODEX_SLEEP_GRACE_MS;
       now = deadline - 1;
       await check!();
       expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
@@ -4469,6 +4470,95 @@ describe("CodexAppServerHost", () => {
       expect(eventStore.load(threadId)).toContainEqual(expect.objectContaining({
         kind: "item", item: expect.objectContaining({ reason: TURN_SILENCE_REASON, lastItemKind: "sleep" }),
       }));
+    } finally { await host.release(); }
+  });
+
+  test.each(["started", "completed", "history"])("adoption handles a bare base-version sleep ledger item: %s", async source => {
+    const threadId = `legacy-sleep-adoption-${source}`, turnId = "active-turn";
+    const base = Date.parse("2026-11-01T00:00:00Z");
+    const received = base + 60_000, completed = received + 60_000, durationMs = 1_800_000;
+    let now = base, check: (() => Promise<void>) | undefined;
+    const turnSilence = {
+      now: () => now,
+      elapsedClock: { bootEpoch: "fixture-boot", now: () => 10_000 + now - base },
+      schedule: (callback: () => Promise<void>) => { check = callback; return () => { if (check === callback) check = undefined; }; },
+    };
+    const prior = new TurnSilence({ engine: "codex", artifactPath: () => null,
+      state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
+      current: () => true, expire: () => {}, hold: () => {} }, turnSilence);
+    prior.observe({ kind: "turn-started", turnId }); prior.stop();
+    const item = { type: "sleep", id: "legacy-sleep", durationMs };
+    const eventStore = new FileRuntimeEventStore(path.join(metadataState, "legacy-sleep-ledger"));
+    eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
+    eventStore.append(threadId, {
+      kind: "item", turnId, phase: "started", item, seq: 2,
+      ...(source !== "history" ? { accountingAt: new Date(received).toISOString() } : {}),
+    });
+    if (source !== "started") eventStore.append(threadId, {
+      kind: "item", turnId, phase: "completed", item, seq: 3,
+      ...(source === "completed" ? { accountingAt: new Date(completed).toISOString() } : {}),
+    });
+    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [item] }],
+      { type: "active", activeFlags: ["running"] });
+    now = received + 300_000;
+    const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
+      pidAlive: () => false, signalProcess: () => {}, readProtocolVersion: () => "0.174.0", turnSilence });
+    try {
+      const progress = source === "history" ? base : source === "started" ? received : completed;
+      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(progress);
+      const deadline = source === "started" ? received + durationMs + CODEX_SLEEP_GRACE_MS
+        : progress + TURN_SILENCE_MS + (source === "history" ? 30_000 : 0);
+      now = deadline - 1;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
+      now = deadline;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "dead" });
+      expect(eventStore.load(threadId)).toContainEqual(expect.objectContaining({
+        kind: "item", item: expect.objectContaining({ reason: TURN_SILENCE_REASON, lastItemKind: source === "history" ? null : "sleep" }),
+      }));
+    } finally { await host.release(); }
+  });
+
+  test("fresh buffered model output renews an already recorded turn and updates its stop receipt", async () => {
+    const threadId = "silence-adoption-buffered-model-output", turnId = "active-turn";
+    const base = Date.parse("2026-11-01T00:00:00Z");
+    let now = base, check: (() => Promise<void>) | undefined;
+    const turnSilence = {
+      now: () => now,
+      schedule: (callback: () => Promise<void>) => { check = callback; return () => { if (check === callback) check = undefined; }; },
+    };
+    const prior = new TurnSilence({ engine: "codex", artifactPath: () => null,
+      state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
+      current: () => true, expire: () => {}, hold: () => {} }, turnSilence);
+    prior.observe({ kind: "turn-started", turnId });
+    prior.observe({ kind: "item", turnId, phase: "completed", item: { type: "sleep", id: "settled-sleep", durationMs: 60_000 } });
+    prior.stop();
+    const item = { type: "agentMessage", id: "buffered-answer", text: "" };
+    const eventStore = new MemoryEventStore();
+    eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
+    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
+      { type: "active", activeFlags: ["running"] }, [
+        { method: "item/started", params: { threadId, turnId, startedAtMs: base + 600_000, item } },
+        { method: "item/agentMessage/delta", params: { threadId, turnId, itemId: item.id, delta: "Working" } },
+      ]);
+    now = base + 600_000;
+    const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
+      shutdownGraceMs: 1, pidAlive: () => true, processIdentity: () => "fixture-buffered-output", signalProcess: (_pid, signal) => server.kill(signal),
+      readProtocolVersion: () => "0.174.0", turnSilence });
+    try {
+      const owner = (await host.health()).exitProcess;
+      expect(eventStore.load(threadId).filter(event => event.kind === "delta")).toHaveLength(1);
+      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(now);
+      const deadline = now + TURN_SILENCE_MS;
+      now = deadline - 1;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
+      now = deadline;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "dead" });
+      await host.release();
+      expect(readHostExit(owner)?.stop).toMatchObject({ path: "codex-host-fault", reason: TURN_SILENCE_REASON, lastItemKind: "agentMessage" });
     } finally { await host.release(); }
   });
 
@@ -7644,6 +7734,42 @@ test.each(["sleep", "completed", "streamed", "silent"])("live Codex %s expiry re
   } finally { await host.release(); }
 });
 
+test.each([-3_600_000, 3_600_000])("a %d ms wall-clock step before sleep receipt retains a bounded deadline", async step => {
+  const threadId = `sleep-clock-step-before-receipt-${step}`, turnId = "active-turn";
+  const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
+    { type: "active", activeFlags: ["running"] });
+  const base = Date.parse("2026-11-01T00:00:00Z");
+  const durationMs = 1_800_000;
+  let wall = base, elapsed = 10_000, check: (() => Promise<void>) | undefined;
+  const eventStore = new MemoryEventStore();
+  const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
+    pidAlive: () => false, signalProcess: () => {}, readProtocolVersion: () => "0.174.0",
+    turnSilence: {
+      now: () => wall, elapsedClock: { bootEpoch: "fixture-boot", now: () => elapsed },
+      schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; },
+    },
+  });
+  try {
+    const startedAtMs = wall;
+    wall += step;
+    server.notify("item/started", { threadId, turnId, startedAtMs, item: { type: "sleep", id: "fixture-sleep", durationMs } });
+    await waitForCondition(() => eventStore.load(threadId).some(event => event.kind === "item" && event.codexSleepObservation !== undefined),
+      "native sleep received after the clock step");
+    const remaining = durationMs + CODEX_SLEEP_GRACE_MS;
+    wall += remaining - 1;
+    elapsed += remaining - 1;
+    await check!();
+    expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
+    wall++;
+    elapsed++;
+    await check!();
+    expect(await host.health()).toMatchObject({ status: "dead" });
+    expect(eventStore.load(threadId)).toContainEqual(expect.objectContaining({
+      kind: "item", item: expect.objectContaining({ reason: TURN_SILENCE_REASON, lastItemKind: "sleep" }),
+    }));
+  } finally { await host.release(); }
+});
+
 test.skipIf(process.platform === "win32")("Codex socket direct signal retains the watchdog receipt when the group signal fails", async () => {
   const threadId = "codex-watchdog-socket-fallback", turnId = "active-turn";
   const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
@@ -7662,11 +7788,10 @@ test.skipIf(process.platform === "win32")("Codex socket direct signal retains th
   fs.chmodSync(socket, 0o600);
   const child = ownFixtureTree(spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { stdio: "ignore" }));
   const owner = captureProcessIdentity(child.pid!);
-  const groupSignals: { pid: number; signal: NodeJS.Signals }[] = [];
-  const directReceipts: NonNullable<ReturnType<typeof readHostExit>>["stop"][] = [];
+  const signals: { pid: number; signal: NodeJS.Signals; stop?: NonNullable<ReturnType<typeof readHostExit>>["stop"] }[] = [];
   const send = process.kill;
   const direct = spyOn(process, "kill").mockImplementation((pid, signal) => {
-    if (pid === owner.pid && signal === "SIGTERM") directReceipts.push(readHostExit(owner)?.stop ?? null);
+    if (pid === owner.pid && signal === "SIGTERM") signals.push({ pid, signal, stop: readHostExit(owner)?.stop ?? null });
     return send(pid, signal);
   });
   const base = Date.parse("2026-11-01T00:00:00Z");
@@ -7677,7 +7802,7 @@ test.skipIf(process.platform === "win32")("Codex socket direct signal retains th
     host = await CodexAppServerHost.adopt(threadId, {
       cwd: metadataState, eventStore: events, socketOwner: { endpoint: `codex-unix:${socket}`, process: owner },
       shutdownGraceMs: 250, readProtocolVersion: () => "0.174.0",
-      signalProcess: (pid, signal) => { groupSignals.push({ pid, signal }); throw new Error("fixture group signal failure"); },
+      signalProcess: (pid, signal) => { signals.push({ pid, signal }); throw new Error("fixture group signal failure"); },
       turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } },
     });
     server.notify("item/started", { threadId, turnId, startedAtMs: base, item: { type: "sleep", id: "fixture-sleep", durationMs: 1_800_000 } });
@@ -7685,10 +7810,12 @@ test.skipIf(process.platform === "win32")("Codex socket direct signal retains th
       "socket native sleep start");
     now = base + 1_800_000 + CODEX_SLEEP_GRACE_MS;
     await check!();
-    expect(groupSignals[0]).toEqual({ pid: -owner.pid, signal: "SIGTERM" });
-    const diagnostic = { path: "codex-host-fault", reason: TURN_SILENCE_REASON, lastItemKind: "sleep" };
-    expect(directReceipts).toEqual([expect.objectContaining({ signal: "SIGTERM", ...diagnostic })]);
     await host.release();
+    const diagnostic = { path: "codex-host-fault", reason: TURN_SILENCE_REASON, lastItemKind: "sleep" };
+    expect(signals.filter(({ signal }) => signal === "SIGTERM")).toEqual([
+      { pid: -owner.pid, signal: "SIGTERM" },
+      { pid: owner.pid, signal: "SIGTERM", stop: expect.objectContaining({ signal: "SIGTERM", ...diagnostic }) },
+    ]);
     expect(readHostExit(owner)?.stop).toMatchObject(diagnostic);
   } finally {
     direct.mockRestore();

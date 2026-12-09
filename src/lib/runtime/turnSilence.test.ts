@@ -104,7 +104,7 @@ test("malformed sleeps and items for another turn leave the silence checkpoint a
   await f.runUntil(800_000);
   const item = sleepItem("invalid", 800_000, 1_500_000);
   for (const fields of [{ durationMs: undefined }, { durationMs: NaN }, { durationMs: -1 }, { durationMs: Infinity },
-    { durationMs: "1500000" }, { startedAtMs: CLOCK_START + 800_001 }, { completedAtMs: CLOCK_START }, { id: "" }]) {
+    { durationMs: "1500000" }, { startedAtMs: NaN }, { completedAtMs: CLOCK_START }, { id: "" }]) {
     f.emit({ kind: "item", turnId: "turn", phase: "started", item: { ...item, ...fields } });
   }
   f.emit({ kind: "item", turnId: "elsewhere", phase: "started", item });
