@@ -18,6 +18,7 @@ import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
 import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
 import { isTelegramBotError } from "@/lib/telegram/bot/http";
+import { isTelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -395,7 +396,12 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     } catch (error) {
       let reason = "unavailable";
       try {
-        if (error instanceof TelegramBotError || isTelegramBotError(error)) reason = error.code;
+        if (error instanceof TelegramBotError || isTelegramBotError(error)) {
+          // Structural checks can invoke getters. Validate the captured value
+          // that will enter the receipt, even if an earlier read was valid.
+          const code: unknown = error.code;
+          if (isTelegramBotErrorCode(code)) reason = code;
+        }
       } catch { /* An uninspectable refusal must still settle the pending receipt. */ }
       const detail = telegramPostFailureDetail(reason);
       console.warn("prototype Telegram post refused", reason, detail);

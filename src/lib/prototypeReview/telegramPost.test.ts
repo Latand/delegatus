@@ -1452,6 +1452,27 @@ describe("a thrown post failure keeps its cause", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith("prototype Telegram post refused", "unavailable", detail);
   });
+  test("an unbranded refusal with a changing code getter settles as unavailable", async () => {
+    const round = telegramRound("unbranded-changing-code"); saveTasks([telegramTask([round])]);
+    const failure = Object.assign(new Error("Fixture refusal"), {
+      name: "TelegramBotError", retryable: false, extra: {},
+    });
+    let inspections = 0;
+    Object.defineProperty(failure, "code", { get() {
+      inspections++;
+      return inspections <= 2 ? "clone_files_unsupported" : Object.create(null);
+    } });
+    const warn = throwingService(failure);
+    const post = await postPrototypeReviewToTelegram(round);
+    const detail = "UnknownError[unavailable]: Telegram post failed unexpectedly";
+    expect(inspections).toBe(3);
+    expect(post).toMatchObject({ state: "failed", reason: "unavailable", key: round.id, reasonDetail: detail });
+    expect(loadTasks()[0]!.prototypeReviews![0]!.telegramPost).toEqual(post);
+    expect(await postPrototypeReviewToTelegram(round)).toEqual(post);
+    expect(inspections).toBe(3);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("prototype Telegram post refused", "unavailable", detail);
+  });
   test.each([["forbidden", "failed"], ["rate_limited", "failed"], ["send_uncertain", "uncertain"]] as const)(
     "a %s refusal thrown by the other bundle copy of the bot service keeps its code", async (code, state) => {
       const copy: typeof import("@/lib/telegram/bot/errors") = await import(`${path.resolve(import.meta.dir, "../telegram/bot/errors.ts")}?bundle-copy`);
