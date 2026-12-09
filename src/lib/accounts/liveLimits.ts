@@ -6,7 +6,7 @@ import type { ClaudeAccount } from "@/lib/accounts/claude";
 import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
+import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileClaudeQuota, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
 import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
@@ -59,12 +59,11 @@ export function recordLiveObservation(
   deps: LiveLimitsDeps = {},
 ): DurableQuotaObservation {
   const registry = deps.registry ?? agentRegistry();
-  const previous = observation.engine === "codex"
-    ? registry.quotaObservations?.("codex").find(item => item.accountId === observation.accountId)
-    : undefined;
+  const previous = registry.quotaObservations?.(observation.engine).find(item => item.accountId === observation.accountId);
   const durable = observation.engine === "codex"
     ? reconcileCodexQuota(observation, previous, LIVE_READ_BOOT_ID)
-    : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
+    : observation.engine === "claude" ? reconcileClaudeQuota(observation, previous, LIVE_READ_BOOT_ID)
+      : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
   if (durable === previous) return durable;
   registry.recordQuotaObservation(durable);
   if (observation.engine === "codex") void Promise.resolve(kickStructuredDeliveryQueue()).catch(error => {

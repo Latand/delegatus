@@ -874,12 +874,14 @@ export function failOrchestratorSeatIntent(
   clientRequestId: string,
   error: string,
   now?: string,
+  launchId?: string,
 ): OrchestratorSeatTerminalization | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeatTerminalization | null>((file) => {
     const canonical = canonicalOrchestratorProject(project);
     const pending = file.pending[canonical];
     if (!pending || pending.intent.clientRequestId !== clientRequestId) return { write: false, result: null };
     pending.intent.error = error.slice(0, 500);
+    if (launchId) pending.intent.launchId = launchId;
     const terminalized = recordTerminalization(file, {
       seat: pending,
       reason: "terminal_error",

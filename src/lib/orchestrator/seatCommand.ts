@@ -48,7 +48,7 @@ import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
-import { captureSeatQuotaBeforeReplacement } from "@/lib/monitor/seatQuotaRecovery";
+import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatQuotaTargetCheck } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
   boundHistoryBody,
@@ -163,7 +163,7 @@ export interface SeatLaunchAdmission {
   workspaceMemberId?: string;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
-  automaticReplacement?: { conversationId: string; seatEpoch: number };
+  automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
@@ -597,6 +597,11 @@ async function activate(
   const observed = orchestratorSeatFor(input.project);
   const observedPending = observed.pending?.intent.clientRequestId === input.clientRequestId ? observed.pending : null;
   const observedFence = observedPending?.intent.automaticReplacement;
+  const quotaTarget = observedFence && observedPending ? await prepareSeatQuotaTargetCheck(observedPending, input) : null;
+  const quotaPorts = quotaTarget && !admission?.replacementHold ? defaultSeatQuotaRecoveryPorts() : null;
+  const incumbent = observed.active;
+  const quotaTurn = quotaPorts && incumbent?.conversationId
+    ? await quotaPorts.observe(input.project, { ...incumbent, conversationId: incumbent.conversationId }) : null;
   const turnEvidence = observedFence ? JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId })) : null;
   const preparedAuthCredentialBaseline = observedPending && !observedPending.authCredentialBaseline
     ? await captureSeatAuthCredentialBaselineAsync(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
@@ -618,7 +623,21 @@ async function activate(
       refused = { status: 409, body: { code: "incumbent_changed", error } };
       return { kind: "missing" } as const;
     }
-    if (hold || observedFence && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId }))) {
+    if (quotaTarget) {
+      const { eligible, launchId, terminal } = quotaTarget(Date.parse(dependencies.now()));
+      if (!eligible || !input.path) {
+        const error = eligible ? "Waiting for the quota replacement to materialize."
+          : "The reserved replacement account no longer has verified, allowed quota capacity.";
+        if (!eligible && terminal && launchId) {
+          failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), launchId);
+        }
+        refused = { status: 409, body: { code: "quota_rotation_held", error } };
+        return { kind: "missing" } as const;
+      }
+    }
+    if (hold || quotaPorts && (!quotaTurn || quotaTurn.transcriptVerified === false || quotaTurn.evidence.turn === "busy"
+      || !quotaPorts.current(quotaTurn) || quotaTurn.structuredTurn?.() === "busy")
+      || observedFence && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId }))) {
       // A receipt already owns this launch, including deferred actuation.
       // Keep the intent pending until activation at a safe boundary or a
       // terminal launch verdict from its owner.

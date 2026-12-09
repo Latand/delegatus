@@ -2,7 +2,7 @@ import { expect, test, fs, path, SANDBOX, runSeatTickCheck, defaultSeatTickSetti
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 import { setSystemTime } from "bun:test";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorRevocations, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { executeOrchestratorRotation, productionSeatCommandDependencies, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorRotation, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { reconcileSeatChannel, seatChannelRecord, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import { createManagedCodexAccount } from "@/lib/accounts/codex";
@@ -21,6 +21,7 @@ import { selfFile } from "@/lib/links/self";
 import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeResponse } from "./seatWakeResponse";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { ensureSeatTickCard } from "./seatTickController";
 
 // Terminal inbound failures survive fresh controller instances and enter the
 // same recovery record that ordinary composer revival and lost-seat rotation use.
@@ -827,9 +828,25 @@ test("a clear quota tick only closes a previously opened alarm and retries a ref
   expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBe(true);
   await tick();
   expect(closeAttempts).toBe(2);
-  expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBeUndefined();
+  expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBe(false);
   await tick();
   expect(closeAttempts).toBe(2);
+});
+
+test("the first clear quota tick closes a standing alarm written before alarm tracking", async () => {
+  const rig = harness({});
+  const file = statePath("tasks.json");
+  ensureSeatTickCard(PROJECT, { ref: "seat-quota-recovery", kind: "host-recovery", state: "open", detail: "Waiting for fresh capacity." },
+    new Date(NOW).toISOString());
+  const alarm = () => loadTasks(file).find(task => task.project === PROJECT && task.details?.includes("monitor-ref: seat-quota-recovery"));
+  expect(alarm()?.status).not.toBe("done");
+  expect(alarm()).toBeDefined();
+  expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBeUndefined();
+  rig.deps.ensureCard = ensureSeatTickCard;
+  rig.deps.sources!.recoverQuota = async () => false;
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(alarm()?.status).toBe("done");
+  expect(rig.deps.readState!(PROJECT).quotaAlarmPending).toBe(false);
 });
 
 test.each([
@@ -850,6 +867,13 @@ test.each([
   ["project", "claude", "manual-cut"],
   ["project", "claude", "manual-cut-failed"],
   ["project", "claude", "reservation-threshold"],
+  ["project", "claude", "reservation-unbound"],
+  ["project", "claude", "stillborn"],
+  ["project", "claude", "dead-lineage"],
+  ["project", "claude", "transcript-outage"],
+  ["legatus", "claude", "transcript-outage"],
+  ["project", "claude", "transcript-outage-no-spare"],
+  ["legatus", "claude", "transcript-outage-no-spare"],
   ["project", "claude", "weekly"],
   ["project", "codex", "session"],
   ["legatus", "claude", "no-candidate"],
@@ -882,9 +906,12 @@ test.each([
   const lateCut = scenario === "late-cut";
   const unattributed = scenario === "unattributed" || scenario === "unattributed-no-spare";
   const waitForSpare = lateCut || scenario === "partial-wait" || scenario === "stale-spares";
-  const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare";
+  const outage = scenario.startsWith("transcript-outage");
+  const invalidated = scenario === "reservation-threshold" || scenario === "reservation-unbound";
+  const stillborn = scenario === "stillborn" || scenario === "dead-lineage";
+  const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
   const manualFrozen = scenario.startsWith("manual-frozen");
-  const proactive = ["weekly", "session", "no-candidate", "partial-wait", "busy-at-threshold", "below-threshold"].includes(scenario);
+  const proactive = outage || ["weekly", "session", "no-candidate", "partial-wait", "busy-at-threshold", "below-threshold"].includes(scenario);
   const reactiveWithoutRequest = proactive || unattributed;
   const activeWeekly = scenario === "incumbent-unbound" ? 90 : !proactive ? 100 : scenario === "session" ? 25 : scenario === "below-threshold" ? 94 : 95;
   const activeSession = scenario === "session" ? 95 : 25;
@@ -1005,8 +1032,17 @@ test.each([
         if (scenario === "binding-changed") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
         const commit = await admission?.prepareAccount?.(accountId);
         commit?.();
-        if (scenario === "reservation-threshold") registry.recordQuotaObservations([sample(accountId, 95, 95)]);
         launches.push({ accountId, role: body.role, prompt: body.prompt });
+        if (invalidated || stillborn && launches.length === 1) {
+          const reservation = registry.beginSpawnRequest({ engine, cwd: root, accountId,
+            clientAttemptId: String(body.clientAttemptId), explicitProject: project,
+            launchProfile: emptyLaunchProfile({ cwd: root, project, model, title: "Fixture quota replacement" }) });
+          if (reservation.kind !== "created") throw new Error("fixture launch was not reserved");
+          expect(reservation.receipt.membershipAdmitted).toBe(true);
+          if (scenario === "reservation-threshold") registry.recordQuotaObservation(sample(accountId, 95, 95));
+          if (scenario === "reservation-unbound") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
+          return { status: 202, body: { accepted: true, conversationId: reservation.receipt.conversationId, launchId: reservation.receipt.launchId } };
+        }
         return { status: 201, body: { ok: true, conversationId: register(successorPath, accountId, "idle"), path: successorPath } };
       },
     };
@@ -1076,6 +1112,7 @@ test.each([
       } finally { releaseReadiness.resolve(); }
       expect((await manual).status).toBe(201);
     }
+    if (outage) fs.unlinkSync(incumbentPath);
     const first = tick();
     if (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "manual-cut"
       || scenario === "manual-cut-failed" || scenario === "weekly") {
@@ -1116,10 +1153,78 @@ test.each([
       expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
       registry.recordQuotaObservations([sample(alternate!, 48, 10, NOW + 1)]);
     }
-    if (scenario !== "reservation-threshold") await tick();
+    if (stillborn) {
+      const request = readSeatQuotaObligation(project)!;
+      const pending = orchestratorSeatFor(project).pending!;
+      const receipt = registry.spawnReceiptForClientAttempt(pending.intent.clientRequestId)!;
+      expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
+      // Recreate a provisional activation from an older Viewer, before quota
+      // replacements waited for the transcript to materialize.
+      expect(completeOrchestratorSeatIntent({ project, clientRequestId: pending.intent.clientRequestId,
+        conversationId: receipt.conversationId, path: null, launchId: receipt.launchId, now: iso() }).kind).toBe("activated");
+      registry.failSpawn(receipt.launchId, "fixture launch exited before materialization");
+      await reconcileOrchestratorSeatLaunch(project, { ...commands, resolvedConversation: id =>
+        scenario === "stillborn" && id === incumbent ? { conversationId: incumbent, cwd: root, path: incumbentPath, holdsTurns: true } : null });
+      if (scenario === "dead-lineage") {
+        expect(orchestratorSeatFor(project).active).toBeNull();
+        const fresh = register(successorPath, best!, "idle");
+        beginOrchestratorSeatIntent({ project, clientRequestId: "fixture-independent-seat", mandate: "Coordinate the work.",
+          mode: "existing", engine, model, now: iso() });
+        completeOrchestratorSeatIntent({ project, clientRequestId: "fixture-independent-seat", conversationId: fresh, path: successorPath, now: iso() });
+        await tick();
+        await tick();
+        expect(readSeatQuotaObligation(project)).toMatchObject({ id: request.id, state: "unresolved", seat: request.seat });
+        expect(continuations).toEqual([]);
+        expect(rig.journal.at(-1)?.detail).not.toContain("Seat quota recovery is waiting");
+        return;
+      }
+      expect(orchestratorSeatFor(project).active?.conversationId).toBe(incumbent);
+      await tick();
+      await tick();
+      await tick();
+      const replacement = orchestratorSeatFor(project).active;
+      expect(replacement?.conversationId).not.toBe(incumbent);
+      expect(launches.map(launch => launch.accountId)).toEqual([alternate, best]);
+      expect(continuations).toEqual([{ conversationId: replacement?.conversationId, text: expect.stringContaining(original.command.operationId) }]);
+      expect(readSeatQuotaObligation(project)).toMatchObject({ id: request.id, state: "settled" });
+      return;
+    }
+    if (!invalidated) await tick();
     if (scenario === "stale-spares") await tick();
 
     const active = orchestratorSeatFor(project).active!;
+    if (outage && !noSpare) {
+      expect(active.seatEpoch).toBe(sourceEpoch);
+      expect(launches).toEqual([]);
+      expect(attempts).toBe(0);
+      expect(rig.journal.at(-1)?.detail).toContain("Waiting to verify the incumbent turn");
+      expect(continuations).toEqual([]);
+      writeIncumbent(native);
+      await tick();
+      expect(launches).toHaveLength(1);
+      expect(continuations).toEqual([]);
+      return;
+    }
+    if (invalidated) {
+      expect(active.seatEpoch).toBe(sourceEpoch);
+      expect(launches).toHaveLength(1);
+      const pending = orchestratorSeatFor(project).pending!;
+      expect(pending.intent.automaticReplacement?.quotaAccountId).toBe(alternate!);
+      const receipt = registry.spawnReceiptForClientAttempt(pending.intent.clientRequestId)!;
+      const restarted: SeatCommandDependencies = { ...commands, launchSettlement: () => ({ kind: "settled",
+        launchId: receipt.launchId, conversationId: receipt.conversationId, path: successorPath, engine, model }) };
+      await reconcileOrchestratorSeatLaunch(project, restarted);
+      const competing = await executeOrchestratorRotation({ project, clientRequestId: "fixture-competing-rotation",
+        engine, model, accountId: best, expectedIncumbentSeatEpoch: sourceEpoch }, restarted);
+      expect(competing.status).toBe(409);
+      expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
+      expect(orchestratorSeatFor(project).pending?.seatEpoch).toBe(pending.seatEpoch);
+      expect(launches).toHaveLength(1);
+      expect(readSeatQuotaObligation(project)?.state).toBe("owed");
+      expect(continuations).toEqual([]);
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      return;
+    }
     if (scenario === "wait" || scenario === "other-account" || scenario === "binding-changed"
       || noSpare || scenario === "below-threshold") {
       expect(continuations).toEqual([]);
@@ -1133,10 +1238,16 @@ test.each([
         expect(attempts).toBe(0);
         expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
         if (kind === "legatus") {
-          const { readBridgeReportLog } = await import("@/lib/bridge/store");
-          const reports = readBridgeReportLog().reports.filter(report => report.project === project && report.class === "failed");
-          expect(reports).toHaveLength(1);
-          expect(reports[0]?.body).toContain("No allowed account has verified capacity below 95%");
+          const alarm = () => rig.deps.readState!(project).quotaAlarm;
+          expect(alarm()).toEqual({ seatEpoch: sourceEpoch, reason: "no-candidate" });
+          setSystemTime(NOW + 1_000);
+          registry.recordQuotaObservation(sample(main!, 25, 30, Date.now()));
+          await tick();
+          expect(alarm()).toBeUndefined();
+          setSystemTime(NOW + 2_000);
+          registry.recordQuotaObservation(sample(main!, 95, 30, Date.now()));
+          await tick();
+          expect(alarm()).toEqual({ seatEpoch: sourceEpoch, reason: "no-candidate" });
         } else {
           expect(rig.cards.some(({ card }) => card.ref === "seat-quota-recovery" && card.detail.includes("No allowed account"))).toBe(true);
         }
@@ -1162,18 +1273,13 @@ test.each([
     if (!successor) throw new Error("replacement has no successor conversation");
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
     expect(String(launches[0]?.prompt)).not.toContain(original.command.operationId);
-    if (scenario !== "reservation-threshold") {
-      await tick();
-      await tick();
-      if (reactiveWithoutRequest || scenario === "manual-frozen-cancelled") expect(continuations).toEqual([]);
-      else expect(continuations).toEqual([{ conversationId: scenario === "manual-frozen-delivered" ? incumbent : successor,
-        text: expect.stringContaining(original.command.operationId) }]);
-      expect(readSeatQuotaObligation(project)?.state ?? null).toBe(reactiveWithoutRequest ? null
-        : scenario === "manual-frozen-cancelled" ? "cancelled" : "settled");
-    } else {
-      expect(continuations).toEqual([]);
-      expect(readSeatQuotaObligation(project)?.state).toBe("owed");
-    }
+    await tick();
+    await tick();
+    if (reactiveWithoutRequest || scenario === "manual-frozen-cancelled") expect(continuations).toEqual([]);
+    else expect(continuations).toEqual([{ conversationId: scenario === "manual-frozen-delivered" ? incumbent : successor,
+      text: expect.stringContaining(original.command.operationId) }]);
+    expect(readSeatQuotaObligation(project)?.state ?? null).toBe(reactiveWithoutRequest ? null
+      : scenario === "manual-frozen-cancelled" ? "cancelled" : "settled");
     const redirected: string[] = [];
     const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;
     const reconcile = () => reconcileSeatChannel(revocation, { registry, client, ownsTraffic: () => true, now: () => NOW,

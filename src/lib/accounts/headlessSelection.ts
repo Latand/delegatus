@@ -27,10 +27,10 @@ function validWindow(window: LimitWindow): boolean {
     && (window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0));
 }
 
-/** Use every governing window the provider reports, including the model's
- * weekly bucket. Some live Claude responses report only the weekly window. */
+/** A successor needs verified headroom in both general windows and any
+ * reported model-specific window. */
 export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
-  if (!sample || !liveFreshObservation(sample, now)) return null;
+  if (!sample?.limits?.session || !sample.limits.weekly || !liveFreshObservation(sample, now)) return null;
   const observedAt = Date.parse(sample.observedAt);
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {
