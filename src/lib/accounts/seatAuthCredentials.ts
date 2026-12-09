@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHmac } from "node:crypto";
-import { listClaudeAccounts, claudeHomeOwningTranscript } from "./claude";
+import { listClaudeAccounts, listClaudeAccountsAsync, claudeHomeOwningTranscript } from "./claude";
 import { listCodexAccounts, codexHomeOwningSessionPath } from "./codex";
-import { readClaudeCredentials, claudeKeychainCredentialChangedAt } from "./claudeCredentials";
+import { readClaudeCredentials, readClaudeCredentialsAsync, claudeKeychainCredentialChangedAt } from "./claudeCredentials";
 import { providerCredentialRevision, providerCredentialChangedAt } from "./claudeProviderHealth";
 
 const credentialAccounts = (engine: "claude" | "codex") => engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
@@ -30,6 +30,17 @@ export function captureSeatAuthCredentialBaseline(engine: string | null | undefi
   const account = home ? credentialAccounts(engine).find(row => row.home === home) : null;
   if (!account) return undefined;
   const stamp = seatAuthCredentialStamp(engine, account.id, scope);
+  return stamp ? { engine, accountId: account.id, stamp, scope } : undefined;
+}
+
+/** Async capture for seat activation, which runs on the Viewer request path. */
+export async function captureSeatAuthCredentialBaselineAsync(engine: string | null | undefined, transcript: string | null, scope: string): Promise<SeatAuthCredentialBaseline | undefined> {
+  if ((engine !== "claude" && engine !== "codex") || !transcript) return undefined;
+  const home = engine === "claude" ? claudeHomeOwningTranscript(transcript) : codexHomeOwningSessionPath(transcript);
+  const accounts = engine === "claude" ? await listClaudeAccountsAsync() : listCodexAccounts();
+  const account = home ? accounts.find(row => row.home === home) : null;
+  if (!account) return undefined;
+  const stamp = await seatAuthCredentialStampAsync(engine, account.id, scope, account);
   return stamp ? { engine, accountId: account.id, stamp, scope } : undefined;
 }
 
@@ -69,6 +80,42 @@ export function seatAuthCredentialStamp(engine: "claude" | "codex", accountId: s
       // fingerprint, never the document or the request-local account identity.
       const changedAt = claudeKeychainCredentialChangedAt(account.home);
       return `${changedAt ?? "unknown"}:keychain:${fingerprint(credential.document)}`;
+    }
+  }
+  const file = readableCredentialFile(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"));
+  if (!file) return null;
+  try {
+    const document: unknown = JSON.parse(file.content);
+    if (!document || typeof document !== "object" || Array.isArray(document)) return null;
+    return `${file.modifiedAt}:file:${fingerprint(document)}`;
+  } catch { return null; }
+}
+
+async function seatAuthCredentialStampAsync(engine: "claude" | "codex", accountId: string, incidentId: string,
+  knownAccount?: ReturnType<typeof credentialAccounts>[number]): Promise<string | null> {
+  const account = knownAccount ?? (engine === "claude"
+    ? (await listClaudeAccountsAsync()).find(row => row.id === accountId)
+    : listCodexAccounts().find(row => row.id === accountId));
+  if (!account) return null;
+  const fingerprint = (value: unknown) => createHmac("sha256", incidentId).update(JSON.stringify(value)).digest("hex");
+  if ("provider" in account && account.provider) {
+    const revision = providerCredentialRevision(account.home);
+    const changedAt = providerCredentialChangedAt(account.home);
+    if (!revision || changedAt === null) return null;
+    const token = readableCredentialFile(path.join(account.home, ".provider-token"));
+    const runtime = readableCredentialFile(path.join(account.home, ".provider-runtime"));
+    const headersFile = path.join(account.home, ".provider-headers");
+    const headers = fs.existsSync(headersFile) ? readableCredentialFile(headersFile) : undefined;
+    if (!token || !runtime || headers === null || revision !== providerCredentialRevision(account.home)) return null;
+    return `${changedAt}:provider:${fingerprint([token.content, runtime.content, headers?.content ?? null])}`;
+  }
+  if (engine === "claude") {
+    const credential = await readClaudeCredentialsAsync(account.home);
+    if (credential.state !== "present") return null;
+    if (credential.source === "keychain") {
+      // Avoid the synchronous Keychain metadata query on this request path;
+      // the incident-scoped content fingerprint still proves credential change.
+      return `unknown:keychain:${fingerprint(credential.document)}`;
     }
   }
   const file = readableCredentialFile(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"));

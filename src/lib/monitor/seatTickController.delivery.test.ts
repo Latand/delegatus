@@ -816,10 +816,16 @@ test.each([
   ["legatus", "claude", "other-account"],
   ["legatus", "claude", "weekly"],
   ["legatus", "claude", "session"],
+  ["legatus", "claude", "manual-cut"],
+  ["project", "claude", "manual-cut"],
+  ["project", "claude", "manual-cut-failed"],
+  ["project", "claude", "reservation-threshold"],
   ["project", "claude", "weekly"],
   ["project", "codex", "session"],
   ["legatus", "claude", "no-candidate"],
   ["project", "claude", "no-candidate"],
+  ["legatus", "claude", "partial-wait"],
+  ["project", "claude", "partial-wait"],
   ["project", "claude", "busy-at-threshold"],
   ["legatus", "claude", "stale-spares"],
   ["project", "claude", "stale-spares"],
@@ -837,7 +843,7 @@ test.each([
   const incumbentPath = path.join(root, "incumbent.jsonl");
   const successorPath = path.join(root, "successor.jsonl");
   const started = NOW - 2000, cut = NOW - 1000;
-  const proactive = ["weekly", "session", "no-candidate", "busy-at-threshold", "below-threshold"].includes(scenario);
+  const proactive = ["weekly", "session", "no-candidate", "partial-wait", "busy-at-threshold", "below-threshold"].includes(scenario);
   const activeWeekly = !proactive ? 100 : scenario === "session" ? 25 : scenario === "below-threshold" ? 94 : 95;
   const activeSession = scenario === "session" ? 95 : 25;
   const registry = new AgentRegistry(path.join(root, "registry.json"));
@@ -871,8 +877,8 @@ test.each([
     });
     registry.recordQuotaObservations([
       sample(main!, activeWeekly, activeSession),
-      sample(best!, scenario === "no-candidate" ? 100 : 15, 85, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
-      sample(alternate!, 40, scenario === "no-candidate" ? 95 : 10, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
+      sample(best!, scenario === "no-candidate" || scenario === "partial-wait" ? 100 : 15, 85, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
+      sample(alternate!, 40, scenario === "no-candidate" || scenario === "partial-wait" ? 95 : 10, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
       sample(reserve!, bound && scenario !== "no-candidate" && scenario !== "stale-spares" ? 0 : 100, 10),
       sample(outside!, bound ? 0 : 100, 10),
       sample(aged!, 0, 0, NOW - 10 * MINUTE),
@@ -938,7 +944,7 @@ test.each([
       engineReadiness: () => "connected",
       startBoardReport: undefined,
       spawn: async (body, _autonomous, admission) => {
-        if (scenario === "manual-failed" && manualFailurePending) {
+        if ((scenario === "manual-failed" || scenario === "manual-cut-failed") && manualFailurePending) {
           manualFailurePending = false;
           return { status: 503, body: { ok: false, error: "fixture launch refused before prompt delivery" } };
         }
@@ -946,6 +952,7 @@ test.each([
         if (scenario === "binding-changed") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
         const commit = await admission?.prepareAccount?.(accountId);
         commit?.();
+        if (scenario === "reservation-threshold") registry.recordQuotaObservations([sample(accountId, 95, 95)]);
         launches.push({ accountId, role: body.role, prompt: body.prompt });
         return { status: 201, body: { ok: true, conversationId: register(successorPath, accountId, "idle"), path: successorPath } };
       },
@@ -967,7 +974,8 @@ test.each([
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
     rig.deps.sources!.recoverQuota = (key, rotate, report) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
-      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "weekly")) {
+      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed"
+        || scenario === "manual-cut" || scenario === "manual-cut-failed" || scenario === "weekly")) {
         entered.resolve();
         await release.promise;
       }
@@ -975,14 +983,15 @@ test.each([
     }, report, ports);
     const tick = () => runSeatTickCheck(project, rig.deps);
     const first = tick();
-    if (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "weekly") {
+    if (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "manual-cut"
+      || scenario === "manual-cut-failed" || scenario === "weekly") {
       try {
         if (await Promise.race([first.then(() => false), entered.promise.then(() => true)])) {
-          if (scenario === "manual" || scenario === "manual-failed") {
-            manualFailurePending = scenario === "manual-failed";
+          if (scenario === "manual" || scenario === "manual-failed" || scenario === "manual-cut" || scenario === "manual-cut-failed") {
+            manualFailurePending = scenario === "manual-failed" || scenario === "manual-cut-failed";
             const manual = await executeOrchestratorRotation({ project, engine, model, accountId: best,
               clientRequestId: "fixture-manual-rotation", expectedIncumbentSeatEpoch: sourceEpoch }, commands);
-            expect(manual.status).toBe(scenario === "manual" ? 201 : 503);
+            expect(manual.status).toBe(scenario === "manual" || scenario === "manual-cut" ? 201 : 503);
           } else {
             await tick();
           }
@@ -1001,7 +1010,19 @@ test.each([
         registry.recordQuotaObservations([sample(alternate!, 48, 10)]);
       }
     }
-    await tick();
+    if (scenario === "partial-wait") {
+      setSystemTime(NOW + 1);
+      const partial = sample(main!, 95, 20, NOW + 1);
+      partial.limits!.weekly!.observedAt = (NOW - 10 * MINUTE) / 1000;
+      partial.limits!.session!.observedAt = (NOW + 1) / 1000;
+      registry.recordQuotaObservations([partial]);
+      await tick();
+      expect(launches).toEqual([]);
+      expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
+      expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+      registry.recordQuotaObservations([sample(alternate!, 48, 10, NOW + 1)]);
+    }
+    if (scenario !== "reservation-threshold") await tick();
     if (scenario === "stale-spares") await tick();
 
     const active = orchestratorSeatFor(project).active!;
@@ -1035,13 +1056,14 @@ test.each([
       }
       return;
     }
-    const target = scenario === "manual" ? best : alternate;
+    const target = scenario === "manual" || scenario === "manual-cut" ? best : alternate;
     expect(active.seatEpoch).toBe(sourceEpoch + 1);
     expect(active.predecessorConversationId).toBe(incumbent);
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
     expect(launches[0]?.prompt).toContain(proactive
       ? "provider usage threshold of 95%" : original.command.operationId);
-    expect(readSeatQuotaObligation(project)?.state ?? null).toBe(proactive ? null : "cancelled");
+    expect(readSeatQuotaObligation(project)?.state ?? null).toBe(proactive ? null
+      : scenario === "reservation-threshold" ? "owed" : "cancelled");
     const redirected: string[] = [];
     const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;
     const reconcile = () => reconcileSeatChannel(revocation, { registry, client, ownsTraffic: () => true, now: () => NOW,

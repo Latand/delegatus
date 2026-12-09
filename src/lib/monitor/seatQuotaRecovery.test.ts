@@ -17,6 +17,7 @@ import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDe
 import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
 import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
 import { SeatTickWork } from "./seatTickWork";
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-quota-check-"));
 const previous = process.env.LLV_STATE_DIR;
@@ -117,6 +118,23 @@ test("the elapsed provider reset releases its older exhausted sample, while a la
   await f.recover(); expect(f.h.sent).toEqual([]);
   f.h.observation.resetsAt = RESET / 1000;
   await f.recover(); expect(f.h.sent).toHaveLength(1);
+});
+
+test("a delivered submitted continuation settles before threshold evaluation", async () => {
+  const f = harness();
+  await f.recover();
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  await f.recover();
+  expect(f.read()?.state).toBe("submitted");
+  const sends = f.h.sent.length;
+  f.ports.delivery = () => "delivered";
+  f.h.observation.usedPercent = 95;
+  f.h.observation.observedAt = RESET + 2;
+  await f.recover();
+  expect(f.read()?.state).toBe("settled");
+  expect(f.h.sent).toHaveLength(sends);
 });
 
 test("a newer exhausted reading keeps its reset after that reading becomes stale", async () => {
@@ -240,6 +258,18 @@ test("a proactive no-candidate alarm survives stale probes and clears only on fr
     capacity: "available",
   };
   expect(await f.recover()).toBe(false);
+});
+
+test("binding revocation fences a continuation at the final admission check", async () => {
+  const f = harness();
+  expect(bindAccountToProject("claude", "account-a", "fixture").ok).toBe(true);
+  await f.recover();
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  const assert = await f.guard();
+  expect(unbindAccountFromProject("claude", "account-a", "fixture").ok).toBe(true);
+  expect(assert).toThrow(StructuredSendRefusedError);
 });
 
 test("operator-cancelled request does not suppress the 95% capacity alarm or replay", async () => {

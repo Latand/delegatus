@@ -1,4 +1,4 @@
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, expect, jest, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,6 +41,39 @@ test("controller keeps a successful provider authentication with unknown limits"
     expect(registry.snapshot().quotaObservations.claude.provider).toMatchObject({ authenticated: true, limits: null,
       provenance: { reason: "provider limits unknown" } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a timed-out provider remains owned across polls and cannot commit a late result", async () => {
+  jest.useFakeTimers();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-probe-owner-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const account: CodexAccount = { id: "slow-account", label: "Fixture", kind: "managed", home: path.join(root, "account"),
+    sessionsDir: path.join(root, "account", "sessions"), authPresent: true, loginPane: null, createdAt: 1 };
+  let release!: (value: Awaited<ReturnType<QuotaProbePort["probe"]>>) => void;
+  let calls = 0;
+  const lateObservation = (now: number) => ({ engine: "codex" as const, accountId: account.id, authenticated: true, authCheckedAt: now,
+    limits: { session: { usedPercent: 99, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
+    provenance: { source: "live" as const, reason: null, staleSince: null }, observedAt: now });
+  const controller = new QuotaController(registry, { list: () => [account], active: () => account.id, credentialIdentity: () => "stable",
+    probe: async (_engine, _account, now) => {
+      calls++;
+      if (calls === 1) return new Promise(resolve => { release = resolve; });
+      return lateObservation(now);
+    },
+  }, "quota-owner-fixture", () => Date.now(), 5);
+  try {
+    const first = controller.tick("codex");
+    await jest.advanceTimersByTimeAsync(5);
+    expect(await first).toBe("done");
+    const revision = registry.storageDiagnostics().revision;
+    expect(await controller.tick("codex")).toBe("deferred");
+    expect(calls).toBe(1);
+    release(lateObservation(Date.now()));
+    await Promise.resolve(); await Promise.resolve();
+    expect(registry.storageDiagnostics().revision).toBe(revision);
+    expect(await controller.tick("codex")).toBe("done");
+    expect(calls).toBe(2);
+  } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
 });
 
 test("quota probes wait behind account deletion mutations", async () => {

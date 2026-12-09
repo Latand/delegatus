@@ -13,7 +13,7 @@ import {
   ENGINE_NOT_CONNECTED,
   engineNotConnectedDetails,
   engineNotConnectedMessage,
-  engineReadiness,
+  engineReadinessAsync,
   type EngineName,
   type EngineReadiness,
 } from "@/lib/accounts/engineConnection";
@@ -43,11 +43,12 @@ import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { readOnboardingMarker } from "@/lib/onboarding/marker";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
-import { captureSeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
+import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthCredentials";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
+import { readSeatQuotaObligation, seatQuotaContinuationDelivered, seatRequestControlled } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
   boundHistoryBody,
@@ -229,7 +230,7 @@ export interface SeatCommandDependencies {
   /** Whether the seat's engine can launch here (#1876): its command resolves
       and an account is signed in. Absent answers "connected", which leaves the
       launch's own refusal as the only check. */
-  engineReadiness?(engine: EngineName, project: string): EngineReadiness;
+  engineReadiness?(engine: EngineName, project: string): EngineReadiness | Promise<EngineReadiness>;
   /** The folder this project was recorded at — the root "Create project"
       stored, else one the local state knows — when it exists on disk. */
   projectRoot?(project: string): string | null;
@@ -481,7 +482,7 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
   stampRegistryIdentity: (seat) => {
     agentRegistry().stampOrchestratorSeatIdentity(seat);
   },
-  engineReadiness: (engine, project) => engineReadiness(engine, project),
+  engineReadiness: (engine, project) => engineReadinessAsync(engine, project),
   projectRoot: recordedProjectRoot,
   now: () => new Date().toISOString(),
 };
@@ -596,7 +597,7 @@ async function activate(
   const observedFence = observedPending?.intent.automaticReplacement;
   const turnEvidence = observedFence ? JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId })) : null;
   const preparedAuthCredentialBaseline = observedPending && !observedPending.authCredentialBaseline
-    ? captureSeatAuthCredentialBaseline(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
+    ? await captureSeatAuthCredentialBaselineAsync(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
   const hold = observedPending
     ? await (admission?.replacementHold ? admission.replacementHold()
       : observedFence ? (dependencies.automaticReplacementHold ?? productionSeatCommandDependencies.automaticReplacementHold!)(observedFence.conversationId) : null)
@@ -927,12 +928,13 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (failureGraceMs <= 0 || !Number.isFinite(age) || age < failureGraceMs) return null;
     if (!dependencies.retireUnconsumedLaunch) return null;
-    await dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId,
-      "pending seat launch had no admitted reservation after its grace period");
-    if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
-      clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return null;
-    failOrchestratorSeatIntent(project, pending.intent.clientRequestId,
-      "spawn attempt was never admitted; pending intent retired after launch grace", dependencies.now());
+    return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId,
+      "pending seat launch had no admitted reservation after its grace period").then(() => {
+      if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
+        clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return;
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId,
+        "spawn attempt was never admitted; pending intent retired after launch grace", dependencies.now());
+    });
   }
   return null;
 }
@@ -1178,7 +1180,7 @@ async function runOrchestratorSeatRequest(
      records the text it delivers; a replay delivers what its intent recorded. */
   const rawMandate = typeof rawBody.mandate === "string" ? rawBody.mandate : "";
   if (!rawMandate.trim()) return { status: 400, body: { error: "mandate is required", admission: "refused" } };
-  const mandate = legatus ? rawMandate : orchestratorMandateUpgraded(rawMandate);
+  let mandate = legatus ? rawMandate : orchestratorMandateUpgraded(rawMandate);
   const clientRequestId = text(rawBody.clientRequestId);
   if (!CLIENT_REQUEST_ID.test(clientRequestId)) {
     return { status: 400, body: { error: "clientRequestId must be 8-128 URL-safe characters", admission: "refused" } };
@@ -1395,6 +1397,24 @@ async function runOrchestratorSeatRequest(
      fit the delivery bound with the instruction on it. */
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
+  // Close the request-custody race at the last synchronous point before the
+  // durable intent write. A quota cut can be recorded while readiness or
+  // handoff composition awaits; the replacement prompt must then carry it.
+  if (rawBody.replaceIncumbent === true && incumbent?.conversationId
+    && (typeof rawBody.expectedIncumbentSeatEpoch !== "number" || rawBody.expectedIncumbentSeatEpoch === incumbent.seatEpoch)) {
+    const quota = readSeatQuotaObligation(project);
+    if (quota && (quota.state === "owed" || quota.state === "submitted")
+      && quota.seat.conversationId === incumbent.conversationId && quota.seat.seatEpoch === incumbent.seatEpoch
+      && !seatRequestControlled(project, quota.seat, quota.original.createdAt)
+      && !seatQuotaContinuationDelivered(quota)
+      && !mandate.includes(quota.original.operationId)) {
+      const retained = `The predecessor has an unanswered provider request (operation ${quota.original.operationId}, submission ${quota.original.clientMessageId}). Read its existing transcript and continue that request; do not send the original input again.`;
+      const nextMandate = `${mandate}\n\n${retained}`;
+      const finalPreflight = mandatePreflight(nextMandate, "spawn", rawBody.roleParams);
+      if (!finalPreflight.ok) return { status: 413, body: { ...mandateTooLargeBody(finalPreflight), admission: "refused" } };
+      mandate = nextMandate;
+    }
+  }
   const begun = beginOrchestratorSeatIntent({
     assertOwner: admission?.assertOwner,
     project,
@@ -1461,7 +1481,7 @@ async function runOrchestratorSeatRequest(
      question about folders (#2167). */
   const launchEngine: string = spawnRuntime.engine ?? resolvedRuntime.value.config.engine;
   const checkedEngine: EngineName | null = launchEngine === "claude" || launchEngine === "codex" ? launchEngine : null;
-  const readiness = checkedEngine ? dependencies.engineReadiness?.(checkedEngine, project) ?? "connected" : "connected";
+  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, project) ?? "connected") : "connected";
   if (checkedEngine && readiness !== "connected") {
     const refusal = { role, engine: checkedEngine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1796,7 +1816,8 @@ async function runOrchestratorRotation(
   const readable = readablePredecessor(project, incumbent, dependencies);
   let handoffNotes = text(rawBody.handoffNotes).slice(0, HANDOFF_NOTES_CAP);
   if (incumbent.conversationId) {
-    const { readSeatQuotaObligation, seatRequestControlled } = await import("@/lib/monitor/seatQuotaRecovery");
+    const { readSeatQuotaObligation, reconcileSeatQuotaDelivery, seatRequestControlled } = await import("@/lib/monitor/seatQuotaRecovery");
+    await reconcileSeatQuotaDelivery(project);
     const quota = readSeatQuotaObligation(project);
     if (quota && (quota.state === "owed" || quota.state === "submitted")
       && quota.seat.conversationId === incumbent.conversationId && quota.seat.seatEpoch === incumbent.seatEpoch
@@ -1870,6 +1891,26 @@ async function runOrchestratorRotation(
   }
   if (composed.kind === "too_large") return { status: 413, body: { ...composed.body, admission: "refused", rotatedFrom, triggeredBy } };
 
+  // The quota ticker can persist an unanswered request while the handoff
+  // summarizer is awaiting. Re-read custody after that await so whichever
+  // rotation won carries the same original operation into its first prompt.
+  let composedMandate = composed.mandate;
+  if (incumbent.conversationId) {
+    const { readSeatQuotaObligation, reconcileSeatQuotaDelivery, seatRequestControlled } = await import("@/lib/monitor/seatQuotaRecovery");
+    await reconcileSeatQuotaDelivery(project);
+    const quota = readSeatQuotaObligation(project);
+    if (quota && (quota.state === "owed" || quota.state === "submitted")
+      && quota.seat.conversationId === incumbent.conversationId && quota.seat.seatEpoch === incumbent.seatEpoch
+      && !seatRequestControlled(project, quota.seat, quota.original.createdAt)
+      && !composedMandate.includes(quota.original.operationId)) {
+      const retained = `The predecessor has an unanswered provider request (operation ${quota.original.operationId}, submission ${quota.original.clientMessageId}). Read its existing transcript and continue that request; do not send the original input again.`;
+      const nextMandate = `${composedMandate}\n\n${retained}`;
+      const finalPreflight = mandatePreflight(nextMandate, "spawn", rawBody.roleParams);
+      if (!finalPreflight.ok) return { status: 413, body: { ...mandateTooLargeBody(finalPreflight), admission: "refused", rotatedFrom, triggeredBy } };
+      composedMandate = nextMandate;
+    }
+  }
+
   let inheritedServiceTier: string | undefined;
   if (rawBody.fast === undefined && rawBody.serviceTier === undefined && incumbent.engine === "codex"
     && (rawBody.engine === undefined || rawBody.engine === "codex")
@@ -1887,7 +1928,7 @@ async function runOrchestratorRotation(
   }
   const outcome = await executeOrchestratorSeatRequest({
     project,
-    mandate: composed.mandate,
+    mandate: composedMandate,
     clientRequestId,
     /* Rotation IS the explicit replacement, so it carries the opt-in the plain
        spawn-mode guard requires. */

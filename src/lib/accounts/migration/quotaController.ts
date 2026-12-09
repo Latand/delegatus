@@ -389,6 +389,10 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
 }
 
 export class QuotaController {
+  /** Timed-out provider promises remain owned until they actually settle. A
+   * later poll skips that engine instead of overlapping the abandoned call. */
+  private readonly pendingProbes = new Map<QuotaEngine, Set<Promise<void>>>();
+
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
     private readonly probe: QuotaProbePort = productionProbe,
@@ -425,6 +429,7 @@ export class QuotaController {
   }
 
   async tick(engine: QuotaEngine): Promise<"done" | "deferred"> {
+    if (this.pendingProbes.get(engine)?.size) return "deferred";
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -440,9 +445,15 @@ export class QuotaController {
     const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
       const credentialIdentity = this.probe.credentialIdentity?.(engine, account);
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let owners = this.pendingProbes.get(engine);
+      if (!owners) this.pendingProbes.set(engine, owners = new Set());
+      const probing = Promise.resolve().then(() => this.probe.probe(engine, account, now));
+      let tracked!: Promise<void>;
+      tracked = probing.then(() => undefined, () => undefined).finally(() => owners!.delete(tracked));
+      owners.add(tracked);
       try {
         const observation = await Promise.race([
-          this.probe.probe(engine, account, now),
+          probing,
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => reject(new Error("quota-probe-timeout")), this.probeTimeoutMs);
             timer.unref?.();

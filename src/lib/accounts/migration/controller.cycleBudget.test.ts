@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,10 +32,12 @@ test("migration completes while an independently owned delivery wake remains hel
 });
 
 test("quota polling records each engine's bounded result when its provider hangs", async () => {
+  jest.useFakeTimers();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "quota-attempt-deadline-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"));
   let scheduled: (() => void) | undefined;
-  const stop = pollAccountQuota(registry, { tick: async () => new Promise<void>(() => {}) }, run => {
+  const starts: string[] = [];
+  const stop = pollAccountQuota(registry, { tick: async engine => { starts.push(engine); return new Promise<void>(() => {}); } }, run => {
     scheduled = run;
     return () => { scheduled = undefined; };
   }, 15);
@@ -43,7 +45,7 @@ test("quota polling records each engine's bounded result when its provider hangs
     const ledgerFile = path.join(process.env.LLV_STATE_DIR!, "maintenance", "account-quota.json");
     const before = (() => { try { return JSON.parse(fs.readFileSync(ledgerFile, "utf8")); } catch { return {}; } })();
     scheduled!();
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await jest.advanceTimersByTimeAsync(15);
     const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
     for (const engine of ["claude", "codex", "copilot", "antigravity"]) {
       expect(ledger[engine].length).toBeLessThanOrEqual(32);
@@ -51,7 +53,10 @@ test("quota polling records each engine's bounded result when its provider hangs
       expect(ledger[engine].at(-1)).toMatchObject({ outcome: "time-cap", reason: "quota-tick-deadline" });
       expect(ledger[engine].at(-1).durationMs).toBeLessThan(100);
     }
-  } finally { stop(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+    scheduled!();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(starts.sort()).toEqual(["antigravity", "claude", "codex", "copilot"]);
+  } finally { stop(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); jest.useRealTimers(); }
 });
 
 test("quota polling persists deferred catalog races alongside completed engine attempts", async () => {
