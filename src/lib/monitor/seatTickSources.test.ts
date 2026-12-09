@@ -612,9 +612,8 @@ test("a Telegram failure a landed wake carried is not raised again, also not to 
   const { seatTickStateForEpoch } = await import("./seatTickState");
   const failed = (key: string, failureId: string) => {
     const round = { ...telegramRound(key), taskId: null, project: PROJECT };
-    round.telegramPost = { key: round.id, state: "failed" as const, reason: "unavailable",
-      failureId, reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly", at: new Date(NOW).toISOString() };
-    return round;
+    return { ...round, telegramPost: { key: round.id, state: "failed" as const, reason: "unavailable",
+      failureId, reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly", at: new Date(NOW).toISOString() } };
   };
   const raised = (input: Awaited<ReturnType<typeof gather>>) => input.signals.filter(s => s.id.startsWith("prototype-telegram:")).map(s => s.id).sort();
   const id = (round: ReturnType<typeof failed>) => `prototype-telegram:failure:${round.id}:${round.telegramPost.failureId}`;
