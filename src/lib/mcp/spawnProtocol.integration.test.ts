@@ -213,7 +213,7 @@ for (const mode of ["version-timeout", "version-stdout-overflow", "version-stder
     const answer = await f.call("spawn_agent", f.args);
     expect(answer).toMatchObject({ ok: false });
     expect(String(answer.error)).toContain("cannot identify executable version with --version");
-    expect(String(answer.error)).toContain("Supported: 0.172.0, 0.171.0, 0.170.0");
+    expect(String(answer.error)).toContain("Supported: 0.174.0, 0.173.0, 0.172.0");
     expect(answer).not.toHaveProperty("conversationId");
     const identities = JSON.parse(fs.readFileSync(f.probePids, "utf8")) as ReturnType<typeof captureProcessIdentity>[];
     expect(identities).toHaveLength(3);
@@ -240,7 +240,7 @@ for (const [mode, cause] of [["exit", "exit 2"], ["missing", "ENOENT"], ["parse"
     const answer = await f.call("spawn_agent", f.args);
     expect(answer).toMatchObject({ ok: false });
     expect(String(answer.error)).toContain(mode!.startsWith("version-") ? "CLI unknown" : "CLI 0.172.1");
-    expect(String(answer.error)).toContain("Supported: 0.172.0, 0.171.0, 0.170.0");
+    expect(String(answer.error)).toContain("Supported: 0.174.0, 0.173.0, 0.172.0");
     expect(String(answer.error)).toContain("cause:");
     expect(String(answer.error)).toContain(cause!);
     expect(answer).not.toHaveProperty("conversationId");
@@ -253,7 +253,7 @@ for (const [mode, cause] of [["exit", "exit 2"], ["missing", "ENOENT"], ["parse"
   }, 45_000);
 }
 
-test.each(["0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1"])("production preflight accepts compatible CLI %s and its returned id stays readable", async version => {
+test.each(["0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0"])("production preflight accepts compatible CLI %s and its returned id stays readable", async version => {
   const f = await fixture("compatible", version);
   const answer = await f.call("spawn_agent", f.args);
   expect(answer).toMatchObject({ ok: true, state: "starting" });
@@ -300,7 +300,7 @@ test(`a deferred protocol refusal keeps supported versions and its redacted caus
   f.restart();
   expect(f.hostStarts()).toBe(structured ? 1 : 0);
   const read = await f.call("get_conversation", { conversationId: answer.conversationId });
-  expect(String(read.reason)).toContain("Supported: 0.172.0, 0.171.0, 0.170.0");
+  expect(String(read.reason)).toContain("Supported: 0.174.0, 0.173.0, 0.172.0");
   expect(String(read.reason)).toContain("cause: generator failed (exit 2)");
   expect(String(read.reason)).toContain("DECISIVE EXIT 2");
   expect(JSON.stringify(read)).not.toContain(sensitive);

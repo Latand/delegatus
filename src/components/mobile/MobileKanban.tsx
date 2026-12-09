@@ -5,6 +5,7 @@ import { CardStatusBadge } from "@/components/CardStatusBadge";
 
 import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { BoardTimeline } from "@/components/kanban/BoardTimeline";
+import { seatKey } from "@/lib/seatWords";
 import { resolvedTimelineMembers } from "@/lib/board/taskTimelineMembers";
 import { useBoardTimeline } from "@/components/kanban/boardTimelineStore";
 import { ArrowDown, ArrowLeftRight, ArrowRight, ArrowUp, Ban, Check, CircleCheck, EyeOff, Inbox, MessageSquare, Plus, TriangleAlert, UserRoundCheck } from "lucide-react";
@@ -735,7 +736,8 @@ function tabName(t: TFunction, column: PhoneColumn): string {
   ].filter(Boolean).join(", ");
 }
 
-function EmptyColumn({ column, columns, copy, onJump, onNewTask, onTellOrchestrator }: {
+function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTellOrchestrator }: {
+  project: string;
   column: PhoneColumn;
   columns: Record<TaskStatus, PhoneColumn>;
   copy?: MobileKanbanProps["emptyCopy"];
@@ -754,7 +756,7 @@ function EmptyColumn({ column, columns, copy, onJump, onNewTask, onTellOrchestra
   const action = column.status === "inbox" && onNewTask
     ? { label: t("mobile2.kanban.newTask"), run: onNewTask, icon: <Plus className="h-4 w-4" aria-hidden />, filled: false }
     : column.status === "assigned" && onTellOrchestrator
-      ? { label: t("mobile2.kanban.tellOrchestrator"), run: onTellOrchestrator, icon: <MessageSquare className="h-4 w-4" aria-hidden />, filled: true }
+      ? { label: t(seatKey(project, "mobile2.kanban.tellOrchestrator")), run: onTellOrchestrator, icon: <MessageSquare className="h-4 w-4" aria-hidden />, filled: true }
       : null;
   return (
     <div data-phone-kanban-empty={column.status} className="flex min-h-full flex-col items-center justify-center gap-2 px-6 py-8 text-center">
@@ -1221,7 +1223,7 @@ export function MobileKanban(props: MobileKanbanProps) {
     if (item.kind !== "task") {
       const target: MobileRowActionTarget | null = item.kind === "conversation" && item.firstAgent
         ? { kind: "conversation", row: { path: item.firstAgent.path, title: item.card.title } }
-        : item.kind === "pipeline" && item.shown && item.need?.kind === "pipeline"
+        : item.kind === "pipeline" && item.shown
           ? { kind: "pipeline", row: { pipeline: item.shown.pipeline, task: item.card.title } }
           : null;
       /* A row's own Dismiss would clear one subject; the card's clears what
@@ -1409,7 +1411,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               onScroll={(event) => writePlace(project, { offsets: { [status]: event.currentTarget.scrollTop } })}
             >
               {columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
-                <EmptyColumn column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
+                <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
               ) : (
                 <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
                   {column.pinned.map(cardOf)}

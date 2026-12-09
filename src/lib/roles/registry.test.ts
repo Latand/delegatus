@@ -293,10 +293,16 @@ test("a spawned fixer reads the blocked-only failure definition without stage fi
   expect(prompt.endsWith(SPAWN_COMPLETION)).toBe(true);
 });
 
-/* §2.2: a spawned role agent has no stage to report to, so it ends in a
-   Verdict line; the orchestrator reports outcomes and gets none. */
-test("a role spawn ends with the verdict line, and a seat or a role-less spawn does not", () => {
-  expect(roleSpawnPrompt({ role: "verifier", scaffold: "Scaffold." }, "Check the claim.")).toBe(`Scaffold.\n\nCheck the claim.\n\n${SPAWN_COMPLETION}`);
+test("every spawned worker receives the completion line", () => {
+  for (const { id } of listRoles()) {
+    if (id === "orchestrator" || id === "legatus") continue;
+    const scaffold = `Worker role: ${id}`;
+    expect(roleSpawnPrompt({ role: id, scaffold }, "Check the claim.")).toBe(`${scaffold}\n\nCheck the claim.\n\n${SPAWN_COMPLETION}`);
+  }
+});
+
+test("seat and role-less spawns omit worker completion", () => {
+  expect(roleSpawnPrompt({ role: "legatus", scaffold: "Scaffold." }, "Coordinate the seats.")).toBe("Scaffold.\n\nCoordinate the seats.");
   /* Review of #2301: a seat's brief carries the mandate, which holds longer
      versions of the shared rules; an orchestrator launched without it (a
      child spawn) gets them, and neither gets a completion line. */

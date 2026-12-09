@@ -1,10 +1,11 @@
 "use client";
 
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { Landmark, LayoutGrid, MessageSquarePlus, User } from "lucide-react";
+import { LayoutGrid, MessageSquarePlus, User } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 
 import { DelegatusMark } from "@/components/brand/BrandMark";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
@@ -438,7 +439,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
             >
               <span className="flex min-w-0 flex-1 items-center gap-1.5">
                 <span data-rail-label="" className={`min-w-0 truncate text-[13px] ${system.legatusSelected ? "font-bold" : "font-semibold"}`}>{t("legatus.rail.row")}</span>
-                <Landmark className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={14} /></span>
               </span>
               <MarkColumns needs={system.needs} live={system.working} anyNeeds={columns.anyNeeds || system.needs > 0} anyLive={columns.anyLive || system.working > 0} />
               <span className={SLOT_AGE} data-rail-legatus-tick={system.tickTone ?? "none"}>{system.tickTone ? <SeatTickDot tone={system.tickTone} className="inline-block align-middle" /> : null}</span>

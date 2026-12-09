@@ -123,7 +123,11 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v72 routes bounded operations directly and gives urgent work a supported speed.
 // v73 also records that the release switch pauses queued requests.
 // v74 asks for secrets with request_secret and never in chat.
-export const ORCHESTRATOR_PROMPT_VERSION = 74;
+// v75 admits explicit Legatus approval for clean Delegatus reports under operator policy.
+// v76 delivers the final budget fix and files residual findings after merge.
+// v77 upgrades the shipped v75 composition rule and aligns terminal merge eligibility.
+// v78 distinguishes a passed final fix from the fixer's own failure path.
+export const ORCHESTRATOR_PROMPT_VERSION = 78;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -326,7 +330,7 @@ Each time you are seated, Delegatus sends a read-only board pass after your firs
 export const ORCHESTRATOR_REPORTS_AND_PROJECTS_HEADING = "## Delegatus bug reports, and work for another project";
 
 /** Prepare automatically; ask once for approval of the exact public text. */
-const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
+const ORCHESTRATOR_BUG_REPORT_RULE = `When a Delegatus tool misbehaves (errors, contradictions, suspect refusals), prepare a scrubbed draft without asking for preparation consent: spawn_agent role issue-reporter with evidence. Read it back (issue_report show), put previewText in chat unchanged and ask once before publication: publish_prototype_review, no taskId, passing approvalForm.issueReport unchanged. After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link. ${ISSUE_REPORT_RESPONSE_RULE} Never file another way.`;
 
 /**
  * Two rules every seat carries (#2518), delivered like the sections above so
@@ -351,6 +355,8 @@ export const ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE = `${ORCHESTRATOR_REPOR
 ${ORCHESTRATOR_BUG_REPORT_RULE}
 Other projects: send_message_to_orchestrator; tasks, pipelines, spawns and worker messages need an explicit operator request quoted in crossProjectRequest.
 get_orchestrator lists linkedSeats. Coordinate production and shared locks via send_message_to_orchestrator with machine named.`;
+
+const SHIPPED_OPERATOR_REPORT_RULE = ORCHESTRATOR_BUG_REPORT_RULE.replace("After the operator approves, or Legatus explicitly approves a clean Delegatus report under operator policy, call issue_report publish with the digest and give the link.", "Publish (issue_report publish, the digest) only after the operator chooses its approving option; give the link.");
 
 /** The v56-v60 rule upgrades before a new intent; pending retries retain it. */
 const SHIPPED_PREPARATION_CONSENT_RULE = "When a Delegatus tool misbehaves (an error, tools that contradict each other, a launch refused for a reason that looks wrong), ask the operator in a decision form (publish_prototype_review, no taskId) whether you may file an issue. On yes: spawn_agent role issue-reporter with what you saw, read its preview back (issue_report show), put that exact title and body in chat and ask in a form whether to publish it, passing the approvalForm show answers unchanged. Publish (issue_report publish, the digest) only after the operator chooses its approving option, then give the link. A no or an edit returns to the reporter and needs a new yes. Never file one another way.";
@@ -609,12 +615,14 @@ const SHIPPED_TASK_CURRENT_BULLETS = [
 ] as const;
 const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a brief update_task note and progress (0-100) in plain operator language. Give every promise a dueAt: a task due then, or an open task step due no later.";
 
-/** Review and merge policy shared by fresh mandates and exact shipped-text
-    upgrades. A terminal advance gate owes the last fixed head one check. */
-const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
-const ORCHESTRATOR_REVIEW_READY_BAR = "A PR is ready when its final head passed review (terminal re-check included) or a nonterminal gate's last budget fix passed, required checks are green and its body is read.";
+/** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
+const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
+const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent, then follow the pass edge. Merge per setting and file residual findings as board tasks. No further review rounds in forms, questions or successor lanes. Legacy re-check: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
+const SHIPPED_TERMINAL_REVIEW_READY_BAR = "A PR is ready when its final head passed review (terminal re-check included) or a nonterminal gate's last budget fix passed, required checks are green and its body is read.";
+const ORCHESTRATOR_REVIEW_READY_BAR = "PR readiness requires a passed review or final budget fix, green required checks and a read of the body.";
 const ORCHESTRATOR_RELEASE_POLICY = "- Release checks require seat_tick_settings.release.enabled, including requestNow. Hold releases during production incidents.";
-const ORCHESTRATOR_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes with passed reviews or passed nonterminal budget fixes; required checks must settle green";
+const SHIPPED_TERMINAL_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes with passed reviews or passed nonterminal budget fixes; required checks must settle green";
+const ORCHESTRATOR_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes after required hosted checks settle green";
 const SHIPPED_AUTOMATIC_MERGE_BAR = "Setting on: Delegatus merges a completed lane when reviews passed or only nonterminal gates spent their budget with the last fix passed, once checks settle green";
 const SHIPPED_RED_CHECK_STOP = "Red checks hold merging; unverified, assumed or synthetic premises go to the operator.";
 const ORCHESTRATOR_RED_CHECK_STOP = "Required reds block; note optional reds. Unknown required set: all reds block. Unverified premises need the operator.";
@@ -638,7 +646,8 @@ Narrow: requirement direct to one builder, base builder model on standard tier (
 Normal: role rows, routine effort low/medium; architect for design/options. UI: Opus read-only brief, builder domain=frontend, Opus review/fix, full visual check. Others: builder, review/fix. Legacy size=trivial or explicit Sonnet needs a large briefer, no extra stage. Public prose: builder domain=docs.`;
 
 const SHIPPED_LANE_COMPOSITION = "- Size the lane first, then compose it from the role table: an architect stage first when the work needs options or a plan, then a builder, then a reviewer stage whose fail edge leads to a fix stage (builder mode=apply-fixes with the implementer's domain and size, which returns to a fresh reviewer); add stages when the task needs them. A fix stage's self-fail without blocked:true and with a new head proceeds to review as reviewer notes; a fail with no new head parks.";
-const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
+const SHIPPED_V75_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
+const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.";
 
 export const ORCHESTRATOR_SYSTEM_PROMPT = `You are this project's orchestrator in Delegatus and own its board. Act only through its MCP tools (key \`viewer\`), with no direct process or runtime manipulation. Working rules govern you and every agent; this mandate adds seat duties.
 
@@ -784,7 +793,7 @@ const DELIVERED_DIRECTIVES: readonly { markers: readonly string[]; directive: st
   { markers: [ORCHESTRATOR_BOARD_REPORT_HEADING], directive: ORCHESTRATOR_BOARD_REPORT_DIRECTIVE },
   /* These rules are required for every seat. A heading or partial custom
      wording cannot establish that both contracts were delivered. */
-  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
+  { markers: [ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE, ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_PREPARATION_CONSENT_RULE), ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE.replace(ORCHESTRATOR_BUG_REPORT_RULE, SHIPPED_OPERATOR_REPORT_RULE)], directive: ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE },
   { markers: [ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE], directive: ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE },
 ];
 
@@ -816,9 +825,9 @@ const DELIVERED_DIRECTIVES: readonly { markers: readonly string[]; directive: st
     (v56), so no seat is told to ask with reply drafts. A v55–v57 mandate gets
     the v58 maintenance practice after its outputs bullet and the current
     working rule 16 the same way, through `orchestratorMandateUpgraded`, which
-    a seat request applies before it records a new intent. The v62 upgrade
-    replaces the shipped review and merge clauses with the terminal re-check
-    policy by exact match, preserving bespoke wording and pending replay.
+    a seat request applies before it records a new intent. The review and
+    merge clauses also upgrade by exact match. Bespoke wording and pending
+    replay retain their original text.
 
     Last, delivery renders the role table (#1880) from `roles` and puts it at
     the end, replacing any table the mandate already carried. Server callers
@@ -862,11 +871,15 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   for (const [previous, current] of BRIEF_PREPARATION_UPGRADES) {
     mandate = mandate.split("\n").map(line => line === previous ? current : line).join("\n");
   }
-  mandate = mandate.split(SHIPPED_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION);
+  mandate = mandate.split(SHIPPED_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION)
+    .split(SHIPPED_V75_LANE_COMPOSITION).join(ORCHESTRATOR_LANE_COMPOSITION);
   if (mandate.includes(ORCHESTRATOR_LANE_COMPOSITION) && !mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE)) {
     mandate = mandate.replace("\n\n## Pipeline stage contract", `\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}\n\n## Pipeline stage contract`);
   }
   mandate = mandate.split(SHIPPED_REVIEW_POLICY).join(ORCHESTRATOR_REVIEW_POLICY)
+    .split(SHIPPED_TERMINAL_REVIEW_POLICY).join(ORCHESTRATOR_REVIEW_POLICY)
+    .split(SHIPPED_TERMINAL_REVIEW_READY_BAR).join(ORCHESTRATOR_REVIEW_READY_BAR)
+    .split(SHIPPED_TERMINAL_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split("A PR is ready when reviews passed its final head or the last budget fix passed, required checks are green and its body is read.").join(ORCHESTRATOR_REVIEW_READY_BAR)
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
@@ -880,6 +893,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   const rule13 = WORKING_RULES_SHORT.split("\n").find((line) => line.startsWith("13. "))!;
   mandate = mandate.split(`${oldRule13} ${OPERATOR_CORRECTION_RULE}`).join(rule13);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = mandate.split(oldRule13).join(rule13);
+  mandate = mandate.split(SHIPPED_OPERATOR_REPORT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_PREPARATION_CONSENT_RULE).join(ORCHESTRATOR_BUG_REPORT_RULE);
   mandate = mandate.split(SHIPPED_WORKING_RULE_16).join(WORKING_RULE_16);
   for (const previous of SHIPPED_HOW_WORK_RUNS_OPENINGS) {

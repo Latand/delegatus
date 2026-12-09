@@ -166,7 +166,7 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
       import("@/lib/attention/needsYouRead").NeedsYouBody & { tasks: import("@/lib/tasks/types").BoardTask[] };
     const { needsYouAnswer } = await import("@/lib/attention/needsYouProjection");
     const { canonicalOrchestratorProject } = await import("@/lib/orchestrator/seats");
-    const { loadPipelinesForSeatAgenda } = await import("@/lib/pipelines/store");
+    const { loadPipelinesForTasks } = await import("@/lib/pipelines/store");
     const { holdPullRequestState, seatRoundLookup } = await import("@/lib/tasks/holdEvidence");
     const { overlayAttentionRoutes } = await import("@/lib/attention/routeOverlay");
     const { waitingRoundIds } = await import("@/lib/attention/routing");
@@ -184,7 +184,7 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
       const taskIds = new Set([...held.map(task => task.id), ...prerequisites.filter(id => knownTasks.has(id))]);
       const laneIds = new Set(prerequisites.filter(id => !knownTasks.has(id)));
       const projected = new Set(body.pipelines.map(lane => lane.id));
-      const retained = loadPipelinesForSeatAgenda([...taskIds], [...laneIds])
+      const retained = loadPipelinesForTasks([...taskIds], [...laneIds])
         .filter(lane => !projected.has(lane.id) && canonicalOrchestratorProject(lane.project) === project);
       if (retained.some(lane => !lane.hiddenAt)) {
         overlayAttentionRoutes([], retained, waitingRoundIds(tasks, body.seatDecisions), request.now);

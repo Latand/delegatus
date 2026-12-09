@@ -969,6 +969,34 @@ function forbiddenHostText(): string[] {
 
 /* ── run ────────────────────────────────────────────────────────────────── */
 
+export function readmeCaptureInputs(repoRoot: string) {
+  const generator = "scripts/capture-readme-media.ts";
+  const seed = "scripts/readme-demo-state.ts";
+  return {
+    generator, generatorSha256: sha256(fs.readFileSync(path.join(repoRoot, generator))),
+    seed, seedSha256: sha256(fs.readFileSync(path.join(repoRoot, seed))),
+  };
+}
+
+export function writeReadmeCaptureRecord(
+  evidenceDir: string, outputDir: string, runId: string, startedAt: number,
+  inputs: ReturnType<typeof readmeCaptureInputs>, assets: readonly { path: string; sha256: string }[],
+): void {
+  const record = {
+    schemaVersion: 2,
+    classification: "synthetic",
+    runId,
+    capturedAt: new Date(startedAt).toISOString(),
+    ...inputs,
+    command: "bun run build && bun scripts/capture-readme-media.ts",
+    assets,
+  };
+  const original = path.join(evidenceDir, `${runId}.json`);
+  fs.writeFileSync(original, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
+  fs.copyFileSync(original, path.join(outputDir, "capture-run.json"));
+  fs.copyFileSync(original, path.join(outputDir, "provenance.json"));
+}
+
 async function main(): Promise<void> {
   const repoRoot = path.resolve(import.meta.dir, "..");
   const checkOnly = process.argv.includes("--seed-only") || process.argv.includes("--check-layout");
@@ -983,6 +1011,7 @@ async function main(): Promise<void> {
   process.stdout.write(`capture root ${captureRoot}\n`);
   const env = buildCaptureEnvironment(captureRoot);
   const now = process.argv.includes("--seed-only") ? Date.parse("2026-10-19T12:00:00Z") : Date.now();
+  const inputs = readmeCaptureInputs(repoRoot);
   const layout = await materialize(env, now);
   if (process.argv.includes("--seed-only")) {
     process.stdout.write("README seed completed\n");
@@ -1021,7 +1050,7 @@ async function main(): Promise<void> {
       await new Promise(() => {});
       return;
     }
-    await captureShots(repoRoot, baseUrl, layout, captureRoot, now);
+    await captureShots(repoRoot, baseUrl, layout, captureRoot, now, inputs);
   } finally {
     fs.closeSync(seatHold);
     stop();
@@ -1126,7 +1155,10 @@ export async function assertFrameLayout(page: Page, shot: ReadmeShot, crop: Crop
     minute on both boards, so rounded and floored ages name the same minute. */
 export const FRAME_MOMENT_AFTER_SEED_MS = 82_000;
 
-async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string, seededAt: number): Promise<void> {
+async function captureShots(
+  repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string,
+  seededAt: number, inputs: ReturnType<typeof readmeCaptureInputs>,
+): Promise<void> {
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome-stable",
@@ -1138,7 +1170,7 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
   const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length).split(",");
   const checkLayout = process.argv.includes("--check-layout");
   const evidenceDir = checkLayout ? path.join(captureRoot, "layout") : EVIDENCE_DIR;
-  const manifest: unknown[] = [];
+  const manifest = [];
   try {
     fs.mkdirSync(evidenceDir, { recursive: true });
     for (const shot of SHOTS) {
@@ -1297,21 +1329,8 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
     await browser.close();
   }
   if (!checkLayout) {
-    const driver = fs.readFileSync(path.join(repoRoot, "scripts/capture-readme-media.ts"));
-    const seed = fs.readFileSync(path.join(repoRoot, "scripts/readme-demo-state.ts"));
-    fs.writeFileSync(
-      path.join(only ? evidenceDir : path.join(repoRoot, README_MEDIA_DIR), "provenance.json"),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        classification: "synthetic",
-        generator: "scripts/capture-readme-media.ts",
-        generatorSha256: sha256(driver),
-        seed: "scripts/readme-demo-state.ts",
-        seedSha256: sha256(seed),
-        command: "bun run build && bun scripts/capture-readme-media.ts",
-        assets: manifest,
-      }, null, 2)}\n`,
-    );
+    const outputDir = only ? evidenceDir : path.join(repoRoot, README_MEDIA_DIR);
+    writeReadmeCaptureRecord(evidenceDir, outputDir, path.basename(captureRoot), seededAt, inputs, manifest);
   }
 }
 

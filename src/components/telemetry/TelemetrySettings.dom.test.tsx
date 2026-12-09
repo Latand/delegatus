@@ -134,6 +134,8 @@ function serveGuide(stored: { enabled: boolean; locked: boolean; noticeDismissed
     if (url.includes("/api/telegram/bot")) return Response.json({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });
     if (url.includes("/api/roles")) return Response.json({ schemaVersion: 2, roles: [] });
     if (url.includes("/api/accounts/copilot")) return Response.json({ cli: { present: false, reason: null }, active: "", accounts: [] });
+    /* No agent program on this machine: `agy` is missing too, which an answer that names nothing of it would leave unknown. */
+    if (url.includes("/api/accounts/antigravity")) return Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
     return Response.json({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] } });
   }) as typeof fetch;
   return server;

@@ -208,12 +208,10 @@ function world() {
 }
 const label = (entry: MobileAttentionEntry) => (entry.kind === "conversation" ? `conversation:${entry.item.file.name}` : `${entry.kind}:${entry.id}`);
 
-test("«Needs you» holds the nine forms and the seatless project's waits; the seat's waits, the operator's own session, deliveries, launches and reports stay off it", () => {
+test("«Needs you» holds the nine forms alone; a stopped lane, a worker's question, the operator's own session, deliveries, launches and reports stay off it", () => {
   const { files, lanes, tasks, seatForms } = world();
   const queue = buildNeedsYouQueue(files, lanes, NOW, [], undefined, tasks, seatForms).filter(needsYouHolds);
   expect(queue.map(label)).toEqual([
-    "conversation:atlas-builder",
-    "pipeline:lane-atlas",
     ...[1, 2, 3, 4].map((n) => `prototype:prototype:pr_task_${n}`),
     ...[1, 2, 3, 4, 5].map((n) => `prototype:prototype:pr_seat_${n}`),
   ]);
@@ -224,11 +222,11 @@ test("«Needs you» holds the nine forms and the seatless project's waits; the s
   expect(lanes[1]!.attentionRoute).toMatchObject({ owner: "seat", seat: SEAT });
   const whole = buildNeedsYouQueue(files, lanes, NOW, [], undefined, tasks, seatForms);
   expect(whole.filter((entry) => !needsYouHolds(entry)).map(label).sort()).toEqual([
-    "conversation:atlas-launch", "conversation:atlas-mine", "conversation:atlas-owed", "conversation:harbor-seat",
+    "conversation:atlas-builder", "conversation:atlas-launch", "conversation:atlas-mine", "conversation:atlas-owed", "conversation:harbor-seat", "pipeline:lane-atlas",
   ]);
   /* The rail's ⏸ reads the same rows: harbor's five seat forms and two task
-     rounds, atlas's worker, lane and two task rounds. */
-  expect(needsYouCounts(queue)).toEqual(new Map([[SEATLESS, 4], [SEATED, 7]]));
+     rounds, atlas's two task rounds. */
+  expect(needsYouCounts(queue)).toEqual(new Map([[SEATLESS, 2], [SEATED, 7]]));
 });
 
 test("once the seatless project designates a seat its worker's question is the seat's and leaves «Needs you»; a form stays", () => {
@@ -239,7 +237,7 @@ test("once the seatless project designates a seat its worker's question is the s
   expect(queue).toHaveLength(9);
 });
 
-test("a stage's memory kill and a worker's prose ask in a seatless project still count; the update decision stays", () => {
+test("a stage's memory kill, a worker's prose ask in a seatless project and the update decision stay on their own card or dialog and count nothing", () => {
   const stage = { durableLineage: { kind: "spawn", role: "builder", depth: 0, parentConversationId: null, reviewsConversationId: null, memberships: [{ kind: "pipeline", containerId: "lane-atlas", role: "builder", slot: "implement", stageId: "implement", stageOrder: 0, round: 1, parentConversationId: null }] } } as unknown as Partial<FileEntry>;
   const files = [
     session("atlas-killed", SEATLESS, { ...stage, memoryKill: { at: asked(120), limitBytes: 4 * 1024 ** 3, limit: "agent", fatal: true } } as unknown as Partial<FileEntry>),
@@ -249,9 +247,33 @@ test("a stage's memory kill and a worker's prose ask in a seatless project still
   ];
   stampAttentionRoutes(files, [], NOW, routes);
   const decision = { id: "drain-2", at: asked(60), project: SEATLESS, blockers: null };
-  expect(buildNeedsYouQueue(files, [], NOW, [], decision).filter(needsYouHolds).map(label)).toEqual([
-    "conversation:atlas-killed", "conversation:atlas-asks", "update:auto-update:drain-2",
-  ]);
+  const whole = buildNeedsYouQueue(files, [], NOW, [], decision);
+  expect(whole.map(label)).toEqual(expect.arrayContaining(["conversation:atlas-killed", "conversation:atlas-asks", "update:auto-update:drain-2"]));
+  expect(whole.filter(needsYouHolds)).toEqual([]);
+});
+
+test("five stopped lanes and no form count nothing; beside them a seat's round counts once though it arrives twice, and an open secret request counts", () => {
+  const stops = [1, 2, 3, 4, 5].map((n) => ({ ...pipeline(`lane-stop-${n}`, "needs_decision", NOW - 600 * n), project: SEATLESS }) as Pipeline);
+  expect(buildNeedsYouQueue([], stops, NOW, []).filter(needsYouHolds)).toEqual([]);
+  const round: PrototypeReviewNotice = {
+    id: "prototype:pr_seat_twice", project: SEATED, taskId: null, reviewId: "pr_seat_twice", title: "Seat question", createdAt: asked(300),
+    target: { kind: "seat-decision", project: SEATED, reviewId: "pr_seat_twice" },
+  };
+  const secret = { id: `sr_${"a".repeat(32)}`, project: SEATLESS, createdAt: (NOW - 200) * 1_000, expiresAt: (NOW + 3_600) * 1_000, target: ".env · API_KEY" };
+  const queue = buildNeedsYouQueue([], stops, NOW, [], undefined, [], [round, round], [secret]).filter(needsYouHolds);
+  expect(queue.map(label)).toEqual(["prototype:prototype:pr_seat_twice", `secret-request:${secret.id}`]);
+  expect(needsYouCounts(queue)).toEqual(new Map([[SEATED, 1], [SEATLESS, 1]]));
+});
+
+test("one form beside ten stopped lanes of three projects counts one", () => {
+  const stops = Array.from({ length: 10 }, (_, n) => ({ ...pipeline(`lane-ten-${n}`, "needs_decision", NOW - 60 * (n + 1)), project: [SEATLESS, SEATED, "celestia-fixture"][n % 3]! }) as Pipeline);
+  const form: PrototypeReviewNotice = {
+    id: "prototype:pr_only", project: SEATED, taskId: null, reviewId: "pr_only", title: "The one question", createdAt: asked(120),
+    target: { kind: "seat-decision", project: SEATED, reviewId: "pr_only" },
+  };
+  const whole = buildNeedsYouQueue([], stops, NOW, [], undefined, [], [form]);
+  expect(whole.filter((entry) => entry.kind === "pipeline")).toHaveLength(10);
+  expect(whole.filter(needsYouHolds).map(label)).toEqual(["prototype:prototype:pr_only"]);
 });
 
 test("an answered form whose delivery needs attention leaves «Needs you» and stays on the whole queue; a waiting form of the same task stays", () => {

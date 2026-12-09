@@ -48,22 +48,32 @@ test("close owner, create successor on its PR, and publish the successor head", 
   } finally { f.close(); }
 });
 
-test("a completed comparison takes over a closed owner's PR and publishes its passed head", async () => {
-  pinIds("completed-comparison");
+test.each([false, true])("a completed comparison takes over a closed owner's PR (final budget fix: %s)", async spent => {
+  pinIds(`completed-comparison-${spent}`);
   const f = await fixture();
   try {
     const owner = loadPipelines()[0]!;
     const target = { ...owner.delivery!.target, pr: 17 };
     owner.delivery!.target = target; savePipelines([owner]);
+    const comparisonStages = spent ? [stages[0]!, { ...stages[1]!, onFail: { to: "build", maxRounds: 1 } }] : stages;
     const created = await createPipelineFromRequest({ task: "Compare the fix", repoDir: f.repo,
       baseRef: owner.lastPassedCommit, delivery: { branch: target.branch, remote: "origin", pr: target.pr },
-      stages: stages as never }, f.h.ports);
+      stages: comparisonStages as never }, f.h.ports);
     expect(created.error).toBeUndefined();
     const id = created.pipeline!.id;
     expect(created.pipeline!.delivery!.disposition).toBe("comparison");
     await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
-    const head = await f.commit("passed comparison fix");
-    await f.finish(2); await tickPipelines([], f.h.ports); await f.finish(3);
+    let head = await f.commit("passed comparison fix");
+    await f.finish(2);
+    await tickPipelines([], f.h.ports);
+    if (spent) {
+      await tickPipelines([f.h.finish("/codex/stage-3.jsonl", "fail")], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      head = await f.commit("final budget fix");
+      await f.finish(4);
+    } else {
+      await f.finish(3);
+    }
     expect(findPipelineRecord(id)!.state).toBe("completed");
     expect(findPipelineRecord(id)!.publishedCommit).not.toBe(head);
     expect((await rawPatchPipeline(owner.id, { action: "close" }, f.h.ports)).error).toBeUndefined();
@@ -92,6 +102,7 @@ test("a completed comparison takes over a closed owner's PR and publishes its pa
     await tickPipelines([], f.h.ports);
     expect(await f.git(f.remote, "rev-parse", target.branch)).toBe(head);
     expect(findPipelineRecord(id)).toMatchObject({ state: "completed", publishedCommit: head });
+    expect(findPipelineRecord(id)!.runs.find(run => run.stageId === "review")!.attempts).toHaveLength(1);
     expect(loadPipelines().some(pipeline => pipeline.id === owner.id)).toBe(false);
   } finally { f.close(); }
 });

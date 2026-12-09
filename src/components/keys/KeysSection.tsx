@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 
 import { copyText } from "@/components/feed/CopyButton";
 import { OpenAiServicesList, type ServiceFeature } from "@/components/keys/OpenAiServices";
-import { CHATGPT_SETTINGS_URL, PLAN_USAGE_URL, type PlanStatus } from "@/lib/chatgptPlan/public";
+import { CHATGPT_SETTINGS_URL, PASTE_LIMIT, PASTE_REFUSALS, PLAN_USAGE_URL, type PasteRefusal, type PlanStatus } from "@/lib/chatgptPlan/public";
 import { KEYS_CHANGED_EVENT } from "@/components/keys/openKeys";
 import { ValueField } from "@/components/keys/ValueField";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
@@ -596,6 +596,13 @@ function useChatGPTPlan(open: boolean) {
   const [failed, setFailed] = useState(false);
   const [actionFailed, setActionFailed] = useState(false);
   const [manualUrl, setManualUrl] = useState<string>();
+  /*
+   * The last refusal of a pasted address lives here, beside the status, so it
+   * outlasts the field: a paste after a succession or a Cancel in another tab
+   * is refused, the next status read ends the attempt, and the field unmounts.
+   * The row then still says why and what to do next until the next action.
+   */
+  const [pasteRefusal, setPasteRefusal] = useState<PasteRefusal | "failed">();
   const generation = useRef(0);
   const writing = useRef(false);
   const load = useCallback(async () => {
@@ -626,13 +633,26 @@ function useChatGPTPlan(open: boolean) {
     next();
     return () => { stopped = true; window.clearTimeout(timer); generation.current++; };
   }, [open, busy, connecting, load]);
-  const action = async (action: "sign-in" | "enable-plan" | "cancel" | "acknowledge" | "sign-out" | "replace-registration") => {
+  const post = (body: Record<string, string>) => fetch(planEndpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  /*
+   * Drops the saved registration OpenAI rejected, ahead of a new sign-in. The
+   * server refuses with `invalid_request` when it holds no such registration
+   * (a first sign-in was the rejected one), and the sign-in then starts as is.
+   */
+  const dropRejectedRegistration = async () => {
+    const response = await post({ action: "replace-registration" });
+    if (response.ok) return;
+    const { reason } = await response.json().catch(() => ({})) as { reason?: unknown };
+    if (reason !== "invalid_request") throw new Error("action refused");
+  };
+  const action = async (action: "sign-in" | "sign-in-again" | "enable-plan" | "cancel" | "acknowledge" | "sign-out") => {
     if (writing.current) return;
     writing.current = true;
     setBusy(true);
     setActionFailed(false);
     setManualUrl(undefined);
-    const signingIn = action === "sign-in" || action === "enable-plan";
+    setPasteRefusal(undefined);
+    const signingIn = action === "sign-in" || action === "sign-in-again" || action === "enable-plan";
     // Open from the click itself so the asynchronous request survives popup blockers.
     let tab: Window | null = null;
     try {
@@ -640,19 +660,17 @@ function useChatGPTPlan(open: boolean) {
         tab = window.open("about:blank", "_blank");
         if (tab) tab.opener = null;
       }
-      const response = await fetch(planEndpoint, action === "sign-out" ? { method: "DELETE" } : {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }),
-      });
+      if (action === "sign-in-again") await dropRejectedRegistration();
+      const response = await (action === "sign-out" ? fetch(planEndpoint, { method: "DELETE" })
+        : post({ action: action === "sign-in-again" ? "sign-in" : action }));
       if (!response.ok) throw new Error("action refused");
       if (signingIn) {
         const url = authorizeLink((await response.json()).authorizeUrl);
         if (!url) throw new Error("authorization unavailable");
         if (tab && !tab.closed) tab.location.replace(url); else setManualUrl(url);
-        setStatus({ state: "connecting" });
+        setStatus({ state: "connecting", awaitingCallback: true });
       } else if (action === "acknowledge") {
         setStatus(previous => previous && { ...previous, acknowledged: true });
-      } else if (action === "replace-registration") {
-        await load();
       } else setStatus(null);
     } catch {
       tab?.close();
@@ -662,20 +680,90 @@ function useChatGPTPlan(open: boolean) {
       setBusy(false);
     }
   };
-  return { status, busy, failed, actionFailed, action, manualUrl, load };
+  /** Sends the address of the page the browser reached after sign-in; `pasteRefusal` then says why it was refused, if it was. */
+  const paste = async (address: string) => {
+    if (writing.current) return;
+    writing.current = true;
+    setBusy(true);
+    setActionFailed(false);
+    setPasteRefusal(undefined);
+    let refusal: PasteRefusal | "failed" | undefined;
+    try {
+      const response = await fetch(planEndpoint, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "paste", address }) });
+      if (!response.ok) {
+        const reason: unknown = (await response.json().catch(() => ({})) as { reason?: unknown }).reason;
+        refusal = PASTE_REFUSALS.find(candidate => candidate === reason) ?? "failed";
+      }
+    } catch { refusal = "failed"; } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+    setPasteRefusal(refusal);
+    await load();
+  };
+  const clearPasteRefusal = useCallback(() => setPasteRefusal(undefined), []);
+  return { status, busy, failed, actionFailed, action, paste, pasteRefusal, clearPasteRefusal, manualUrl, load };
 }
 
-const visiblePlanReasons = ["declined", "client_rejected", "account_mismatch", "registration_incomplete",
+/**
+ * The address of the page a browser on another computer reaches after
+ * sign-in. Shown whenever an attempt still waits for its callback, because
+ * whether the browser is local cannot be told reliably. The field is
+ * write-only and empties when sent.
+ */
+function PlanAddressPaste({ size, plan: { busy, paste, pasteRefusal: refusal, clearPasteRefusal } }: { size: Size; plan: ReturnType<typeof useChatGPTPlan> }) {
+  const { t } = useLocale();
+  const coarse = useCoarsePointer();
+  const input = useRef<HTMLInputElement>(null);
+  const fieldId = useId();
+  const [has, setHas] = useState(false);
+  const control = coarse ? "min-h-11 text-body" : size === "menu" ? "h-7 text-[11.5px]" : "h-8 text-ui";
+  const send = async () => {
+    const value = input.current?.value ?? "";
+    if (input.current) input.current.value = "";
+    setHas(false);
+    await paste(value);
+  };
+  return (
+    <div data-chatgpt-plan-paste="" className="flex w-full flex-col gap-1">
+      <p className="text-ui text-secondary">{t("chatgptPlan.paste.hint")}</p>
+      <label htmlFor={fieldId} className="text-ui font-semibold text-primary">{t("chatgptPlan.paste.label")}</label>
+      {/* An address is long: the field takes the whole line at every size and its button goes under it. */}
+      <form className="flex w-full flex-wrap items-center gap-1" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+        <ValueField ref={input} id={fieldId} maxLength={PASTE_LIMIT} disabled={busy} placeholder="http://127.0.0.1:…"
+          onChange={(event) => { setHas(Boolean(event.target.value.trim())); clearPasteRefusal(); }}
+          className={`${control} min-w-0 flex-1 basis-full rounded-control border bg-canvas px-2 font-mono text-primary placeholder:text-muted ${FOCUS} ${refusal ? "border-danger" : "border-border"}`} />
+        <button type="submit" disabled={!has || busy} data-chatgpt-plan-paste-submit=""
+          className={`${control} shrink-0 whitespace-nowrap rounded-control border border-border bg-card px-2.5 font-semibold text-primary hover:bg-sunken disabled:opacity-45 ${FOCUS}`}>{t("chatgptPlan.paste.submit")}</button>
+      </form>
+      {refusal ? <PasteRefusalLine refusal={refusal} /> : null}
+    </div>
+  );
+}
+
+function PasteRefusalLine({ refusal }: { refusal: PasteRefusal | "failed" }) {
+  const { t } = useLocale();
+  return <p role="alert" data-chatgpt-plan-paste-refusal={refusal} className="text-ui text-warning">
+    {refusal === "failed" ? t("chatgptPlan.failed") : t(`chatgptPlan.reason.${refusal}`)}
+  </p>;
+}
+
+const visiblePlanReasons = ["declined", "account_mismatch", "registration_incomplete",
   "credential_file", "host_file", "expired", "retry_later", "busy", "not_eligible", "request_invalid", "policy_denied"] as const;
 
 function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; plan: ReturnType<typeof useChatGPTPlan> }) {
   const { t } = useLocale();
   const coarse = useCoarsePointer();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const { status, busy, failed, actionFailed, action, manualUrl, load } = plan;
-  if (!status) return null;
-  const { state, reason } = status;
+  const { status, busy, failed, actionFailed, action, pasteRefusal, manualUrl, load } = plan;
+  // `LLV_CHATGPT_PLAN_CLIENT_ID=off`: the person who set it turned the row off.
+  if (!status || status.state === "off") return null;
+  const { reason } = status;
+  const state: Exclude<PlanStatus["state"], "off"> = status.state;
   const explanation = visiblePlanReasons.find(candidate => candidate === reason);
+  // A rejected registration says its one sentence in place of the state, and its one button replaces it and signs in.
+  const rejected = state === "reconnect_required" && reason === "client_rejected";
   const sheet = size === "sheet";
   const connected = state === "connected";
   const modelMissing = connected && status.planModels?.voiceBackend === false;
@@ -687,14 +775,16 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
     { label: t("chatgptPlan.manage"), data: "plan-usage", run: () => openPlanLink(PLAN_USAGE_URL) },
     { label: t("chatgptPlan.signOut"), data: "plan-sign-out", run: () => void action("sign-out") },
   ];
+  /* On a touch screen the key rows lead with a 44 px status cell; this row has none and starts where their names do. */
+  const box = sheet ? `gap-2 py-2 pr-4 ${coarse ? "pl-[52px]" : "pl-4"}` : `gap-1 rounded-control py-1 pr-2 ${coarse ? "pl-11" : "pl-2"}`;
   return (
-    <div data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${sheet ? "gap-2 px-4 py-2" : "gap-1 rounded-control px-2 py-1"}`}>
+    <div data-keys-row="chatgpt-plan" data-chatgpt-plan-state={state} data-settings-unit="" className={`flex flex-col ${box}`}>
       <div className={`flex items-center gap-1 ${sheet ? "min-h-11" : "min-h-[34px]"}`}>
         <div className="flex min-w-0 flex-1 flex-col gap-px">
           <span className="font-semibold text-body text-primary">{t("chatgptPlan.title")}</span>
-          <span className={`break-words font-medium leading-4 text-muted ${sheet ? "text-label" : "text-ui"}`} role="status">
-            {!owner ? t("chatgptPlan.ownerOnly") : modelMissing ? t("chatgptPlan.modelMissing") : t(`chatgptPlan.state.${state}`)}
-            {owner && status.account?.email ? <> · {status.account.email}</> : null}
+          <span className={`break-words font-medium leading-4 ${owner && rejected ? "text-warning" : "text-muted"} ${sheet ? "text-label" : "text-ui"}`} role="status">
+            {!owner ? t("chatgptPlan.ownerOnly") : rejected ? t("chatgptPlan.reason.client_rejected") : modelMissing ? t("chatgptPlan.modelMissing") : t(`chatgptPlan.state.${state}`)}
+            {owner && !rejected && status.account?.email ? <> · {status.account.email}</> : null}
           </span>
         </div>
         {owner && canSignOut ? <IconButton label={t("chatgptPlan.menu")} coarse={coarse} disabled={busy}
@@ -703,16 +793,14 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         </IconButton> : null}
       </div>
       {owner && canSignOut && anchor ? <RowMenu anchor={anchor} items={items} onClose={() => setAnchor(null)} full={!sheet} /> : null}
-      {owner && state === "not_connected" && reason !== "declined" ? <p className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
+      {owner && state === "not_connected" && reason !== "declined" ? <p data-chatgpt-plan-intro="" className="text-ui text-secondary">{t("chatgptPlan.intro")}</p> : null}
       {owner && explanation ?
         <p role="status" className="text-ui text-warning">{t(`chatgptPlan.reason.${explanation}`)}</p> : null}
-      {owner && state === "reconnect_required" && reason === "client_rejected" ?
-        <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("replace-registration")}>
-          {t("chatgptPlan.replaceRegistration")}
-        </button> : null}
+      {/* The attempt ended under the field: the reason stays above the button that starts a new one. */}
+      {owner && canStart && pasteRefusal === "paste_no_attempt" ? <PasteRefusalLine refusal={pasteRefusal} /> : null}
       {owner && canStart ? <button data-chatgpt-plan-start="" type="button" className={`${button} bg-brand text-on-brand`} disabled={busy}
-        onClick={() => void action(state === "plan_disabled" ? "enable-plan" : "sign-in")}>
-        {t(state === "plan_disabled" ? "chatgptPlan.enable" : "chatgptPlan.continue")}
+        onClick={() => void action(state === "plan_disabled" ? "enable-plan" : rejected ? "sign-in-again" : "sign-in")}>
+        {t(state === "plan_disabled" ? "chatgptPlan.enable" : rejected ? "chatgptPlan.signInAgain" : "chatgptPlan.continue")}
       </button> : null}
       {owner && state === "connecting" ? (
         <div className="flex flex-wrap gap-1">
@@ -720,6 +808,7 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
           <button type="button" className={`${button} border border-border`} disabled={busy} onClick={() => void action("cancel")}>{t("keys.cancel")}</button>
         </div>
       ) : null}
+      {owner && state === "connecting" && status.awaitingCallback ? <PlanAddressPaste size={size} plan={plan} /> : null}
       {owner && connected && !modelMissing && !status.acknowledged ? (
         <div className="flex flex-col gap-1">
           <p className="text-ui text-secondary">{t("chatgptPlan.firstUse")}</p>

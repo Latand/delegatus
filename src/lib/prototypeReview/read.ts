@@ -9,8 +9,10 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import { loadTasksForList } from "@/lib/tasks/store";
-import { loadSeatRounds } from "./seatRounds";
-import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
+import { findSeatRound, loadSeatRounds } from "./seatRounds";
+import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
+import { formTimerView } from "./formDeadlines";
+import { legatusTimerSwitchOn, localLegatusSeat } from "./legatusSwitch";
 import { currentPrototypeSummary, prototypeDeliveryPhase, prototypeReviewSummary, prototypeRoundMetadata, prototypeRoundsSuperseded, prototypeWaitsOnOperator, seatRoundNotice } from "./model";
 export { prototypeReviewSummary, prototypeReviewNotices } from "./model";
 export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): PrototypeReviewSummary | undefined {
@@ -21,7 +23,7 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
   const { waitingDismissal: _held, ...current } = summary;
   /* Only this installation drives a decision's delivery, so only its own rounds say how it goes. */
   const held = prototypeReviews?.at(-1)?.decision;
-  return { ...current, ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
+  return { ...current, ...(runsElsewhere(task) ? { elsewhere: true as const } : {}), ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
     ...(prototypeReviews ? { undelivered: prototypeReviews.filter(round => round.decision && !index.has(`prototype:${round.id}`) && prototypeDeliveryPhase(round.decision.delivery, now) === "attention").map(round => ({ reviewId: round.id, title: round.title, at: round.decision!.at })) } : {}),
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }
@@ -62,6 +64,35 @@ function withSuperseded(rounds: PrototypeRoundView[], taskId: string | null, ind
       ...(record?.taskId === taskId ? { hidden: { at: record.at, by: record.by } } : {}) };
   });
 }
+/** Expose only the selected round through the existing public media and decision projection. */
+export function readFormRound(round: PrototypeReviewRound, mediaUrl?: (id: string, kind: "image" | "video") => string) {
+  return { taskId: round.taskId, rounds: localRoundViews([round], round.taskId, mediaUrl), waitingReviewId: round.decision ? null : round.id };
+}
+
+/** Replays keep the original form and decision. The live read owns availability
+ * and URLs, including whether this invocation is using native media grants. */
+export function refreshFormReceiptMedia(saved: PrototypeRoundRead[], current: PrototypeRoundRead[]): PrototypeRoundRead[] {
+  const live = current[0];
+  const media = new Map<string, PrototypeMediaView>();
+  for (const variant of live?.variants ?? []) {
+    for (const frame of variant.frames) {
+      media.set(frame.image.id, frame.image);
+      if (frame.original) media.set(frame.original.id, frame.original);
+    }
+    for (const video of variant.videos) media.set(video.media.id, video.media);
+  }
+  return saved.map(round => {
+    const refresh = (item: PrototypeMediaView) => {
+      const current = round.id === live?.id ? media.get(item.id) : undefined;
+      return { ...item, available: current?.available ?? false, url: current?.url ?? null };
+    };
+    return { ...round, variants: round.variants.map(variant => ({ ...variant,
+      frames: variant.frames.map(frame => ({ ...frame, image: refresh(frame.image), ...(frame.original ? { original: refresh(frame.original) } : {}) })),
+      videos: variant.videos.map(video => ({ ...video, media: refresh(video.media) })),
+    })) };
+  });
+}
+
 export function readPrototypeReviews(task: BoardTask, index = prototypeDismissals()): PrototypeReviewRead {
   if (!task.prototypeReviews?.length && task.prototypeReviewReplica) {
     const summary = withPrototypeReviewSummaries([task], index)[0]!.prototypeReview!;
@@ -77,7 +108,7 @@ export function readPrototypeReviews(task: BoardTask, index = prototypeDismissal
 /** Rounds stored here, with the URLs their copies answer at. A seat's round
     has no task: its pictures answer by round alone, and its videos are not
     served (docs/design/operator-decision-forms.md, Deferred). */
-export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null): PrototypeRoundRead[] {
+export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null, mediaUrl?: (id: string, kind: "image" | "video") => string): PrototypeRoundRead[] {
   // The media route's own test: a regular file at its place under the resolved root.
   let realRoot: string | null = null;
   try { realRoot = fs.realpathSync(prototypeRoot()); } catch { /* No copy was ever stored here. */ }
@@ -92,12 +123,12 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
   return stored.map(round => {
     const metadata = prototypeRoundMetadata(round);
     const publicRound = metadata.decision && round.decision
-      ? { ...metadata, decision: { ...metadata.decision, decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
+      ? { ...metadata, decision: { ...metadata.decision, author: decisionAuthor(round.decision.decidedBy), decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
         delivery: { ...metadata.decision.delivery, phase: prototypeDeliveryPhase(round.decision.delivery, now), ...(round.decision.delivery.settlement ? { settlement: round.decision.delivery.settlement } : {}), ...(round.decision.delivery.acknowledgement ? { acknowledgement: round.decision.delivery.acknowledgement } : {}) } } } : metadata;
     const mediaView = (media: PrototypeMediaView) => {
       const image = media.mime.startsWith("image/");
       const available = !round.mediaRemovedAt && (image || taskId !== null) && held(round.id,media);
-      const url = !available ? null : image
+      const url = !available ? null : mediaUrl ? mediaUrl(media.id, image ? "image" : "video") : image
         ? `/api/image?${taskId === null ? "" : `taskId=${encodeURIComponent(taskId)}&`}prototype=${round.id}&media=${media.id}`
         : `/api/tasks/${encodeURIComponent(taskId!)}/prototypes/${round.id}/video/${media.id}`;
       return { ...media, available, url };
@@ -105,6 +136,24 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
     return { ...publicRound, variants: publicRound.variants.map(v => ({ ...v, frames: v.frames.map(({ image,original,...frame }) => ({ ...frame, image: mediaView(image), ...(original ? { original: mediaView(original) } : {}) })),
       videos: v.videos.map(video => ({ ...video, media: mediaView(video.media) })) })) };
   });
+}
+
+/** Who decided, as the column draws it; a record from before authors existed is the operator's. */
+export function decisionAuthor(decidedBy: PrototypeDecision["decidedBy"]): PrototypeDecisionAuthor {
+  return decidedBy?.kind === "legatus" ? "legatus" : decidedBy?.kind === "agent" ? "seat" : "operator";
+}
+
+/** Timer views use the same dismissals as the round list and the selected round. */
+function timerEnvironment(index = prototypeDismissals()) {
+  const switchOn = legatusTimerSwitchOn();
+  return { switchOn, legatus: switchOn && !!localLegatusSeat(),
+    hidden: (reviewId: string, taskId: string | null) => index.get(`prototype:${reviewId}`)?.taskId === taskId };
+}
+function withTimer<T extends PrototypeRoundRead>(view: T, round: PrototypeReviewRound | undefined, task: BoardTask | null,
+  environment: ReturnType<typeof timerEnvironment>): T & { timer?: OperatorDecisionView["timer"] } {
+  if (!round || round.decision || view.decision) return view;
+  const timer = formTimerView(round, task, undefined, environment);
+  return timer ? { ...view, timer } : view;
 }
 
 /** The seat's own rounds of a project, read as a task's review is read. Every
@@ -144,6 +193,7 @@ export function operatorDecisionsAcross(allows: (project: string) => boolean, ta
 
 function decisionsWhere(allows: (project: string) => boolean, tasks: readonly BoardTask[], seatRounds: readonly PrototypeReviewRound[],
   index: ReturnType<typeof prototypeDismissals>): OperatorDecisionView[] {
+  const environment = timerEnvironment(index);
   const now = Date.now();
   const fromTasks = tasks.filter(task => allows(canonicalProject(task.project)) && !runsElsewhere(task)).flatMap(task => {
     const rounds = task.prototypeReviews ?? [];
@@ -152,25 +202,28 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
     const read = readPrototypeReviews(task, index);
     const project = canonicalProject(task.project);
     return read.rounds.filter(round => !round.hidden && (round.id === read.waitingReviewId && prototypeWaitsOnOperator(read.summary, task) || round.decision?.delivery.phase === "attention"))
-      .map(round => ({ ...round, project, taskTitle: firstLineTitle(task.text) }));
+      .map(round => withTimer({ ...round, project, taskTitle: firstLineTitle(task.text) }, rounds.find(held => held.id === round.id), task, environment));
   });
-  const fromSeat = localRoundViews(seatRounds.filter(round => {
+  const visibleSeatRounds = seatRounds.filter(round => {
     if (!allows(canonicalProject(round.project))) return false;
     const activeNativeApproval = isActiveNativeApproval(round);
     return (!index.has(`prototype:${round.id}`) || activeNativeApproval) && (!round.decision
       || prototypeDeliveryPhase(round.decision.delivery, Date.now()) === "attention" || activeNativeApproval);
-  }), null).map(round => ({ ...round, project: canonicalProject(round.project) }));
+  });
+  const fromSeat = localRoundViews(visibleSeatRounds, null).map((round, i) =>
+    withTimer({ ...round, project: canonicalProject(round.project) }, visibleSeatRounds[i], null, environment));
   return [...fromTasks, ...fromSeat].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 /** One round of a project by its id, open or answered: a seat's own or a task's. */
-export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index?: ReadonlyMap<string, AttentionDismissalV1>): OperatorDecisionView | null {
+export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
   const key = canonicalProject(project);
   const seat = loadSeatRounds(key).find(round => round.id === reviewId);
-  if (seat) return localRoundViews([seat], null)[0]!;
+  if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));
   const task = tasks.find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(round => round.id === reviewId));
   const round = task ? readPrototypeReviews(task, index).rounds.find(entry => entry.id === reviewId) : undefined;
-  return round && task ? { ...round, taskTitle: firstLineTitle(task.text) } : null;
+  return round && task ? withTimer({ ...round, taskTitle: firstLineTitle(task.text) },
+    round.supersededBy || round.hidden ? undefined : task.prototypeReviews?.find(held => held.id === reviewId), task, timerEnvironment(index)) : null;
 }
 
 /** The seat's waiting forms and undelivered answers, beside the tasks' rounds. */
@@ -182,6 +235,22 @@ export function seatDecisionNotices(project?: string): PrototypeReviewNotice[] {
       return { ...seatRoundNotice({ ...round, project }), ...(round.decision ? { undelivered: true as const } : {}) };
     }); }
   catch { return []; /* The board read never fails on the seat's questions; the column says so on its own read. */ }
+}
+
+/** Waiting notices with their timer's state and deadline, for counts and
+    order. Rounds held by another installation carry none. */
+export function withNoticeTimers(notices: readonly PrototypeReviewNotice[], tasks: readonly BoardTask[] = []): PrototypeReviewNotice[] {
+  if (!notices.some(notice => !notice.undelivered && !notice.timer)) return [...notices];
+  const environment = timerEnvironment();
+  const byTask = new Map(tasks.map(task => [task.id, task]));
+  return notices.map(notice => {
+    if (notice.undelivered || notice.timer) return notice;
+    const task = notice.taskId === null ? null : byTask.get(notice.taskId) ?? null;
+    const round = notice.taskId === null ? findSeatRound(notice.reviewId) : task?.prototypeReviews?.find(held => held.id === notice.reviewId);
+    const view = round ? formTimerView(round, task, undefined, environment) : undefined;
+    if (!view) return notice;
+    return { ...notice, timer: view.state === "operator-only" ? { state: "operator-only" as const } : { state: view.state, at: view.at } };
+  });
 }
 
 /** A withdrawn form cannot hide an access grant whose explicit revocation

@@ -5,7 +5,6 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { LinkRequestView } from "@/lib/links/linkRequests";
 
-/* The product's button recipe (TelegramFileConfirmation). */
 const BUTTON = "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[8px] border px-3.5 text-ui font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-55 pointer-coarse:h-11 max-sm:h-11 max-sm:w-full";
 const PRIMARY = `${BUTTON} border-brand bg-brand text-on-brand hover:enabled:opacity-90 focus-visible:ring-accent/40`;
 const QUIET = `${BUTTON} border-border bg-card text-primary hover:enabled:bg-sunken focus-visible:ring-accent/40`;

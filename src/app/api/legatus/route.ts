@@ -4,7 +4,7 @@ import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { legatusScreenRead } from "@/lib/orchestrator/legatusScreen";
 import { executeLegatusSeatRequest } from "@/lib/orchestrator/seatCommand";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { refuseAnonymous, teamActor } from "@/lib/team";
+import { accessKeyWithheld, isHumanActor, refuseAnonymous, teamActor } from "@/lib/team";
 import { requestWorkspaceScope, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 import os from "node:os";
 
@@ -40,16 +40,15 @@ async function workspaceGET(request: NextRequest) {
 async function workspacePOST(request: NextRequest) {
   const rejected = rejectCrossOrigin(request);
   if (rejected) return rejected;
-  const operator = requireOperatorAuthority(request);
-  if (!operator.ok) return NextResponse.json({ error: operator.error, admission: "refused" }, { status: operator.status });
-  if (!scopeOf(request)?.owner) return NextResponse.json({ error: "only the owner starts Legatus", admission: "refused" }, { status: 403 });
+  const ownerCurrent = () => requireOperatorAuthority(request).ok && isHumanActor(teamActor(request)) && !accessKeyWithheld(request);
+  if (!ownerCurrent()) return NextResponse.json({ error: "only the owner starts Legatus", admission: "refused" }, { status: 403 });
   let body: Record<string, unknown>;
   try { body = await request.json() as Record<string, unknown>; }
   catch { return NextResponse.json({ error: "invalid JSON", admission: "refused" }, { status: 400 }); }
   /* Only the idempotency key crosses: the role preset chooses the runtime, and
      the mandate is Legatus's own. Legatus belongs to no project folder, so it
      runs in the operator's home. */
-  const result = await executeLegatusSeatRequest({ clientRequestId: body.clientRequestId, cwd: os.homedir() });
+  const result = await executeLegatusSeatRequest({ clientRequestId: body.clientRequestId, cwd: os.homedir() }, ownerCurrent);
   return NextResponse.json(result.body, { status: result.status });
 }
 

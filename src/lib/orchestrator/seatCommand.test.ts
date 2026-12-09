@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,8 +10,8 @@ import { foreignAccountHolder } from "@/lib/accounts/accountMutation.fixture";
 import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
-import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { resolveSpawnRole } from "@/lib/roles/registry";
+import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
@@ -53,6 +53,12 @@ import {
   SEAT_STORE_BUSY_REASON,
   type SeatCommandDependencies,
 } from "./seatCommand";
+import { NextRequest } from "next/server";
+import { POST as startLegatus } from "@/app/api/legatus/route";
+import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { teamStore } from "@/lib/team/store";
+import { setOrchestratorSeatWriteHookForTests } from "./seatStore";
+import * as seatCommand from "./seatCommand";
 import { localLegatusProject } from "./legatusSeat";
 import { readSelf } from "@/lib/links/self";
 import { boardFor, mutateBoard } from "@/lib/board/store";
@@ -84,13 +90,13 @@ test("Legatus uses a local service key and replays the designation without launc
   expect(localLegatusProject()).toBeNull();
   expect(activeOrchestratorSeats()).toEqual([]);
   const request = { cwd: sandbox, clientRequestId: "legatus-designation" };
-  const first = await executeLegatusSeatRequest(request, deps);
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
   const project = `legatus:${readSelf()?.installId}`;
   expect(first.status, JSON.stringify(first.body)).toBe(200);
   expect(first.body).toMatchObject({ project, seat: { project, path: "/tmp/new.jsonl" } });
   expect(recorded.spawns).toHaveLength(1);
   expect(recorded.spawns[0]).toMatchObject({ project, role: "legatus", engine: "codex" });
-  expect((await executeLegatusSeatRequest(request, deps)).body).toMatchObject({ project, replayed: true });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project, replayed: true });
   expect(recorded.spawns).toHaveLength(1);
   expect(persistProjectAliases([{ source: project, target: "other-project", displayName: "Other project" }])).toBe(false);
   expect(persistProjectAliases([{ source: "other-project", target: project, displayName: "Legatus" }])).toBe(false);
@@ -100,18 +106,75 @@ test("Legatus uses a local service key and replays the designation without launc
   expect(boardFor(project).revision).toBe(0);
 });
 
+test("Legatus start and rotation deliver the seat mandate without worker completion", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  const start = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-start-prompt" }, () => true, deps);
+  expect(start.status, JSON.stringify(start.body)).toBe(200);
+  const rotation = await executeOrchestratorRotation({
+    project: start.body.project, cwd: sandbox, clientRequestId: "legatus-rotate-prompt",
+  }, { ...deps, spawn: async (body) => {
+    recorded.spawns.push(body);
+    return { status: 200, body: { ok: true, conversationId: OLD_ID } };
+  } });
+  expect(rotation.status, JSON.stringify(rotation.body)).toBe(200);
+  expect(recorded.spawns).toHaveLength(2);
+  expect(recorded.spawns[1]!.prompt).toContain(HANDOFF_HEADING);
+  for (const body of recorded.spawns) {
+    const role = resolveSpawnRole(body);
+    if (!role.ok || role.value?.role !== "legatus") throw new Error("Legatus spawn did not resolve");
+    if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
+    const prompt = roleSpawnPrompt(role.value, body.prompt);
+    expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
+    expect(body.prompt).toContain("one final fix, merge after the project's required hosted checks are green");
+    expect(body.prompt).toContain("then file any remaining findings as board tasks");
+    expect(body.prompt).toContain("Never propose or approve another review round through a decision form, a question or a successor lane");
+    expect(role.value.scaffold).toContain("accept-head for a legacy failed terminal re-check");
+    expect(prompt).not.toContain("Verdict:");
+    expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
+  }
+});
+
+test("Legatus start checks the owner inside intent admission and accepts a live session", async () => {
+  const store = teamStore();
+  const ownerId = "m_owner_start";
+  store.insertMember({ id: ownerId, name: "Owner", role: "owner", status: "active", color: "teal",
+    telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null });
+  const session = () => mintSession(store, ownerId, "claim", { surface: "desktop", browser: "chrome" });
+  const first = session();
+  const start = (value: string) => startLegatus(new NextRequest("http://localhost/api/legatus", {
+    method: "POST", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${value}` },
+    body: JSON.stringify({ clientRequestId: "start-with-owner" }),
+  }));
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  setOrchestratorSeatWriteHookForTests(() => {
+    setOrchestratorSeatWriteHookForTests(null);
+    expect(store.revokeSession(first.session.id, AT)).toBe(true);
+  });
+  const execute = seatCommand.executeLegatusSeatRequest;
+  const command = spyOn(seatCommand, "executeLegatusSeatRequest").mockImplementation((body, current) => execute(body, current, deps));
+  try {
+    expect((await start(first.value)).status).toBe(403);
+    expect(recorded.spawns).toHaveLength(0);
+    expect(orchestratorSeatFor(localLegatusProject()!)).toMatchObject({ active: null, pending: null });
+    expect(readOrchestratorSeatFile().history).toHaveLength(0);
+    expect((await start(session().value)).status).toBe(200);
+    expect(recorded.spawns).toHaveLength(1);
+    expect(orchestratorSeatFor(localLegatusProject()!).active?.intent.clientRequestId).toBe("start-with-owner");
+  } finally { command.mockRestore(); setOrchestratorSeatWriteHookForTests(null); }
+});
+
 test("Legatus designation and same-key replay leave a connected Telegram grant with the orchestrator seat", async () => {
   const session = saveTelegramSession(randomBytes(32).toString("hex"));
   writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef,
     identity: null, lastHealthCheckAt: AT, errorCode: null, identityIdUpgradedAt: null });
   const { deps, recorded } = dependencies({ resolveProject: undefined });
   const request = { cwd: sandbox, clientRequestId: "legatus-designation-telegram" };
-  const first = await executeLegatusSeatRequest(request, deps);
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
   expect(first.status, JSON.stringify(first.body)).toBe(200);
   expect(recorded.spawns).toHaveLength(1);
   expect(recorded.spawns[0]).not.toHaveProperty("mcpServers");
   expect(orchestratorSeatFor(first.body.project as string).active?.telegramGrant).toBe(false);
-  expect((await executeLegatusSeatRequest(request, deps)).body).toMatchObject({ project: first.body.project, replayed: true });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project: first.body.project, replayed: true });
   expect(recorded.spawns).toHaveLength(1);
 });
 

@@ -1,8 +1,9 @@
 "use client";
 
-import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Landmark, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
 import { projectNamesakePlaces } from "@/lib/displayNames";
@@ -349,7 +350,7 @@ export function MobileProjectSheet({
       {system ? (
         <>
           <MobileSheetRow
-            icon={<Landmark className="h-[18px] w-[18px]" aria-hidden />}
+            icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
             label={t("legatus.rail.row")}
             selected={system.legatusSelected}
             attrs={{ "data-mobile2-legatus": "" }}

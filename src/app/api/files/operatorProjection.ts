@@ -78,8 +78,6 @@ const PROJECTION_STATE_FILES = [
   /* A state database fallback or a refused backup (#1870 slice 10) shows in
      `systemHealth.storage` on the next poll, not after some other store moves. */
   "storage-incidents.json",
-  /* The switch that shows or hides asks moves no scan and no other store. */
-  "asks-you-settings.json",
 ] as const;
 const projectionCacheStore = globalThis as typeof globalThis & {
   __llvFilesProjectionCache?: Map<string, CachedProjection>;
