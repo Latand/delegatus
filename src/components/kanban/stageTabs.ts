@@ -238,6 +238,10 @@ export function laneWaitsOn(t: TFunction, summary: KanbanPipeline, model: StageT
     return said(t(lane.owner === "you" ? "cardState.you.lane" : "cardState.seat.lane", { why: laneStopWhy(t, pipeline, lane.stop, false, stopName) }));
   }
   if (lane.owner === "you" || lane.owner === "seat") return said(cardStateText(t, state, options.clock) ?? t(lane.owner === "you" ? "cardState.you.plain" : "cardState.seat.plain"));
+  /* A stop nobody is asked about waits in grey and still names its reason. */
+  if (lane.owner === "waiting" && lane.stop && lane.retryAtMs === null && !lane.cleared) {
+    return said(t("cardState.waiting.stop", { why: laneStopWhy(t, pipeline, lane.stop, false, stopName) }));
+  }
   const provider = currentProviderWait(pipeline);
   if (provider) {
     const reason = pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
