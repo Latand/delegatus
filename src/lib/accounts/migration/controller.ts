@@ -87,7 +87,7 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort): QuotaTickOwn
 
 export async function reconcileAccountMigrationCycle(
   registry: AgentRegistry,
-  quota: Pick<QuotaController, "tick">,
+  quota: QuotaPort | null,
   provider: SuccessorProviderPort = new RegisteredSuccessorProvider(),
   delivery: HeldDeliveryPort = deliveryPort,
   passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS,
@@ -98,11 +98,11 @@ export async function reconcileAccountMigrationCycle(
   try {
     // Reservation writes and startup already compact their own evidence.
     // An idle controller must not open a whole-registry mutation for hygiene.
-    const quotaOwner = ownedQuotaTick(registry, quota);
+    const quotaOwner = quota && ownedQuotaTick(registry, quota);
     let quotaDone!: () => void;
     const quotaAcknowledgement = new Promise<void>(resolve => {
       quotaDone = resolve;
-      if (quotaOwner.settled) resolve();
+      if (!quotaOwner || quotaOwner.settled) resolve();
       else quotaOwner.listeners.add(resolve);
     });
     let acknowledged = false;
@@ -122,10 +122,10 @@ export async function reconcileAccountMigrationCycle(
       })]);
     } finally {
       acknowledged = true;
-      quotaOwner.listeners.delete(quotaDone);
+      quotaOwner?.listeners.delete(quotaDone);
       if (timer) clearTimeout(timer);
     }
-    const failures = [...quotaOwner.outcomes, ...migrationOutcomes]
+    const failures = [...(quotaOwner?.outcomes ?? []), ...migrationOutcomes]
       .filter((outcome): outcome is PromiseRejectedResult => outcome?.status === "rejected");
     // Delivery owns its wake and deadline. A migration pass cannot join the
     // lifetime of the general queue while more admissions keep it busy.
@@ -209,7 +209,7 @@ export interface AccountMigrationControllerCyclePorts {
   reconcileRuntime: (registry: AgentRegistry, files: ControllerScan["files"]) => Promise<void>;
   reconcileTaskStore: (registry: AgentRegistry, files: ControllerScan["files"]) => void | Promise<void>;
   syncRouting: (registry: AgentRegistry) => void | Promise<void>;
-  reconcileMigrationCycle: (registry: AgentRegistry, quota: Pick<QuotaController, "tick">) => Promise<void>;
+  reconcileMigrationCycle: (registry: AgentRegistry, quota: QuotaPort | null) => Promise<void>;
 }
 
 async function reconcileControllerRuntime(registry: AgentRegistry, files: ControllerScan["files"]): Promise<void> {
@@ -290,7 +290,7 @@ export class AccountMigrationController {
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
-    private readonly quota: Pick<QuotaController, "tick"> = new QuotaController(registry),
+    private readonly quota: QuotaPort | null = new QuotaController(registry),
     private readonly cycle: (() => Promise<void>) | null = null,
     ports: Partial<AccountMigrationControllerCyclePorts> = {},
   ) {
@@ -429,6 +429,7 @@ const globalController = globalThis as unknown as {
   __llvAccountMigrationController?: AccountMigrationController;
   __llvAccountMigrationFastController?: AccountMigrationController;
   __llvAccountMigrationStopPolling?: () => void;
+  __llvAccountQuotaStopPolling?: () => void;
   __llvAccountMigrationInventoryWorker?: ChildProcess;
   __llvAccountMigrationInventoryWorkerRestart?: ReturnType<typeof setTimeout>;
 };
@@ -461,6 +462,14 @@ export function pollAccountMigrationInventory(
   return () => { stopped = true; cancel(); };
 }
 
+/** The Viewer keeps quota readings fresh even if the inventory sidecar is
+ * restarting or waiting for the transcript catalog. Request-driven passes
+ * coalesce with this poll on the same quota owner. */
+export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1]): () => void {
+  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota); } }, schedule);
+}
+
 /** A poll still running after this long ends the sidecar. */
 const INVENTORY_PASS_CAP_MS = 30 * 60_000;
 /** A sidecar ended at its memory cap waits this long before a fresh one. */
@@ -488,8 +497,8 @@ function boundedPoll(controller: Pick<AccountMigrationController, "poll">): Pick
   };
 }
 
-function startInventoryController(registry: AgentRegistry, quota: QuotaController): void {
-  const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(registry, quota);
+function startInventoryController(registry: AgentRegistry): void {
+  const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(registry, null);
   globalController.__llvAccountMigrationStopPolling ??= pollAccountMigrationInventory(boundedPoll(controller), undefined, recordInventoryPass);
 }
 
@@ -559,16 +568,15 @@ export async function startAccountMigrationController(): Promise<void> {
   // The sidecar is another process: it needs the same prepared read owner as
   // the Viewer, or keyed probes invalidate its writer connection's read view.
   await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
-  const quota = new QuotaController(registry);
   if (process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1") {
-    startInventoryController(registry, quota);
+    startInventoryController(registry);
     return;
   }
-  const fastController = globalController.__llvAccountMigrationFastController ??= new AccountMigrationController(
-    registry,
-    quota,
-    () => reconcileAccountMigrationCycle(registry, quota),
-  );
+  const fastController = globalController.__llvAccountMigrationFastController ??= (() => {
+    const quota = new QuotaController(registry);
+    globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, quota);
+    return new AccountMigrationController(registry, quota, () => reconcileAccountMigrationCycle(registry, quota));
+  })();
   registerAccountMigrationTick(() => fastController.tick());
   void fastController.tick().catch((error) => {
     console.error("[account migration controller] initial durable reconciliation failed", error);

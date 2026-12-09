@@ -813,6 +813,18 @@ test.each([
   ["project", "claude", "binding-changed"],
   ["project", "claude", "wait"],
   ["legatus", "claude", "other-account"],
+  ["legatus", "claude", "weekly"],
+  ["legatus", "claude", "session"],
+  ["project", "claude", "weekly"],
+  ["project", "codex", "session"],
+  ["legatus", "claude", "no-candidate"],
+  ["project", "claude", "no-candidate"],
+  ["project", "claude", "busy-at-threshold"],
+  ["legatus", "claude", "stale-spares"],
+  ["project", "claude", "stale-spares"],
+  ["legatus", "claude", "native-closed"],
+  ["project", "claude", "native-closed"],
+  ["project", "claude", "below-threshold"],
 ] as const)("%s %s quota rotation and input custody (%s)", async (kind, engine, scenario) => {
   const root = fs.mkdtempSync(path.join(SANDBOX, "quota-rotation-"));
   const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
@@ -824,6 +836,9 @@ test.each([
   const incumbentPath = path.join(root, "incumbent.jsonl");
   const successorPath = path.join(root, "successor.jsonl");
   const started = NOW - 2000, cut = NOW - 1000;
+  const proactive = ["weekly", "session", "no-candidate", "busy-at-threshold", "below-threshold"].includes(scenario);
+  const activeWeekly = !proactive ? 100 : scenario === "session" ? 25 : scenario === "below-threshold" ? 94 : 95;
+  const activeSession = scenario === "session" ? 95 : 25;
   const registry = new AgentRegistry(path.join(root, "registry.json"));
   const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
   setAgentRegistryForTests(registry);
@@ -854,11 +869,14 @@ test.each([
       provenance: { source: "live", reason: null, staleSince: null },
     });
     registry.recordQuotaObservations([
-      sample(main!, 100, 25), sample(best!, 15, 85), sample(alternate!, 40, 10),
-      sample(reserve!, bound ? 0 : 100, 10), sample(outside!, bound ? 0 : 100, 10),
+      sample(main!, activeWeekly, activeSession),
+      sample(best!, scenario === "no-candidate" ? 100 : 15, 85, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
+      sample(alternate!, 40, scenario === "no-candidate" ? 95 : 10, scenario === "stale-spares" ? NOW - 10 * MINUTE : NOW),
+      sample(reserve!, bound && scenario !== "no-candidate" && scenario !== "stale-spares" ? 0 : 100, 10),
+      sample(outside!, bound ? 0 : 100, 10),
       sample(aged!, 0, 0, NOW - 10 * MINUTE),
     ]);
-    const register = (artifact: string, accountId: string, state: "idle" | "terminal") => {
+    const register = (artifact: string, accountId: string, state: "busy" | "idle" | "terminal" | "unknown") => {
       registry.reconcileConversations([{ engine, path: artifact, accountId,
         launchProfile: emptyLaunchProfile({ cwd: root, project, model }),
         turn: { state, source: "assistant", terminalAt: state === "terminal" ? iso(cut) : null }, observedAt: iso(Date.now()) }]);
@@ -867,18 +885,20 @@ test.each([
     const text = "Inspect the saved result.";
     const native = engine === "claude" ? [
       { type: "user", timestamp: iso(started), message: { role: "user", content: text } },
-      scenario === "other-account"
+      scenario === "other-account" || proactive
         ? { type: "assistant", timestamp: iso(cut), message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Result inspected." }] } }
         : { type: "assistant", timestamp: iso(cut), isApiErrorMessage: true, error: "rate_limit",
           message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your weekly limit" }] } },
     ] : [
       { type: "event_msg", timestamp: iso(started), payload: { type: "user_message", message: text } },
       { type: "event_msg", timestamp: iso(started), payload: { type: "task_started" } },
-      { type: "event_msg", timestamp: iso(cut), payload: { type: "task_complete", error: { message: "usage limit", codex_error_info: "usage_limit_exceeded" } } },
+      { type: "event_msg", timestamp: iso(cut), payload: { type: "task_complete",
+        ...(proactive ? { last_agent_message: "Result inspected." } : { error: { message: "usage limit", codex_error_info: "usage_limit_exceeded" } }) } },
     ];
     fs.writeFileSync(incumbentPath, native.map(row => JSON.stringify(row)).join("\n") + "\n");
     fs.writeFileSync(successorPath, "");
-    const incumbent = register(incumbentPath, scenario === "other-account" ? best! : main!, "terminal");
+    const incumbent = register(incumbentPath, scenario === "other-account" ? best! : main!,
+      scenario === "busy-at-threshold" ? "busy" : scenario === "native-closed" ? "unknown" : "terminal");
     beginOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", mandate: "Coordinate the work.", mode: "existing", engine, model, now: iso(NOW - MINUTE) });
     const completed = completeOrchestratorSeatIntent({ project, clientRequestId: "fixture-incumbent", conversationId: incumbent,
       path: incumbentPath, now: iso(NOW - MINUTE) });
@@ -888,6 +908,14 @@ test.each([
     const original = registry.holdDelivery(incumbent, text, "fixture-original", "text", [], null, { operationId: "fixture-original-operation" });
     setSystemTime(NOW);
     registry.recordDeliveryOutcome(original.id, "delivered");
+    if (scenario === "native-closed") {
+      registry.upsert({ key: { engine, sessionId: registry.conversation(incumbent)!.generations[0]!.id },
+        artifactPath: incumbentPath, cwd: root, accountId: main!, status: "idle", host: null,
+        claimEpoch: 1, claimOwner: "fixture-writer", pendingAction: null,
+        structuredHost: { kind: "claude-broker", endpoint: "fixture:seat-host", process: captureProcessIdentity(process.pid),
+          writerClaimEpoch: 1, eventCursor: 5, protocolVersion: "fixture", activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+      expect(registry.seatTickConversation(incumbent)?.turn.state).toBe("unknown");
+    }
     const queued = registry.holdDelivery(incumbent, "Keep the next input.", "fixture-queued", "text", [], null,
       { operationId: "fixture-queued-operation", origin: { kind: "operator" } });
     journal.append({ scope: { type: "session", id: incumbent }, kind: "session-status",
@@ -932,20 +960,20 @@ test.each([
     const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
-    rig.deps.sources!.recoverQuota = (key, rotate) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
-      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual")) {
+    rig.deps.sources!.recoverQuota = (key, rotate, report) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
+      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "weekly")) {
         entered.resolve();
         await release.promise;
       }
       return rotate(body, commands, actor, admission);
-    }, ports);
+    }, report, ports);
     const tick = () => runSeatTickCheck(project, rig.deps);
     const first = tick();
-    if (scenario === "rotate" || scenario === "manual") {
+    if (scenario === "rotate" || scenario === "manual" || scenario === "weekly") {
       try {
         if (await Promise.race([first.then(() => false), entered.promise.then(() => true)])) {
           if (scenario === "manual") {
-            const manual = await executeOrchestratorRotation({ project, engine, model, accountId: alternate,
+            const manual = await executeOrchestratorRotation({ project, engine, model, accountId: best,
               clientRequestId: "fixture-manual-rotation", expectedIncumbentSeatEpoch: sourceEpoch }, commands);
             expect(manual.status).toBe(201);
           } else {
@@ -955,17 +983,42 @@ test.each([
       } finally { release.resolve(); }
     }
     await first;
+    if (scenario === "busy-at-threshold" || scenario === "stale-spares") {
+      expect(launches).toEqual([]);
+      expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
+      if (scenario === "busy-at-threshold") {
+        expect(rig.journal.at(-1)?.detail).toContain("Waiting for the incumbent turn to finish");
+        register(incumbentPath, main!, "terminal");
+      } else {
+        expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+        registry.recordQuotaObservations([sample(alternate!, 48, 10)]);
+      }
+    }
     await tick();
+    if (scenario === "stale-spares") await tick();
 
     const active = orchestratorSeatFor(project).active!;
     expect(continuations).toEqual([]);
-    if (scenario === "wait" || scenario === "other-account" || scenario === "binding-changed") {
+    if (scenario === "wait" || scenario === "other-account" || scenario === "binding-changed"
+      || scenario === "no-candidate" || scenario === "below-threshold") {
       expect(active.seatEpoch).toBe(sourceEpoch);
       expect(launches).toEqual([]);
       expect(orchestratorSeatFor(project).pending).toBeNull();
       expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
       expect(journal.operationResult(queued.command.operationId)?.receipt.status).toBe("queued");
-      expect(readSeatQuotaObligation(project)?.state ?? null).toBe(scenario === "other-account" ? null : "owed");
+      expect(readSeatQuotaObligation(project)?.state ?? null).toBe(scenario === "other-account" || proactive ? null : "owed");
+      if (scenario === "no-candidate") {
+        expect(attempts).toBe(0);
+        expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+        if (kind === "legatus") {
+          const { readBridgeReportLog } = await import("@/lib/bridge/store");
+          const reports = readBridgeReportLog().reports.filter(report => report.project === project && report.class === "failed");
+          expect(reports).toHaveLength(1);
+          expect(reports[0]?.body).toContain("No allowed account has verified capacity below 95%");
+        } else {
+          expect(rig.cards.some(({ card }) => card.ref === "seat-quota-recovery" && card.detail.includes("No allowed account"))).toBe(true);
+        }
+      }
       if (scenario === "wait") {
         expect(rig.journal.at(-1)?.detail).toContain(iso(NOW + 60 * MINUTE));
         setSystemTime(NOW + 60 * MINUTE);
@@ -975,12 +1028,13 @@ test.each([
       }
       return;
     }
-    const target = scenario === "manual" ? alternate : best;
+    const target = scenario === "manual" ? best : alternate;
     expect(active.seatEpoch).toBe(sourceEpoch + 1);
     expect(active.predecessorConversationId).toBe(incumbent);
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
-    if (scenario === "rotate" || scenario === "bound") expect(launches[0]?.prompt).toContain(original.command.operationId);
-    expect(readSeatQuotaObligation(project)?.state).toBe("cancelled");
+    if (scenario !== "manual") expect(launches[0]?.prompt).toContain(proactive
+      ? "provider usage threshold of 95%" : original.command.operationId);
+    expect(readSeatQuotaObligation(project)?.state ?? null).toBe(proactive ? null : "cancelled");
     const redirected: string[] = [];
     const revocation = orchestratorRevocations().find(row => row.project === project && row.seatEpoch === sourceEpoch)!;
     const reconcile = () => reconcileSeatChannel(revocation, { registry, client, ownsTraffic: () => true, now: () => NOW,

@@ -5,6 +5,7 @@ import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPol
 import { liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
+export const SEAT_QUOTA_ROTATION_PERCENT = 95;
 
 export type HeadlessAccountSelection =
   | { kind: "available"; accountId: string }
@@ -24,6 +25,19 @@ type Capacity =
 function validWindow(window: LimitWindow): boolean {
   return Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100
     && (window.resetsAt === null || (Number.isSafeInteger(window.resetsAt) && window.resetsAt >= 0));
+}
+
+/** Use every governing window the provider reports, including the model's
+ * weekly bucket. Some live Claude responses report only the weekly window. */
+export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
+  if (!sample || !liveFreshObservation(sample, now)) return null;
+  const observedAt = Date.parse(sample.observedAt);
+  const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
+  if (!windows.length || windows.some(window => {
+    const age = now - quotaWindowTime(window, observedAt);
+    return !validWindow(window) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
+  })) return null;
+  return Math.max(...windows.map(window => window.usedPercent));
 }
 
 function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<Capacity, { kind: "exhausted" }> {
@@ -176,7 +190,7 @@ export function selectHeadlessAccount(
   model?: string | null,
   /** Project-scoped approval, supplied only by the project account selector. */
   paidCredits?: (accountId: string) => boolean,
-  ranking?: "weekly",
+  ranking?: "seat",
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
@@ -185,19 +199,14 @@ export function selectHeadlessAccount(
     .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id)) }))
     .filter((candidate) => candidate.capacity.kind !== "unavailable");
   if (!candidates.length) return { kind: "unavailable" };
-  if (ranking === "weekly") {
+  if (ranking === "seat") {
     const ranked = candidates.flatMap(({ account, capacity: verdict }) => {
       const sample = byAccount.get(account.id);
-      if (verdict.kind !== "available" || !sample || !liveFreshObservation(sample, now)) return [];
-      const weekly = gatingWindows(sample.engine, sample.limits, model)
-        .flatMap(({ window, value }) => window !== "session" && value ? [value.usedPercent] : []);
-      if (weekly.some(used => !Number.isFinite(used) || used < 0 || used > 100)) return [];
-      // Approved credits can supply capacity even when no weekly allowance remains.
-      const credits = paidCredits?.(account.id) || accountHasSpendableCredits(sample.engine, account.id, sample.limits);
-      if (!weekly.length && !credits) return [];
-      return [{ account, remaining: weekly.length ? 100 - Math.max(...weekly) : 0 }];
+      if (verdict.kind !== "available" || sample?.limitReached) return [];
+      const used = seatQuotaUsedPercent(sample, now, model);
+      return used !== null && used < SEAT_QUOTA_ROTATION_PERCENT ? [{ account, used }] : [];
     }).sort((left, right) => Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
-      || right.remaining - left.remaining
+      || left.used - right.used
       || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
       || left.account.id.localeCompare(right.account.id));
     return ranked[0] ? { kind: "available", accountId: ranked[0].account.id } : { kind: "unavailable" };

@@ -11,7 +11,7 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
-const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, reconcileAccountMigrationCycle,
+const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, reconcileAccountMigrationCycle,
   startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
@@ -90,6 +90,44 @@ test("production inventory scheduler leaves a full idle minute after a slow scan
   }
 });
 
+test("the quota poll runs during a stalled inventory scan and coalesces overlapping passes", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-scheduler.json"));
+  const scanStarted = Promise.withResolvers<void>();
+  const finishScan = Promise.withResolvers<void>();
+  const inventory = new AccountMigrationController(registry, null, null, { scan: async () => {
+    scanStarted.resolve();
+    await finishScan.promise;
+    return { files: [], projectCatalog: [], complete: false };
+  } });
+  const scanning = inventory.poll();
+  await scanStarted.promise;
+  const finishProbe = Promise.withResolvers<void>();
+  const probed: string[] = [];
+  let scheduled: (() => void) | undefined;
+  const stop = pollAccountQuota(registry, { tick: async engine => {
+    probed.push(engine);
+    await finishProbe.promise;
+  } }, run => {
+    scheduled = run;
+    return () => { scheduled = undefined; };
+  });
+  try {
+    scheduled!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(probed).toEqual(["claude", "codex", "copilot", "antigravity"]);
+    scheduled!();
+    await Promise.resolve();
+    expect(probed).toHaveLength(4);
+  } finally {
+    stop();
+    finishProbe.resolve();
+    finishScan.resolve();
+    await scanning;
+    registry.close();
+  }
+});
+
 test("historical failures and orphaned applying rows perform no conversation or delivery reads per migration tick", async () => {
   const registry = new AgentRegistry(path.join(stateDir, "quiet-history.json"), undefined, undefined, { sqliteMode: "sqlite" });
   try {
@@ -149,7 +187,7 @@ test("controller migration cycle reconciles and ticks all durable quota policy g
 
   await reconcileAccountMigrationCycle(registry, quota as never, provider, { async deliver() { return "delivered"; } });
 
-  expect(ticks.sort()).toEqual(["claude", "codex", "copilot"]);
+  expect(ticks.sort()).toEqual(["antigravity", "claude", "codex", "copilot"]);
   expect(registry.conversation(conversation.id)?.migration?.phase).toBe("committed");
 }, 20_000);
 
