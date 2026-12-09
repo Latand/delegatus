@@ -94,16 +94,16 @@ test("an external watcher sees bounded cycles sharing held quota work and observ
     const calls = []; const settled = []; const leases = [];
     const quota = { async tick(engine) {
       calls.push(engine); leases.push(currentOperationLease() === undefined);
-      await held; settled.push(engine);
-      if (engine === "copilot") throw new Error("late-quota-refusal");
+      if (engine === "claude") { await held; settled.push(engine); throw new Error("late-quota-refusal"); }
+      settled.push(engine);
     } };
     const provider = { async create() { throw new Error("unexpected successor"); }, async verify() {} };
     const delivery = { async deliver() { throw new Error("unexpected dispatch"); } };
     const lease = new OperationLease();
     console.log("START");
-    await lease.run(() => reconcileAccountMigrationCycle(registry, quota, provider, delivery));
+    await lease.run(() => reconcileAccountMigrationCycle(registry, quota, provider, delivery, 100, 15));
     lease.expire(); console.log("FIRST");
-    await reconcileAccountMigrationCycle(registry, quota, provider, delivery);
+    await reconcileAccountMigrationCycle(registry, quota, provider, delivery, 100, 15);
     console.log("SECOND " + JSON.stringify({ calls, leases }));
     for await (const chunk of Bun.stdin.stream()) { release(); break; }
     await new Promise(resolve => setImmediate(resolve));
@@ -137,9 +137,9 @@ test("an external watcher sees bounded cycles sharing held quota work and observ
     expect(await child.exited).toBe(0);
     expect(late).toBe(false);
     const second = JSON.parse(output.split("SECOND ")[1]!.split("\n")[0]!);
-    expect(second.calls).toEqual(["claude", "codex", "copilot", "antigravity"]);
-    expect(second.leases).toEqual([true, true, true, true]);
-    expect(JSON.parse(output.split("SETTLED ")[1]!)).toEqual(["claude", "codex", "copilot", "antigravity"]);
+    expect(second.calls).toEqual(["claude", "codex", "copilot", "antigravity", "codex", "copilot", "antigravity"]);
+    expect(second.leases).toEqual([true, true, true, true, true, true, true]);
+    expect(JSON.parse(output.split("SETTLED ")[1]!)).toEqual(["codex", "copilot", "antigravity", "codex", "copilot", "antigravity", "claude"]);
     expect((await errors).match(/quota tick failed/g)).toHaveLength(1);
     expect(await errors).toContain("late-quota-refusal");
   } finally {

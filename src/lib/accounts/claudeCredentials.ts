@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,9 +12,14 @@ export type ClaudeCredentialRead =
   | { state: "absent" | "unknown" | "unsafe" };
 
 type CommandResult = { status: number | null; stdout: string };
+type AsyncCommandResult = { status: number | null; stdout: string };
 export interface ClaudeCredentialPorts {
   platform: string;
   security(args: string[], input?: string): CommandResult;
+}
+export interface ClaudeCredentialAsyncPorts {
+  platform: string;
+  security(args: string[], timeoutMs?: number): Promise<AsyncCommandResult>;
 }
 
 const productionPorts: ClaudeCredentialPorts = {
@@ -29,6 +34,27 @@ const productionPorts: ClaudeCredentialPorts = {
     return { status: result.error ? null : result.status, stdout: result.stdout ?? "" };
   },
 };
+
+const productionAsyncSecurity = (args: string[], timeoutMs = 2_000): Promise<AsyncCommandResult> => new Promise(resolve => {
+  const child = spawn("/usr/bin/security", args, { stdio: ["ignore", "pipe", "ignore"] });
+  let stdout = "";
+  let settled = false;
+  const finish = (result: AsyncCommandResult) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve(result);
+  };
+  const timer = setTimeout(() => { child.kill("SIGKILL"); finish({ status: null, stdout: "" }); }, timeoutMs);
+  timer.unref?.();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => {
+    stdout += String(chunk);
+    if (stdout.length > 1024 * 1024) { child.kill("SIGKILL"); finish({ status: null, stdout: "" }); }
+  });
+  child.once("error", () => finish({ status: null, stdout: "" }));
+  child.once("close", code => finish({ status: code, stdout }));
+});
 
 /** Viewer always launches Claude with an explicit CLAUDE_CONFIG_DIR. The
  * provider hashes its NFC-normalized spelling, including the default home.
@@ -75,6 +101,29 @@ export function readClaudeCredentials(home: string, ports = productionPorts): Cl
     if (result.status === 0) return parseDocument(result.stdout.trim(), "keychain");
     // Only errSecItemNotFound proves absence. Locked, denied, and timeout are
     // unknown; do not substitute a different account or a stale file for them.
+    if (result.status !== 44) return { state: "unknown" };
+  }
+  if (fileState === "absent") return { state: "absent" };
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(path.join(home, ".credentials.json"), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== (process.getuid?.() ?? stat.uid) || (stat.mode & 0o077) !== 0) return { state: "unsafe" };
+    return parseDocument(fs.readFileSync(fd, "utf8"), "file");
+  } catch { return { state: "unknown" }; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** Async twin for event-loop paths that must inspect several account homes.
+ * Keychain discovery stays bounded and can never stall Viewer request handling. */
+export async function readClaudeCredentialsAsync(home: string, ports: ClaudeCredentialAsyncPorts = {
+  platform: process.platform, security: productionAsyncSecurity,
+}): Promise<ClaudeCredentialRead> {
+  const fileState = claudeCredentialFileState(home);
+  if (fileState === "unsafe" || fileState === "unknown") return { state: fileState };
+  if (ports.platform === "darwin") {
+    const result = await ports.security(["find-generic-password", "-a", keychainAccount(), "-w", "-s", claudeKeychainService(home)], 2_000);
+    if (result.status === 0) return parseDocument(result.stdout.trim(), "keychain");
     if (result.status !== 44) return { state: "unknown" };
   }
   if (fileState === "absent") return { state: "absent" };

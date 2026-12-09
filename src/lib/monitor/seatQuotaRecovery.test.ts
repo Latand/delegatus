@@ -192,10 +192,19 @@ test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s d
 test("a same-conversation rollback transfers the retained obligation to its restored epoch", async () => {
   const f = harness();
   expect(await f.recover()).toBe(true);
+  const receiptId = f.read()?.id;
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toMatchObject({ id: receiptId, state: "submitted", receiptSeat: { seatEpoch: 7 } });
+  expect(f.h.sent).toHaveLength(1);
+  f.ports.delivery = () => "unknown";
   f.h.seat = { ...f.h.seat!, seatEpoch: f.h.seat!.seatEpoch + 1 };
   expect(await f.recover()).toBe(true);
-  expect(f.read()).toMatchObject({ state: "owed", seat: { conversationId: "conversation_seat", seatEpoch: 8 } });
-  expect(f.h.sent).toEqual([]);
+  expect(f.read()).toMatchObject({ id: receiptId, receiptSeat: { seatEpoch: 7 }, state: "submitted",
+    seat: { conversationId: "conversation_seat", seatEpoch: 8 } });
+  expect(f.h.sent).toHaveLength(1);
 });
 
 test("an unattributed quota cut evaluates rotation without creating a continuation", async () => {
@@ -211,6 +220,45 @@ test("an unattributed quota cut evaluates rotation without creating a continuati
   expect(report).toContain("No allowed account");
   expect(f.read()).toBeNull();
   expect(f.h.sent).toEqual([]);
+});
+
+test("a proactive no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 95;
+  const baseline = { ...f.h.observation };
+  f.ports.reportRotationWait = () => {};
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toBeNull();
+  f.h.observation = null as never;
+  expect(await f.recover()).toBe(true);
+  f.h.observation = {
+    ...baseline,
+    request: null,
+    observedAt: CUT + 1,
+    usedPercent: 94,
+    capacity: "available",
+  };
+  expect(await f.recover()).toBe(false);
+});
+
+test("operator-cancelled request does not suppress the 95% capacity alarm or replay", async () => {
+  const f = harness();
+  const begun = beginOrchestratorSeatIntent({ project: "fixture", mandate: "seat", clientRequestId: "fixture-seat-control",
+    mode: "existing", conversationId: f.h.seat!.conversationId, engine: "claude", now: new Date(CUT - 60_000).toISOString() });
+  if (begun.kind !== "begun") throw new Error("fixture seat intent was not begun");
+  const completed = completeOrchestratorSeatIntent({ project: "fixture", clientRequestId: "fixture-seat-control",
+    conversationId: f.h.seat!.conversationId, path: "seat.jsonl", now: new Date(CUT - 60_000).toISOString() });
+  if (completed.kind !== "activated") throw new Error("fixture seat intent was not activated");
+  f.h.seat = { ...f.h.seat!, seatEpoch: completed.seat.seatEpoch };
+  f.h.observation.usedPercent = 95;
+  await cancelSeatQuotaOnControl(f.h.seat.conversationId);
+  let report = "";
+  f.ports.reportRotationWait = detail => { report = detail; };
+  expect(await f.recover()).toBe(true);
+  expect(report).toContain("No allowed account");
+  expect(f.h.sent).toEqual([]);
+  expect(f.read()).toBeNull();
 });
 
 test("an owned pending quota intent is reconciled by its original key before reselection", async () => {

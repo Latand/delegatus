@@ -79,50 +79,58 @@ interface QuotaTickOwner {
   listeners: Set<() => void>;
 }
 const quotaHost = process as typeof process & {
-  __llvMigrationQuotaOwners?: WeakMap<AgentRegistry, WeakMap<QuotaPort, QuotaTickOwner>>;
+  __llvMigrationQuotaEngineOwners?: WeakMap<AgentRegistry, WeakMap<QuotaPort, Map<typeof QUOTA_ENGINES[number], Promise<QuotaOutcome>>>>;
 };
-const quotaOwners = quotaHost.__llvMigrationQuotaOwners ??= new WeakMap();
+const quotaOwners = quotaHost.__llvMigrationQuotaEngineOwners ??= new WeakMap();
 
-/** One retained owner per registry/port. Cycle observers detach at their
- * deadline; a stalled probe retains no expired cycle continuations. */
+/** Per-engine probe ownership survives a cycle deadline. A later cycle can
+ * keep healthy engines moving while it reuses the timed-out engine's owner. */
 function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS): QuotaTickOwner {
   let owners = quotaOwners.get(registry);
   if (!owners) quotaOwners.set(registry, owners = new WeakMap());
-  const running = owners.get(quota);
-  if (running) return running;
+  let active = owners.get(quota);
+  if (!active) owners.set(quota, active = new Map());
   const owner: QuotaTickOwner = { outcomes: [null, null, null, null], settled: false, listeners: new Set() };
-  owners.set(quota, owner);
-  void withoutOperationLease(() => Promise.allSettled(
-    QUOTA_ENGINES.map((engine, index) => {
+  void withoutOperationLease(() => Promise.all(
+    QUOTA_ENGINES.map(async (engine, index) => {
+      const alreadyRunning = active!.get(engine);
+      if (alreadyRunning) {
+        owner.outcomes[index] = { status: "fulfilled", value: undefined };
+        return;
+      }
       const started = Date.now();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)));
-      return Promise.race([work, new Promise<"time-cap">(resolve => {
+      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)))
+        .then((value): QuotaOutcome => ({ status: "fulfilled", value }), (error): QuotaOutcome => {
+          console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
+          return { status: "rejected", reason: error };
+        }).finally(() => { active!.delete(engine); });
+      active!.set(engine, work);
+      const timed = new Promise<"time-cap">(resolve => {
         timer = setTimeout(() => resolve("time-cap"), deadlineMs);
         timer.unref?.();
-      })]).then(value => {
-        if (value === "time-cap") {
+      });
+      const winner = await Promise.race([work, timed]);
+      if (winner === "time-cap") {
           recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "time-cap", durationMs: Date.now() - started, reason: "quota-tick-deadline" });
           owner.outcomes[index] = { status: "fulfilled", value: undefined };
-        } else {
-          const outcome = value === "deferred" ? "deferred" : "done";
+      } else {
+        clearTimeout(timer);
+        if (winner.status === "fulfilled") {
+          const outcome = winner.value === "deferred" ? "deferred" : "done";
           recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome, durationMs: Date.now() - started });
-          owner.outcomes[index] = { status: "fulfilled", value: undefined };
-        }
-      }, error => {
+        } else {
           recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "failed", durationMs: Date.now() - started,
             reason: "quota-tick-failed" });
-          owner.outcomes[index] = { status: "rejected", reason: error };
-          console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
-          throw error;
-        }).finally(() => clearTimeout(timer));
+        }
+        owner.outcomes[index] = winner;
+      }
+      if (timer) clearTimeout(timer);
     }),
-  )).then(outcomes => {
-    owner.outcomes = outcomes;
+  )).then(() => {
     owner.settled = true;
     for (const notify of owner.listeners) notify();
     owner.listeners.clear();
-    if (owners!.get(quota) === owner) owners!.delete(quota);
   });
   return owner;
 }
@@ -133,6 +141,7 @@ export async function reconcileAccountMigrationCycle(
   provider: SuccessorProviderPort = new RegisteredSuccessorProvider(),
   delivery: HeldDeliveryPort = deliveryPort,
   passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS,
+  quotaDeadlineMs = QUOTA_TICK_DEADLINE_MS,
 ): Promise<void> {
   const startedAt = performance.now();
   const remaining = () => Math.max(0, passBudgetMs - (performance.now() - startedAt));
@@ -140,7 +149,7 @@ export async function reconcileAccountMigrationCycle(
   try {
     // Reservation writes and startup already compact their own evidence.
     // An idle controller must not open a whole-registry mutation for hygiene.
-    const quotaOwner = quota && ownedQuotaTick(registry, quota);
+    const quotaOwner = quota && ownedQuotaTick(registry, quota, quotaDeadlineMs);
     let quotaDone!: () => void;
     const quotaAcknowledgement = new Promise<void>(resolve => {
       quotaDone = resolve;

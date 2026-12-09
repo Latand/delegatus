@@ -807,6 +807,7 @@ test.each([
   ["legatus", "claude", "rotate"],
   ["legatus", "claude", "bound"],
   ["legatus", "claude", "manual"],
+  ["legatus", "claude", "manual-failed"],
   ["project", "claude", "rotate"],
   ["project", "codex", "rotate"],
   ["project", "claude", "manual"],
@@ -928,6 +929,7 @@ test.each([
     const settings = { ...defaultSeatTickSettings(project), autoRotate: { enabled: false, thresholdPercent: 70, updatedAt: new Date(NOW).toISOString(), setBy: { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null }, why: null } };
     writeSeatTickSettings(project, settings);
     const launches: { accountId: unknown; role: unknown; prompt: unknown }[] = [];
+    let manualFailurePending = false;
     const commands: SeatCommandDependencies = {
       ...productionSeatCommandDependencies,
       resolveProject: named => ({ project: named, displayName: named }),
@@ -936,6 +938,10 @@ test.each([
       engineReadiness: () => "connected",
       startBoardReport: undefined,
       spawn: async (body, _autonomous, admission) => {
+        if (scenario === "manual-failed" && manualFailurePending) {
+          manualFailurePending = false;
+          return { status: 503, body: { ok: false, error: "fixture launch refused before prompt delivery" } };
+        }
         const accountId = String(body.accountId);
         if (scenario === "binding-changed") expect(unbindAccountFromProject(engine, accountId, project).ok).toBe(true);
         const commit = await admission?.prepareAccount?.(accountId);
@@ -961,7 +967,7 @@ test.each([
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
     rig.deps.sources!.recoverQuota = (key, rotate, report) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
-      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "weekly")) {
+      if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "weekly")) {
         entered.resolve();
         await release.promise;
       }
@@ -969,13 +975,14 @@ test.each([
     }, report, ports);
     const tick = () => runSeatTickCheck(project, rig.deps);
     const first = tick();
-    if (scenario === "rotate" || scenario === "manual" || scenario === "weekly") {
+    if (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed" || scenario === "weekly") {
       try {
         if (await Promise.race([first.then(() => false), entered.promise.then(() => true)])) {
-          if (scenario === "manual") {
+          if (scenario === "manual" || scenario === "manual-failed") {
+            manualFailurePending = scenario === "manual-failed";
             const manual = await executeOrchestratorRotation({ project, engine, model, accountId: best,
               clientRequestId: "fixture-manual-rotation", expectedIncumbentSeatEpoch: sourceEpoch }, commands);
-            expect(manual.status).toBe(201);
+            expect(manual.status).toBe(scenario === "manual" ? 201 : 503);
           } else {
             await tick();
           }
@@ -1032,7 +1039,7 @@ test.each([
     expect(active.seatEpoch).toBe(sourceEpoch + 1);
     expect(active.predecessorConversationId).toBe(incumbent);
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
-    if (scenario !== "manual") expect(launches[0]?.prompt).toContain(proactive
+    expect(launches[0]?.prompt).toContain(proactive
       ? "provider usage threshold of 95%" : original.command.operationId);
     expect(readSeatQuotaObligation(project)?.state ?? null).toBe(proactive ? null : "cancelled");
     const redirected: string[] = [];

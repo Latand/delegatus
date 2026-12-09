@@ -8,7 +8,7 @@ import path from "node:path";
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
 import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
-import { claudeCredentialFileState, readClaudeCredentials, type ClaudeCredentialRead } from "./claudeCredentials";
+import { claudeCredentialFileState, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
 import { AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { providerSecretsAtHome, retainProviderRedactionSecrets } from "./providerSecretRedaction";
 import { AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountHistoryInventory, accountRemovalBlockers, accountRemovalInFlight, cleanupAccountProviderSidecars, normalizeAccountRemovalJournal, recoverManagedAccountRemoval, removeHistoryFreeAccountHome, removeManagedAccountIntoArchive, AccountArchiveUnavailableError, retireAccountInPlace, retiredAccountArchive, withAccountRemovalJournal, type AccountArchiveRemovalReport, type AccountHistoryInventoryReport, type AccountOrphanCleanupReport, type AccountRemovalJournalEntry, type AccountRemovalJournalPhase } from "./removal";
@@ -333,6 +333,11 @@ function withCredentialState(item: ClaudeAccountLocation): ClaudeAccount {
   return { ...item, ...(item.provider
     ? { authPresent: readClaudeProviderToken(item.home) !== null } : credentialPresence(item.home)) };
 }
+async function withCredentialStateAsync(item: ClaudeAccountLocation): Promise<ClaudeAccount> {
+  if (item.provider) return { ...item, authPresent: readClaudeProviderToken(item.home) !== null };
+  const credentials = await readClaudeCredentialsAsync(item.home);
+  return { ...item, authPresent: credentials.state === "present", credentialState: credentials.state };
+}
 
 function account(stored: StoredAccount): ClaudeAccount {
   return withCredentialState(accountLocation(stored));
@@ -360,6 +365,11 @@ function listedClaudeLocations(only?: ReadonlySet<string>): ClaudeAccountLocatio
 /** Apply the caller's account filter before reading any credential state. */
 export function listClaudeAccounts(only?: ReadonlySet<string>): ClaudeAccount[] {
   return listedClaudeLocations(only).map(withCredentialState);
+}
+/** Credential-aware catalog for event-loop paths that may traverse every
+ * account. Keychain access is asynchronous and each lookup has a hard timeout. */
+export async function listClaudeAccountsAsync(only?: ReadonlySet<string>): Promise<ClaudeAccount[]> {
+  return Promise.all(listedClaudeLocations(only).map(withCredentialStateAsync));
 }
 /** True once the operator removed Main from Delegatus. */
 export function claudeLegacyAccountHidden(): boolean { return readRegistry().registry.legacyHidden === true; }

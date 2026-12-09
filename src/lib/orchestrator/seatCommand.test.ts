@@ -3022,6 +3022,27 @@ test("a failed launch under an intent that only just began is left for the reque
   expect(orchestratorSeatFor("proj-a").history.at(-1)?.seat.intent.error).toBe("launch exited before a transcript materialized");
 });
 
+test("an unreserved pending spawn retires only after grace and frees a fresh rotation key", async () => {
+  seedPendingLaunchIntent({ clientRequestId: "quota-pending-without-receipt", launchId: null });
+  const retired: string[] = [];
+  const { deps } = dependencies({
+    launchSettlement: () => ({ kind: "unreserved" }),
+    retireUnconsumedLaunch: async key => { retired.push(key); },
+    now: () => "2026-07-29T00:00:05.000Z",
+  });
+  await reconcileOrchestratorSeatLaunch("proj-a", deps);
+  expect(orchestratorSeatFor("proj-a").pending?.intent.clientRequestId).toBe("quota-pending-without-receipt");
+  const aged = { ...deps, now: () => "2026-07-29T00:00:20.000Z" };
+  await reconcileOrchestratorSeatLaunch("proj-a", aged);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+  expect(retired).toEqual(["quota-pending-without-receipt"]);
+  expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({
+    reason: "terminal_error", seat: { intent: { clientRequestId: "quota-pending-without-receipt", error: expect.stringContaining("never admitted") } },
+  });
+  expect(beginOrchestratorSeatIntent({ project: "proj-a", mandate: "replacement", clientRequestId: "quota-new-target",
+    mode: "spawn", engine: "claude" }).kind).toBe("begun");
+});
+
 test("launch timeout after activation: the read rolls the stillborn seat back instead of leaving it seated", async () => {
   const { deps } = dependencies({
     spawn: async () => ({ status: 202, body: { ok: true, conversationId: NEW_ID, path: null, launchId: "launch_timeout_1" } }),

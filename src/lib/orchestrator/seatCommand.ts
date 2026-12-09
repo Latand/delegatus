@@ -259,6 +259,8 @@ export type LaunchSettlement =
     }
   /** The launch terminally failed; the intent can record the error. */
   | { kind: "failed"; error: string }
+  /** No reservation was admitted for this attempt; safe to retire after its grace. */
+  | { kind: "unreserved" }
   /** No settled receipt to reconcile against — leave the intent alone. */
   | { kind: "unknown" };
 
@@ -427,8 +429,9 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
        the intent never recorded a launchId before its request died. */
     const registry = agentRegistry();
     const receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
-    if (!receipt || (launchId && receipt.launchId !== launchId)) return { kind: "unknown" };
-    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) return { kind: "unknown" };
+    if (!receipt) return { kind: "unreserved" };
+    if (launchId && receipt.launchId !== launchId) return { kind: "unknown" };
+    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) return { kind: "unreserved" };
     if (receipt.rejection || receipt.state === "failed" || receipt.state === "conflicted") {
       return { kind: "failed", error: receipt.error ?? receipt.rejection?.guidance ?? `spawn receipt is terminally ${receipt.state}` };
     }
@@ -918,6 +921,18 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (failureGraceMs > 0 && Number.isFinite(age) && age < failureGraceMs) return null;
     failOrchestratorSeatIntent(project, pending.intent.clientRequestId, settlement.error, dependencies.now());
+    return null;
+  }
+  if (settlement.kind === "unreserved") {
+    const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
+    if (failureGraceMs <= 0 || !Number.isFinite(age) || age < failureGraceMs) return null;
+    if (!dependencies.retireUnconsumedLaunch) return null;
+    await dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId,
+      "pending seat launch had no admitted reservation after its grace period");
+    if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
+      clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return null;
+    failOrchestratorSeatIntent(project, pending.intent.clientRequestId,
+      "spawn attempt was never admitted; pending intent retired after launch grace", dependencies.now());
   }
   return null;
 }
@@ -1779,7 +1794,18 @@ async function runOrchestratorRotation(
      they are not: the handover named that stillborn link anyway, and the
      successor's one instruction was to read a transcript that does not exist. */
   const readable = readablePredecessor(project, incumbent, dependencies);
-  const notes = text(rawBody.handoffNotes).slice(0, HANDOFF_NOTES_CAP);
+  let handoffNotes = text(rawBody.handoffNotes).slice(0, HANDOFF_NOTES_CAP);
+  if (incumbent.conversationId) {
+    const { readSeatQuotaObligation, seatRequestControlled } = await import("@/lib/monitor/seatQuotaRecovery");
+    const quota = readSeatQuotaObligation(project);
+    if (quota && (quota.state === "owed" || quota.state === "submitted")
+      && quota.seat.conversationId === incumbent.conversationId && quota.seat.seatEpoch === incumbent.seatEpoch
+      && !seatRequestControlled(project, quota.seat, quota.original.createdAt)) {
+      const retained = `The predecessor has an unanswered provider request (operation ${quota.original.operationId}, submission ${quota.original.clientMessageId}). Read its existing transcript and continue that request; do not send the original input again.`;
+      handoffNotes = [handoffNotes.slice(0, Math.max(0, HANDOFF_NOTES_CAP - retained.length - 1)), retained].filter(Boolean).join("\n");
+    }
+  }
+  const notes = handoffNotes;
   const handoff: HandoffParts = {
     header: [
       isLegatusProject(project)
