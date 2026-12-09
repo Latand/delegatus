@@ -564,6 +564,10 @@ const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, stat
 /* ── &answered= (docs/design/legatus/build-plan.md, slice 8): what «Answered for you» reads. ── */
 const ANSWERED = params.get("answered");
 const answeredId = (n: number) => `pr_${n.toString(16).padStart(32, "0")}`;
+/* The answers «Change» offers on the newest row's form. */
+const answeredOptions = () => [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }];
+/* The operator's saved revision, which the log's next read reports as that row's current choice. */
+let answeredChange: { reviewId: string; current: unknown } | null = null;
 function answeredRows() {
   const legatus = { kind: "legatus", conversationId: "conversation_legatus" };
   const row = (n: number, ago: number, project: string, taskTitle: string | null, subject: string, labels: string[], over: Record<string, unknown> = {}) => ({
@@ -589,7 +593,7 @@ function answeredRows() {
     row(0, 6 * 24 * 60 * MIN, KEYS.shop, say("Знижки до свят", "Holiday discounts"), say("Яку знижку показати?", "Which discount to show?"), [say("10 %", "10 %")],
       { rule: { id: "r_fixture_5", text: say("Знижки не вищі за 10 % без власника.", "No discount above 10 % without the owner."), at: iso(30 * 24 * 60 * MIN), state: "active" } }),
   ];
-  return rows;
+  return rows.map((entry) => entry.reviewId === answeredChange?.reviewId ? { ...entry, current: answeredChange.current } : entry);
 }
 function answeredPage(before: string | null): { status: number; body: unknown } {
   if (ANSWERED === "owner-only") return { status: 403, body: { error: "operator_only", message: "only the operator may read Legatus decisions" } };
@@ -1002,12 +1006,17 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const subject = say("Коли вмикати новий шлюз?", "When should the new gateway go live?");
     return json({ project, decisions: [], round: url.searchParams.get("review") !== answeredId(6) ? null : {
       id: answeredId(6), taskId: "task-answered-6", project, title: subject, variants: [], createdAt: iso(70 * MIN), source: { conversationId: "conversation_legatus" },
-      questions: [{ id: "q", text: subject, other: true, options: [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }] }],
+      questions: [{ id: "q", text: subject, other: true, options: answeredOptions() }],
       decision: { chosen: [], comment: "", at: iso(12 * MIN), answers: [{ questionId: "q", options: [0] }], delivery: { state: "sent", retryable: false } },
     } });
   }
   /* «Save change» there is accepted as the server accepts the operator's revision. */
-  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") return json({ project: LEGATUS_KEY, decisions: [] });
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") {
+    const body = JSON.parse(String(init?.body)) as { reviewId: string; answers: Array<{ questionId: string; options: number[] }> };
+    answeredChange = { reviewId: body.reviewId, current: { author: "operator", at: new Date(now * 1_000).toISOString(),
+      chosen: body.answers.map((answer) => ({ questionId: answer.questionId, labels: answer.options.flatMap((index) => answeredOptions()[index]?.label ?? []) })) } };
+    return json({ project: LEGATUS_KEY, decisions: [] });
+  }
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
     return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")), ...(STOPS ? { secretRequests } : {}) });
