@@ -1,5 +1,5 @@
 import { hostControlFacts } from "@/lib/agentState/control";
-import { TurnSilence, TURN_SILENCE_REASON, type CodexSleepEvent, type CodexSleepObservation, type TurnSilenceOptions } from "./turnSilence";
+import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { heapAttribution } from "@/lib/heapAttribution";
@@ -1180,10 +1180,21 @@ function itemReplayKey(value: unknown): string {
 
 function bufferedNotificationReplayKey(event: UnsequencedEvent | RuntimeEvent): string | null {
   if (event.kind === "delta") return JSON.stringify([event.kind, event.turnId, event.text]);
+  if (event.kind === "item" && event.phase === "started" && record(event.item)?.type === "reasoning"
+    && event.codexSilence?.output) {
+    const item = record(event.item);
+    return JSON.stringify(["reasoning", event.turnId, item?.id, item?.text]);
+  }
   if (event.kind === "attention") {
     return JSON.stringify([event.kind, event.id, event.method, event.attention]);
   }
   return null;
+}
+
+function reasoningDelta(method: string, params: JsonObject): JsonObject | null {
+  if (method !== "item/reasoning/summaryTextDelta" && method !== "item/reasoning/textDelta") return null;
+  const text = stringField(params, "delta");
+  return text?.trim() ? { type: "reasoning", id: stringField(params, "itemId"), text } : null;
 }
 
 function userMessageText(value: JsonObject): string | null {
@@ -1461,8 +1472,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private readonly callbackReceipts = new Map<string, CodexRequestReceipt>();
   private readonly stateListeners = new Set<(state: HostState) => void>();
   private readonly preRestoreEvents: UnsequencedEvent[] = [];
-  private readonly preRestoreMessages: Array<{ message: JsonObject; bytes: number; receivedAt: string; sleepObservation?: CodexSleepObservation }> = [];
-  private readonly bufferedSilenceEvents: UnsequencedEvent[] = [];
+  private readonly preRestoreMessages: Array<{ message: JsonObject; bytes: number; receivedAt: string; silenceReceipt?: CodexSilenceReceipt }> = [];
   private readonly bufferedTerminalTurnIds = new Set<string>();
   private bufferedActiveTurnId: string | null = null;
   private bufferedNotificationOverlap: string[] = [];
@@ -1879,22 +1889,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const previousTurn = provisional.turnBoundaries.at(-1);
       const deliberatelyPaused = previousTurn?.kind === "turn-ended" && previousTurn.status === "interrupted"
         && previousTurn.interruptionSource !== "history";
-      const itemsDuringResume: { phase: "started" | "completed"; params: JsonObject }[] = [
-        ...provisional.preRestoreEvents.flatMap(event => event.kind === "item"
-          ? [{ phase: event.phase, params: { threadId: identity.threadId, turnId: event.turnId, item: event.item } }] : []),
-        ...provisional.preRestoreMessages.flatMap(({ message }) => {
-          const params = record(message.params);
-          if (!params || message.method !== "item/started" && message.method !== "item/completed") return [];
-          return [{ phase: message.method === "item/started" ? "started" as const : "completed" as const, params }];
-        }),
-      ];
       provisional.beginBufferedNotificationReconciliation();
       provisional.flushPreRestoreEvents();
       const cursorBeforeBufferedMessages = provisional.cursor;
       provisional.flushPreRestoreMessages(threadId ? result : null);
       if (threadId) provisional.reconcileThreadHistory(result);
       provisional.reconcileAfterOpen(threadStatus(result), resumedActiveTurnId(result));
-      provisional.restoreSilenceTools(result, itemsDuringResume, cursorBeforeBufferedMessages);
+      provisional.restoreSilence(result, cursorBeforeBufferedMessages);
       provisional.endBufferedNotificationReconciliation();
       provisional.releaseRestoredHistory();
       await provisional.verifyViewerMcp();
@@ -4076,7 +4077,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private emit(event: UnsequencedEvent, source: "live" | "history" | "buffered" = "live", durableTail?: RuntimeEvent): void {
-    if (source === "live") this.turnSilence?.observe(event);
+    if (source === "live" && (event.kind !== "item" && event.kind !== "delta" || !event.codexSilence)) this.turnSilence?.observe(event);
     if (this.ledgerFailed) return;
     if (event.kind === "item" && nativeCodexActivityMethod(event.item) && event.activityAt === undefined) {
       event = { ...event, activityAt: new Date().toISOString() };
@@ -4121,7 +4122,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.failWithoutLedger(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
     }
-    if (source === "buffered") this.bufferedSilenceEvents.push(event);
+    if (source === "live" && (sequenced.kind === "item" || sequenced.kind === "delta") && sequenced.codexSilence) {
+      this.turnSilence.observe(sequenced);
+    }
     this.eventWindowRevision += 1;
     if (this.restoredHistoryHeld) this.events.push(sequenced);
     else this.eventWindow.append(sequenced);
@@ -4348,43 +4351,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       : resumedStatus);
   }
 
-  private restoreSilenceTools(result: unknown, itemsDuringResume: readonly { phase: "started" | "completed"; params: JsonObject }[],
-    cursorBeforeBufferedMessages: number): void {
+  private restoreSilence(result: unknown, cursorBeforeBufferedMessages: number): void {
     const turnId = this.activeTurnId;
-    const buffered = this.bufferedSilenceEvents.splice(0);
     if (!turnId) return;
-    const sleeps: CodexSleepEvent[] = [];
-    const snapshotSleeps: CodexSleepEvent[] = [];
     const turn = resumedTurns(result).find(row => stringField(row, "id") === turnId);
-    if (Array.isArray(turn?.items)) for (const item of turn.items) {
-      const native = record(item);
-      if (native?.type !== "sleep") {
-        this.turnSilence.observe({ kind: "item", turnId, phase: "completed", item }, "history");
-      } else if (native.completedAtMs === null || typeof native.completedAtMs === "number") {
-        snapshotSleeps.push({ phase: native.completedAtMs === null ? "started" : "completed", item: native });
-      }
-    }
-    // Older versions journaled live notifications with accountingAt. Bare
-    // history rows carry neither an accounting time nor a native receipt clock.
-    for (const event of this.events) if (event.seq <= cursorBeforeBufferedMessages && event.kind === "item" && event.turnId === turnId) {
-      const item = record(event.item);
-      if (item?.type === "sleep" && (event.codexSleepObservation || typeof event.accountingAt === "string")) {
-        sleeps.push({ phase: event.phase, item, observation: event.codexSleepObservation, legacyReceivedAt: event.accountingAt });
-      } else if (typeof event.accountingAt === "string" && event.phase === "completed"
-        && !["inProgress", "in_progress", "running", "pending"].includes(String(item?.status))) {
-        this.turnSilence.observe(event, "history");
-      }
-    }
-    this.turnSilence.restoreCodexSleeps(turnId, sleeps);
-    // Apply accepted frames in wire order after the watchdog has its turn.
-    // Native receipt clocks take precedence over timestamp-only snapshot starts.
-    this.turnSilence.observeBufferedCodexEvents(turnId, buffered);
-    this.turnSilence.restoreCodexSleeps(turnId, snapshotSleeps);
-    for (const { phase, params } of itemsDuringResume) if (stringField(params, "threadId") === this.identity.threadId && turnIdFromParams(params) === turnId) {
-      if (phase === "completed" && record(params.item)?.type !== "sleep") {
-        this.turnSilence.observe({ kind: "item", turnId, phase, item: params.item }, "history");
-      }
-    }
+    this.turnSilence.restoreCodexEvents(turnId, this.events, Array.isArray(turn?.items) ? turn.items : [], cursorBeforeBufferedMessages);
   }
 
   private reconcileThreadHistory(result: unknown): void {
@@ -4581,7 +4552,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     const bufferedKeys: string[] = [];
     let activeTurnId = this.activeTurnId;
-    for (const { message } of this.preRestoreMessages) {
+    for (const { message, silenceReceipt } of this.preRestoreMessages) {
       const method = typeof message.method === "string" ? message.method : null;
       if (!method) continue;
       const params = record(message.params) ?? {};
@@ -4609,6 +4580,12 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           turnId: turnId ?? activeTurnId ?? "unknown",
           text: stringField(params, "delta") ?? "",
         });
+        if (key) bufferedKeys.push(key);
+      }
+      const reasoning = reasoningDelta(method, params);
+      if (turnId && reasoning && silenceReceipt) {
+        const key = bufferedNotificationReplayKey({ kind: "item", turnId, phase: "started", item: reasoning,
+          codexSilence: { ...silenceReceipt, output: true } });
         if (key) bufferedKeys.push(key);
       }
       if (method === "turn/completed" && turnId === activeTurnId) activeTurnId = null;
@@ -4646,7 +4623,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const turnId = stringField(turn, "id");
       return turnId ? [[turnId, turn] as const] : [];
     }));
-    for (const { message, bytes, receivedAt, sleepObservation } of this.preRestoreMessages.splice(0)) {
+    for (const { message, bytes, receivedAt, silenceReceipt } of this.preRestoreMessages.splice(0)) {
       this.preRestoreBytes -= bytes;
       if (message.method === "turn/completed") {
         const params = record(message.params) ?? {};
@@ -4654,7 +4631,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         const turn = turnId ? turns.get(turnId) : null;
         if (turn) this.reconcileTurnHistory(turn);
       }
-      this.acceptParsedMessage(message, true, receivedAt, sleepObservation);
+      this.acceptParsedMessage(message, true, receivedAt, silenceReceipt);
       if (this.dead || this.releasing || this.released) break;
     }
     this.preRestoreBytes = 0;
@@ -4904,8 +4881,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.fail(new Error("Codex app-server emitted malformed JSON-RPC"));
       return;
     }
-    const sleepObservation = (message.method === "item/started" || message.method === "item/completed")
-      && record(record(message.params)?.item)?.type === "sleep" ? this.turnSilence.captureCodexSleepObservation() : undefined;
+    const silenceReceipt = typeof message.method === "string" && ["item/started", "item/completed", "item/agentMessage/delta",
+      "item/reasoning/summaryTextDelta", "item/reasoning/textDelta"].includes(message.method)
+      ? this.turnSilence.captureCodexReceipt() : undefined;
     if (typeof message.method === "string" && !this.eventLedgerRestored) {
       const bytes = Buffer.byteLength(line);
       if (this.preRestoreEvents.length + this.preRestoreMessages.length >= MAX_PRE_RESTORE_FRAMES
@@ -4913,11 +4891,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         this.fail(new Error("Codex app-server pre-restore notification buffer exceeded its bounded capacity"));
         return;
       }
-      this.preRestoreMessages.push({ message, bytes, receivedAt, sleepObservation });
+      this.preRestoreMessages.push({ message, bytes, receivedAt, silenceReceipt });
       this.preRestoreBytes += bytes;
       return;
     }
-    this.acceptParsedMessage(message, false, receivedAt, sleepObservation);
+    this.acceptParsedMessage(message, false, receivedAt, silenceReceipt);
   }
 
   /** Gate waits use the same fsynced request/dispatch/resolution receipts as
@@ -5008,7 +4986,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private acceptParsedMessage(message: JsonObject, reconcileBufferedLifecycle = false, receivedAt?: string,
-    sleepObservation?: CodexSleepObservation): void {
+    silenceReceipt?: CodexSilenceReceipt): void {
     try { parseAppServerMessage(message); }
     catch (error) { this.fail(error instanceof Error ? error : new Error("Invalid Codex protocol envelope")); return; }
     const id = message.id;
@@ -5101,7 +5079,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.nativeQueueRevision++;
       this.emit({ kind: "native-queue-changed", threadId: this.identity.threadId });
     }
-    this.acceptNotification(method, params, reconcileBufferedLifecycle, receivedAt, sleepObservation);
+    this.acceptNotification(method, params, reconcileBufferedLifecycle, receivedAt, silenceReceipt);
   }
 
   /**
@@ -5137,8 +5115,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   }
 
   private acceptNotification(method: string, params: JsonObject, reconcileBufferedLifecycle = false, receivedAt?: string,
-    sleepObservation?: CodexSleepObservation): void {
+    silenceReceipt?: CodexSilenceReceipt): void {
     const accountingAt = reconcileBufferedLifecycle ? undefined : receivedAt ?? new Date().toISOString();
+    const source = reconcileBufferedLifecycle ? "buffered" : "live";
     /* #1629: the canonical transcript. These are the app-server's own
        notifications, so they survive a data-channel drop and are what the
        thread's committed timeline is built from. Answered before the pending
@@ -5266,24 +5245,25 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
-      // Resume history and output for another turn cannot renew this writer's
-      // deadline. Reasoning is activity without being a completed answer.
-      const text = stringField(params, "delta");
-      if (!reconcileBufferedLifecycle && turnId && turnId === this.activeTurnId && text?.trim()
-        && this.writerFenceAllowsActuation()) {
-        this.emit({ kind: "item", turnId, accountingAt, phase: "started",
-          item: { type: "reasoning", id: stringField(params, "itemId"), text } });
+      const item = reasoningDelta(method, params);
+      if (turnId && item && this.writerFenceAllowsActuation()
+        && (reconcileBufferedLifecycle || turnId === this.activeTurnId)) {
+        const event: UnsequencedEvent = { kind: "item", turnId, accountingAt, phase: "started", item,
+          ...(silenceReceipt ? { codexSilence: { ...silenceReceipt, output: true } } : {}) };
+        if (!reconcileBufferedLifecycle || !this.consumeBufferedNotification(event)) this.emit(event, source);
       }
       return;
     }
     if (method === "item/agentMessage/delta") {
+      const delta = stringField(params, "delta") ?? "";
       const event = {
         kind: "delta" as const,
         turnId: turnId ?? this.activeTurnId ?? "unknown",
-        text: stringField(params, "delta") ?? "",
+        text: delta,
+        ...(silenceReceipt && delta.trim() ? { codexSilence: { ...silenceReceipt, output: true as const } } : {}),
       };
       if (!reconcileBufferedLifecycle || !this.consumeBufferedNotification(event)) {
-        this.emit(event, reconcileBufferedLifecycle ? "buffered" : "live");
+        this.emit(event, source);
         this.observeVoiceDelta(event.turnId, event.text);
       }
       return;
@@ -5301,7 +5281,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           && event.turnId === eventTurnId
           && event.phase === phase
           && itemReplayKey(event.item) === replayKey
-          && (!sleepObservation || event.codexSleepObservation));
+          && (event.codexSilence || event.accountingAt
+            || native?.type !== "sleep" && record(event.item)?.status === native?.status));
         if (duplicate) return;
         const started = this.events.some((event) => event.kind === "turn-started" && event.turnId === eventTurnId);
         if (!started) {
@@ -5325,12 +5306,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         turnId: eventTurnId,
         item: this.boundImageBodies(item),
         phase,
-        ...(sleepObservation ? { codexSleepObservation: sleepObservation } : {}),
+        ...(silenceReceipt ? { codexSilence: meaningfulModelProgress(record(item) ?? {})
+          ? { ...silenceReceipt, output: true } : silenceReceipt } : {}),
         ...((native?.type === "userMessage" || (native?.type === "mcpToolCall" && native.server === "viewer")) && turnId && stringField(params, "threadId") === this.identity.threadId
           ? { codexItemIdentity: { threadId: this.identity.threadId, turnId } } : {}),
         ...(voiceResponse !== undefined ? { voiceResponse } : {}),
         ...(operationId && receivedAt ? { deliveryEcho: { operationId, at: receivedAt, attachedAt: new Date().toISOString() } } : {}),
-      }, reconcileBufferedLifecycle ? "buffered" : "live");
+      }, source);
       /* #862: the compaction item is the completion signal for a manual
          compact control. It is read after the emit so the durable event ledger
          carries the evidence before any receipt terminalizes on it. */

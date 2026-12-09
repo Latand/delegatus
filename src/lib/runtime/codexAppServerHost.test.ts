@@ -1,5 +1,5 @@
 import { wakeResponseEvidenceFromEvents } from "../monitor/seatWakeResponse";
-import { CODEX_SLEEP_GRACE_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON, turnSilenceProgress } from "./turnSilence";
+import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON, turnSilenceProgress } from "./turnSilence";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readNativeTiming } from "./attemptTiming";
 import { splitAttemptTime } from "@/lib/pipelines/accounting";
@@ -4394,7 +4394,7 @@ describe("CodexAppServerHost", () => {
     await host.release();
   });
 
-  test.each(["pending-tool", "completed-during-resume", "silent-history"])("adopted silence uses native tool state and original progress: %s", async mode => {
+  test.each(["pending-tool", "completed-during-resume", "buffered-stale-start", "silent-history"])("adopted silence uses native tool state and original progress: %s", async mode => {
     const threadId = `silence-adoption-${mode}`, turnId = "active-turn";
     const base = Date.parse("2026-11-01T00:00:00Z");
     let now = base, deadline: (() => Promise<void>) | undefined;
@@ -4403,13 +4403,16 @@ describe("CodexAppServerHost", () => {
       current: () => true, expire: () => {}, hold: () => {} }, { now: () => now, schedule: () => () => {} });
     prior.observe({ kind: "turn-started", turnId }); prior.stop();
     const pending = { type: "commandExecution", id: "owned-command", command: "fixture command", status: "inProgress" };
-    const item = mode === "silent-history" ? { type: "agentMessage", id: "old-output", text: "earlier answer fragment" } : pending;
+    const item = mode === "silent-history" ? { type: "agentMessage", id: "old-output", text: "earlier answer fragment" }
+      : mode === "buffered-stale-start" ? { ...pending, status: "completed" } : pending;
     const eventStore = new MemoryEventStore();
     eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
     eventStore.append(threadId, { kind: "item", turnId, phase: "completed", item, seq: 2 });
     const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [item] }],
       { type: "active", activeFlags: ["running"] }, mode === "completed-during-resume"
-        ? { method: "item/completed", params: { threadId, turnId, item: { ...pending, status: "completed" } } } : null);
+        ? { method: "item/completed", params: { threadId, turnId, completedAtMs: base + 600_000, item: { ...pending, status: "completed" } } }
+        : mode === "buffered-stale-start"
+          ? { method: "item/started", params: { threadId, turnId, startedAtMs: base + 540_000, item: pending } } : null);
     now += 10 * 60_000;
     const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, initialEventCursor: 2, spawnProcess: fakeSpawn(server),
       turnSilence: { now: () => now, schedule: callback => { deadline = callback; return () => { if (deadline === callback) deadline = undefined; }; } } });
@@ -4422,7 +4425,7 @@ describe("CodexAppServerHost", () => {
         await waitForCondition(() => eventStore.load(threadId).some(event => event.kind === "item"
           && (event.item as { status?: string }).status === "completed"), "native tool completion");
         now += TURN_SILENCE_MS;
-      } else if (mode === "completed-during-resume") {
+      } else if (mode === "completed-during-resume" || mode === "buffered-stale-start") {
         await deadline!(); now += TURN_SILENCE_MS;
       } else now = base + TURN_SILENCE_MS + 31_000;
       await deadline!();
@@ -4442,17 +4445,24 @@ describe("CodexAppServerHost", () => {
       current: () => true, expire: () => {}, hold: () => {} }, { now: () => now, schedule: () => () => {} });
     prior.observe({ kind: "turn-started", turnId }); prior.stop();
     const wireItem = { type: "sleep", id: "native-sleep", durationMs };
-    const item = { ...wireItem, startedAtMs: base, completedAtMs: null };
-    const eventStore = new MemoryEventStore();
+    const eventStore = new class extends MemoryEventStore {
+      append(id: string, event: RuntimeEvent): void {
+        super.append(id, event);
+        if (source === "buffered-start" && event.kind === "item" && event.phase === "started" && event.codexSilence) now += 300_000;
+      }
+    }();
     eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
     if (source === "ledger-start") eventStore.append(threadId, {
-      kind: "item", turnId, phase: "started", item, seq: 2, accountingAt: new Date(base).toISOString(),
+      kind: "item", turnId, phase: "started", item: wireItem, seq: 2, accountingAt: new Date(base).toISOString(),
     });
-    const items = source === "snapshot" || source === "buffered-completion" ? [item] : [];
+    const items = source === "snapshot" || source === "buffered-completion" ? [wireItem] : [];
     const buffered = source === "buffered-start" ? { method: "item/started", params: { threadId, turnId, startedAtMs: base, item: wireItem } }
       : source === "buffered-completion" ? { method: "item/completed", params: { threadId, turnId, completedAtMs, item: wireItem } }
       : null;
-    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items }],
+    const server = new FakeAppServer(threadId, threadId, false, [
+      { id: "completed-turn", status: "completed", items: [{ type: "sleep", id: "past-sleep", durationMs: CODEX_SLEEP_MAX_MS }] },
+      { id: turnId, status: "inProgress", items },
+    ],
       { type: "active", activeFlags: ["running"] }, buffered);
     now = completedAtMs;
     const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
@@ -4460,7 +4470,7 @@ describe("CodexAppServerHost", () => {
       turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } } });
     try {
       const deadline = source === "buffered-completion" ? completedAtMs + TURN_SILENCE_MS
-        : (source === "buffered-start" ? completedAtMs : base) + durationMs + CODEX_SLEEP_GRACE_MS;
+        : completedAtMs + durationMs + CODEX_SLEEP_GRACE_MS;
       now = deadline - 1;
       await check!();
       expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
@@ -4473,19 +4483,21 @@ describe("CodexAppServerHost", () => {
     } finally { await host.release(); }
   });
 
-  test.each(["started", "completed", "history"])("adoption handles a bare base-version sleep ledger item: %s", async source => {
-    const threadId = `legacy-sleep-adoption-${source}`, turnId = "active-turn";
+  test.each([
+    ["started", -3_600_000], ["started", 3_600_000], ["completed", 3_600_000], ["history", 0],
+  ] as const)("adoption handles a bare base-version sleep ledger item: %s after a %d ms clock step", async (source, step) => {
+    const threadId = `legacy-sleep-adoption-${source}-${step}`, turnId = "active-turn";
     const base = Date.parse("2026-11-01T00:00:00Z");
     const received = base + 60_000, completed = received + 60_000, durationMs = 1_800_000;
-    let now = base, check: (() => Promise<void>) | undefined;
+    let now = base, elapsed = 10_000, check: (() => Promise<void>) | undefined;
     const turnSilence = {
       now: () => now,
-      elapsedClock: { bootEpoch: "fixture-boot", now: () => 10_000 + now - base },
+      elapsedClock: { bootEpoch: "fixture-boot", now: () => elapsed },
       schedule: (callback: () => Promise<void>) => { check = callback; return () => { if (check === callback) check = undefined; }; },
     };
     const prior = new TurnSilence({ engine: "codex", artifactPath: () => null,
       state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
-      current: () => true, expire: () => {}, hold: () => {} }, turnSilence);
+      current: () => true, expire: () => {}, hold: () => {} }, { now: () => now, schedule: turnSilence.schedule });
     prior.observe({ kind: "turn-started", turnId }); prior.stop();
     const item = { type: "sleep", id: "legacy-sleep", durationMs };
     const eventStore = new FileRuntimeEventStore(path.join(metadataState, "legacy-sleep-ledger"));
@@ -4498,20 +4510,22 @@ describe("CodexAppServerHost", () => {
       kind: "item", turnId, phase: "completed", item, seq: 3,
       ...(source === "completed" ? { accountingAt: new Date(completed).toISOString() } : {}),
     });
-    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [item] }],
+    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: source === "history" ? [] : [item] }],
       { type: "active", activeFlags: ["running"] });
-    now = received + 300_000;
+    elapsed += received - base + 300_000;
+    now = received + 300_000 + step;
     const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
       pidAlive: () => false, signalProcess: () => {}, readProtocolVersion: () => "0.174.0", turnSilence });
     try {
-      const progress = source === "history" ? base : source === "started" ? received : completed;
-      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(progress);
-      const deadline = source === "started" ? received + durationMs + CODEX_SLEEP_GRACE_MS
-        : progress + TURN_SILENCE_MS + (source === "history" ? 30_000 : 0);
-      now = deadline - 1;
+      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(source === "history" ? base : now);
+      const deadline = source === "started" ? elapsed + durationMs + CODEX_SLEEP_GRACE_MS
+        : source === "completed" ? elapsed + TURN_SILENCE_MS : 10_000 + TURN_SILENCE_MS + 30_000;
+      now += deadline - 1 - elapsed;
+      elapsed = deadline - 1;
       await check!();
       expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
-      now = deadline;
+      now++;
+      elapsed++;
       await check!();
       expect(await host.health()).toMatchObject({ status: "dead" });
       expect(eventStore.load(threadId)).toContainEqual(expect.objectContaining({
@@ -4520,8 +4534,8 @@ describe("CodexAppServerHost", () => {
     } finally { await host.release(); }
   });
 
-  test("fresh buffered model output renews an already recorded turn and updates its stop receipt", async () => {
-    const threadId = "silence-adoption-buffered-model-output", turnId = "active-turn";
+  test.each(["agentMessage", "reasoning"])("fresh buffered %s output renews a recorded turn and updates its stop receipt", async kind => {
+    const threadId = `silence-adoption-buffered-model-output-${kind}`, turnId = "active-turn";
     const base = Date.parse("2026-11-01T00:00:00Z");
     let now = base, check: (() => Promise<void>) | undefined;
     const turnSilence = {
@@ -4537,24 +4551,87 @@ describe("CodexAppServerHost", () => {
     const item = { type: "agentMessage", id: "buffered-answer", text: "" };
     const eventStore = new MemoryEventStore();
     eventStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
-    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
-      { type: "active", activeFlags: ["running"] }, [
+    const frames = kind === "agentMessage" ? [
         { method: "item/started", params: { threadId, turnId, startedAtMs: base + 600_000, item } },
         { method: "item/agentMessage/delta", params: { threadId, turnId, itemId: item.id, delta: "Working" } },
-      ]);
+      ] : [{ method: "item/reasoning/textDelta", params: { threadId, turnId, itemId: "thought", contentIndex: 0, delta: "Working" } }];
+    const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
+      { type: "active", activeFlags: ["running"] }, frames);
     now = base + 600_000;
     const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
       shutdownGraceMs: 1, pidAlive: () => true, processIdentity: () => "fixture-buffered-output", signalProcess: (_pid, signal) => server.kill(signal),
       readProtocolVersion: () => "0.174.0", turnSilence });
     try {
       const owner = (await host.health()).exitProcess;
-      expect(eventStore.load(threadId).filter(event => event.kind === "delta")).toHaveLength(1);
+      expect(eventStore.load(threadId).filter(event => (event.kind === "delta" || event.kind === "item")
+        && event.codexSilence?.output)).toHaveLength(1);
       expect(turnSilenceProgress("codex", threadId, turnId)).toBe(now);
       const deadline = now + TURN_SILENCE_MS;
       now = deadline - 1;
       await check!();
       expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
       now = deadline;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "dead" });
+      await host.release();
+      expect(readHostExit(owner)?.stop).toMatchObject({ path: "codex-host-fault", reason: TURN_SILENCE_REASON, lastItemKind: kind });
+    } finally { await host.release(); }
+  });
+
+  test("a buffered delta survives append before checkpoint and renews the watchdog once", async () => {
+    const threadId = "silence-adoption-after-delta-append", turnId = "active-turn";
+    const base = Date.parse("2026-11-01T00:00:00Z");
+    const outputAt = 600_000;
+    let tick = 0, check: (() => Promise<void>) | undefined;
+    const turnSilence = {
+      now: () => base + tick, elapsedClock: { bootEpoch: "fixture-boot", now: () => tick + 10_000 },
+      schedule: (callback: () => Promise<void>) => { check = callback; return () => { if (check === callback) check = undefined; }; },
+    };
+    const prior = new TurnSilence({ engine: "codex", artifactPath: () => null,
+      state: () => ({ sessionKey: threadId, activeTurnRef: turnId, status: "active", pendingAttention: [] }) as unknown as HostState,
+      current: () => true, expire: () => {}, hold: () => {} }, turnSilence);
+    prior.observe({ kind: "turn-started", turnId });
+    prior.observe({ kind: "item", turnId, phase: "completed", item: { type: "sleep", id: "settled-sleep", durationMs: 60_000 } });
+    prior.stop();
+    const directory = path.join(metadataState, "native-output-ledger");
+    class InterruptedStore extends FileRuntimeEventStore {
+      append(id: string, event: RuntimeEvent): void {
+        super.append(id, event);
+        if (event.kind === "delta") throw new Error("fixture interruption after durable delta append");
+      }
+    }
+    const interrupted = new InterruptedStore(directory);
+    interrupted.append(threadId, { kind: "turn-started", turnId, seq: 1 });
+    const frame = { method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "answer", delta: "Working" } };
+    const adopt = (eventStore: RuntimeEventStore, observeStop = false) => {
+      const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
+        { type: "active", activeFlags: ["running"] }, frame);
+      return CodexAppServerHost.adopt(threadId, {
+        cwd: metadataState, eventStore, readProtocolVersion: () => "0.174.0", spawnProcess: fakeSpawn(server),
+        shutdownGraceMs: 1, pidAlive: () => observeStop, processIdentity: () => "fixture-buffered-delta-recovery",
+        signalProcess: (_pid, signal) => { if (observeStop) server.kill(signal); }, turnSilence,
+      });
+    };
+    tick = outputAt;
+    await expect(adopt(interrupted)).rejects.toThrow("fixture interruption after durable delta append");
+    expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base);
+    const store = new FileRuntimeEventStore(directory);
+    tick += 60_000;
+    const recovered = await adopt(store);
+    try {
+      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base + outputAt);
+      expect(store.load(threadId).filter(event => event.kind === "delta")).toHaveLength(1);
+    } finally { await recovered.release(); }
+    tick += 60_000;
+    const host = await adopt(store, true);
+    try {
+      const owner = (await host.health()).exitProcess;
+      expect(store.load(threadId).filter(event => event.kind === "delta")).toHaveLength(1);
+      expect(turnSilenceProgress("codex", threadId, turnId)).toBe(base + outputAt);
+      tick = outputAt + TURN_SILENCE_MS - 1;
+      await check!();
+      expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: turnId });
+      tick++;
       await check!();
       expect(await host.health()).toMatchObject({ status: "dead" });
       await host.release();
@@ -4589,8 +4666,7 @@ describe("CodexAppServerHost", () => {
     const interruptedStore = new InterruptedStore(directory);
     interruptedStore.append(threadId, { kind: "turn-started", turnId, seq: 1 });
     // A replayed terminal item lacks native observation provenance.
-    interruptedStore.append(threadId, { kind: "item", turnId, phase: "completed", seq: 2,
-      item: { ...item, completedAtMs: base } });
+    interruptedStore.append(threadId, { kind: "item", turnId, phase: "completed", seq: 2, item });
     wall += 60_000;
     elapsed += 60_000;
     const startedAtMs = wall;
@@ -4607,14 +4683,14 @@ describe("CodexAppServerHost", () => {
     const store = new FileRuntimeEventStore(directory);
     const appended = store.load(threadId).at(-1);
     expect(appended).toMatchObject({ kind: "item", phase: "started", item: { ...item, startedAtMs },
-      codexSleepObservation: { wallAt: startedAtMs, elapsedAt: 70_000, bootEpoch: "fixture-boot" } });
+      codexSilence: { wallAt: startedAtMs, elapsedAt: 70_000, bootEpoch: "fixture-boot" } });
     expect(appended).not.toHaveProperty("accountingAt");
 
     elapsed += 300_000;
     wall += 3_900_000;
     const host = await adopt(new FakeAppServer(threadId, threadId, false, snapshot, status), store);
     try {
-      const deadline = 70_000 + durationMs + CODEX_SLEEP_GRACE_MS;
+      const deadline = elapsed + durationMs + CODEX_SLEEP_GRACE_MS;
       const advanceTo = (target: number) => { wall += target - elapsed; elapsed = target; };
       advanceTo(deadline - 1);
       await check!();
@@ -4816,8 +4892,8 @@ describe("CodexAppServerHost", () => {
 
     expect(eventStore.load(threadId).slice(942)).toEqual([
       { kind: "turn-started", turnId, seq: 943 },
-      { kind: "item", turnId, item, phase: "started", seq: 944 },
-      { kind: "item", turnId, item, phase: "completed", seq: 945 },
+      { kind: "item", turnId, item, phase: "started", seq: 944, codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "item", turnId, item, phase: "completed", seq: 945, codexSilence: expect.objectContaining({ output: true }) },
       { kind: "turn-ended", turnId, status: "completed", seq: 946 },
       { kind: "session-status", status: "idle", seq: 947 },
     ]);
@@ -4838,8 +4914,8 @@ describe("CodexAppServerHost", () => {
       event.kind === "turn-started" || event.kind === "item" || event.kind === "turn-ended");
     expect(lifecycle).toEqual([
       { kind: "turn-started", turnId, seq: 943 },
-      { kind: "item", turnId, item, phase: "started", seq: 944 },
-      { kind: "item", turnId, item, phase: "completed", seq: 945 },
+      { kind: "item", turnId, item, phase: "started", seq: 944, codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "item", turnId, item, phase: "completed", seq: 945, codexSilence: expect.objectContaining({ output: true }) },
       { kind: "turn-ended", turnId, status: "completed", seq: 946 },
     ]);
     await replacement.release();
@@ -5197,7 +5273,7 @@ describe("CodexAppServerHost", () => {
 
     expect(eventStore.load(threadId).filter((event) => event.kind === "delta")).toEqual([
       { kind: "delta", turnId, text: "same fragment", seq: 2 },
-      { kind: "delta", turnId, text: "same fragment", seq: 3 },
+      { kind: "delta", turnId, text: "same fragment", seq: 3, codexSilence: expect.objectContaining({ output: true }) },
     ]);
     await host.release();
   });
@@ -5228,7 +5304,7 @@ describe("CodexAppServerHost", () => {
     expect(eventStore.load(threadId).filter((event) => event.kind === "delta")).toEqual([
       { kind: "delta", turnId, text: "first fragment", seq: 2 },
       { kind: "delta", turnId, text: "second fragment", seq: 3 },
-      { kind: "delta", turnId, text: "first fragment", seq: 4 },
+      { kind: "delta", turnId, text: "first fragment", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
     ]);
     await host.release();
   });
@@ -5257,7 +5333,7 @@ describe("CodexAppServerHost", () => {
 
     expect(eventStore.load(threadId).slice(2)).toEqual([
       { kind: "turn-started", turnId, seq: 3 },
-      { kind: "delta", turnId, text: "resumed fragment", seq: 4 },
+      { kind: "delta", turnId, text: "resumed fragment", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
       { kind: "session-status", status: "active", activeFlags: ["running"], seq: 5 },
     ]);
     await host.release();
@@ -5287,7 +5363,7 @@ describe("CodexAppServerHost", () => {
       { kind: "turn-started", turnId: completedTurnId, seq: 1 },
       { kind: "turn-ended", turnId: completedTurnId, status: "completed", seq: 2 },
       { kind: "turn-started", turnId: activeTurnId, seq: 3 },
-      { kind: "delta", turnId: activeTurnId, text: "next turn fragment", seq: 4 },
+      { kind: "delta", turnId: activeTurnId, text: "next turn fragment", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
       { kind: "session-status", status: "active", activeFlags: ["running"], seq: 5 },
     ]);
     expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: activeTurnId });
@@ -5360,9 +5436,9 @@ describe("CodexAppServerHost", () => {
     const events = eventStore.load(parentThreadId);
     expect(events.filter((event) => event.kind !== "session-status")).toEqual([
       { kind: "turn-started", turnId: parentTurnId, seq: 2, accountingAt: expect.any(String) },
-      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3 },
-      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4 },
-      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5 },
+      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3, codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5, codexSilence: expect.objectContaining({ output: true }) },
     ]);
     /* The parent's own record of the delegation is untouched, and the child's
        turn neither idles the parent's session nor steals its active turn. */
@@ -5428,7 +5504,7 @@ describe("CodexAppServerHost", () => {
        the overlap match and re-emitting the durable fragment as a duplicate. */
     expect(eventStore.load(threadId).filter((event) => event.kind === "delta")).toEqual([
       { kind: "delta", turnId, text: "durable fragment", seq: 2 },
-      { kind: "delta", turnId, text: "replayed fragment", seq: 3 },
+      { kind: "delta", turnId, text: "replayed fragment", seq: 3, codexSilence: expect.objectContaining({ output: true }) },
     ]);
     await host.release();
   });
@@ -7734,12 +7810,14 @@ test.each(["sleep", "completed", "streamed", "silent"])("live Codex %s expiry re
   } finally { await host.release(); }
 });
 
-test.each([-3_600_000, 3_600_000])("a %d ms wall-clock step before sleep receipt retains a bounded deadline", async step => {
-  const threadId = `sleep-clock-step-before-receipt-${step}`, turnId = "active-turn";
+test.each([
+  [-3_600_000, 0], [3_600_000, 0], [0, 300_000],
+] as const)("sleep cap uses first receipt with a %d ms clock step and %d ms delivery delay", async (step, delay) => {
+  const threadId = `sleep-clock-step-before-receipt-${step}-${delay}`, turnId = "active-turn";
   const server = new FakeAppServer(threadId, threadId, false, [{ id: turnId, status: "inProgress", items: [] }],
     { type: "active", activeFlags: ["running"] });
   const base = Date.parse("2026-11-01T00:00:00Z");
-  const durationMs = 1_800_000;
+  const durationMs = CODEX_SLEEP_MAX_MS * 10;
   let wall = base, elapsed = 10_000, check: (() => Promise<void>) | undefined;
   const eventStore = new MemoryEventStore();
   const host = await CodexAppServerHost.adopt(threadId, { cwd: metadataState, eventStore, spawnProcess: fakeSpawn(server),
@@ -7751,11 +7829,17 @@ test.each([-3_600_000, 3_600_000])("a %d ms wall-clock step before sleep receipt
   });
   try {
     const startedAtMs = wall;
-    wall += step;
-    server.notify("item/started", { threadId, turnId, startedAtMs, item: { type: "sleep", id: "fixture-sleep", durationMs } });
-    await waitForCondition(() => eventStore.load(threadId).some(event => event.kind === "item" && event.codexSleepObservation !== undefined),
-      "native sleep received after the clock step");
-    const remaining = durationMs + CODEX_SLEEP_GRACE_MS;
+    wall += step + delay;
+    elapsed += delay;
+    const frame = { threadId, turnId, startedAtMs, item: { type: "sleep", id: "fixture-sleep", durationMs } };
+    server.notify("item/started", frame);
+    const starts = () => eventStore.load(threadId).filter(event => event.kind === "item" && event.phase === "started" && event.codexSilence).length;
+    await waitForCondition(() => starts() === 1, "first native sleep receipt");
+    wall += 300_000;
+    elapsed += 300_000;
+    server.notify("item/started", frame);
+    await waitForCondition(() => starts() === 2, "duplicate native sleep receipt");
+    const remaining = CODEX_SLEEP_MAX_MS + CODEX_SLEEP_GRACE_MS - 300_000;
     wall += remaining - 1;
     elapsed += remaining - 1;
     await check!();
@@ -7806,7 +7890,7 @@ test.skipIf(process.platform === "win32")("Codex socket direct signal retains th
       turnSilence: { now: () => now, schedule: callback => { check = callback; return () => { if (check === callback) check = undefined; }; } },
     });
     server.notify("item/started", { threadId, turnId, startedAtMs: base, item: { type: "sleep", id: "fixture-sleep", durationMs: 1_800_000 } });
-    await waitForCondition(() => events.load(threadId).some(event => event.kind === "item" && event.codexSleepObservation !== undefined),
+    await waitForCondition(() => events.load(threadId).some(event => event.kind === "item" && event.codexSilence !== undefined),
       "socket native sleep start");
     now = base + 1_800_000 + CODEX_SLEEP_GRACE_MS;
     await check!();
