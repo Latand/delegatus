@@ -676,14 +676,15 @@ test("the Stopped divider and the header count the same cards: stopped work nobo
   expect(model(tasks, [quiet, lately]).columns.inbox.stopped).toBe(0);
 });
 
-test("a card worked two minutes ago stands above a needs-you card parked two days ago, in Assigned and in Done", () => {
+test("a card worked two minutes ago stands above a card whose lane parked two days ago, in Assigned and in Done", () => {
   const worked = file(511, { lastAgentWorkAt: (NOW - 120) * 1000, mtime: NOW - 120 });
   for (const status of ["assigned", "done"] as const) {
     const tasks = [task("parked", status, [], { updatedAt: iso(NOW - 10) }), task("worked", status, [worked.path], { updatedAt: iso(NOW - 5 * DAY) })];
     const board = model(tasks, [worked], { pipelines: [decisionLane("lane-parked", "parked", 2 * DAY)] });
     const cards = board.columns[status].cards;
     expect(cards.map((card) => card.task!.id)).toEqual(["worked", "parked"]);
-    expect(cards[1]!.motion.key).toBe("needs-you");
+    /* A parked lane is its seat's: the card does not wait on the operator. */
+    expect(cards[1]!.motion.key).not.toBe("needs-you");
   }
 });
 
@@ -1461,9 +1462,10 @@ test("a seat conversation no task holds draws no Not-on-a-task card either (#184
   expect(unread.unlinked.length).toBe(2);
 });
 
-/* #1938: a lane parked in needs_review makes its card ask for the operator,
-   and the card's progress sentence names the verdict and both heads. */
-test("a needs_review lane's card needs the operator and says the last review failed on an unreviewed head (#1938)", () => {
+/* #1938: a lane parked in needs_review says the verdict and both heads in the
+   card's progress sentence; its stop is its seat's, so the card asks nothing
+   of the operator («Needs you» holds forms only, operator 2026-12-04). */
+test("a needs_review lane's card says the last review failed on an unreviewed head and needs nobody (#1938)", () => {
   const en = ((key: string, params?: Record<string, string | number>) => translate("en", key as never, params)) as TFunction;
   const parked = linkedPipeline("p-review", [{ state: "passed" }], {
     state: "needs_review",
@@ -1478,14 +1480,16 @@ test("a needs_review lane's card needs the operator and says the last review fai
   const bands = buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled task" });
   const card = buildKanbanModel({ bands, tasks, pipelines: [parked], projection, files: [], flows: [], now: NOW })
     .columns.assigned.cards.find((candidate) => candidate.task?.id === "sorted")!;
-  expect(card.needsYou).toBe(true);
+  expect(card.needsYou).toBe(false);
+  expect(card.reasons).toEqual([]);
   const summary = card.pipelines[0]!;
   expect(pipelineProgress(en, summary, (stage) => stage.id))
     .toBe("needs review · last review fail on aaaaaaaa · current head bbbbbbbb unreviewed");
 });
 
 /* docs/design/needs-attention.md §4: a card names why it needs the operator,
-   and what someone cleared, from the same reason model the phone reads. */
+   and what someone cleared, from the same reason model the phone reads. A
+   lane's stop is not among them: it goes to its project's seat. */
 test("a card lists its reasons oldest first and keeps what was cleared, with who cleared it", () => {
   const asked = (path: string, askedAt: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, askedAt }) as never;
   const questioner = file(301, { pendingQuestion: asked("/fixture/conversation-301.jsonl", "2026-09-14T12:30:00.000Z") });
@@ -1506,7 +1510,6 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
 
   expect(card.needsYou).toBe(true);
   expect(card.reasons.map((need) => [need.subject, need.kind, need.key])).toEqual([
-    ["pipeline", "lane-decision", "pipeline:p-parked"],
     ["conversation", "question", "tool-/fixture/conversation-301.jsonl"],
   ]);
   expect(card.cleared.map((entry) => [entry.need.key, entry.by.kind])).toEqual([["tool-/fixture/conversation-302.jsonl", "manager"]]);
@@ -1518,7 +1521,7 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
   expect(result.columns.assigned.needsYou).toBe(1);
 });
 
-test("a lane cleared on the phone no longer marks the desktop card, and comes back once it moves", () => {
+test("a parked lane never marks its card, cleared or not, before or after it moves", () => {
   const parkedAt = "2026-09-14T11:30:00.000Z";
   const lane = (dismissedAt: string | null, completedAt = parkedAt) => linkedPipeline("p-hidden", [{ state: "failed", startedAt: "2026-09-14T11:00:00.000Z", completedAt }], {
     state: "needs_decision",
@@ -1528,16 +1531,16 @@ test("a lane cleared on the phone no longer marks the desktop card, and comes ba
     dismissedBy: dismissedAt ? { kind: "operator", surface: "phone" } : undefined,
   } as unknown as Partial<Pipeline>);
   const cardOf = (pipeline: Pipeline) => model([task("t-hidden", "assigned")], [], { pipelines: [pipeline] }).columns.assigned.cards.find((entry) => entry.task?.id === "t-hidden")!;
-
-  expect(cardOf(lane(null)).needsYou).toBe(true);
-  const hidden = cardOf(lane("2026-09-14T11:45:00.000Z"));
-  expect(hidden.needsYou).toBe(false);
-  expect(hidden.reasons).toEqual([]);
-  expect(hidden.cleared.map((entry) => [entry.need.kind, entry.by])).toEqual([["lane-decision", { kind: "operator", surface: "phone" }]]);
-  /* A round ended after the dismissal: a decision nobody cleared. */
-  const moved = cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"));
-  expect(moved.needsYou).toBe(true);
-  expect(moved.cleared).toEqual([]);
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
+  for (const card of [cardOf(lane(null)), cardOf(lane("2026-09-14T11:45:00.000Z")), cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"))]) {
+    expect(card.needsYou).toBe(false);
+    expect(card.motion.key).not.toBe("needs-you");
+    expect(card.reasons).toEqual([]);
+    expect(card.cleared).toEqual([]);
+  }
+  const board = model([task("t-hidden", "assigned")], [], { pipelines: [lane(null)] });
+  expect(board.columns.assigned.needsYou).toBe(0);
+  expect(board.totals.needsYou).toBe(0);
 });
 
 /* Task priority: the Inbox takes work of the last three days first, then high

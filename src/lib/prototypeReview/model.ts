@@ -93,7 +93,9 @@ export function prototypeReviewNotices(tasks: readonly BoardTask[], seatOrNow: r
     const failures: PrototypeReviewNotice[] = undelivered.map(round => ({ id: `prototype-delivery:${round.reviewId}`, project: task.project,
       taskId: task.id, reviewId: round.reviewId, title: firstLineTitle(task.text), roundTitle: round.title,
       undelivered: true, createdAt: round.at, target: { kind: "prototype-review", taskId: task.id, reviewId: round.reviewId } }));
-    if (!summary || !reviewId || !prototypeWaitsOnOperator(summary, task)) return failures;
+    /* A round another installation answers is a form there, never here: the
+       decisions read (`operatorDecisions`) leaves it out, so no count may hold it. */
+    if (!summary || !reviewId || summary.elsewhere || !prototypeWaitsOnOperator(summary, task)) return failures;
     /* The notice names the task the jump lands on; the waiting round's own title, which may be older than the latest, rides second. */
     const waiting = (task.prototypeReviews ?? task.prototypeReviewReplica?.rounds ?? []).find(round => round.id === reviewId);
     const roundTitle = waiting?.title ?? (reviewId === summary.latestReviewId ? summary.title : undefined);
