@@ -424,7 +424,7 @@ export class QuotaController {
     };
   }
 
-  async tick(engine: QuotaEngine): Promise<void> {
+  async tick(engine: QuotaEngine): Promise<"done" | "deferred"> {
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
     const revision = accountsCollectionRevision();
@@ -435,7 +435,7 @@ export class QuotaController {
       return { accounts: accountsBefore, revision,
         routing: this.registry.engineRouting(engine).revision, active: activeBefore };
     }, { holder: "quota snapshot" });
-    if (!snapshot) return; // The next tick reads the catalog that won.
+    if (!snapshot) return "deferred"; // The next tick reads the catalog that won.
     const now = this.now();
     const results = await Promise.all(snapshot.accounts.map(async ({ account }) => {
       const credentialIdentity = this.probe.credentialIdentity?.(engine, account);
@@ -467,7 +467,7 @@ export class QuotaController {
       // invalidates the read. Never let an old probe restore retired state.
       if (currentRevision !== accountsCollectionRevision() || snapshot.revision !== currentRevision
         || snapshot.routing !== this.registry.engineRouting(engine).revision
-        || snapshot.active !== active) return [];
+        || snapshot.active !== active) return null;
       const readings: { probe: QuotaObservation; durable: DurableQuotaObservation }[] = [];
       const record = (probe: QuotaObservation, durable = durableQuotaObservation({ ...probe, engine }, this.bootId)) => {
         readings.push({ probe, durable });
@@ -569,6 +569,7 @@ export class QuotaController {
       return readings;
     }));
     if (!accepted.acquired) throw new RegistryWriterBusyError("quota.commit");
+    if (accepted.value === null) return "deferred";
     const readings = accepted.value;
     if (engine === "codex") {
       recordLimitSamples("codex", readings.flatMap(({ probe, durable }) => probe.authenticated && probe.limits
@@ -599,5 +600,6 @@ export class QuotaController {
         if (observation.limits) adoptClaudeLimitsSnapshot(observation.accountId, observation.limits, observation.observedAt, now);
       }
     }
+    return "done";
   }
 }

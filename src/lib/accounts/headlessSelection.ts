@@ -2,7 +2,7 @@ import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, c
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
-import { liveFreshObservation } from "./accountProjection";
+import { currentObservation, liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
 export const SEAT_QUOTA_ROTATION_PERCENT = 95;
@@ -38,6 +38,21 @@ export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined
     return !validWindow(window) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
   })) return null;
   return Math.max(...windows.map(window => window.usedPercent));
+}
+
+/** Thresholding the incumbent is an OR across independently timestamped live
+ * windows. A partial refresh may leave its companion window stale; that stale
+ * value cannot veto a fresh crossing. Target ranking keeps using the stricter
+ * all-windows freshness check above. */
+export function seatQuotaTriggerUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
+  if (!sample || sample.authenticated !== true || !currentObservation(sample, now)) return null;
+  const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
+  const fresh = windows.filter(window => {
+    const age = now - quotaWindowTime(window, Date.parse(sample.observedAt));
+    return validWindow(window) && (window.source ?? sample.provenance.source) === "live"
+      && age >= 0 && age <= FRESH_QUOTA_MS;
+  });
+  return fresh.length ? Math.max(...fresh.map(window => window.usedPercent)) : null;
 }
 
 function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<Capacity, { kind: "exhausted" }> {

@@ -9,8 +9,8 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { orchestratorSeatFor, orchestratorSeatForOrUnknown, orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seats";
 import { agentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { accountProjectBindings, allowedAccountIdsForProject, type BindingEngine } from "@/lib/accounts/projectBindings";
-import { accountQuotaVerdict, seatQuotaUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
+import { accountProjectBindings, type BindingEngine } from "@/lib/accounts/projectBindings";
+import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -72,6 +72,7 @@ export interface SeatQuotaRecoveryPorts {
   delivery?(row: SeatQuotaObligation): "absent" | "pending" | "delivered" | "failed" | "unknown"
     | Promise<"absent" | "pending" | "delivered" | "failed" | "unknown">;
   rotate?: typeof executeOrchestratorRotation;
+  reconcilePendingRotation?(project: string): Promise<void>;
   reportRotationWait?(detail: string): void;
 }
 
@@ -310,8 +311,9 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
   if (!sameSeat(ports.seat(project), seat)) return;
   const model = observation.model ?? slots.active?.model;
   const prefix = row ? quotaRotationPrefix(row) : `quota-reserve-${digest([project, seat])}-`;
-  const finished = (seat: ReturnType<typeof orchestratorSeatFor>) =>
-    seat.history.some(entry => entry.seat.intent.clientRequestId.startsWith(prefix));
+  const finished = (authority: ReturnType<typeof orchestratorSeatFor>) =>
+    authority.history.some(entry => entry.seat.intent.clientRequestId.startsWith(prefix)
+      && (entry.reason === "superseded_epoch" || entry.seat.conversationId !== null));
   if (finished(slots)) {
     report?.("The replacement launch failed. The seat is waiting for capacity to return.");
     return;
@@ -401,8 +403,31 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   let row = readSeatQuotaObligation(project);
   const seat = ports.seat(project);
   if (row && open(row) && !sameSeat(seat, row.seat)) {
-    await change(project, current => current?.id === row!.id ? { ...current, state: "cancelled", reason: "seat revoked or rotated" } : current);
-    return false;
+    if (seat && seat.conversationId === row.seat.conversationId && seat.designatedAt === row.seat.designatedAt
+      && seat.seatEpoch > row.seat.seatEpoch) {
+      row = await change(project, current => {
+        if (current?.id !== row!.id || !open(current)) return current;
+        const transferred = { ...current, seat };
+        // An owed identity has not been submitted to the delivery journal, so
+        // its seat fence can advance with the rollback. Submitted identities
+        // remain immutable and are reconciled by their original receipt.
+        if (transferred.state === "owed") transferred.id = obligationId(transferred);
+        return transferred;
+      });
+      if (!row || !open(row)) return false;
+    } else if (seat && seat.conversationId !== row.seat.conversationId
+      && orchestratorSeatFor(project).active?.predecessorConversationId === row.seat.conversationId) {
+      // A different conversation is the accepted successor boundary; its
+      // handoff owns the original request. Keep custody open across rollback
+      // of the provisional designation above, where no successor exists.
+      await change(project, current => current?.id === row!.id && open(current)
+        ? { ...current, state: "cancelled", reason: "successor seat accepted handoff" } : current);
+      return false;
+    } else {
+      // A seat change alone does not prove that the successor received the
+      // original continuation. Preserve custody until delivery is reconciled.
+      return true;
+    }
   }
   if (!seat || ports.held(project)) return !!row && open(row);
   let observation: SeatQuotaObservation | null;
@@ -430,6 +455,23 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   if (!sameSeat(ports.seat(project), seat)) return true;
   if (!observation) return !!row && open(row);
   const cutAt = cut(observation);
+  if (ports.reconcilePendingRotation) {
+    const pending = orchestratorSeatFor(project).pending?.intent.clientRequestId;
+    if (pending) {
+      await ports.reconcilePendingRotation(project);
+      if (!sameSeat(ports.seat(project), seat)) return true;
+    }
+  }
+  const thresholdUsed = observation.usedPercent ?? 0;
+  if (cutAt && !observation.request) {
+    // A native-client request can have no retained Viewer delivery identity.
+    // Select on account capacity independently, without synthesizing a replay.
+    if (thresholdUsed >= SEAT_QUOTA_ROTATION_PERCENT && ports.rotate) {
+      await rotateQuotaSeat(canonicalProject(project), seat, observation, ports);
+      return true;
+    }
+    return !!row && open(row);
+  }
   if (observation.request && seatRequestControlled(project, seat, observation.request.createdAt)) {
     if (row && open(row)) await change(project, current => current?.id === row!.id
       ? { ...current, state: "cancelled", reason: "explicit operator control" } : current);
@@ -444,7 +486,7 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     }
   }
   if (!cutAt || cutAt < Date.parse(seat.designatedAt)) {
-    if (!ports.rotate || (observation.usedPercent ?? 0) < SEAT_QUOTA_ROTATION_PERCENT) return false;
+    if (!ports.rotate || thresholdUsed < SEAT_QUOTA_ROTATION_PERCENT) return false;
     await rotateQuotaSeat(canonicalProject(project), seat, observation, ports);
     return true;
   }
@@ -512,8 +554,9 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
  * route-only graph into that controller's production build. */
 export function recoverSeatQuotaFromTick(project: string, rotate: typeof executeOrchestratorRotation,
   reportRotationWait?: SeatQuotaRecoveryPorts["reportRotationWait"],
-  ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts()): Promise<boolean> {
-  return recoverSeatQuota(project, { ...ports, rotate, reportRotationWait });
+  ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts(),
+  reconcilePendingRotation?: SeatQuotaRecoveryPorts["reconcilePendingRotation"]): Promise<boolean> {
+  return recoverSeatQuota(project, { ...ports, rotate, reportRotationWait, reconcilePendingRotation });
 }
 
 /** Without `rotate`, an exhausted seat waits for its provider reset. */
@@ -538,8 +581,8 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
       if (changingAccount(conversation)) return null;
       const { engine } = conversation;
       const model = generation.launchProfile.model;
-      const allowed = allowedAccountIdsForProject(project, engine);
-      if (allowed && !allowed.includes(generation.accountId)) throw new StructuredSendRefusedError("seat account binding revoked");
+      // Named operator launches may remain the incumbent after an automatic
+      // account-pool edit. The replacement selector still enforces bindings.
       const snapshot = registry.conversationDeliverySnapshot({ conversationId: seat.conversationId });
       if (registry.conversationMemberships(conversation.id).some(row => row.kind === "pipeline")) return null;
       const readEvidence = async (startedAt: string) => {
@@ -584,7 +627,7 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
       const fresh = liveFreshObservation(sample, now);
       const quotaStamp = JSON.stringify(sample);
       return { engine, model, accountId: generation.accountId, path: generation.path, evidence,
-        usedPercent: seatQuotaUsedPercent(sample, now, model),
+        usedPercent: seatQuotaTriggerUsedPercent(sample, now, model),
         request: request?.clientMessageId ? { operationId: request.command.operationId, clientMessageId: request.clientMessageId, createdAt: request.createdAt } : null,
         capacity: fresh && quota.capacity === "available" ? "available" : liveSample && quota.capacity === "exhausted" ? "exhausted" : "unknown",
         observedAt: quota.observedAt ? Date.parse(quota.observedAt) : null, resetsAt: quota.resetsAt,
@@ -611,11 +654,10 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
         stillCurrent: () => {
           const current = registry.conversation(seat.conversationId as ViewerConversationId);
           const latest = current?.generations.at(-1);
-          const bound = allowedAccountIdsForProject(project, engine);
           return !!current && current.engine === engine && latest?.id === generation.id && latest.accountId === generation.accountId
             && latest.path === generation.path && latest.createdAt === generation.createdAt && latest.launchProfile.model === model
             && (!latest.quotaCustody || !latest.quotaCustody.endedAt && latest.quotaCustody.accountId === generation.accountId)
-            && !changingAccount(current) && (!bound || bound.includes(generation.accountId!))
+            && !changingAccount(current)
             && !registry.conversationMemberships(current.id).some(row => row.kind === "pipeline")
             && JSON.stringify(registry.quotaObservations(engine).find(row => row.accountId === generation.accountId)) === quotaStamp
             && (!fresh || liveFreshObservation(sample, Date.now()));

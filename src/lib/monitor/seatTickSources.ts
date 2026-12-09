@@ -564,7 +564,9 @@ export interface SeatTickSources {
   /** `rotate` is the seat command's rotation, supplied by the tick controller
       so the quota module never imports the seat command graph itself. */
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
-    reportRotationWait: (detail: string) => void) => Promise<boolean>;
+    reportRotationWait: (detail: string) => void,
+    ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;

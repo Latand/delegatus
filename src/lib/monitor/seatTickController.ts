@@ -1510,6 +1510,8 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
  * controller imports, must not reference it at all. */
 const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
   (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
+const reconcileQuotaPendingRotation = async (project: string) =>
+  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
 const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
 
@@ -2576,7 +2578,8 @@ async function check(
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
   const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation, detail => { quotaDiagnostic = detail; }); }
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
+    detail => { quotaDiagnostic = detail; }, undefined, reconcileQuotaPendingRotation); }
   catch { quotaHeld = true; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
@@ -2746,10 +2749,10 @@ async function check(
     appendRecord(record); return record;
   }
   if (sources.recoverQuota && !legatus) {
-    const previous = dependencies.readRecords?.(canonical, 1) ?? readSeatTickAlarmRecords(1, undefined, canonical);
-    if (previous.at(-1)?.detail?.startsWith(SEAT_QUOTA_WAIT)) {
-      ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: "resolved", detail: "" }, new Date(sources.now()).toISOString());
-    }
+    // Close from the durable standing card condition on every clear tick. The
+    // journal may have advanced through an error, and a refused close must be
+    // retried even when that error is now the latest row.
+    ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: "resolved", detail: "" }, new Date(sources.now()).toISOString());
   }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;

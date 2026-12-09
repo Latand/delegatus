@@ -1,5 +1,6 @@
 import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import { Database } from "bun:sqlite";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { runtimeScope } from "@/lib/runtime/contracts";
@@ -173,7 +174,7 @@ test("a fresh eligible sample can end an unknown-reset hold; its earlier sample 
   await f.recover(); expect(f.h.sent).toHaveLength(1);
 });
 
-test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s cancels an owed ask across later checks", async condition => {
+test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s does not duplicate an owed ask across later checks", async condition => {
   const f = harness(); await f.recover();
   if (condition === "rotation") f.h.seat = { ...f.h.seat!, seatEpoch: 8, conversationId: "conversation_successor" };
   if (condition === "revoke") f.h.seat = null;
@@ -184,7 +185,53 @@ test.each(["rotation", "revoke", "reply", "prompt", "account", "control"])("%s c
   f.h.now = RESET; f.h.observation.capacity = "unknown";
   await f.recover(); await f.recover();
   expect(f.h.sent).toEqual([]);
-  expect(f.read()?.state).toBe("cancelled");
+  expect(f.read()?.state).toBe(condition === "rotation" || condition === "revoke" ? "owed" : "cancelled");
+  if (condition === "rotation" || condition === "revoke") expect(await f.recover()).toBe(true);
+});
+
+test("a same-conversation rollback transfers the retained obligation to its restored epoch", async () => {
+  const f = harness();
+  expect(await f.recover()).toBe(true);
+  f.h.seat = { ...f.h.seat!, seatEpoch: f.h.seat!.seatEpoch + 1 };
+  expect(await f.recover()).toBe(true);
+  expect(f.read()).toMatchObject({ state: "owed", seat: { conversationId: "conversation_seat", seatEpoch: 8 } });
+  expect(f.h.sent).toEqual([]);
+});
+
+test("an unattributed quota cut evaluates rotation without creating a continuation", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 100;
+  let rotations = 0;
+  let report = "";
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { report = detail; };
+  expect(await f.recover()).toBe(true);
+  expect(rotations).toBe(0);
+  expect(report).toContain("No allowed account");
+  expect(f.read()).toBeNull();
+  expect(f.h.sent).toEqual([]);
+});
+
+test("an owned pending quota intent is reconciled by its original key before reselection", async () => {
+  const f = harness();
+  f.h.observation.request = null;
+  f.h.observation.usedPercent = 95;
+  const prefix = `quota-reserve-${crypto.createHash("sha256").update(JSON.stringify(["fixture", f.h.seat])).digest("hex")}-`;
+  expect(beginOrchestratorSeatIntent({ project: "fixture", mandate: "quota rotation", clientRequestId: `${prefix}pending`,
+    mode: "spawn", engine: "claude", now: new Date(CUT).toISOString() }).kind).toBe("begun");
+  expect(orchestratorSeatFor("fixture").pending?.intent.clientRequestId).toBe(`${prefix}pending`);
+  let reconciled = 0;
+  let launches = 0;
+  f.ports.reconcilePendingRotation = async project => {
+    expect(project).toBe("fixture");
+    expect(orchestratorSeatFor(project).pending?.intent.clientRequestId).toBe(`${prefix}pending`);
+    reconciled++;
+  };
+  f.ports.rotate = (async () => { launches++; return { status: 202, body: { ok: true } }; }) as never;
+  expect(await f.recover()).toBe(true);
+  expect(reconciled).toBe(1);
+  expect(launches).toBe(0);
 });
 
 test.each(["observe", "control", "host-write"])("rotation at %s cannot send to the predecessor", async boundary => {

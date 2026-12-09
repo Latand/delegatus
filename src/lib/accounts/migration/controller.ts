@@ -40,14 +40,39 @@ import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { withoutOperationLease } from "@/lib/operationLease";
+import { statePath } from "@/lib/configDir";
 
 const INITIAL_INVENTORY_DELAY_MS = 1_000;
 const INVENTORY_WORKER_RESTART_MS = 1_000;
+const QUOTA_TICK_DEADLINE_MS = 20_000;
+const QUOTA_ENGINES = ["claude", "codex", "copilot", "antigravity"] as const;
+
+export type QuotaAttemptResult = { at: string; outcome: "done" | "deferred" | "failed" | "time-cap"; durationMs: number; reason?: string };
+type QuotaAttemptLedger = Partial<Record<typeof QUOTA_ENGINES[number], QuotaAttemptResult[]>>;
+const QUOTA_ATTEMPT_HISTORY_LIMIT = 32;
+
+/** Keep a bounded outcome history per engine so stalls and deferrals remain
+ * visible across polls without growing the state file indefinitely. */
+export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result: QuotaAttemptResult): void {
+  const file = statePath("maintenance", "account-quota.json");
+  let ledger: QuotaAttemptLedger = {};
+  try { ledger = JSON.parse(fs.readFileSync(file, "utf8")) as QuotaAttemptLedger; } catch { /* first record */ }
+  const history = Array.isArray(ledger[engine]) ? ledger[engine]! : [];
+  ledger[engine] = [...history, result].slice(-QUOTA_ATTEMPT_HISTORY_LIMIT);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(ledger), { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    console.error("[account migration controller] quota attempt record not written", error instanceof Error ? error.message : String(error));
+  }
+}
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = Pick<QuotaController, "tick">;
-type QuotaOutcome = PromiseSettledResult<void>;
+type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity"): Promise<void | "done" | "deferred"> };
+type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
   settled: boolean;
@@ -60,7 +85,7 @@ const quotaOwners = quotaHost.__llvMigrationQuotaOwners ??= new WeakMap();
 
 /** One retained owner per registry/port. Cycle observers detach at their
  * deadline; a stalled probe retains no expired cycle continuations. */
-function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort): QuotaTickOwner {
+function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS): QuotaTickOwner {
   let owners = quotaOwners.get(registry);
   if (!owners) quotaOwners.set(registry, owners = new WeakMap());
   const running = owners.get(quota);
@@ -68,13 +93,30 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort): QuotaTickOwn
   const owner: QuotaTickOwner = { outcomes: [null, null, null, null], settled: false, listeners: new Set() };
   owners.set(quota, owner);
   void withoutOperationLease(() => Promise.allSettled(
-    (["claude", "codex", "copilot", "antigravity"] as const).map((engine, index) =>
-      Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)))
-        .then(value => { owner.outcomes[index] = { status: "fulfilled", value }; return value; }, error => {
+    QUOTA_ENGINES.map((engine, index) => {
+      const started = Date.now();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)));
+      return Promise.race([work, new Promise<"time-cap">(resolve => {
+        timer = setTimeout(() => resolve("time-cap"), deadlineMs);
+        timer.unref?.();
+      })]).then(value => {
+        if (value === "time-cap") {
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "time-cap", durationMs: Date.now() - started, reason: "quota-tick-deadline" });
+          owner.outcomes[index] = { status: "fulfilled", value: undefined };
+        } else {
+          const outcome = value === "deferred" ? "deferred" : "done";
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome, durationMs: Date.now() - started });
+          owner.outcomes[index] = { status: "fulfilled", value: undefined };
+        }
+      }, error => {
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "failed", durationMs: Date.now() - started,
+            reason: "quota-tick-failed" });
           owner.outcomes[index] = { status: "rejected", reason: error };
           console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
           throw error;
-        })),
+        }).finally(() => clearTimeout(timer));
+    }),
   )).then(outcomes => {
     owner.outcomes = outcomes;
     owner.settled = true;
@@ -432,6 +474,8 @@ const globalController = globalThis as unknown as {
   __llvAccountQuotaStopPolling?: () => void;
   __llvAccountMigrationInventoryWorker?: ChildProcess;
   __llvAccountMigrationInventoryWorkerRestart?: ReturnType<typeof setTimeout>;
+  __llvAccountQuotaWorker?: ChildProcess;
+  __llvAccountQuotaWorkerRestart?: ReturnType<typeof setTimeout>;
 };
 
 /** Space inventory from completion so a slow pass always yields a full idle
@@ -466,8 +510,8 @@ export function pollAccountMigrationInventory(
  * restarting or waiting for the transcript catalog. Request-driven passes
  * coalesce with this poll on the same quota owner. */
 export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
-  schedule?: Parameters<typeof pollAccountMigrationInventory>[1]): () => void {
-  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota); } }, schedule);
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS): () => void {
+  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota, deadlineMs); } }, schedule);
 }
 
 /** A poll still running after this long ends the sidecar. */
@@ -562,9 +606,49 @@ function startInventoryControllerWorker(): void {
   });
 }
 
+/** Quota probes read credentials and may scan transcripts synchronously. Keep
+ * their timer and probe work in an independent process so slow Keychain or
+ * transcript access cannot stall Viewer requests or the inventory sidecar. */
+function startAccountQuotaWorker(): void {
+  if (globalController.__llvAccountQuotaWorker) return;
+  const launch = inventoryWorkerLaunch();
+  const command = backgroundCommand(launch.executable, [launch.workerPath],
+    { memoryMaxBytes: MIGRATION_RSS_CAP_BYTES + MAINTENANCE_SCOPE_ALLOWANCE_BYTES });
+  const child = spawnViewerResidentWorker(command.command, command.args, {
+    cwd: process.cwd(),
+    env: { ...withoutUnsupportedApiCredentials(process.env), LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER: "1" },
+  });
+  lowerSpawnedPriority(child);
+  trackBackgroundWorker("account-migrations", child);
+  globalController.__llvAccountQuotaWorker = child;
+  let overMemory = false;
+  const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, MIGRATION_RSS_CAP_BYTES, rss => {
+    overMemory = true;
+    console.error("[account migration controller] quota worker exceeded its memory cap", { rssMiB: Math.round(rss / 1024 ** 2) });
+    child.kill("SIGKILL");
+  }, { sample: async pid => (await processTreeUsage(pid))?.rssBytes ?? null });
+  child.once("error", error => console.error("[account migration controller] quota worker failed to start", error));
+  child.once("exit", (code, signal) => {
+    memory?.stop();
+    if (globalController.__llvAccountQuotaWorker === child) globalController.__llvAccountQuotaWorker = undefined;
+    if (globalController.__llvAccountQuotaWorkerRestart) return;
+    console.error("[account migration controller] quota worker exited", { code, signal, overMemory });
+    const timer = setTimeout(() => {
+      globalController.__llvAccountQuotaWorkerRestart = undefined;
+      startAccountQuotaWorker();
+    }, INVENTORY_WORKER_RESTART_MS);
+    timer.unref?.();
+    globalController.__llvAccountQuotaWorkerRestart = timer;
+  });
+}
+
 export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
+  if (process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER === "1") {
+    globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, new QuotaController(registry));
+    return;
+  }
   // The sidecar is another process: it needs the same prepared read owner as
   // the Viewer, or keyed probes invalidate its writer connection's read view.
   await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
@@ -573,13 +657,12 @@ export async function startAccountMigrationController(): Promise<void> {
     return;
   }
   const fastController = globalController.__llvAccountMigrationFastController ??= (() => {
-    const quota = new QuotaController(registry);
-    globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, quota);
-    return new AccountMigrationController(registry, quota, () => reconcileAccountMigrationCycle(registry, quota));
+    return new AccountMigrationController(registry, null, () => reconcileAccountMigrationCycle(registry, null));
   })();
   registerAccountMigrationTick(() => fastController.tick());
   void fastController.tick().catch((error) => {
     console.error("[account migration controller] initial durable reconciliation failed", error);
   });
   startInventoryControllerWorker();
+  startAccountQuotaWorker();
 }
