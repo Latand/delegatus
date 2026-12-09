@@ -18744,6 +18744,9 @@ async function applyPipelinePatch(
       const index = pipeline.stages.findIndex((stage) => stage.id === req.stageId);
       if (index < 0) return { error: "stage not found", status: 404 };
       const removed = pipeline.stages[index]!;
+      if (readWorkQueue(store => store?.hasLivePipelineEntry(pipeline.id, unixMs(ports.now()), removed.id))) {
+        return { error: "Withdraw the stage's live WORK entry before removing it.", status: 409 };
+      }
       const inputs = draftStageInputs(pipeline.stages);
       inputs.splice(index, 1);
       /* Heal only the edges that pointed AT the removed stage, preserving every

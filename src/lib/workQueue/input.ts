@@ -6,9 +6,14 @@ export const nativeCallerProof = z.string().regex(/^[A-Za-z0-9_-]{43}$/).optiona
   .describe("Injected by the synchronous Delegatus Claude hook. Omit in ordinary arguments; never invent or copy a proof.");
 const entryId = z.string().regex(/^wq_[0-9a-f]{12}$/);
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
-const project = z.string().trim().min(1).max(512);
-const reason = z.string().trim().min(1).max(200);
-const summary = z.string().trim().max(500);
+// JSON Schema measures strings in Unicode code points.
+const text = (max: number, min = 0) => z.string()
+  .refine(value => { const length = Array.from(value).length; return length >= min && length <= max; })
+  .meta({ minLength: min, maxLength: max });
+const nonBlank = (max: number) => text(max, 1).regex(/\S/).transform(value => value.trim());
+const project = nonBlank(512);
+const reason = nonBlank(200);
+const summary = text(500).transform(value => value.trim());
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const minutes = z.number().min(1 / 60_000).max(240);
 const cpuSet = z.string().max(128).regex(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/).refine(value =>
@@ -18,28 +23,30 @@ const cpuSet = z.string().max(128).regex(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/).ref
   }));
 const workers = z.number().int().min(1).max(256);
 const priority = z.enum(WORK_PRIORITIES);
-const clientRequestId = z.string().trim().min(1).max(200);
+const clientRequestId = nonBlank(200);
 const revision = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const mutation = { clientRequestId };
 const transition = { ...mutation, entryId, expectedRevision: revision.min(1) };
 const resources = { estimateMinutes: minutes, limitMinutes: minutes, cpuSet: cpuSet.nullable(), workers: workers.nullable() };
 const manifest = {
-  path: z.string().trim().min(1).max(4096),
+  path: nonBlank(4096),
   sha256, summary,
   tree: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/).optional(),
 };
-type ThermalValue = z.infer<ReturnType<typeof z.json>>;
-const thermalKey = z.string().max(WORK_QUEUE_WIRE_BYTES);
-const thermalValue: z.ZodType<ThermalValue> = z.lazy(() => z.union([
-  z.null(), z.boolean(), z.number(), z.string().max(WORK_QUEUE_WIRE_BYTES),
-  z.array(thermalValue), z.record(thermalKey, thermalValue),
-]));
-const thermalFields = z.record(thermalKey, thermalValue);
+// Bound each part in standard JSON Schema. Even with six JSON bytes per
+// character, both thermal records plus a full receipt fit the wire limit.
+const thermalKey = text(24);
+const thermalScalar = (max: number) => z.union([z.null(), z.boolean(), z.number(), text(max)]);
+const thermalDetail = z.record(thermalKey, thermalScalar(32))
+  .refine(value => Object.keys(value).length <= 3).meta({ maxProperties: 3 });
+const thermalFields = z.record(thermalKey, z.union([
+  thermalScalar(192), z.array(thermalScalar(20)).max(8), thermalDetail,
+])).refine(value => Object.keys(value).length <= 8).meta({ maxProperties: 8 });
 const receipt = {
   exit: z.number().int().min(0).max(255).nullable().optional(),
   signal: z.string().regex(/^SIG[A-Z0-9]+$/).max(20).nullable().optional(),
   summary,
-  runIds: z.array(z.string().min(1).max(128)).max(50).optional(),
+  runIds: z.array(text(128, 1)).max(50).optional(),
   thermal: z.object({ policy: thermalFields, reading: thermalFields }).strict().nullable().optional(),
 };
 
@@ -89,11 +96,8 @@ function actionTool<Shape extends z.ZodRawShape>(
   tool: string, shape: Shape, input: typeof workQueueRequestInput | typeof workQueueDecideInput,
 ) {
   const oneOf = input.options.map(option => {
-    const { thermal, ...fields } = option.shape as z.ZodRawShape;
-    // The root property describes the recursive thermal value. Include its
-    // name only on actions that accept it to keep each branch closed.
     const { $schema: _schema, ...branch } = z.toJSONSchema(z.strictObject({
-      ...fields, ...(thermal && { thermal: z.unknown().optional() }), nativeCallerProof,
+      ...option.shape, nativeCallerProof,
     }), { target: "draft-7", io: "input" });
     return branch;
   });

@@ -231,28 +231,39 @@ async function readManifest(caller: Caller, input: ManifestInput) {
 
 function retainManifest(components: string[], filename: string, sha256: string, data: Buffer) {
   const root = statePath("evidence");
-  fs.mkdirSync(root, { mode: 0o700, recursive: true });
-  const directory = createOwnedDirectory(root, components);
-  const file = path.join(directory, filename);
-  if (fs.lstatSync(file, { throwIfNoEntry: false })) {
-    const existing = ownedFile(directory, filename);
-    if (fs.statSync(existing).size > MANIFEST_BYTES || hash(fs.readFileSync(existing)) !== sha256)
-      throw new Error("The retained manifest does not match.");
-    return undefined;
-  }
-  const temporary = path.join(directory, ".manifest-" + randomUUID() + ".tmp");
-  const fd = fs.openSync(temporary, "wx", 0o600);
+  const created: [string, string][] = [];
+  const removeEmptyDirectories = () => {
+    for (const [directory, identity] of created.slice().reverse()) {
+      try { if (physical(directory) === identity) fs.rmdirSync(directory); }
+      catch { /* A peer may already be using this directory. */ }
+    }
+  };
   try {
+    const first = fs.mkdirSync(root, { mode: 0o700, recursive: true });
+    if (first === root) created.push([root, physical(root)]);
+    const directory = createOwnedDirectory(root, components, (dir, identity) => created.push([dir, identity]));
+    const file = path.join(directory, filename);
+    if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+      const existing = ownedFile(directory, filename);
+      if (fs.statSync(existing).size > MANIFEST_BYTES || hash(fs.readFileSync(existing)) !== sha256)
+        throw new Error("The retained manifest does not match.");
+      return undefined;
+    }
+    const temporary = path.join(directory, ".manifest-" + randomUUID() + ".tmp");
+    const fd = fs.openSync(temporary, "wx", 0o600);
     try {
-      fs.writeFileSync(fd, data);
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
+      try {
+        fs.writeFileSync(fd, data);
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(temporary, file);
+    } finally { fs.rmSync(temporary, { force: true }); }
+    const stamp = evidenceStamp(directory, filename);
+    return () => { removeOwnedFile(file, stamp); removeEmptyDirectories(); };
+  } catch (error) {
+    removeEmptyDirectories();
+    throw error;
   }
-  const stamp = evidenceStamp(directory, filename);
-  return () => removeOwnedFile(file, stamp);
 }
 
 function settingsApproval(caller: Caller, input: Extract<DecideAction, { action: "settings" }>, changes: object) {
@@ -303,8 +314,7 @@ function readProjection(request: NextRequest, caller: Caller, input: WorkQueueRe
     const current = resolveCaller(request);
     if (current.actor.role !== actor.role || current.actor.project !== actor.project
       || current.launch?.launchId !== launch?.launchId) refuse("The caller changed while reading the queue.");
-    const entries = [...read.active, ...read.queued.map(row => row.entry), ...read.settled];
-    return projectQueue(read, current, install, now, scope, store?.priorityActors(entries.map(entry => entry.id)) ?? new Map());
+    return projectQueue(read, current, install, now, scope);
   }));
 }
 
@@ -312,8 +322,7 @@ function visibleActor(actor: WorkActor | null) {
   return actor && { role: actor.role, conversationId: actor.conversationId };
 }
 
-function projectQueue(read: ReturnType<typeof emptyWorkQueue>, caller: Caller, install: string | undefined, now: number,
-  scope: string, priorityActors: Map<string, WorkActor>) {
+function projectQueue(read: ReturnType<typeof emptyWorkQueue>, caller: Caller, install: string | undefined, now: number, scope: string) {
   const aliases = projectAliasSnapshot();
   const names = projectPresentationSnapshot();
   const visible = read.active.concat(read.queued.map(row => row.entry));
@@ -338,7 +347,7 @@ function projectQueue(read: ReturnType<typeof emptyWorkQueue>, caller: Caller, i
       || entry.status === "running" && now - entry.startedAt! > entry.estimateMs * 1.5
       || live && ((entry.pipelineId && closed.get(entry.pipelineId)) || entry.taskIds.some(id => done.has(id)));
     return { ...answer, requestedBy: visibleActor(requestedBy), goBy: visibleActor(goBy),
-      priorityBy: visibleActor(priorityActors.get(entry.id) ?? requestedBy), position, stale: Boolean(stale) };
+      priorityBy: visibleActor(read.priorityActors.get(entry.id) ?? requestedBy), position, stale: Boolean(stale) };
   };
   const { mode, enforcement, concurrency, unmanaged, revision } = read.settings;
   const ownEntryIds = [...visible, ...read.settled].filter(entry => readable(entry) &&
@@ -412,55 +421,72 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
     const at = Date.now();
     // Recheck the target after file I/O and pipeline admission, before making
     // the installation identity or opening a writable queue on first use.
-    if (manifest) readWorkQueue(store => authorize(current, tool, input, store, readSelf()?.installId, at));
-    const install = (readSelf() ?? ensureSelf())?.installId;
-    if (!install) throw new WorkQueueError("install-unavailable", "The installation identity is unavailable.", 503);
-    const store = new WorkQueueStore();
-    let cleanup: (() => void) | undefined;
-    let publish: (() => void) | undefined;
+    const target = manifest && readWorkQueue(store => ({
+      ...authorize(current, tool, input, store, readSelf()?.installId, at), cold: !store,
+    }));
+    const prepareManifest = (id: string, pipelineId: string | null, revision: number) => {
+      const directory = [...launchEvidence(current.launch!, pipelineId ?? undefined).split("/"), "work-queue"];
+      const extension = path.extname(manifest!.path).slice(1);
+      // The old revision stays readable until its replacement commits.
+      const version = revision > 1 ? "." + revision + "." + manifest!.sha256 : "";
+      const filename = id + version + "." + (/^[\da-z]{1,12}$/i.test(extension) ? extension : "manifest");
+      return {
+        fields: { manifestRef: [...directory, filename].join("/"), manifestSha256: manifest!.sha256,
+          manifestSummary: manifest!.summary, tree: manifest!.tree ?? null },
+        retain: () => retainManifest(directory, filename, manifest!.sha256, data!),
+      };
+    };
+    const newId = input.action === "enqueue" ? newWorkEntryId() : undefined;
+    const enqueueManifest = newId && target ? prepareManifest(newId, target.enqueue!.pipelineId, 1) : undefined;
+    // A cold request's uniquely named copy must succeed before any durable
+    // initialization. Warm publication stays inside the queue writer fence.
+    const cold = target?.cold;
+    let cleanup = cold ? enqueueManifest?.retain() : undefined;
+    let install: string;
+    let store: WorkQueueStore;
+    try {
+      const identity = readSelf() ?? ensureSelf();
+      if (!identity) throw new WorkQueueError("install-unavailable", "The installation identity is unavailable.", 503);
+      install = identity.installId;
+      store = new WorkQueueStore();
+    } catch (error) {
+      cleanup?.();
+      throw error;
+    }
+    let enteredWriter = false;
     const run = (): MutationReceipt => {
+      enteredWriter = true;
       const { enqueue, entry, changes } = authorize(current, tool, input, store, install, at);
       const actor = current.actor;
-      const manifestFields = (id: string, pipelineId: string | null, revision: number) => {
-        const directory = [...launchEvidence(current.launch!, pipelineId ?? undefined).split("/"), "work-queue"];
-        const extension = path.extname(manifest!.path).slice(1);
-        // A new name on amendment keeps the previous revision readable until
-        // the transaction that points at the replacement commits.
-        const version = revision > 1 ? "." + revision + "." + manifest!.sha256 : "";
-        const filename = id + version + "." + (/^[\da-z]{1,12}$/i.test(extension) ? extension : "manifest");
-        publish = () => { cleanup = retainManifest(directory, filename, manifest!.sha256, data!); };
-        return { manifestRef: [...directory, filename].join("/"), manifestSha256: manifest!.sha256,
-          manifestSummary: manifest!.summary, tree: manifest!.tree ?? null };
-      };
       if (input.action === "settings") {
         const { revision, mode, enforcement, unmanaged, concurrency } = store.updateSettings(input.expectedRevision, actor, at, changes!, input.formId);
         return { revision, settings: { mode, enforcement, unmanaged, concurrency } };
       }
       if (input.action === "enqueue") {
-        const id = newWorkEntryId();
-        const { launchId, ...target } = enqueue!;
-        const result = store.enqueue({ ...target, id, install, ...manifestFields(id, target.pipelineId, 1),
+        const { launchId, ...requestTarget } = enqueue!;
+        const result = store.enqueue({ ...requestTarget, id: newId!, install, ...enqueueManifest!.fields,
           estimateMs: minutes(input.estimateMinutes), limitMs: minutes(input.limitMinutes), cpuSet: input.cpuSet ?? null, workers: input.workers ?? null,
           priorityReason: input.priorityReason ?? null, supersedes: input.supersedes ?? null,
           startWindowMs: input.startWindowMinutes === undefined ? WORK_START_WINDOW_MS : minutes(input.startWindowMinutes) }, actor, at, launchId);
-        publish?.();
+        if (!cold) cleanup = enqueueManifest!.retain();
         return workMutationReceipt(result);
       }
       const { entryId, expectedRevision } = input;
       if (entry!.revision !== expectedRevision) throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
       switch (input.action) {
         case "amend": {
+          const replacement = manifest && entry!.status === "queued" ? prepareManifest(entryId, entry!.pipelineId, expectedRevision + 1) : undefined;
           const patch = {
             ...(input.estimateMinutes !== undefined && { estimateMs: minutes(input.estimateMinutes) }),
             ...(input.limitMinutes !== undefined && { limitMs: minutes(input.limitMinutes) }),
             ...(input.cpuSet !== undefined && { cpuSet: input.cpuSet }), ...(input.workers !== undefined && { workers: input.workers }),
             ...(input.priority !== undefined && { priority: input.priority }),
             ...(input.priorityReason !== undefined && { priorityReason: input.priorityReason }),
-            ...(manifest && entry!.status === "queued" && manifestFields(entryId, entry!.pipelineId, expectedRevision + 1)),
+            ...replacement?.fields,
           };
           if (!Object.keys(patch).length && entry!.status === "queued") invalid("Supply at least one amendment.");
           const result = store.amend(entryId, expectedRevision, actor, at, patch);
-          publish?.();
+          if (replacement) cleanup = replacement.retain();
           return workMutationReceipt(result);
         }
         case "withdraw": return workMutationReceipt(store.refuse(entryId, expectedRevision, actor, at, { code: "withdrawn", text: input.reason ?? "Withdrawn by the requester." }));
@@ -489,7 +515,11 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
       }
     };
     try { return store.perform(operation(install), run, replayAuthority(current, store, at, install), () => cleanup?.()); }
-    finally { store.close(); }
+    finally {
+      // A replay or a busy BEGIN did not use this request's new manifest.
+      if (!enteredWriter) cleanup?.();
+      store.close();
+    }
   };
   return pipelineId ? withPipelineProjectAdmission(apply) : apply();
 }

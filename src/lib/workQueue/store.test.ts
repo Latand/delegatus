@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { cpuAdmissionFile } from "@/lib/runtime/cpuAdmission";
-import { queuedRankQuery, readWorkQueue, readWorkQueueAsync, WORK_QUEUE_READ_BATCH_SIZE, WORK_RETENTION_MS, WorkQueueStore, workMutationReceipt, workQueueFile,
+import { queuedRankQuery, readWorkQueue, readWorkQueueAsync, recentHistoryQuery, WORK_QUEUE_READ_BATCH_SIZE, WORK_RETENTION_MS, WorkQueueStore, workMutationReceipt, workQueueFile,
   type WorkActor, type WorkRequest } from "./store";
 
 const now = Date.UTC(2026, 11, 8, 12);
@@ -106,17 +106,21 @@ test("breaks equal timestamp ties at the requested adjacency", async () => {
 });
 
 test("class changes preserve destination FIFO after rank compaction and neighbours still control explicit moves", async () => {
-  store.enqueue(request(1, { priority: "low" }), seat, now);
-  for (const n of [2, 3, 4]) store.enqueue(request(n), seat, now + 1);
-  store.reorder(id(4), 1, legatus, now + 2, { before: id(3), reason: "Earlier dependency" }, allowed);
-  expect(store.get(id(2), now + 2)?.rank).toBe(1);
-  store.amend(id(2), 1, seat, now + 2, { priority: "low" });
-  store.reorder(id(3), 1, legatus, now + 2, { priority: "low", reason: "Defer work" }, allowed);
-  store.enqueue(request(5, { priority: "low" }), seat, now + 2);
-  const ordered = async () => (await store.read(now + 2)).queued.map(row => row.entry.id);
-  expect(await ordered()).toEqual([4, 1, 2, 3, 5].map(id));
-  store.reorder(id(4), 2, legatus, now + 3, { before: id(2), reason: "Prerequisite" }, allowed);
-  expect(await ordered()).toEqual([1, 4, 2, 3, 5].map(id));
+  for (const n of [1, 6, 2, 3, 4, 5]) store.enqueue(request(n, { priority: n === 3 || n === 6 ? "normal" : "low" }), seat, now);
+  store.reorder(id(4), 1, legatus, now, { before: id(2), reason: "Earlier dependency" }, allowed);
+  expect(store.get(id(1), now)?.rank).toBe(1);
+  const ordered = async () => (await store.read(now)).queued.map(row => row.entry.id);
+  expect(await ordered()).toEqual([6, 3, 1, 4, 2, 5].map(id));
+  store.amend(id(3), 1, seat, now, { priority: "low" });
+  expect(await ordered()).toEqual([6, 1, 4, 2, 3, 5].map(id));
+
+  // An older arrival moving into the class also leaves the before-pair intact.
+  store.reorder(id(6), 1, legatus, now, { priority: "low", reason: "Defer work" }, allowed);
+  expect(await ordered()).toEqual([1, 6, 4, 2, 3, 5].map(id));
+  store.reorder(id(5), 1, legatus, now, { after: id(2), reason: "Follow-up" }, allowed);
+  store.enqueue(request(7), seat, now);
+  store.amend(id(7), 1, seat, now, { priority: "low" });
+  expect(await ordered()).toEqual([1, 6, 4, 2, 5, 3, 7].map(id));
 });
 
 test("computes position and ETA from the whole live order on one and two lanes", async () => {
@@ -163,19 +167,60 @@ test("a deep read pages the rank index, yields between pages and retains its two
       expect(entries.some(row => row.detail.includes("SEARCH") && row.detail.includes("work_entries_queued_rank"))).toBe(true);
       expect(entries.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
     }
-    const read = (entryId: string) => readWorkQueueAsync(async reader => (await reader!.read(now, { entryId })).queued[0], filename);
-    expect(await read(id(1))).toMatchObject({ position: 1, etaStartAt: now, etaEndAt: now + 2 * minute });
+    const read = (entryId: string) => readWorkQueueAsync(async reader => {
+      const snapshot = await reader!.read(now, { entryId });
+      return { ...snapshot.queued[0], priorityBy: snapshot.priorityActors.get(entryId) };
+    }, filename);
+    expect(await read(id(1))).toMatchObject({ position: 1, etaStartAt: now, etaEndAt: now + 2 * minute, priorityBy: seat });
     const tailRead = read(id(tail));
-    const otherTurn = new Promise<void>(resolve => setImmediate(() => {
+    const otherTurn = new Promise<void>(resolve => setImmediate(resolve)).then(() => {
       store.amend(queued.id, 1, seat, now, { estimateMs: 6 * minute, limitMs: 6 * minute });
-      resolve();
-    }));
+      store.reorder(id(tail), 1, legatus, now, { priority: "incident", reason: "Incident follow-up" }, allowed);
+    });
     const first = await Promise.race([tailRead.then(() => "queue"), otherTurn.then(() => "event loop")]);
     const [snapshot] = await Promise.all([tailRead, otherTurn]);
     expect(first).toBe("event loop");
     const etaStartAt = now + (tail - 1) * minute;
-    expect(snapshot).toMatchObject({ position: tail, etaStartAt, etaEndAt: etaStartAt + 2 * minute });
-    expect(await read(id(tail))).toMatchObject({ position: tail, etaStartAt: etaStartAt + 2 * minute });
+    expect(snapshot).toMatchObject({ entry: { priority: "normal", revision: 1 }, priorityBy: seat,
+      position: tail, etaStartAt, etaEndAt: etaStartAt + 2 * minute });
+    expect(await read(id(tail))).toMatchObject({ entry: { priority: "incident", revision: 2 }, priorityBy: legatus,
+      position: 1, etaStartAt: now, etaEndAt: now + 2 * minute });
+  } finally { raw.close(); }
+});
+
+test("sparse recent history pages each index and merges stored and projected finishes by time and sequence", async () => {
+  const end = now + 10 * minute;
+  for (const n of [1, 2, 3]) store.enqueue(request(n, { project: "beta" }), seat, now);
+  store.admit(id(1), 1, legatus, now, {});
+  store.admit(id(2), 1, legatus, now + 3 * minute, {});
+  store.start(id(2), 2, stage, now + 3 * minute, binding);
+  store.cancel(id(3), 1, legatus, now + 8 * minute, "Finished separately");
+  const raw = new Database(filename);
+  try {
+    raw.query(`WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM n WHERE i<?)
+      INSERT INTO work_entries(id,seq,install,project,task_ids,kind,pipeline_id,stage_id,manifest_ref,manifest_sha256,
+        manifest_summary,estimate_ms,limit_ms,start_window_ms,priority,rank,requested_at,requested_by,status,revision,updated_at,admit_by,ends_by)
+      SELECT printf('wq_%012x',i),i,install,'alpha',task_ids,kind,pipeline_id,'stage_'||i,manifest_ref,manifest_sha256,
+        manifest_summary,estimate_ms,limit_ms,start_window_ms,priority,rank,requested_at,requested_by,
+        CASE i%3 WHEN 0 THEN 'refused' WHEN 1 THEN 'admitted' ELSE 'running' END,revision,?2,?2,?2
+      FROM n CROSS JOIN work_entries WHERE id=?3`).run(WORK_QUEUE_READ_BATCH_SIZE * 24, end - minute, id(3));
+    const streams = { finished: "work_entries_finished", admitted: "work_entries_admit_deadline", running: "work_entries_run_deadline" } as const;
+    for (const kind of Object.keys(streams) as (keyof typeof streams)[]) {
+      for (const resume of [false, true]) {
+        const plan = raw.query<{ detail: string }, Record<string, string | number>>(
+          "EXPLAIN QUERY PLAN " + recentHistoryQuery(kind, resume, " AND project=$project"))
+          .all({ $project: "beta", ...(resume ? { $at: end, $seq: 500 } : kind === "finished" ? {} : { $now: end }) });
+        expect(plan.some(row => row.detail.includes(streams[kind]) && (!resume || row.detail.includes("SEARCH")))).toBe(true);
+        expect(plan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
+      }
+    }
+    const read = (limit: number) => readWorkQueueAsync(reader => reader!.read(end, { projects: ["beta"] }, limit), filename);
+    const pending = read(3);
+    const turn = new Promise<string>(resolve => setImmediate(() => resolve("event loop")));
+    expect(await Promise.race([pending.then(() => "queue"), turn])).toBe("event loop");
+    const result = await pending;
+    expect(result.settled.map(({ id, status }) => [id, status])).toEqual([[id(3), "refused"], [id(2), "expired"], [id(1), "expired"]]);
+    expect((await read(1)).settled.map(entry => entry.id)).toEqual([id(3)]);
   } finally { raw.close(); }
 });
 

@@ -136,13 +136,31 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
       const oversized = { ...receipt, thermal: { policy: { text: "x".repeat(WORK_QUEUE_WIRE_BYTES + 1) }, reading: {} } };
       expect(acceptsRequest(oversized).valid).toBe(false);
       expect((await callRequest(oversized)).isError).toBe(true);
-      const aggregate = { ...receipt, thermal: { policy: { text: "雪".repeat(24_000) }, reading: {} } };
-      expect((await callRequest(aggregate)).isError).toBe(true);
-      await expect(bindings.work_queue_request(aggregate)).rejects.toMatchObject({ details: { status: 413 } });
-      expect((await direct(aggregate)).status).toBe(413);
+      const multibyteFields = Object.fromEntries(Array.from({ length: 60 }, (_, i) => ["sensor" + i, "雪".repeat(192)]));
+      for (const thermal of [
+        { policy: { text: "雪".repeat(24_000) }, reading: {} },
+        { policy: multibyteFields, reading: multibyteFields },
+      ]) {
+        const aggregate = { ...receipt, thermal };
+        const release = { ...aggregate, action: "release" };
+        expect(acceptsRequest(aggregate).valid).toBe(false);
+        expect(acceptsDecision(release).valid).toBe(false);
+        expect((await callRequest(aggregate)).isError).toBe(true);
+        expect((await callDecision(release)).isError).toBe(true);
+        await expect(bindings.work_queue_request(aggregate)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+        await expect(bindings.work_queue_decide(release)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+        expect((await direct(aggregate)).status).toBe(413);
+      }
       expect(routeCalls).toBe(3);
-      const thermal = { policy: { limit: 90 }, reading: { samples: [71, 72] } };
+      const note = "雪".repeat(191) + "🎵";
+      const policy = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ["雪".repeat(23) + i, note]));
+      const thermal = { policy, reading: { samples: [71, 72], latest: { value: 72, unit: "C" } } };
       expect(acceptsRequest({ ...receipt, thermal }).valid).toBe(true);
+      expect(acceptsDecision({ ...receipt, action: "release", thermal }).valid).toBe(true);
+      const outside = { ...receipt, thermal: { ...thermal, policy: { note: note + "雪" } } };
+      expect(acceptsRequest(outside).valid).toBe(false);
+      await expect(bindings.work_queue_request(outside)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+      expect((await direct(outside)).status).toBe(400);
       expect((await callRequest({ ...receipt, thermal })).structuredContent).toMatchObject({ status: "settled", revision: 4 });
       expect((await client.callTool({ name: "work_queue", arguments: { entryId, settled: 1 } })).structuredContent)
         .toMatchObject({ settled: [{ id: entryId, manifestSha256: sha256, receipt: { thermal } }] });

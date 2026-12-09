@@ -78,15 +78,17 @@ export function physical(directory: string): string {
   if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) throw new Error("recorded check directory is not owned");
   return `${stat.dev}:${stat.ino}`;
 }
-export function createOwnedDirectory(root: string, parts: string[]): string {
+export function createOwnedDirectory(root: string, parts: string[], created?: (directory: string, identity: string) => void): string {
   physical(root);
   let directory = root;
   for (const part of parts) {
     if (!part || part === "." || part === ".." || /[\\/\0]/.test(part)) throw new Error("invalid recorded evidence directory component");
     directory = path.join(directory, part);
-    try { fs.mkdirSync(directory, { mode: 0o700 }); }
+    let made = false;
+    try { fs.mkdirSync(directory, { mode: 0o700 }); made = true; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    physical(directory);
+    const identity = physical(directory);
+    if (made) created?.(directory, identity);
   }
   return directory;
 }

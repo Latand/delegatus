@@ -8,6 +8,9 @@ import { instanceCpuAdmissionFile } from "@/lib/runtime/cpuAdmissionScope";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { WORK_PRIORITIES } from "./input";
 
+const priorityEvents = "(transition IN ('requested','reordered') OR (transition='amended'"
+  + " AND (json_extract(detail,'$.priority') IS NOT NULL OR json_extract(detail,'$.priorityReason') IS NOT NULL)))";
+
 const SCHEMA = `CREATE TABLE IF NOT EXISTS work_entries (
   id TEXT PRIMARY KEY,                 -- "wq_" + 12 lowercase hex
   seq INTEGER UNIQUE NOT NULL,         -- creation order
@@ -30,6 +33,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS work_entries (
   priority TEXT NOT NULL CHECK (priority IN ('incident','operator-request','normal','low')),
   priority_reason TEXT,                -- at most 200 characters
   rank REAL NOT NULL,                  -- order inside the class; requested_at by default
+  placed_before TEXT, placed_after TEXT, -- explicit adjacency, while both neighbours remain adjacent
   requested_at INTEGER NOT NULL,
   requested_by TEXT NOT NULL,          -- JSON {role, conversationId, project}
   supersedes TEXT,                     -- the entry this one replaces after expiry or refusal
@@ -53,7 +57,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS work_entries_one_live_stage ON work_entries(pi
 CREATE INDEX IF NOT EXISTS work_entries_queued_rank ON work_entries(priority, rank, seq, estimate_ms, id)
   WHERE status='queued';
 CREATE INDEX IF NOT EXISTS work_entries_queued_fifo ON work_entries(priority, requested_at, seq)
-  WHERE status='queued';
+  WHERE status='queued' AND placed_before IS NULL AND placed_after IS NULL;
 
 CREATE TABLE IF NOT EXISTS work_runs (                -- one row per heavy command bound to an entry
   entry TEXT,                          -- NULL for an allowed unmanaged caller (§3.6)
@@ -86,9 +90,12 @@ CREATE TABLE IF NOT EXISTS work_settings (
 
 CREATE INDEX IF NOT EXISTS work_entries_finished ON work_entries(updated_at, seq)
   WHERE status IN ('settled','refused','expired');
+CREATE INDEX IF NOT EXISTS work_entries_admit_deadline ON work_entries(admit_by, seq) WHERE status='admitted';
+CREATE INDEX IF NOT EXISTS work_entries_run_deadline ON work_entries(ends_by, seq) WHERE status='running';
 CREATE INDEX IF NOT EXISTS work_entries_stage_history ON work_entries(install, pipeline_id, stage_id, seq)
   WHERE pipeline_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS work_events_entry ON work_events(entry);
+CREATE INDEX IF NOT EXISTS work_events_priority_actor ON work_events(entry, seq) WHERE ${priorityEvents};
 CREATE INDEX IF NOT EXISTS work_events_settings ON work_events(seq) WHERE entry IS NULL AND transition='settings';
 CREATE UNIQUE INDEX IF NOT EXISTS work_events_request ON work_events(json_extract(detail, '$.key'))
   WHERE json_extract(detail, '$.key') IS NOT NULL;
@@ -210,7 +217,8 @@ type SettingsValues = { mode: "manual" | "auto"; enforcement: "off" | "observe" 
 export type WorkSettings = SettingsValues & { revision: number; changedAt: number | null; changedBy: WorkActor | null };
 export type WorkSelection = { install?: string; projects?: readonly string[]; pipelineId?: string; stageId?: string; conversationId?: string; launchId?: string; entryId?: string };
 type Scheduled = { entry: WorkEntry; position: number; etaStartAt: number; etaEndAt: number; basis: string };
-type WorkRead = { settings: WorkSettings; concurrencyAvailable: boolean; active: WorkEntry[]; queued: Scheduled[]; settled: WorkEntry[] };
+type WorkRead = { settings: WorkSettings; concurrencyAvailable: boolean; active: WorkEntry[]; queued: Scheduled[]; settled: WorkEntry[];
+  priorityActors: Map<string, WorkActor> };
 export type MutationReceipt = { entryId: string; revision: number; status: WorkStatus; endsBy: number | null; deadlineAt: number | null; cpuSet: string | null }
   | { revision: number; settings: SettingsValues };
 type WorkOperation = { key: string; digest: string };
@@ -225,6 +233,28 @@ export function queuedRankQuery(resume: boolean, match: string) {
   return "SELECT id, rank, seq, estimate_ms AS estimateMs, (1" + match + ") AS matched"
     + " FROM work_entries INDEXED BY work_entries_queued_rank WHERE status='queued' AND priority=$priority"
     + (resume ? " AND (rank,seq)>($rank,$seq)" : "") + " ORDER BY rank,seq LIMIT " + WORK_QUEUE_READ_BATCH_SIZE;
+}
+
+const history = {
+  finished: { index: "work_entries_finished", time: "updated_at", where: finished },
+  admitted: { index: "work_entries_admit_deadline", time: "admit_by", where: "status='admitted'" },
+  running: { index: "work_entries_run_deadline", time: "ends_by", where: "status='running'" },
+} as const;
+type HistoryKind = keyof typeof history;
+const activeSource = "(SELECT * FROM work_entries INDEXED BY " + history.admitted.index + " WHERE status='admitted' AND admit_by>$now"
+  + " UNION ALL SELECT * FROM work_entries INDEXED BY " + history.running.index + " WHERE status='running' AND ends_by>$now)";
+
+export function recentHistoryQuery(kind: HistoryKind, resume: boolean, match: string) {
+  const { index, time, where } = history[kind];
+  return "SELECT id, " + time + " AS at, seq, (1" + match + ") AS matched FROM work_entries INDEXED BY " + index
+    + " WHERE " + where + (resume ? " AND (" + time + ",seq)<($at,$seq)" : kind === "finished" ? "" : " AND " + time + "<=$now")
+    + " ORDER BY " + time + " DESC,seq DESC LIMIT " + WORK_QUEUE_READ_BATCH_SIZE;
+}
+
+function checkReadBudget(deadline: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (performance.now() >= deadline)
+    throw new WorkQueueError("queue-read-timeout", "The WORK queue read exceeded its time budget.", 503);
 }
 
 function selected(filter: WorkSelection) {
@@ -350,10 +380,11 @@ export class WorkQueueStore {
     }).immediate();
   }
 
-  hasLivePipelineEntry(pipelineId: string, now: number): boolean {
+  hasLivePipelineEntry(pipelineId: string, now: number, stageId?: string): boolean {
     return this.db.query("SELECT 1 FROM work_entries WHERE " + live
-      + " AND pipeline_id IS NOT NULL AND pipeline_id=$pipelineId AND NOT " + due + " LIMIT 1")
-      .get({ pipelineId, now }) !== null;
+      + " AND pipeline_id IS NOT NULL AND pipeline_id=$pipelineId" + (stageId === undefined ? "" : " AND stage_id=$stageId")
+      + " AND NOT " + due + " LIMIT 1")
+      .get({ pipelineId, now, ...(stageId !== undefined && { stageId }) }) !== null;
   }
 
   enqueue(input: WorkRequest, actor: WorkActor, now: number, targetLaunchId: string | null = null): WorkEntry {
@@ -427,7 +458,11 @@ export class WorkQueueStore {
       timing({ ...entry, ...patch });
       if (patch.priority && WORK_PRIORITIES.indexOf(patch.priority) < WORK_PRIORITIES.indexOf(entry.priority))
         throw new WorkQueueError("priority-increase", "An amendment can only lower its priority.");
-      const rank = patch.priority && patch.priority !== entry.priority ? this.fifoRank(entry, patch.priority) : entry.rank;
+      let rank = entry.rank;
+      if (patch.priority && patch.priority !== entry.priority) {
+        rank = this.fifoRank(entry, patch.priority);
+        this.setPlacement(id);
+      }
       return this.change(entry, { ...patch, rank }, actor, now, "amended", { priority: patch.priority, priorityReason: patch.priorityReason });
     });
   }
@@ -443,23 +478,39 @@ export class WorkQueueStore {
       const priority = input.priority ?? reference?.priority ?? entry.priority;
       const rank = reference ? this.neighbourRank(id, reference, Boolean(input.before))
         : priority === entry.priority ? entry.rank : this.fifoRank(entry, priority);
+      if (reference || priority !== entry.priority) this.setPlacement(id, input.before, input.after);
       return this.change(entry, { priority, priorityReason: input.reason, rank }, actor, now, "reordered", { priority });
     });
   }
 
   private fifoRank(entry: Pick<WorkEntry, "id" | "requestedAt" | "seq">, priority: WorkPriority): number {
-    // An entry changing class gets its original FIFO place among that class's
-    // requests. The class may have compacted ranks or explicit placements.
-    const successor = this.db.query<WorkRow, [string, number, number]>("SELECT " + selectEntry
-      + " FROM work_entries WHERE status='queued' AND priority=? AND (requested_at,seq)>(?,?)"
+    type Placement = { id: string; rank: number; seq: number; placedBefore: string | null; placedAfter: string | null };
+    const projection = "id,rank,seq,placed_before AS placedBefore,placed_after AS placedAfter";
+    let successor = this.db.query<Placement, [string, number, number]>("SELECT " + projection
+      + " FROM work_entries WHERE status='queued' AND priority=? AND placed_before IS NULL AND placed_after IS NULL AND (requested_at,seq)>(?,?)"
       + " ORDER BY requested_at,seq LIMIT 1").get(priority, entry.requestedAt, entry.seq);
-    if (successor) return this.neighbourRank(entry.id, decode(successor), true);
+    if (successor) {
+      // Start at the next FIFO request. Walk past any explicit neighbour
+      // pairs crossing the insertion point so that the new row splits none.
+      const previous = this.db.query<Placement, [string, number, number]>("SELECT " + projection
+        + " FROM work_entries WHERE status='queued' AND priority=? AND (rank,seq)<(?,?) ORDER BY rank DESC,seq DESC LIMIT 1");
+      for (;;) {
+        const left = previous.get(priority, successor.rank, successor.seq);
+        if (!left || (left.placedBefore !== successor.id && successor.placedAfter !== left.id)) break;
+        successor = left;
+      }
+      return this.neighbourRank(entry.id, { ...successor, priority }, true);
+    }
     const last = this.db.query<{ rank: number; seq: number }, [string]>("SELECT rank,seq FROM work_entries WHERE status='queued'"
       + " AND priority=? ORDER BY rank DESC, seq DESC LIMIT 1").get(priority);
     return last ? Math.max(last.rank + (last.seq < entry.seq ? 0 : 1), entry.requestedAt) : entry.requestedAt;
   }
 
-  private neighbourRank(id: string, reference: WorkEntry, before: boolean): number {
+  private setPlacement(id: string, before?: string, after?: string) {
+    this.db.query("UPDATE work_entries SET placed_before=?, placed_after=? WHERE id=?").run(before ?? null, after ?? null, id);
+  }
+
+  private neighbourRank(id: string, reference: Pick<WorkEntry, "id" | "priority" | "rank" | "seq">, before: boolean): number {
     const compare = before ? "<" : ">";
     const order = before ? "DESC" : "ASC";
     const neighbour = this.db.query<{ rank: number }, [string, string, number, number]>(
@@ -479,7 +530,8 @@ export class WorkQueueStore {
 
   private activeCount(now: number) {
     return this.db.query<{ count: number }, { now: number }>(
-      "SELECT COUNT(*) AS count FROM work_entries WHERE status IN ('admitted','running') AND NOT " + due).get({ now })!.count;
+      "SELECT (SELECT COUNT(*) FROM work_entries WHERE status='admitted' AND admit_by>$now)"
+      + " + (SELECT COUNT(*) FROM work_entries WHERE status='running' AND ends_by>$now) AS count").get({ now })!.count;
   }
 
   admit(id: string, revision: number, actor: WorkActor, now: number,
@@ -621,48 +673,80 @@ export class WorkQueueStore {
   async read(now: number, filter: WorkSelection = {}, settled = 0, signal?: AbortSignal): Promise<WorkRead> {
     // The route owns this connection through the last page. One WAL snapshot
     // keeps every page's rank, timing and selection consistent across yields.
+    const deadline = performance.now() + WORK_QUEUE_READ_BUDGET_MS;
     this.db.exec("BEGIN");
     try {
-      signal?.throwIfAborted();
+      checkReadBudget(deadline, signal);
       const settings = this.settings();
       const { sql, values } = selected(filter);
       const bindings = { ...values, now };
       const active = this.db.query<WorkRow, Record<string, SQLQueryBindings>>("SELECT " + selectEntry
-        + " FROM work_entries WHERE status IN ('admitted','running') AND NOT " + due + sql
+        + " FROM " + activeSource + " WHERE 1" + sql
         + " ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, started_at, go_at, seq LIMIT 50").all(bindings).map(decode);
-      const terminal = settled || filter.entryId ? this.db.query<WorkRow, Record<string, SQLQueryBindings>>(
-        "SELECT " + selectEntry + " FROM work_entries WHERE (" + finished + " OR " + due + ")" + sql
-        + " ORDER BY CASE WHEN status='admitted' THEN admit_by WHEN status='running' THEN ends_by ELSE updated_at END DESC, seq DESC LIMIT $limit")
-        .all({ ...bindings, limit: filter.entryId ? 1 : Math.max(0, Math.min(20, settled)) })
-        .map(row => this.view(decode(row), now)) : [];
+      const terminal = filter.entryId ? this.db.query<WorkRow, Record<string, SQLQueryBindings>>(
+        "SELECT " + selectEntry + " FROM work_entries WHERE id=$entryId AND (" + finished + " OR " + due + ")" + sql)
+        .all(bindings).map(row => this.view(decode(row), now))
+        : await this.recentHistory(sql, values, now, Math.max(0, Math.min(20, settled)), deadline, signal);
       const activeCount = this.activeCount(now);
       const selectedEntry = !filter.entryId || this.db.query("SELECT 1 FROM work_entries WHERE status='queued'" + sql).get(values);
       const queued = filter.projects?.length === 0 || !selectedEntry ? []
-        : await this.schedule(sql, values, activeCount, settings, now, 50 - active.length, signal);
+        : await this.schedule(sql, values, activeCount, settings, now, 50 - active.length, deadline, signal);
+      checkReadBudget(deadline, signal);
+      const priorityActors = this.priorityActors([...active, ...queued.map(row => row.entry), ...terminal]);
       this.db.exec("COMMIT");
-      return { settings, concurrencyAvailable: activeCount < settings.concurrency, active, settled: terminal, queued };
+      return { settings, concurrencyAvailable: activeCount < settings.concurrency, active, settled: terminal, queued, priorityActors };
     } catch (error) {
       if (this.db.inTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
   }
 
-  priorityActors(entryIds: readonly string[]): Map<string, WorkActor> {
-    if (!entryIds.length) return new Map();
-    const rows = this.db.query<{ entry: string; actor: string }, [string]>(
-      "SELECT entry, actor FROM work_events WHERE seq IN (SELECT MAX(seq) FROM work_events"
-      + " WHERE entry IN (SELECT value FROM json_each(?)) AND (transition IN ('requested','reordered')"
-      + " OR (transition='amended' AND (json_extract(detail,'$.priority') IS NOT NULL"
-      + " OR json_extract(detail,'$.priorityReason') IS NOT NULL))) GROUP BY entry)").all(JSON.stringify(entryIds));
-    return new Map(rows.map(row => [row.entry, JSON.parse(row.actor)]));
+  private async recentHistory(match: string, values: Record<string, SQLQueryBindings>, now: number,
+    limit: number, deadline: number, signal?: AbortSignal): Promise<WorkEntry[]> {
+    if (!limit) return [];
+    type HistoryRow = { id: string; at: number; seq: number; matched: number };
+    const candidates: HistoryRow[] = [];
+    // At most the first 'limit' matching rows of each stream can appear in
+    // the merged result. Page on the index before applying sparse scopes.
+    for (const kind of Object.keys(history) as HistoryKind[]) {
+      const first = this.db.query<HistoryRow, Record<string, SQLQueryBindings>>(recentHistoryQuery(kind, false, match));
+      const next = this.db.query<HistoryRow, Record<string, SQLQueryBindings>>(recentHistoryQuery(kind, true, match));
+      let cursor: HistoryRow | undefined;
+      let found = 0;
+      while (found < limit) {
+        checkReadBudget(deadline, signal);
+        const batch: HistoryRow[] = cursor ? next.all({ ...values, at: cursor.at, seq: cursor.seq })
+          : first.all(kind === "finished" ? values : { ...values, now });
+        for (const row of batch) {
+          if (!row.matched) continue;
+          candidates.push(row);
+          if (++found === limit) break;
+        }
+        if (found === limit || batch.length < WORK_QUEUE_READ_BATCH_SIZE) break;
+        cursor = batch.at(-1)!;
+        await yieldToRuntime(signal);
+      }
+    }
+    return candidates.sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, limit)
+      .map(row => this.view(this.raw(row.id)!, now));
+  }
+
+  private priorityActors(entries: WorkEntry[]): Map<string, WorkActor> {
+    if (!entries.length) return new Map();
+    const latest = this.db.query<{ actor: string }, [string]>("SELECT actor FROM work_events INDEXED BY work_events_priority_actor"
+      + " WHERE entry=? AND " + priorityEvents + " ORDER BY seq DESC LIMIT 1");
+    return new Map(entries.map(entry => {
+      const found = latest.get(entry.id);
+      return [entry.id, found ? JSON.parse(found.actor) as WorkActor : entry.requestedBy];
+    }));
   }
 
   private async schedule(match: string, values: Record<string, SQLQueryBindings>, activeCount: number, settings: WorkSettings,
-    now: number, limit: number, signal?: AbortSignal): Promise<Scheduled[]> {
+    now: number, limit: number, deadline: number, signal?: AbortSignal): Promise<Scheduled[]> {
     if (!limit) return [];
     const occupied = this.db.query<{ ready: number }, { now: number }>("SELECT CASE status WHEN 'running'"
       + " THEN min(ends_by, started_at + estimate_ms) ELSE admit_by + estimate_ms END AS ready"
-      + " FROM work_entries WHERE status IN ('admitted','running') AND NOT " + due + " ORDER BY ready DESC LIMIT 4").all({ now });
+      + " FROM " + activeSource + " ORDER BY ready DESC LIMIT 4").all({ now });
     const lanes = occupied.map(row => Math.max(now, row.ready)).slice(0, settings.concurrency);
     while (lanes.length < settings.concurrency) lanes.push(now);
     const schedule: Scheduled[] = [];
@@ -672,13 +756,10 @@ export class WorkQueueStore {
     type RankRow = { id: string; rank: number; seq: number; estimateMs: number; matched: number };
     const first = this.db.query<RankRow, Record<string, SQLQueryBindings>>(queuedRankQuery(false, match));
     const next = this.db.query<RankRow, Record<string, SQLQueryBindings>>(queuedRankQuery(true, match));
-    const deadline = performance.now() + WORK_QUEUE_READ_BUDGET_MS;
     for (const priority of WORK_PRIORITIES) {
       let cursor: RankRow | undefined;
       for (;;) {
-        signal?.throwIfAborted();
-        if (performance.now() >= deadline)
-          throw new WorkQueueError("queue-read-timeout", "The WORK queue read exceeded its time budget.", 503);
+        checkReadBudget(deadline, signal);
         const bindings = { ...values, priority };
         const batch: RankRow[] = cursor ? next.all({ ...bindings, rank: cursor.rank, seq: cursor.seq }) : first.all(bindings);
         for (const row of batch) {
@@ -718,7 +799,7 @@ export function workMutationReceipt(entry: WorkEntry): MutationReceipt {
 }
 
 export function emptyWorkQueue(): WorkRead {
-  return { settings: { ...defaults }, concurrencyAvailable: true, active: [], queued: [], settled: [] };
+  return { settings: { ...defaults }, concurrencyAvailable: true, active: [], queued: [], settled: [], priorityActors: new Map() };
 }
 
 export function maintainExistingWorkQueue(now: number, filename = instanceWorkQueueFile()) {
