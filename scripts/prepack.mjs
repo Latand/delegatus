@@ -1,9 +1,9 @@
-import { cp, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { cp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 
-import { stampPackageRevision } from "./package-revision.mjs";
+import { headRevision, restorePackageRevision, stampPackageRevision } from "./package-revision.mjs";
 import { assembleStandaloneRuntime } from "./package-standalone.mjs";
 import {
   discardUnsupportedApiCredentials,
@@ -153,7 +153,7 @@ async function findStandaloneServer(dir) {
   return null;
 }
 
-async function main() {
+async function buildPackage() {
   await runNextBuild();
 
   const appStandaloneDir = await findStandaloneServer(standaloneDir);
@@ -179,9 +179,21 @@ async function main() {
   if (!existsSync(join(distStandaloneDir, "server.js")) || !existsSync(runtimeHostBundle)) {
     throw new Error("Prepack did not produce the standalone server and runtime host bundles.");
   }
-  /* Last, so a failed build leaves package.json as it was. A pack outside a
-     git checkout names no revision; the release gate is what requires one. */
-  if (!stampPackageRevision(root)) console.warn("Prepack found no git revision; the packed manifest names none.");
+}
+
+async function main() {
+  const revision = headRevision(root);
+  const originalManifest = revision ? await readFile(join(root, "package.json")) : null;
+  try {
+    // Next reads gitHead when building an export without a .git directory.
+    if (!stampPackageRevision(root, revision)) {
+      console.warn("Prepack found no git revision; the packed manifest names none.");
+    }
+    await buildPackage();
+  } catch (error) {
+    if (originalManifest !== null) restorePackageRevision(root, originalManifest);
+    throw error;
+  }
 }
 
 main().catch((error) => {
