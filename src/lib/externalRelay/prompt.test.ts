@@ -510,7 +510,7 @@ test("a progress line is requested only where the runner shows it as a note", ()
   const none = requestSchema.parse({ ...sampleRequest, answer: { ...sampleRequest.answer, progress: "none" } });
   const round = { results: [], callsLeft: 8, final: false };
   // Each prompt reads the wall clock; hold it so the comparisons below are about the progress line alone.
-  setSystemTime(new Date("2026-12-09T06:08:32.400Z"));
+  setSystemTime(new Date("2026-01-20T13:45:10.400Z"));
   try {
     // Progress steps never show the agent's text, so a notes request asks for nothing more.
     expect(answerPrompt(notes, "claude")).toBe(answerPrompt(none, "claude"));

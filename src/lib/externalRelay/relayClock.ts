@@ -3,9 +3,9 @@ import { voiceClock, type VoiceClock } from "@/lib/voiceCompanion/voiceClock";
 
 /*
  * The clock every relay turn reads. Message times arrive from the service in UTC (`sent_at`, suffix Z); a model that
- * reads one as the owner's wall clock answers about "six in the morning" when it is eight in Kyiv. Each turn therefore
- * carries the owner's IANA zone and the current local time, and each conversation row carries its own time in that zone
- * beside the unchanged UTC field.
+ * reads one as the owner's wall clock is off by the zone's offset whenever it names a time. Each turn therefore carries
+ * the owner's IANA zone and the current local time, and each conversation row carries its own time in that zone beside
+ * the unchanged UTC field.
  *
  * The zone is the installation's operator setting (the one the board and the voice companion already read), else the
  * zone this host resolves, else plain UTC said as unknown. Offsets come from the zone's rules at each instant, so a row
@@ -26,11 +26,17 @@ export function relayClock(now = Date.now(), zone: string | null = relayTimeZone
   return { clock: zone ? voiceClock(zone) : voiceClock("UTC", false), now };
 }
 
-/** The same instant in the owner's zone with its offset, or undefined when the value is no time. */
+/** The same instant in the owner's zone with its offset, or undefined when the value is no time. The input's fraction
+ * of a second is kept digit for digit (the wire allows microseconds); zone offsets are whole minutes, so only the
+ * whole-second part moves. */
 export function relayLocalTime(value: unknown, { clock }: RelayClock): string | undefined {
   if (typeof value !== "string") return undefined;
   const at = Date.parse(value);
-  return Number.isFinite(at) ? clock.iso(Math.floor(at / 1000) * 1000) : undefined;
+  if (!Number.isFinite(at)) return undefined;
+  const fraction = /T\d{2}:\d{2}:\d{2}(\.\d+)/u.exec(value)?.[1] ?? "";
+  const local = clock.iso(Math.floor(at / 1000) * 1000);
+  const seconds = local.indexOf("T") + 9; // after hh:mm:ss
+  return local.slice(0, seconds) + fraction + local.slice(seconds);
 }
 
 const weekday = new Map<string, Intl.DateTimeFormat>();

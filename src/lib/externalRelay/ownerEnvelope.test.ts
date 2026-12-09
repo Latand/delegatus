@@ -21,6 +21,7 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { resetProjectDirectoryCacheForTests } from "@/lib/scanner/projectDirectories";
 import { checkEnvironment } from "../../../scripts/gate-cache";
 import { ownerRunRoot } from "./runDirectory";
+import { relayClock, relayClockSection, relayLocalTime } from "./relayClock";
 
 function measuredCore(compose: () => ReturnType<typeof prepareOwnerPrompt>) {
   const realBudget = promptBudget.boundedRelayPrompt;
@@ -192,8 +193,9 @@ test("oversized continuation delivers the complete incident window and memory th
         assertStructuredTextEnvelope(prompt);
         const file = section(prompt, "relay_context_file") as string;
         const context = fs.readFileSync(file, "utf8");
+        const local = (row: (typeof r.input.conversation)[number]) => ({ ...row, sent_at_local: relayLocalTime(row.sent_at, relayClock()) });
         expect(section(context, "conversation")).toEqual([
-          ...r.input.conversation.slice(0, -1), { ...r.input.conversation.at(-1), text: undefined, text_reference: "owner_request.text" },
+          ...r.input.conversation.slice(0, -1).map(local), { ...local(r.input.conversation.at(-1)!), text: undefined, text_reference: "owner_request.text" },
         ]);
         expect(section(context, "owner_reply_context")).toMatchObject({ message_id: "history-4" });
         expect(section(context, "short_term_memory")).toBe(r.input.short_term_memory!);
@@ -539,6 +541,49 @@ test(`${mode} context fallback budgets the actual escaped run-directory path`, a
   const preparedContext = prepared.context;
   if (typeof preparedContext !== "string") throw new Error("context fallback did not prepare its full file contents");
   expect(fs.readFileSync(deliveredFile, "utf8")).toBe(preparedContext);
+  // The path leaves no room for the owner's clock beside the request, so the clock and its rule travel in the file.
+  expect(dispatchedPrompt).not.toContain("<owner_clock>");
+  expect(preparedContext).toContain("<owner_clock>");
+  expect(preparedContext).toContain("Times for people are stated and computed in");
+});
+
+for (const mode of ["fresh", "resumed"] as const)
+test(`${mode} near-limit owner request fits the context fallback with its clock`, async () => {
+  // A trigger just under the envelope forces the context file; the owner's clock must not push it over.
+  const r = request();
+  r.input.conversation.at(-1)!.text = "я".repeat(15400);
+  r.input.instructions = "s".repeat(4000);
+  const owner = ownerTierFor(target, r)!;
+  expect(owner.requestText).toBeNull();
+  const clock = relayClock(Date.parse("2026-01-20T13:45:10.000Z"), "Europe/Kyiv");
+  const prepared = prepareOwnerPrompt(r, owner, 1, { clock });
+  expect(prepared.context).toBeDefined();
+  const directory = path.join(root, "d".repeat(80), `near-limit-${mode}`);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // With the full framing and the real file path the envelope is over the limit, so the compact framing carries it.
+  const filePath = path.join(directory, `owner-context-${"0".repeat(36)}.txt`);
+  expect(Buffer.byteLength(prepared.prompt.replace("<relay_context_file>\n\"\"\n</relay_context_file>",
+    `<relay_context_file>\n${json(filePath)}\n</relay_context_file>`))).toBeGreaterThan(MAX_STRUCTURED_TEXT_BYTES);
+  let dispatchedPrompt = "";
+  const done = await runOwnerAgent({ request: r, owner, target: { ...target }, accountId: null, hardCapMs: 2000,
+    preparedPrompt: prepared, contextDirectory: directory,
+    ...(mode === "resumed" ? { continuation: { conversationId: `near_limit_${mode}`, prompt: prepared.prompt } } : {}),
+    onConversation: () => {}, ports: {
+      launch: async body => { dispatchedPrompt = String(body.prompt);
+        return { status: 202, body: { conversationId: `conversation_near_limit_${mode}`, initialMessage: "delivered" } }; },
+      continue: async (turn, prompt, _target, authorize) => { authorize(); dispatchedPrompt = prompt;
+        return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId: turn.clientAttemptId,
+          receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
+            kind: "send", status: "delivered", at, revision: 1 } }; },
+      observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
+    } }).done;
+  expect(done.status).toBe("done");
+  expect(Buffer.byteLength(dispatchedPrompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  assertStructuredTextEnvelope(dispatchedPrompt);
+  expect(section(dispatchedPrompt, "owner_request")).toEqual({ message_id: owner.messageId, text: owner.text, request_text: null });
+  expect(dispatchedPrompt).toContain(relayClockSection(clock));
+  expect(section(dispatchedPrompt, "owner_clock")).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-01-20T15:45:10+02:00" });
+  expect(fs.readFileSync(section(dispatchedPrompt, "relay_context_file") as string, "utf8")).toBe(prepared.context!);
 });
 
 for (const mode of ["fresh", "resumed"] as const)

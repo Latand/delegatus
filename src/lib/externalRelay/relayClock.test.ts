@@ -7,15 +7,15 @@ import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { contextRequest } from "./request.fixture";
 import { ownerTierFor } from "./profile";
 import { ownerContinuationPrompt, ownerRunPrompt } from "./ownerRun";
-import { answerPrompt, conversationTurnPrompt, promptConversationMessage, toolRoundPrompt } from "./prompt";
+import { answerPrompt, conversationRoundPrompt, conversationTurnPrompt, promptConversationMessage, toolRoundPrompt } from "./prompt";
 import type { RelayConversation } from "./conversations";
 import { relayClock, relayClockSection, relayTimeZone } from "./relayClock";
 
-/* The relay read a UTC sent_at as the owner's wall clock and asked what happened "at six in the morning" when it was
-   08:08 in Kyiv. Every relay turn now carries the owner's zone, the local now and each row's local time. */
+/* A model that reads a UTC sent_at as the owner's wall clock is off by the zone's offset. Every relay turn carries the
+   owner's zone, the local now and each row's local time. The instants below are synthetic. */
 
-const WINTER = "2026-12-09T06:08:32Z"; // Kyiv is UTC+2
-const SUMMER = "2026-07-15T06:08:32Z"; // Kyiv is UTC+3
+const WINTER = "2026-01-20T13:45:10Z"; // Kyiv is UTC+2
+const SUMMER = "2026-07-21T13:45:10Z"; // Kyiv is UTC+3
 
 let sandbox = "";
 let previous: string | undefined;
@@ -34,7 +34,7 @@ afterEach(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function request(sentAt: string, earlier = "2026-12-08T21:30:00Z"): ExternalRelayRequest {
+function request(sentAt: string, earlier = "2026-01-19T21:30:00Z"): ExternalRelayRequest {
   const base = contextRequest.input.conversation[0];
   return requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input,
     requester: { ...contextRequest.input.requester, is_owner: true },
@@ -50,9 +50,9 @@ const RULE = "Times for people are stated and computed in the owner's time zone,
 
 test("a winter instant renders UTC+2 and a summer instant renders UTC+3", () => {
   expect(clockOf(relayClockSection(relayClock(Date.parse(WINTER))))).toEqual({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2",
-    now_local: "2026-12-09T08:08:32+02:00", weekday: "Wednesday", now_utc: "2026-12-09T06:08:32.000Z" });
+    now_local: "2026-01-20T15:45:10+02:00", weekday: "Tuesday", now_utc: "2026-01-20T13:45:10.000Z" });
   expect(clockOf(relayClockSection(relayClock(Date.parse(SUMMER))))).toEqual({ time_zone: "Europe/Kyiv", utc_offset: "UTC+3",
-    now_local: "2026-07-15T09:08:32+03:00", weekday: "Wednesday", now_utc: "2026-07-15T06:08:32.000Z" });
+    now_local: "2026-07-21T16:45:10+03:00", weekday: "Tuesday", now_utc: "2026-07-21T13:45:10.000Z" });
   expect(relayClockSection(relayClock(Date.parse(WINTER)))).toContain(RULE);
 });
 
@@ -61,16 +61,24 @@ test("each row keeps its UTC sent_at and gains sent_at_local right after it, at 
   const [earlier, current] = request(WINTER, "2026-07-15T21:30:00Z").input.conversation;
   const row = promptConversationMessage(current!, clock);
   expect(row.sent_at).toBe(WINTER);
-  expect(row.sent_at_local).toBe("2026-12-09T08:08:32+02:00");
+  expect(row.sent_at_local).toBe("2026-01-20T15:45:10+02:00");
   expect(Object.keys(row).slice(Object.keys(row).indexOf("sent_at"), Object.keys(row).indexOf("sent_at") + 2)).toEqual(["sent_at", "sent_at_local"]);
   // A row from before the daylight-saving change keeps the summer offset.
   expect(promptConversationMessage(earlier!, clock).sent_at_local).toBe("2026-07-16T00:30:00+03:00");
+  // A fraction of a second is kept digit for digit, and both strings name the same instant.
+  for (const [utc, local] of [["2026-01-15T11:22:33.123456Z", "2026-01-15T13:22:33.123456+02:00"],
+    ["2026-07-21T13:45:10.5Z", "2026-07-21T16:45:10.5+03:00"], ["2026-01-20T15:45:10.250+02:00", "2026-01-20T15:45:10.250+02:00"]] as const) {
+    const fractional = promptConversationMessage({ ...current!, sent_at: utc }, clock).sent_at_local;
+    expect(fractional).toBe(local);
+    expect(Date.parse(fractional!)).toBe(Date.parse(utc));
+    expect(fractional!.match(/\.\d+/)?.[0]).toBe(utc.match(/\.\d+/)?.[0]);
+  }
   // Without a clock the row is unchanged, so callers that read single fields are untouched.
   expect(promptConversationMessage(current!)).not.toHaveProperty("sent_at_local");
 });
 
 test("the owner's first turn and the follow-up turn carry the zone, the local now and local row times", () => {
-  for (const [now, offset, local] of [[WINTER, "UTC+2", "2026-12-09T08:08:32+02:00"], [SUMMER, "UTC+3", "2026-07-15T09:08:32+03:00"]] as const) {
+  for (const [now, offset, local] of [[WINTER, "UTC+2", "2026-01-20T15:45:10+02:00"], [SUMMER, "UTC+3", "2026-07-21T16:45:10+03:00"]] as const) {
     setSystemTime(new Date(now));
     const r = request(now);
     const owner = ownerTierFor({ ownerTier: true }, r)!;
@@ -93,7 +101,7 @@ test("a follow-up whose static sections are unchanged still reads a fresh clock 
   const later = ownerContinuationPrompt(r, owner, 30, { seen: [], staticDigest: first.digest });
   expect(later.digest).toBe(first.digest);
   expect(later.prompt).not.toContain("<service_instructions>");
-  expect(clockOf(later.prompt).now_local).toBe("2026-12-09T09:08:32+02:00");
+  expect(clockOf(later.prompt).now_local).toBe("2026-01-20T16:45:10+02:00");
 });
 
 test("guest and member prompts carry the same clock and local row times", () => {
@@ -108,10 +116,14 @@ test("guest and member prompts carry the same clock and local row times", () => 
     // The clock is trusted framing: it never sits under a frame that calls every section below it other people's data.
     const frame = prompt.indexOf("[You answer one chat turn");
     if (frame >= 0) expect(prompt.indexOf("<owner_clock>")).toBeLessThan(frame);
-    expect(clockOf(prompt)).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-12-09T08:08:32+02:00" });
+    expect(clockOf(prompt)).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-01-20T15:45:10+02:00" });
     expect(prompt).toContain(RULE);
-    expect(rowsOf(prompt).find(row => row.id === "m1")).toMatchObject({ sent_at: WINTER, sent_at_local: "2026-12-09T08:08:32+02:00" });
+    expect(rowsOf(prompt).find(row => row.id === "m1")).toMatchObject({ sent_at: WINTER, sent_at_local: "2026-01-20T15:45:10+02:00" });
   }
+  // A later round of a chained turn sends only its result batch, still under the current clock.
+  const round = conversationRoundPrompt([], "[round]");
+  expect(clockOf(round)).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-01-20T15:45:10+02:00" });
+  expect(round).toContain(RULE);
 });
 
 test("the zone comes from the operator setting, then the host, and is said as unknown only with neither", () => {
@@ -122,6 +134,6 @@ test("the zone comes from the operator setting, then the host, and is said as un
   expect(relayTimeZone(() => "Not/AZone")).toBe(host);
   expect(relayTimeZone(() => null, () => undefined)).toBeNull();
   const unknown = relayClockSection(relayClock(Date.parse(WINTER), null));
-  expect(clockOf(unknown)).toMatchObject({ time_zone: null, utc_offset: "UTC", now_local: "2026-12-09T06:08:32+00:00" });
+  expect(clockOf(unknown)).toMatchObject({ time_zone: null, utc_offset: "UTC", now_local: "2026-01-20T13:45:10+00:00" });
   expect(unknown).toContain("Times for people are stated and computed in UTC, because the owner's time zone is unknown");
 });
