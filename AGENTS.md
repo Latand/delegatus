@@ -270,7 +270,9 @@ Local commit inspection allows a known-value match in the recorded author or
 committer name when the same identity matches the lane owner's configured
 display name and forge-issued no-reply mailbox. The gate uses the launcher's
 bound identity or the publisher's authenticated account cache and Git name.
-This applies only to the name field in commit metadata.
+When the login supplies the display name, the same label in the bound mailbox
+counts as that name match. The gate still reports independently protected
+values in the mailbox.
 
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.

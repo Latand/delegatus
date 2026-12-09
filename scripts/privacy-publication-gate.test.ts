@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -5054,6 +5053,29 @@ describe("mergeBoundaryReview", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stdout.toString()).toContain("author identity contains known_value");
     });
+
+    for (const [label, extraValue, blocks] of [
+      ["passes when the fallback name also appears as the mailbox login", undefined, false],
+      ["reports an independently protected mailbox with the fallback name", canonicalIdentity.email, true],
+      ["passes when only the synthetic attribution joins the name to the account number", `${owner} 4242`, false],
+    ] as const) {
+      test(label, async () => {
+        const { repo, environment } = await ownerFixture();
+        await runGit(repo, ["config", "--unset", "user.name"]);
+        await commitWithIdentities(repo, "Fixture subject", { ...canonicalIdentity, name: owner }, quietIdentity);
+        const catalog = join(environment.LLV_GATE_STATE_DIR, "fingerprints.json");
+        writeFileSync(catalog, JSON.stringify({
+          schemaVersion: 1, normalization: "nfkc-lower-alnum-v1",
+          fingerprints: [owner, ...(extraValue ? [extraValue] : [])].map(value => knownValueFingerprint({ value })),
+        }));
+        const result = await runGateArguments(check, {
+          ...environment, LLV_PRIVACY_KNOWN_VALUES: "", LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: catalog,
+        }, repo);
+        expect(result.exitCode).toBe(blocks ? 1 : 0);
+        if (blocks) expect(result.stdout.toString()).toContain("author identity contains known_value");
+        else expect(result.stdout.toString()).toBe("PRIVACY GATE: PASS\n");
+      });
+    }
 
     for (const label of ["commit body", "co-author trailer", "sign-off trailer", "file content"] as const) {
       test(`still reports the owner name in ${label}`, async () => {

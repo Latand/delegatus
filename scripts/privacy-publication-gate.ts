@@ -3001,6 +3001,35 @@ function composedAttributionMessage(identity: CommitIdentity): string {
   return `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: ${identity.name} ${identity.address}\n`;
 }
 
+function ownerNameAccountsForKnownValue(identity: CommitIdentity): boolean {
+  const { name, address } = identity;
+  if (!sensitiveClasses(name).has("known_value")) return false;
+  // Inspect the mailbox on its own. The synthetic attribution can join the
+  // approved name to the account number into a value absent from both fields.
+  if (!sensitiveClasses(address).has("known_value")) return true;
+  // The launcher falls back to the login for the display name. A distinct
+  // protected value in the bound mailbox remains a finding.
+  const [accountId, login, host] = address.split(/[+@]/);
+  if (login !== name || [accountId, host].some(part => sensitiveClasses(part).has("known_value"))) return false;
+  const mailbox = normalizedSensitiveText(maskApprovedPublicValues(address));
+  const label = normalizedSensitiveText(maskApprovedPublicValues(name));
+  const mailboxPlain = mailbox.searchable.toLocaleLowerCase("en-US");
+  const labelPlain = label.searchable.toLocaleLowerCase("en-US");
+  for (const entry of knownValues.values) {
+    const mailboxText = entry.exactOnly ? mailbox.exactSearchable : mailboxPlain;
+    const labelText = entry.exactOnly ? label.exactSearchable : labelPlain;
+    if (mailboxText.includes(entry.primary) && !labelText.includes(entry.primary)) return false;
+  }
+  for (const { length, sha256, exactOnly } of knownValues.fingerprints) {
+    const hash = new Set([sha256]);
+    const mailboxText = exactOnly ? mailbox.exactSearchable : mailbox.compact;
+    const labelText = exactOnly ? label.exactSearchable : label.compact;
+    if (matchesFingerprintWindows(mailboxText, length, hash) && !matchesFingerprintWindows(labelText, length, hash)) return false;
+  }
+  return !matchesContextualIdentity(mailbox.searchable, mailbox.exactSearchable)
+    || matchesContextualIdentity(label.searchable, label.exactSearchable);
+}
+
 function publicationOwner(repository: string): Pick<CommitIdentity, "name" | "address"> | undefined {
   // The publisher supplies its state directory. The account cache records its
   // authenticated forge account and the lane launcher uses the same Git name.
@@ -3075,8 +3104,7 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     for (const finding of sensitiveClasses(attribution)) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
       if (finding === "known_value" && owner?.name === identity.name && owner.address === identity.address
-        && sensitiveClasses(identity.name).has(finding)
-        && !sensitiveClasses(composedAttributionMessage({ ...identity, name: "" })).has(finding)) continue;
+        && ownerNameAccountsForKnownValue(identity)) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }
