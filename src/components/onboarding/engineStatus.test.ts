@@ -2,7 +2,7 @@ import { expect, jest, test } from "bun:test";
 
 import { accountProjection } from "@/lib/accounts/accountProjection";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { createEngineAccountsStore, type EngineAccountsStore } from "@/hooks/useEngineAccounts";
+import { createEngineAccountsStore, type AccountOption, type EngineAccountsState, type EngineAccountsStore } from "@/hooks/useEngineAccounts";
 import { ENGINE_MODELS } from "@/lib/agent/models";
 import { mergeRoleDefinitions } from "@/lib/roles/store";
 import type { RoleConfig } from "@/lib/roles/types";
@@ -168,7 +168,7 @@ test("a read that takes more than five seconds stays not known for the whole wai
   }
 });
 
-/* A move waits until its landing is known: the shipped engine first, then Claude, Codex, Antigravity. */
+/* A move waits until its landing is known: the shipped engine first, then Claude, then Codex. */
 test("a row on a confirmed-absent engine holds while an engine the rule would try first is not known, and moves once it is", () => {
   const on = { connected: true };
   const off = { connected: false };
@@ -181,10 +181,11 @@ test("a row on a confirmed-absent engine holds while an engine the rule would tr
   expect(rule({ claude: on, codex: out, antigravity: off })).toEqual({ config, waiting: false });
   expect(rule({ claude: on, codex: on, antigravity: off })).toEqual({ config: shipped, waiting: false });
   expect(rule({ claude: on, codex: off, antigravity: off }).config.engine).toBe("claude");
-  /* Claude is ahead of the signed-in Antigravity in the order: a row on Codex waits for it. */
+  /* Claude is ahead in the order: a row on Codex waits for it. */
   const onCodex = (statuses: Parameters<typeof ruledRuntime>[3]) => ruledRuntime(row, shipped, shipped, statuses);
   expect(onCodex({ claude: out, codex: off, antigravity: on })).toEqual({ config: shipped, waiting: false });
-  expect(onCodex({ claude: off, codex: off, antigravity: on }).config.engine).toBe("antigravity");
+  /* Antigravity is never a landing: with it alone signed in the row stays and waits for Claude or Codex. */
+  expect(onCodex({ claude: off, codex: off, antigravity: on })).toEqual({ config: shipped, waiting: true });
   /* An engine behind the chosen one cannot change the landing, so it holds nothing back. */
   expect(onCodex({ claude: on, codex: off, antigravity: out }).config.engine).toBe("claude");
   /* Nothing signed in and one engine not known: the row waits for the answer, and is not called stuck. */
@@ -193,4 +194,30 @@ test("a row on a confirmed-absent engine holds while an engine the rule would tr
   const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }))
     .map((role) => (role.id === "builder" ? { ...role, config } : role)) as MappingCatalogItem[];
   expect(accountsMove(roles.filter((role) => role.id === "builder"), { claude: on, codex: out, antigravity: off }).rows.filter((entry) => !entry.variant)).toEqual([]);
+});
+
+/* A quota reading the server marked stale is carried on the status, so the banner can withhold its move; it changes
+   nothing about whether the engine is connected. */
+const accountRead = (limits: AccountOption["limits"], extra: Partial<AccountOption> = {}): Pick<EngineAccountsState, "accounts" | "active" | "status"> => ({
+  accounts: [{ id: "main", label: "Main", authPresent: true, loginPending: false, loginState: "idle", deviceAuth: null, limits, ...extra }],
+  active: "main",
+  status: "ready",
+});
+const reading = (freshness: "fresh" | "stale"): AccountOption["limits"] => ({ freshness, session: null, weekly: null });
+
+test("a stale limits reading on a signed-in account is carried as stale and leaves the engine connected; a fresh or missing one carries nothing", () => {
+  expect(engineStatus(accountRead(reading("stale")), "found")).toMatchObject({ connected: true, stale: true });
+  expect(engineStatus(accountRead(reading("fresh")), "found")).not.toHaveProperty("stale");
+  expect(engineStatus(accountRead(null), "found")).not.toHaveProperty("stale");
+  expect(engineAbsent(engineStatus(accountRead(reading("stale")), "found"))).toBe(false);
+});
+
+test("an engine with no signed-in account is stale only while its readings do not confirm the sign-out", () => {
+  const notSignedIn = { authPresent: false };
+  const unconfirmed = engineStatus(accountRead(reading("stale"), { ...notSignedIn, authHealth: "unknown" }), "found");
+  expect(unconfirmed).toMatchObject({ connected: false, stale: true });
+  /* Still absent as the table's warnings read it; the banner is what the stale flag holds back. */
+  expect(engineAbsent(unconfirmed)).toBe(true);
+  expect(engineStatus(accountRead(reading("stale"), { ...notSignedIn, authHealth: "signed_out" }), "found")).not.toHaveProperty("stale");
+  expect(engineStatus(accountRead(reading("fresh"), { ...notSignedIn, authHealth: "unknown" }), "found")).not.toHaveProperty("stale");
 });

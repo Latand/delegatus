@@ -39,7 +39,8 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
       expect(model.efforts).toEqual([...effortScale(choice.engine, model.id)!]);
       for (const effort of model.efforts) {
         const config = { engine: choice.engine, model: model.id, effort };
-        const response = await put({ overrides: { maintainer: { config } } });
+        /* A move onto Antigravity needs the row named; the other engines need nothing. */
+        const response = await put({ overrides: { maintainer: { config } }, ...(choice.engine === "antigravity" ? { confirmAntigravity: ["maintainer"] } : {}) });
         expect(response.status).toBe(200);
         expect((await response.json() as Catalog).roles.find(r => r.id === "maintainer")?.config).toEqual(config);
         expect(resolveSpawnRole({ role: "maintainer" })).toMatchObject({ ok: true, value: { config } });
@@ -238,4 +239,75 @@ test("role memory caps round trip through the mapping route and invalid writes p
   }
   expect((await update(null)).status).toBe(200);
   expect(loadRoleOverrides().overrides.builder?.config?.agentMemoryMaxBytes).toBeNull();
+});
+
+const auditFile = () => path.join(sandbox, "role-presets-audit.jsonl");
+const auditLines = () => fs.existsSync(auditFile())
+  ? fs.readFileSync(auditFile(), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { actor: { kind: string; surface?: string }; revisionBefore: string; revisionAfter: string; rows: { row: string; before: unknown; after: unknown }[]; antigravityMoves?: string[] })
+  : [];
+const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
+
+test("PUT appends one audit record for the operator's write with each row's before and after", async () => {
+  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const shipped = initial.roles.find((role) => role.id === "builder")!.config;
+  const sonnet = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
+  const response = await put({ expectedRevision: initial.revision, overrides: { builder: { config: sonnet } } });
+  expect(response.status).toBe(200);
+  const written = await response.json() as { revision: string };
+  expect(auditLines()).toEqual([{
+    at: expect.any(String),
+    actor: { kind: "operator", conversationId: null, role: null, surface: "settings" },
+    clientRequestId: null,
+    revisionBefore: initial.revision,
+    revisionAfter: written.revision,
+    rows: [{ row: "builder", before: shipped, after: sonnet }],
+  }]);
+  /* A refused write leaves no record. */
+  expect((await put({ expectedRevision: initial.revision, overrides: { builder: { config: null } } })).status).toBe(409);
+  expect((await put({ overrides: { reviewer: { config: { engine: "claude", model: "opus", effort: "ultra" } } } })).status).toBe(400);
+  expect(auditLines()).toHaveLength(1);
+});
+
+test("PUT refuses a write whose audit record cannot be stored and leaves the mapping as it was", async () => {
+  const initial = await (await GET()).json() as Catalog & { revision: string };
+  fs.mkdirSync(auditFile());
+  const refused = await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } });
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).toMatchObject({ code: "role_presets_audit_unavailable" });
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await (await GET()).json() as { revision: string }).revision).toBe(initial.revision);
+  fs.rmSync(auditFile(), { recursive: true });
+  expect((await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } })).status).toBe(200);
+  expect(auditLines()).toHaveLength(1);
+});
+
+test("PUT refuses a move onto Antigravity that is not confirmed row by row, and stores nothing", async () => {
+  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const patch = { overrides: { builder: { config: AGY, variants: { frontend: AGY } } } };
+  const unconfirmed = await put(patch);
+  expect(unconfirmed.status).toBe(428);
+  const body = await unconfirmed.json() as { code: string; rows: string[]; error: string };
+  expect(body).toMatchObject({ code: "antigravity_unconfirmed", rows: ["builder", "builder:frontend"] });
+  expect(body.error).toContain("Antigravity (Gemini)");
+  /* Naming one row, an unrelated row or a non-list confirms nothing. */
+  expect((await put({ ...patch, confirmAntigravity: ["builder"] })).status).toBe(428);
+  expect((await put({ ...patch, confirmAntigravity: ["reviewer"] })).status).toBe(428);
+  expect((await put({ ...patch, confirmAntigravity: "builder" })).status).toBe(400);
+  expect((await put({ ...patch, confirmAntigravity: [7] })).status).toBe(400);
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await (await GET()).json() as { revision: string }).revision).toBe(initial.revision);
+  expect(auditLines()).toEqual([]);
+
+  const confirmed = await put({ ...patch, confirmAntigravity: ["builder", "builder:frontend"] });
+  expect(confirmed.status).toBe(200);
+  expect((await confirmed.json() as Catalog).roles.find((role) => role.id === "builder")!.config).toEqual(AGY);
+  expect(auditLines()).toMatchObject([{ antigravityMoves: ["builder", "builder:frontend"] }]);
+});
+
+test("PUT keeps a row that is already on Antigravity changeable and lets it go without a confirmation; Claude and Codex moves need none", async () => {
+  expect((await put({ overrides: { maintainer: { config: AGY } }, confirmAntigravity: ["maintainer"] })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { ...AGY, effort: "medium" } } } })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { engine: "claude", model: "opus", effort: "high" } } } })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } }, reviewer: { config: { engine: "claude", model: "opus", effort: "high" } } } })).status).toBe(200);
+  expect(auditLines().map((line) => line.antigravityMoves)).toEqual([["maintainer"], undefined, undefined, undefined]);
 });
