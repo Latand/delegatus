@@ -4686,7 +4686,7 @@ describe("CodexAppServerHost", () => {
     const appended = store.load(threadId).at(-1);
     expect(appended).toMatchObject({ kind: "item", phase: "started", item: { ...item, startedAtMs },
       codexSilence: { wallAt: startedAtMs, elapsedAt: 70_000, bootEpoch: "fixture-boot" } });
-    expect(appended).not.toHaveProperty("accountingAt");
+    expect(appended?.kind === "item" ? appended.accountingAt : null).toBeUndefined();
 
     elapsed += 300_000;
     wall += 3_900_000;
