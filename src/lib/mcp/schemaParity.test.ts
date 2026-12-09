@@ -103,7 +103,7 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
     } });
     const requestTool = "work_queue_request";
     const decideTool = "work_queue_decide";
-    const request = { action: "enqueue", clientRequestId: "work-request", estimateMinutes: 2, limitMinutes: 4,
+    const request = { action: "enqueue", clientRequestId: "work-request", estimateMinutes: 2, limitMinutes: 4, cpuSet: "0,9-10,16-19,123450-123459",
       manifest: { path: manifestPath, sha256, summary: "Run the check" } };
     const badEnqueue = { action: "enqueue", clientRequestId: "missing-manifest" };
     await withProtocolClient(bindings, async client => {
@@ -121,6 +121,13 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
       expect((await callRequest(badEnqueue)).isError).toBe(true);
       await expect(bindings.work_queue_request(badEnqueue)).rejects.toMatchObject({ details: { code: "invalid_request" } });
       expect((await direct(badEnqueue)).status).toBe(400);
+      for (const cpuSet of ["2-1", "2,123459-123450", "0,10-9,24", "01-2", "1000000"]) {
+        const reversed = { ...request, cpuSet };
+        expect(acceptsRequest(reversed).valid).toBe(false);
+        expect((await callRequest(reversed)).isError).toBe(true);
+        await expect(bindings.work_queue_request(reversed)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+        expect((await direct(reversed)).status).toBe(400);
+      }
       expect(routeCalls).toBe(0);
       const enqueued = (await callRequest(request)).structuredContent;
       expect(enqueued).toMatchObject({ status: "queued", revision: 1 });
@@ -131,7 +138,7 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
       expect((await callDecision({ ...admit, action: "cancel" })).isError).toBe(true);
       expect((await callDecision(admit)).structuredContent).toMatchObject({ status: "admitted", revision: 2 });
       expect((await callRequest({ action: "start", clientRequestId: "work-start", entryId, expectedRevision: 2 })).structuredContent)
-        .toMatchObject({ status: "running", revision: 3 });
+        .toMatchObject({ status: "running", revision: 3, cpuSet: request.cpuSet });
       const receipt = { action: "receipt", clientRequestId: "work-receipt", entryId, expectedRevision: 3, summary: "Finished" };
       const oversized = { ...receipt, thermal: { policy: { text: "x".repeat(WORK_QUEUE_WIRE_BYTES + 1) }, reading: {} } };
       expect(acceptsRequest(oversized).valid).toBe(false);
@@ -152,9 +159,21 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
         expect((await direct(aggregate)).status).toBe(413);
       }
       expect(routeCalls).toBe(3);
+      const reserved = JSON.parse('{"__proto__":"keep this evidence"}');
+      for (const policy of [reserved, { sample: reserved }]) {
+        const rawEvidence = { ...receipt, thermal: { policy, reading: {} } };
+        const release = { ...rawEvidence, action: "release" };
+        expect(acceptsRequest(rawEvidence).valid).toBe(false);
+        expect(acceptsDecision(release).valid).toBe(false);
+        expect((await callRequest(rawEvidence)).isError).toBe(true);
+        await expect(bindings.work_queue_request(rawEvidence)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+        await expect(bindings.work_queue_decide(release)).rejects.toMatchObject({ details: { code: "invalid_request" } });
+        expect((await direct(rawEvidence)).status).toBe(400);
+      }
       const note = "雪".repeat(191) + "🎵";
       const policy = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ["雪".repeat(23) + i, note]));
-      const thermal = { policy, reading: { samples: [71, 72], latest: { value: 72, unit: "C" } } };
+      const reading = Object.fromEntries(Array.from({ length: 8 }, (_, i) => ["温".repeat(23) + i, note]));
+      const thermal = { policy, reading };
       expect(acceptsRequest({ ...receipt, thermal }).valid).toBe(true);
       expect(acceptsDecision({ ...receipt, action: "release", thermal }).valid).toBe(true);
       const outside = { ...receipt, thermal: { ...thermal, policy: { note: note + "雪" } } };
@@ -162,8 +181,10 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
       await expect(bindings.work_queue_request(outside)).rejects.toMatchObject({ details: { code: "invalid_request" } });
       expect((await direct(outside)).status).toBe(400);
       expect((await callRequest({ ...receipt, thermal })).structuredContent).toMatchObject({ status: "settled", revision: 4 });
-      expect((await client.callTool({ name: "work_queue", arguments: { entryId, settled: 1 } })).structuredContent)
-        .toMatchObject({ settled: [{ id: entryId, manifestSha256: sha256, receipt: { thermal } }] });
+      const stored = (await client.callTool({ name: "work_queue", arguments: { entryId, settled: 1 } })).structuredContent as
+        { settled: Array<{ id: string; manifestSha256: string; receipt: { thermal: unknown } }> };
+      expect(stored).toMatchObject({ settled: [{ id: entryId, manifestSha256: sha256, receipt: { thermal } }] });
+      expect(JSON.stringify(stored.settled[0]!.receipt.thermal)).toBe(JSON.stringify(thermal));
       expect(routeCalls).toBe(5);
     });
   } finally {

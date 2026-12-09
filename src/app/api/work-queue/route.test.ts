@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -242,6 +243,8 @@ test("rollback removes its manifest before a peer can commit a reference to it",
   const amendment = { action: "amend", entryId: saved.entryId, expectedRevision: 1, clientRequestId: "rollback-amendment",
     manifest: { path: source.get("seat"), sha256, summary: "Final check" } };
   const peer = new queue.WorkQueueStore();
+  const raw = new Database(queue.instanceWorkQueueFile());
+  raw.exec("CREATE TRIGGER refuse_receipt BEFORE UPDATE ON work_events BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END");
   const unlink = fs.unlinkSync;
   let competingWrite: unknown;
   const cleanup = spyOn(fs, "unlinkSync").mockImplementation(file => {
@@ -254,14 +257,41 @@ test("rollback removes its manifest before a peer can commit a reference to it",
     return unlink(file);
   });
   try {
-    const refused = await expectStatus(post("seat", "work_queue_request", { ...amendment, priorityReason: "\u0001".repeat(200) }), 409);
-    expect(refused.code).toBe("event-too-large");
+    const refused = await expectStatus(post("seat", "work_queue_request", amendment), 503);
+    expect(refused.code).toBe("work-queue-unavailable");
     expect(competingWrite).toMatchObject({ code: "SQLITE_BUSY" });
     expect(peer.get(saved.entryId, now)).toMatchObject({ revision: 1, manifestSha256: digest });
-  } finally { cleanup.mockRestore(); peer.close(); }
-  await expectStatus(post("seat", "work_queue_request", { ...amendment, clientRequestId: "commit-amendment" }), 200);
+  } finally {
+    cleanup.mockRestore();
+    peer.close();
+    try { raw.exec("DROP TRIGGER refuse_receipt"); }
+    finally { raw.close(); }
+  }
+  await expectStatus(post("seat", "work_queue_request", amendment), 200);
   const entry = (await expectStatus(get("operator"), 200)).queued[0];
   expect(fs.readFileSync(path.join(state, "evidence", entry.manifestRef), "utf8")).toBe(updated);
+});
+
+test("class attribution survives an order-only move and a full-size amendment replays", async () => {
+  const priorityReason = "🎵".repeat(200);
+  const entry = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { priority: "incident", priorityReason })), 200);
+  const peer = await expectStatus(post("seat", "work_queue_request",
+    enqueue("seat", { pipelineId: "lane", stageId: "build", priority: "incident", priorityReason: "Related work",
+      clientRequestId: "related-incident" })), 200);
+  const read = async () => (await expectStatus(get("operator"), 200)).queued;
+  const move = { action: "reorder", entryId: entry.entryId, expectedRevision: 1, after: peer.entryId, reason: "Check second",
+    clientRequestId: "move-incident" };
+  await expectStatus(post("legatus", "work_queue_decide", move), 200);
+  expect((await read())[1]).toMatchObject({ id: entry.entryId, priorityReason, priorityBy: { role: "seat" } });
+  const lower = { ...move, after: undefined, expectedRevision: 2, priority: "operator-request", reason: "Rescheduled",
+    clientRequestId: "change-class" };
+  await expectStatus(post("legatus", "work_queue_decide", lower), 200);
+  expect((await read())[1]).toMatchObject({ id: entry.entryId, priorityReason: lower.reason, priorityBy: { role: "legatus" } });
+  const amend = { action: "amend", entryId: entry.entryId, expectedRevision: 3, priority: "normal", priorityReason,
+    clientRequestId: "full-size-priority-reason" };
+  const receipt = await expectStatus(post("seat", "work_queue_request", amend), 200);
+  expect(await expectStatus(post("seat", "work_queue_request", amend), 200)).toEqual(receipt);
+  expect((await read())[1]).toMatchObject({ id: entry.entryId, priorityReason, priorityBy: { role: "seat" } });
 });
 
 test("a taskless draft can move after withdrawal and the destination seat can enqueue it", async () => {
@@ -290,6 +320,51 @@ test("a taskless draft can move after withdrawal and the destination seat can en
   expect((await expectStatus(get("operator"), 200)).queued[0]).toMatchObject({
     id: moved.entryId, project: "beta", pipelineId: draft.id, supersedes: null,
   });
+});
+
+test.each(["close", "delete", "start"] as const)("draft %s preserves a live entry's stage and project", async action => {
+  const { defaultPipelinePorts, patchPipeline } = await import("@/lib/pipelines/engine");
+  const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+  const destination = path.join(directory, "second-project");
+  const draft = pipelineStore.buildPipeline({ id: "draft-with-queue", state: "draft", task: "Run the check",
+    project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
+      id: "build", kind: "run", prompt: "Run the check", next: null,
+      effectiveRole: { engine: "codex", model: "fixture-model", effort: "medium", roleId: null, promptScaffold: null, access: "read-write" },
+    }] });
+  pipelineStore.savePipelines([draft]);
+  persistedPipeline = true;
+  const ports = { ...defaultPipelinePorts(), now: () => at, projectForCwd: (cwd: string) => cwd === destination ? "beta" : "alpha",
+    preflightRepo: () => ({ ok: true as const, repoDir: destination, gitCommonDir: path.join(destination, ".git"), worktreeParent: directory }),
+    engineReadiness: () => "connected" as const,
+  };
+  const target = { pipelineId: draft.id, stageId: "build" };
+  const entry = await expectStatus(post("seat", "work_queue_request", enqueue("seat", target)), 200);
+  expect(await patchPipeline(draft.id, { action }, ports)).toMatchObject({ status: 409, error: expect.stringContaining("live WORK entry") });
+  expect(findPipelineRecord(draft.id)).toMatchObject({ project: "alpha", repoDir: directory, state: "draft" });
+  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: entry.entryId, project: "alpha", position: 1 }]);
+  await expectStatus(post("seat", "work_queue_request", {
+    action: "withdraw", entryId: entry.entryId, expectedRevision: 1, clientRequestId: "withdraw-before-" + action,
+  }), 200);
+  const restoreTick = registerPipelineTick(async () => {});
+  const result = await patchPipeline(draft.id, { action }, ports).finally(restoreTick);
+  expect(result.pipeline).toMatchObject(action === "start"
+    ? { project: "beta", repoDir: destination, state: "provisioning" }
+    : { project: "alpha", state: "closed" });
+  const behind = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { clientRequestId: "behind-draft" })), 200);
+  expect((await expectStatus(get("operator"), 200)).queued).toMatchObject([{ id: behind.entryId, position: 1, etaStartAt: now }]);
+});
+
+test("maintenance retires queued work after a started lane closes", async () => {
+  const { maintainExistingWorkQueue } = await import("@/lib/workQueue/maintenance");
+  const closed = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { pipelineId: "lane", stageId: "build" })), 200);
+  const behind = await expectStatus(post("seat", "work_queue_request", enqueue("seat", { clientRequestId: "behind-closed-lane" })), 200);
+  expect((await expectStatus(get("operator"), 200)).queued[1]).toMatchObject({ id: behind.entryId, position: 2 });
+  pipeline.state = "closed";
+  pipeline.closedAt = at;
+  await maintainExistingWorkQueue(now, () => true);
+  const projection = await expectStatus(post("operator", "work_queue", { settled: 1 }), 200);
+  expect(projection.queued).toMatchObject([{ id: behind.entryId, position: 1, etaStartAt: now }]);
+  expect(projection.settled).toMatchObject([{ id: closed.entryId, status: "refused", reason: { code: "lane-closed" } }]);
 });
 
 test("a draft stage with a live entry must be withdrawn before removal and reuse of its id", async () => {
@@ -395,7 +470,8 @@ test("cold refusals leave the installation identity, queue and evidence absent",
   expect((await expectStatus(get("operator"), 200)).machine.mode).toBe("auto");
 });
 
-test.each(["blocked destination", "interrupted rename"])("a cold manifest copy failure leaves durable state untouched: %s", async failure => {
+const coldFailures = ["blocked destination", "interrupted rename", "blocked queue directory", "interrupted queue publication"];
+test.each(coldFailures)("a cold enqueue failure leaves durable state untouched: %s", async failure => {
   const identity = path.join(state, "links", "self.json");
   fs.unlinkSync(identity);
   const filename = queue.instanceWorkQueueFile();
@@ -403,15 +479,30 @@ test.each(["blocked destination", "interrupted rename"])("a cold manifest copy f
   const destination = path.join(evidence, "agents", createHash("sha256").update(launchId("seat")).digest("hex").slice(0, 32), "work-queue");
   const request = enqueue("seat");
   let recover: () => void;
+  let publishedBeforeQueue = false;
   if (failure === "blocked destination") {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, "Keep the existing file");
     recover = () => fs.unlinkSync(destination);
-  } else {
+  } else if (failure === "interrupted rename") {
     const rename = fs.renameSync;
     const interrupt = spyOn(fs, "renameSync").mockImplementation((from, to) => {
       if (typeof to === "string" && path.dirname(to) === destination) throw new Error("Interrupted manifest publication");
       rename(from, to);
+    });
+    recover = () => interrupt.mockRestore();
+  } else if (failure === "blocked queue directory") {
+    fs.mkdirSync(path.dirname(path.dirname(filename)), { recursive: true });
+    fs.writeFileSync(path.dirname(filename), "Keep the existing file");
+    recover = () => fs.unlinkSync(path.dirname(filename));
+  } else {
+    const link = fs.linkSync;
+    const interrupt = spyOn(fs, "linkSync").mockImplementation((from, to) => {
+      if (to === filename) {
+        publishedBeforeQueue = fs.readdirSync(destination).some(file => file.endsWith(".md"));
+        throw new Error("Interrupted queue publication");
+      }
+      link(from, to);
     });
     recover = () => interrupt.mockRestore();
   }
@@ -424,12 +515,20 @@ test.each(["blocked destination", "interrupted rename"])("a cold manifest copy f
     } else {
       expect(fs.existsSync(evidence)).toBe(false);
     }
+    if (failure === "blocked queue directory") expect(fs.readFileSync(path.dirname(filename), "utf8")).toBe("Keep the existing file");
+    if (failure === "interrupted queue publication") {
+      expect(publishedBeforeQueue).toBe(true);
+      expect(fs.readdirSync(path.dirname(filename))).toEqual([]);
+    }
   } finally { recover(); }
   const retried = await expectStatus(post("seat", "work_queue_request", request), 200);
   const result = await expectStatus(get("operator"), 200);
   expect(result.machine).toMatchObject({ revision: 0, mode: "manual" });
   expect(result.queued).toMatchObject([{ id: retried.entryId, revision: 1, manifestSha256: digest }]);
   expect(fs.readFileSync(path.join(evidence, result.queued[0].manifestRef), "utf8")).toBe(plan);
+  const raw = new Database(filename, { readonly: true });
+  try { expect(raw.query("SELECT transition FROM work_events ORDER BY seq").all()).toEqual([{ transition: "requested" }]); }
+  finally { raw.close(); }
 });
 
 test("GET returns the operator projection and rejects callers without browser read authority", async () => {

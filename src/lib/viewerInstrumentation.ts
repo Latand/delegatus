@@ -128,7 +128,7 @@ interface CurrentReleaseControllerLoaders {
   loadDeputySweep?: () => Promise<{ startDeputySweep: () => void }>;
   /** Optional for the same reason. */
   loadTempSweep?: () => Promise<{ startTempSweep: () => void }>;
-  loadWorkQueueMaintenance?: () => Promise<{ maintainExistingWorkQueue: (now: number) => void }>;
+  loadWorkQueueMaintenance?: () => Promise<{ maintainExistingWorkQueue: (now: number, ownsTraffic: () => boolean) => Promise<void> }>;
   loadDiskPressureWatch?: () => Promise<{ startDiskPressureWatch: () => void }>;
   /** Optional for the same reason. */
   loadTurboSweep?: () => Promise<{ startTurboSweep: () => void }>;
@@ -491,7 +491,7 @@ export async function startCurrentReleaseControllers(
     loadStructuredHostRetirement: () => import("@/lib/runtime/structuredHostRetirement"),
     loadSeatTick: () => import("@/lib/monitor/seatTickController"),
     loadTempSweep: () => import("@/lib/tempSweep"),
-    loadWorkQueueMaintenance: () => import("@/lib/workQueue/store"),
+    loadWorkQueueMaintenance: () => import("@/lib/workQueue/maintenance"),
     loadDiskPressureWatch: () => import("@/lib/state/diskPressureWatch"),
     loadTurboSweep: () => import("@/lib/monitor/turboRuntime"),
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
@@ -659,11 +659,9 @@ export async function startCurrentReleaseControllers(
   try {
     const queue = await loaded(loaders.loadWorkQueueMaintenance?.());
     if (queue) setInterval(() => {
-      try {
-        if (viewerReleaseOwnsTraffic()) queue.maintainExistingWorkQueue(Date.now());
-      } catch (error) {
+      void queue.maintainExistingWorkQueue(Date.now(), viewerReleaseOwnsTraffic).catch(error => {
         console.error("[work queue] maintenance unavailable", error instanceof Error ? error.name : "unknown");
-      }
+      });
     }, 60_000).unref?.();
   } catch (error) {
     console.error("[work queue] maintenance start failed", error instanceof Error ? error.name : "unknown");

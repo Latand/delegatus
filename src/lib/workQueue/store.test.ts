@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { cpuAdmissionFile } from "@/lib/runtime/cpuAdmission";
-import { queuedRankQuery, readWorkQueue, readWorkQueueAsync, recentHistoryQuery, WORK_QUEUE_READ_BATCH_SIZE, WORK_RETENTION_MS, WorkQueueStore, workMutationReceipt, workQueueFile,
+import { maintenanceQueries, queuedRankQuery, readWorkQueue, readWorkQueueAsync, recentHistoryQuery, WORK_QUEUE_READ_BATCH_SIZE, WORK_RETENTION_MS, WorkQueueStore, workMutationReceipt, workQueueFile,
   type WorkActor, type WorkRequest } from "./store";
 
 const now = Date.UTC(2026, 11, 8, 12);
@@ -242,6 +242,65 @@ test("expiry changes the read at each deadline and maintenance persists it once"
   expect(store.maintain(running.endsBy!)).toEqual({ expired: 0, settled: 0, removed: 0 });
   expect(store.get(id(1), running.endsBy!)?.revision).toBe(3);
   expect(store.get(id(2), running.endsBy!)?.revision).toBe(4);
+});
+
+test("recent history has the same deadline and tie order before and after persisting expiry", async () => {
+  for (const n of [1, 2, 3]) store.enqueue(request(n), seat, now);
+  const first = store.admit(id(1), 1, operator, now, { force: true });
+  const second = store.admit(id(2), 1, operator, now, { force: true });
+  store.admit(id(3), 1, operator, now, { force: true });
+  store.start(id(3), 2, stage, now, binding);
+  const deadline = first.admitBy!;
+  store.release(id(3), 3, stage, deadline + 1);
+  const observedAt = deadline + minute;
+  const read = async (count: number) => (await store.read(observedAt, {}, count)).settled
+    .map(entry => [entry.id, entry.updatedAt, entry.receipt?.releasedAt]);
+  const expected = [[id(3), deadline + 1, deadline + 1], [second.id, deadline, deadline], [first.id, deadline, deadline]];
+  expect(await read(3)).toEqual(expected);
+  expect(await read(1)).toEqual(expected.slice(0, 1));
+  expect(store.maintain(observedAt).expired).toBe(2);
+  expect(await read(3)).toEqual(expected);
+  expect(await read(1)).toEqual(expected.slice(0, 1));
+});
+
+test("maintenance seeks bounded candidates and visits released cancellations past a full live page", () => {
+  const entry = store.enqueue(request(1), seat, now);
+  store.admit(entry.id, 1, legatus, now, {});
+  store.start(entry.id, 2, stage, now, binding);
+  const raw = new Database(filename);
+  try {
+    const last = 12_500;
+    const released = last + 1;
+    raw.exec(`WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<=${last})
+      INSERT INTO work_entries(id,seq,install,project,task_ids,kind,pipeline_id,stage_id,manifest_ref,manifest_sha256,
+        manifest_summary,estimate_ms,limit_ms,start_window_ms,priority,rank,requested_at,requested_by,status,revision,updated_at,ends_by,reason)
+      SELECT printf('wq_%012x',i),i,install,project,task_ids,kind,pipeline_id,'stage_'||i,manifest_ref,manifest_sha256,
+        manifest_summary,estimate_ms,limit_ms,start_window_ms,priority,rank,requested_at,requested_by,
+        'running',revision,updated_at,ends_by,CASE WHEN i>=${last - 49} THEN '{"code":"cancelled","text":"Finish the owned run"}' END
+      FROM n CROSS JOIN work_entries WHERE seq=1`);
+    raw.query(`INSERT INTO work_runs(entry,ticket,owner,caller,command_digest,bound_at,deadline_at)
+      SELECT id,id,'{}','{}','digest',updated_at,ends_by FROM work_entries WHERE seq BETWEEN ? AND ?`).run(last - 49, last);
+    raw.query("INSERT INTO work_events(entry,at,actor,transition,detail) VALUES (?,?,?,?,?)")
+      .run(id(released), now, JSON.stringify(legatus), "cancelled", "{}");
+    const plans = [
+      [maintenanceQueries.admitted, "work_entries_admit_deadline", [now, 50]],
+      [maintenanceQueries.running, "work_entries_run_deadline", [now, 50]],
+      [maintenanceQueries.cancelled, "work_entries_cancelled", [0, 50]],
+      [maintenanceQueries.targets, "work_entries_pending_target", ["install", 0, 50]],
+    ] as const;
+    for (const [query, index, bindings] of plans) {
+      const plan = raw.query<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + query).all(...bindings);
+      expect(plan.some(row => row.detail.includes("SEARCH") && row.detail.includes(index))).toBe(true);
+      expect(plan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
+    }
+    const cursor = { cancelledAfter: 0 };
+    expect(store.maintain(now + 1, 50, cursor)).toEqual({ expired: 0, settled: 0, removed: 0 });
+    expect(cursor.cancelledAfter).toBe(last);
+    expect(store.maintain(now + 2, 50, cursor)).toEqual({ expired: 0, settled: 1, removed: 0 });
+    expect(store.get(id(released), now + 2)).toMatchObject({ status: "settled", receipt: { by: "legatus" } });
+    expect(store.get(id(last), now + 2)).toMatchObject({ status: "running" });
+    expect(cursor.cancelledAfter).toBe(0);
+  } finally { raw.close(); }
 });
 
 test("enforces binding uniqueness, cancellation and receipt attribution", () => {

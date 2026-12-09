@@ -16,11 +16,19 @@ const reason = nonBlank(200);
 const summary = text(500).transform(value => value.trim());
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const minutes = z.number().min(1 / 60_000).max(240);
-const cpuSet = z.string().max(128).regex(/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/).refine(value =>
-  value.split(",").every(range => {
-    const [first, last] = range.split("-").map(Number);
-    return Number.isSafeInteger(first) && (last === undefined || Number.isSafeInteger(last) && last >= first!);
-  }));
+// Use the same pattern in Zod and the listed JSON Schema. A descending
+// range has fewer digits on the right, or a smaller first differing digit.
+const cpuNumber = "(?:0|[1-9][0-9]{0,5})";
+const cpuRange = cpuNumber + "(?:-" + cpuNumber + ")?";
+const cpuEnd = "(?=,|$)";
+const equalWidths = Array.from({ length: 6 }, (_, i) => "[0-9]{" + (i + 1) + "}-[0-9]{" + (i + 1) + "}").join("|");
+const shorterRight = Array.from({ length: 5 }, (_, i) => "[0-9]{" + (i + 2) + "}-[0-9]{1," + (i + 1) + "}").join("|");
+const smallerDigit = Array.from({ length: 9 }, (_, low) => "[" + (low + 1) + "-9][0-9]*-\\k<prefix>" + low + "[0-9]*").join("|");
+const descendingRanges = "(?:" + shorterRight + ")" + cpuEnd
+  + "|(?=(?:" + equalWidths + ")" + cpuEnd + ")(?<prefix>[0-9]*)(?:" + smallerDigit + ")" + cpuEnd;
+const cpuSet = z.string().max(128).regex(new RegExp(
+  "^(?!(?:[0-9,-]*,)?(?:" + descendingRanges + "))" + cpuRange + "(?:," + cpuRange + ")*(?![\\s\\S])",
+)).describe("Comma-separated CPU numbers and ascending ranges, with up to six digits per CPU number.");
 const workers = z.number().int().min(1).max(256);
 const priority = z.enum(WORK_PRIORITIES);
 const clientRequestId = nonBlank(200);
@@ -35,13 +43,18 @@ const manifest = {
 };
 // Bound each part in standard JSON Schema. Even with six JSON bytes per
 // character, both thermal records plus a full receipt fit the wire limit.
-const thermalKey = text(24);
+const thermalKey = text(24).regex(/^(?!__proto__(?![\s\S]))/);
 const thermalScalar = (max: number) => z.union([z.null(), z.boolean(), z.number(), text(max)]);
-const thermalDetail = z.record(thermalKey, thermalScalar(32))
-  .refine(value => Object.keys(value).length <= 3).meta({ maxProperties: 3 });
-const thermalFields = z.record(thermalKey, z.union([
+// A Zod record skips this property before validating keys. Reject it on the
+// raw object too, so no accepted evidence is changed by a parser.
+function thermalRecord<Value extends z.ZodType>(value: Value, maxProperties: number) {
+  return z.preprocess(input => input !== null && typeof input === "object" && Object.hasOwn(input, "__proto__") ? undefined : input,
+    z.record(thermalKey, value).refine(record => Object.keys(record).length <= maxProperties).meta({ maxProperties }));
+}
+const thermalDetail = thermalRecord(thermalScalar(32), 3);
+const thermalFields = thermalRecord(z.union([
   thermalScalar(192), z.array(thermalScalar(20)).max(8), thermalDetail,
-])).refine(value => Object.keys(value).length <= 8).meta({ maxProperties: 8 });
+]), 8);
 const receipt = {
   exit: z.number().int().min(0).max(255).nullable().optional(),
   signal: z.string().regex(/^SIG[A-Z0-9]+$/).max(20).nullable().optional(),

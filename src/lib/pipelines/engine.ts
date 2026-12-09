@@ -17507,6 +17507,11 @@ function closeSummary(report: PipelineCloseReport): string | null {
   return parts.length > 0 ? `closed; ${parts.join("; ")}` : null;
 }
 
+function draftWorkQueueRefusal(pipeline: Pipeline, ports: PipelinePorts, stageId?: string) {
+  if (readWorkQueue(store => store?.hasLivePipelineEntry(pipeline.id, unixMs(ports.now()), stageId)))
+    return { error: "Withdraw the live WORK entry before changing its draft target.", status: 409 };
+}
+
 /**
  * Discarding a draft terminates it (#1274).
  *
@@ -17525,7 +17530,9 @@ function closeSummary(report: PipelineCloseReport): string | null {
  * outright is the honest record of what was asked for, and it keeps the record
  * (and its archive path) instead of dropping the row.
  */
-function discardDraft(pipeline: Pipeline, ports: PipelinePorts): void {
+function discardDraft(pipeline: Pipeline, ports: PipelinePorts) {
+  const refusal = draftWorkQueueRefusal(pipeline, ports);
+  if (refusal) return refusal;
   const at = ports.now();
   pipeline.state = "closed";
   pipeline.closedAt = at;
@@ -18591,6 +18598,10 @@ async function applyPipelinePatch(
         const project = ports.projectForCwd(admission.repoDir) ?? path.basename(admission.repoDir);
         const taskLinkError = pipelineTaskLinkError({ project }, pipeline.taskIds, loadTasksForList(), { allowMissing: true });
         if (taskLinkError) return { error: taskLinkError, status: 400 };
+        if (canonicalProject(project) !== canonicalProject(pipeline.project)) {
+          const refusal = draftWorkQueueRefusal(pipeline, ports);
+          if (refusal) return refusal;
+        }
         pipeline.repoDir = admission.repoDir;
         pipeline.project = project;
         Object.assign(pipeline, pipelineIdentity(pipeline.id, pipeline.task, admission.repoDir));
@@ -18646,9 +18657,9 @@ async function applyPipelinePatch(
       if (project !== pipeline.project) {
         const movedAccountRefusal = stageAccountRefusal(pipeline.stages, project, ports, memberBoundEdit(pipeline));
         if (movedAccountRefusal) return movedAccountRefusal;
-        if (canonicalProject(project) !== canonicalProject(pipeline.project)
-          && readWorkQueue(store => store?.hasLivePipelineEntry(pipeline.id, unixMs(ports.now())))) {
-          return { error: "Withdraw the draft's live WORK entries before moving it to another project.", status: 409 };
+        if (canonicalProject(project) !== canonicalProject(pipeline.project)) {
+          const refusal = draftWorkQueueRefusal(pipeline, ports);
+          if (refusal) return refusal;
         }
       }
       pipeline.task = task;
@@ -18744,9 +18755,8 @@ async function applyPipelinePatch(
       const index = pipeline.stages.findIndex((stage) => stage.id === req.stageId);
       if (index < 0) return { error: "stage not found", status: 404 };
       const removed = pipeline.stages[index]!;
-      if (readWorkQueue(store => store?.hasLivePipelineEntry(pipeline.id, unixMs(ports.now()), removed.id))) {
-        return { error: "Withdraw the stage's live WORK entry before removing it.", status: 409 };
-      }
+      const refusal = draftWorkQueueRefusal(pipeline, ports, removed.id);
+      if (refusal) return refusal;
       const inputs = draftStageInputs(pipeline.stages);
       inputs.splice(index, 1);
       /* Heal only the edges that pointed AT the removed stage, preserving every
@@ -20024,7 +20034,8 @@ async function applyPipelinePatch(
         return { pipeline, close: pipeline.closeReport };
       }
       if (pipeline.state !== "draft") return { error: "only draft pipelines can be deleted", status: 409 };
-      discardDraft(pipeline, ports);
+      const refusal = discardDraft(pipeline, ports);
+      if (refusal) return refusal;
       await persist();
       return { pipeline };
     } else if (req.action === "close") {
@@ -20063,7 +20074,8 @@ async function applyPipelinePatch(
         return { pipeline, close: pipeline.closeReport };
       }
       if (pipeline.state === "draft") {
-        discardDraft(pipeline, ports);
+        const refusal = discardDraft(pipeline, ports);
+        if (refusal) return refusal;
         await persist();
         return { pipeline };
       }

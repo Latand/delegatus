@@ -157,7 +157,7 @@ function enqueueTarget(caller: Caller, input: Extract<RequestAction, { action: "
   if (actor.role === "stage" && (!stage?.binding || pipelineId !== stage.pipeline.id || stageId !== stage.stageId || kind !== "stage"))
     refuse("A stage may enqueue only for its own current stage.");
   const pipeline = pipelineId ? (stage?.pipeline.id === pipelineId ? stage.pipeline : findPipelineRecord(pipelineId)) : null;
-  if (kind === "stage" && (!pipeline || pipeline.closedAt || pipeline.activationCloseRequested
+  if (kind === "stage" && (!pipeline || pipeline.state === "closed" || pipeline.closedAt || pipeline.activationCloseRequested
     || !pipeline.stages.some(item => item.id === stageId))) refuse("The target stage is unavailable.");
   if (kind === "launch" && (pipelineId || stageId) || kind === "stage" && input.launchId) invalid("The fields do not match the entry kind.");
   const launchId = kind === "launch" ? input.launchId ?? caller.launch?.launchId : undefined;
@@ -403,7 +403,7 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
       if (previous) return previous;
     }
     const authorized = authorize(caller, tool, input, store, existingInstall, now);
-    pipelineId = authorized.enqueue?.pipelineId;
+    pipelineId = authorized.enqueue?.pipelineId ?? authorized.entry?.pipelineId;
     if (input.action === "settings" && input.expectedRevision !== (store?.settings().revision ?? 0))
       throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
     if (input.action === "enqueue" && (!store || !existingInstall) && input.supersedes)
@@ -414,10 +414,10 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
   const manifest = input.action === "enqueue" || input.action === "amend" ? input.manifest : undefined;
   const data = manifest ? await readManifest(caller, manifest) : undefined;
   const apply = () => {
-    const current = manifest ? resolveCaller(request) : caller;
-    if (manifest && (current.launch?.launchId !== caller.launch?.launchId || current.actor.role !== caller.actor.role
-      || current.actor.project !== caller.actor.project))
-      refuse("The caller changed while reading the manifest.");
+    const current = manifest || pipelineId ? resolveCaller(request) : caller;
+    if (current.launch?.launchId !== caller.launch?.launchId || current.actor.role !== caller.actor.role
+      || current.actor.project !== caller.actor.project || current.memberId !== caller.memberId)
+      refuse("The caller changed while preparing the WORK queue operation.");
     const at = Date.now();
     // Recheck the target after file I/O and pipeline admission, before making
     // the installation identity or opening a writable queue on first use.
@@ -443,16 +443,18 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
     const cold = target?.cold;
     let cleanup = cold ? enqueueManifest?.retain() : undefined;
     let install: string;
-    let store: WorkQueueStore;
+    let opened: WorkQueueStore | undefined;
     try {
+      opened = new WorkQueueStore();
       const identity = readSelf() ?? ensureSelf();
       if (!identity) throw new WorkQueueError("install-unavailable", "The installation identity is unavailable.", 503);
       install = identity.installId;
-      store = new WorkQueueStore();
     } catch (error) {
+      opened?.close();
       cleanup?.();
       throw error;
     }
+    const store = opened;
     let enteredWriter = false;
     const run = (): MutationReceipt => {
       enteredWriter = true;
@@ -496,7 +498,7 @@ async function mutate(request: NextRequest, caller: Caller, tool: "work_queue_re
         case "release": return workMutationReceipt(store.release(entryId, expectedRevision, actor, at, input));
         case "admit": {
           const pipeline = entry!.pipelineId ? findPipelineRecord(entry!.pipelineId) : null;
-          if (entry!.pipelineId && (!pipeline || pipeline.closedAt || pipeline.activationCloseRequested
+          if (entry!.pipelineId && (!pipeline || pipeline.state === "closed" || pipeline.closedAt || pipeline.activationCloseRequested
             || canonicalProject(pipeline.project) !== canonicalProject(entry!.project) || !pipeline.stages.some(stage => stage.id === entry!.stageId)))
             refuse("The target stage is unavailable.");
           const targetLaunch = entry!.launchId ? agentRegistry().spawnReceipt(entry!.launchId) : null;

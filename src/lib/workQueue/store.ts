@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -8,8 +8,10 @@ import { instanceCpuAdmissionFile } from "@/lib/runtime/cpuAdmissionScope";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { WORK_PRIORITIES } from "./input";
 
-const priorityEvents = "(transition IN ('requested','reordered') OR (transition='amended'"
-  + " AND (json_extract(detail,'$.priority') IS NOT NULL OR json_extract(detail,'$.priorityReason') IS NOT NULL)))";
+const priorityEvents = "(transition='requested' OR (transition IN ('amended','reordered')"
+  + " AND json_extract(detail,'$.priorityChanged')=1))";
+const cancelledRunning = "status='running' AND json_extract(reason,'$.code')='cancelled'";
+const pendingTarget = "status IN ('queued','admitted') AND (pipeline_id IS NOT NULL OR task_ids<>'[]')";
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS work_entries (
   id TEXT PRIMARY KEY,                 -- "wq_" + 12 lowercase hex
@@ -70,13 +72,15 @@ CREATE TABLE IF NOT EXISTS work_runs (                -- one row per heavy comma
   exit INTEGER, released_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS work_runs_entry ON work_runs(entry);
+CREATE INDEX IF NOT EXISTS work_runs_live ON work_runs(entry) WHERE released_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS work_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   entry TEXT, at INTEGER NOT NULL, actor TEXT NOT NULL,
   transition TEXT NOT NULL,            -- requested, amended, reordered, admitted, started, run-bound,
                                        -- run-released, settled, refused, expired, unadmitted-run, stale
-  detail TEXT NOT NULL                 -- JSON, bounded to 1 KB
+  detail TEXT NOT NULL,                -- JSON, bounded to 1 KB
+  note TEXT                            -- reorder or extension reason
 );
 CREATE TABLE IF NOT EXISTS work_consumers (install TEXT PRIMARY KEY, event_seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS work_settings (
@@ -92,11 +96,15 @@ CREATE INDEX IF NOT EXISTS work_entries_finished ON work_entries(updated_at, seq
   WHERE status IN ('settled','refused','expired');
 CREATE INDEX IF NOT EXISTS work_entries_admit_deadline ON work_entries(admit_by, seq) WHERE status='admitted';
 CREATE INDEX IF NOT EXISTS work_entries_run_deadline ON work_entries(ends_by, seq) WHERE status='running';
+CREATE INDEX IF NOT EXISTS work_entries_cancelled ON work_entries(seq) WHERE ${cancelledRunning};
+CREATE INDEX IF NOT EXISTS work_entries_pending_target ON work_entries(install, seq) WHERE ${pendingTarget};
 CREATE INDEX IF NOT EXISTS work_entries_stage_history ON work_entries(install, pipeline_id, stage_id, seq)
   WHERE pipeline_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS work_events_entry ON work_events(entry);
+CREATE INDEX IF NOT EXISTS work_events_cancel_actor ON work_events(entry, seq) WHERE transition='cancelled';
 CREATE INDEX IF NOT EXISTS work_events_priority_actor ON work_events(entry, seq) WHERE ${priorityEvents};
 CREATE INDEX IF NOT EXISTS work_events_settings ON work_events(seq) WHERE entry IS NULL AND transition='settings';
+CREATE INDEX IF NOT EXISTS work_events_settings_age ON work_events(at, seq) WHERE entry IS NULL AND transition='settings';
 CREATE UNIQUE INDEX IF NOT EXISTS work_events_request ON work_events(json_extract(detail, '$.key'))
   WHERE json_extract(detail, '$.key') IS NOT NULL;
 INSERT OR IGNORE INTO work_settings(id, mode, enforcement, unmanaged, concurrency)
@@ -226,6 +234,7 @@ type WorkOperation = { key: string; digest: string };
 const defaults: WorkSettings = { mode: "manual", enforcement: "off", unmanaged: "allow", concurrency: 1,
   revision: 0, changedAt: null, changedBy: null };
 const expiryActor: WorkActor = { role: "expiry", conversationId: null, project: null };
+const engineActor: WorkActor = { role: "engine", conversationId: null, project: null };
 export const WORK_QUEUE_READ_BATCH_SIZE = 128;
 const WORK_QUEUE_READ_BUDGET_MS = 5_000;
 
@@ -243,6 +252,17 @@ const history = {
 type HistoryKind = keyof typeof history;
 const activeSource = "(SELECT * FROM work_entries INDEXED BY " + history.admitted.index + " WHERE status='admitted' AND admit_by>$now"
   + " UNION ALL SELECT * FROM work_entries INDEXED BY " + history.running.index + " WHERE status='running' AND ends_by>$now)";
+
+export const maintenanceQueries = {
+  admitted: "SELECT " + selectEntry + " FROM work_entries INDEXED BY work_entries_admit_deadline"
+    + " WHERE status='admitted' AND admit_by<=? ORDER BY admit_by,seq LIMIT ?",
+  running: "SELECT " + selectEntry + " FROM work_entries INDEXED BY work_entries_run_deadline"
+    + " WHERE status='running' AND ends_by<=? ORDER BY ends_by,seq LIMIT ?",
+  cancelled: "SELECT " + selectEntry + " FROM work_entries INDEXED BY work_entries_cancelled WHERE "
+    + cancelledRunning + " AND seq>? ORDER BY seq LIMIT ?",
+  targets: "SELECT " + selectEntry + " FROM work_entries INDEXED BY work_entries_pending_target WHERE "
+    + pendingTarget + " AND install=? AND seq>? ORDER BY seq LIMIT ?",
+} as const;
 
 export function recentHistoryQuery(kind: HistoryKind, resume: boolean, match: string) {
   const { index, time, where } = history[kind];
@@ -276,11 +296,11 @@ function selected(filter: WorkSelection) {
   return { sql: clauses.length ? " AND " + clauses.join(" AND ") : "", values };
 }
 
-function expiryReason(entry: WorkEntry, now: number): Reason | null {
+function expiryReason(entry: WorkEntry, now: number): { reason: Reason; at: number } | null {
   if (entry.status === "admitted" && entry.admitBy !== null && entry.admitBy <= now)
-    return { code: "start-window", text: "The admission start window ended." };
+    return { reason: { code: "start-window", text: "The admission start window ended." }, at: entry.admitBy };
   if (entry.status === "running" && entry.endsBy !== null && entry.endsBy <= now)
-    return { code: "hard-limit", text: "The running time limit ended." };
+    return { reason: { code: "hard-limit", text: "The running time limit ended." }, at: entry.endsBy };
   return null;
 }
 
@@ -294,23 +314,38 @@ function checkRevision(actual: number, expected: number) {
   if (actual !== expected) throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
 }
 
+function initializeQueue(sqlite: typeof import("bun:sqlite"), filename: string) {
+  fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+  const temporary = filename + "." + randomUUID() + ".tmp";
+  fs.closeSync(fs.openSync(temporary, "wx", 0o600));
+  try {
+    const db = new sqlite.Database(temporary, { strict: true });
+    try {
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+      db.transaction(() => db.exec(SCHEMA + "PRAGMA user_version=1;")).immediate();
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } finally { db.close(); }
+    // Publish only a complete database. A peer can win first use without
+    // having its database replaced or its sidecars removed by this writer.
+    try { fs.linkSync(temporary, filename); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  } finally {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) fs.rmSync(temporary + suffix, { force: true });
+  }
+}
+
 export class WorkQueueStore {
   private db: Database;
   constructor(readonly filename = instanceWorkQueueFile(), options: { readonly?: boolean } = {}) {
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
     if (!sqlite) throw new Error("The WORK queue requires the Bun runtime.");
-    if (!options.readonly) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
-    this.db = new sqlite.Database(filename, options.readonly ? { readonly: true, strict: true } : { create: true, strict: true });
+    if (!options.readonly && !fs.existsSync(filename)) initializeQueue(sqlite, filename);
+    this.db = new sqlite.Database(filename, options.readonly ? { readonly: true, strict: true } : { readwrite: true, strict: true });
     try {
       this.db.exec("PRAGMA busy_timeout=0");
       const version = this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (!options.readonly && version === 0) {
-        this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
-        this.db.transaction(() => this.db.exec(SCHEMA + "PRAGMA user_version=1;")).immediate();
-      } else {
-        if (version !== 1) throw new Error("The WORK queue schema is unavailable.");
-        if (!options.readonly) this.db.exec("PRAGMA synchronous=FULL");
-      }
+      if (version !== 1) throw new Error("The WORK queue schema is unavailable.");
+      if (!options.readonly) this.db.exec("PRAGMA synchronous=FULL");
     } catch (error) {
       this.db.close();
       throw error;
@@ -325,10 +360,9 @@ export class WorkQueueStore {
   }
 
   private view(entry: WorkEntry, now: number): WorkEntry {
-    const reason = expiryReason(entry, now);
-    return reason ? { ...entry, status: "expired", reason,
-      updatedAt: entry.endsBy ?? entry.admitBy ?? now,
-      receipt: this.receipt(entry.id, expiryActor, entry.endsBy ?? entry.admitBy ?? now, {}) } : entry;
+    const expiry = expiryReason(entry, now);
+    return expiry ? { ...entry, status: "expired", reason: expiry.reason, updatedAt: expiry.at,
+      receipt: this.receipt(entry.id, expiryActor, expiry.at, {}) } : entry;
   }
 
   get(id: string, now: number): WorkEntry | null {
@@ -343,9 +377,9 @@ export class WorkQueueStore {
     return row ? { ...row, changedBy: row.changedBy && JSON.parse(row.changedBy) } : defaults;
   }
 
-  private event(entry: string | null, at: number, actor: WorkActor, transition: string, detail: object = {}) {
-    return Number(this.db.query("INSERT INTO work_events(entry, at, actor, transition, detail) VALUES (?,?,?,?,?)")
-      .run(entry, at, JSON.stringify(actor), transition, JSON.stringify(detail)).lastInsertRowid);
+  private event(entry: string | null, at: number, actor: WorkActor, transition: string, detail: object = {}, note: string | null = null) {
+    return Number(this.db.query("INSERT INTO work_events(entry, at, actor, transition, detail, note) VALUES (?,?,?,?,?,?)")
+      .run(entry, at, JSON.stringify(actor), transition, JSON.stringify(detail), note).lastInsertRowid);
   }
 
   replay(operation: WorkOperation, authorize: (answer: MutationReceipt) => void): MutationReceipt | null {
@@ -400,9 +434,9 @@ export class WorkQueueStore {
           + " AND pipeline_id=? AND stage_id=?").get(input.pipelineId, input.stageId!);
         if (row) {
           const previous = decode(row);
-          const reason = expiryReason(previous, now);
-          if (!reason) throw new WorkQueueError("stage-already-queued", "This stage already has a live WORK entry.");
-          this.expireEntry(previous, now, reason);
+          const expiry = expiryReason(previous, now);
+          if (!expiry) throw new WorkQueueError("stage-already-queued", "This stage already has a live WORK entry.");
+          this.expireEntry(previous, expiry);
           input = { ...input, supersedes: input.supersedes ?? (previous.project === input.project ? previous.id : null) };
         } else if (!input.supersedes) {
           const previous = this.db.query<{ id: string; status: WorkStatus }, [string, string, string, string]>(
@@ -431,13 +465,14 @@ export class WorkQueueStore {
     }).immediate();
   }
 
-  private change(entry: WorkEntry, patch: Partial<WorkEntry>, actor: WorkActor, now: number, transition: string, detail: object = {}) {
+  private change(entry: WorkEntry, patch: Partial<WorkEntry>, actor: WorkActor, now: number, transition: string,
+    detail: object = {}, note?: string) {
     const next = { ...patch, revision: entry.revision + 1, updatedAt: now };
     const fields = encode(next);
     const result = this.db.query("UPDATE work_entries SET " + fields.map(([name]) => name + "=?").join(",")
       + " WHERE id=? AND revision=?").run(...fields.map(([, value]) => value), entry.id, entry.revision);
     if (result.changes !== 1) throw new WorkQueueError("revision-conflict", "The queue item changed. Read its current revision and retry.");
-    this.event(entry.id, now, actor, transition, detail);
+    this.event(entry.id, now, actor, transition, detail, note);
     return { ...entry, ...next };
   }
 
@@ -463,7 +498,9 @@ export class WorkQueueStore {
         rank = this.fifoRank(entry, patch.priority);
         this.setPlacement(id);
       }
-      return this.change(entry, { ...patch, rank }, actor, now, "amended", { priority: patch.priority, priorityReason: patch.priorityReason });
+      const priorityChanged = patch.priority !== undefined && patch.priority !== entry.priority;
+      return this.change(entry, { ...patch, rank, ...(priorityChanged && { priorityReason: patch.priorityReason ?? null }) },
+        actor, now, "amended", { priorityChanged });
     });
   }
 
@@ -479,7 +516,9 @@ export class WorkQueueStore {
       const rank = reference ? this.neighbourRank(id, reference, Boolean(input.before))
         : priority === entry.priority ? entry.rank : this.fifoRank(entry, priority);
       if (reference || priority !== entry.priority) this.setPlacement(id, input.before, input.after);
-      return this.change(entry, { priority, priorityReason: input.reason, rank }, actor, now, "reordered", { priority });
+      const priorityChanged = priority !== entry.priority;
+      return this.change(entry, { priority, rank, ...(priorityChanged && { priorityReason: input.reason }) },
+        actor, now, "reordered", { priorityChanged }, input.reason);
     });
   }
 
@@ -551,9 +590,9 @@ export class WorkQueueStore {
       + " FROM work_entries WHERE capability_digest=? AND status IN ('admitted','running') AND id<>?").get(digest, id);
     if (!row) return;
     const entry = decode(row);
-    const reason = expiryReason(entry, now);
-    if (!reason) throw new WorkQueueError("launch-already-bound", "The launch already has a live WORK entry.");
-    this.expireEntry(entry, now, reason);
+    const expiry = expiryReason(entry, now);
+    if (!expiry) throw new WorkQueueError("launch-already-bound", "The launch already has a live WORK entry.");
+    this.expireEntry(entry, expiry);
   }
 
   start(id: string, revision: number, actor: WorkActor, now: number, binding: Binding) {
@@ -615,7 +654,7 @@ export class WorkQueueStore {
       if (!Number.isSafeInteger(extraMs) || extraMs <= 0 || extraMs > entry.limitMs / 2 || entry.limitMs + extraMs > WORK_LIMIT_MS)
         throw new WorkQueueError("invalid-extension", "The extension must be at most half the limit and keep the total within four hours.", 400);
       return this.change(entry, { limitMs: entry.limitMs + extraMs, endsBy: entry.endsBy! + extraMs }, actor, now,
-        "extended", { extraMs, reason });
+        "extended", { extraMs }, reason);
     });
   }
 
@@ -631,30 +670,50 @@ export class WorkQueueStore {
     }).immediate();
   }
 
-  private expireEntry(entry: WorkEntry, now: number, reason: Reason) {
-    const releasedAt = entry.endsBy ?? entry.admitBy ?? now;
-    return this.change(entry, { status: "expired", reason, receipt: this.receipt(entry.id, expiryActor, releasedAt, {}) },
-      expiryActor, now, "expired", { code: reason.code });
+  private expireEntry(entry: WorkEntry, { reason, at }: NonNullable<ReturnType<typeof expiryReason>>) {
+    return this.change(entry, { status: "expired", reason, receipt: this.receipt(entry.id, expiryActor, at, {}) },
+      expiryActor, at, "expired", { code: reason.code });
+  }
+
+  /** Reconcile one page while the caller holds pipeline mutation admission. */
+  reconcileTargets(install: string, after: number, now: number,
+    refusals: (entries: WorkEntry[]) => ReadonlyMap<string, RefusalReason>): number {
+    const limit = 50;
+    return this.db.transaction(() => {
+      const entries = this.db.query<WorkRow, [string, number, number]>(maintenanceQueries.targets)
+        .all(install, after, limit).map(decode);
+      const reasons = refusals(entries);
+      for (const entry of entries) {
+        const reason = reasons.get(entry.id);
+        if (reason && !expiryReason(entry, now))
+          this.change(entry, { status: "refused", reason }, engineActor, now, "refused", { code: reason.code });
+      }
+      return entries.length === limit ? entries.at(-1)!.seq : 0;
+    }).immediate();
   }
 
   /** A bounded maintenance pass; readers project the same expiry without writing. */
-  maintain(now: number, batch = 50) {
+  maintain(now: number, batch = 50, cursor?: { cancelledAfter: number }) {
     const limit = Math.max(1, Math.min(50, Math.trunc(batch)));
-    return this.db.transaction(() => {
-      const expired = this.db.query<WorkRow, { now: number; limit: number }>("SELECT " + selectEntry + " FROM work_entries"
-        + " WHERE status IN ('admitted','running') AND " + due + " ORDER BY seq LIMIT $limit").all({ now, limit });
-      for (const row of expired) {
+    const { result, next } = this.db.transaction(() => {
+      const expired = [maintenanceQueries.admitted, maintenanceQueries.running].flatMap(query =>
+        this.db.query<WorkRow, [number, number]>(query).all(now, limit))
+        .map(row => {
+          const entry = decode(row);
+          return { entry, expiry: expiryReason(entry, now)! };
+        }).sort((a, b) => a.expiry.at - b.expiry.at || a.entry.seq - b.entry.seq).slice(0, limit);
+      for (const { entry, expiry } of expired) this.expireEntry(entry, expiry);
+      const cancelled = this.db.query<WorkRow, [number, number]>(maintenanceQueries.cancelled)
+        .all(cursor?.cancelledAfter ?? 0, limit);
+      const liveRun = this.db.query("SELECT 1 FROM work_runs WHERE entry=? AND released_at IS NULL LIMIT 1");
+      const actor = this.db.query<{ actor: string }, [string]>("SELECT actor FROM work_events WHERE entry=?"
+        + " AND transition='cancelled' ORDER BY seq DESC LIMIT 1");
+      let settled = 0;
+      for (const row of cancelled) {
         const entry = decode(row);
-        this.expireEntry(entry, now, expiryReason(entry, now)!);
-      }
-      const cancelled = this.db.query<WorkRow & { cancelActor: string }, [number]>("SELECT " + selectEntry
-        + ", (SELECT actor FROM work_events WHERE entry=work_entries.id AND transition='cancelled' ORDER BY seq DESC LIMIT 1) AS cancelActor"
-        + " FROM work_entries WHERE status='running' AND json_extract(reason,'$.code')='cancelled'"
-        + " AND NOT EXISTS (SELECT 1 FROM work_runs WHERE entry=work_entries.id AND released_at IS NULL)"
-        + " ORDER BY seq LIMIT ?").all(limit - expired.length);
-      for (const { cancelActor, ...row } of cancelled) {
-        const entry = decode(row);
-        this.settle(entry, JSON.parse(cancelActor), now, { summary: entry.reason?.text });
+        if (expiryReason(entry, now) || liveRun.get(entry.id)) continue;
+        this.settle(entry, JSON.parse(actor.get(entry.id)!.actor), now, { summary: entry.reason?.text });
+        settled++;
       }
       const remove = this.db.query<{ id: string }, [number, number]>("SELECT id FROM work_entries WHERE " + finished
         + " AND updated_at<=? ORDER BY updated_at, seq LIMIT ?").all(now - WORK_RETENTION_MS, limit);
@@ -664,10 +723,13 @@ export class WorkQueueStore {
         this.db.query("DELETE FROM work_entries WHERE id=?").run(id);
       }
       this.db.query("DELETE FROM work_events WHERE seq IN (SELECT seq FROM work_events WHERE entry IS NULL AND transition='settings'"
-        + " AND at<=? AND seq<>(SELECT MAX(seq) FROM work_events WHERE entry IS NULL AND transition='settings') ORDER BY seq LIMIT ?)")
+        + " AND at<=? AND seq<>(SELECT MAX(seq) FROM work_events WHERE entry IS NULL AND transition='settings') ORDER BY at,seq LIMIT ?)")
         .run(now - WORK_RETENTION_MS, limit);
-      return { expired: expired.length, settled: cancelled.length, removed: remove.length };
+      return { result: { expired: expired.length, settled, removed: remove.length },
+        next: cancelled.length === limit ? cancelled.at(-1)!.seq : 0 };
     }).immediate();
+    if (cursor) cursor.cancelledAfter = next;
+    return result;
   }
 
   async read(now: number, filter: WorkSelection = {}, settled = 0, signal?: AbortSignal): Promise<WorkRead> {
@@ -800,11 +862,4 @@ export function workMutationReceipt(entry: WorkEntry): MutationReceipt {
 
 export function emptyWorkQueue(): WorkRead {
   return { settings: { ...defaults }, concurrencyAvailable: true, active: [], queued: [], settled: [], priorityActors: new Map() };
-}
-
-export function maintainExistingWorkQueue(now: number, filename = instanceWorkQueueFile()) {
-  if (!fs.existsSync(filename)) return;
-  const store = new WorkQueueStore(filename);
-  try { store.maintain(now); }
-  finally { store.close(); }
 }
