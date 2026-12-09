@@ -19,6 +19,7 @@ import {
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
   SEAT_TICK_CHILDREN_SHOWN_LIMIT,
   SEAT_TICK_RETIRED_WAKE_LIMIT,
+  SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT,
   SEAT_TICK_WAKE_REASON_KINDS,
   type SeatTickOutstandingWake,
   type SeatTickProjectState,
@@ -26,6 +27,7 @@ import {
   type SeatTickRetiredWake,
   type SeatTickRetirementReason,
   type SeatTickSourceGap,
+  type SeatTickTelegramFailureShown,
   type SeatTickWakeCommit,
   type SeatTickWakeReasonKind,
 } from "./types";
@@ -55,6 +57,16 @@ export function seatTickStatePath(): string {
 
 function isoOrNull(value: unknown): string | null {
   return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function normalizeTelegramFailuresShown(value: unknown[]): SeatTickTelegramFailureShown[] {
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.id !== "string" || !raw.id) return [];
+    return [{ id: raw.id, conversationId: typeof raw.conversationId === "string" ? raw.conversationId : null,
+      seatEpoch: typeof raw.seatEpoch === "number" && Number.isInteger(raw.seatEpoch) ? raw.seatEpoch : null }];
+  }).slice(-SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT);
 }
 
 /** Decode the frozen landing plan. Migration retains a gap when an
@@ -93,6 +105,10 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
         && typeof entry.version === "string" && typeof entry.line === "string",
     ) } : {}),
     ...(Array.isArray(raw.itemsShown) ? { itemsShown: conversationIds(raw.itemsShown) } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: raw.telegramFailuresShown.filter(
+      (entry): entry is { id: string; version: string } => !!entry && typeof entry === "object"
+        && typeof entry.id === "string" && typeof entry.version === "string",
+    ) } : {}),
     /* A plan written before the harvest existed names no child, and a landing
        credited from it harvests nothing — the safe direction. */
     children: conversationIds(raw.children),
@@ -304,6 +320,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     }) } : {}),
     ...(typeof raw.authRecoveredThrough === "number" && Number.isFinite(raw.authRecoveredThrough) ? { authRecoveredThrough: raw.authRecoveredThrough } : {}),
     ...(typeof raw.diskPressureShown === "string" ? { diskPressureShown: raw.diskPressureShown } : {}),
+    ...(Array.isArray(raw.telegramFailuresShown) ? { telegramFailuresShown: normalizeTelegramFailuresShown(raw.telegramFailuresShown) } : {}),
     ...(raw.memoryProblemCreditOwed && typeof raw.memoryProblemCreditOwed === "object"
       && Array.isArray((raw.memoryProblemCreditOwed as Record<string, unknown>).shown)
       ? { memoryProblemCreditOwed: {
@@ -471,6 +488,7 @@ export function seatTickStateForEpoch(row: SeatTickProjectState, seatEpoch: numb
     authCardsOwed: row.authCardsOwed,
     authCredentialObserved: row.authCredentialObserved,
     diskPressureShown: row.diskPressureShown,
+    ...(row.telegramFailuresShown?.length ? { telegramFailuresShown: row.telegramFailuresShown } : {}),
     ...(row.memoryProblemCreditOwed ? { memoryProblemCreditOwed: row.memoryProblemCreditOwed } : {}),
     eventsThrough: row.eventsThrough,
     localFinishedLaneCursor: row.localFinishedLaneCursor ?? null,
