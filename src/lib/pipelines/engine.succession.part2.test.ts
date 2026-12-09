@@ -447,7 +447,7 @@ test("a blocked historical terminal reviewer retries its unspent activation", as
   await buildRound(h, "initial build");
   await critiqueRound(h, "fail", "initial finding");
   await buildRound(h, "last budget fix");
-  seedLegacyTerminalRecheck();
+  seedLegacyTerminalRecheck({ alreadyStarted: true });
   await tickPipelines([], h.ports);
   const review = loadPipelines()[0]!.runs.find(run => run.stageId === "critique")!.attempts.at(-1)!;
   expect(review.activatedBy?.budgetRecheck).toBe(true);

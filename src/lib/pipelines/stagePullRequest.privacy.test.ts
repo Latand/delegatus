@@ -728,7 +728,7 @@ test.each([
     const attempt = lane.runs[0]!.attempts.at(-1)!;
     expect(refreshed).toBe(true);
     if (part === "clean") {
-      expect(lane.cursor?.activatedBy?.budgetRecheck).toBe(true);
+      expect(lane).toMatchObject({ state: "completed", cursor: null });
       expect(attempt.error).toContain("inspection-error");
       expect(lane.delivery?.target.pr).toBe(17);
     } else {
@@ -804,7 +804,7 @@ for (const [part, missing, content] of [
       expect(attempt.error).not.toContain(marker);
       expect(attempt.publicationTextRepair?.part).toBe(part);
     } else {
-      expect(lane.cursor?.activatedBy?.budgetRecheck).toBe(true);
+      expect(lane).toMatchObject({ state: "completed", cursor: null });
       expect(attempt.error).toContain("inspection-error");
       expect(lane.delivery?.target.pr).toBe(17);
     }

@@ -6,6 +6,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { forgeCacheView } from "./cache";
 import {
   deliveryPullRequestRepository,
+  EMPTY_FORGE_CACHE,
   githubRepositoryOfRemote,
   resolvePipelineLinks,
   resolveTaskLinks,
@@ -92,6 +93,16 @@ export function lanePullRequest(pipeline: Pipeline): { repository: string; numbe
     return repository ? { repository, number: deliveryPr } : null;
   }
   const prs = pipelineWorkLinks(pipeline).links.filter((link) => link.kind === "pr");
+  return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
+}
+
+/** A lane's own PR evidence for decisions that must survive a cold forge cache. */
+export function recordedLanePullRequest(pipeline: Pipeline): { repository: string; number: number } | null {
+  if (pipeline.delivery?.disposition === "comparison") return null;
+  if (pipeline.delivery?.target.pr) return lanePullRequest(pipeline);
+  if (pipeline.merge?.prNumber) return { repository: pipeline.merge.repository, number: pipeline.merge.prNumber };
+  const prs = pipelineWorkLinks(pipeline, EMPTY_FORGE_CACHE).links
+    .filter(link => link.kind === "pr" || link.via.includes("provenance"));
   return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
 }
 

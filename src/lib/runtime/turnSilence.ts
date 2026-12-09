@@ -78,6 +78,9 @@ export class TurnSilence {
       return () => clearTimeout(timer);
     });
   }
+  activityAtFor(turn: string | null): number | undefined {
+    return turn !== null && this.turn === turn ? this.activityAt : undefined;
+  }
   observe(event: Event, restored = false): void {
     if (!this.current()) { this.stop(); return; }
     if (event.kind === "turn-started") {

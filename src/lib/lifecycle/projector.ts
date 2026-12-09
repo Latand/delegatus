@@ -329,8 +329,9 @@ export function projectLivenessEvents(
   for (const record of records) {
     if (record.evidenceSource !== "transcript" || record.verified === false) continue;
     const subject = record.conversationId ?? record.transcriptPath;
-    const marker = record.lastRecordAt ?? "unknown";
-    const at = record.lastRecordAt ?? new Date().toISOString();
+    const timestamp = record.apiRequestAt ?? record.lastRecordAt;
+    const marker = timestamp ?? "unknown";
+    const at = timestamp ?? new Date().toISOString();
     const lineage = {
       project: record.project,
       pipelineId: record.pipeline?.pipelineId ?? null,
@@ -347,7 +348,9 @@ export function projectLivenessEvents(
         at,
         summary: record.reason === "host_gone_turn_open"
           ? `agent host is gone with the turn still open${record.pipeline ? ` while the pipeline reports ${record.pipeline.reportedState}` : ""}`
-          : `transcript silent for ${Math.round((record.silentForMs ?? 0) / 60_000)} min under a live host`,
+          : record.reason === "claude_api_request_stalled"
+            ? `Claude API request unanswered for ${Math.round((record.stalledForMs ?? 0) / 60_000)} min`
+            : `transcript silent for ${Math.round((record.silentForMs ?? 0) / 60_000)} min under a live host`,
       });
       continue;
     }
