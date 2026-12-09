@@ -3005,7 +3005,9 @@ test("a reserved quota successor survives a lost response and a busy incumbent w
     mode: "spawn", engine: "codex", model: "gpt-5.6-sol", automaticReplacement, now: AT });
   try {
     const { receipt } = await registry.beginSpawnRequestAsync({ engine: "codex", cwd: sandbox,
-      clientAttemptId: clientRequestId, transport: "structured", accountId: "account-b" });
+      clientAttemptId: clientRequestId, transport: "structured", accountId: "account-b",
+      explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Quota successor", model: "gpt-5.6-sol" } });
+    expect(receipt.membershipAdmitted).toBe(true);
     registry.recordQuotaObservations([{
       engine: "codex", accountId: "account-b", authenticated: true, observedAt: AT, authCheckedAt: AT,
       limits: { session: { usedPercent: 95, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },

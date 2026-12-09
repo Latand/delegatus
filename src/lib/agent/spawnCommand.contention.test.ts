@@ -649,7 +649,9 @@ test("Claude replacement leaves the Viewer responsive while the reservation disc
     startBoardReport: () => {},
   });
   try {
-    expect(await Promise.race([entered.promise.then(() => "reading"), rotation.then(() => "finished")])).toBe("reading");
+    const reached = await Promise.race([entered.promise.then(() => ({ phase: "reading" })),
+      rotation.then(result => ({ phase: "finished", status: result.status, code: result.body.code, error: result.body.error }))]);
+    expect(reached).toEqual({ phase: "reading" });
     const concurrent = await new Promise<Response>(resolve => setImmediate(() => resolve(GET(new Request("http://localhost/api/ready")))));
     expect(concurrent.status).toBe(400);
     expect(agentRegistry().spawnReceiptForClientAttempt(requestId)).toBeNull();

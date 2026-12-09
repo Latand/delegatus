@@ -804,7 +804,7 @@ test.each(["exhausted", "unknown", "available"])("%s quota recovery still accoun
 });
 
 test("a clear quota tick only closes a previously opened alarm and retries a refused close", async () => {
-  const rig = harness();
+  const rig = harness({});
   let held = false;
   let closeAttempts = 0;
   let openings = 0;
@@ -1151,7 +1151,12 @@ test.each([
       return;
     }
     const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : alternate;
-    expect(active.seatEpoch).toBe(sourceEpoch + 1);
+    const failedManual = scenario === "manual-failed" || scenario === "manual-cut-failed";
+    if (failedManual) {
+      const failed = orchestratorSeatFor(project).history.find(({ seat }) => seat.intent.clientRequestId === "fixture-manual-rotation");
+      expect(failed).toMatchObject({ reason: "terminal_error", seat: { seatEpoch: sourceEpoch + 1, conversationId: null } });
+    }
+    expect(active.seatEpoch).toBe(sourceEpoch + (failedManual ? 2 : 1));
     expect(active.predecessorConversationId).toBe(incumbent);
     expect(launches).toEqual([{ accountId: target, role: kind === "legatus" ? "legatus" : "orchestrator", prompt: expect.any(String) }]);
     expect(String(launches[0]?.prompt)).not.toContain(original.command.operationId);

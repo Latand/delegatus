@@ -264,6 +264,7 @@ test("a proactive no-candidate alarm survives stale probes and clears only on fr
 test("binding revocation fences a continuation at the final admission check", async () => {
   const f = harness();
   expect(bindAccountToProject("claude", "account-a", "fixture").ok).toBe(true);
+  expect(bindAccountToProject("claude", "account-b", "fixture").ok).toBe(true);
   await f.recover();
   f.h.now = RESET;
   f.h.observation.observedAt = RESET + 1;
@@ -283,7 +284,9 @@ test("operator-cancelled request does not suppress the 95% capacity alarm or rep
   if (completed.kind !== "activated") throw new Error("fixture seat intent was not activated");
   f.h.seat = { ...f.h.seat!, seatEpoch: completed.seat.seatEpoch };
   f.h.observation.usedPercent = 95;
+  setSystemTime(CUT + 1);
   await cancelSeatQuotaOnControl(f.h.seat.conversationId);
+  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
   let report = "";
   f.ports.reportRotationWait = detail => { report = detail; };
   expect(await f.recover()).toBe(true);
@@ -581,9 +584,8 @@ test("a distinct delivered request gets its own native recovery boundary after t
     expect(observation?.request?.operationId).toBe("operation-b");
     expect(observation?.evidence.terminalProviderMessage?.ts).toBe(CUT + 2000);
     await recoverSeatQuota("fixture", ports);
-    expect(readSeatQuotaObligation("fixture")?.state).toBe("cancelled");
-    expect(readSeatQuotaObligation("fixture")?.id).toBe(first.id);
-    await recoverSeatQuota("fixture", ports);
+    // Keep the new cut durable on this tick so a concurrent replacement
+    // can inherit it immediately.
     const second = readSeatQuotaObligation("fixture")!;
     expect(second.original).toMatchObject({ operationId: "operation-b", clientMessageId: "submission-b" });
     expect(second.state).toBe("owed"); expect(second.id).not.toBe(first.id);

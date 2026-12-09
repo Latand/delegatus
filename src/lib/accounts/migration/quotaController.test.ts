@@ -69,7 +69,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
   try {
     const first = controller.tick("codex");
     await entered.promise;
-    await jest.advanceTimersByTimeAsync(5);
+    jest.advanceTimersByTime(5);
     expect(await first).toBe("done");
     const observation = (id: string) => registry.quotaObservations("codex").find(sample => sample.accountId === id);
     expect(observation(spare.id)?.observedAt).toBe(new Date(now).toISOString());
@@ -79,7 +79,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
     expect(slowCalls).toBe(1);
     const revision = registry.storageDiagnostics().revision;
     late.resolve(reading(account.id, 99));
-    await jest.advanceTimersByTimeAsync(0);
+    await Bun.sleep(0);
     expect(observation(account.id)?.limits).toBeNull();
     expect(registry.storageDiagnostics().revision).toBe(revision);
   } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }

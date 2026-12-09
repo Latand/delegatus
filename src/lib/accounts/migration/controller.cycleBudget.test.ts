@@ -45,7 +45,8 @@ test("quota polling records each engine's bounded result when its provider hangs
     const ledgerFile = path.join(process.env.LLV_STATE_DIR!, "maintenance", "account-quota.json");
     const before = (() => { try { return JSON.parse(fs.readFileSync(ledgerFile, "utf8")); } catch { return {}; } })();
     scheduled!();
-    await jest.advanceTimersByTimeAsync(15);
+    jest.advanceTimersByTime(15);
+    await Bun.sleep(0);
     const ledger = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
     for (const engine of ["claude", "codex", "copilot", "antigravity"]) {
       expect(ledger[engine].length).toBeLessThanOrEqual(32);
@@ -54,7 +55,7 @@ test("quota polling records each engine's bounded result when its provider hangs
       expect(ledger[engine].at(-1).durationMs).toBeLessThan(100);
     }
     scheduled!();
-    await jest.advanceTimersByTimeAsync(0);
+    await Bun.sleep(0);
     expect(starts.sort()).toEqual(["antigravity", "claude", "codex", "copilot"]);
   } finally { stop(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); jest.useRealTimers(); }
 });

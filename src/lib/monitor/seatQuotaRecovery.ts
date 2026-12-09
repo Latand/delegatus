@@ -273,6 +273,10 @@ async function stopped(row: SeatQuotaObligation, ports: SeatQuotaRecoveryPorts):
   if (!answer.complete && !answer.stopped) throw new StructuredDispatchDeferredError("seat quota control history still being verified");
   return answer.stopped;
 }
+async function notePendingControlScan(row: SeatQuotaObligation): Promise<void> {
+  await change(row.project, current => current?.id === row.id && open(current) && sameSeat(current.seat, row.seat)
+    && current.controlThrough !== undefined ? { ...current, reason: "control history verification pending; original request retained" } : current);
+}
 function cut(observation: SeatQuotaObservation): number | null {
   const { evidence } = observation;
   const message = evidence.turn === "terminal" ? evidence.terminalProviderMessage : null;
@@ -611,6 +615,7 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   const threshold = (observation.usedPercent ?? 0) >= SEAT_QUOTA_ROTATION_PERCENT;
   let owed = row && open(row) ? row : null;
   let ready = false;
+  let controlVerified = false;
   if (owed && sameSeat(seat, owed.seat)) {
     const transferred = owed.receiptSeat !== undefined && owed.receiptSeat.conversationId !== seat.conversationId;
     const state = transferred ? "same" : quotaCutState(owed, observation);
@@ -623,8 +628,19 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
       if (!transferred) owed = await retainExhaustion(project, owed, observation, ports);
       if (owed && open(owed)) {
         const delivery = owed.state === "submitted" ? await ports.delivery?.(owed) : "absent";
-        ready = delivery !== "pending" && delivery !== "unknown" && delivery !== "delivered" && delivery !== "failed"
-          && continuationCapacity(owed, observation, ports.now()) && quotaAccountAllowed(project, observation);
+        // Advance the finite control scan while capacity is held. A fresh
+        // threshold rotation can transfer custody without dispatching a replay.
+        if ((delivery === "absent" || delivery === undefined) && (!threshold || !ports.rotate)) {
+          try {
+            if (await stopped(owed, ports)) owed = null;
+            else controlVerified = true;
+          } catch (error) {
+            if (!(error instanceof StructuredDispatchDeferredError)) throw error;
+            await notePendingControlScan(verifying);
+          }
+        }
+        ready = controlVerified && !!owed && continuationCapacity(owed, observation, ports.now())
+          && quotaAccountAllowed(project, observation);
       }
     }
   }
@@ -644,10 +660,8 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   }
   if (!owed || !open(owed)) return waiting;
   if (!sameSeat(seat, owed.seat)) return true;
-  if (ports.rotate && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
-    try {
-      if (!await stopped(owed, ports)) await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, owed);
-    } catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
+  if (ports.rotate && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
+    await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, owed);
   }
   return true;
 }
@@ -661,8 +675,7 @@ async function submitContinuation(project: string, obligation: SeatQuotaObligati
     catch (error) {
       if (error instanceof StructuredSendRefusedError) return false;
       if (!(error instanceof StructuredDispatchDeferredError)) throw error;
-      await change(project, current => current?.id === obligation.id && open(current) && sameSeat(current.seat, seat)
-        && current.controlThrough !== undefined ? { ...current, reason: "control history verification pending; original request retained" } : current);
+      await notePendingControlScan(obligation);
       return false;
     }
   };
