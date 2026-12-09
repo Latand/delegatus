@@ -6,6 +6,7 @@ import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/cl
 import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
 import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
 import { recordManagerReport } from "@/lib/bridge/service";
 import * as authority from "@/lib/orchestrator/authority";
 import { setReportTelegram } from "@/lib/projects/settings";
@@ -77,6 +78,27 @@ beforeEach(async () => {
   store = productionTelegramBotDependencies().openStore();
   store.recordLookedUpChat(group, "member", new Date(now)); service.setChat(String(group.id), "reports", true);
   await directory.route(String(group.id));
+});
+
+test("owner text fallback rechecks the verified clone before dispatch and refuses a changed pairing", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const send = port.send;
+  let preparing = false;
+  port.send = (route, input, options) => {
+    preparing = true;
+    updateRelayStore(s => ({ ...s, relays: s.relays.map(pairing => ({ ...pairing, paused: true })) }));
+    return send(route, input, options);
+  };
+  try {
+    await expect(service.sendOwnerReview({ clientRequestId: "owner-pairing-change",
+      message: { markdown: "Decision", images: [] } })).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(preparing).toBe(true);
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
 });
 
 test.each([
