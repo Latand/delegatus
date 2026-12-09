@@ -4,7 +4,8 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withHistoryDeadline, type HistoryClock } from "./historyDeadline";
 import { isTimeZone, operatorTimeZone } from "@/lib/operator/settings";
 import { ExternalRelayError, relayCall } from "./client";
-import { ownerHistoryGroupsSchema, ownerHistoryPageSchema, type OwnerHistoryPage } from "./protocol";
+import { ownerHistoryDecimalCursor, ownerHistoryFilterKeys, ownerHistoryFiltersSchema, ownerHistoryGroupsSchema,
+  ownerHistoryPageSchema, ownerHistoryScopedCursor, type OwnerHistoryPage } from "./protocol";
 import { selectOwnerDestination, type OwnerDestinationReason } from "./ownerDestination";
 import { readRelayStore, type PairedRelay } from "./store";
 import { readRelaySwitches } from "./switches";
@@ -43,16 +44,35 @@ const shared = globalThis as typeof globalThis & { [gateKey]?: Map<string, numbe
 const notBefore = shared[gateKey] ??= new Map<string, number>();
 const chatPattern = /^-[1-9][0-9]{0,18}$/;
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-const continuationSchema = z.object({ v: z.literal(1), chat: z.string().regex(chatPattern), tz: z.string().refine(isTimeZone),
-  from: z.string().regex(datePattern), to: z.string().regex(datePattern), after: z.string().regex(/^[1-9][0-9]{0,9}$/) }).strict();
+const calendarDate = z.string().regex(datePattern);
+const continuationWindow = z.object({ tz: z.string().refine(isTimeZone), from: calendarDate.optional(), to: calendarDate.optional() });
+const legacyContinuation = continuationWindow.extend({ v: z.literal(1), chat: z.string().regex(chatPattern),
+  from: calendarDate, to: calendarDate, after: ownerHistoryDecimalCursor }).strict();
+// Compact group and cursor keys keep v2 within 400 base64url characters even at the wire bounds.
+const scopedContinuation = continuationWindow.extend({ v: z.literal(2), g: z.string().regex(chatPattern),
+  c: ownerHistoryScopedCursor, ...ownerHistoryFiltersSchema.shape }).strict()
+  .refine(token => ownerHistoryFilterKeys.some(key => token[key] !== undefined) && ownerHistoryFiltersSchema.safeParse(token).success);
+type OwnerHistoryFilters = z.infer<typeof ownerHistoryFiltersSchema>;
+const continuationSchema = z.union([legacyContinuation, scopedContinuation]).transform(token => {
+  if (token.v === 1) {
+    const { chat, tz, from, to, after: cursor } = token;
+    const filters: OwnerHistoryFilters = {};
+    return { chat, tz, from, to, cursor, filters };
+  }
+  const { v: _version, g: chat, c: cursor, tz, from, to, ...filters } = token;
+  return { chat, tz, from, to, cursor, filters };
+});
+export const ownerHistoryInputSchema = z.object({ action: z.enum(["groups", "messages"]), chat: z.string().optional(),
+  from: z.string().optional(), to: z.string().optional(), cursor: z.string().max(400).optional(), limit: z.number().int().optional(),
+  ...ownerHistoryFiltersSchema.shape }).strict();
 export interface OwnerHistoryPorts { switches(): { owner_tools: boolean }; relays(): PairedRelay[]; timeZone(): string | null; now(): number; clock?: HistoryClock;
   cloneTarget?(relays: PairedRelay[]): { relay: PairedRelay; targetId: string } | null }
 export const ownerHistoryProduction: OwnerHistoryPorts = { switches: readRelaySwitches, relays: () => readRelayStore().relays, timeZone: operatorTimeZone, now: Date.now,
   cloneTarget: relays => cloneDirectory().readTarget(relays) };
 /** Production's ports with a caller that knows its own zone: a voice call, from the browser that started it. */
 export const ownerHistoryPortsIn = (timeZone: string): OwnerHistoryPorts => ({ ...ownerHistoryProduction, timeZone: () => timeZone });
-export interface OwnerHistoryQuery { tz: string; from?: string; to?: string; cursor?: string; limit?: number }
-export interface OwnerHistoryInput { action: "groups" | "messages"; chat?: string; from?: string; to?: string; cursor?: string; limit?: number }
+export interface OwnerHistoryQuery extends OwnerHistoryFilters { tz: string; from?: string; to?: string; cursor?: string; limit?: number }
+export type OwnerHistoryInput = z.infer<typeof ownerHistoryInputSchema>;
 type WireMessage = OwnerHistoryPage["messages"][number];
 export type OwnerHistoryOutcome = ReturnType<typeof unavailable> | {
   available: true; groups: Array<{ chat: string; title: string }>; privacy: string;
@@ -108,12 +128,17 @@ export async function readOwnerGroups(relay: PairedRelay, targetId: string, runt
 }
 export async function readOwnerGroupMessages(relay: PairedRelay, targetId: string, chatId: string, query: OwnerHistoryQuery, runtime: Runtime = {}) {
   return historyAttempt("messages", runtime, async (signal, observeStatus) => {
-    if (!chatPattern.test(chatId)) throw new ExternalRelayError("invalid_arguments");
+    if (!chatPattern.test(chatId) || !ownerHistoryFiltersSchema.safeParse(query).success) throw new ExternalRelayError("invalid_arguments");
     const params = new URLSearchParams({ tz: query.tz });
     for (const key of ["from", "to", "cursor", "limit"] as const) if (query[key] !== undefined) params.set(key, String(query[key]));
+    const filterParams = { since: query.since, since_message_id: query.sinceMessageId, order: query.order, message_thread_id: query.topicId };
+    for (const [key, value] of Object.entries(filterParams)) if (value !== undefined) params.set(key, String(value));
     const result = await call(relay, `/targets/${encodeURIComponent(targetId)}/owner/groups/${chatId}/messages?${params}`, 12000, runtime, signal, observeStatus);
     const parsed = ownerHistoryPageSchema.safeParse(result.body);
     if (result.status !== 200 || !parsed.success || String(parsed.data.chat_id) !== chatId || parsed.data.timezone !== query.tz)
+      throw new ExternalRelayError("malformed_response", result.status);
+    const filtered = ownerHistoryFilterKeys.some(key => query[key] !== undefined);
+    if (parsed.data.next_cursor !== null && parsed.data.next_cursor.startsWith("h1.") !== filtered)
       throw new ExternalRelayError("malformed_response", result.status);
     return parsed.data;
   });
@@ -151,34 +176,42 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
   if (!ports.switches().owner_tools) return unavailable("switch_off");
   const destination = ownerHistoryDestination(ports);
   if (destination.reason) return unavailable(destination.reason);
-  const args = z.object({ action: z.enum(["groups", "messages"]), chat: z.string().optional(), from: z.string().optional(), to: z.string().optional(),
-    cursor: z.string().max(400).optional(), limit: z.number().int().optional() }).strict().safeParse(input);
+  const args = ownerHistoryInputSchema.safeParse(input);
   if (!args.success) return unavailable("invalid_arguments");
   const { relay, targetId } = destination;
+  const { action, chat: requestedChat, from: requestedFrom, to: requestedTo, cursor: continuation, limit, ...requestedFilters } = args.data;
   try {
-    if (args.data.action === "groups") {
+    if (action === "groups") {
+      if (ownerHistoryFilterKeys.some(key => requestedFilters[key] !== undefined)) return unavailable("invalid_arguments");
       const page = await readOwnerGroups(relay, targetId, { now: ports.now, clock: ports.clock });
       if (!ports.switches().owner_tools) return unavailable("switch_off");
       return { available: true as const, groups: page.groups.map(g => ({ chat: String(g.chat_id), title: g.title })), privacy: OWNER_HISTORY_PRIVACY };
     }
-    let chat = args.data.chat, tz = ports.timeZone(), from = args.data.from, to = args.data.to, cursor: string | undefined;
-    if (args.data.cursor !== undefined) {
-      let token: z.infer<typeof continuationSchema>;
-      try { token = continuationSchema.parse(JSON.parse(Buffer.from(args.data.cursor, "base64url").toString("utf8"))); }
+    let chat = requestedChat, from = requestedFrom, to = requestedTo, tz = ports.timeZone(), filters = requestedFilters, cursor: string | undefined;
+    if (continuation !== undefined) {
+      let held: z.infer<typeof continuationSchema>;
+      try { held = continuationSchema.parse(JSON.parse(Buffer.from(continuation, "base64url").toString("utf8"))); }
       catch { return unavailable("invalid_arguments"); }
-      // MCP restores the original filters before resolving its opaque handle.
-      // Accept those filters only when they agree with the service continuation.
-      if ((chat !== undefined && chat !== token.chat) || (from !== undefined && from !== token.from)
-        || (to !== undefined && to !== token.to)) return unavailable("invalid_arguments");
-      ({ chat, tz, from, to, after: cursor } = token);
+      if ((chat !== undefined && chat !== held.chat) || (from !== undefined && from !== held.from)
+        || (to !== undefined && to !== held.to)
+        || ownerHistoryFilterKeys.some(key => filters[key] !== undefined && filters[key] !== held.filters[key]))
+        return unavailable("invalid_arguments");
+      ({ chat, tz, from, to, filters, cursor } = held);
     }
     if (!chat || !chatPattern.test(chat)) return unavailable("invalid_arguments");
     if (!tz) return unavailable("time_zone_unknown");
-    const page = await readOwnerGroupMessages(relay, targetId, chat, { tz, from, to, cursor, limit: args.data.limit }, { now: ports.now, clock: ports.clock });
+    const filtered = ownerHistoryFilterKeys.some(key => filters[key] !== undefined);
+    if (filtered && !continuationWindow.safeParse({ tz, from, to }).success) return unavailable("invalid_arguments");
+    const page = await readOwnerGroupMessages(relay, targetId, chat, { tz, from, to, cursor, limit, ...filters }, { now: ports.now, clock: ports.clock });
     if (!ports.switches().owner_tools) return unavailable("switch_off");
-    const lastDay = new Date(Date.parse(`${page.end.slice(0, 10)}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
-    const nextCursor = page.next_cursor === null ? null : Buffer.from(JSON.stringify({ v: 1, chat, tz,
-      from: page.start.slice(0, 10), to: lastDay, after: page.next_cursor })).toString("base64url");
+    let nextCursor: string | null = null;
+    if (page.next_cursor !== null) {
+      // Scoped relay cursors bind the original query. Legacy cursors pin the effective calendar dates.
+      const state = filtered ? { v: 2, g: chat, tz, from, to, c: page.next_cursor, ...filters }
+        : { v: 1, chat, tz, from: page.start.slice(0, 10),
+          to: new Date(Date.parse(`${page.end.slice(0, 10)}T00:00:00Z`) - 86400000).toISOString().slice(0, 10), after: page.next_cursor };
+      nextCursor = Buffer.from(JSON.stringify(state)).toString("base64url");
+    }
     return { available: true as const, chat, title: page.title, timeZone: page.timezone, start: page.start, end: page.end, oldestStoredAt: page.oldest_stored_at,
       editsReported: page.messages.every(m => m.edited_at !== undefined) && page.messages.length > 0,
       messages: page.messages.map(m => ({ messageId: m.message_id, sentAt: m.sent_at, author: { name: m.author.name, username: m.author.username },
