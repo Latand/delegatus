@@ -1,5 +1,5 @@
 import { cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
-import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
+import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneMethodInput, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
 import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
@@ -64,7 +64,7 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
-  persistKey?: (input: CloneSendInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
+  persistKey?: (input: CloneMethodInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
   legacyReview?: { marked: boolean }, publicationFallbacks: Record<number, string> = {}): BotTransport {
   let publicationRefused = false;
   const onPublicationRefused = () => { publicationRefused = true; };

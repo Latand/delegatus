@@ -71,7 +71,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
-  onPublicationRefused?: (input: CloneSendInput) => void | Promise<void>;
+  onPublicationRefused?: (input: CloneMethodInput) => void | Promise<void>;
   partIndex?: number;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
   payload?: CloneMethodPayload;
