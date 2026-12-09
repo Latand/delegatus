@@ -154,6 +154,8 @@ export type TelegramBotRefusal = {
   clone?: true;
   code: TelegramBotErrorCode;
   reason: string;
+  /** Retry delay stays typed metadata and is never interpolated into reason. */
+  retryAfterSeconds?: number;
   source: "send" | "check";
   at: string;
 };
@@ -166,9 +168,11 @@ export function readTelegramBotRefusals(value: unknown): TelegramBotRefusal[] {
     if (!r.bot || typeof r.bot.name !== "string" || !(r.bot.username === null || typeof r.bot.username === "string")
       || (typeof r.bot.username === "string" && !/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(r.bot.username))
       || typeof r.code !== "string" || !/^[a-z_]{1,40}$/.test(r.code) || typeof r.reason !== "string"
+      || (r.retryAfterSeconds !== undefined && (!Number.isSafeInteger(r.retryAfterSeconds) || r.retryAfterSeconds < 0))
       || (r.source !== "send" && r.source !== "check") || typeof r.at !== "string" || r.at.length > 64 || !Number.isFinite(Date.parse(r.at))) return [];
     return [{ bot: { name: scrubTelegramDiagnostic(r.bot.name).slice(0, 128), username: r.bot.username?.slice(0, 32) ?? null },
-      ...(r.clone === true ? { clone: true as const } : {}), code: r.code, reason: scrubTelegramDiagnostic(r.reason), source: r.source, at: r.at }];
+      ...(r.clone === true ? { clone: true as const } : {}), code: r.code, reason: scrubTelegramDiagnostic(r.reason),
+      ...(r.retryAfterSeconds !== undefined ? { retryAfterSeconds: r.retryAfterSeconds } : {}), source: r.source, at: r.at }];
   });
 }
 

@@ -26,7 +26,7 @@ import type { DecidePrototypeInput } from "./types";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { postPrototypeReviewToTelegram } from "./telegramPost";
-import { isTelegramDestinationConfigurationReason } from "./telegramPostFailure";
+import { isTelegramDestinationConfigurationReason, safeTelegramPost } from "./telegramPostFailure";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 
 /** The operator's answer-timer actions on the decisions route (build plan, slice 5). */
@@ -89,12 +89,12 @@ export async function resendTelegramPOST(request: NextRequest, world: PrototypeW
     if (previous?.state === "failed" && isTelegramDestinationConfigurationReason(previous.reason)) {
       const destination = ownerReviewDestination();
       if (destination.reason && destination.reason === previous.reason && destination.detail === previous.destinationDetail) {
-        return NextResponse.json({ reviewId: round.id, telegramPost: previous }, { headers: { "cache-control": "private, no-store" } });
+        return NextResponse.json({ reviewId: round.id, telegramPost: safeTelegramPost(previous) }, { headers: { "cache-control": "private, no-store" } });
       }
     }
     const key = `${round.id}:resend:${body.clientRequestId.trim()}`;
     const telegramPost = await postPrototypeReviewToTelegram(round, key);
-    return NextResponse.json({ reviewId: round.id, telegramPost }, { headers: { "cache-control": "private, no-store" } });
+    return NextResponse.json({ reviewId: round.id, telegramPost: safeTelegramPost(telegramPost) }, { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/prototype-reviews/telegram"); }
 }
 /** The project whose designated orchestrator is calling, or null. Only that

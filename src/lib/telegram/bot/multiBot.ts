@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import type { TelegramBotRefusal, TelegramChatBot, TelegramLastDelivery, TelegramPostingBot } from "./contracts";
+import { TELEGRAM_BOT_ERROR_TEXT, type TelegramBotRefusal, type TelegramChatBot, type TelegramLastDelivery, type TelegramPostingBot } from "./contracts";
 import { scrubTelegramDiagnostic } from "./diagnostics";
 import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
@@ -23,7 +23,8 @@ export type PostingBot = TelegramPostingBot & { id: string; transport: BotTransp
 export type BotAttempt = TelegramBotRefusal & { botId: string };
 export type Membership = Omit<TelegramChatBot, "name" | "username" | "assigned"> & { expiresAt: string; source: "check" | "refusal" | "update" };
 export const publicBot = (b: Pick<PostingBot, "name" | "username">) => ({ name: b.name, username: b.username });
-export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, source, at }) => ({ bot, code, reason, source, at,
+export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, retryAfterSeconds, source, at }) => ({ bot, code, reason,
+  ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}), source, at,
   ...(botId.startsWith("clone:") ? { clone: true as const } : {}) }));
 const mayFallback = (r: BotCallResult, code: string) => !r.ok && (r.classified ? r.classified.fallback : r.kind === "http"
   && ["forbidden", "bot_not_in_chat", "not_enough_rights", "token_rejected"].includes(code));
@@ -281,7 +282,9 @@ export class BotSelector {
       }
     };
     const record = async (bot: Pick<PostingBot, "id" | "name" | "username">, error: TelegramBotError, source: "send" | "check") => {
-      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code, reason: scrubTelegramDiagnostic(error.message), source, at: this.now().toISOString() };
+      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
+        reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+        ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}), source, at: this.now().toISOString() };
       const previous = attempts.findIndex(a => a.botId === bot.id);
       if (previous < 0) attempts.push(refusal); else attempts[previous] = refusal;
       // The next bot is unreachable until this transaction has committed.
@@ -483,7 +486,9 @@ export class BotSelector {
             const error = cause instanceof TelegramBotError ? cause : new TelegramBotError("chat_not_allowed", "posting permission changed");
             const bot = { id: route.id, name: route.name, username: null };
             const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
-              reason: scrubTelegramDiagnostic(error.message), source: "check", at: this.now().toISOString() };
+              reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+              ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}),
+              source: "check", at: this.now().toISOString() };
             attempts.push(refusal);
             try {
               await outboundState(this.store.filename, true, db => {

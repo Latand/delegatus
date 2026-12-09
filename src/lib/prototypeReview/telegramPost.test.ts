@@ -299,6 +299,39 @@ describe("pipeline and seat Telegram destinations", () => {
       }
     }
   });
+  test("a real 429 keeps the retry delay typed and scrubs it from the persisted refusal prose", async () => {
+    const { transport, store } = await sender();
+    const delay = 4321;
+    transport.script("sendRichMessage", refused(429, `Too Many Requests: retry after ${delay}`, { retryAfterSeconds: delay }));
+    const round = await publish(seat, form("private-rate-limit"));
+    const journal = store.sendRow("prototype-review", round.id);
+    expect(round.telegramPost).toMatchObject({ state: "failed", reason: "rate_limited",
+      reasonDetail: "TelegramBotError[rate_limited]: Telegram is rate-limiting this send" });
+    expect(journal).toMatchObject({ state: "failed", errorCode: "rate_limited", attempts: [
+      { code: "rate_limited", reason: "Telegram is rate-limiting this send", retryAfterSeconds: delay },
+    ] });
+    expect(journal!.attempts[0]!.reason).not.toContain(String(delay));
+  });
+  test("a same-key replay projects a legacy failed receipt without changing its delivery credit", async () => {
+    const { transport } = await sender();
+    const round = await publish(seat, form("legacy-replay"));
+    const legacyDetail = "private legacy provider text 7742";
+    mutatePrototypeRound(null, round.id, held => { held.telegramPost = {
+      key: `${round.id}:resend:legacy-replay-key`, state: "failed", at: "2026-10-01T00:00:00.000Z",
+      reason: "forbidden", reasonDetail: legacyDetail,
+      seatNotified: { at: "2026-10-02T00:00:00.000Z", conversationId: "conversation_old_seat", seatEpoch: 5 },
+    }; });
+    const response = await resendTelegramPOST(request({ reviewId: round.id, clientRequestId: "legacy-replay-key" }), seat);
+    const { telegramPost } = await response.json();
+    expect(response.status).toBe(200);
+    expect(telegramPost).toMatchObject({ state: "failed", reason: "forbidden",
+      reasonDetail: "TelegramBotError[forbidden]: Telegram refused permission to post",
+      seatNotified: { conversationId: "conversation_old_seat", seatEpoch: 5 } });
+    expect(JSON.stringify(telegramPost)).not.toContain(legacyDetail);
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+    expect(findPrototypeRound(null, round.id)!.telegramPost).toMatchObject({ reasonDetail: legacyDetail,
+      seatNotified: { conversationId: "conversation_old_seat", seatEpoch: 5 } });
+  });
   test("a changed destination refusal updates the stored diagnostic without a wake", async () => {
     const { transport } = await sender();
     updateRelayStore(s => ({ ...s, relays: [destinationRelay([])] }));
@@ -1245,7 +1278,13 @@ describe("Telegram failure signals end with the operator's answer", () => {
     expect(telegramIds(first)).toEqual([idOf(shownRound), idOf(other)].sort());
     const shownSignal = first.find(signal => signal.id === idOf(shownRound))!;
     expect(shownSignal.label).not.toContain(storedProse);
-    const shown = [versionOf(seatA)({ ...shownSignal, label: shownSignal.label.replace("unavailable;", `unavailable (${storedProse});`) })];
+    const legacyTaskRound = { ...telegramRound("legacy-read"), taskId: "task-legacy-read", project: "project-a",
+      telegramPost: { ...shownRound.telegramPost! } };
+    const projected = readPrototypeReviews(telegramTask([legacyTaskRound])).rounds[0]!.telegramPost;
+    expect(projected).toMatchObject({ state: "failed", reason: "unavailable", reasonDetail: "UnknownError[unavailable]: Telegram post failed unexpectedly" });
+    expect(JSON.stringify(projected)).not.toContain(storedProse);
+    const shown = [versionOf(seatA)({ ...shownSignal,
+      label: shownSignal.label.replace("UnknownError[unavailable]: Telegram post failed unexpectedly", storedProse) })];
     expect(telegramIds(signals(delivery(seatA, shown)))).toEqual([idOf(other)]);
     expect(findPrototypeRound(null, shownRound.id)!.telegramPost).toMatchObject({ key: shownRound.id, state: "failed",
       seatNotified: { conversationId: seatA.conversationId, seatEpoch: 3, at: expect.any(String) } });

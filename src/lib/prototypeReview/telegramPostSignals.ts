@@ -81,7 +81,7 @@ function telegramFailureSignals(rounds: readonly PrototypeReviewRound[], deliver
   return failing.filter(round => telegramFailureRaised(round, dismissed)).flatMap(r => {
     const post = r.telegramPost!;
     const reason = isTelegramBotErrorCode(post.reason) || post.reason === "destination_unavailable" ? post.reason : "unavailable";
-    const detail = post.failureId && post.reasonDetail ? telegramPostFailureDetail(reason) : undefined;
+      const detail = post.reasonDetail ? telegramPostFailureDetail(reason) : undefined;
     const guidance = post.state === "uncertain" ? "Check which parts reached Telegram using the existing receipt."
       : "Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId.";
     const label = (code: string, cause?: string) =>
