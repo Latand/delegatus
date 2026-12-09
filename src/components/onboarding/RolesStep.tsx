@@ -8,7 +8,7 @@ import { EngineMark } from "@/components/EngineMark";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
-import { AntigravityConfirm } from "./AntigravityConfirm";
+import { AntigravityConfirm, roleWriteRefusal } from "./AntigravityConfirm";
 import {
   antigravityMoves, configOf, ENGINE_NAME, engineAbsent, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
   type EngineStatus, type MappingCatalogItem, type MoveReceipt, type RoleMove, type RowKey,
@@ -356,7 +356,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...(catalog.revision ? { expectedRevision: catalog.revision } : {}), overrides: patchBody(changes).overrides, ...(agy.length ? { confirmAntigravity: agy.map(rowId) } : {}) }),
       });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; revision?: unknown; error?: string } | null;
+      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; revision?: unknown; error?: string; code?: string } | null;
       const answered = body?.roles ? { roles: body.roles, revision: typeof body.revision === "string" ? body.revision : null } : null;
       /* The mapping changed under the step (another window, an agent): the server answers its own catalog. The step
          shows it, and the next press writes against it. */
@@ -365,7 +365,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
         setSaveError(t("onboarding.roles.changedElsewhere"));
         return false;
       }
-      if (!response.ok || !answered) throw new Error(body?.error || `HTTP ${response.status}`);
+      if (!response.ok || !answered) throw new Error(roleWriteRefusal(body, response.status, t));
       /* What each written row was before this guide first wrote it: a second Continue adds its rows and keeps the first's.
          Only that is added to the session: a row the person changed while the write was out keeps their change. */
       const before = { ...Object.fromEntries(view.rows.filter((entry) => !sameRuntime(entry.config, entry.stored)).map((entry) => [entry.id, entry.stored])), ...session.before };

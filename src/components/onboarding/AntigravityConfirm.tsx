@@ -19,6 +19,15 @@ export function rowNames(labels: readonly string[], t: TFunction): string {
   return t("onboarding.agents.listAnd", { first: labels.slice(0, -1).join(", "), last: labels.at(-1)! });
 }
 
+/** The words for a refused `PUT /api/roles`, in the operator's language: the
+    server's own text is English only, so its two refusals of this change are
+    told here by their code. */
+export function roleWriteRefusal(body: { error?: string; code?: string } | null, status: number, t: TFunction): string {
+  if (body?.code === "antigravity_unconfirmed") return t("onboarding.agents.agyRefused");
+  if (body?.code === "role_presets_audit_unavailable") return t("onboarding.agents.auditRefused");
+  return body?.error || `HTTP ${status}`;
+}
+
 export function AntigravityConfirm({ labels, onConfirm, onCancel }: { labels: readonly string[]; onConfirm: () => void; onCancel: () => void }) {
   const { t } = useLocale();
   const titleId = useId();

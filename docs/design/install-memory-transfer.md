@@ -485,7 +485,7 @@ last line  trailer {"end":true,"records":<n>,"sha256":<hash of every byte before
 | `memory.calls` | on | call summaries and the call journals they cite, the call memory switch | charges, live sessions |
 | `memory.engine` | on when the source's memory source (`src/lib/memory/source.ts:11`) is unchosen or `engines`; offered off when it is `delegatus` (Q3) | Claude project memory per project, Codex memories, global instruction files, the operator's own skills | shipped skills (the installer links them), engine config files (regenerated), transcripts |
 | `settings.seat` | on | seat tick settings per project, monitor notes included | run state |
-| `settings.roles` | on | role overrides, review presets, workflow templates, nesting policy | — |
+| `settings.roles` | on | role overrides, review presets, workflow templates, nesting policy. The role overrides are applied through the role registry's own writer in one audited transaction (actor `transfer`, one line in `role-presets-audit.jsonl`); an import whose line cannot be stored is refused. A row that would move a role onto Antigravity is not applied: it waits as a pending item until the operator confirms it in Settings | role retirement notes (machine-local) |
 | `settings.limits` | on | project worker limits; the machine value as a suggestion only | — |
 | `settings.projects` | on | merge on review, bridge reports, report chats, display names, crowned projects, hand-made projects (name and folder name only) | aliases, remotes map, worktree map, catalog |
 | `settings.operator` | on | language, time zone, «asks you» cap, subscription API consent (to re-confirm) | setup guide progress |

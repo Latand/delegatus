@@ -7293,6 +7293,8 @@ export const en = {
   "onboarding.agents.agyConfirmBody": "Roles: {rows}. Every launch of these roles that names no engine will start on Gemini, in every project, until you change them back. Nothing changes until you confirm.",
   "onboarding.agents.agyConfirmYes": "Move to Gemini",
   "onboarding.agents.agyConfirmNo": "Keep as is",
+  "onboarding.agents.agyRefused": "The move to Antigravity (Gemini) was not confirmed, so nothing changed. Confirm it and try again.",
+  "onboarding.agents.auditRefused": "The change was not saved because its audit record could not be stored. Nothing changed.",
   "onboarding.agents.cost.light": "light",
   "onboarding.agents.cost.moderate": "moderate",
   "onboarding.agents.cost.heavy": "heavy",

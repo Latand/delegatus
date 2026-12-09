@@ -415,6 +415,49 @@ export function saveRoleMapping(patch: Partial<Record<RoleId, RoleMappingPatch>>
   return withRoleRegistryLock(() => patchAndSave(patch), writer);
 }
 
+/** A `settings.roles` row of an install transfer bundle that holds a role's
+    saved mapping: the role, its override and what the importing install held
+    for that role when the import was planned. */
+export type ImportedRoleRow = { id: RoleId; override: RoleOverride; expected: RoleOverride | undefined };
+
+/** The role row a transfer record names (`role:builder`), when its override is
+    one this install can hold. */
+export function importedRoleRow(key: string, value: unknown): { id: RoleId; override: RoleOverride } | null {
+  if (!key.startsWith("role:")) return null;
+  const id = key.slice("role:".length);
+  if (!isRoleId(id) || !isOverride(value)) return null;
+  try { return isCompatibleOverride(id, value) ? { id, override: value } : null; }
+  catch { return null; }
+}
+
+/** The mapping rows an imported override would move onto Antigravity on this
+    install now: an import never makes that move, the operator confirms it in
+    Settings. */
+export function importedRoleAntigravityMoves(id: RoleId, override: RoleOverride): string[] {
+  const held = loadRoleOverrides().overrides;
+  return rowsMovedOntoAntigravity(mergeRoleDefinitions(held), mergeRoleDefinitions({ ...held, [id]: override })).map((row) => row.row);
+}
+
+/** Apply a settings import's role rows in one registry transaction, audited
+    like every other writer (actor `transfer`). A row whose saved mapping
+    changed since the import was planned refuses the whole write, and so does
+    a row that would move onto Antigravity; a write whose audit record cannot
+    be stored throws `RoleAuditError` and changes nothing. */
+export function applyImportedRoleRows(rows: readonly ImportedRoleRow[], writer: RoleWriter): void {
+  if (!rows.length) return;
+  withRoleRegistryLock(() => {
+    const next = { ...loadRoleOverrides().overrides };
+    for (const row of rows) {
+      if (canonicalJson(next[row.id] ?? null) !== canonicalJson(row.expected ?? null)) throw new RoleStoreError(`the saved mapping of ${row.id} changed since the import was planned`);
+      next[row.id] = row.override;
+    }
+    const held = loadRoleOverrides().overrides;
+    const moved = rowsMovedOntoAntigravity(mergeRoleDefinitions(held), mergeRoleDefinitions(next));
+    if (moved.length) throw new RoleStoreError(`an import never moves a role onto Antigravity: ${moved.map((row) => row.row).join(", ")}`);
+    saveRoleOverrides(next);
+  }, writer);
+}
+
 export type RoleMappingChange =
   | { state: "stale"; current: RoleRegistrySnapshot }
   /** The patch moves rows onto Antigravity that nobody confirmed, one by one. Nothing was written. */

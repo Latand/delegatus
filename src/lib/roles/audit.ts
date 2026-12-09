@@ -14,8 +14,9 @@ export type RoleMappingAuditRow = { row: string; before: unknown; after: unknown
 
 /** Who made a write. `kind` is the caller's own class: `operator` (Settings or
     the guide, through PUT /api/roles), `manager` (the seat), `gateway` (the
-    operator's own session over MCP), `retirement` (the startup pass) or
-    `unattributed` for a caller that named nobody. */
+    operator's own session over MCP), `retirement` (the startup pass),
+    `transfer` (a settings import) or `unattributed` for a caller that named
+    nobody. */
 export type RoleMappingAuditActor = {
   kind: string;
   conversationId: string | null;
@@ -43,6 +44,9 @@ export const UNATTRIBUTED_ROLE_WRITER: RoleWriter = { actor: { kind: "unattribut
 
 /** The operator's own writes through Settings or the guide (`PUT /api/roles`). */
 export const OPERATOR_SETTINGS_WRITER: RoleWriter = { actor: { kind: "operator", conversationId: null, role: null, surface: "settings" } };
+
+/** A settings import (`settings.roles` of an install transfer bundle). */
+export const TRANSFER_ROLE_WRITER: RoleWriter = { actor: { kind: "transfer", conversationId: null, role: null, surface: "transfer" } };
 
 /** The startup pass that drops stale rows (docs/design/model-sizing-tiers.md §5). */
 export const RETIREMENT_WRITER: RoleWriter = { actor: { kind: "retirement", conversationId: null, role: null } };

@@ -16,7 +16,7 @@ import { lockedEngine } from "@/lib/roles/locks";
 import { mappingRowRefusal } from "@/lib/roles/sizing";
 import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } from "@/lib/roles/types";
 
-import { AntigravityConfirm } from "./AntigravityConfirm";
+import { AntigravityConfirm, roleWriteRefusal } from "./AntigravityConfirm";
 import { useNow } from "./programPresence";
 
 /**
@@ -739,8 +739,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
         headers: { "content-type": "application/json" },
         body: JSON.stringify(request),
       });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; resets?: RoleMappingReset[]; error?: string } | null;
-      if (!response.ok || !body?.roles) throw new Error(body?.error || `HTTP ${response.status}`);
+      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; resets?: RoleMappingReset[]; error?: string; code?: string } | null;
+      if (!response.ok || !body?.roles) throw new Error(roleWriteRefusal(body, response.status, t));
       setRoles(body.roles);
       setResets(body.resets ?? []);
       replaceRoleCatalog(body.roles);

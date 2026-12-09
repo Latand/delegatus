@@ -7223,6 +7223,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "onboarding.agents.agyConfirmBody": "Ролі: {rows}. Кожен запуск цих ролей без явно вказаного рушія стартуватиме на Gemini в усіх проєктах, доки ви не повернете їх назад. Нічого не зміниться, доки ви не підтвердите.",
   "onboarding.agents.agyConfirmYes": "Перенести на Gemini",
   "onboarding.agents.agyConfirmNo": "Залишити як є",
+  "onboarding.agents.agyRefused": "Перенесення на Antigravity (Gemini) не підтверджено, тож нічого не змінено. Підтвердіть його й повторіть.",
+  "onboarding.agents.auditRefused": "Зміну не збережено, бо не вдалося записати її в журнал. Нічого не змінено.",
   "onboarding.agents.cost.light": "легка",
   "onboarding.agents.cost.moderate": "помірна",
   "onboarding.agents.cost.heavy": "важка",
