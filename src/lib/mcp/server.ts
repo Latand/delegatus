@@ -37,6 +37,7 @@ import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
+import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
@@ -89,6 +90,29 @@ import { MCP_TOOL_CATALOG_CAPABILITY } from "./toolCatalog";
 import { proposalSchema as voiceToolProposalSchema } from "@/lib/voiceTools/contracts";
 
 export const MCP_SERVER_NAME = "viewer";
+
+/** Durable MCP replies can predate receipt scrubbing. Re-project Telegram
+    failure details on fresh answers and receipt replays alike. */
+function safePrototypeTelegramReceipts(value: unknown, seen = new WeakMap<object, unknown>(), depth = 0): unknown {
+  if (!value || typeof value !== "object" || depth > 32) return value;
+  const prior = seen.get(value);
+  if (prior) return prior;
+  if (Array.isArray(value)) {
+    const output: unknown[] = [];
+    seen.set(value, output);
+    for (const item of value) output.push(safePrototypeTelegramReceipts(item, seen, depth + 1));
+    return output;
+  }
+  const source = value as Record<string, unknown>;
+  const output: Record<string, unknown> = {};
+  seen.set(value, output);
+  for (const [key, item] of Object.entries(source)) {
+    output[key] = key === "telegramPost" && item && typeof item === "object"
+      ? safeTelegramPost(item as import("@/lib/prototypeReview/types").PrototypeTelegramPost)
+      : safePrototypeTelegramReceipts(item, seen, depth + 1);
+  }
+  return output;
+}
 
 /** Flow tools left the tool list with the flow engine. A session that still
     holds the old list gets one clear answer naming the tools that replace
@@ -3071,6 +3095,9 @@ export function createMcpToolService(
         ? undefined
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
+        if (typedTool === "read_prototype_review" || typedTool === "resend_prototype_review_telegram") {
+          result = safePrototypeTelegramReceipts(result) as McpToolResult;
+        }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can

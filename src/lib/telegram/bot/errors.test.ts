@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import path from "node:path";
 import { TelegramBotError } from "./errors";
+import { readTelegramBotRefusals } from "./contracts";
 import { BridgeReportTelegramAdmissionRefusal } from "@/lib/bridge/reportTelegram";
 
 /* The production build carries this module twice (the instrumentation bundle
@@ -55,4 +56,10 @@ test("the shared brand requires a native error, an own marker and an own allowli
     Object.defineProperty(Object.assign(new Error(), { code: "forbidden" }), brand, { get: getter }),
   ];
   for (const value of cases) expect(value instanceof TelegramBotError).toBe(false);
+});
+
+test("an invalid optional retry delay does not discard a valid refusal", () => {
+  const refusal = { bot: { name: "Primary", username: null }, code: "rate_limited", reason: "Retry later", source: "send", at: "2026-12-09T00:00:00Z" };
+  expect(readTelegramBotRefusals([{ ...refusal, retryAfterSeconds: Number.MAX_SAFE_INTEGER + 1 }])).toEqual([refusal]);
+  expect(readTelegramBotRefusals([{ ...refusal, retryAfterSeconds: 7 }])).toEqual([{ ...refusal, retryAfterSeconds: 7 }]);
 });

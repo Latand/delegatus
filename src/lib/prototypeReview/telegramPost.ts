@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
-import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail, telegramPostFailureReason } from "./telegramPostFailure";
+import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -384,7 +384,7 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
-      const reason = telegramPostFailureReason(error);
+      const reason = error instanceof TelegramBotError ? error.code : "unavailable";
       const detail = telegramPostFailureDetail(reason);
       console.warn("prototype Telegram post refused", reason, detail);
       return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason, undefined, detail);

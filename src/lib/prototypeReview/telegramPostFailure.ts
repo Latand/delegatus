@@ -1,6 +1,5 @@
 import type { OwnerDestinationReason } from "@/lib/externalRelay/ownerDestination";
 import { isTelegramBotErrorCode, TELEGRAM_BOT_ERROR_TEXT } from "@/lib/telegram/bot/contracts";
-import { TelegramBotError } from "@/lib/telegram/bot/errors";
 import type { PrototypeTelegramPost } from "./types";
 
 // Configuration refusals cannot improve on resend and do not wake the seat.
@@ -16,12 +15,6 @@ export function telegramPostFailureDetail(reason: unknown): string {
   return isTelegramBotErrorCode(reason)
     ? `TelegramBotError[${reason}]: ${TELEGRAM_BOT_ERROR_TEXT[reason]}`
     : "UnknownError[unavailable]: Telegram post failed unexpectedly";
-}
-
-/** The receipt keeps a validated code across bundles. Arbitrary thrown values
-    supply neither strings nor property getters to the diagnostic. */
-export function telegramPostFailureReason(error: unknown): string {
-  return error instanceof TelegramBotError ? error.code : "unavailable";
 }
 
 /** Old installations stored arbitrary provider prose in reasonDetail. Keep
