@@ -1,0 +1,15 @@
+{
+  "stage": "ui-fix",
+  "procedure": "git archive of the head into stage scratch, node_modules linked; per run a fresh HOME/XDG_CONFIG_HOME/TMPDIR/LLV_STATE_DIR, LLV_VIEWER_CONTROL_URL on a closed port, LLV_GATE_RUNNER=off, Chrome through a wrapper with a short TMPDIR; taskset -c 16-19 bash scripts/gate-slot.sh bun test <driver> -t <filter>, one run at a time",
+  "runs": [
+    { "driver": "src/components/kanban/kanbanBoard.browser.test.tsx", "filter": "needs-you forms only", "attempt": 1, "result": "1 fail: the one-form scene waited for a folded row, but a column holding one form opens it; every other scene held", "seconds": 585 },
+    { "driver": "src/components/kanban/kanbanBoard.browser.test.tsx", "filter": "header button holds only waiting forms", "result": "1 pass", "frames": "kanban-header/ (forms 9, 0, 27 and 2)", "seconds": 156 },
+    { "driver": "src/components/mobile/issue1671Evidence.browser.test.tsx", "filter": "counts the forms that wait", "result": "1 pass", "frames": "phone-forms/ (forms 9, 0, 27 and 2)", "seconds": 114 },
+    { "driver": "src/components/kanban/kanbanBoard.browser.test.tsx", "filter": "needs-you forms only", "attempt": 2, "result": "1 pass, failures []", "frames": "kanban-forms-only-rerun/ (forms, one, none at 1440, 1000, 440, 390; uk, en; light, dark)", "seconds": 114 }
+  ],
+  "cases": {
+    "0 forms + 5 stopped lanes": "island 0 and muted, no tab-title number, no phone ⚠; the board's stopped lanes read «Lane on hold» in grey with no column ⚠ and no Answer",
+    "1 form + 5 stopped lanes, answering removes it": "island, rail, tab title and phone ⚠ read 1; after the answer 0, the desktop button muted and the phone ⚠ gone",
+    "2 forms": "header, tab, rail, phone ⚠, sheet and seat strip read 2"
+  }
+}

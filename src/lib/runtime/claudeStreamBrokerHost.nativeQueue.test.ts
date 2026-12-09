@@ -12,6 +12,9 @@ import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "./claudeStream
 import { FileRuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
 import { StructuredDeliveryQueue } from "./structuredDeliveryQueue";
+import { claudeTranscriptPath } from "@/lib/agent/transcript";
+import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { procBackend } from "@/lib/proc";
 
 // A controlled stdio transport runs as an owned process; admission, persistence,
 // adoption, consumption and terminal handling all use the production broker.
@@ -56,6 +59,109 @@ test("adopted consumed inputs do not exhaust the replacement writer admission wi
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer-unverified", "queued-origin"] as const)(
+  "an adopted Claude broker settles only proven arrival before draining the original queue (%s)", async proof => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-stalled-admission-"));
+    const sessionId = nativeUuid(990);
+    const conversationId = "conversation_claude_stall_fixture";
+    let now = 0;
+    let host: ClaudeStreamBrokerHost | undefined;
+    let journal: RuntimeJournal | undefined;
+    try {
+      const f = await admissionFixture(directory, sessionId, () => now);
+      const ledger = new FileClaudeDeliveryLedger(f.ledgerDirectory);
+      const original = { id: "fixture-incumbent", text: "fixture original task" };
+      const inputUuid = nativeUuid(991);
+      const writer = { sessionId, writerId: nativeUuid(992),
+        process: { pid: process.pid, startIdentity: proof === "writer-unverified"
+          ? procBackend.processIdentity(process.pid)! : "fixture-retired-process" },
+      };
+      await ledger.recordNativeIntent(sessionId, original, proof === "queued-origin" ? "queued-next-turn" : "turn-started", {
+        ...writer, version: 1, intent: "may-have-written", inputUuid,
+      });
+      const originalDigest = ledger.load(sessionId)[0]!.entry.contentDigest;
+      f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: original.id });
+      if (proof === "durable-arrival") expect(await ledger.recordNativeConsumed(sessionId, {
+        ...writer, version: 1, inputUuid, canonicalUuid: inputUuid,
+        entryId: original.id, turnId: original.id, contentDigest: originalDigest,
+      })).toBe("accepted");
+      if (proof === "terminal") expect(await ledger.confirmNativeResult(sessionId, {
+        ...writer, version: 1, resultUuid: nativeUuid(993), inputUuids: [inputUuid], turnId: original.id, status: "completed",
+      })).toBe("accepted");
+      const promptAt = Date.parse(ledger.load(sessionId)[0]!.queuedAt!) + 1;
+      const requestAt = promptAt + 1;
+      now = requestAt + (proof === "consumed" ? 3 * 60_000 : DEFAULT_STALL_AFTER_MS);
+      const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      fs.writeFileSync(transcript, [
+        { type: "user", uuid: inputUuid, sessionId, timestamp: new Date(promptAt).toISOString(),
+          message: { role: "user", content: proof === "digest-mismatch" ? "fixture unrelated prompt" : original.text } },
+        { type: "api-request", id: "fixture-stalled-api", timestamp: new Date(requestAt).toISOString() },
+        { type: "tools-used", tools: ["Read"] },
+        { type: "last-prompt", lastPrompt: original.text },
+        { type: "session-owner", sessionId },
+        { type: "atis-latch" },
+        { type: "api-request-route", route: "messages" },
+        { type: "data-flow-records", records: [] },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      const runtimeFile = path.join(directory, "journal.sqlite");
+      journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
+      journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+        conversationId, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker", host: "hosted", turn: "idle",
+        activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+      } });
+      const followup = { kind: "send" as const, operationId: "fixture-followup", idempotencyKey: "fixture-followup",
+        conversationId, text: "fixture queued message", policy: "queue" as const };
+      journal.executeOperation(followup);
+      const drain = (current: RuntimeJournal) => new StructuredDeliveryQueue({
+        effects: async (kinds, after) => current.effectBatch(100, kinds, after),
+        status: async id => current.operationResult(id)?.receipt ?? null,
+        hostClaim: async () => "fixture-writer",
+        transition: async (...args) => { current.transitionOperation(...args); },
+      }, () => host!).drain();
+      const accepted = proof === "consumed" || proof === "durable-arrival" || proof === "terminal";
+      host = await f.open(true);
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal");
+      await drain(journal);
+      if (accepted) {
+        await f.until(() => journal!.operationResult(followup.operationId)?.receipt.status === "delivered");
+        expect(await host.send(original)).toMatchObject({ outcome: "turn-started", turnId: original.id });
+        await f.finish(host, [followup.operationId]);
+        expect(host.resumeDeliveryUnresolved).toBe(false);
+        // Later progress on a different turn hides the original open request.
+        fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: new Date(now).toISOString(),
+          message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixture follow-up completed." }] } }) + "\n");
+      } else {
+        expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
+          status: "queued", reason: expect.stringContaining("native-evidence-uncertain"),
+        });
+        await expect(host.send(original)).rejects.toThrow("uncertain");
+      }
+      await host.release();
+      journal.close();
+      journal = new RuntimeJournal(runtimeFile, { structuredHosts: true });
+      f.store.invalidate(sessionId);
+      host = await f.open(true);
+      expect(host.resumeDeliveryUnresolved).toBe(proof !== "terminal" && !accepted);
+      const heldTurns = f.store.load(sessionId).filter(event => event.kind === "item" && event.turnId === original.id);
+      expect(heldTurns).toHaveLength(accepted && proof !== "terminal" ? 1 : 0);
+      journal.executeOperation(followup);
+      await drain(journal);
+      expect(journal.operationResult(followup.operationId)?.receipt).toMatchObject({
+        conversationId, operationId: followup.operationId, status: accepted ? "delivered" : "queued",
+      });
+      expect(new FileClaudeDeliveryLedger(f.ledgerDirectory).load(sessionId)[0]).toMatchObject({
+        entry: { id: original.id }, delivered: accepted, native: { inputUuid },
+      });
+      expect(f.wire.map(frame => frame.message)).toHaveLength(accepted ? 1 : 0);
+    } finally {
+      await host?.release();
+      journal?.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
 
 test.each([false, true])("native intent refusal preserves the correct write fence (unknown append: %s)", async uncertain => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-intent-refusal-"));

@@ -232,6 +232,14 @@ The inspected main releases a Claude stdio host during Viewer demotion: `release
 
 After host death, reopen the existing journal and ledger and resume only through the supported adoption path. Preserve original input IDs and image references. New unactuated entries may proceed after a safe boundary. A possibly written entry without exact evidence remains unconfirmed and fenced. No automatic replay under a fresh operation ID is part of recovery.
 
+### Unanswered API requests
+
+`agent_activity` reports `claude_api_request_stalled` when a stable Claude tail still ends at a timestamped API request after the existing stall interval, ten minutes by default. The compact and full answers carry `apiRequestAt` and measure `stalledForMs` from that request. Newer streamed activity supersedes the request-only tail. Provider retry, operator attention and known tool work retain their own activity states.
+
+An exact native terminal receipt also closes the request for the current writer. It must match the canonical prompt preceding the request and the registered process. Activity can report the proven idle turn, and resume reuses the broker without requesting a replacement. Recovery repeats the receipt check before signalling, including after survivor capture.
+
+Explicit resume can replace the owned Claude process after verifying the same generation, request, process and captured tree through the existing termination path. Live termination requires the Linux process-tree proof used by host retirement. On adoption, an exact canonical prompt can confirm a dead writer's idle-origin native input under its original receipt. The saved UUID, session, payload digest and request ordering all have to agree. A queued-origin echo or an unresolved input keeps its fence. When arrival is proven and the original turn still lacks a terminal result, resume reports `held` with `claude-delivery-unresolved` across retries and adoption. Independent follow-ups can drain under their existing operations.
+
 ## Parallel changes and implementation base
 
 Before implementation, refresh main and PR #3934's exact state. If merged, build on main containing it. Otherwise merge that branch with a merge commit under the implementation stage's authority; retain its native test and verification history. This design stage performs no merge. Do not recreate its queue fixture, journal wiring, lifecycle assertions or member receipts. Forge comparison shows its inspected head is a merge with parents `2f2bb8ebd0851cd6a2676ea1c17ee39f94fe20ab` (the reviewed head) and `3c086dfc91aa650bfabe0417eaeaf74604745d3f`; neither owned test/document blob changed between the reviewed and merge heads. Renew that comparison when its head moves.

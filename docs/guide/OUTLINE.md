@@ -752,8 +752,8 @@ Deliberately outside part 1, each with the planned page that takes it:
   out-of-memory recovery) → *Pipelines in depth*;
 - adding accounts and compatible providers, project account bindings, the
   role table and its costs → *Accounts, limits and roles*;
-- the learned-rules window, the curator, shared memory and the OpenRouter key,
-  **Asks you** → *Memory*;
+- the learned-rules window, the curator, shared memory and the OpenRouter key
+  → *Memory*;
 - phone layout and push notifications → *From your phone*;
 - dictation, read aloud, voice conversation, Voice Delegatus settings and
   spend → *Voice*;
