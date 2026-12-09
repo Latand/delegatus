@@ -50,11 +50,11 @@ test("owner history walks three service pages with opaque cursors and retained d
   } finally { await double.close(); }
 });
 
-// Match the relay's filtered page envelope and message fields, including a forum topic.
+// Match the relay's shape 2 filtered page, including its edit field and forum topic.
 const filteredPage = {
   chat_id: -101, title: "Example group", timezone: "UTC", start: "2026-10-12T00:00:00+00:00",
   end: "2026-10-13T00:00:00+00:00", oldest_stored_at: "2026-10-12T06:00:00Z",
-  messages: [{ message_id: 6, sent_at: "2026-10-12T06:00:00.123456Z",
+  messages: [{ message_id: 6, sent_at: "2026-10-12T06:00:00.123456Z", edited_at: "2026-10-12T06:15:00Z",
     author: { user_id: 77, name: "Member", username: null }, from_assistant: false, thread_id: 5,
     reply_to_message_id: 0, text: "Hello", media: null, truncated: false }],
 };
@@ -96,7 +96,11 @@ test.each([
   try {
     double.state.forced = { body: { ...page, next_cursor: relayCursor } };
     const first = await readOwnerHistory(request, ports);
-    expect(first).toMatchObject({ available: true, start, end, messages: [{ messageId: 6, topicId: 5 }] });
+    expect(first).toMatchObject({
+      available: true, start, end, editsReported: true,
+      messages: [{ messageId: 6, topicId: 5, editedAt: page.messages[0].edited_at }],
+    });
+    expect(double.state.historyVersion).toBe("2");
     expect(double.state.exchanges.at(-1)?.request).toEqual({ method: "GET", path: "/v1/targets/first/owner/groups/-101/messages",
       query: [...baseQuery, ...wire] });
     if (!first.available || !("nextCursor" in first) || first.nextCursor === null) throw new Error("missing continuation");
@@ -112,9 +116,12 @@ test.each([
     timeZone = "America/New_York";
     double.state.now += 86400000;
     const nextId = filters.order === "newest-first" ? 5 : 7;
-    double.state.forced = { body: { ...page, messages: [{ ...page.messages[0], message_id: nextId }], next_cursor: null } };
+    double.state.forced = { body: { ...page, messages: [{ ...page.messages[0], message_id: nextId, edited_at: null }], next_cursor: null } };
     const second = await readOwnerHistory({ action: "messages", cursor: continuation }, ports);
-    expect(second).toMatchObject({ available: true, timeZone: "UTC", start, end, messages: [{ messageId: nextId, topicId: 5 }], nextCursor: null });
+    expect(second).toMatchObject({
+      available: true, timeZone: "UTC", start, end, editsReported: true,
+      messages: [{ messageId: nextId, topicId: 5, editedAt: null }], nextCursor: null,
+    });
     expect(double.state.exchanges.at(-1)?.request.query).toEqual([...baseQuery, ["cursor", relayCursor], ...wire]);
   } finally { await double.close(); }
 });

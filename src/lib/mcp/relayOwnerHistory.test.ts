@@ -8,6 +8,7 @@ import { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, type McpTo
 import { productionDomainDependencies, viewerMcpBindings } from "./bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { historyOwnerRun } from "@/lib/externalRelay/ownerHistory.caller.fixture";
+import { McpPageCursorStore } from "./pageCursors";
 
 test("history always observes fresh data, never reads or writes receipts even with an explicit key", async () => {
   let calls = 0;
@@ -40,25 +41,47 @@ test("filtered messages continue through the MCP handle and the Viewer route", a
       return response.json();
     },
   };
-  const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
-  const call = (args: Record<string, unknown>) => service.callTool("relay_owner_history", { action: "messages", ...args });
+  const cursorStoreKey = Symbol.for("delegatus.mcp.pageCursors");
+  const cursorStores = globalThis as typeof globalThis & { [cursorStoreKey]?: McpPageCursorStore };
+  const previousCursorStore = cursorStores[cursorStoreKey];
+  let cursorTime = double.state.now;
+  let issued = 0;
   const upstreamCursor = `h1.${"Yz0_-A".repeat(9)}Yz0_A`;
   const page = { chat_id: -101, title: "Example group", timezone: "UTC", start: "2026-10-10T00:00:00+00:00",
     end: "2026-10-13T00:00:00+00:00", oldest_stored_at: "2026-10-09T09:00:00Z" };
   try {
-    double.state.forced = { body: { ...page, messages: [{ ...syntheticMessages[5], thread_id: 5 }], next_cursor: upstreamCursor } };
+    cursorStores[cursorStoreKey] = new McpPageCursorStore({
+      now: () => cursorTime,
+      token: () => String(++issued).padStart(22, "0"),
+    });
+    const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+    const call = (args: Record<string, unknown>) => service.callTool("relay_owner_history", { action: "messages", ...args });
+    const firstEdit = "2026-10-10T09:15:00Z";
+    double.state.forced = {
+      body: { ...page, messages: [{ ...syntheticMessages[5], thread_id: 5, edited_at: firstEdit }], next_cursor: upstreamCursor },
+    };
     const first = await call({ chat: "-101", from: "2026-10-10", to: "2026-10-12", sinceMessageId: 2, order: "newest-first", topicId: 5 });
-    expect(first).toMatchObject({ ok: true, available: true, messages: [{ messageId: 6, topicId: 5 }] });
+    expect(first).toMatchObject({
+      ok: true, available: true, editsReported: true, messages: [{ messageId: 6, topicId: 5, editedAt: firstEdit }],
+    });
     if (!first.ok || typeof first.nextCursor !== "string") throw new Error("missing MCP cursor");
     expect(first.nextCursor).toHaveLength(22);
     const dates = [["tz", "UTC"], ["from", "2026-10-10"], ["to", "2026-10-12"]];
     const filters = [["since_message_id", "2"], ["order", "newest-first"], ["message_thread_id", "5"]];
+    expect(double.state.historyVersion).toBe("2");
     expect(double.state.exchanges.at(-1)?.request.query).toEqual([...dates, ...filters]);
 
-    double.state.forced = { body: { ...page, messages: [{ ...syntheticMessages[4], thread_id: 5 }], next_cursor: null } };
-    expect(await call({ cursor: first.nextCursor })).toMatchObject({ ok: true, available: true, messages: [{ messageId: 5, topicId: 5 }], nextCursor: null });
+    cursorTime += 1_000;
+    const secondEdit = "2026-10-10T09:10:00Z";
+    double.state.forced = {
+      body: { ...page, messages: [{ ...syntheticMessages[4], thread_id: 5, edited_at: secondEdit }], next_cursor: null },
+    };
+    expect(await call({ cursor: first.nextCursor })).toMatchObject({
+      ok: true, available: true, editsReported: true, messages: [{ messageId: 5, topicId: 5, editedAt: secondEdit }], nextCursor: null,
+    });
     expect(double.state.exchanges.at(-1)?.request.query).toEqual([...dates, ["cursor", upstreamCursor], ...filters]);
   } finally {
+    cursorStores[cursorStoreKey] = previousCursorStore;
     setCallerConversationResolverForTests(null);
     for (const spy of spies) spy.mockRestore();
     await double.close();
