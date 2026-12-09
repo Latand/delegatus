@@ -1379,7 +1379,7 @@ export async function runClaimedRequest(
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.

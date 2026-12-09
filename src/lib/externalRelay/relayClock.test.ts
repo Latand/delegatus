@@ -92,6 +92,19 @@ test("the owner's first turn and the follow-up turn carry the zone, the local no
   }
 });
 
+test("a row sent with a numeric offset keeps it in sent_at and shows the same instant locally in every prompt", () => {
+  setSystemTime(new Date(WINTER));
+  // 08:45:10-05:00 is 13:45:10Z, which is 15:45:10 in the owner's zone.
+  const r = request("2026-01-20T08:45:10-05:00");
+  const owner = ownerTierFor({ ownerTier: true }, r)!;
+  const record = { seen: [], staticDigest: null } as unknown as RelayConversation;
+  for (const prompt of [ownerRunPrompt(r, owner, 30), ownerContinuationPrompt(r, owner, 30, { seen: [], staticDigest: null }).prompt,
+    answerPrompt(r), conversationTurnPrompt(r, record, "[round]").prompt]) {
+    expect(rowsOf(prompt).find(row => row.id === "m1")).toMatchObject({ sent_at: "2026-01-20T08:45:10-05:00", sent_at_local: "2026-01-20T15:45:10+02:00" });
+    expect(Date.parse(rowsOf(prompt).find(row => row.id === "m1")!.sent_at_local as string)).toBe(Date.parse(WINTER));
+  }
+});
+
 test("a follow-up whose static sections are unchanged still reads a fresh clock and keeps its digest", () => {
   setSystemTime(new Date(WINTER));
   const r = request(WINTER);

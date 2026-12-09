@@ -2,10 +2,11 @@ import { isTimeZone, operatorTimeZone } from "@/lib/operator/settings";
 import { voiceClock, type VoiceClock } from "@/lib/voiceCompanion/voiceClock";
 
 /*
- * The clock every relay turn reads. Message times arrive from the service in UTC (`sent_at`, suffix Z); a model that
- * reads one as the owner's wall clock is off by the zone's offset whenever it names a time. Each turn therefore carries
- * the owner's IANA zone and the current local time, and each conversation row carries its own time in that zone beside
- * the unchanged UTC field.
+ * The clock every relay turn reads. Message times arrive from the service as timestamps with their own offset (`sent_at`,
+ * usually UTC with suffix Z); a model that reads one as the owner's wall clock is off by the difference whenever it names
+ * a time. Each turn therefore carries the owner's IANA zone and the current local time, and each conversation row
+ * carries its own time in that zone beside the unchanged source field. A near-limit owner prompt that cannot afford the
+ * row times without losing history moves to the context file, or for a receiver that cannot read one, shows less clock.
  *
  * The zone is the installation's operator setting (the one the board and the voice companion already read), else the
  * zone this host resolves, else plain UTC said as unknown. Offsets come from the zone's rules at each instant, so a row
@@ -52,5 +53,5 @@ export function relayClockSection({ clock, now }: RelayClock): string {
   const body = { time_zone: clock.known ? clock.timeZone : null, utc_offset: clock.offset(at), now_local: clock.iso(at),
     weekday: weekdayOf(clock.timeZone, at), now_utc: new Date(at).toISOString() };
   const zone = clock.known ? `the owner's time zone, ${clock.timeZone}` : "UTC, because the owner's time zone is unknown; say so when you name a time";
-  return `<owner_clock>\n${JSON.stringify(body)}\n</owner_clock>\n[Times for people are stated and computed in ${zone}. sent_at in <conversation> is UTC; sent_at_local is the same moment in that zone. Never read a UTC time as the owner's local time.]`;
+  return `<owner_clock>\n${JSON.stringify(body)}\n</owner_clock>\n[Times for people are stated and computed in ${zone}. sent_at in <conversation> is the source timestamp with its own offset (Z means UTC), never the owner's local time; sent_at_local, where a row has it, is the same moment in that zone. State any time you tell people in that zone.]`;
 }
