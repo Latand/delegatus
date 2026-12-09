@@ -362,8 +362,12 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     // reconciles it under this same key without issuing a duplicate send.
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
+    const priorReceiptMayBeUnresolved = !(current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited");
     const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"]) => {
-      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(), ...(reason ? { reason } : {}),
+      const reconcileClientRequestId = current.telegramPost?.reconcileClientRequestId
+        ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined);
+      const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(),
+        ...(reconcileClientRequestId ? { reconcileClientRequestId } : {}), ...(reason ? { reason } : {}),
         ...(destinationDetail ? { destinationDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
       return post;
@@ -376,7 +380,8 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       const fallback = renderBounded({ ...copy, slides: [] });
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
-        reconcileClientRequestId: current.telegramPost?.key !== key ? current.telegramPost?.key : undefined,
+        reconcileClientRequestId: current.telegramPost?.reconcileClientRequestId
+          ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined),
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
         plainReview: () => ({ link: prototypeTelegramLink(current),
           text: renderReview({ ...copy, slides: [] }, true, false, false).plainText ?? "" }),

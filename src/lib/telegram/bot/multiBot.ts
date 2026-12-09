@@ -17,6 +17,7 @@ export interface PostingAuthority {
   publicationKind?: ClonePublicationKind;
   legacyReview?: { marked: boolean };
   publicationFallbacks?: Record<number, string>;
+  publicationPlan?: Record<number, boolean>;
   beforeBot?: (bot: PostingBot) => Promise<void>;
   senderId?: string;
 }
@@ -372,10 +373,15 @@ export class BotSelector {
                   keys.__publication_fallbacks = JSON.stringify(saved);
                 }
                 let resumePlan = row.resume_plan;
-                if (publicationFallback && resumePlan) {
+                if (resumePlan) {
                   try {
                     const plan = JSON.parse(resumePlan) as Record<string, unknown>;
-                    if (plan.method === "sendMessage" && typeof plan.text === "string" && typeof plan.marked === "boolean")
+                    if (plan.kind === "rich-review" && Array.isArray(plan.publicationMarked)
+                      && plan.publicationMarked.every(value => typeof value === "boolean") && part >= 0 && part < plan.publicationMarked.length) {
+                      const publicationMarked = [...plan.publicationMarked];
+                      publicationMarked[part] = input.publication_kind !== undefined;
+                      resumePlan = JSON.stringify({ ...plan, publicationMarked });
+                    } else if (publicationFallback && plan.method === "sendMessage" && typeof plan.text === "string" && typeof plan.marked === "boolean")
                       resumePlan = JSON.stringify({ ...plan, marked: false, fallbackKey: input.client_key });
                   } catch { /* Non-JSON plans retain their immutable digest; the fallback key still records the exact wire variant. */ }
                 }
@@ -388,7 +394,7 @@ export class BotSelector {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }, publicationKind, authority?.legacyReview, authority?.publicationFallbacks) };
+            }, publicationKind, authority?.legacyReview, authority?.publicationFallbacks, authority?.publicationPlan) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;

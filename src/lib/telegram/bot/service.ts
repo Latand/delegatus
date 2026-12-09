@@ -81,6 +81,8 @@ export interface TelegramRichMessage {
 const PROTOTYPE_REVIEW_CALLER = "prototype-review";
 
 type PlainReviewPlan = { method: "sendMessage"; text: string; senderId: string; marked: boolean; fallbackKey?: string };
+type RichReviewPlan = { kind: "rich-review"; method: "sendRichMessage"; senderId: string; digest: string; publicationMarked: boolean[];
+  parts: TelegramRichMessage[] };
 
 function readPlainReviewPlan(plan: string): PlainReviewPlan {
   try {
@@ -92,6 +94,38 @@ function readPlainReviewPlan(plan: string): PlainReviewPlan {
         ...(saved.fallbackKey ? { fallbackKey: saved.fallbackKey } : {}) };
   } catch { /* An unreadable plan cannot be replayed safely. */ }
   throw new TelegramBotError("send_uncertain", "the original review text plan is unavailable; keep the same review key");
+}
+function readRichReviewPlan(plan: string): RichReviewPlan {
+  try {
+    const saved = JSON.parse(plan) as { kind?: unknown; method?: unknown; senderId?: unknown; digest?: unknown; publicationMarked?: unknown;
+      parts?: Array<{ markdown?: unknown; plainText?: unknown; images?: Array<{ id?: unknown; type?: unknown; base64?: unknown }> }> };
+    if (saved.kind !== "rich-review" || saved.method !== "sendRichMessage" || typeof saved.senderId !== "string"
+      || typeof saved.digest !== "string" || !/^sendRichMessage:[a-f0-9]{64}$/.test(saved.digest)
+      || !Array.isArray(saved.publicationMarked) || saved.publicationMarked.length < 1 || saved.publicationMarked.length > 50
+      || !saved.publicationMarked.every(value => typeof value === "boolean")
+      || !Array.isArray(saved.parts) || saved.parts.length !== saved.publicationMarked.length) throw new Error("invalid plan");
+    const parts = saved.parts.map(part => {
+      if (!part || typeof part.markdown !== "string" || !part.markdown || typeof part.plainText !== "undefined" && typeof part.plainText !== "string"
+        || !Array.isArray(part.images) || part.images.length > 50) throw new Error("invalid part");
+      const images = part.images.map(image => {
+        if (!image || typeof image.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(image.id)
+          || typeof image.type !== "string" || typeof image.base64 !== "string" || image.base64.length > 14_000_000
+          || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(image.base64)) throw new Error("invalid image");
+        return { id: image.id, blob: new Blob([Buffer.from(image.base64, "base64")], { type: image.type }) };
+      });
+      return { markdown: part.markdown, ...(part.plainText === undefined ? {} : { plainText: part.plainText }), images };
+    });
+    if (!saved.senderId || parts.some(part => new Set(part.images.map(image => image.id)).size !== part.images.length))
+      throw new Error("invalid sender or image identity");
+    return { kind: "rich-review", method: "sendRichMessage", senderId: saved.senderId, digest: saved.digest,
+      publicationMarked: [...saved.publicationMarked] as boolean[], parts };
+  } catch { throw new TelegramBotError("send_uncertain", "the original review message plan is unavailable; keep the same review key"); }
+}
+async function serializeRichReviewPlan(plan: RichReviewPlan): Promise<string> {
+  return JSON.stringify({ ...plan, parts: await Promise.all(plan.parts.map(async part => ({ markdown: part.markdown,
+    ...(part.plainText === undefined ? {} : { plainText: part.plainText }), images: await Promise.all(part.images.map(async image => ({
+      id: image.id, type: image.blob.type, base64: Buffer.from(await image.blob.arrayBuffer()).toString("base64"),
+    }))) }))) });
 }
 function richMessageParams({ markdown, images }: TelegramRichMessage, topicId: number | null = null): Record<string, unknown> {
   return {
@@ -472,6 +506,17 @@ export class TelegramBotService {
   }
   private selection(chat: ChatRow, caller: string, key: string, capability: "canPost" | "canSendPhotos" | "canSendDocuments",
     authority?: PostingAuthority & { owner?: () => void }) {
+    if (!authority?.publicationFallbacks) {
+      const saved = this.store().sendRow(caller, key)?.cloneKeys.__publication_fallbacks;
+      if (saved) {
+        try {
+          const parsed = JSON.parse(saved) as Record<string, unknown>;
+          if (Object.entries(parsed).some(([part, clientKey]) => !/^-?\d+$/.test(part) || typeof clientKey !== "string" || !clientKey))
+            throw new Error("invalid fallback keys");
+          authority = { ...authority, publicationFallbacks: Object.fromEntries(Object.entries(parsed).map(([part, clientKey]) => [Number(part), clientKey as string])) };
+        } catch { throw new TelegramBotError("send_uncertain", "the saved clone publication key is unavailable; keep the same send key"); }
+      }
+    }
     return this.selector().selection(chat, caller, key, capability, id => this.deps.publicationTarget?.(id) ?? null, (bot, destinationChatId) => {
       if (authority?.owner) authority.owner();
       else {
@@ -1434,9 +1479,14 @@ export class TelegramBotService {
     const limits = route?.send?.limits;
     const ownerClone = !notice && route && isCloneOwnerChat(route) && this.deps.clones?.valid(route, selected.chatId) ? route : null;
     let plainReview: PlainReviewPlan | undefined;
+    let richReview: RichReviewPlan | undefined;
     if (priorPlan?.startsWith("{")) {
-      plainReview = readPlainReviewPlan(priorPlan);
-      if (!ownerClone || cloneSenderIdentity(ownerClone) !== plainReview.senderId)
+      let kind: unknown;
+      try { kind = (JSON.parse(priorPlan) as { kind?: unknown }).kind; } catch { /* The parser below returns the safe refusal. */ }
+      if (kind === "rich-review") richReview = readRichReviewPlan(priorPlan);
+      else plainReview = readPlainReviewPlan(priorPlan);
+      const senderId = richReview?.senderId ?? plainReview?.senderId;
+      if (!ownerClone || cloneSenderIdentity(ownerClone) !== senderId)
         throw new TelegramBotError("chat_not_allowed", "the original review clone or pairing changed");
     }
     if (!route && !this.storedBotId()) throw new TelegramBotError("bot_not_connected", "no verified clone or receiving bot for the paired owner's private chat");
@@ -1453,8 +1503,15 @@ export class TelegramBotService {
       return !!payload && cloneMultipartFits(payload, limits);
     } : undefined;
     const marked = route && fitsMarked && this.deps.clones?.supportsPublicationKind?.(route);
-    let parts = limits?.methods.includes("sendRichMessage")
-      ? await renderParts?.(limits, marked ? fitsMarked : undefined) ?? [input.message] : undefined;
+    let parts = richReview?.parts;
+    if (!parts && limits?.methods.includes("sendRichMessage")) {
+      try { parts = await renderParts?.(limits, marked ? fitsMarked : undefined) ?? [input.message]; }
+      catch (error) {
+        if (!(error instanceof TelegramBotError) || error.code !== "document_too_large") throw error;
+        // A local multipart bound says nothing about whether this same clone
+        // can accept the bounded text form and its full link.
+      }
+    }
     const makePlainReview = (): PlainReviewPlan | undefined => {
       const hasRichMethod = limits?.methods.includes("sendRichMessage") === true;
       if (!ownerClone || limits && !limits.methods.includes("sendMessage") && hasRichMethod) return undefined;
@@ -1474,7 +1531,7 @@ export class TelegramBotService {
       return { method: "sendMessage", text, senderId,
         marked: input.publicationKind === "form" && this.deps.clones?.supportsPublicationKind?.(ownerClone) === true };
     };
-    if (!plainReview && ownerClone && (!limits?.methods.includes("sendRichMessage") || !parts?.length
+    if (!plainReview && !richReview && ownerClone && (!limits?.methods.includes("sendRichMessage") || !parts?.length
       || !parts.every(part => {
         const params = { ...richMessageParams(part), chat_id: Number(selected.chatId) };
         const common = cloneInput(ownerClone, PROTOTYPE_REVIEW_CALLER, input.clientRequestId.trim(), params, 0,
@@ -1485,10 +1542,20 @@ export class TelegramBotService {
       plainReview = makePlainReview();
       if (plainReview) parts = undefined;
     }
-    const alternateCloneParts = renderParts && limits && fitsMarked ? () => renderParts(limits, marked ? undefined : fitsMarked) : undefined;
-    const senderId = plainReview?.senderId ?? (notice && route ? cloneSenderIdentity(route) : undefined);
+    const alternateCloneParts = !richReview && renderParts && limits && fitsMarked
+      ? () => renderParts(limits, marked ? undefined : fitsMarked) : undefined;
+    if (plainReview && !richReview) parts = undefined;
+    const senderId = plainReview?.senderId ?? richReview?.senderId ?? (notice && route ? cloneSenderIdentity(route) : undefined);
+    const renderFailureCanUseText = !richReview && parts === undefined && ownerClone && !!input.plainReview;
+    const richPublicationPlan = richReview?.publicationMarked ?? (parts && ownerClone ? parts.map(() => marked === true) : undefined);
     return this.sendRich({ ...input, chat: selected.chatId, parts, alternateCloneParts }, { authorize, chat, cloneRoute: route, beforeBot, senderId, notice,
-      publicationKind: plainReview?.marked ? "form" : input.publicationKind, legacyReview: plainReview, priorPlan });
+      publicationKind: plainReview?.marked ? "form" : input.publicationKind, legacyReview: plainReview,
+      // The first attempt and any not-yet-dispatched part select against current
+      // capabilities. A replay pins only parts with a durable transport key.
+      richReviewPlan: richReview ?? (ownerClone && !notice && parts && !renderFailureCanUseText ? {
+        kind: "rich-review", method: "sendRichMessage", senderId: cloneSenderIdentity(ownerClone), digest: "",
+        publicationMarked: parts.map(() => marked === true), parts,
+      } : undefined), priorPlan });
   }
 
   /** One prototype message under a durable claim; ambiguous sends retain it. */
@@ -1504,7 +1571,7 @@ export class TelegramBotService {
     message: TelegramRichMessage; fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage; parts?: TelegramRichMessage[];
     alternateCloneParts?: () => Promise<TelegramRichMessage[]>;
   }, owner?: PostingAuthority & { authorize: () => void; chat: ChatRow; notice: boolean;
-    legacyReview?: PlainReviewPlan; priorPlan?: string | null }): Promise<TelegramBotSendAnswer> {
+    legacyReview?: PlainReviewPlan; richReviewPlan?: RichReviewPlan; priorPlan?: string | null }): Promise<TelegramBotSendAnswer> {
     const store = this.store();
     owner?.authorize();
     const chat = owner?.chat ?? this.resolveChat(store, input.chat);
@@ -1536,18 +1603,30 @@ export class TelegramBotService {
       fallbackMarkdown: input.fallbackMarkdown ?? null, fallbackPlainText: input.fallbackPlainText ?? null,
       limitFallback: input.limitFallback ? { markdown: input.limitFallback.markdown, plainText: input.limitFallback.plainText,
         images: await imagePlan(input.limitFallback) } : null })).digest("hex");
-    const method = plainReview?.method ?? (owner?.notice ? "sendMessage" : "sendRichMessage");
-    let resumePlan = plainReview ? JSON.stringify(plainReview) : await planDigest(parts);
+    const method = plainReview?.method ?? owner?.richReviewPlan?.method ?? (owner?.notice ? "sendMessage" : "sendRichMessage");
+    let richReviewPlan = owner?.richReviewPlan;
+    if (richReviewPlan && !richReviewPlan.digest) richReviewPlan = { ...richReviewPlan, digest: await planDigest(parts) };
+    let resumePlan = plainReview ? JSON.stringify(plainReview) : richReviewPlan
+      ? await serializeRichReviewPlan(richReviewPlan) : await planDigest(parts);
     if (input.alternateCloneParts) {
       const previous = store.sendRow(callerKey, key);
+      let previousDigest = previous?.resumePlan ?? null;
+      if (previousDigest?.startsWith("{")) {
+        try { previousDigest = readRichReviewPlan(previousDigest).digest; }
+        catch { previousDigest = null; }
+      }
       if (previous?.state === "failed" && previous.errorCode === "rate_limited" && previous.cloneSenderId
-        && previous.resumePlan && previous.resumePlan !== resumePlan) {
+        && previousDigest) {
         // Capability can change during cooldown. Only the original partition
         // may resume under this claim and its already confirmed prefix.
         const alternate = await input.alternateCloneParts();
-        if (alternate.length && validParts(alternate) && await planDigest(alternate) === previous.resumePlan) {
+        if (alternate.length && alternate.length === richReviewPlan?.publicationMarked.length && validParts(alternate)
+          && await planDigest(alternate) === previousDigest) {
           parts = alternate;
-          resumePlan = previous.resumePlan;
+          if (richReviewPlan) {
+            richReviewPlan = { ...richReviewPlan, parts: alternate };
+            resumePlan = await serializeRichReviewPlan(richReviewPlan);
+          } else resumePlan = previous.resumePlan!;
         }
       }
     }
@@ -1580,8 +1659,19 @@ export class TelegramBotService {
       try { publicationFallbacks = JSON.parse(claim.resume.cloneKeys.__publication_fallbacks) as Record<number, string>; }
       catch { throw new TelegramBotError("send_uncertain", "the saved clone publication plan is unavailable; keep the same review key"); }
     }
+    let replayPublicationPlan: Record<number, boolean> | undefined;
+    if (owner?.richReviewPlan && claim.resume) {
+      const saved = readRichReviewPlan(claim.resume.resumePlan ?? "");
+      replayPublicationPlan = {};
+      for (const [part, clientKey] of Object.entries(claim.resume.cloneKeys)) {
+        if (!/^(?:0|[1-9]\d*)$/.test(part) || !clientKey) continue;
+        const index = Number(part);
+        if (typeof saved.publicationMarked[index] === "boolean") replayPublicationPlan[index] = saved.publicationMarked[index]!;
+      }
+    }
     const selection = this.selection(chat, callerKey, key, "canPost", owner
-      ? { ...owner, ...resumeAuthority, ...(publicationFallbacks ? { publicationFallbacks } : {}), owner: owner.authorize }
+      ? { ...owner, ...resumeAuthority, ...(publicationFallbacks ? { publicationFallbacks } : {}),
+        ...(replayPublicationPlan ? { publicationPlan: replayPublicationPlan } : {}), owner: owner.authorize }
       : resumeAuthority);
     const transport = selection.transport;
     const publication = this.publicationMetadata(null, "review", `review:${input.clientRequestId}`);

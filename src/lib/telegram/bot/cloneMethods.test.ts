@@ -42,6 +42,7 @@ let answer: () => { status?: number; body?: unknown; drop?: boolean };
 let pdf: string, photo: string, descriptors: number, rightsReads: number;
 let relayRequests: Array<string | undefined>;
 let advertised: boolean, limitsPresent: boolean;
+let publicationFeature: boolean;
 let targetCatalog: ReturnType<typeof cloneTargets>;
 let beforeReply: (() => Promise<void>) | null;
 let onUploadDisconnect: (() => void) | null;
@@ -52,6 +53,7 @@ beforeEach(async () => {
   onUploadDisconnect = null;
   advertised = true;
   limitsPresent = true;
+  publicationFeature = false;
   targetCatalog = cloneTargets();
   const home = path.join(root, String(++sequence), "home"), state = path.join(root, String(sequence), "state"); process.env.LLV_STATE_DIR = state;
   answer = () => ({ body: { ...cloneReceipt(100 + sends.length), message_ids: [100 + sends.length] } });
@@ -60,7 +62,7 @@ beforeEach(async () => {
     req.socket.once("close", () => onUploadDisconnect?.());
     if (req.url === "/.well-known/delegatus-relay.json") {
       descriptors++; const descriptor = cloneMethodDescriptor(server.origin, limits);
-      return { body: { ...descriptor, features: advertised ? ["clone_send_methods"] : [], limits: limitsPresent ? descriptor.limits : relay.limits } };
+      return { body: { ...descriptor, features: [...(advertised ? ["clone_send_methods"] : []), ...(publicationFeature ? ["relay_publication_kind"] : [])], limits: limitsPresent ? descriptor.limits : relay.limits } };
     }
     if (req.url!.includes("include=rights")) { rightsReads++; return { body: { chats: [{ chat_id: group.id, send_rights: rights }], next_cursor: null } }; }
     if (req.url!.includes("include=chats")) return { body: targetCatalog };
@@ -86,6 +88,7 @@ beforeEach(async () => {
   relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    supportsPublicationKind: route => directory.supportsPublicationKind(route),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
@@ -428,6 +431,84 @@ test("a rate-limited review resumes only the original clone and exact part plan"
   await expect(sendReview()).resolves.toMatchObject({ messageIds: [101, 103] });
   expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
   expect(sends[2]!.input.chat_id).toBe(Number(id));
+});
+test("a rich owner review restores its per-part wire plan after publication capability changes", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const original = [
+    { markdown: "Confirmed review prefix", plainText: "Confirmed review prefix", images: [] as Array<{ id: string; blob: Blob }> },
+    { markdown: "Original review continuation", plainText: "Original review continuation", images: [] as Array<{ id: string; blob: Blob }> },
+  ];
+  const submit = (parts = original) => service.sendOwnerReview({ clientRequestId: "marked-rich-review", publicationKind: "form",
+    message: parts[0]!, cloneParts: async () => parts });
+  answer = () => sends.length === 1 ? { body: cloneReceipt(102) }
+    : { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    const saved = store.sendRow("prototype-review", "marked-rich-review")!.resumePlan!;
+    expect(JSON.parse(saved)).toMatchObject({ kind: "rich-review", method: "sendRichMessage", publicationMarked: [true, true],
+      parts: [{ markdown: "Confirmed review prefix" }, { markdown: "Original review continuation" }] });
+    const confirmedPrefix = sends[0]!;
+    const limitedContinuation = sends[1]!;
+    expect(confirmedPrefix.input.publication_kind).toBe("form");
+    expect(limitedContinuation.input.publication_kind).toBe("form");
+    expect(store.sendRow("prototype-review", "marked-rich-review")?.messageIds).toEqual([102]);
+
+    publicationFeature = false;
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    answer = () => ({ body: cloneReceipt(103) });
+    await expect(submit([{ ...original[0]!, markdown: "Changed prefix output" },
+      { ...original[1]!, markdown: "Changed continuation output" }])).resolves.toMatchObject({ messageIds: [102, 103] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(limitedContinuation.input);
+    expect(sends[2]!.raw).toEqual(limitedContinuation.raw);
+    expect(sends[2]!.input.rich_message.markdown).toBe("Original review continuation");
+  } finally { known.mockRestore(); }
+});
+test("a same-key report retry restores the persisted publication fallback key", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const submit = () => service.send({ conversationId: "fixture-writer", clientRequestId: "report-publication-retry",
+    chat: "owner-inbox", text: "[Person](tg://user?id=7) report", publicationKind: "report" });
+  answer = () => sends.length === 1
+    ? { status: 400, body: { error: { code: "malformed", key_state: "unused" } } }
+    : sends.length === 2 ? { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } }
+      : { body: cloneReceipt(104) };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    expect(sends).toHaveLength(2);
+    expect(sends[0]!.input.publication_kind).toBe("report");
+    expect(sends[1]!.input.publication_kind).toBeUndefined();
+    const fallbackKey = sends[1]!.input.client_key;
+    const row = store.sendRow("text:fixture-writer", "report-publication-retry")!;
+    expect(JSON.parse(row.cloneKeys.__publication_fallbacks!)).toEqual({ 0: fallbackKey });
+
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    await expect(submit()).resolves.toMatchObject({ messageIds: [104] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(sends[1]!.input);
+    expect(sends[2]!.raw).toEqual(sends[1]!.raw);
+  } finally { known.mockRestore(); }
 });
 test("a first-part rate limit binds destination and clone before retry", async () => {
   const id = "700000107";

@@ -65,11 +65,11 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
   persistKey?: (input: CloneMethodInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
-  legacyReview?: { marked: boolean }, publicationFallbacks: Record<number, string> = {}): BotTransport {
+  legacyReview?: { marked: boolean }, publicationFallbacks: Record<number, string> = {}, publicationPlan: Record<number, boolean> = {}): BotTransport {
   let publicationRefused = false;
   const onPublicationRefused = () => { publicationRefused = true; };
-  const currentPublication = () => !publicationRefused && publicationKind && isCloneOwnerChat(route)
-    && (legacyReview ? legacyReview.marked : port.supportsPublicationKind?.(route))
+  const currentPublication = (part: number) => publicationKind && isCloneOwnerChat(route) && !publicationRefused
+    && (Object.hasOwn(publicationPlan, part) ? publicationPlan[part] : legacyReview ? legacyReview.marked : port.supportsPublicationKind?.(route))
     ? publicationKind : undefined;
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
     if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
@@ -88,7 +88,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       return { common, payload, fits: capabilities ? !!payload && cloneMultipartFits(payload, capabilities.limits) : !kind || clonePayloadSupported(common) };
     };
     const savedFallbackKey = publicationFallbacks[partIndex];
-    const kind = method === "sendMediaGroup" || savedFallbackKey ? undefined : currentPublication();
+    const kind = method === "sendMediaGroup" || savedFallbackKey ? undefined : currentPublication(partIndex);
     let prepared = prepare(kind);
     // A plan made before support appeared, or one indivisible attachment, may
     // fit only in its legacy envelope. This check runs before any dispatch.
