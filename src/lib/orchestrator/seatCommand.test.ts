@@ -3026,9 +3026,9 @@ test("a reserved quota successor survives a lost response and a busy incumbent w
     expect(orchestratorSeatFor("proj-a")).toMatchObject({
       active: { conversationId: old.id }, pending: { intent: { clientRequestId } }, history: [],
     });
-    const retry = await executeOrchestratorRotation({ project: "proj-a", engine: "codex", accountId: "account-c",
+    const retry = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "codex", model: "gpt-5.6-sol", accountId: "account-c",
       clientRequestId: "quota-competing-successor", expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
-    expect(retry.body.code).toBe("seat_intent_in_progress");
+    expect(retry).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress" } });
     expect(recorded.spawns).toEqual([]);
     expect(registry.spawnReceiptForClientAttempt("quota-competing-successor")).toBeNull();
     busy = false;

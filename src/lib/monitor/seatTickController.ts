@@ -2735,7 +2735,9 @@ async function check(
     // refused close can be reconciled on the next tick.
     if (open && !state.quotaAlarmPending) writeState(canonical, { ...state, quotaAlarmPending: true });
     const updated = ensureCard(canonical, { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail }, at);
-    if (!open && updated) writeState(canonical, { ...readState(canonical), quotaAlarmPending: undefined });
+    if (open || !updated) return false;
+    writeState(canonical, { ...readState(canonical), quotaAlarmPending: undefined });
+    return true;
   };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
@@ -2759,7 +2761,9 @@ async function check(
     appendRecord(record); return record;
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending) {
-    await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
+    const closed = await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
+    // The later wake write starts from this row, including the confirmed close.
+    if (closed) settled = { ...settled, quotaAlarmPending: undefined };
   }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;

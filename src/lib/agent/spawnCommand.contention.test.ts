@@ -614,9 +614,12 @@ test("Claude replacement leaves the Viewer responsive while the reservation disc
   const { productionSpawnCommandDependencies } = await import("./spawnCommand");
   const { GET } = await import("@/app/api/ready/route");
   const limits = await import("@/lib/limits");
+  const { createManualProject } = await import("@/lib/projects/curation");
   const cwd = statePath("seat-keychain-cwd");
   fs.mkdirSync(cwd, { recursive: true });
-  const project = "seat-keychain-fixture";
+  const created = createManualProject("Seat Keychain fixture", cwd);
+  if (!created.ok) throw new Error(created.message);
+  const project = created.entry.project;
   const requestId = "seat-keychain-replacement";
   const spare = createManagedClaudeAccount("Spare");
   const incumbent = agentRegistry().ensureConversation("claude", path.join(cwd, "incumbent.jsonl"), "default");
@@ -652,8 +655,9 @@ test("Claude replacement leaves the Viewer responsive while the reservation disc
     const reached = await Promise.race([entered.promise.then(() => ({ phase: "reading" })),
       rotation.then(result => ({ phase: "finished", status: result.status, code: result.body.code, error: result.body.error }))]);
     expect(reached).toEqual({ phase: "reading" });
-    const concurrent = await new Promise<Response>(resolve => setImmediate(() => resolve(GET(new Request("http://localhost/api/ready")))));
-    expect(concurrent.status).toBe(400);
+    const readyUrl = `http://localhost/api/ready?revision=${"a".repeat(40)}`;
+    const concurrent = await new Promise<Response>(resolve => setImmediate(() => resolve(GET(new Request(readyUrl)))));
+    expect(concurrent.status).toBe(503);
     expect(agentRegistry().spawnReceiptForClientAttempt(requestId)).toBeNull();
     release.resolve();
     expect((await rotation).status).toBe(202);

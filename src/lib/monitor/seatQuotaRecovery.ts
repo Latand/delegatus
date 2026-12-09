@@ -631,8 +631,9 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
         // Advance the finite control scan while capacity is held. A fresh
         // threshold rotation can transfer custody without dispatching a replay.
         if ((delivery === "absent" || delivery === undefined) && (!threshold || !ports.rotate)) {
+          const verifying = owed;
           try {
-            if (await stopped(owed, ports)) owed = null;
+            if (await stopped(verifying, ports)) owed = null;
             else controlVerified = true;
           } catch (error) {
             if (!(error instanceof StructuredDispatchDeferredError)) throw error;
@@ -661,7 +662,8 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   if (!owed || !open(owed)) return waiting;
   if (!sameSeat(seat, owed.seat)) return true;
   if (ports.rotate && controlVerified && owed.state === "owed" && quotaCutState(owed, observation) === "same") {
-    await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, owed);
+    try { await rotateQuotaSeat(canonicalProject(project), seat, observation, ports, owed); }
+    catch (error) { if (!(error instanceof StructuredDispatchDeferredError)) throw error; }
   }
   return true;
 }
