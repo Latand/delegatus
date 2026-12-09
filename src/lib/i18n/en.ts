@@ -4465,6 +4465,7 @@ export const en = {
   "dictation.bufferLimit": "Dictation stopped: the audio buffer filled. Recovered text is in the draft. Review it before continuing.",
   "dictation.reconnecting": "Connection lost. Reconnecting; recording continues and no audio is lost.",
   "dictation.reconnectFailed": "Dictation stopped: the connection did not come back within {seconds} seconds. Recovered text is in the draft. Review it before continuing.",
+  "dictation.reconnectLost": "Dictation stopped: the connection did not come back within {seconds} seconds, and the last words could not be recovered. Confirmed text remains in the draft. Review it before sending.",
   "dictation.connectionLost": "transcription connection dropped",
   "dictation.noMic": "no microphone access",
 

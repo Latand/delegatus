@@ -26,7 +26,9 @@ const MAX_SOCKET_BYTES = 256 * 1024;
 const SEGMENT_SEARCH_SECONDS = 10;
 const SEGMENT_WINDOW_SECONDS = 0.1;
 
-export type DictationIssue = "tail" | "recovery" | "buffer" | "reconnect";
+/** Why dictation stopped early. "reconnect" recovered the retained audio after the
+ * retry budget ran out; "reconnect-lost" ran out of budget and could not recover it. */
+export type DictationIssue = "tail" | "recovery" | "buffer" | "reconnect" | "reconnect-lost";
 
 export interface DictationSessionCallbacks {
   partial(text: string): void;
@@ -77,8 +79,12 @@ export class DictationSession {
   private exhausted = false;
   private mode: "pending" | "live" | "batch" = "pending";
   private stopPromise: Promise<void> | null = null;
-  /** When the current run of failures began; null while the transport is healthy. */
+  /** When the current failure began; null while a connection is answering. */
   private outageAt: number | null = null;
+  /** Failing time already spent since the provider last confirmed audio. Only a
+   * confirmed commit or segment resets it, so a failure that recurs on every new
+   * connection still runs out of budget instead of reconnecting forever. */
+  private spentMs = 0;
   private attempt = 0;
   private retryTimer: number | null = null;
   private retryGeneration = 0;
@@ -161,15 +167,14 @@ export class DictationSession {
         this.state = update.state;
         this.trace.finalSegments += update.finalSegments;
         this.trace.replayedFinals += update.replayedFinals;
-        // The provider is answering again: the next failure starts a new budget.
-        this.outageAt = null; this.attempt = 0;
-        this.setReconnecting(false);
+        this.answered();
         if (update.commit) {
           // Missing identities cannot safely advance the recovery seam. Resend the retained audio.
           const end = update.state.committedThroughMs;
           const through = end === undefined ? undefined : this.streamBase + Math.floor(end * this.ctx.sampleRate / 1000);
           if (!update.stableCommit || through === undefined || through > this.sentSample) { this.trace.closeReason = "error"; this.lost(); return; }
           this.trace.commits += update.segments;
+          this.confirmed();
           this.trim(through);
           this.callbacks.commit(update.commit, update.language);
           publishDictationTrace(this.trace);
@@ -202,16 +207,22 @@ export class DictationSession {
   private flush(): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN || this.ending || this.ended) return;
+    let progressed = false;
     try {
       while (this.sentChunks < this.chunks.length) {
-        // A full socket (a resent backlog, a slow uplink) waits for the network;
-        // checkStall replaces one that stays full.
-        if (ws.bufferedAmount > MAX_SOCKET_BYTES) { this.blockedSince ??= Date.now(); return; }
+        // A full socket (a resent backlog, a slow uplink) waits for the network.
+        // The stall clock counts from its last progress, so a backlog that still
+        // drains is kept; checkStall replaces one that takes nothing for the limit.
+        if (ws.bufferedAmount > MAX_SOCKET_BYTES) {
+          if (progressed || this.blockedSince === null) this.blockedSince = Date.now();
+          return;
+        }
         const chunk = this.chunks[this.sentChunks];
         ws.send(chunk.slice().buffer);
         this.trace.sentSamples += chunk.length;
         this.sentSample += chunk.length;
         this.sentChunks++;
+        progressed = true;
         this.unansweredSince ??= Date.now();
       }
       this.blockedSince = null;
@@ -242,6 +253,16 @@ export class DictationSession {
     if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.retryGeneration++;
+  }
+  /** A connection answered: the current failure ends, and its time stays spent. */
+  private answered(): void {
+    if (this.outageAt !== null) { this.spentMs += Date.now() - this.outageAt; this.outageAt = null; }
+    this.setReconnecting(false);
+  }
+  /** The provider confirmed audio: the next failure starts a whole new budget. */
+  private confirmed(): void {
+    this.outageAt = null; this.spentMs = 0; this.attempt = 0;
+    this.setReconnecting(false);
   }
   private setReconnecting(active: boolean): void {
     if (this.reconnecting === active) return;
@@ -296,7 +317,7 @@ export class DictationSession {
     this.clearRetry();
     const now = Date.now();
     this.outageAt ??= now;
-    const remaining = DICTATION_RECONNECT_MS - (now - this.outageAt);
+    const remaining = DICTATION_RECONNECT_MS - this.spentMs - (now - this.outageAt);
     if (remaining <= 0) { this.exhausted = true; void this.recover(); return; }
     this.setReconnecting(true);
     this.trace.reconnects++;
@@ -357,8 +378,7 @@ export class DictationSession {
       if (!owned()) return;
       if (!response.ok || typeof json.text !== "string") throw new Error("Segment unavailable");
       this.segment = null;
-      this.outageAt = null; this.attempt = 0;
-      this.setReconnecting(false);
+      this.confirmed();
       this.trim(through);
       // A silent segment transcribes to nothing and is simply confirmed.
       const text = json.text.trim();
@@ -408,9 +428,11 @@ export class DictationSession {
       if (this.ended) return;
       if (!response.ok || typeof json.text !== "string") throw new Error("Batch unavailable");
       const text = json.text.trim();
-      this.trace.batchOutcome = text ? "ok" : "error";
+      // After the provider confirmed earlier audio, a silent tail is simply the end of the speech.
+      const complete = text !== "" || this.baseSample > 0;
+      this.trace.batchOutcome = complete ? "ok" : "error";
       if (text) { this.trace.finalSegments++; this.trace.commits++; }
-      this.finish(text || null, text ? undefined : "recovery");
+      this.finish(complete ? text : null, complete ? undefined : "recovery");
     } catch {
       if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery"); }
     } finally { window.clearTimeout(timer); this.batchAbort = null; }
@@ -451,7 +473,9 @@ export class DictationSession {
     publishDictationTrace(this.trace);
     this.chunks = [];
     // Words already confirmed are in the draft; the stop says why it happened.
-    this.callbacks.done(text, this.discarded ? issue : this.exhausted ? "reconnect" : this.limit && text !== null ? "buffer" : issue);
+    // A recovery that failed after the budget ran out says so; it never claims recovered text.
+    this.callbacks.done(text, this.discarded ? issue : this.exhausted ? (text === null ? "reconnect-lost" : "reconnect")
+      : this.limit && text !== null ? "buffer" : issue);
   }
   /** Retire the early capture when handing ownership to another live provider. */
   release(observe?: (samples: number) => void): boolean {

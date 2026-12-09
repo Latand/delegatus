@@ -38,20 +38,26 @@ deadline. A token deadline switches to batch capture until Stop. A Soniox
 connection that fails to open, closes, reports an error frame, ends its stream
 early, breaks a timestamp-identity check or stalls is replaced. A stall is a
 socket with no frame for 15 seconds after audio was sent, or one whose send
-buffer stays above 256 KiB for 15 seconds. Replacement uses backoff (1, 2, 4,
-then every 8 seconds) for up to 90 seconds. Each attempt mints a fresh
-single-use token. Capture continues throughout. The mic chip shows
-**Reconnecting…** and a polite status announces it. A new connection starts at
-the last confirmed endpoint and receives every retained sample after it once,
-in order. Its timestamps count from that seam. Unconfirmed finals from the old
-connection are dropped and recognized again from the resent audio, so the
-draft has no gap or duplicate. A frame from the new connection resets the
-budget. Late frames and closes from a replaced socket are ignored. Stop during
-reconnection recovers the retained audio through one batch upload at once. When
-the budget is spent, the recording stops. The retained audio goes through one
-batch upload, the recovered text enters the draft and the status names the
-lost connection. Its record has outcome `reconnect-limit` and counts
-`reconnects`. Snapshots written before that field existed read as zero.
+buffer stays above 256 KiB without taking a single chunk for 15 seconds. A
+resent backlog that still drains on a slow uplink is kept. Replacement uses
+backoff (1, 2, 4, then every 8 seconds) for up to 90 seconds. Each attempt
+mints a fresh single-use token. Capture continues throughout. The mic chip
+shows **Reconnecting…** and a polite status announces it. A new connection
+starts at the last confirmed endpoint and receives every retained sample after
+it once, in order. Its timestamps count from that seam. Unconfirmed finals from
+the old connection are dropped and recognized again from the resent audio, so
+the draft has no gap or duplicate. The budget counts failing time since the
+provider last confirmed audio: a frame from a new connection pauses the clock,
+and only a confirmed endpoint or segment starts a new budget. A failure that
+repeats on every new connection therefore still runs out, and two outages
+without a commit between them share one budget. Late frames and closes from a
+replaced socket are ignored. Stop during reconnection recovers the retained
+audio through one batch upload at once. When the budget is spent, the recording
+stops. The retained audio goes through one batch upload, the recovered text
+enters the draft and the status names the lost connection. When that upload
+fails too, the status says the last words could not be recovered and claims no
+recovered text. The record has outcome `reconnect-limit` after a recovered
+stop and `incomplete` after a failed one, and counts `reconnects`. Snapshots written before that field existed read as zero.
 
 Batch recordings (no live token, or an ElevenLabs or OpenAI token that arrived
 after capture began) upload a segment whenever 60 seconds are retained. The
@@ -62,7 +68,10 @@ deadline per attempt. Stop during a segment upload aborts it and uploads all
 retained audio once. A late segment answer is ignored. The final batch uses the
 existing `/api/transcribe` route with a 120-second client deadline. A failed
 final recovery preserves committed text, reports the missing tail and returns an
-incomplete result that blocks one-tap voice send.
+incomplete result that blocks one-tap voice send. An empty final transcript
+after the provider confirmed earlier audio is a silent tail and completes
+normally. A segment cut can fall inside a word when the last ten seconds of a
+segment hold no pause.
 
 When an ElevenLabs or OpenAI token arrives after PCM capture has begun, the
 session keeps recording for batch. Those live transports cannot replay the

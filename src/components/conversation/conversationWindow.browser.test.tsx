@@ -7665,7 +7665,7 @@ describe("message document links", () => {
 
 
 describe("dictation recovery status", () => {
-  browserTest("the missing tail, the buffer stop, the reconnect stop and reconnecting remain readable with the draft", async () => {
+  browserTest("the missing tail, the buffer stop, both reconnect stops and reconnecting remain readable with the draft", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "dictation-status");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(out, FIXTURE);
@@ -7673,10 +7673,11 @@ describe("dictation recovery status", () => {
     let browser: Browser | null = null;
     try {
       browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-      const issues = ["tail", "buffer", "reconnect", "reconnecting"] as const;
+      const issues = ["tail", "buffer", "reconnect", "reconnect-lost", "reconnecting"] as const;
       const text = (lang: "en" | "uk", issue: typeof issues[number]) => issue === "tail" ? translate(lang, "dictation.tailMissing")
         : issue === "buffer" ? translate(lang, "dictation.bufferLimit")
-          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 }) : translate(lang, "mic.reconnecting");
+          : issue === "reconnect" ? translate(lang, "dictation.reconnectFailed", { seconds: 90 })
+            : issue === "reconnect-lost" ? translate(lang, "dictation.reconnectLost", { seconds: 90 }) : translate(lang, "mic.reconnecting");
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [320, 390, 800, 1280]) for (const issue of issues) {
         const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=dictation-status&lang=${lang}&issue=${issue}`, { width, height: 844 }, theme, lang);
         try {

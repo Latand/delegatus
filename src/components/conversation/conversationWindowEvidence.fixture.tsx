@@ -2646,7 +2646,8 @@ function DictationStatusFixture() {
   const issue = params.get("issue");
   const reconnecting = issue === "reconnecting";
   const status = reconnecting ? composer.status : { kind: "err" as const, text: issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: 90 })
-    : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
+    : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: 90 })
+      : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing") };
   const dictation = reconnecting ? { ...composer.dictation, phase: "rec" as const, reconnecting: true, elapsed: 73, remaining: composer.dictation.maxSeconds - 73 } : composer.dictation;
   return <main data-evidence-case="dictation-status" className="kb flex h-dvh flex-col justify-end bg-canvas p-3 text-primary">
     <ComposerBar composer={{ ...composer, status, dictation, dictationRecording: reconnecting || composer.dictationRecording }} placeholder={t("composer.placeholderSend")}

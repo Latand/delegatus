@@ -806,7 +806,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
           if (issue) {
             if (text) onUnclaimedText(text);
             onError(issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: DICTATION_RECONNECT_MS / 1000 })
-              : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing"));
+              : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: DICTATION_RECONNECT_MS / 1000 })
+                : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing"));
             waiters.forEach(resolve => resolve(null));
           } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
           else if (text) onUnclaimedText(text);

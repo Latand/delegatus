@@ -55,7 +55,8 @@ audio the provider had not confirmed yet, once and in order. A batch recording
 longer than a minute is transcribed in segments that end in a pause. A failed
 segment upload is retried on the same budget. Only when the budget is spent does
 dictation stop. The recovered text goes to the draft and the status says the
-connection did not come back.
+connection did not come back, or that the last words could not be recovered
+when that final upload fails too.
 
 Batch uploads use PCM16 WAV at no more than 16 kHz. The buffer holds 180 seconds
 at the capture rate (2,880,000 samples, 5,760,000 bytes at 16 kHz). That covers

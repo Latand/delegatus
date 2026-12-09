@@ -880,3 +880,97 @@ test("reconnect: a resent backlog waits on a full socket instead of reconnecting
   const stopped = current.stop(); third.emit(segment("rest", 0, 200)); third.emit({ finished: true });
   expect(await stopped).toBe(""); expect(commits).toEqual(["all four", "rest"]); expect(uploads).toHaveLength(0);
 });
+
+test("reconnect: a spent budget whose recovery upload fails reports the loss and claims no recovered text", async () => {
+  mount(); batchAnswer = () => new Response(null, { status: 503 });
+  await current.start(); const first = Socket.latest!; first.open();
+  audio(3200, 0.25); first.emit(segment("kept", 0, 100));
+  tokenAnswer = async () => new Response(null, { status: 503 });
+  first.drop();
+  for (let second = 0; second < DICTATION_RECONNECT_MS / 1000 + 5 && errors.length === 0; second++) { await advance(1000); audio(16000, 0.5); }
+  await tick(); await settle();
+  expect(uploads).toHaveLength(1);
+  expect(commits).toEqual(["kept"]); expect(unclaimed).toEqual([]); expect(errors).toHaveLength(1);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectLost", { seconds: 90 }))).toContain(errors[0]);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).not.toContain(errors[0]);
+  expect(traces.at(-1)).toMatchObject({ outcome: "incomplete", batchOutcome: "error" });
+});
+
+test("reconnect: a resent backlog that keeps draining past the stall limit keeps its socket; one that stops draining is replaced", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio(1600, 0.25);
+  first.drop();
+  // Each chunk is tagged by its level so the order on the wire is visible: 0.25, 0.5 and 0.75 become 8191, 16383 and 24575.
+  const levels = [[0.25, 8191], [0.5, 16383], [0.75, 24575]] as const;
+  const retained: number[] = [8191];
+  for (let i = 0; i < 40; i++) { const [level, pcm] = levels[i % 3]; audio(1600, level); retained.push(pcm); }
+  await advance(1000); await tick();
+  const second = Socket.latest!; expect(second).not.toBe(first);
+  // A slow uplink: every chunk fills the send buffer until the network takes it.
+  second.send = data => { second.sent.push(data); if (data instanceof ArrayBuffer) second.bufferedAmount += 300_000; };
+  second.open();
+  const chunks = () => second.sent.filter((v): v is ArrayBuffer => v instanceof ArrayBuffer).map(v => new Int16Array(v)[0]);
+  expect(chunks()).toHaveLength(1);
+  for (let i = 0; i < 2 * DICTATION_STALL_MS / 1000; i++) {
+    await advance(1000); second.emit({ tokens: [] }); second.bufferedAmount = 0; audio(1600, 0.25);
+  }
+  // Thirty seconds of a full but draining socket: kept, and the backlog went out in order, once.
+  expect(Socket.latest).toBe(second); expect(second.readyState).toBe(Socket.OPEN); expect(current.reconnecting).toBe(false);
+  expect(chunks()).toHaveLength(31);
+  expect(chunks()).toEqual(retained.slice(0, 31));
+  // The network stops taking anything: replaced once the socket has made no progress for the stall limit.
+  for (let i = 1; i < DICTATION_STALL_MS / 1000; i++) { await advance(1000); second.emit({ tokens: [] }); audio(1600, 0.5); }
+  expect(second.readyState).toBe(Socket.OPEN); expect(chunks()).toHaveLength(31);
+  await advance(1000); second.emit({ tokens: [] }); audio(1600, 0.5);
+  expect(second.readyState).toBe(3); await settle(); expect(current.reconnecting).toBe(true);
+  expect(await current.stop()).toBe("recovered tail"); expect(errors).toEqual([]);
+});
+
+test("reconnect: a failure that recurs on every new connection still runs out of budget instead of reconnecting forever", async () => {
+  mount(); await current.start(); audio(1600, 0.25);
+  const seen = new Set<Socket>();
+  let elapsed = 0;
+  for (; elapsed < 170 && errors.length === 0; elapsed++) {
+    const ws = Socket.latest!;
+    if (!seen.has(ws)) {
+      seen.add(ws); ws.open();
+      // Every connection answers once, then fails the same way.
+      ws.emit({ tokens: [] }); ws.emit({ error_code: 503, error_message: "overloaded" });
+    }
+    await advance(1000); audio(1600, 0.5);
+  }
+  await tick(); await settle();
+  // The budget ran out on failing time, well before the buffer could fill.
+  expect(elapsed).toBeLessThanOrEqual(DICTATION_RECONNECT_MS / 1000 + 5);
+  expect(seen.size).toBeGreaterThan(5); expect(seen.size).toBeLessThan(20);
+  expect(uploads).toHaveLength(1); expect(unclaimed).toEqual(["recovered tail"]); expect(errors).toHaveLength(1);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
+  expect(traces.at(-1)).toMatchObject({ outcome: "reconnect-limit" });
+});
+
+test("reconnect: time on a healthy connection does not spend the budget of the next drop", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open(); audio(1600, 0.25);
+  first.drop(); await advance(1000); await tick();
+  const second = Socket.latest!; second.open(); second.emit({ tokens: [] }); await settle();
+  expect(current.reconnecting).toBe(false);
+  // A long pause with nothing to commit: the provider keeps answering, the budget stands still.
+  for (let i = 0; i < 10; i++) { await advance(DICTATION_STALL_MS - 1000); audio(1600, 0); second.emit({ tokens: [] }); }
+  second.drop(); await settle();
+  expect(current.reconnecting).toBe(true); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+  await advance(2000); await tick();
+  const third = Socket.latest!; expect(third).not.toBe(second); third.open();
+  const stopped = current.stop(); third.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+});
+
+test("batch: a silent final tail after confirmed segments completes without reporting missing words", async () => {
+  mount(); let call = 0; batchAnswer = () => Response.json({ text: ++call === 1 ? "part 1" : "" });
+  tokenAnswer = async () => new Response(null, { status: 409 });
+  await current.start(); await tick();
+  // The first segment ends in the silence from second 50, so everything after it is silent.
+  for (let second = 0; second < 65; second++) { audio(16000, second >= 50 ? 0 : 0.25); await tick(); }
+  await settle();
+  expect(commits).toEqual(["part 1"]);
+  expect(await current.stop()).toBe("");
+  expect(uploads).toHaveLength(2); expect(errors).toEqual([]); expect(unclaimed).toEqual([]);
+  expect(traces.at(-1)).toMatchObject({ outcome: "complete", batchOutcome: "ok", commits: 1 });
+});
