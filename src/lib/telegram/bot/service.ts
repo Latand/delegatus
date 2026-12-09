@@ -79,6 +79,18 @@ export interface TelegramRichMessage {
   images: Array<{ id: string; blob: Blob }>;
 }
 const PROTOTYPE_REVIEW_CALLER = "prototype-review";
+
+type PlainReviewPlan = { method: "sendMessage"; text: string; senderId: string; marked: boolean };
+
+function readPlainReviewPlan(plan: string): PlainReviewPlan {
+  try {
+    const saved: Partial<PlainReviewPlan> = JSON.parse(plan);
+    if (saved?.method === "sendMessage" && typeof saved.text === "string" && saved.text.trim()
+      && saved.text.length <= BOT_TEXT_PART_CHARS && typeof saved.senderId === "string"
+      && typeof saved.marked === "boolean") return { method: saved.method, text: saved.text, senderId: saved.senderId, marked: saved.marked };
+  } catch { /* An unreadable plan cannot be replayed safely. */ }
+  throw new TelegramBotError("send_uncertain", "the original review text plan is unavailable; keep the same review key");
+}
 function richMessageParams({ markdown, images }: TelegramRichMessage, topicId: number | null = null): Record<string, unknown> {
   return {
     ...(topicId === null ? {} : { message_thread_id: topicId }),
@@ -1349,6 +1361,7 @@ export class TelegramBotService {
   async sendOwnerReview(input: {
     clientRequestId: string; message: TelegramRichMessage;
     publicationKind?: "form";
+    plainReview?: () => { text: string; link: string };
     fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage;
     cloneParts?: (limits: CloneSendLimits, fitsMarked?: (message: TelegramRichMessage) => boolean) => Promise<TelegramRichMessage[]>;
   }, onUnavailable?: (failure: OwnerDestinationFailure) => void): Promise<TelegramBotSendAnswer | null> {
@@ -1385,7 +1398,6 @@ export class TelegramBotService {
       && clone.relay.api_base === selected.relay.api_base && clone.relay.pairedAt === selected.relay.pairedAt
       && clone.relay.credential === selected.relay.credential ? clone : null;
     if (notice && (!route?.privateChat || !this.deps.clones?.valid(route, selected.chatId))) return null;
-    if (!route && !this.storedBotId()) throw new TelegramBotError("bot_not_connected", "no verified clone or receiving bot for the paired owner's private chat");
     const authorize = () => {
       const current = ownerReviewDestination();
       if (current.reason || current.relay.id !== selected.relay.id || current.targetId !== selected.targetId
@@ -1403,11 +1415,29 @@ export class TelegramBotService {
       store.recordLookedUpChat(found.result, null, this.deps.now());
     };
     authorize();
+    const priorPlan = !notice ? store.sendRow(PROTOTYPE_REVIEW_CALLER, input.clientRequestId.trim())?.resumePlan : null;
+    const limits = route?.send?.limits;
+    const ownerClone = !notice && route && isCloneOwnerChat(route) && this.deps.clones?.valid(route, selected.chatId) ? route : null;
+    let plainReview: PlainReviewPlan | undefined;
+    if (priorPlan?.startsWith("{")) {
+      plainReview = readPlainReviewPlan(priorPlan);
+      if (!ownerClone || cloneSenderIdentity(ownerClone) !== plainReview.senderId)
+        throw new TelegramBotError("chat_not_allowed", "the original review clone or pairing changed");
+    } else if (!priorPlan && ownerClone && !limits?.methods.includes("sendRichMessage")) {
+      const source = input.plainReview?.();
+      const link = source ? `Повне рев’ю у Delegatus: ${source.link}\n\n` : "";
+      const copy = source?.text ?? input.fallbackPlainText ?? input.message.plainText ?? input.message.markdown;
+      const available = BOT_TEXT_PART_CHARS - link.length;
+      if (available < 1) throw new TelegramBotError("text_too_long", "the full review link exceeds the Telegram text limit");
+      const text = link + (copy.length <= available ? copy : `${copy.slice(0, available - 1).replace(/[\uD800-\uDBFF]$/, "")}…`);
+      plainReview = { method: "sendMessage", text, senderId: cloneSenderIdentity(ownerClone),
+        marked: input.publicationKind === "form" && this.deps.clones?.supportsPublicationKind?.(ownerClone) === true };
+    }
+    if (!route && !this.storedBotId()) throw new TelegramBotError("bot_not_connected", "no verified clone or receiving bot for the paired owner's private chat");
     const chat = store.chat(selected.chatId) ?? { chatId: selected.chatId, type: "private" as const, title: "Paired owner",
       username: null, isForum: null, botStatus: null, alias: null, postAllowed: false, firstSeenAt: this.deps.now().toISOString(),
       lastMessageAt: null, lastPostAt: null, lastPostConversationId: null, lastPostUnidentified: false, storedMessages: 0 };
-    const limits = route?.send?.limits;
-    const renderParts = limits?.methods.includes("sendRichMessage") ? input.cloneParts : undefined;
+    const renderParts = !plainReview && limits?.methods.includes("sendRichMessage") ? input.cloneParts : undefined;
     const kind = input.publicationKind;
     const fitsMarked = route && limits && kind && isCloneOwnerChat(route) ? (message: TelegramRichMessage) => {
       const params = { ...richMessageParams(message), chat_id: Number(selected.chatId) };
@@ -1419,9 +1449,9 @@ export class TelegramBotService {
     const marked = route && fitsMarked && this.deps.clones?.supportsPublicationKind?.(route);
     const parts = limits ? await renderParts?.(limits, marked ? fitsMarked : undefined) : undefined;
     const alternateCloneParts = renderParts && limits && fitsMarked ? () => renderParts(limits, marked ? undefined : fitsMarked) : undefined;
-    const senderId = notice && route ? cloneSenderIdentity(route) : undefined;
+    const senderId = plainReview?.senderId ?? (notice && route ? cloneSenderIdentity(route) : undefined);
     return this.sendRich({ ...input, chat: selected.chatId, parts, alternateCloneParts }, { authorize, chat, cloneRoute: route, beforeBot, senderId, notice,
-      publicationKind: input.publicationKind });
+      publicationKind: plainReview?.marked ? "form" : input.publicationKind, legacyReview: plainReview, priorPlan });
   }
 
   /** One prototype message under a durable claim; ambiguous sends retain it. */
@@ -1436,7 +1466,8 @@ export class TelegramBotService {
     clientRequestId: string; chat: string; topicId?: number;
     message: TelegramRichMessage; fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage; parts?: TelegramRichMessage[];
     alternateCloneParts?: () => Promise<TelegramRichMessage[]>;
-  }, owner?: PostingAuthority & { authorize: () => void; chat: ChatRow; notice: boolean }): Promise<TelegramBotSendAnswer> {
+  }, owner?: PostingAuthority & { authorize: () => void; chat: ChatRow; notice: boolean;
+    legacyReview?: PlainReviewPlan; priorPlan?: string | null }): Promise<TelegramBotSendAnswer> {
     const store = this.store();
     owner?.authorize();
     const chat = owner?.chat ?? this.resolveChat(store, input.chat);
@@ -1447,8 +1478,9 @@ export class TelegramBotService {
       && message.images.length <= 50 && message.images.every(i => /^[A-Za-z0-9_-]{1,64}$/.test(i.id)
         && i.blob instanceof Blob && i.blob.size <= 10 * 1024 * 1024)
       && new Set(message.images.map(i => i.id)).size === message.images.length);
-    if (!input.clientRequestId.trim() || !validParts(parts)
-      || (input.fallbackMarkdown !== undefined && !input.fallbackMarkdown)) {
+    const plainReview = owner?.legacyReview;
+    if (!input.clientRequestId.trim() || (plainReview ? !plainReview.text.trim()
+      : !validParts(parts) || (input.fallbackMarkdown !== undefined && !input.fallbackMarkdown))) {
       throw new TelegramBotError("bad_request", "invalid rich message");
     }
     // Seat notices already used this receipt namespace before gaining a
@@ -1460,12 +1492,15 @@ export class TelegramBotService {
     const imagePlan = async (message: TelegramRichMessage) => Promise.all(message.images.map(async image => ({ id: image.id,
       type: image.blob.type, size: image.blob.size,
       sha256: createHash("sha256").update(Buffer.from(await image.blob.arrayBuffer())).digest("hex") })));
-    const planDigest = async (messages: TelegramRichMessage[]) => createHash("sha256").update(JSON.stringify({ chatId: chat.chatId, topicId,
+    // Older rich receipts store the same fingerprint without the method prefix.
+    const richPrefix = owner && !owner.notice && (!owner.priorPlan || owner.priorPlan.startsWith("sendRichMessage:")) ? "sendRichMessage:" : "";
+    const planDigest = async (messages: TelegramRichMessage[]) => richPrefix + createHash("sha256").update(JSON.stringify({ chatId: chat.chatId, topicId,
       parts: await Promise.all(messages.map(async part => ({ markdown: part.markdown, plainText: part.plainText, images: await imagePlan(part) }))),
       fallbackMarkdown: input.fallbackMarkdown ?? null, fallbackPlainText: input.fallbackPlainText ?? null,
       limitFallback: input.limitFallback ? { markdown: input.limitFallback.markdown, plainText: input.limitFallback.plainText,
         images: await imagePlan(input.limitFallback) } : null })).digest("hex");
-    let resumePlan = await planDigest(parts);
+    const method = plainReview?.method ?? (owner?.notice ? "sendMessage" : "sendRichMessage");
+    let resumePlan = plainReview ? JSON.stringify(plainReview) : await planDigest(parts);
     if (input.alternateCloneParts) {
       const previous = store.sendRow(callerKey, key);
       if (previous?.state === "failed" && previous.errorCode === "rate_limited" && previous.cloneSenderId
@@ -1482,7 +1517,7 @@ export class TelegramBotService {
     owner?.authorize();
     if (owner?.notice) store.retainSendForever(callerKey, key);
     const claim = store.claimSend(callerKey, key, chat.chatId, this.deps.now(), resumePlan,
-      owner?.notice ? { retryUnsentPending: true, retainForever: true } : undefined);
+      owner?.notice ? { retryUnsentPending: true, retainForever: true } : owner ? { preservePlan: true } : undefined);
     if (!claim.claimed) {
       if (claim.row.state !== "sent") throw new TelegramBotError("send_uncertain", "an earlier rich send may already be posted", { refusals: publicRefusals(claim.row.attempts) });
       return { chat: store.chat(claim.row.chatId)?.alias ?? claim.row.chatId, chatId: claim.row.chatId,
@@ -1495,7 +1530,7 @@ export class TelegramBotService {
         throw new TelegramBotError("send_uncertain", "the original notice sender changed; keep the same notice key");
       if (claim.resume.cloneSenderId) {
         const [, relayId, targetId] = claim.resume.botId.split(":");
-        const route = owner?.notice ? owner.cloneRoute
+        const route = owner?.notice || plainReview ? owner?.cloneRoute
           : relayId && targetId ? await this.deps.clones?.route(claim.resume.chatId, { discoverFileCapabilities: true, preferred: { relayId, targetId } }) : null;
         if (!route || route.id !== claim.resume.botId || route.chatId !== claim.resume.chatId
           || cloneSenderIdentity(route) !== claim.resume.cloneSenderId)
@@ -1517,7 +1552,7 @@ export class TelegramBotService {
     }
     const call = async (body: Record<string, unknown>, partIndex = 0) => {
       owner?.authorize();
-      let result = await transport.call<TgSent>(owner?.notice ? "sendMessage" : "sendRichMessage", { ...body, chat_id: Number(chatId) }, { partIndex });
+      let result = await transport.call<TgSent>(method, { ...body, chat_id: Number(chatId) }, { partIndex });
       if (!owner && !result.ok && result.migrateToChatId) {
         store.migrateChat(chatId, result.migrateToChatId);
         chatId = result.migrateToChatId;
@@ -1527,13 +1562,13 @@ export class TelegramBotService {
       return result;
     };
     let { markdown, plainText } = parts[0]!;
-    const noticeBody = owner?.notice ? plainTelegramText(plainText ?? markdown) : null;
-    if (noticeBody) plainText = noticeBody.text;
+    const textBody = plainReview ? { text: plainReview.text } : owner?.notice ? plainTelegramText(plainText ?? markdown) : null;
+    if (textBody) plainText = textBody.text;
     let result: BotCallResult<TgSent> | null = posted.length ? null
-      : await call(noticeBody ? { ...noticeBody } : richMessageParams(parts[0]!, topicId));
+      : await call(textBody ? { ...textBody } : richMessageParams(parts[0]!, topicId));
     let mediaRejected = false;
     // Only a definitive media refusal permits the text-only retry under this claim.
-    if (result && parts.length === 1 && !result.ok && result.kind === "http" && result.status === 400 && input.message.images.length && input.fallbackMarkdown
+    if (!textBody && result && parts.length === 1 && !result.ok && result.kind === "http" && result.status === 400 && input.message.images.length && input.fallbackMarkdown
       && /photo|image|media|file|upload|dimension/i.test(result.description ?? "")) {
       mediaRejected = true;
       markdown = input.fallbackMarkdown;
@@ -1542,7 +1577,7 @@ export class TelegramBotService {
     }
     // A definite limit refusal proves this attempt posted nothing. Keep the
     // durable claim while sending the bounded summary, including its previews.
-    if (result && parts.length === 1 && !result.ok && result.kind === "http" && result.status === 400 && input.limitFallback
+    if (!textBody && result && parts.length === 1 && !result.ok && result.kind === "http" && result.status === 400 && input.limitFallback
       && /too long|too many|limit|exceed/i.test(result.description ?? "")) {
       const summary = input.limitFallback;
       markdown = summary.markdown; plainText = summary.plainText;
@@ -1560,7 +1595,7 @@ export class TelegramBotService {
       }
     }
     if (result && !result.ok) {
-      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the rich send", { refusals: selection.fields().refusals });
+      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the send", { refusals: selection.fields().refusals });
       const error = sendFailure(result, chat);
       store.failSend(callerKey, key, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
@@ -1590,7 +1625,7 @@ export class TelegramBotService {
       const sent = result.result;
       if (!sent || !Number.isSafeInteger(sent.message_id) || sent.message_id <= 0 || !Number.isSafeInteger(sent.date))
         throw unfinished();
-      posted.push({ messageId: sent.message_id, date: sent.date, text: noticeBody?.text ?? markdown, replyToMessageId: null, topicId, kind: "text" });
+      posted.push({ messageId: sent.message_id, date: sent.date, text: textBody?.text ?? markdown, replyToMessageId: null, topicId, kind: "text" });
       if (index === 0 && owner && !store.chat(chatId)) {
         try { store.recordLookedUpChat({ id: Number(chatId), type: "private", first_name: chat.title }, null, this.deps.now()); }
         catch { throw unfinished(); }

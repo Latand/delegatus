@@ -715,7 +715,7 @@ export class TelegramBotStore {
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
   claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string,
-    options: { retryUnsentPending?: boolean; retainForever?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
+    options: { retryUnsentPending?: boolean; retainForever?: boolean; preservePlan?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
       const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
@@ -726,6 +726,11 @@ export class TelegramBotStore {
         && (resumePlan === undefined || existing.resumePlan === resumePlan);
       const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
         && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
+      // Another writer may have picked a plan and recorded a refusal while
+      // this caller was rendering. A retry of that key keeps the first plan.
+      if (options.preservePlan && existing?.state === "failed" && existing.resumePlan !== null
+        && (existing.chatId !== chatId || existing.resumePlan !== resumePlan))
+        return { claimed: false as const, row: existing };
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
       if (existing && !resume && !resumeUnsent && !restartUnselected && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };

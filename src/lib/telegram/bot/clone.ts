@@ -63,10 +63,12 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
-  persistKey?: (input: CloneSendInput, part: number) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind): BotTransport {
+  persistKey?: (input: CloneSendInput, part: number) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
+  legacyReview?: { marked: boolean }): BotTransport {
   let publicationRefused = false;
   const onPublicationRefused = () => { publicationRefused = true; };
-  const currentPublication = () => !publicationRefused && publicationKind && isCloneOwnerChat(route) && port.supportsPublicationKind?.(route)
+  const currentPublication = () => !publicationRefused && publicationKind && isCloneOwnerChat(route)
+    && (legacyReview ? legacyReview.marked : port.supportsPublicationKind?.(route))
     ? publicationKind : undefined;
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
     if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
@@ -75,7 +77,9 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     params = adaptTelegramLinks(params, "clone", route.send?.limits.max_caption_utf16);
     // Sample once for each new request; sendAsClone reuses its wire body on retries.
     const partIndex = options?.partIndex ?? 0;
-    const capabilities = route.methodsFeature ? route.send : null;
+    // Review text uses the same legacy envelope even after capability recovery.
+    // The selector still checks current coverage, rights and method admission.
+    const capabilities = !legacyReview && route.methodsFeature ? route.send : null;
     const prepare = (kind?: ClonePublicationKind) => {
       const common = cloneInput(route, caller, key, params, partIndex, kind);
       const payload = capabilities ? cloneMethodPayload(method, params, common, capabilities.limits, capabilities.rights, route.privateChat) : null;
@@ -87,7 +91,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     // fit only in its legacy envelope. This check runs before any dispatch.
     if (kind && !prepared.fits) prepared = prepare();
     const { common, payload, fits } = prepared;
-    if (route.methodsFeature) {
+    if (route.methodsFeature && !legacyReview) {
       if (!payload) throw new TelegramBotError("bad_request", "clone method, limits or rights changed");
       if (!fits) return {
         ok: false, kind: "http", status: null, description: "The multipart upload exceeds the clone relay's request size limit.",

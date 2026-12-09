@@ -15,6 +15,7 @@ import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication"
 export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
   publicationKind?: ClonePublicationKind;
+  legacyReview?: { marked: boolean };
   beforeBot?: (bot: PostingBot) => Promise<void>;
   senderId?: string;
 }
@@ -371,7 +372,7 @@ export class BotSelector {
                 const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
                 if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
-            }, publicationKind) };
+            }, publicationKind, authority?.legacyReview) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;

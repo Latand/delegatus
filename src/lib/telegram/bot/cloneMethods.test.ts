@@ -19,6 +19,8 @@ import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, sendAsClone } from "@/lib/externalRelay/cloneSend";
 import { publishedRelayReference } from "@/lib/externalRelay/publishedReferences";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { externalRelayFile, updateRelayStore, writeRelayFile } from "@/lib/externalRelay/store";
 import { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
@@ -389,6 +391,20 @@ test("document pixel-limit refusal names the attachment and dimension check", as
   });
   expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
+test("an owner clone without either advertised method refuses without trying the Bot API", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  limits.methods = ["sendPhoto"];
+  const input = { clientRequestId: "owner-without-text-method", message: { markdown: "Decision", images: [] } };
+  try {
+    await expect(service.sendOwnerReview(input)).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
+});
+
 test("a rate-limited review resumes only the original clone and exact part plan", async () => {
   const id = "700000106";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
