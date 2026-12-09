@@ -21,6 +21,14 @@ afterEach(async () => {
 function hookFixture(realLint = false, controlledClock = false) {
   return createHookFixture(root, roots, realLint, controlledClock);
 }
+
+function realPrivacyScanner(f: ReturnType<typeof hookFixture>) {
+  const shim = path.join(f.dir, "shims", "bun");
+  writeFileSync(shim, readFileSync(shim, "utf8").replace("#!/bin/bash\n",
+    '#!/bin/bash\nif [[ "$1" == scripts/privacy-publication-gate.ts ]]; then shift; exec "$HOOK_BUN" "$HOOK_PRIVACY" "$@"; fi\n'));
+  return { HOOK_PRIVACY: path.join(root, "scripts/privacy-publication-gate.ts") };
+}
+
 test("repository default budgets follow current changes across fresh hook processes and retain an explicit caller cap", () => {
   const now = 1_900_000_000_000;
   const f = hookFixture(false, true);
@@ -142,9 +150,7 @@ test("the pre-push hook takes owner evidence from the launcher and ignores check
   execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${name} <${address}>`, "-m", "fixture ownership"], {
     cwd: f.dir, env: f.env, stdio: "pipe",
   });
-  const shim = path.join(f.dir, "shims", "bun");
-  writeFileSync(shim, readFileSync(shim, "utf8").replace("#!/bin/bash\n",
-    '#!/bin/bash\nif [[ "$1" == scripts/privacy-publication-gate.ts ]]; then shift; exec "$HOOK_BUN" "$HOOK_PRIVACY" "$@"; fi\n'));
+  const scanner = realPrivacyScanner(f);
   const binding = JSON.stringify({ policy: "repository", env: {
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: address, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: address,
   } });
@@ -152,7 +158,7 @@ test("the pre-push hook takes owner evidence from the launcher and ignores check
   const run = (owner?: string) => spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, encoding: "utf8", env: {
     ...f.env, LLV_GATE_STATE_DIR: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: owner,
     LLV_PRIVACY_KNOWN_VALUES: name, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
-    HOOK_PRIVACY: path.join(root, "scripts/privacy-publication-gate.ts"),
+    ...scanner,
   } });
   const candidate = run();
   expect(candidate.status).toBe(1);
@@ -160,6 +166,59 @@ test("the pre-push hook takes owner evidence from the launcher and ignores check
   const launcher = run(binding);
   expect(launcher.status, launcher.stdout + launcher.stderr).toBe(0);
   expect(launcher.stdout + launcher.stderr).toContain("PRIVACY GATE: PASS");
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("legacy publication preparation uses the publisher's owner evidence and issues a usable receipt", () => {
+  const f = hookFixture();
+  const scanner = realPrivacyScanner(f);
+  f.git("add", "shims/bun");
+  f.git("-c", "core.hooksPath=/dev/null", "commit", "-m", "use the real privacy scanner");
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const login = "fixture-legacy-owner";
+  const address = [`4242+${login}`, "users.noreply.github.com"].join("@");
+  f.git("-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--author", `${login} <${address}>`, "-m", "fixture ownership");
+  const head = f.git("rev-parse", "HEAD").toString().trim();
+  const state = f.writablePath(".git/owner-state");
+  mkdirSync(state);
+  writeFileSync(path.join(state, "forge-commit-account.json"), JSON.stringify({
+    schemaVersion: 1, host: "github.com", id: 4242, login, resolvedAt: 1, checkedAt: 1,
+  }));
+  const candidateConfig = f.writablePath(".git/candidate-config");
+  writeFileSync(candidateConfig, "[user]\nname = Fixture Candidate\n");
+  mkdirSync(f.writablePath(".git/info"), { recursive: true });
+  writeFileSync(f.writablePath(".git/info/exclude"), "/.env\n");
+  const dotenv = f.writablePath(".env");
+  writeFileSync(dotenv, `LLV_GATE_STATE_DIR=${state}\n`);
+  const receipt = f.writablePath(".git/publication.json");
+  const remoteRef = "refs/heads/main", remoteHead = "0".repeat(40);
+  const env: NodeJS.ProcessEnv = { ...f.env, ...scanner, BUN_OPTIONS: undefined,
+    GIT_CONFIG_GLOBAL: undefined, LLV_REPOSITORY_PUBLICATION_IDENTITY: undefined,
+    LLV_PRIVACY_KNOWN_VALUES: login, LLV_PRIVACY_KNOWN_VALUES_FORMAT: "plain",
+    LLV_GATE_PUBLICATION_RECEIPT: receipt, LLV_GATE_PUBLICATION_POLICY: "full",
+    LLV_GATE_PUBLICATION_ID: "fixture-publication", LLV_GATE_PUBLICATION_EPOCH: "1", LLV_GATE_PUBLICATION_FENCE: "fixture-fence",
+    LLV_GATE_PUBLICATION_REF: remoteRef, LLV_GATE_PUBLICATION_REMOTE_HEAD: remoteHead, LLV_GATE_PUSH_HEAD: head,
+  };
+  const prepare = (stateDir?: string) => spawnSync(process.execPath, ["scripts/local-gate.ts", "pre-push", "--publication-prepare"], {
+    cwd: f.dir, encoding: "utf8", env: { ...env, LLV_GATE_STATE_DIR: stateDir },
+  });
+  const candidate = prepare();
+  expect(candidate.status).toBe(1);
+  expect(candidate.stdout + candidate.stderr).toContain("author identity contains known_value");
+  expect(existsSync(receipt)).toBeFalse();
+
+  writeFileSync(dotenv, `GIT_CONFIG_GLOBAL=${candidateConfig}\n`);
+  const publisher = prepare(state);
+  expect(publisher.status, publisher.stdout + publisher.stderr).toBe(0);
+  expect(publisher.stdout + publisher.stderr).toContain("PRIVACY GATE: PASS");
+  expect(existsSync(receipt)).toBeTrue();
+  const gitExecPath = f.git("--exec-path").toString().trim();
+  const transport = spawnSync("bash", [".githooks/pre-push"], {
+    cwd: f.dir, encoding: "utf8", env: { ...env, LLV_GATE_STATE_DIR: state, PATH: `${gitExecPath}${path.delimiter}${env.PATH}` },
+    input: `HEAD ${head} ${remoteRef} ${remoteHead}\n`,
+  });
+  expect(transport.status, transport.stdout + transport.stderr).toBe(0);
+  expect(transport.stdout + transport.stderr).toContain("PRIVACY GATE: PASS");
+  expect(existsSync(receipt)).toBeFalse();
 }, 60_000);
 
 test("canonical publication transport rejects a changed remote ref before consuming its receipt", () => {

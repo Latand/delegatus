@@ -880,9 +880,30 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
+/** Older publishers start preparation directly, before passing Bun's
+ * dotenv option was part of the launch. Recover the exec environment before
+ * planning and carry the option through the normal owned-runner re-entry.
+ * Keep this process alive so it still holds the publisher's inherited locks. */
+function restoreLegacyPreparationEnvironment(): boolean {
+  if (process.platform !== "linux" || process.execArgv.length !== 0) return false;
+  let initial: string;
+  try { initial = readFileSync("/proc/self/environ", "utf8"); }
+  catch { return false; }
+  const inherited = new Map<string, string>();
+  for (const entry of initial.split("\0")) {
+    const separator = entry.indexOf("=");
+    if (separator > 0) inherited.set(entry.slice(0, separator), entry.slice(separator + 1));
+  }
+  if (!inherited.get("LLV_GATE_PUBLICATION_RECEIPT")) return false;
+  for (const name of Object.keys(process.env)) if (!inherited.has(name)) delete process.env[name];
+  for (const [name, value] of inherited) process.env[name] = value;
+  return true;
+}
+
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
-  const noDotenv = process.execArgv.includes("--no-env-file");
-  if (mode === "pre-push" && !ownerEnvironmentIsInherited()) {
+  const restored = publicationPrepare && restoreLegacyPreparationEnvironment();
+  const noDotenv = restored || process.execArgv.includes("--no-env-file");
+  if (mode === "pre-push" && !restored && !ownerEnvironmentIsInherited()) {
     // A manually started gate can have loaded candidate dotenv already.
     for (const key of Object.keys(publicationOwnerEnvironment())) delete process.env[key];
   }
