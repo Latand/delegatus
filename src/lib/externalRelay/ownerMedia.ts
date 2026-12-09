@@ -182,8 +182,8 @@ export class OwnerMediaRegistry {
   private failure(error: unknown): Failure {
     if (error instanceof MediaFailure) return error.outcome;
     if (error instanceof ExternalRelayError) {
-      // An empty 404 can arrive from the stream parser as malformed_response.
-      if (error.status === 404) return refused(ownerHistoryReason(error));
+      // The stream parser can report an empty or invalid 404 body as malformed_response.
+      if (error.status === 404) return refused(ownerHistoryReason(error, "media"));
       if (error.status === 413) {
         const parsed = ownerMediaRefusalSchema.safeParse(error.payload);
         if (parsed.success && parsed.data.error.code === "too_large" && parsed.data.error.limit_bytes !== undefined) {
@@ -198,7 +198,7 @@ export class OwnerMediaRegistry {
       if (["incomplete", "deadline_exceeded", "malformed_response"].includes(error.code)) return refused(error.code);
       if (error.status === 429) return refused("rate_limited", { retryAfterSeconds: error.retryAfterSeconds });
     }
-    return refused(ownerHistoryReason(error));
+    return refused(ownerHistoryReason(error, "media"));
   }
   private prune() {
     const completed = [...this.jobs.values()].filter(job => job.finishedAt !== undefined);

@@ -97,7 +97,7 @@ async function historyAttempt<T>(kind: OwnerHistoryInput["action"], runtime: Run
       // Allowlist only: error messages, payloads, routes and identifiers can all
       // carry private history or credentials, including on malformed responses.
       const status = error instanceof ExternalRelayError && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599 ? error.status : observedStatus;
-      console.warn(`[relay owner-history] ${JSON.stringify({ cause: ownerHistoryReason(error), routeKind: kind, status,
+      console.warn(`[relay owner-history] ${JSON.stringify({ cause: ownerHistoryReason(error, kind), routeKind: kind, status,
         elapsedMs: Math.round(metrics.elapsedMs), loopGapMs: Math.round(metrics.loopGapMs) })}`);
       throw error;
     }
@@ -123,7 +123,7 @@ export async function readOwnerGroupMessages(relay: PairedRelay, targetId: strin
     return parsed.data;
   });
 }
-export function ownerHistoryReason(error: unknown): OwnerHistoryReason {
+export function ownerHistoryReason(error: unknown, action: OwnerHistoryInput["action"] | "media"): OwnerHistoryReason {
   if (!(error instanceof ExternalRelayError)) {
     const code = error && typeof error === "object" && "code" in error ? error.code : null;
     if (typeof code === "string") {
@@ -136,7 +136,9 @@ export function ownerHistoryReason(error: unknown): OwnerHistoryReason {
   if ([400, 422].includes(error.status)) return "invalid_arguments";
   if (error.status === 403) return "forbidden";
   if (error.status === 401) return "unauthorized";
-  if (error.status === 404) return error.code === "not_in_owner_chat" ? "not_in_owner_chat" : "not_found";
+  if (error.status === 404) {
+    return (action === "messages" || action === "media") && error.code === "not_in_owner_chat" ? "not_in_owner_chat" : "not_found";
+  }
   if (error.status === 426) return "unsupported_version";
   if (error.status === 429) return "rate_limited";
   if (error.status === 408) return "request_timeout";
@@ -195,7 +197,7 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
       nextCursor, privacy: OWNER_HISTORY_PRIVACY };
   } catch (error) {
     if (!ports.switches().owner_tools) return unavailable("switch_off");
-    const outcome = unavailable(ownerHistoryReason(error), error instanceof ExternalRelayError && error.status === 429 ? error.retryAfterSeconds : null);
+    const outcome = unavailable(ownerHistoryReason(error, args.data.action), error instanceof ExternalRelayError && error.status === 429 ? error.retryAfterSeconds : null);
     if (error instanceof ExternalRelayError && error.status >= 300) {
       outcome.note = outcome.reason === "http_error" ? `Celestia returned HTTP ${error.status} while reading group history.`
         : `${outcome.note} HTTP ${error.status}.`;

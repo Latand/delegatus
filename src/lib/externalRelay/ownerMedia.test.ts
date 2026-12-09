@@ -8,6 +8,7 @@ import { destinationRelay } from "./ownerDestination.fixture";
 import { readOwnerHistory } from "./ownerHistory";
 import { ownerMediaRefusalSchema } from "./protocol";
 import { OperationLease } from "@/lib/operationLease";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import type { OwnerMediaOptions } from "./ownerMedia";
 const OWNER_MEDIA_LIMIT = 2 * 1024 ** 3;
 
@@ -28,7 +29,7 @@ async function fixture(options: Partial<OwnerMediaOptions> = {}) {
   const directory = path.join(evidence, `case-${++serial}`);
   await fs.mkdir(directory, { mode: 0o700 });
   const state = { enabled: true, requests: 0, size: 300_000, kind: "photo", mime: "image/jpeg", source: "bot_api",
-    status: 200, body: {} as unknown, preparing: 0, short: false, digest: null as string | null,
+    status: 200, body: {} as unknown, rawBody: null as string | null, preparing: 0, short: false, digest: null as string | null,
     now: Date.parse("2026-11-13T10:00:00Z"), contentRange: null as string | null, byte: 7,
     pause: null as (() => Promise<void>) | null, onChunk: null as (() => void) | null };
   const server = http.createServer(async (req, res) => {
@@ -38,7 +39,7 @@ async function fixture(options: Partial<OwnerMediaOptions> = {}) {
       expect(req.headers.authorization).toBe(`Bearer ${"q".repeat(43)}`);
       expect(req.url).toMatch(/^\/v1\/targets\/first\/owner\/groups\/-101\/messages\/[1-9][0-9]*\/media$/);
       if (state.preparing-- > 0) { res.writeHead(202, { "content-type": "application/json" }); res.end(JSON.stringify({ status: "preparing", retry_after_s: 1 })); return; }
-      if (state.status !== 200) { res.writeHead(state.status, { "content-type": "application/json" }); res.end(JSON.stringify(state.body)); return; }
+      if (state.status !== 200) { res.writeHead(state.status, { "content-type": "application/json" }); res.end(state.rawBody ?? JSON.stringify(state.body)); return; }
       res.writeHead(200, { "content-length": String(state.size), "content-type": state.mime,
         "delegatus-media-kind": state.kind, "delegatus-media-source": state.source,
         "content-disposition": "attachment; filename*=UTF-8''..%2Fsender.pdf", ...(state.digest ? { "repr-digest": state.digest } : {}),
@@ -180,25 +181,39 @@ test("the media refusal schema accepts the clone membership code", () => {
 });
 
 test("media retains the clone membership refusal only on HTTP 404", async () => {
+  const sandbox = await fs.mkdtemp(path.join(root, "locale-"));
   const f = await fixture();
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = sandbox;
   const body = { error: { code: "not_in_owner_chat", message: "Synthetic private sentinel" } };
   try {
     Object.assign(f.state, { status: 404, body });
-    const refused = await f.done();
-    expect(refused).toMatchObject({ available: false, status: "refused", reason: "not_in_owner_chat",
-      note: "The selected Celestia clone is not in this Telegram group.", retryAfterSeconds: null });
-    expect(JSON.stringify(refused)).not.toContain("Synthetic private sentinel");
-
-    for (const [messageId, status, responseBody, reason] of [
-      [2, 404, { error: { code: "not_found" } }, "not_found"],
-      [3, 404, undefined, "not_found"],
-      [4, 403, body, "forbidden"],
+    for (const [locale, messageId, note] of [
+      ["en", 1, "The selected Celestia clone is not in this Telegram group."],
+      ["uk", 2, "Обраного клона Celestia немає в цій групі Telegram."],
     ] as const) {
-      Object.assign(f.state, { status, body: responseBody });
+      expect(updateOperatorSettings({ locale, source: "chosen" }, new Date(f.state.now).toISOString())?.locale?.value).toBe(locale);
+      const refused = await f.done({ ...f.input, messageId });
+      expect(refused).toMatchObject({ available: false, status: "refused", reason: "not_in_owner_chat", note, retryAfterSeconds: null });
+      expect(JSON.stringify(refused)).not.toContain("Synthetic private sentinel");
+    }
+
+    for (const [messageId, response, reason] of [
+      [3, { status: 404, body: { error: { code: "not_found" } } }, "not_found"],
+      [4, { status: 404 }, "not_found"],
+      [5, { status: 404, body: { error: { code: { toString: null, valueOf: null } } } }, "not_found"],
+      [6, { status: 404, rawBody: '{"error":' }, "not_found"],
+      [7, { status: 403, body }, "forbidden"],
+    ] as const) {
+      Object.assign(f.state, { body: undefined, rawBody: null }, response);
       expect(await f.done({ ...f.input, messageId })).toMatchObject({ available: false, status: "refused", reason });
     }
     expect(await fs.readdir(f.directory)).toEqual([]);
-  } finally { await f.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    await f.close();
+  }
 });
 
 test("A3: a growing part stays unpublished, identical calls join, and switching off cleans it", async () => {

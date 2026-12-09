@@ -122,9 +122,10 @@ test("messages retain the clone membership refusal only on HTTP 404", async () =
   process.env.LLV_STATE_DIR = sandbox;
   try {
     double.state.forced = { status: 404, body };
+    expect(updateOperatorSettings({ locale: "en", source: "chosen" }, "2026-10-12T09:00:00.000Z")?.locale?.value).toBe("en");
     expect(await readOwnerHistory(input, ports)).toEqual({ available: false, reason: "not_in_owner_chat", retryAfterSeconds: null,
       note: "The selected Celestia clone is not in this Telegram group. HTTP 404." });
-    updateOperatorSettings({ locale: "uk", source: "chosen" }, "2026-10-12T09:00:00.000Z");
+    expect(updateOperatorSettings({ locale: "uk", source: "chosen" }, "2026-10-12T09:00:01.000Z")?.locale?.value).toBe("uk");
     expect(await readOwnerHistory(input, ports)).toMatchObject({ reason: "not_in_owner_chat",
       note: "Обраного клона Celestia немає в цій групі Telegram. HTTP 404." });
 
@@ -139,6 +140,29 @@ test("messages retain the clone membership refusal only on HTTP 404", async () =
     else process.env.LLV_STATE_DIR = previous;
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test("groups treat the clone membership code as not_found in the result and diagnostic", async () => {
+  reset();
+  double.state.forced = { status: 404, body: { error: { code: "not_in_owner_chat" } } };
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(await readOwnerHistory({ action: "groups" }, ports)).toMatchObject({ available: false, reason: "not_found" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    const [line] = warn.mock.calls[0]!;
+    const prefix = "[relay owner-history] ";
+    expect(line).toStartWith(prefix);
+    expect(JSON.parse(line.slice(prefix.length))).toMatchObject({ cause: "not_found", routeKind: "groups", status: 404 });
+  } finally { warn.mockRestore(); }
+});
+
+test.each([
+  ["malformed JSON", { raw: Buffer.from('{"error":') }],
+  ["a non-string code", { body: { error: { code: { toString: null, valueOf: null } } } }],
+] as const)("messages settle as not_found on HTTP 404 with %s", async (_label, response) => {
+  reset();
+  double.state.forced = { status: 404, ...response };
+  expect(await readOwnerHistory({ action: "messages", chat: "-101" }, ports)).toMatchObject({ available: false, reason: "not_found" });
 });
 
 test("strict response schema fails closed", async () => {
