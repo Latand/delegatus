@@ -12,7 +12,7 @@ import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
-import { DecisionList, DecisionTabs, useOpenDecisionCount, type DecisionTab } from "./DecisionColumn";
+import { DecisionList, DecisionTabs, SavedAnswers, useOpenDecisionCount, type DecisionTab } from "./DecisionColumn";
 import { closeDecisionSheet, useDecisionSheet, type DecisionRequest } from "./decisionSurface";
 
 /*
@@ -40,7 +40,7 @@ function OpenDecisionSheet({ request }: { request: DecisionRequest }) {
           <DecisionTabs tab={tab} onTab={setTab} count={count} touch />
           {tab === "decisions"
             ? <DecisionList project={request.project} focus={focus} touch />
-            : <ReportLog key={request.project} project={request.project} variant="screen" />}
+            : <><SavedAnswers project={request.project} touch /><ReportLog key={request.project} project={request.project} variant="screen" /></>}
         </div>
       </MobileSheet>
     );

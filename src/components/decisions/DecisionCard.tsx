@@ -44,12 +44,15 @@ function source(t: TFunction, decision: OperatorDecisionView): string {
 }
 
 /** The cross-project list's line above a form's title: its author badge and
-    where it comes from, «project · task». Absent outside that list. */
+    where it comes from, «project · task», or the project alone when the title
+    is the task's own name. Absent outside that list. */
 function OriginLine({ decision, origin }: { decision: OperatorDecisionView; origin: DecisionOrigin }) {
   const { t } = useLocale();
   const author = decisionAuthor(decision);
   const where = author === "legatus" ? null : origin.projectName(decision.project);
-  const task = decision.taskId === null ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
+  /* A round named after its task says that name once, as its title; the line then names the project alone. */
+  const same = (text: string) => text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const task = decision.taskId === null || same(decision.taskTitle ?? "") === same(decision.title) ? null : t("decisions.fromTask", { title: decision.taskTitle ?? decision.taskId });
   return (
     <span data-decision-origin={decision.project} className="flex min-w-0 items-center gap-1.5">
       {author ? <AuthorBadge author={author} /> : null}
@@ -169,7 +172,7 @@ export function FoldedDecisionRow({ id, title, mark: Mark, wrap, onOpen, lead, c
           {lead}
           <span className={`min-w-0 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>
         </span>
-      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "[overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
+      ) : <span className={`min-w-0 flex-1 text-ui font-semibold text-primary ${wrap ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</span>}
       {children}
       <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden />
     </button>

@@ -7,6 +7,7 @@ import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMa
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 import { taskMotion } from "@/lib/tasks/motion";
 import type { FileEntry } from "@/lib/types";
@@ -46,6 +47,8 @@ export interface OrchestratorSeatStatus {
   /** The latest terminal request, including a failure whose banner cleared. */
   settledFailureRequestId?: string | null;
   hostObservation?: SeatHostObservation | null;
+  /** The standing block on this seat's recovery, for the owner only. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
   /** False once the active seat's transcript has left the disk — the operator
       closed the conversation card, so the panel returns to the draft. */
   exists: boolean;
@@ -101,6 +104,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     lastFailure?: unknown;
     settledFailureRequestId?: unknown;
     hostObservation?: unknown;
+    recoveryAlarm?: unknown;
     exists?: unknown;
     viewerMcpRegistered?: unknown;
     previous?: unknown;
@@ -114,6 +118,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
+    ...(parseSeatRecoveryAlarmView(raw?.recoveryAlarm) ? { recoveryAlarm: parseSeatRecoveryAlarmView(raw?.recoveryAlarm) } : {}),
     exists: raw?.exists !== false,
     viewerMcpRegistered: raw?.viewerMcpRegistered === true,
     previous: Array.isArray(raw?.previous) ? raw.previous.flatMap((entry) => previousSeatOf(entry) ?? []) : [],
@@ -491,7 +496,7 @@ export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resum
 
 /** What the dock's badge says from shared task motion, while retaining stronger
     lifecycle words for stalled, resumable, dead and unresolved seats. */
-export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
+export type SeatBadge = "needs-you" | "working" | "unresponsive" | Exclude<SeatLiveness, "live">;
 
 /**
  * What the seat's own turn asks the operator, as an attention id: a question,
@@ -521,6 +526,10 @@ export function seatTurnAsks(file: FileEntry, now?: number): string | null {
  * OPERATOR owes it.
  */
 export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
+  /* A standing loss of response outranks every word the transcript suggests:
+     «working» or «finished» beside «has not responded since …» would contradict
+     the alarm drawn under it. A recovered seat goes back to its own words. */
+  if (seatRecoveryLost(state.recoveryAlarm)) return "unresponsive";
   const motion = taskMotion({
     status: "assigned",
     needsYou: Boolean(state.attention) || state.formsWaiting === true,
@@ -538,6 +547,7 @@ export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
 export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
   "needs-you": "orchPanel.badgeNeedsYou",
   working: "orchPanel.badgeWorking",
+  unresponsive: "orchPanel.badgeUnresponsive",
   waiting: "orchPanel.badgeWaiting",
   stalled: "orchPanel.badgeStalled",
   resumable: "orchPanel.badgeResumable",
@@ -554,7 +564,7 @@ export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
  */
 export function seatIncidentShows(state: OrchestratorPanelState, incident: boolean | undefined): boolean {
   if (!incident || state.kind !== "live") return false;
-  return !["needs-you", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
+  return !["needs-you", "unresponsive", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
 }
 
 /**
@@ -665,6 +675,15 @@ export interface OrchestratorLiveState {
   bindFailure: SeatBindFailure | null;
   rotation: RotationHint | null;
   transition: SeatTransition | null;
+  /** The standing block on THIS seat's recovery (`status.recoveryAlarm` for
+      its own conversation); absent or null when there is none. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
+}
+
+/** The seat has lost its response and has not been confirmed back: the alarm
+    says «has not responded since …», so no status word may say otherwise. */
+export function seatRecoveryLost(alarm: SeatRecoveryAlarmView | null | undefined): boolean {
+  return !!alarm && alarm.kind !== "unconfirmed-messages";
 }
 
 export type OrchestratorPanelState =
@@ -745,6 +764,8 @@ export function deriveOrchestratorPanelState(input: {
         unboundForMs: input.unboundForMs ?? null,
       }),
       rotation: rotationHintOf(input.file, liveness, input.incumbent ?? null),
+      ...(status?.recoveryAlarm?.conversationId === active.conversationId && status.recoveryAlarm.seatEpoch === active.seatEpoch
+        ? { recoveryAlarm: status.recoveryAlarm } : {}),
       transition: input.submitting
         ? { kind: "creating", launchId: pending?.intent.launchId ?? null }
         : pendingError

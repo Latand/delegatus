@@ -717,3 +717,23 @@ test("attention surface reads frozen records in store order, caps tasks, and nev
     pipelines: () => pipelines, tasks: () => { throw new Error("task store unavailable"); },
   } })).toThrow("task store unavailable");
 });
+
+test("a lane that stopped while it was being prepared goes to both surfaces routed to its project's seat, without controller evidence", async () => {
+  const now = new Date();
+  const row = (id: string, project: string) => ({ id, project, task: id, taskIds: [], state: "needs_decision", stateDetail: "state patch row budget exceeded", createdAt: now.toISOString(), closedAt: null,
+    stages: [{ id: "build", kind: "run" }], runs: [], cursor: { stageId: "build", state: "pending" }, srcConversationId: "conversation_seat",
+    provisioningJob: { token: "controller-evidence" } }) as unknown as Pipeline;
+  const rows = deepFreeze([row("lane-seat", "demo"), row("lane-seatless", "other")]);
+  fs.writeFileSync(path.join(sandbox, "orchestrator-seats.json"), JSON.stringify({ schemaVersion: 1, nextSeatEpoch: 2, seats: { demo: { project: "demo", seatEpoch: 1, conversationId: "conversation_seat",
+    path: null, mandate: "Keep the project moving.", state: "active", designatedAt: now.toISOString(), activatedAt: now.toISOString(), intent: { clientRequestId: "seat-demo", mode: "existing", launchId: null, error: null } } }, pending: {}, history: [], revocations: [] }));
+  const pipelineStore = await import("@/lib/pipelines/store");
+  const listed = spyOn(pipelineStore, "loadPipelinesForList").mockReturnValue(rows);
+  try {
+    for (const records of [attentionForDevice(DEVICE, { now }).records, attentionRecordsForSurface({ now }).records]) {
+      const pushed = Object.fromEntries(records!.pipelines.map((pipeline) => [pipeline.id, pipeline]));
+      expect(pushed["lane-seat"]!.attentionRoute).toMatchObject({ owner: "seat", seat: "conversation_seat" });
+      expect(pushed["lane-seatless"]!.attentionRoute).toBeUndefined();
+      expect(JSON.stringify(records)).not.toContain("controller-evidence");
+    }
+  } finally { listed.mockRestore(); }
+});

@@ -11,7 +11,6 @@ export interface ClonePostingPort {
   discoverChats?(): Promise<DiscoveredCloneChat[]>;
   route(chatId: string, options?: CloneRouteOptions): Promise<CloneRoute | null>;
   peek(chatId: string): CloneRoute | null;
-  confirmationSender(chatId: string): string | null;
   privateRefusal?(): string | null;
   hasPairing?(): boolean;
   refreshAuthority?(): Promise<void>;
@@ -23,7 +22,6 @@ export interface ClonePostingPort {
 export const productionClonePosting: ClonePostingPort = {
   discoverChats: () => cloneDirectory().discoverChats(),
   route: (chat, options) => cloneDirectory().route(chat, options), peek: chat => cloneDirectory().peek(chat),
-  confirmationSender: chat => cloneDirectory().confirmationSender(chat),
   privateRefusal: () => cloneDirectory().privateRefusal(),
   hasPairing: () => cloneDirectory().hasPairing(),
   refreshAuthority: () => cloneDirectory().refreshAuthoritySnapshot(),
@@ -180,22 +178,13 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       return { ok: true as const, result: messages as T };
     }
     await persistKey?.(common, partIndex);
-    let confirmationRefusal: TelegramBotError | undefined;
     const result = await send(common, { signal: options?.signal, partIndex,
       ...(common.publication_kind ? { onPublicationRefused } : {}),
       ...(payload ? { payload } : {}),
       beforeSend: async () => {
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
-          throw error;
-        }
+        await authorize();
         await port.refreshAuthority?.();
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
-          throw error;
-        }
+        await authorize();
         if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
         await beforeDispatch?.();
       } }, original);
@@ -204,10 +193,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         chat: { id: input.chat_id }, ...(input.message_thread_id ? { message_thread_id: input.message_thread_id } : {}) }));
       return { ok: true as const, result: (method === "sendMediaGroup" ? messages : messages[0]) as T };
     }
-    if (result.kind === "refused") {
-      if (confirmationRefusal) throw confirmationRefusal;
-      if (result.invalidate) port.invalidate(route, result.invalidate);
-    }
+    if (result.kind === "refused" && result.invalidate) port.invalidate(route, result.invalidate);
     return { ok: false as const, kind: result.kind === "uncertain" ? "network_failed" as const : "http" as const,
       status: null, description: null, migrateToChatId: null,
       retryAfterSeconds: result.kind === "refused" ? result.retryAfterSeconds ?? null : null,

@@ -11,7 +11,7 @@ import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { DatabaseReplacedError, databaseFileIdentity, openCurrentDatabase } from "./currentDatabase";
 import { stateDatabaseBusy, stateLockAttempt, stateLockDeferral, waitForStateLock } from "./lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import type { AgentLivenessPipelineRef, LivenessFlow } from "@/lib/lifecycle/liveness";
+import type { AgentLivenessPipelineRef, LivenessFlow, PendingHeadlessFlows } from "@/lib/lifecycle/liveness";
 import type { fleetLimitWaits } from "@/lib/mcp/agentFleet";
 import { isStoredPipeline } from "@/lib/pipelines/storedRecord";
 import { isStoredFlow } from "@/lib/flows/validation";
@@ -355,6 +355,39 @@ export async function readHistoryPipelineRefs(targets: readonly PipelineTarget[]
   { ...options, collections: ["pipelines","pipelines_archive"], pipelineTargets: targets });
 }
 
+export function readHistoryHeadlessFlows(options: {
+  filename?: string; signal?: AbortSignal; deadlineMs?: number; allowPendingFlows?: boolean;
+} = {}): Promise<LivenessFlow[] | PendingHeadlessFlows> {
+  return readHistoryProjection<LivenessFlow[] | PendingHeadlessFlows>(db => {
+    if (options.allowPendingFlows) {
+      // Pending updates can move or remove projected owners. Use the current
+      // stored records as hints and leave their projection queued. Bound the
+      // fallback even when a handoff leaves many large records pending.
+      const rows = db.query<{ payload: string | null }, []>(`WITH queued AS MATERIALIZED (
+        SELECT row_key FROM history_pending WHERE collection='flows' ORDER BY row_key LIMIT 16
+      )
+      SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 65536
+        THEN CASE WHEN json_valid(value_json) THEN value_json END END AS payload
+      FROM queued LEFT JOIN state_rows ON collection='flows' AND state_rows.row_key=queued.row_key`).all();
+      if (rows.length) {
+        const flows = rows.flatMap(({ payload }): PendingHeadlessFlows["flows"] => {
+          const flow: unknown = payload === null ? null : JSON.parse(payload);
+          if (!isStoredFlow(flow) || flow.reviewerMode !== "headless") return [];
+          const rounds = flow.rounds.slice(-4).map(round => ({
+            reviewerPid: round.reviewerPid,
+            reviewerPath: typeof round.reviewerPath === "string" ? round.reviewerPath : null,
+            reviewerConversationId: typeof round.reviewerConversationId === "string" ? round.reviewerConversationId : null,
+            reviewerIdentity: typeof round.reviewerIdentity === "string" ? round.reviewerIdentity : null,
+          }));
+          return [{ reviewerMode: "headless", project: flow.project, engine: flow.roles.reviewer.engine, rounds }];
+        });
+        return { pending: true, flows };
+      }
+    }
+    return historyHeadlessFlows(db);
+  }, { ...options, collections: ["flows"] });
+}
+
 /** Capture pending identities once, then project one per transaction, with
  * timer opportunities every 4 ms and one asynchronous admission deadline.
  * The final read uses its own snapshot after every captured identity has been
@@ -370,6 +403,7 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
   /** Liveness accepts an explicitly incomplete answer when preparation cannot
    * finish. Its callback must verify each dependency in the final snapshot. */
   pipelineTargets?: readonly PipelineTarget[];
+  allowPendingFlows?: boolean;
 } = {}): Promise<T> {
   const filename = options.filename ?? statePath("state.sqlite");
   const collections = options.collections ?? ["pipelines","pipelines_archive","flows"];
@@ -381,6 +415,7 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
   };
   const pendingSql = `SELECT collection,row_key FROM history_pending WHERE collection IN (${collections.map(()=>"?").join(",")}) ORDER BY collection,row_key`;
   const deadline = options.deadlineMs ?? performance.now() + 30_000;
+  const allowPending = options.pipelineTargets !== undefined || options.allowPendingFlows === true;
   // Retain the finite batch and its progress across asynchronous lock retries.
   let pendingRows: PendingHistoryRow[] | undefined;
   let pendingIdentity: string | null | undefined;
@@ -416,11 +451,11 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
             pendingRows = rows;
           }
           const pending = pendingRows[next];
-          if (!pending || (options.pipelineTargets && performance.now() >= deadline)) return finish();
+          if (!pending || (allowPending && performance.now() >= deadline)) return finish();
           db.exec("ROLLBACK");
         } catch (error) { try { db.exec("ROLLBACK"); } catch { /* transaction already closed */ } throw error; }
         if (performance.now() >= deadline) {
-          if (!options.pipelineTargets) throw new FileTransactionBusyError("history projection preparation exceeded its deadline");
+          if (!allowPending) throw new FileTransactionBusyError("history projection preparation exceeded its deadline");
           db.exec("BEGIN");
           try { return finish(); }
           catch (error) { try { db.exec("ROLLBACK"); } catch { /* transaction already closed */ } throw error; }
@@ -470,7 +505,7 @@ export async function readHistoryProjection<T>(read: (db: Database) => T, option
           return null;
         } catch (error) {
           try { db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
-          if (!options.pipelineTargets || !stateDatabaseBusy(error)) throw error;
+          if (!allowPending || !stateDatabaseBusy(error)) throw error;
           // A concurrent writer keeps its lease. WAL still permits a snapshot
           // with honest pending references, without spending the answer waiting.
           db.exec("BEGIN");

@@ -81,6 +81,23 @@ test("assigned bot delivers in the report topic and replays its persisted receip
   expect(count(1)).toBe(1);
 });
 
+test("reassigning a group preserves document credential refusal", async () => {
+  const folder = path.join(root, "handoff");
+  fs.mkdirSync(folder, { recursive: true });
+  const filename = path.join(folder, "report.txt");
+  fs.writeFileSync(filename, ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
+  const input = { conversationId: "conversation_writer", chat: "reports", document: { path: filename } };
+  const send = async (clientRequestId: string) => {
+    const error = await failure(() => service.sendDocument({ ...input, clientRequestId }));
+    expect(error.code).toBe("document_secret");
+    expect(error.extra).toEqual({ secretClass: "private_key", line: 1, location: "raw document bytes" });
+  };
+  await send("first");
+  await service.assignBot(String(group.id), usernames[1]);
+  await send("reassigned");
+  expect(fakes.map(fake => fake.callsOf("sendDocument").length)).toEqual([0, 0]);
+});
+
 test("kicked assigned bot commits refusal before the next bot delivers once", async () => {
   await service.assignBot(String(group.id), usernames[0]);
   fakes[0]!.script("sendMessage", refused(403, "Forbidden: bot was kicked from the supergroup chat"));

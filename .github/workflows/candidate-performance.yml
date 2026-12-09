@@ -1,4 +1,5 @@
 name: Candidate performance
+run-name: Candidate performance ${{ inputs.revision || github.sha }}
 
 on:
   push:

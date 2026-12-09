@@ -5,10 +5,10 @@ import crypto from "node:crypto";
 import ts from "typescript";
 import { Database } from "bun:sqlite";
 import {
-  JEV_ENDPOINT, JEV_MODEL, JEV_INPUT_PRICE_USD, classifierText, redactForClassifier, classifyWithJev,
+  JEV_ENDPOINT, JEV_MODEL, JEV_INPUT_PRICE_USD, classifierText, redactForClassifier,
 } from "../src/lib/asks/jev";
 import { decodeCodexStructuredUserText } from "../src/lib/runtime/codexStructuredUserText";
-import { readOpenRouterApiKey } from "../src/lib/asks/settings";
+import { readOpenRouterApiKey } from "../src/lib/keys/openRouter";
 import { en } from "../src/lib/i18n/en";
 import { uk } from "../src/lib/i18n/uk";
 
@@ -881,19 +881,9 @@ export async function run(sample: Sample, labels: Labels, ledgerPath?: string, p
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
-  if (command === "probe" && args.length === 1) {
-    if (!process.env.OPENROUTER_API_KEY?.trim()) throw new Error("OPENROUTER_API_KEY required in process environment");
-    // Exclusive creation makes this one attempt even if its reply is lost.
-    const fd = fs.openSync(args[0], "wx", 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify({ status: "reserved", reservedUsd: 0.01 })); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    const started = performance.now();
-    const auth = readOpenRouterApiKey()!;
-    const result = await classifyWithJev("The requested work is complete.", { apiKey: auth });
-    const record = { status: "complete", costUsd: result.costUsd, inputTokens: result.inputTokens, latencyMs: performance.now() - started };
-    durable(args[0], record);
-    console.log(JSON.stringify(record));
-  } else if ((command === "collect" || command === "population") && args.length === 3) {
+  /* The «Asks you» reachability probe left with the classifier (operator,
+     2026-12-04): a paid replay names a prior-experiments receipt instead. */
+  if ((command === "collect" || command === "population") && args.length === 3) {
     const sample = collect(args[0], args[1], SAMPLE_LIMIT, command === "collect");
     fs.writeFileSync(args[2], JSON.stringify(sample, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     console.log(JSON.stringify(sample.counts));
@@ -921,7 +911,7 @@ async function main() {
     const result = await run(sample, labels, ledgerPath, probePath);
     fs.writeFileSync(outputPath, JSON.stringify(result, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     console.log(JSON.stringify({ prompts: sample.cases.length, spendUsd: result.spendUsd, jev: Boolean(ledgerPath) }));
-  } else throw new Error("Usage: variants SAMPLE LABELS OUTPUT LEDGER BUDGET_HISTORY | variants-report SAMPLE LABELS OUTPUT LEDGER | report SAMPLE LABELS OUTPUT LEDGER | probe PROBE | collect TRANSCRIPT_DB MEMORY_DB PRIVATE_SAMPLE | local SAMPLE LABELS OUTPUT | jev SAMPLE LABELS OUTPUT LEDGER PROBE");
+  } else throw new Error("Usage: variants SAMPLE LABELS OUTPUT LEDGER BUDGET_HISTORY | variants-report SAMPLE LABELS OUTPUT LEDGER | report SAMPLE LABELS OUTPUT LEDGER | collect TRANSCRIPT_DB MEMORY_DB PRIVATE_SAMPLE | local SAMPLE LABELS OUTPUT | jev SAMPLE LABELS OUTPUT LEDGER PROBE");
 }
 
 if (import.meta.main) main().catch(error => {

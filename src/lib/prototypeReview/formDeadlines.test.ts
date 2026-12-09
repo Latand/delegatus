@@ -450,6 +450,7 @@ test("Decisions reads share one dismissal snapshot across waiting forms; a subse
   const hidden = tasks[0]!.prototypeReviews[0]!;
   hide(hidden.id, hidden.taskId);
   const snapshot = spyOn(dismissals, "readExistingPrototypeDismissals").mockImplementation(() => new Map(index));
+  const keyed = spyOn(dismissals, "existingPrototypeDismissal").mockImplementation(id => index.get(`prototype:${id}`));
   try {
     const project = operatorDecisions(PROJECT, tasks, seat.id);
     expect(snapshot).toHaveBeenCalledTimes(1);
@@ -469,7 +470,7 @@ test("Decisions reads share one dismissal snapshot across waiting forms; a subse
     const before = readFormDeadline(seat.id);
     expect(await refusal(setDeadline(seat.id, 40))).toMatchObject({ message: expect.stringContaining("not-waiting") });
     expect(readFormDeadline(seat.id)).toEqual(before);
-  } finally { snapshot.mockRestore(); }
+  } finally { keyed.mockRestore(); snapshot.mockRestore(); }
 });
 
 test("the Legatus log is operator-only, newest first, bounded, marks deadline decisions, and «It's mine» keeps the author and the cited rule", async () => {

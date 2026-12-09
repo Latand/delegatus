@@ -1,4 +1,5 @@
 import { agentRegistry, type ConversationLookup } from "@/lib/agent/registry";
+import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { rootIdentity } from "@/lib/root/store";
 import { loadTasksByIds } from "@/lib/tasks/store";
@@ -15,6 +16,7 @@ import {
   type AttentionEvent,
   type DeviceOfferStatus,
 } from "./machine";
+import { withLaneRoutes } from "./routeOverlay";
 import { attentionTargetRecords, type AttentionRecordSources, type AttentionTargetRecords } from "./targetRecords";
 import {
   createAttentionRequest,
@@ -80,6 +82,7 @@ function byAge(left: AttentionRequestV1, right: AttentionRequestV1): number {
 const productionRecordSources: AttentionRecordSources = {
   pipelines: () => loadPipelinesForList(),
   tasks: (ids, limit) => loadTasksByIds(ids, undefined, limit),
+  present: (pipelines, now) => withLaneRoutes(pipelines, now.getTime() / 1000).map(publicProvisioningPipeline),
 };
 
 export function attentionForDevice(

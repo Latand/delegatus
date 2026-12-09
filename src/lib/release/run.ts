@@ -235,7 +235,7 @@ async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, 
   const setting = ports.settings(project);
   if (!setting?.enabled) return null;
   const request: CreatePipelineRequest = { ...claim.request, task: `${claim.request.task}: публікація`, baseRef: commit, finishesTask: true,
-    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr,
+    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr, preparationId: claim.pipelineId,
       askBeforePublish: setting.askBeforePublish,
       approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
   const fromEngine = lane.merged && lane.mergeBy === "auto-merge" && lane.mergeCommit === commit && lane.pr === pr;
@@ -285,7 +285,7 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
         const request: CreatePipelineRequest = { task: `Release ${observed.policy.mainVersion}: publication recovery`, repoDir: observed.repoDir,
           src: observed.src, baseBranch: "main", baseRef: recovery.commit, autoStart: true, publication: "remote-branch", finishesTask: true,
           spec: `Recover the merged Release ${observed.policy.mainVersion} PR #${recovery.pr} at ${recovery.commit}. Production cut ${runCut}.`,
-          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr,
+          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr, preparationId: observed.recoveryForPipeline,
             askBeforePublish: setting.askBeforePublish,
             approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
         mutateReleaseProject(project, current => current.live ? current : { ...current, live: { key, cut: runCut,

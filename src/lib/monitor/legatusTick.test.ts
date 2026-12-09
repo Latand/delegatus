@@ -21,11 +21,13 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
+import { proxy } from "@/proxy";
+import { GET as nativeMediaGET } from "@/app/api/prototype-reviews/media/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { POST as formReadPOST } from "@/app/api/prototype-reviews/read/route";
 import { decisionsPOST } from "@/lib/prototypeReview/http";
@@ -410,6 +412,48 @@ test("an installation designation preserves the adopted conversation's form reac
   }
 }));
 
+test("an oversized leading form lands its full review pointer and advances the pending agenda", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const taskId = `task-${"long-".repeat(1200)}`;
+  saveTasks([{ id: taskId, project: DESTINATION, text: "Choose", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT }]);
+  const publish = (key: string, task: string | null) => publishPrototype({ clientRequestId: key, title: "Choose", questions },
+    task, { conversationId: destinationWorker }, DESTINATION);
+  const first = await publish("long-first", taskId);
+  const second = await publish("short-second", null);
+  const entries = pendingSeatAgenda(project, 2);
+  expect(entries.map(entry => entry.ref)).toEqual([first.id, second.id]);
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "long-task-agenda.json");
+  const options: Parameters<typeof harness>[0] = { seat, stateFile, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "long-first-wake" } };
+  const rig = withAgenda(harness(options));
+  const landed = new Set<string>();
+  rig.deps.sources!.wakeState = async wake => wake.operationId && landed.has(wake.operationId) ? "landed" : "retained";
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  const message = rig.sent[0]!.text;
+  expect(message.split("\n").find(line => line.includes(first.id))).toContain("read_prototype_review");
+  expect(message).not.toContain(taskId);
+  expect(message).not.toContain(second.id);
+  expect(message.length).toBeLessThanOrEqual(4000);
+  expect(readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown).toEqual([agendaVersionFor(entries[0]!)]);
+  expect(pendingSeatAgenda(project, 2).map(entry => entry.ref)).toEqual([first.id, second.id]);
+
+  landed.add("long-first-wake");
+  options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "short-second-wake" };
+  await runSeatTickCheck(project, rig.deps);
+  expect(pendingSeatAgenda(project, 2).map(entry => entry.ref)).toEqual([second.id]);
+  expect(rig.sent).toHaveLength(2);
+  expect(rig.sent[1]!.text).toContain(second.id);
+  expect(rig.sent[1]!.text).not.toContain(first.id);
+  expect(readSeatTickState(project, stateFile).outstandingWake!.commit.itemsShown).toEqual([agendaVersionFor(entries[1]!)]);
+
+  landed.add("short-second-wake");
+  await runSeatTickCheck(project, rig.deps);
+  expect(pendingSeatAgenda(project, 2)).toEqual([]);
+  expect(rig.sent).toHaveLength(2);
+}));
+
 test("a crowded Legatus wake credits and rechecks every form line it sends", () => isolated(async project => {
   const { seat, workspace, member, owner, store } = memberSeat(project);
   const outsideWorkspace = `w_${"2".repeat(32)}`;
@@ -603,6 +647,63 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
   designate(project, "conversation_form_successor");
   expect(await read(form.id)).toMatchObject({ ok: false });
   expect((await image()).status).toBe(403);
+}));
+
+test("native form media authorizes one file through the team perimeter and rechecks the seat and membership", () => isolated(async project => {
+  const { grant, revoke } = memberSeat(project);
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(256 * 1024)]);
+  const frame = path.join(process.env.TMPDIR!, "native-form-frame.png");
+  fs.writeFileSync(frame, png);
+  const form = await publishPrototype({ title: "Choose a layout", questions, clientRequestId: "native-layout",
+    variants: [{ number: 1, name: "Layout", description: "Preview", frames: [{ path: frame, caption: "Preview" }] }] },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const read = () => runAsMcpHttpCaller({ nativePeer: { pid: 321, startIdentity: "form-reader" } }, () =>
+    service.callTool("read_prototype_review", { reviewId: form.id, clientRequestId: "native-media-replay" }));
+  const urlFrom = (result: Awaited<ReturnType<typeof read>>) => {
+    if (!result.ok) throw new Error(result.error);
+    const image = (result.rounds as PrototypeRoundRead[])[0]!.variants[0]!.frames[0]!.image;
+    return new URL(image.url!, "http://localhost");
+  };
+  const fetchImage = (target: URL) => {
+    const req = new NextRequest(target, { headers: { host: "localhost" } });
+    expect(proxy(req).headers.get("x-middleware-next")).toBe("1");
+    return nativeMediaGET(req);
+  };
+  setSystemTime(NOW);
+  try {
+    const original = await read();
+    const url = urlFrom(original);
+    expect(Buffer.from(await (await fetchImage(url)).arrayBuffer())).toEqual(png);
+    for (const field of ["review", "media", "kind", "caller", "epoch", "task", "project", "until", "authority", "proof"]) {
+      const altered = new URL(url);
+      altered.searchParams.set(field, "different");
+      expect((await fetchImage(altered)).status).toBe(403);
+    }
+
+    setSystemTime(NOW + 5 * MINUTE);
+    expect((await fetchImage(url)).status).toBe(403);
+    const replay = await read();
+    expect(replay).toMatchObject({ ok: true, replayed: true, waitingReviewId: form.id });
+    const renewed = urlFrom(replay);
+    expect(renewed.toString()).not.toBe(url.toString());
+    expect(Buffer.from(await (await fetchImage(renewed)).arrayBuffer())).toEqual(png);
+
+    const inFlight = await fetchImage(renewed);
+    revoke();
+    await expect(inFlight.arrayBuffer()).rejects.toThrow();
+    expect((await fetchImage(renewed)).status).toBe(403);
+    expect(await read()).toMatchObject({ ok: false });
+    grant();
+    expect((await fetchImage(renewed)).status).toBe(403);
+    const restored = await read();
+    expect(restored).toMatchObject({ ok: true, replayed: true });
+    const restoredUrl = urlFrom(restored);
+    expect(Buffer.from(await (await fetchImage(restoredUrl)).arrayBuffer())).toEqual(png);
+    designate(project, "conversation_native_form_successor");
+    expect((await fetchImage(restoredUrl)).status).toBe(403);
+  } finally { setSystemTime(); }
 }));
 
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {
@@ -893,4 +994,33 @@ test("a successor receives waiting forms acknowledged by its predecessor, with s
   } finally {
     updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
   }
+}));
+
+test("only the Legatus seat runs the capacity check, including a tick with no model wake due", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const checks: string[] = [];
+  for (const active of [seat, designate(DESTINATION, destinationWorker)]) {
+    const rig = harness({ seat: active, now: NOW + MINUTE, settings: defaultSeatTickSettings(active.project),
+      stateFile: path.join(process.env.LLV_STATE_DIR!, `capacity-tick-${active.conversationId}.json`) });
+    rig.deps.sources!.capacityGovernor = async (id, conversationId, epoch) => {
+      checks.push(`${id}/${conversationId}/${epoch}`);
+    };
+    await runSeatTickCheck(active.project, rig.deps);
+    if (active === seat) expect(rig.sent).toHaveLength(0);
+  }
+  expect(checks).toEqual([`${project}/${LEGATUS}/${seat.seatEpoch}`]);
+}));
+
+test("a governor storage failure leaves incident and launch delivery on the same check", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  await queueCapacityIncident(project, AT, NOW, "Temperature at or above 90 °C", () => true);
+  const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "capacity-agenda.json"),
+    delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "capacity-agenda" } }));
+  rig.deps.sources!.capacityGovernor = async () => { throw new Error("worker limit store is unreadable"); };
+  rig.deps.sources!.reconcileOperatorLaunchAgenda = async () => seedOperatorLaunch(DESTINATION, destinationWorker);
+  const record = await runSeatTickCheck(project, rig.deps);
+  expect(record?.reasons).toEqual(["capacity-critical", "operator-launch"]);
+  expect(rig.sent[0]?.text).toContain("Temperature at or above 90 °C");
+  expect(rig.sent[0]?.text).toContain(destinationWorker);
 }));

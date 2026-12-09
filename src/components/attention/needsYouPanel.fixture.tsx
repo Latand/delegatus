@@ -20,9 +20,25 @@
  *                         and a stage's own decision in a project with no seat
  *   &state=before         that scenario as it stood before Delegatus cleared
  *                         and routed it (after, by default)
+ *   &chat=long            Legatus's chat holds twenty earlier exchanges before
+ *                         its last ones, more than its seat shows at once
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
- *   &stopped=long         the parked lanes have stood for days, so a row's
+ *   &stopped=long         the parked lanes have stood for days, so a card's
  *                         stopped age reads in days
+ *   &alarm=               a blocked seat recovery on the delegatus seat and on Legatus's:
+ *                         `unfinished` (the previous session did not end), `failed`
+ *                         (no new session could start) or `recovered` (it answers
+ *                         again, messages still lack a confirmation). Every
+ *                         non-GET request the page makes is recorded in
+ *                         `window.__fixtureWrites`, so a click's effect is read.
+ *   &alarmSeat=           with `alarm=`: `project` or `legatus` keeps the alarm on
+ *                         that one seat (default: both)
+ *   &alarmCount=N         with `alarm=`: N messages wait or lack a confirmation
+ *                         (default 2 waiting, 3 unconfirmed). The review answers
+ *                         at most three of them, the rest as no longer kept.
+ *   &alarmBeyond=N        with `alarmCount=`: N of the messages past those three
+ *                         are still kept and only beyond the list's bound
+ *                         (default 0: all of them are no longer kept)
  *   &legatusRotated=1     with `legatus=`: its seat took over from an earlier one,
  *                         has finished its run, asked a question in its report log
  *                         and reported under its own signature (slice 14a)
@@ -42,6 +58,15 @@
  *                         items wait in «Готово», two answered forms keep
  *                         failing to deliver, and every other wait has an
  *                         owner: the seats answer their workers and lanes
+ *   &scenario=stops       with `legatus=empty`: six stopped lanes (a limit that resets
+ *                         in three hours, a spent review budget, a stage's question,
+ *                         a failed launch, a refused preparation, an unnamed stop),
+ *                         two secret requests and one form; a lane hidden from
+ *                         its card stays hidden across a reload, as the server keeps it
+ *   &asks=none            with `scenario=stops`: no form and no request, five
+ *                         stopped lanes alone, which no counter reads
+ *   &asks=one             with `scenario=stops`: one form beside five stopped
+ *                         lanes and no request; answering it takes it away
  */
 import { createRoot } from "react-dom/client";
 
@@ -61,6 +86,8 @@ import { stampAttentionRoutes, waitingRoundIds } from "@/lib/attention/routing";
 import type { ReportLogEntry, ReportLogPage } from "@/lib/bridge/reportLog";
 import { reportCardRefs } from "@/lib/bridge/reportCardRefs";
 import type { Pipeline } from "@/lib/pipelines/types";
+import type { SecretRequestView } from "@/lib/secretRequests/view";
+import { secretTarget } from "@/lib/secretRequests/view";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
@@ -271,9 +298,6 @@ function reportPage(): ReportLogPage {
     ok: true, project: D, bridgeReports: true, github: "example/delegatus",
     revision: `fixture:${open.join(",")}:${[...resolvedQuestions.keys()].join(",")}`,
     entries: REPORTS.map((entry) => ({ ...entry, cards: reportCardRefs(entry.body, knownCards) })), nextBefore: null,
-    /* The Viewer's own line for the architect's ask, by time among the reports. */
-    asks: proseFile.attentionDismissal ? [] : [{ id: proseFile.operatorAsk!.id, at: iso(14 * MIN), conversationId: proseFile.conversationId ?? null, path: prose, role: "architect", title: proseFile.title, gist: EXPORT_ASK_GIST }],
-    nextAsksBefore: null,
     questions: { open, resolved: [...resolvedQuestions].map(([seq, at]) => ({ seq, at })) },
   };
 }
@@ -519,7 +543,7 @@ function legatusReportPage(): ReportLogPage {
       { seq: 1_301, at: iso(5 * MIN), class: "question", body: asks[0]?.body ?? "", author, cards: [] },
       { seq: 1_300, at: iso(40 * MIN), class: "status", body: say("Чергу розподілено між трьома машинами.", "The queue is spread across three machines."), author, cards: [] },
     ],
-    nextBefore: null, asks: [], nextAsksBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
+    nextBefore: null, questions: { open: asks.map((entry) => entry.seq!), resolved: [] },
   };
 }
 if (legatusSeat && LEGATUS_STATE !== "empty") {
@@ -607,6 +631,8 @@ function legatusRead() {
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
   /* A workspace member reads no seat and no machine count (`owner: false`). */
+  /* The owner's read carries Legatus's own recovery alarm, as `/api/legatus` does. */
+  const recoveryAlarm = legatusSeat && LEGATUS_STATE !== "member" ? recoveryAlarmFor(LEGATUS_KEY, idOf(legatusSeat), LEGATUS_ROTATED ? 2 : 1) : null;
   return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
     ...(LEGATUS_STATE === "incident" ? { incident: {
       since: iso(34 * MIN),
@@ -614,7 +640,7 @@ function legatusRead() {
       doing: say("відклав два нові лейни на цьому сервері й чекає вашої відповіді про відкат.", "holds two new lanes on that server and waits for your answer about the rollback."),
       form: { reviewId: "pr_legatus_1", title: say("Відкотити реліз на 1.41.3?", "Roll the release back to 1.41.3?") },
     } } : {}),
-    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote], ...(recoveryAlarm ? { recoveryAlarm } : {}) };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
@@ -653,7 +679,14 @@ function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
   const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
   const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  const earlier = params.get("chat") === "long" ? Array.from({ length: 20 }, (_, index) => [
+    asked((240 - index * 10) * MIN, say(`Як іде черга о ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`, `How is the queue at ${8 + Math.floor(index / 2)}:${index % 2 ? "30" : "00"}?`)),
+    said((239 - index * 10) * MIN, say(
+      `Черга рухається: ${index + 3} лейни в роботі, ${index % 4} чекають на перевірку, жодна машина не вище цілі. Наступний пакет на злиття зберу, коли пройде перевірка.`,
+      `The queue moves: ${index + 3} lanes running, ${index % 4} waiting for review, no machine above the target. I will build the next merge batch once review passes.`)),
+  ]).flat() : [];
   return `${[
+    ...earlier,
     asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
     said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
       "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
@@ -672,6 +705,60 @@ if (params.get("scenario") === "hidden-lane") {
   task(D, "t-visibility", "assigned", LANG === "en" ? "Restore the hidden lane" : "Повернути приховану лінію");
   lane(D, "lane-visibility", LANG === "en" ? "Provisioning needs a decision" : "Підготовка потребує рішення", ["t-visibility"], "needs_decision",
     [{ id: "build" }], { runs: [], dismissedAt: iso(60), dismissedBy: { kind: "operator" }, stateDetail: "fixture provisioning refused" });
+}
+
+/* ── ?scenario=stops: «Needs you» holds forms only, beside stopped lanes (docs/design/needs-attention.md) ── */
+const STOPS = params.get("scenario") === "stops";
+/* `asks=none` keeps the five stops alone; `asks=one` adds the one form; otherwise the sixth stop, the form and two requests. */
+const STOPS_ASKS = params.get("asks") !== "none" && params.get("asks") !== "one";
+const STOPS_FORM = params.get("asks") !== "none";
+const DISSERTATION = "dissertation";
+const secretRequests: SecretRequestView[] = [];
+const STOPS_KEY = "llv:fixture-stops-dismissed";
+const stopsDismissed = new Set<string>(STOPS ? JSON.parse(localStorage.getItem(STOPS_KEY) ?? "[]") as string[] : []);
+const keepStops = (id: string, undo: boolean) => {
+  if (!STOPS) return;
+  if (undo) stopsDismissed.delete(id); else stopsDismissed.add(id);
+  localStorage.setItem(STOPS_KEY, JSON.stringify([...stopsDismissed]));
+};
+if (STOPS) {
+  pipelines.splice(0); tasks.splice(0); seatDecisions.splice(0);
+  for (let at = files.length - 1; at >= 0; at -= 1) if (files[at]!.path !== legatusSeat) files.splice(at, 1);
+  for (const project of [D, S]) delete seats[project];
+  NAMES[DISSERTATION] = "my-education-dissertation";
+  const resets = new Date((now + 3 * 3_600) * 1_000).toISOString();
+  const tail = (id: string) => ` · Viewer publication: owner; owner ${id}, epoch 1`;
+  const stopped = (project: string, id: string, title: string, ago: number, detail: string, attempt: Record<string, unknown> | null, over: Record<string, unknown> = {}) => {
+    const row = lane(project, id, title, [`t-${id}`], "needs_decision", attempt ? [{ id: "build", state: "needs_decision", ago }] : [{ id: "build" }], { stateDetail: detail + tail(id), ...over });
+    if (attempt) Object.assign(row.runs[0]!.attempts[0]!, { verdict: null, error: detail }, attempt);
+    else Object.assign(row, { runs: [], createdAt: iso(ago) });
+    task(project, `t-${id}`, "assigned", title);
+    if (stopsDismissed.has(id)) row.dismissedAt = iso(0);
+  };
+  stopped(B, "a41c07d2", say("Нагадування в боті про оплату", "Payment reminders in the bot"), 40 * MIN,
+    `no allowed codex account has capacity for project ${B} (allowed codex accounts: main, spare); resetsAt=${resets}`, { effectiveRole: { ...kanbanRole("builder"), engine: "codex" }, agentPath: null });
+  stopped(S, "b7730e19", say("Пошук по каталогу з фільтрами", "Catalogue search with filters"), 2 * 3_600,
+    "fail-edge budget exhausted after 3 round(s) (onExhausted: park): P1 — src/catalogue/filters.ts:88 drops the price range on the second page", { state: "failed" });
+  stopped(DISSERTATION, "c95d1f40", say("Аркуш рівня 0 та збереження даних", "Level 0 sheet and data storage"), 3 * 86_400, "stage verdict: needs_decision", {
+    verdict: { status: "needs_decision" }, report: { seq: 1, at: iso(3 * 86_400), verdict: { status: "needs_decision" }, calls: 1,
+      summary: say("Тримати записи інтерв’ю десять років чи до захисту?", "Keep the interview recordings for ten years or until the defence?") } });
+  stopped(D, "d2086ab5", say("Звіт про витрати за тиждень", "Weekly spend report"), 25 * MIN,
+    "structured host exited before its session was discovered (exit 1): spawn ENOENT", { agentPath: null, conversationId: null });
+  stopped(D, "e6f14c83", say("Переклад сторінки налаштувань", "Translate the settings page"), 6 * 3_600,
+    "private-install-writer-live (possible-writer); inspect the last provisioning step and retry-stage", null);
+  if (STOPS_ASKS) stopped(S, "f3b9d027", say("Картка товару на телефоні", "Product card on the phone"), 50 * MIN,
+    "recorded check verification needs reconciliation; durable receipts retain the original result", {});
+  const secret = (n: string, project: string, key: string, path: string, ago: number, purpose: string): SecretRequestView => ({
+    id: `sr_${n.repeat(32)}`, project, createdAt: (now - ago) * 1_000, expiresAt: (now + 20 * 3_600) * 1_000, state: "pending", purpose, format: "token",
+    requester: { title: say("Оплата частинами", "Pay in instalments"), role: "agent", engine: "claude" },
+    destination: { kind: "env", key, path, effect: "env-add", git: "ignored" }, destinationRevision: n.repeat(64),
+  });
+  if (STOPS_ASKS) secretRequests.push(
+    secret("1", S, "PAYMENTS_WEBHOOK_SECRET", "/repo/shop-web/.env.local", 15 * MIN, say("Ключ платіжного сервісу, щоб перевірити повернення коштів на тестовому магазині", "The payment service key, to check refunds on the test shop")),
+    secret("2", B, "BOT_TOKEN", "/repo/tg-bot/.env", 55 * MIN, say("Токен тестового бота", "The test bot token")),
+  );
+  if (STOPS_FORM) seatDecisions.push({ id: "prototype:pr_stops_form", project: S, taskId: null, reviewId: "pr_stops_form", createdAt: iso(12 * MIN), asks: "questions",
+    title: say("Яким провайдером розстрочки користуватися?", "Which instalment provider should we use?"), source: { conversationId: null }, target: { kind: "seat-decision", project: S, reviewId: "pr_stops_form" } });
 }
 
 /* The dismissal route, recorded the way the server records it: a
@@ -701,6 +788,7 @@ function dismiss(subjects: DismissalSubjectRequest[], undo: boolean): unknown[] 
       const target = pipelines.find((entry) => entry.id === subject.pipelineId);
       if (!target) continue;
       Object.assign(target, undo ? { dismissedAt: null, dismissedBy: null } : { dismissedAt: at, dismissedBy: by });
+      keepStops(target.id, undo);
       done.push({ kind: "pipeline", pipelineId: subject.pipelineId });
     } else {
       const target = files.find((entry) => entry.path === subject.path);
@@ -783,15 +871,57 @@ let board = {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const serverFetch = window.fetch.bind(window);
+const ALARM = params.get("alarm");
+const ALARM_SEAT = params.get("alarmSeat");
+const ALARM_COUNT = params.has("alarmCount") ? Number(params.get("alarmCount")) : null;
+const ALARM_BEYOND = Number(params.get("alarmBeyond") ?? 0);
+const fixtureWrites: Array<{ method: string; path: string }> = [];
+(window as unknown as { __fixtureWrites: typeof fixtureWrites }).__fixtureWrites = fixtureWrites;
+/* The standing recovery alarm the seat read carries, as the server builds it. */
+function recoveryAlarmFor(project: string, conversationId: string, seatEpoch: number) {
+  if (!ALARM) return null;
+  const legatus = project === LEGATUS_KEY;
+  if (ALARM_SEAT && ALARM_SEAT !== (legatus ? "legatus" : "project")) return null;
+  if (!legatus && project !== D) return null;
+  return {
+    kind: ALARM === "recovered" ? "unconfirmed-messages" : ALARM === "failed" ? "replacement-failed" : "unfinished-session",
+    role: legatus ? "legatus" : "orchestrator", projectName: legatus ? "" : NAMES[project] ?? project, conversationId, seatEpoch,
+    since: iso(37 * MIN), lastUnresponsiveAt: ALARM === "recovered" ? iso(12 * MIN) : null, recovered: ALARM === "recovered",
+    unconfirmed: ALARM === "recovered" ? ALARM_COUNT ?? 3 : null, waiting: ALARM === "recovered" ? null : ALARM_COUNT ?? 2,
+    nextAttemptAt: ALARM === "failed" ? new Date((now + 4 * MIN) * 1_000).toISOString() : null,
+  };
+}
+/* The review behind `recovered`: the messages its count is kept from, with
+   fixed operation ids, so a frame can show the very rows the count names. */
+const UNCONFIRMED_SAMPLES = [
+  { ago: 31 * MIN, sender: { kind: "operator" }, settled: true, images: 0, uk: "Перевір, чи нічний деплой пройшов без відкату.", en: "Check that the night deploy went through without a rollback." },
+  { ago: 24 * MIN, sender: { kind: "agent", role: "reviewer", project: "delegatus" }, settled: true, images: 1, uk: "Рев’ю PR готове: дві правки в тестах, знімок екрана додано.", en: "The PR review is ready: two test fixes, a screenshot attached." },
+  { ago: 15 * MIN, sender: { kind: "operator" }, settled: false, images: 0, uk: "Постав shop-web на паузу до ранку.", en: "Pause shop-web until the morning." },
+];
+function unconfirmedFor(project: string) {
+  const path = seats[project];
+  const alarm = path ? recoveryAlarmFor(project, idOf(path), LEGATUS_ROTATED && project === LEGATUS_KEY ? 2 : 1) : null;
+  if (!alarm || alarm.kind !== "unconfirmed-messages") return null;
+  const total = alarm.unconfirmed ?? 0;
+  const tag = project === LEGATUS_KEY ? "legatus" : NAMES[project] ?? "seat";
+  const rows = UNCONFIRMED_SAMPLES.slice(0, Math.min(total, UNCONFIRMED_SAMPLES.length)).map((sample, index) => ({
+    operationId: `op_fixture_${tag}_unconfirmed_${index + 1}`, admittedAt: iso(sample.ago), sender: sample.sender,
+    text: say(sample.uk, sample.en), images: sample.images, settled: sample.settled,
+  }));
+  const notListed = Math.min(ALARM_BEYOND, total - rows.length);
+  return { conversationId: alarm.conversationId, seatEpoch: alarm.seatEpoch, total, rows, notListed, notKept: total - rows.length - notListed };
+}
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
     return json({
       files, projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
       projectDisplayNames: NAMES, flows: [], pipelines, workflows: [], tasks, workLinks: { pipelines: {}, tasks: {} }, systemHealth: {},
       ...(seatDecisions.length ? { seatDecisions } : {}),
+      ...(STOPS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}),
     });
   }
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks });
@@ -837,8 +967,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return json({
       seat: { project, seatEpoch: rotated ? 2 : 1, conversationId: idOf(path), path, mandate: "Вести дошку.", state: "active", designatedAt: iso(86_400), activatedAt: iso(86_000), predecessorConversationId: rotated ? LEGATUS_BEFORE : null, intent: { clientRequestId: `seat-${project}`, mode: "existing", launchId: null, error: null } },
       pending: null, exists: true,
+      recoveryAlarm: recoveryAlarmFor(project, idOf(path), rotated ? 2 : 1),
       ...(rotated ? { currentTask: null, previous: [{ conversationId: LEGATUS_BEFORE, path: null, title: null, engine: "codex", heldFrom: iso(3 * 86_400), heldTo: iso(86_000), taskId: null, hasNotes: false }] } : {}),
     });
+  }
+  if (url.pathname === "/api/orchestrator/seat/unconfirmed" && method === "GET") {
+    if (LEGATUS_STATE === "member") return json({ error: "only the owner reviews a seat's messages" }, 403);
+    const review = unconfirmedFor(url.searchParams.get("project") ?? D);
+    return review ? json(review) : json({ error: "no unconfirmed messages are recorded for this seat" }, 404);
   }
   /* Legatus's own seat as the status read answers it: what its settings name. */
   if (legatusSeat && url.pathname === "/api/orchestrator/seat/status" && url.searchParams.get("project") === LEGATUS_KEY) {
@@ -846,6 +982,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       context: { tokens: 310_000, limit: 1_000_000, percent: 31, estimated: false, basis: "" }, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false } });
   }
   if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
+  /* An answer, as the server takes it: the form leaves the waiting list, and the answer is the project's next read. */
+  if (STOPS && url.pathname === "/api/projects/decisions" && method === "POST") {
+    const body = JSON.parse(String(init?.body)) as { project: string; reviewId: string };
+    const at = seatDecisions.findIndex((notice) => notice.reviewId === body.reviewId);
+    if (at >= 0) seatDecisions.splice(at, 1);
+    return json({ project: body.project, decisions: legatusDecisions(body.project), secretRequests });
+  }
   if (LEGATUS_STATE && url.pathname === "/api/legatus/decisions" && method === "GET") {
     const page = answeredPage(url.searchParams.get("before"));
     return json(page.body, page.status);
@@ -867,7 +1010,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") return json({ project: LEGATUS_KEY, decisions: [] });
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
-    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")) });
+    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")), ...(STOPS ? { secretRequests } : {}) });
   }
   if (LEGATUS_STATE && url.pathname === "/api/resources") return json({ system: legatusSystem, sessions: [] });
   if (url.pathname === "/api/conversations") return json({ items: [], total: 0, nextCursor: null });
@@ -899,8 +1042,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 try {
   localStorage.setItem("llv_lang", LANG);
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
-  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
-  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
+  /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame.
+     A height dragged on this page is kept through a reload, as the Viewer keeps it. */
+  const dragged = (JSON.parse(localStorage.getItem("llv:kanban-seat:v2") ?? "null") as { height?: unknown } | null)?.height;
+  localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: typeof dragged === "number" ? dragged : null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));
 } catch { /* private mode */ }
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
