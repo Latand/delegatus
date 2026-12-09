@@ -3026,7 +3026,7 @@ function composedAttributionMessage(identity: CommitIdentity): string {
   return `${attributionPrefix}${identity.name} ${identity.address}\n`;
 }
 
-function knownValueOutsideOwnerName(identity: CommitIdentity, attribution: string): boolean {
+function knownValueOutsideOwnerIdentity(identity: CommitIdentity, attribution: string): boolean {
   const full = sensitiveTextViews(maskApprovedPublicValues(attribution));
   const name = sensitiveTextViews(maskApprovedPublicValues(identity.name));
   const suffix = ` ${identity.address}\n`;
@@ -3037,8 +3037,9 @@ function knownValueOutsideOwnerName(identity: CommitIdentity, attribution: strin
   function project(views: string[], nameViews: string[], transform: (text: string) => string, separator: string) {
     const prefix = transform(attributionPrefix);
     const ending = transform(suffix);
+    const numberEnd = transform(` ${accountId}`).length;
     const labels = new Set(nameViews.map(transform));
-    const ranges: Array<[number, number]> = [];
+    const ranges: Array<[start: number, startLimit: number, end: number]> = [];
     let offset = 0;
     const projected = views.map((view) => {
       const text = transform(view);
@@ -3046,10 +3047,13 @@ function knownValueOutsideOwnerName(identity: CommitIdentity, attribution: strin
       // A projection may change markup across field boundaries. Only exempt
       // ranges whose boundaries and standalone name both survive intact.
       if (text.startsWith(prefix) && text.endsWith(ending) && labels.has(text.slice(prefix.length, end))) {
-        ranges.push([offset + prefix.length, offset + end]);
+        // A match starting in the name can include the mailbox's numeric
+        // prefix. A separate match inside the mailbox keeps its own verdict.
+        ranges.push([offset + prefix.length, offset + end, offset + end + numberEnd]);
         if (login === identity.name) {
           const start = offset + end + transform(` ${accountId}+`).length;
-          ranges.push([start, start + transform(login).length]);
+          const loginEnd = start + transform(login).length;
+          ranges.push([start, loginEnd, loginEnd]);
         }
       }
       offset += text.length + separator.length;
@@ -3057,7 +3061,8 @@ function knownValueOutsideOwnerName(identity: CommitIdentity, attribution: strin
     });
     return {
       text: projected.join(separator),
-      exempt: (start: number, end: number) => ranges.some(([from, to]) => start >= from && end <= to),
+      exempt: (start: number, end: number) => ranges.some(([from, startLimit, to]) =>
+        start >= from && start < startLimit && end <= to),
     };
   }
 
@@ -3118,7 +3123,7 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     for (const finding of sensitiveClasses(attribution)) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
       if (finding === "known_value" && owner?.name === identity.name && owner.address === identity.address
-        && !(ownerHasOtherMatch ??= knownValueOutsideOwnerName(identity, attribution))) continue;
+        && !(ownerHasOtherMatch ??= knownValueOutsideOwnerIdentity(identity, attribution))) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }

@@ -269,12 +269,12 @@ write into a message, a doc or a fixture, where the paragraph above still holds.
 Local commit inspection allows a known-value match in the recorded author or
 committer name when the same identity matches the lane owner's configured
 display name and forge-issued no-reply mailbox. The gate uses the launcher's
-bound identity or the publisher's authenticated account cache and Git name.
-The hook and shipment client disable Bun's checkout dotenv loading before
-reading that evidence. Manual checks use `bun --no-env-file` for the same scope.
-When the login supplies the display name, the same label in the bound mailbox
-counts as that name match. The gate still reports independently protected
-values in the mailbox and matches that extend beyond the name.
+bound identity or the publisher's authenticated account cache and Git name,
+with Bun's checkout dotenv loading disabled. Use `bun --no-env-file` for manual
+checks. A match from the name into the mailbox's numeric prefix is allowed
+within that same recorded identity. When the login supplies the display name,
+the same label in the bound mailbox counts as that name match. Independently
+protected mailbox values and occurrences on other surfaces remain findings.
 
 `privacy-publication` on CI uses the committed
 `scripts/privacy-known-value-fingerprints.json` from its trusted checkout.
