@@ -378,6 +378,14 @@ function recordRegistryWrite(
   after: Partial<Record<RoleId, RoleOverride>>,
   writer: RoleWriter,
 ): void {
+  storeRegistryAudit(before, after, writer);
+}
+
+function storeRegistryAudit(
+  before: Partial<Record<RoleId, RoleOverride>>,
+  after: Partial<Record<RoleId, RoleOverride>>,
+  writer: RoleWriter,
+): void {
   try {
     const beforeRoles = mergeRoleDefinitions(before);
     const afterRoles = mergeRoleDefinitions(after);
@@ -416,9 +424,8 @@ export function saveRoleMapping(patch: Partial<Record<RoleId, RoleMappingPatch>>
 }
 
 /** A `settings.roles` row of an install transfer bundle that holds a role's
-    saved mapping: the role, its override and what the importing install held
-    for that role when the import was planned. */
-export type ImportedRoleRow = { id: RoleId; override: RoleOverride; expected: RoleOverride | undefined };
+    saved mapping: the role and the override the import writes for it. */
+export type ImportedRoleRow = { id: RoleId; override: RoleOverride };
 
 /** The role row a transfer record names (`role:builder`), when its override is
     one this install can hold. */
@@ -438,24 +445,22 @@ export function importedRoleAntigravityMoves(id: RoleId, override: RoleOverride)
   return rowsMovedOntoAntigravity(mergeRoleDefinitions(held), mergeRoleDefinitions({ ...held, [id]: override })).map((row) => row.row);
 }
 
-/** Apply a settings import's role rows in one registry transaction, audited
-    like every other writer (actor `transfer`). A row whose saved mapping
-    changed since the import was planned refuses the whole write, and so does
-    a row that would move onto Antigravity; a write whose audit record cannot
-    be stored throws `RoleAuditError` and changes nothing. */
-export function applyImportedRoleRows(rows: readonly ImportedRoleRow[], writer: RoleWriter): void {
-  if (!rows.length) return;
-  withRoleRegistryLock(() => {
-    const next = { ...loadRoleOverrides().overrides };
-    for (const row of rows) {
-      if (canonicalJson(next[row.id] ?? null) !== canonicalJson(row.expected ?? null)) throw new RoleStoreError(`the saved mapping of ${row.id} changed since the import was planned`);
-      next[row.id] = row.override;
-    }
-    const held = loadRoleOverrides().overrides;
-    const moved = rowsMovedOntoAntigravity(mergeRoleDefinitions(held), mergeRoleDefinitions(next));
-    if (moved.length) throw new RoleStoreError(`an import never moves a role onto Antigravity: ${moved.map((row) => row.row).join(", ")}`);
-    saveRoleOverrides(next);
-  }, writer);
+/** The audit record of a settings import's role rows, prepared against what
+    this install holds now. The rows themselves are written by the import's own
+    SQLite transaction (a failed import changes nothing); the caller appends the
+    record just before that transaction commits, and a record that cannot be
+    stored throws `RoleAuditError` so the commit is refused. A row that would
+    move a role onto Antigravity throws `RoleStoreError`: an import never makes
+    that move. Answers null when there is nothing to record. */
+export function prepareImportedRoleAudit(rows: readonly ImportedRoleRow[], writer: RoleWriter): (() => void) | null {
+  if (!rows.length) return null;
+  const before = loadRoleOverrides().overrides;
+  const after = { ...before };
+  for (const row of rows) after[row.id] = row.override;
+  const moved = rowsMovedOntoAntigravity(mergeRoleDefinitions(before), mergeRoleDefinitions(after));
+  if (moved.length) throw new RoleStoreError(`an import never moves a role onto Antigravity: ${moved.map((row) => row.row).join(", ")}`);
+  if (!changedMappingRows(mergeRoleDefinitions(before), mergeRoleDefinitions(after)).length) return null;
+  return () => storeRegistryAudit(before, after, writer);
 }
 
 export type RoleMappingChange =

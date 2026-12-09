@@ -855,7 +855,14 @@ no launch is admitted against a half-imported account set. Order:
    is its witness: when the commit call throws, apply reads the row back
    before it undoes anything, keeps an import whose row is there (a step after
    COMMIT failed), and leaves the journal open for recovery when the database
-   cannot answer.
+   cannot answer. The saved role mapping (`role_presets` rows) commits in this
+   transaction like every other row. Just before the commit the import appends
+   one record to the role registry's audit log (actor `transfer`); a record
+   that cannot be stored refuses the commit (`role_audit_unavailable`), so a
+   refused import leaves the mapping, its revision and the log as they were.
+   A role row that would move a role onto Antigravity is never written: it
+   waits as a redo item (`role_antigravity_confirmation`) for the operator to
+   confirm in Settings.
 6. Remove the checkpoint and mark the journal done.
 
 Every exit, and what it leaves:

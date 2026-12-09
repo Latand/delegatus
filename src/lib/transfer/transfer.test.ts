@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
 import { readOperatorSettings, updateOperatorSettings } from "@/lib/operator/settings";
 import { importCollection } from "@/lib/memory/importStore";
-import { loadRoleDefinitions, saveRoleMapping } from "@/lib/roles/store";
+import { loadRoleDefinitions, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
 import { memorySource } from "@/lib/memory/source";
 import { bridgeReportsEnabled, mergeOnReviewEnabled, setBridgeReports, setMergeOnReview } from "@/lib/projects/settings";
 import { ensureLegacyCollectionsImported } from "@/lib/state/legacyCollections";
@@ -612,5 +612,27 @@ describe("the saved role mapping of a settings import", () => {
     expect((failure as TransferImportError).code).toBe("role_audit_unavailable");
     expect(await within(target, () => loadRoleDefinitions())).toEqual(before);
     expect(await within(target, () => readImportRecords())).toEqual([]);
+  }, 60_000);
+
+  test("an import whose SQLite commit fails leaves the saved role mapping, the registry revision, the audit log and the import records as they were", async () => {
+    const roles = await rolesBundle("roles-fault-source");
+    const target = await freshTarget("roles-fault-target");
+    const plan = await within(target, () => previewTransferImport(roles, {}));
+    const registry = () => within(target, () => ({ roles: loadRoleDefinitions(), revision: loadRoleRegistrySnapshot().revision }));
+    const before = await registry();
+    const recordsBefore = audit(target).length;
+    process.env.LLV_TRANSFER_TEST_FAULT = "sqlite";
+    try {
+      const failure = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions })).then(() => null, (error: unknown) => error);
+      expect(String((failure as Error)?.message)).toMatch(/injected SQLite failure/);
+    } finally { delete process.env.LLV_TRANSFER_TEST_FAULT; }
+    expect(await registry()).toEqual(before);
+    expect(audit(target)).toHaveLength(recordsBefore);
+    expect(await within(target, () => readImportRecords())).toEqual([]);
+    /* The same bundle then lands, with one audit record. */
+    const retry = await within(target, () => previewTransferImport(roles, {}));
+    await within(target, () => applyTransferImport({ bundleSha256: retry.bundleSha256, revisions: retry.revisions }));
+    expect(await within(target, () => loadRoleDefinitions().find(role => role.id === "reviewer")!.config)).toEqual(ASTRA);
+    expect(audit(target).slice(recordsBefore)).toHaveLength(1);
   }, 60_000);
 });
