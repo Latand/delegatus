@@ -24239,7 +24239,7 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
    * `readings-desktop.json`; `LLV_LEGATUS_FRAMES` narrows the run.
    */
   const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "answered");
-  const STATES = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"], ["long", "long"]] as const;
+  const STATES = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-other-comment", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"], ["long", "long"]] as const;
   const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
   const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
   const first = "pr_00000000000000000000000000000006";
@@ -24275,6 +24275,13 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
           if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
           if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
           if (state === "change-other") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-other="q"]')); defining = row(first, "[data-answered-amend-hint]"); expected = translate(lang, "proto.q.otherNeedsComment"); }
+          if (state === "change-other-comment") {
+            await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-other="q"]'));
+            await page.fill(row(first, "[data-answered-amend-comment]"), lang === "uk" ? "Чекаємо вікно підтримки: ввечері команда вже поза зв'язком." : "We wait for the support window: the team is offline tonight.");
+            await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
+            defining = row(first, "[data-answered-amend-comment]");
+          }
           if (state === "change-saved") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-option="q:1"]')); await page.click(row(first, "[data-answered-amend-save]")); await page.waitForSelector(row(first, "[data-answered-current]")); defining = row(first, "[data-answered-current]"); }
           if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
           if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
