@@ -8,6 +8,44 @@ const prepack = fileURLToPath(new URL("./prepack.mjs", import.meta.url));
 const revision = "a".repeat(40);
 const previousRevision = "b".repeat(40);
 
+function runPrepackWithFailingNext(root: string, { githubSha, nodeOptions }: {
+  githubSha?: string;
+  nodeOptions?: string;
+} = {}) {
+  const bin = join(root, "node_modules", ".bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "next"), [
+    "#!/bin/sh",
+    "cp package.json build-manifest.json || exit 1",
+    'printf "%s" "$NODE_OPTIONS" > build-node-options || exit 1',
+    "exit 23",
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  const result = Bun.spawnSync(["node", prepack], {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH,
+      HOME: root,
+      XDG_CONFIG_HOME: join(root, "config"),
+      TMPDIR: root,
+      LLV_STATE_DIR: join(root, "state"),
+      LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+      GIT_CEILING_DIRECTORIES: dirname(root),
+      ...(githubSha === undefined ? {} : { GITHUB_SHA: githubSha }),
+      ...(nodeOptions === undefined ? {} : { NODE_OPTIONS: nodeOptions }),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10_000,
+  });
+
+  const stderr = result.stderr.toString();
+  expect(result.exitCode, stderr).toBe(1);
+  expect(stderr).toContain("Standalone build failed with exit code 23.");
+  return stderr;
+}
+
 test.each([
   ["an unstamped manifest", undefined, revision],
   ["a previously stamped manifest", previousRevision, revision],
@@ -24,34 +62,29 @@ test.each([
     }, null, 2) + "\n";
     writeFileSync(manifest, original);
 
-    const bin = join(root, "node_modules", ".bin");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "next"), "#!/bin/sh\ncp package.json build-manifest.json || exit 1\nexit 23\n", { mode: 0o755 });
-
-    const result = Bun.spawnSync(["node", prepack], {
-      cwd: root,
-      env: {
-        PATH: process.env.PATH,
-        HOME: root,
-        XDG_CONFIG_HOME: join(root, "config"),
-        TMPDIR: root,
-        LLV_STATE_DIR: join(root, "state"),
-        LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
-        GIT_CEILING_DIRECTORIES: dirname(root),
-        ...(githubSha === undefined ? {} : { GITHUB_SHA: githubSha }),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 10_000,
-    });
-
-    const stderr = result.stderr.toString();
-    expect(result.exitCode, stderr).toBe(1);
-    expect(stderr).toContain("Standalone build failed with exit code 23.");
+    const stderr = runPrepackWithFailingNext(root, { githubSha });
     expect(stderr.includes("Prepack found no git revision")).toBe(githubSha === undefined);
     const buildManifest = JSON.parse(readFileSync(join(root, "build-manifest.json"), "utf8"));
     expect(buildManifest.gitHead).toBe(githubSha);
     expect(readFileSync(manifest, "utf8")).toBe(original);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["no caller options", undefined, 11264],
+  ["a larger caller heap and an unrelated flag", "--max-old-space-size=16384 --enable-source-maps", 16384],
+  ["a smaller caller heap", "--max-old-space-size=4096", 11264],
+  ["multiple caller heap settings", "--max_old_space_size 16384 --max-old-space-size=4096", 16384],
+] as const)("prepack passes the Next build its heap with %s", (_label, nodeOptions, heap) => {
+  const root = mkdtempSync(join(tmpdir(), "llv-prepack-"));
+  try {
+    writeFileSync(join(root, "package.json"), "{}\n");
+    runPrepackWithFailingNext(root, { nodeOptions });
+
+    const buildOptions = readFileSync(join(root, "build-node-options"), "utf8");
+    expect(buildOptions).toBe([nodeOptions, `--max-old-space-size=${heap}`].filter(Boolean).join(" "));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
