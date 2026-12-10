@@ -8,10 +8,11 @@ import { statePath } from "@/lib/configDir";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 
 export interface HostStopOrigin { path: string; operationId: string }
+export interface HostStopDiagnostic { reason: string; lastItemKind: string | null }
 export const ORPHANED_HOST_REAP = "structured-orphan-owner-gone";
 export interface HostExitRecord {
   process: ProcessIdentity;
-  stop: (HostStopOrigin & { at: string; signal: string }) | null;
+  stop: (HostStopOrigin & { at: string; signal: string } & Partial<HostStopDiagnostic>) | null;
   exit: { at: string; code: number | null; signal: string | null } | null;
   unavailable?: string;
 }
@@ -92,8 +93,8 @@ function readStop(file: string): HostExitRecord["stop"] {
   const receipt = read<StopReceipt>(file);
   if (!receipt) return null;
   if (receipt.active === 0) return receipt.prior ?? null;
-  const { path, operationId, signal, at } = receipt;
-  return { path, operationId, signal, at };
+  const { path, operationId, signal, at, reason, lastItemKind } = receipt;
+  return { path, operationId, signal, at, ...(reason === undefined ? {} : { reason, lastItemKind }) };
 }
 function record(file: string, value: unknown, replace = false): void {
   if (!replace && fs.existsSync(file)) return;
@@ -116,7 +117,8 @@ function record(file: string, value: unknown, replace = false): void {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
-export function recordHostStop(process: ProcessIdentity | null | undefined, signal: string, fallback: string): (() => void) | undefined {
+export function recordHostStop(process: ProcessIdentity | null | undefined, signal: string, fallback: string,
+  diagnostic?: HostStopDiagnostic): (() => void) | undefined {
   if (!process?.startIdentity) return;
   try {
     // Cleanup after exit cannot retroactively claim to have caused that exit.
@@ -124,8 +126,10 @@ export function recordHostStop(process: ProcessIdentity | null | undefined, sign
     const source = origin.getStore() ?? { path: fallback, operationId: randomUUID() };
     const file = slot(process, "stop");
     const prior = readStop(file);
-    const next = { path: source.path.slice(0, 160), operationId: source.operationId.slice(0, 200), signal };
-    if (prior?.path === next.path && prior.operationId === next.operationId && prior.signal === signal) return;
+    const next = { path: source.path.slice(0, 160), operationId: source.operationId.slice(0, 200), signal,
+      ...(diagnostic && { reason: diagnostic.reason.slice(0, 160), lastItemKind: diagnostic.lastItemKind?.slice(0, 48) ?? null }) };
+    if (prior?.path === next.path && prior.operationId === next.operationId && prior.signal === signal
+      && prior.reason === next.reason && prior.lastItemKind === next.lastItemKind) return;
     const intent = { ...next, at: new Date().toISOString() };
     const requestId = randomUUID();
     record(file, { active: 1, prior, requestId, ...intent }, true);
@@ -187,7 +191,9 @@ export function hostExitText(evidence: HostExitSummary | null): string {
   if (evidence?.unavailable) return "exit: status unavailable; Delegatus stop evidence unavailable";
   const exit = evidence?.exit;
   const status = exit?.signal ? `signal ${exit.signal}` : exit?.code !== null && exit?.code !== undefined ? `code ${exit.code}` : "status unavailable";
-  return `exit: ${status}; ${evidence?.stop ? `stopped by ${evidence.stop.path} (${evidence.stop.operationId})` : "no Delegatus stop recorded"}`;
+  const stop = evidence?.stop;
+  const diagnostic = stop?.reason ? `; reason: ${stop.reason}; last item: ${stop.lastItemKind ?? "none"}` : "";
+  return `exit: ${status}; ${stop ? `stopped by ${stop.path} (${stop.operationId})` : "no Delegatus stop recorded"}${diagnostic}`;
 }
 
 /** The immutable identity survives a child's reap and a released host's null pid. */

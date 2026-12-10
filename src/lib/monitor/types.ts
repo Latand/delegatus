@@ -1213,6 +1213,9 @@ export interface SeatTickReportsInput {
 }
 
 /** Project tick state; SQLite accounting owns persistence and legacy migration. */
+export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
+export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1247,6 +1250,9 @@ export interface SeatTickProjectState {
   /** Last finished lane examined for local ancestry, persisted across checks. */
   localFinishedLaneCursor?: string | null;
   wakeDecidedSince?: string | null;
+  /** The standing quota card still needs a confirmed close. */
+  quotaAlarmPending?: boolean;
+  quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */
