@@ -59,7 +59,6 @@ export function parseArgs(argv: readonly string[]): MetricsArgs {
   }
   if (!args.stateDir) throw Error("--state-dir is required");
   if (!!args.baseline !== args.windows.length > 0) throw Error("give --baseline with at least one --window, or neither");
-  if (!args.project && !args.baseline) throw Error("--project is required to derive the trial week");
   return args;
 }
 
@@ -154,7 +153,12 @@ export function run(argv: readonly string[]) {
     const input = readMetricsInput(args, scratch);
     const project = args.project ? reportProject(args.stateDir, scratch, args.project) : undefined;
     if (args.baseline) return weeklyReport(input, args.baseline, args.windows, args.now, project);
-    if (!project?.trial || project.trial.failed) throw Error("project has no recorded trial; give --baseline and --window for an explicit comparison");
+    if (!project) {
+      const source = readJson(path.join(args.stateDir, "memory-source.json")) as Parameters<typeof derivedWindows>[0];
+      const { baseline, windows } = derivedWindows(source, args.now);
+      return weeklyReport(input, baseline, windows, args.now);
+    }
+    if (!project.trial || project.trial.failed) throw Error("project has no recorded trial; give --baseline and --window for an explicit comparison");
     const source = project.trial.source;
     const week = 7 * DAY_MS;
     const throughFirstWeek = source.drainedAt ? new Date(Date.parse(source.drainedAt) + week).toISOString() : args.now;

@@ -177,6 +177,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "memorySource.title": "Пам’ять Delegatus для цього проєкту",
   "memorySource.chooseProject": "Відкрийте проєкт, щоб змінити джерело його пам’яті.",
   "memorySource.inherited": "Цей проєкт використовує налаштування пам’яті Delegatus для інсталяції.",
+  "memorySource.restoreInstallation": "Повернути пам’ять рушіїв для всієї інсталяції",
+  "memorySource.restoreInstallationFailed": "Не вдалося повернути пам’ять рушіїв для інсталяції.",
   "memorySource.restored": "Оператор відновив попереднє джерело пам’яті {when}.",
   "memorySource.loading": "…",
   "memorySource.readFailed": "Не вдалося прочитати, якою пам’яттю користуються агенти.",

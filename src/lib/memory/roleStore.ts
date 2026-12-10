@@ -19,7 +19,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from 
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
+import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleScopeRowKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -166,6 +166,13 @@ export const isRoleMemoryDeferralReason = (reason: string | null | undefined): b
 /** Opaque token carried with a staged first message to its final dispatcher. */
 export function roleMemoryRevisionToken(): string {
   return crypto.createHash("sha256").update(storedLessonRevision()).digest("hex");
+}
+
+export function movedScopeKeysForProject(project: string): string[] {
+  const canonical = canonicalProject(project);
+  return projectAliasKeys(canonical).filter(alias => alias !== canonical).flatMap(alias => [
+    `project:${alias}`, ...roleScopeRowKeys(`s:role:${alias}:`).map(key => key.slice(2)),
+  ]);
 }
 
 /** Joins every scope row stored under a project key that has since moved
@@ -853,8 +860,8 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
 }
 
 /** Production readers yield between bounded history slices on cold and revised views. */
-export async function projectViewAsync(project: string, now = Date.now()): Promise<RoleMemoryProjectView> {
-  return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now));
+export async function projectViewAsync(project: string, now = Date.now(), projectOnly = false): Promise<RoleMemoryProjectView> {
+  return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now, projectOnly));
 }
 
 type ProfileBasisMemo = { stamp: string; bytes: number; value: ProfileRulesView };
@@ -927,10 +934,10 @@ function projectViewMemo(project: string, now: number): RoleMemoryProjectView {
   return buildProjectView(context, now, buildRevision, all);
 }
 
-async function projectViewAsyncMemo(project: string, now: number): Promise<RoleMemoryProjectView> {
+async function projectViewAsyncMemo(project: string, now: number, projectOnly: boolean): Promise<RoleMemoryProjectView> {
   const context = projectViewContext(project, now);
   if (context.hit) return context.hit;
-  joinMovedScopes();
+  joinMovedScopes(undefined, projectOnly ? () => movedScopeKeysForProject(context.canonical) : undefined);
   const buildRevision = context.version();
   const all = await projectViewRowsCooperatively(context.canonical);
   return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all));

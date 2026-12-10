@@ -10,11 +10,10 @@ import { effectiveCurationSetting } from "@/lib/monitor/seatTickSettings";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { roleMemoryEnabled } from "../settings";
 import { selectImportBatch } from "../importCuration";
-import { readImportRecord } from "../importStore";
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
 import { curatorBrief } from "./brief";
 import { admissionHeld, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
-import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
+import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, projectOnlyCuration, type CuratorPass } from "./store";
 import { outsideSeatTickWork } from "@/lib/monitor/seatTickWork";
 
 const LAUNCH_GRACE_MS = 15 * 60_000;
@@ -102,7 +101,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
       ? { engine, model: defaultModelFor(engine), effort: "high" } : {};
     // Freeze the fallback with the attempt so recovery keeps its launch identity.
     pass = patchPass(pass.id, { state: "launching", admittedHost: host.custody, launchBody: {
-      role: "curator", roleParams: {}, ...runtime, prompt: curatorBrief(pass.project, Boolean(pass.importBatch && readImportRecord(pass.importBatch.importId)?.project)),
+      role: "curator", roleParams: {}, ...runtime, prompt: curatorBrief(pass.project, projectOnlyCuration(pass)),
       project: pass.project, cwd: pass.repoDir, title: "Role memory curation", clientAttemptId: pass.id,
       mcpServers: ["viewer"], notifyLauncher: false,
     } })!;

@@ -269,6 +269,7 @@ export interface WindowReport {
   evictions: { neverCurated: number; curated: number };
   imports: { adopted: number; dropped: Record<string, number>; adoptedArchived: number };
   conditions?: Record<"builder" | "reviewer", Record<string, { scaffolds: string[]; presets: string[] }>>;
+  incompleteConditions?: true;
   load: {
     attemptsStarted: number; nonClean: number;
     byEngine: Record<string, number>; byModel: Record<string, number>; byProject: Record<string, number>;
@@ -431,10 +432,19 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   }
 
   const started: { pipeline: MetricsPipeline; stage: MetricsPipeline["stages"][number] | undefined; attempt: MetricsAttempt }[] = [];
+  // The outcome counts reviews and fix rounds that completed in the grace
+  // period. Their launch conditions belong to this sample too.
+  const graceStarts: typeof started = [];
+  const reviewedIds = new Set(reviewed.map(lane => lane.pipelineId));
   for (const pipeline of input.pipelines) {
     const stages = new Map(pipeline.stages.map(stage => [stage.id, stage]));
     for (const run of pipeline.runs) for (const attempt of run.attempts) {
-      if (!attempt.historical && inside(attempt.startedAt, window)) started.push({ pipeline, stage: stages.get(run.stageId), attempt });
+      if (attempt.historical) continue;
+      const launch = { pipeline, stage: stages.get(run.stageId), attempt };
+      if (inside(attempt.startedAt, window)) started.push(launch);
+      else if (project && reviewedIds.has(pipeline.id) && attempt.startedAt && ms(attempt.startedAt) >= ms(window.to)
+        && (attempt.activatedBy?.edge === "fail" && ms(attempt.startedAt) <= observedUntil(window)
+          || reviewGate(launch.stage, attempt) && ms(reviewVerdict(attempt)?.at ?? "") <= observedUntil(window))) graceStarts.push(launch);
     }
   }
   // Concurrency clips every completed attempt that overlaps the window, including one started before it.
@@ -458,22 +468,29 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   // effective parameters (§6.5); a runtime the stage itself chose is a variant of its own.
   const scaffolds = { builder: new Map<string, Set<string>>(), reviewer: new Map<string, Set<string>>() };
   const presets = { builder: new Map<string, Set<string>>(), reviewer: new Map<string, Set<string>>() };
-  for (const { pipeline, stage, attempt } of started) {
+  let incompleteConditions = false;
+  for (const { pipeline, stage, attempt } of [...started, ...graceStarts]) {
     const role = attempt.effectiveRole;
-    if (!automaticMemoryExcluded({ roleId: role?.roleId ?? stage?.effectiveRole?.roleId ?? null, stage: stage ?? null }) && !roleIsClean(role?.roleId)) load.nonClean += 1;
-    count(load.byEngine, role?.engine ?? "unknown");
-    count(load.byModel, role?.model ?? "unknown");
-    count(load.byProject, pipeline.project);
-    if (role?.roleId === "builder" || role?.roleId === "reviewer") {
-      count(load.presets[role.roleId], `${role.engine ?? "unknown"}/${role.model ?? "unknown"}`);
-      const variant = JSON.stringify([pipeline.project, effectiveRoleParams(role.roleId, stage?.role?.params), [stage?.engine ?? null, stage?.model ?? null, stage?.effort ?? null]]);
-      const hashes = scaffolds[role.roleId].get(variant) ?? new Set<string>();
-      hashes.add(createHash("sha256").update(role.promptScaffold ?? "").digest("hex"));
-      scaffolds[role.roleId].set(variant, hashes);
-      const runtimes = presets[role.roleId].get(variant) ?? new Set<string>();
-      runtimes.add(JSON.stringify([role.engine ?? null, role.model ?? null, role.effort ?? null]));
-      presets[role.roleId].set(variant, runtimes);
+    const roleId = role?.roleId ?? stage?.effectiveRole?.roleId ?? stage?.role?.roleId;
+    if (inside(attempt.startedAt, window)) {
+      if (!automaticMemoryExcluded({ roleId: role?.roleId ?? stage?.effectiveRole?.roleId ?? null, stage: stage ?? null }) && !roleIsClean(role?.roleId)) load.nonClean += 1;
+      count(load.byEngine, role?.engine ?? "unknown");
+      count(load.byModel, role?.model ?? "unknown");
+      count(load.byProject, pipeline.project);
+      if (role?.roleId === "builder" || role?.roleId === "reviewer") count(load.presets[role.roleId], `${role.engine ?? "unknown"}/${role.model ?? "unknown"}`);
     }
+    // Review gates that lack a recorded role still contribute verdicts.
+    const comparisonRole = project && !roleId && reviewGate(stage, attempt) ? "reviewer" : roleId;
+    if (comparisonRole !== "builder" && comparisonRole !== "reviewer") continue;
+    if (!project && role?.roleId !== comparisonRole) continue;
+    if (!role?.engine || !role.model || !role.promptScaffold) incompleteConditions = true;
+    const variant = JSON.stringify([pipeline.project, effectiveRoleParams(comparisonRole, stage?.role?.params), [stage?.engine ?? null, stage?.model ?? null, stage?.effort ?? null]]);
+    const hashes = scaffolds[comparisonRole].get(variant) ?? new Set<string>();
+    hashes.add(createHash("sha256").update(role?.promptScaffold ?? "").digest("hex"));
+    scaffolds[comparisonRole].set(variant, hashes);
+    const runtimes = presets[comparisonRole].get(variant) ?? new Set<string>();
+    runtimes.add(JSON.stringify([role?.engine ?? null, role?.model ?? null, role?.effort ?? null]));
+    presets[comparisonRole].set(variant, runtimes);
   }
 
   const ledger = Array.isArray(input.deliveries) ? input.deliveries as readonly MetricsDelivery[] : null;
@@ -509,6 +526,7 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
     repeatedClasses: { repeated, later, share: later ? repeated / later : null, interval: wilson(repeated, later) },
     lessons, evictions, imports, load,
     ...(project ? { conditions: { builder: conditions("builder"), reviewer: conditions("reviewer") } } : {}),
+    ...(project && incompleteConditions ? { incompleteConditions: true } : {}),
     guards: { engineMemoryStarts, neverCuratedEvictions: evictions.neverCurated, attemptsChange, heldChanges, scaffolds: scaffoldGuard, presets: presetGuard },
     valid: invalidBecause.length === 0 && unverified.length === 0,
     invalidBecause,
@@ -586,7 +604,13 @@ export interface WeeklyReport {
 }
 
 function comparisonChanges(base: WindowReport, trial: WindowReport): string[] {
-  const changed = (field: "scaffolds" | "presets") => (["builder", "reviewer"] as const).some(role =>
+  const roles = ["builder", "reviewer"] as const;
+  const unmatched = roles.some(role => {
+    const before = base.conditions?.[role] ?? {};
+    const after = trial.conditions?.[role] ?? {};
+    return Object.keys(before).length !== Object.keys(after).length || Object.keys(after).some(key => !Object.hasOwn(before, key));
+  });
+  const changed = (field: "scaffolds" | "presets") => roles.some(role =>
     Object.entries(trial.conditions?.[role] ?? {}).some(([key, after]) => {
       const before = base.conditions?.[role][key];
       return before && (before[field].length !== 1 || after[field].length !== 1 || before[field][0] !== after[field][0]);
@@ -594,6 +618,8 @@ function comparisonChanges(base: WindowReport, trial: WindowReport): string[] {
   return [
     ...(base.guards.heldChanges || changed("scaffolds") ? ["held-still-changed"] : []),
     ...(changed("presets") ? ["preset-changed"] : []),
+    ...(unmatched ? ["comparison-variants-changed"] : []),
+    ...(base.incompleteConditions || trial.incompleteConditions ? ["comparison-conditions-unrecorded"] : []),
   ];
 }
 

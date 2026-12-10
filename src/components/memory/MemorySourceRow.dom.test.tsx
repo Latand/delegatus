@@ -105,6 +105,35 @@ test("a write for the previous project cannot change the newly opened project's 
   expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
 });
 
+test.each(["en", "uk"] as const)("%s: Settings offers a separate installation reversal and reloads the project on success", async lang => {
+  setLocale(lang);
+  const inherited = { project: "atlas", choice: "delegatus", phase: "active", orchestrator: false } satisfies MemorySourceView;
+  let restored = false;
+  let reads = 0;
+  serve(() => {
+    reads += 1;
+    return restored ? { project: "atlas", choice: "engines", phase: "active", orchestrator: false } : inherited;
+  }, () => {
+    if (puts.length === 1) return Response.json({}, { status: 409 });
+    restored = true;
+    return { choice: "engines", phase: "active", orchestrator: true };
+  });
+  const host = await render();
+  const reverse = host.querySelector<HTMLButtonElement>("[data-memory-source-reverse-installation]")!;
+  expect(lineOf(host)).toBe(translate(lang, "memorySource.inherited"));
+  expect(reverse.textContent).toBe(translate(lang, "memorySource.restoreInstallation"));
+  expect(host.querySelector("[data-memory-source-switch]")).toBeNull();
+  await act(async () => { reverse.click(); });
+  expect(lineOf(host)).toContain(translate(lang, "memorySource.restoreInstallationFailed"));
+  expect(puts).toEqual([{ source: "engines" }]);
+  expect(reads).toBe(1);
+  await act(async () => { reverse.click(); });
+  expect(puts).toEqual([{ source: "engines" }, { source: "engines" }]);
+  expect(reads).toBe(2);
+  expect(stateOf(host)).toBe("engines");
+  expect(switchOf(host).disabled).toBe(true);
+});
+
 for (const lang of ["en", "uk"] as const) test(`${lang}: every state reads in the design's words, with the switch where the state puts it`, async () => {
   setLocale(lang);
   for (const name of Object.keys(VIEWS) as Name[]) {

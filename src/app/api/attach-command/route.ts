@@ -79,11 +79,13 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
      there, never on the receipt). Prefer the live profile so this flow and the
      transcript-path flow compose the same command (#663). */
   const liveProfile = conversation?.generations.at(-1)?.launchProfile ?? null;
+  const ownedProject = conversation?.projectOwnership?.project ?? receipt?.explicitProject;
   return jsonFor(resolveLaunchAttachCommand({
     receipt: receipt
       ? {
         ...receipt,
         cwd: liveProfile?.cwd || receipt.cwd,
+        project: ownedProject ?? liveProfile?.project ?? receipt.launchProfile.project,
         launchProfile: liveProfile ?? receipt.launchProfile,
       }
       : null,
@@ -95,6 +97,7 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
       accountIdForPath: registryFirstAccountIdForPath,
       accountLabelFor,
       launchProfileForPath: (p) => registry.launchProfileForPath(p),
+      ownedProjectForPath: (p) => registry.conversationForPath(p)?.projectOwnership?.project ?? (p === materializedPath ? ownedProject : null),
     }),
     resumeSpecForSession,
     homeForAccount,
@@ -152,8 +155,10 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
     const fencePaths = new Set([path]);
     const targetPath = attachTargetPath(path, files);
     if (targetPath) fencePaths.add(targetPath);
+    let ownedProject: string | null = null;
     for (const candidate of fencePaths) {
       const conversation = registry.conversationForPath(candidate);
+      if (candidate === targetPath) ownedProject = conversation?.projectOwnership?.project ?? null;
       if (conversation && deliveryFence(conversation) === "held") {
         return NextResponse.json(
           { error: "account migration in progress — the attach command is available once it completes" },
@@ -167,6 +172,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachComman
       accountIdForPath: registryFirstAccountIdForPath,
       accountLabelFor,
       launchProfileForPath: (p) => registry.launchProfileForPath(p),
+      ownedProjectForPath: () => ownedProject,
     });
     if (!resolution.ok) {
       return NextResponse.json({ error: resolution.error }, { status: resolution.status, headers: { "Cache-Control": "no-store" } });

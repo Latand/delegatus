@@ -47076,7 +47076,10 @@ describe("the Settings window", () => {
       for (const phone of [false, true]) {
         const frames = await captureSettingsWindowFrames(browser, server.base, path.join(out, phone ? "phone" : "desktop"), phone,
           only, undefined, phone ? ["phoneSmall", "phone"] : ["desktop", "mid"]);
-        expect(frames.readings).toHaveLength(40);
+        expect(frames.readings).toHaveLength(48);
+        const inherited = frames.readings.filter(reading => reading.key.includes("-memory-project-inherited-"));
+        expect(inherited).toHaveLength(8);
+        for (const reading of inherited) expect(reading.definingText?.filter(node => node.rects.length).length).toBeGreaterThanOrEqual(3);
         expect(frames.failures).toEqual([]);
       }
     } finally { await browser?.close(); server.stop(); }

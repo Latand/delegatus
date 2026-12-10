@@ -8,11 +8,16 @@ installation choice. The last trial's private source record holds the prior
 choice, the import and drain times, and the operator's manual undo receipt.
 Undo restores the prior source on subsequent engine starts. Engine files,
 backups and curator dispositions stay available.
+Settings shows a separate installation reversal when the project inherits
+Delegatus memory. That action restores engine memory for projects that inherit
+the installation choice. It preserves their stored memory and import records.
 
 The import offers the project's Claude notes and project-attributed entries
 from the shared Codex summary to that project's curator. It writes imported
-rules to project and project-role scopes. The Codex store's original bytes
-stay in the private backup and history stays searchable. The drain follows
+rules to project and project-role scopes. Later curator passes during the
+trial keep the same scope boundary and leave the installation decision cursor
+in place. The Codex store's original bytes stay in the private backup and
+history stays searchable. The drain follows
 only earlier Claude generations of the pilot project.
 
 Run `bun scripts/memory-weekly-metrics.ts --state-dir <state-directory> --project <project-key>`
@@ -20,12 +25,14 @@ after the review grace. The report uses the seven days before the switch press
 and the seven days starting at the project's drain time. It records that
 project's workload and launch conditions beside the installation deploy and
 worker-limit context. Supply `--held-change` for changes to the lesson request,
-curator brief or budgets. An early undo invalidates the week. The report
+curator brief or budgets. An early undo or incomparable recorded builder and
+reviewer launch conditions withhold a recommendation. The report
 reuses the decision rule in §6.6 as advice for the operator. A change to the
 installation default requires the operator's decision after reading the
 result. The pilot uses ordinary work and runs no paid replay.
 
-The installation-wide scope and pooled decision below describe the original
+The unscoped report still derives windows from the installation switch record.
+The installation-wide scope and pooled decision below describe that original
 design. Explicit windows remain available for the memory benchmark.
 
 Implementation update, 2026-11-03: every scope now has a 15 000-code-point

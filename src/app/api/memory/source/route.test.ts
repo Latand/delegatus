@@ -11,6 +11,7 @@ import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/l
 import { GET, PUT } from "./route";
 import * as importController from "@/lib/memory/importController";
 import { readImportRecord } from "@/lib/memory/importStore";
+import { roleMemoryCollection } from "@/lib/memory/roleStore";
 
 const previous = process.env.LLV_STATE_DIR;
 let root: string;
@@ -107,6 +108,47 @@ test("an import requires its own project's seat and cannot start installation-wi
   expect((await (await get("atlas")).json()).orchestrator).toBe(false);
   expect((await (await get("boreal")).json()).orchestrator).toBe(true);
   expect((await get("*")).status).toBe(400);
+});
+
+test("the legacy installation reversal restores engines with imported, learned and native stores intact", async () => {
+  const { writeImportRows } = await import("@/lib/memory/importStore");
+  chooseSource("active");
+  const source = readMemorySourceFile()!;
+  const backup = path.join(root, "backup", source.importId!);
+  const record = { kind: "import", id: source.importId!, state: "ready", at: source.changedAt, previous: null, backup,
+    files: 1, candidates: 1, parts: 1 } as const;
+  await writeImportRows([record]);
+  const rule = { kind: "rule", id: "r_000000000000001a", scope: "project:atlas", state: "active",
+    rule: "Read the current project settings before launching its worker.", why: "The settings follow the project.",
+    hints: [], createdAt: source.changedAt, changedAt: source.changedAt,
+    source: { origin: "seat", project: "atlas", conversationId: "conversation_fixture", roleId: "orchestrator", fixRound: false } } as const;
+  roleMemoryCollection(true)!.boundedPatch(1, tx => tx.put({ ...rule, hints: [] }));
+  fs.mkdirSync(backup, { recursive: true });
+  const manifest = path.join(backup, "manifest.json"), native = path.join(root, "native-memory.md");
+  fs.writeFileSync(manifest, "fixture manifest");
+  fs.writeFileSync(native, "fixture native note");
+
+  for (const project of ["atlas", "boreal"]) {
+    const body = await (await get(project)).json();
+    expect(body).toMatchObject({ project, choice: "delegatus", phase: "active" });
+    expect(body.trial).toBeUndefined();
+    expect(engineMemoryOff({ project })).toBe(true);
+  }
+  expect((await PUT(request({ source: "engines" }, { Origin: "https://other.example" }))).status).toBe(403);
+  expect(readMemorySourceFile()).toEqual(source);
+  const reversed = await PUT(request({ source: "engines" }));
+  expect(reversed.status).toBe(200);
+  expect(await reversed.json()).toMatchObject({ choice: "engines" });
+  for (const project of ["atlas", "boreal"]) {
+    expect(await (await get(project)).json()).toMatchObject({ project, choice: "engines" });
+    expect(engineMemoryOff({ project })).toBe(false);
+  }
+  expect(fs.existsSync(path.join(root, "memory-source-projects"))).toBe(false);
+  expect(schedule).not.toHaveBeenCalled();
+  expect(readImportRecord(record.id)).toEqual(record);
+  expect(roleMemoryCollection()?.get(`r:${rule.id}`)).toEqual(rule);
+  expect(fs.readFileSync(manifest, "utf8")).toBe("fixture manifest");
+  expect(fs.readFileSync(native, "utf8")).toBe("fixture native note");
 });
 
 test("an unreadable seat cannot authorize a project import", async () => {

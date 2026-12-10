@@ -177,6 +177,8 @@ export const en = {
   "memorySource.title": "Delegatus memory for this project",
   "memorySource.chooseProject": "Open a project to change its memory source.",
   "memorySource.inherited": "This project uses the installation’s Delegatus memory setting.",
+  "memorySource.restoreInstallation": "Restore engine memory for this installation",
+  "memorySource.restoreInstallationFailed": "Could not restore the installation’s engine memory.",
   "memorySource.restored": "The operator restored the previous source {when}.",
   "memorySource.loading": "…",
   "memorySource.readFailed": "Could not read which memory agents use.",

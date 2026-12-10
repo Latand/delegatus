@@ -16,6 +16,10 @@ import type { MemorySourceView } from "@/lib/memory/viewTypes";
 
 export type MemorySourceState = "loading" | "unknown" | "unchosen" | "needs-orchestrator" | "preparing" | "importing" | "draining" | "active" | "engines";
 
+function inheritsDelegatus(view: MemorySourceView | null): boolean {
+  return Boolean(view?.project && view.choice === "delegatus" && (!view.trial || view.trial.undo));
+}
+
 /** A failed read is a state nobody can vouch for, as on the Shared memory row; the switch keeps the last reading. */
 export function memorySourceState(view: MemorySourceView | null, readFailed: boolean): MemorySourceState {
   if (readFailed) return "unknown";
@@ -38,6 +42,7 @@ export function memorySourceLine(view: MemorySourceView | null, readFailed: bool
   const undo = view?.import?.undo ? ` ${view.import.undo.state === "undone" ? t("memorySource.undone") : t("memorySource.partlyUndone", { count: view.import.undo.kept })}` : "";
   const restored = view?.trial?.undo ? ` ${t("memorySource.restored", { when: relativeTime(view.trial.undo.at, locale, now, "long") })}` : "";
   const failure = view?.lastFailure ? ` ${t("memorySource.lastFailure", { reason: reason(view.lastFailure.reason) })}` : "";
+  if (!readFailed && inheritsDelegatus(view)) return t("memorySource.inherited") + restored;
   switch (state) {
     case "loading": return t("memorySource.loading");
     case "unknown": return t("memorySource.readFailed");
@@ -73,6 +78,12 @@ function syncLine(sync: MemorySourceView["sync"], t: TFunction, locale: Locale, 
 
 const READ_MS = 15_000;
 
+async function readProjectSource(project: string, signal?: AbortSignal): Promise<MemorySourceView> {
+  const response = await fetch(`/api/memory/source?${new URLSearchParams({ project })}`, { signal, cache: "no-store" });
+  if (!response.ok) throw Error("read refused");
+  return response.json();
+}
+
 type MemorySourceRowProps = {
   project: string;
   phone?: boolean;
@@ -104,9 +115,7 @@ function ProjectMemorySourceRow({ project, phone = false, inset = false, readEve
       if (writing.current) return;
       const current = ++revision.current;
       try {
-        const response = await fetch(`/api/memory/source?${new URLSearchParams({ project })}`, { signal: abort.signal, cache: "no-store" });
-        if (!response.ok) throw Error("read refused");
-        const value = await response.json() as MemorySourceView;
+        const value = await readProjectSource(project, abort.signal);
         if (current === revision.current && !abort.signal.aborted) { setView(value); setReadFailed(false); setSaveFailed(false); }
       } catch { if (current === revision.current && !abort.signal.aborted) setReadFailed(true); }
     };
@@ -119,29 +128,44 @@ function ProjectMemorySourceRow({ project, phone = false, inset = false, readEve
   const press = useCallback(async () => {
     if (!view || writing.current) return;
     const before = view;
-    const undo = view.choice === "delegatus" ? view.trial?.id : null;
-    if (view.choice === "delegatus" && !undo) return;
+    const reverseInstallation = inheritsDelegatus(view);
+    const undo = view.choice === "delegatus" && !reverseInstallation ? view.trial?.id : null;
+    if (view.choice === "delegatus" && !undo && !reverseInstallation) return;
     writing.current = true;
     const current = ++revision.current;
     setSaving(true);
-    setView(undo
+    const optimistic: MemorySourceView = reverseInstallation
+      ? { ...view, choice: "engines", phase: null, import: undefined }
+      : undo
       ? { ...view, choice: view.trial?.previousChoice ?? null, phase: null, import: undefined }
-      : { ...view, choice: "delegatus", phase: "importing", trial: undefined, import: { counts: null, remainingGenerations: 0, hold: null } });
+      : { ...view, project: undefined, choice: "delegatus", phase: "importing", trial: undefined, import: { counts: null, remainingGenerations: 0, hold: null } };
+    if (!reverseInstallation) setView(optimistic);
     setSaveFailed(false);
     try {
-      const body = undo ? { project, undo } : { project, source: "delegatus" };
+      const body = reverseInstallation ? { source: "engines" } : undo ? { project, undo } : { project, source: "delegatus" };
       const response = await fetch("/api/memory/source", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (!response.ok) throw Error("write refused");
-      const value = await response.json() as MemorySourceView;
-      if (current === revision.current) { setView(value); setReadFailed(false); }
+      // The unscoped write answers with the installation view. Read the
+      // project's current effective choice before re-enabling its control.
+      if (current !== revision.current) return;
+      if (reverseInstallation) {
+        setView(optimistic);
+        const value = await readProjectSource(project).catch(() => null);
+        if (current === revision.current) {
+          if (value) setView(value);
+          setReadFailed(!value);
+        }
+      } else {
+        const value = await response.json() as MemorySourceView;
+        if (current === revision.current) { setView(value); setReadFailed(false); }
+      }
     } catch { if (current === revision.current) { setView(before); setSaveFailed(true); } }
     finally { writing.current = false; if (current === revision.current) setSaving(false); }
   }, [project, view]);
 
   const state = memorySourceState(view, readFailed);
-  const line = view?.choice === "delegatus" && !view.trial && !saving && !readFailed
-    ? t("memorySource.inherited")
-    : memorySourceLine(view, readFailed, t, locale, undefined, !inset);
+  const inherited = inheritsDelegatus(view);
+  const line = memorySourceLine(view, readFailed, t, locale, undefined, !inset);
   useEffect(() => { onState?.(state); }, [onState, state]);
   const enabled = view?.choice === "delegatus";
   const title = t("memorySource.title");
@@ -152,12 +176,19 @@ function ProjectMemorySourceRow({ project, phone = false, inset = false, readEve
       <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-body">
         <span data-memory-source-title="" className="font-semibold text-primary">{title}</span>
         <span id={stateId} role="status" data-memory-source-line="" className="text-ui font-normal leading-snug">
-          {saveFailed ? <span data-memory-source-failed="" className="text-danger">{t("memorySource.saveFailed")} </span> : null}
+          {saveFailed ? <span data-memory-source-failed="" className="text-danger">{t(inherited ? "memorySource.restoreInstallationFailed" : "memorySource.saveFailed")} </span> : null}
           <span className={readFailed ? "text-warning" : "text-muted"}>{line}</span>
         </span>
+        {inherited && !inset ? (
+          <button type="button" data-memory-source-reverse-installation="" aria-describedby={stateId}
+            className={`mt-1 self-start rounded-control border border-border bg-card px-2.5 py-1 text-left text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 ${phone ? "min-h-11" : "min-h-7"}`}
+            disabled={readFailed || saving} onClick={() => void press()}>{t("memorySource.restoreInstallation")}</button>
+        ) : null}
       </span>
-      <SettingSwitch enabled={enabled} size={phone ? "sheet" : "row"} className={phone ? "-mr-1.5" : ""} aria-label={title} aria-describedby={stateId} disabled={!view || readFailed || saving || (enabled ? !view.trial : view.orchestrator === false)}
-        data-memory-source-switch="" onClick={() => void press()} />
+      {inherited ? null : (
+        <SettingSwitch enabled={enabled} size={phone ? "sheet" : "row"} className={phone ? "-mr-1.5" : ""} aria-label={title} aria-describedby={stateId} disabled={!view || readFailed || saving || (enabled ? !view.trial : view.orchestrator === false)}
+          data-memory-source-switch="" onClick={() => void press()} />
+      )}
     </div>
   );
 }

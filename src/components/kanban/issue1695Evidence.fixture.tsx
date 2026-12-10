@@ -4860,6 +4860,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (url.searchParams.get("project") !== PROJECT) return json({ error: "wrong project" }, 400);
     if (scene === "memory-project-default") return json(base);
+    if (scene === "memory-project-inherited") return json({ ...base, choice: "delegatus", phase: "active" });
     if (scene === "memory-project-importing") return json({ ...base, choice: "delegatus", phase: "importing", trial, import: {
       counts: { files: 566, parts: 575, pendingFiles: 446, pendingParts: 455, pendingLoadedParts: 231, adopted: 80, dropped: 40 },
       remainingGenerations: 0, hold: null,

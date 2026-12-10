@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
-import { freshSpecFor, resumeSpecForSession, withSpawnCapability } from "@/lib/agent/cli";
+import { freshSpecFor, resumeSpecFor, resumeSpecForSession, withSpawnCapability } from "@/lib/agent/cli";
+import { resolveAttachCommand, resolveLaunchAttachCommand } from "@/lib/agent/attachCommand";
 import { reviewerCommand } from "@/lib/agent/headless";
 import { buildEphemeralCommand } from "@/lib/agent/ephemeral";
 import { parseCodexFeatures, setCodexFeatureReaderForTest, codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
@@ -17,6 +18,8 @@ import { stageMemoryForLaunch } from "./roleStage";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { leaveLessons, recordLessonRequest } from "./roleStore";
 import { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } from "./source";
+import { projectForCwd } from "@/lib/scanner/describe";
+import type { FileEntry } from "@/lib/types";
 
 const previous = process.env.LLV_STATE_DIR;
 const SID = "00000000-0000-0000-0000-000000000000";
@@ -63,6 +66,57 @@ test("the same workspace can launch and resume on opposite sides of a project tr
   expect(await selectProjectMemorySource(project, id, () => true, at)).toBeNull();
   assertClaude(settings(freshSpecFor("claude", root, { project }).command), false);
   expect(freshSpecFor("codex", root, { project, allowSubagents: true }).command).not.toContain("features.memories=false");
+});
+
+test("both terminal attach paths use durable ownership when the cwd belongs to the opposite project", async () => {
+  const at = "2026-10-17T00:00:00.000Z";
+  const pilotCwd = path.join(root, "atlas"), outsideCwd = path.join(root, "boreal");
+  fs.mkdirSync(pilotCwd); fs.mkdirSync(outsideCwd);
+  const pilot = projectForCwd(pilotCwd)!, outside = projectForCwd(outsideCwd)!;
+  expect(pilot).not.toBe(outside);
+  expect(await selectProjectMemorySource(pilot, null, () => true, at)).toBeNull();
+  expect(await advanceMemorySource(readMemorySourceFile(pilot)!.importId!, "draining", at, undefined, pilot)).toBe(true);
+
+  for (const engine of ["claude", "codex"] as const) {
+    const key = engine === "claude" ? "LLV_CLAUDE_HOME" : "LLV_CODEX_HOME";
+    const previousHome = process.env[key];
+    const home = path.join(root, engine);
+    const transcripts = path.join(home, engine === "claude" ? "projects" : "sessions", "fixture");
+    const file = path.join(transcripts, `${SID}.jsonl`);
+    fs.mkdirSync(transcripts, { recursive: true });
+    process.env[key] = home;
+    try {
+      for (const [owner, cwd, cwdProject, off] of [[pilot, outsideCwd, outside, true], [outside, pilotCwd, pilot, false]] as const) {
+        fs.writeFileSync(file, JSON.stringify(engine === "claude" ? { type: "user", cwd }
+          : { type: "session_meta", payload: { id: SID, cwd } }) + "\n");
+        const entry: FileEntry = { path: file, root: engine === "claude" ? "claude-projects" : "codex-sessions",
+          name: path.basename(file), project: cwdProject, cwd, title: "Attach fixture", engine, kind: "session",
+          fmt: engine, parent: null, mtime: 1, size: 1, activity: "idle", proc: null, pid: null, model: null,
+          pendingQuestion: null, waitingInput: null };
+        const profile = { project: cwdProject, cwd, model: null, effort: null, fast: null, mcpServers: ["viewer"] };
+        const byPath = resolveAttachCommand(file, {
+          files: [entry], resumeSpecFor, accountIdForPath: () => "default", accountLabelFor: () => "Fixture",
+          launchProfileForPath: () => profile, ownedProjectForPath: () => owner,
+        });
+        const byReceipt = resolveLaunchAttachCommand({
+          receipt: { engine, cwd, project: owner, accountId: "default", key: { engine, sessionId: SID }, launchProfile: profile,
+            transport: "structured", state: "completed", purpose: "launch", resumeSourcePath: null, artifactPath: file },
+          materializationFence: { allowsReceipt: () => true }, materializedPath: null,
+          resolveByPath: () => ({ ok: false, error: "scan pending", status: 404 }),
+          resumeSpecForSession, homeForAccount: () => home, accountLabelFor: () => "Fixture",
+        });
+        for (const attached of [byPath, byReceipt]) {
+          if (!attached.ok) throw Error(attached.error);
+          expect(attached.value.cwd).toBe(cwd);
+          expect(attached.value.command).toContain(SID);
+          if (engine === "claude") assertClaude(settings(attached.value.command), off);
+          else expect(attached.value.command.includes("features.memories=false")).toBe(off);
+        }
+      }
+    } finally {
+      if (previousHome === undefined) delete process.env[key]; else process.env[key] = previousHome;
+    }
+  }
 });
 
 test.each([...SOURCE_STATES])("%s: Claude policy, terminal specs, account terminals and reviewers", state => {

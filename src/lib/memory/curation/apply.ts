@@ -15,11 +15,11 @@ import { swarmRulesForRole } from "../swarmPack";
 import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
-import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
+import { canonicalScope, joinMovedScopes, movedScopeKeysForProject, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
 import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
 import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
-import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
+import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, projectOnlyCuration, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
 
 export interface CurationApply {
   scopes: { scope: string; revision: number; order: string[] }[];
@@ -116,9 +116,15 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const saved = readCurationOperation(operation);
     if (saved) return curationOperationResult(saved);
   }
-  joinMovedScopes(now);
-  const allowedScopes = new Set(fresh.scopes.map(canonicalScope));
   if (!input.scopes?.length || input.scopes.length > 64) refuse("CURATE_INVALID", "name 1–64 scopes");
+  const projectOnly = projectOnlyCuration(fresh);
+  const project = canonicalProject(fresh.project);
+  const outsideProject = input.adoptDecision?.length || input.scopes.some(item => scopeProject(item.scope) !== project);
+  const assertProjectScope = () => {
+    if (outsideProject && (projectOnly || projectOnlyCuration(fresh))) refuse("CURATE_SCOPE", "every scope must belong to this project's pass");
+  };
+  assertProjectScope();
+  joinMovedScopes(now, projectOnly ? () => movedScopeKeysForProject(fresh.project) : undefined);
   const held = roleMemoryCollection(true)!;
   const imports = fresh.importBatch ? importCollection(true)! : undefined;
   const operations = operation ? curationCollection(true)! : undefined;
@@ -136,6 +142,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
 
     operation?.assertCurrent();
     if (JSON.stringify(readPassAuthority(pass.id)) !== JSON.stringify(fresh)) refuse("CURATE_STALE", "the curator pass changed before commit");
+    assertProjectScope();
+    const allowedScopes = new Set(fresh.scopes.map(canonicalScope));
     // Only the named scopes are rewritten below, and a scope row holds only
     // its newest entries. The pass's last timestamp in every scope comes from
     // the per-row digest, which covers the whole history.
@@ -177,7 +185,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (protectedOperation && rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
       dispositions.add(id); touched.add(id); return work.get(id)!;
     };
-    if (input.adoptDecision?.length && !roleMemoryEnabled(pass.project)) refuse("CURATE_DECISION", "role memory is switched off");
+    if (input.adoptDecision?.length && !roleMemoryEnabled(fresh.project)) refuse("CURATE_DECISION", "role memory is switched off");
     for (const item of input.adoptDecision ?? []) {
       const ref = fresh.decisionEvidence?.find(ref => ref.id === item.evidence);
       if (!ref) refuse("CURATE_DECISION", "decision evidence must belong to this pass");
@@ -372,7 +380,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     return { records: [...records.values()], ...(imports ? { companion: { records: [...importRows, ...(record && importRows.length ? [{ ...record, curationDirty: true }] : [])] } } : {}) };
   };
   if (!operation) {
-    withViewerOperation("memory.import.curation", () => held.patchSync(prepare, { companion: imports }));
+    withViewerOperation("memory.import.curation", () => held.patchSync(prepare, { companion: imports, afterPersist: assertProjectScope }));
   } else {
     // Prepare under BEGIN IMMEDIATE, after every collection lease is held.
     // The same admitted snapshot validates scope CAS, import occurrences and
@@ -404,7 +412,10 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
           importRows.push(...prepared.companion?.records ?? []);
           operationRows.push(witness);
         },
-        beforeCommit: () => operation.assertCurrent(),
+        beforeCommit: () => {
+          operation.assertCurrent();
+          if (operationRows.length) assertProjectScope();
+        },
       }));
     } catch (error) {
       // Lease/file cleanup can fail after COMMIT. Only the indexed witness

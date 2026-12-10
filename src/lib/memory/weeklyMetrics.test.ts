@@ -474,6 +474,26 @@ const presetLane = (id: string, start: string, runtime: { engine: string; model:
   stages: [{ id: "build", kind: "run", role: { roleId: "builder", params: {} }, ...stage }, { id: "review", kind: "run", onFail: { to: "build", maxRounds: 2 } }],
 });
 
+test.each(["model", "effort"] as const)("a changed explicit %s with comparable load withholds the project recommendation", field => {
+  const baseline = { engine: "codex", model: "m1", effort: "high" };
+  const unchanged = [presetLane("base", at(BASE, 1), baseline, baseline), presetLane("trial", at(TRIAL, 1), baseline, baseline)];
+  expect(weeklyReport(input(unchanged), BASE, [TRIAL], LATE, { key: "A" }).decision.outcome).toBe("delegatus");
+  const runtime = { ...baseline, [field]: field === "model" ? "m2" : "medium" };
+  const changed = [unchanged[0]!, presetLane("trial", at(TRIAL, 1), runtime, runtime)];
+  const report = weeklyReport(input(changed), BASE, [TRIAL], LATE, { key: "A" });
+  expect(report.windows[0]).toMatchObject({ valid: false, load: { attemptsStarted: 2 }, invalidBecause: ["comparison-variants-changed"] });
+  expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [] });
+});
+
+test("a reviewer model change during the review grace withholds the project recommendation", () => {
+  const base = lane("base", [builder(1, at(BASE, 165))], [reviewer(1, at(BASE, 170))]);
+  const review = reviewer(1, at(TRIAL, 170), { effectiveRole: { roleId: "reviewer", engine: "codex", model: "m3", promptScaffold: "reviewer scaffold" } });
+  const trial = lane("trial", [builder(1, at(TRIAL, 165))], [review]);
+  const report = weeklyReport(input([base, trial]), BASE, [TRIAL], LATE, { key: "A" });
+  expect(report.windows[0]).toMatchObject({ failedReview: { reviewed: 1 }, invalidBecause: ["preset-changed"] });
+  expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [] });
+});
+
 test("§6.5: a builder or reviewer preset changed inside the week invalidates it and keeps it out of the decision", () => {
   const early = Array.from({ length: 6 }, (_, i) => presetLane(`early-${i}`, at(TRIAL, 1 + i), { engine: "codex", model: "m1" }));
   const later = Array.from({ length: 6 }, (_, i) => presetLane(`later-${i}`, at(TRIAL, 100 + i), { engine: "claude", model: "m3" }));

@@ -14831,7 +14831,8 @@ describe("memory source settings", () => {
                 const host = document.querySelector<HTMLElement>("[data-header-menu-memory-source]")!;
                 const line = host.querySelector<HTMLElement>("[data-memory-source-line]")!;
                 const title = host.querySelector<HTMLElement>("[data-memory-source-title]")!;
-                const control = host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
+                const action = host.querySelector<HTMLElement>("[data-memory-source-reverse-installation]");
+                const control = action ?? host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
                 /* The sheet's own scroller bounds what shows; the window bounds everything. */
                 let clip = sheet.getBoundingClientRect();
                 for (let node: HTMLElement | null = host.parentElement; node && node !== sheet.parentElement; node = node.parentElement) {
@@ -14849,14 +14850,16 @@ describe("memory source settings", () => {
                   }
                   return out;
                 };
-                const lineRects = rects(line), titleRects = rects(title);
-                const cut = [...lineRects, ...titleRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
+                const lineRects = rects(line), titleRects = rects(title), actionRects = action ? rects(action) : [];
+                const cut = [...lineRects, ...titleRects, ...actionRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
                 const s = control.getBoundingClientRect();
                 const overlaps = [...lineRects, ...titleRects].filter((rect) => rect.left < s.right && rect.right > s.left && rect.top < s.bottom && rect.bottom > s.top).length;
                 const lineTops = [...new Set(lineRects.map((rect) => Math.round(rect.top)))];
                 const colour = getComputedStyle(line.querySelector("span:last-child") ?? line).color;
                 return {
                   rowState: host.getAttribute("data-memory-source-state"), checked: control.getAttribute("aria-checked"),
+                  action: action?.textContent ?? null, actionEnabled: action?.matches(":not([disabled])") ?? false,
+                  ...(action ? { textRanges: { title: titleRects.map(r => r.toJSON()), line: lineRects.map(r => r.toJSON()), action: actionRects.map(r => r.toJSON()) } } : {}),
                   line: line.textContent ?? "", title: title.textContent ?? "", lines: lineTops.length, cut, overlaps,
                   lineClipped: line.scrollWidth > line.clientWidth + 1 || line.scrollHeight > line.clientHeight + 1,
                   switchBox: { width: Math.round(s.width), height: Math.round(s.height) }, switchInside: s.left >= bounds.left - 0.5 && s.right <= bounds.right + 0.5 && s.top >= bounds.top - 0.5 && s.bottom <= bounds.bottom + 0.5,
@@ -14873,7 +14876,10 @@ describe("memory source settings", () => {
               if (geometry.rowState !== MEMORY_SOURCE_FRAME_ROW[state]) failures.push(`${key}: row reads ${geometry.rowState}`);
               if (geometry.line !== expected) failures.push(`${key}: line «${geometry.line}» is not «${expected}»`);
               if (geometry.title !== t("memorySource.title")) failures.push(`${key}: title «${geometry.title}»`);
-              if (geometry.checked !== String(MEMORY_SOURCE_FRAME_ON[state])) failures.push(`${key}: switch reads ${geometry.checked}`);
+              const checked = MEMORY_SOURCE_FRAME_ON[state];
+              if (geometry.checked !== (checked === null ? null : String(checked))) failures.push(`${key}: switch reads ${geometry.checked}`);
+              if (state === "inherited" && (!geometry.actionEnabled || geometry.action !== t("memorySource.restoreInstallation") || !geometry.textRanges?.action.length))
+                failures.push(`${key}: installation reversal is missing or unreadable`);
               if (geometry.cut) failures.push(`${key}: ${geometry.cut} text lines cut by an edge`);
               if (geometry.lineClipped) failures.push(`${key}: the state line is clipped inside its box`);
               if (geometry.overlaps) failures.push(`${key}: the switch covers ${geometry.overlaps} text lines`);

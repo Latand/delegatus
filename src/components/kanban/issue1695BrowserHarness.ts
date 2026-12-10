@@ -3158,13 +3158,17 @@ const PLAN_FRAMES = [
 ] satisfies SettingsFrame[];
 
 const SETTINGS_FRAMES: SettingsFrame[] = [
-  ...(["default", "importing", "active", "undo", "refused"] as const).map((state): SettingsFrame => ({
+  ...(["default", "importing", "active", "undo", "refused", "inherited"] as const).map((state): SettingsFrame => ({
     surface: "window", name: `memory-project-${state}`, scene: `memory-project-${state}`, section: "memory",
     defining: "[data-header-menu-memory-source]",
     steps: async (page) => {
       const row = "[data-header-menu-memory-source]";
       const first = state === "default" ? "unchosen" : state === "importing" ? "importing" : "active";
       await page.locator(`${row}[data-memory-source-state="${first}"]`).waitFor();
+      if (state === "inherited") {
+        await page.locator(`${row} [data-memory-source-reverse-installation]:not([disabled])`).waitFor();
+        if (await page.locator(`${row} [data-memory-source-switch]`).count()) throw Error("the inherited choice shows a project switch");
+      }
       if (state !== "undo" && state !== "refused") return;
       const control = page.locator("[data-memory-source-switch]");
       await control.click();
@@ -3478,9 +3482,10 @@ const SETTINGS_COMBOS = [
 const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, phoneSmall: { width: 360, height: 740 }, landscape: { width: 844, height: 390 } } as const;
 
 /** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
-function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {
+function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean; captureDefiningText?: boolean }) {
   const { phone, defining, absent, landed } = args;
   const failures: string[] = [];
+  let definingText: { text: string; rects: { left: number; top: number; right: number; bottom: number }[] }[] | undefined;
   const surface = document.querySelector<HTMLElement>("[data-settings-window], [data-mobile2-sheet='settings']");
   if (!surface) return { failures: ["no settings surface"], end: null, scrolls: false };
   const scroller = surface.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
@@ -3501,12 +3506,15 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
        from its box, since a truncated line's range runs past the clip. */
     const textBox = (target: HTMLElement): DOMRect => {
       const rects: DOMRect[] = [];
+      if (args.captureDefiningText) definingText = [];
       const walk = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
       for (let node = walk.nextNode(); node; node = walk.nextNode()) {
         if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
         const range = document.createRange();
         range.selectNodeContents(node);
-        rects.push(...[...range.getClientRects()].filter((rect) => rect.width > 0));
+        const fragments = [...range.getClientRects()].filter((rect) => rect.width > 0);
+        rects.push(...fragments);
+        definingText?.push({ text: node.textContent!.trim(), rects: fragments.map(({ left, top, right, bottom }) => ({ left, top, right, bottom })) });
       }
       const own = target.getBoundingClientRect();
       if (!rects.length) return own;
@@ -3745,7 +3753,7 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
     const hit = text.match(pattern);
     if (hit) failures.push(`mentions "${text.slice(Math.max(0, hit.index! - 40), hit.index! + 40)}"`);
   }
-  return { failures: [...new Set(failures)], end: under, scrolls };
+  return { failures: [...new Set(failures)], end: under, scrolls, definingText };
 }
 
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
@@ -3759,7 +3767,8 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
     if (only && !only(key)) continue;
     jobs.push({ frame, device, lang, theme, key });
   }
-  const readings: { key: string; failures: string[]; end: number | null; scrolls: boolean; frames: string[] }[] = [];
+  const readings: { key: string; failures: string[]; end: number | null; scrolls: boolean; frames: string[];
+    definingText?: { text: string; rects: { left: number; top: number; right: number; bottom: number }[] }[] }[] = [];
   let next = 0;
   const worker = async () => {
     for (;;) {
@@ -3795,10 +3804,14 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
         /* A defining element below the first screen is scrolled whole, as the person pressing its row sees it; where the
            window scrolled itself, the frame reads the screen it landed on. */
         if (frame.defining && !frame.details && !frame.landed) await page.locator(frame.defining).first().scrollIntoViewIfNeeded().catch(() => undefined);
-        const read = await page.evaluate(readSettingsSurface, { phone, defining: frame.defining ?? null, absent: frame.absent?.source ?? null, landed: frame.landed === true });
+        const read = await page.evaluate(readSettingsSurface, {
+          phone, defining: frame.defining ?? null, absent: frame.absent?.source ?? null, landed: frame.landed === true,
+          captureDefiningText: frame.name === "memory-project-inherited",
+        });
         reading.failures.push(...read.failures);
         reading.end = read.end;
         reading.scrolls = read.scrolls;
+        if ("definingText" in read) reading.definingText = read.definingText;
         await page.screenshot({ path: path.join(out, `${key}.png`) });
         reading.frames.push(`${key}.png`);
         /* Scrolled to its end, the page's last screen. */

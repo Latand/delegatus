@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { scheduleMemoryImport } from "@/lib/memory/importController";
-import { memorySource, projectMemoryTrial, selectProjectMemorySource, validMemoryProject } from "@/lib/memory/source";
+import { memorySource, projectMemoryTrial, selectMemorySource, selectProjectMemorySource, validMemoryProject } from "@/lib/memory/source";
 import { memoryImportFailure, memoryImportStatus, memorySyncState } from "@/lib/memory/importStatus";
 import { memoryImportAdmissionHold, memoryImportUndo } from "@/lib/memory/importState";
 import { setMemorySyncInterval, validSyncInterval } from "@/lib/memory/importSync";
@@ -57,14 +57,19 @@ export async function PUT(request: NextRequest) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({}, { status: 400 });
   const { source, syncIntervalHours, project, undo } = body as Record<string, unknown>;
   const sync = project === undefined && source === undefined && undo === undefined && validSyncInterval(syncIntervalHours);
+  const reverseInstallation = project === undefined && source === "engines" && undo === undefined && syncIntervalHours === undefined;
   const start = source === "delegatus" && undo === undefined;
   const revert = source === undefined && typeof undo === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(undo);
-  if (!sync && (!validMemoryProject(project) || syncIntervalHours !== undefined || !(start || revert))) return Response.json({}, { status: 400 });
+  if (!sync && !reverseInstallation && (!validMemoryProject(project) || syncIntervalHours !== undefined || !(start || revert))) return Response.json({}, { status: 400 });
   try {
     // The periodic sync's interval (memory-source-switch.md §4.9); 0 turns it off.
     if (sync) {
       setMemorySyncInterval(syncIntervalHours);
       return sourceView();
+    }
+    if (reverseInstallation) {
+      const error = await selectMemorySource("engines");
+      return error ? Response.json({ error }, { status: 409 }) : sourceView();
     }
     if (!validMemoryProject(project)) return Response.json({}, { status: 400 });
     const key = canonicalProject(project);

@@ -29,13 +29,17 @@ import { alwaysOn } from "../roleSelect";
 import { scopeChars } from "../roleConsolidate";
 import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
+import { importCandidate } from "../fixtures/import";
+import { selectImportBatch } from "../importCuration";
+import { readImportRecord, writeImportRows } from "../importStore";
+import { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } from "../source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, versionedRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
-import { claimPass, curationStatus, patchPass } from "./store";
+import { claimPass, curationCollection, curationStatus, patchPass } from "./store";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 
 const START = Date.parse("2026-10-11T08:00:00.000Z");
@@ -111,6 +115,66 @@ function order(scope: string, ...ids: string[]): CurationApply["scopes"] {
   const held = roleMemoryCollection()?.get(`s:${scope}`);
   return [{ scope, revision: held?.kind === "scope" ? held.revision : 0, order: [...(held?.kind === "scope" ? held.active : []), ...ids] }];
 }
+
+test("after its import drains, a project trial curates its own rules and leaves foreign decisions and scopes alone", async () => {
+  chooseSource("engines");
+  expect(await selectProjectMemorySource(project, null, () => true, at())).toBeNull();
+  const importId = readMemorySourceFile(project)!.importId!;
+  const ownScope = projectScope(project), foreignScope = projectScope(formProject);
+  const candidate = importCandidate(1, { importId, curationProject: project, suggestedScope: ownScope });
+  candidate.occurrences[0]!.project = project;
+  await writeImportRows([{ ...readImportRecord(importId)!, state: "ready", files: 1, parts: 1, candidates: 1 }, candidate]);
+  const imported = claimPass({ project, repoDir: null, now: START + 10 })!;
+  expect(imported.importBatch?.candidates).toEqual([candidate.id]);
+  await readCuration(imported, "imports");
+  const placeholder = `adopt:${candidate.id}:0`;
+  const id = applyCuration(imported, {
+    scopes: order(ownScope, placeholder),
+    adopt: [{ candidate: candidate.id, occurrences: candidate.occurrences.map(item => item.id),
+      parts: [{ to: ownScope, rule, why }], note: why }],
+  }, at(11), { refreshKnownValues: false }).placeholders[placeholder]!;
+  patchPass(imported.id, { state: "succeeded", endedAt: at(12) });
+  expect(await advanceMemorySource(importId, "draining", at(13), undefined, project)).toBe(true);
+  expect(await advanceMemorySource(importId, "active", at(14), undefined, project)).toBe(true);
+  expect(selectImportBatch(project)).toBeNull();
+
+  const scopes = [foreignScope, "machine", LEGATUS_SCOPE];
+  const sharedIds = ["r_00000000000000b1", "r_00000000000000b2", "r_00000000000000b3"];
+  const memory = roleMemoryCollection(true)!;
+  memory.boundedPatch(8, tx => scopes.forEach((scope, index) => {
+    const id = sharedIds[index]!;
+    tx.put({ kind: "rule", id, scope, state: "active", rule, why, hints: [], createdAt: at(15), changedAt: at(15),
+      source: { origin: "seat", project: formProject, conversationId: "conversation_fixture", roleId: "orchestrator", fixRound: false } });
+    tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
+  }));
+  const decisions = form(901);
+  answer(decisions, 0, words, 16);
+  const selection = selectDecisionEvidence(at(15), at(17));
+  expect(selection.refs).toEqual([expect.objectContaining({ reviewId: decisions.id, project: formProject })]);
+  const cursor = { decisionsThrough: at(15), decisionsScannedAt: at(15), decisionReviewedIds: ["r_00000000000000bb"] };
+  const curation = curationCollection(true)!;
+  curation.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, ...cursor }));
+  const keys = [...scopes.map(scope => `s:${scope}`), ...sharedIds.map(id => `r:${id}`)];
+  const before = keys.map(key => memory.get(key));
+  const now = CURATION_INTERVAL_MS + 20;
+  const ordinary = claimPass({ project, repoDir: null, now: START + now })!;
+  expect(ordinary.importBatch).toBeUndefined();
+  expect(ordinary.decisionEvidence).toBeUndefined();
+  expect(ordinary.budgetSweepCandidates).toBeUndefined();
+  expect((await readCuration(ordinary)).scopes.map(row => row.scope)).toContain(ownScope);
+  for (const scope of scopes) {
+    expect(ordinary.scopes).not.toContain(scope);
+    expect(() => applyCuration(ordinary, { scopes: order(scope) }, at(now + 1))).toThrow(/scope/);
+  }
+  const rewritten = "Confirm which review surface the current project uses before changing its workflow.";
+  applyCuration(ordinary, { scopes: order(ownScope), rewrite: [{ id, rule: rewritten, note: why }] }, at(now + 1), { refreshKnownValues: false });
+  patchPass(ordinary.id, { state: "succeeded", endedAt: at(now + 2) });
+  expect(activeRule(id)).toMatchObject({ scope: ownScope, rule: rewritten });
+  expect(keys.map(key => memory.get(key))).toEqual(before);
+  expect(curation.get("machine")).toMatchObject({ current: null, ...cursor });
+  expect(selectDecisionEvidence(at(15), at(now + 2))).toEqual(selection);
+  expect(readMemorySourceFile(formProject)?.source).toBe("engines");
+});
 
 test("curation ranks operator answers, attributes literal quotes, runs privacy hints, and replays one write", async () => {
   lesson();
