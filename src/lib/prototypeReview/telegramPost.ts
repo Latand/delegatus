@@ -16,7 +16,9 @@ import crypto from "node:crypto";
 import sharp from "sharp";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { telegramBotService, TelegramBotError, type TelegramRichMessage } from "@/lib/telegram/bot/service";
+import { isTelegramDestinationConfigurationReason, telegramPostFailureDetail } from "./telegramPostFailure";
 import { isTelegramBotError } from "@/lib/telegram/bot/http";
+import { isTelegramBotErrorCode } from "@/lib/telegram/bot/contracts";
 import { prototypeRoot, storedMediaPath, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
@@ -363,12 +365,14 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
       && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
     const priorReceiptMayBeUnresolved = !(current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited");
-    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"]) => {
+    const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"], reasonDetail?: string) => {
       const reconcileClientRequestId = current.telegramPost?.reconcileClientRequestId
         ?? (priorReceiptMayBeUnresolved && current.telegramPost?.key !== key ? current.telegramPost?.key : undefined);
+      const needsFailureId = (state === "failed" || state === "uncertain") && !isTelegramDestinationConfigurationReason(reason);
       const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(),
         ...(reconcileClientRequestId ? { reconcileClientRequestId } : {}), ...(reason ? { reason } : {}),
-        ...(destinationDetail ? { destinationDetail } : {}) };
+        ...(needsFailureId ? { failureId: crypto.randomUUID() } : {}),
+        ...(destinationDetail ? { destinationDetail } : {}), ...(reasonDetail ? { reasonDetail } : {}) };
       await withPrototypeState(() => mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost = post; }));
       return post;
     };
@@ -390,10 +394,18 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
-      // Never log a task title, Telegram description, path or destination.
-      const reason = isTelegramBotError(error) ? error.code : "unavailable";
-      console.warn("prototype Telegram post refused", reason);
-      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason);
+      let reason = "unavailable";
+      try {
+        if (error instanceof TelegramBotError || isTelegramBotError(error)) {
+          // Structural checks can invoke getters. Validate the captured value
+          // that will enter the receipt, even if an earlier read was valid.
+          const code: unknown = error.code;
+          if (isTelegramBotErrorCode(code)) reason = code;
+        }
+      } catch { /* An uninspectable refusal must still settle the pending receipt. */ }
+      const detail = telegramPostFailureDetail(reason);
+      console.warn("prototype Telegram post refused", reason, detail);
+      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason, undefined, detail);
     }
   });
 }

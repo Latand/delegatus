@@ -184,9 +184,9 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
   } else {
     const result = await service.send(input);
     if (mode === "unused") {
-      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: expect.stringContaining("fixture-private") }]);
+      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }]);
       expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === id)?.lastDelivery)
-        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: expect.stringContaining("fixture-private") }] });
+        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: "Posting to the chat is not allowed" }] });
     }
     else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   }
@@ -294,7 +294,7 @@ test("Relay destination refusal reaches status before bot fallback", async () =>
   bot.handlers.sendMessage = () => {
     expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("chat_not_allowed");
     expect(service.listChats().chats.find(chat => chat.alias === "reports")?.lastDelivery)
-      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: expect.stringContaining("reports") }] });
+      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }] });
     return ok({ message_id: 201, date: Math.floor(now / 1000) });
   };
   expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed" }] });

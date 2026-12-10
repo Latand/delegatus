@@ -932,7 +932,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "network_failed" || result.kind === "timed_out") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the test post");
-      const error = sendFailure(result, chat);
+      const error = sendFailure(result);
       store.failSend(caller, key, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -1107,7 +1107,7 @@ export class TelegramBotService {
         const body = plainTelegramText(reply);
         const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, ...body }, { signal });
         if (!sent.ok) {
-          if (sent.kind !== "network_failed" && sent.kind !== "timed_out") await store.failSendAsync(caller, key, sendFailure(sent, chat).code, []);
+          if (sent.kind !== "network_failed" && sent.kind !== "timed_out") await store.failSendAsync(caller, key, sendFailure(sent).code, []);
           continue;
         }
         await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? body.text, { ...publication, target: selection.target });
@@ -1243,7 +1243,7 @@ export class TelegramBotService {
         if (result.status === 400 && /\bREACTION_(?:INVALID|NOT_ALLOWED)\b/i.test(result.description ?? "")) {
           throw new TelegramBotError("reaction_not_allowed", "Telegram refused that reaction for the message");
         }
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         throw new TelegramBotError(error.code, "Telegram refused the reaction", error.extra);
       }
       return { chat: chat.alias ?? chat.chatId, chatId: chat.chatId, messageId, reaction, setBy: publicBot(bot) };
@@ -1362,7 +1362,7 @@ export class TelegramBotService {
         result = await transport.call<TgSent>("sendMessage", { ...params, chat_id: Number(chatId) }, { partIndex: index });
       }
       if (!result.ok) {
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (result.kind === "timed_out" || result.kind === "network_failed") {
           if (sent.length) {
             store.completeSend({ callerKey: sendCallerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now: this.deps.now() });
@@ -1728,7 +1728,7 @@ export class TelegramBotService {
     }
     if (result && !result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the send", { refusals: selection.fields().refusals });
-      const error = sendFailure(result, chat);
+      const error = sendFailure(result);
       store.failSend(callerKey, key, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -1740,7 +1740,7 @@ export class TelegramBotService {
         try { result = await call(richMessageParams(part, topicId), index); }
         catch { throw unfinished(); }
         if (!result.ok) {
-          const error = sendFailure(result, chat);
+          const error = sendFailure(result);
           if (result.kind === "network_failed" || result.kind === "timed_out")
             throw unfinished();
           const sentMessageIds = posted.map(message => message.messageId);
@@ -1872,7 +1872,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the media send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
-      const error = sendFailure(result, chat);
+      const error = sendFailure(result);
       store.failSend(sendCallerKey, sendRequestId, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
@@ -1960,7 +1960,7 @@ export class TelegramBotService {
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the document, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
-      const error = sendFailure(result, chat);
+      const error = sendFailure(result);
       store.failSend(callerKey, clientRequestId, error.code, []);
       throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
     }
