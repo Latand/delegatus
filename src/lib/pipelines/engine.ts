@@ -8839,7 +8839,17 @@ async function deliverStageCheck(
   };
   if (!reserved) await persist();
   if (!current()) return;
-  if (await ports.conversationDeliveryCompleted?.(conversationId, delivery.key)) {
+  let completed: boolean | undefined;
+  try { completed = await ports.conversationDeliveryCompleted?.(conversationId, delivery.key); }
+  catch (error) {
+    const reason = `delivery receipt unreadable: ${redactBounded(String(error), 250)}`;
+    if (current() && delivery.lastRefusal !== reason) {
+      delivery.lastRefusal = reason;
+      await persist();
+    }
+    return;
+  }
+  if (completed) {
     if (current()) { accept(); await persist(); }
     return;
   }
@@ -8988,11 +8998,14 @@ async function holdForRecordedChecks(
     if (attempt.report || harnessReportedDuringWait) {
       row.settledAt = now;
       row.outcome = run.kind === "interrupted" ? "interrupted" : attempt.report ? "reported" : "resumed";
+      const remaining = openStageCheckRows(attempt).length;
+      if (!remaining) {
+        clearRecordedBackgroundWait(attempt);
+        if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
+      }
       await persist();
       // The next pass either sees the harness turn or keeps the other rows held.
-      if (!attempt.report || openStageCheckRows(attempt).length) return true;
-      clearRecordedBackgroundWait(attempt);
-      return false;
+      return !attempt.report || remaining > 0;
     }
     if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))) continue;
     if (stageCheckTurnReady(durable, row)) await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
