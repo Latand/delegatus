@@ -33,6 +33,8 @@ export function offeredModels(choices: readonly LaunchChoice[], engine: RoleEngi
   return models.filter((model) => model.id === current || (!model.duplicateOf && !model.retired && model.id !== alias?.duplicateOf));
 }
 
+export type MaintainerSave = { ok: true } | { ok: false; error: string; stale: boolean; code?: string };
+
 export type MaintainerRuntime = Pick<RoleConfig, "engine" | "model" | "effort">;
 
 export interface MaintainerRoleRead {
@@ -42,10 +44,12 @@ export interface MaintainerRoleRead {
   /** The catalogue could not be read: the picker is not offered. */
   failed: boolean;
   /** Writes the runtime into the `maintainer` row. `ok` once the record holds
-      the change; otherwise the server's refusal text, and `stale` when the
-      mapping moved under the panel, so the choice made against the old value
-      is dropped and the current one shown. */
-  save: (runtime: MaintainerRuntime) => Promise<{ ok: true } | { ok: false; error: string; stale: boolean }>;
+      the change; otherwise the server's refusal text and its `code`, and
+      `stale` when the mapping moved under the panel, so the choice made
+      against the old value is dropped and the current one shown. A move onto
+      Antigravity is sent only with `confirmAntigravity`, after the operator
+      said yes to it by name. */
+  save: (runtime: MaintainerRuntime, options?: { confirmAntigravity?: boolean }) => Promise<MaintainerSave>;
 }
 
 interface Catalogue {
@@ -110,7 +114,7 @@ export function useMaintainerRole(enabled: boolean): MaintainerRoleRead {
     return () => controller.abort();
   }, [enabled, read, adopt]);
 
-  const save = useCallback(async (runtime: MaintainerRuntime): Promise<{ ok: true } | { ok: false; error: string; stale: boolean }> => {
+  const save = useCallback(async (runtime: MaintainerRuntime, options: { confirmAntigravity?: boolean } = {}): Promise<MaintainerSave> => {
     const stored = cache?.config;
     if (!stored) return { ok: false, error: "the maintainer's runtime has not been read yet", stale: false };
     /* Everything the row already carries that the picker does not touch — the
@@ -131,9 +135,10 @@ export function useMaintainerRole(enabled: boolean): MaintainerRoleRead {
         body: JSON.stringify({
           ...(revision.current ? { expectedRevision: revision.current } : {}),
           overrides: { maintainer: { config } },
+          ...(options.confirmAntigravity ? { confirmAntigravity: ["maintainer"] } : {}),
         }),
       });
-      const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
+      const body = (await response.json().catch(() => null)) as { error?: unknown; code?: unknown } | null;
       const next = response.ok ? parseCatalogue(body) : null;
       if (next) {
         adopt(next);
@@ -148,7 +153,7 @@ export function useMaintainerRole(enabled: boolean): MaintainerRoleRead {
         return { ok: false, error: "the agent mapping changed meanwhile; the current value is shown", stale: true };
       }
       restore();
-      return { ok: false, error: typeof body?.error === "string" && body.error ? body.error : `the save was refused (${response.status})`, stale: false };
+      return { ok: false, error: typeof body?.error === "string" && body.error ? body.error : `the save was refused (${response.status})`, stale: false, ...(typeof body?.code === "string" ? { code: body.code } : {}) };
     } catch {
       restore();
       return { ok: false, error: "the save got no answer; nothing more was sent", stale: false };

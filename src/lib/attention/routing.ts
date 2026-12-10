@@ -5,7 +5,7 @@ import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import type { ConversationReasonKind, LaneReasonKind } from "./dismissalTypes";
+import type { ConversationReasonKind } from "./dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, laneWaitCleared, type AttentionEscalationMark, type AttentionRouteMark } from "./routeTypes";
 
 /*
@@ -25,7 +25,8 @@ import { conversationRouteKey, laneNeedKind, laneRouteKey, laneWaitCleared, type
     exact request), a memory kill (resume it or close it), and a tool
     permission the automatic answer could not settle (conversation_action
     permission). A delivery, a launch and an orchestrator's report are the
-    operator's by what they are. */
+    operator's by what they are; none of them is a form, so «Needs you» lists
+    none of them (`needsYouHolds`) and each stays on its own card. */
 export const SEAT_CONVERSATION_KINDS: ReadonlySet<ConversationReasonKind> = new Set(["ask", "question", "plan", "memory", "permission"]);
 
 /** A conversation the product launched for an agent: a pipeline stage, a
@@ -49,16 +50,6 @@ export function laneAwaitsAutomaticRetry(pipeline: Pipeline): boolean {
   const attempt = stageId ? pipeline.runs.find((run) => run.stageId === stageId)?.attempts.at(-1) : undefined;
   const wait = attempt?.providerWait;
   return Boolean(wait?.stageRetry && !wait.retryCancelled && Number.isFinite(Date.parse(wait.resumeAt)));
-}
-
-/**
- * Whether the operator reserved this wait for themselves: a lane they created
- * by hand that stopped after its last fix waits for their acceptance of a
- * head no reviewer saw. Every other spent review budget is the lane creator's
- * or the seat's to accept.
- */
-export function laneReservedForOperator(pipeline: Pick<Pipeline, "srcConversationId">, kind: LaneReasonKind): boolean {
-  return kind === "lane-review" && !pipeline.srcConversationId;
 }
 
 /** The decision rounds that still need an answer, by round id. A decided
@@ -130,7 +121,6 @@ export function laneRoute(pipeline: Pipeline, inputs: AttentionRoutingInputs): A
   if (laneWaitCleared(pipeline)) return OPERATOR;
   const key = laneRouteKey(pipeline, kind);
   if (kind === "lane-decision" && laneAwaitsAutomaticRetry(pipeline)) return { key, owner: "system" };
-  if (laneReservedForOperator(pipeline, kind)) return OPERATOR;
   const form = formRoute(key, inputs);
   if (form) return form;
   const seat = inputs.seatFor(inputs.canonicalProject(pipeline.project));

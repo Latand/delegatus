@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { setSubscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
-import { writeAsksYouSettings, readAsksYouSettings } from "@/lib/asks/settings";
 import { forgeAppRepositories } from "@/lib/git/agentForgeCredentials";
+import { readMemorySpendCapUsd } from "@/lib/memory/spendCap";
+import { setMemorySpendCapForTests } from "@/lib/memory/spendCap.fixture";
 import { curationCollection } from "@/lib/memory/curation/store";
 import { readProfileRow, writeProfileRow } from "@/lib/memory/profileStore";
 import { deleteRule, leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
@@ -109,7 +110,7 @@ export async function seedSource(install: Install, options: { secretLesson?: boo
     setMergeOnReview(REPOSITORY, true, "operator", NOW);
     expect(createManualProject("beta", folder).ok).toBe(true);
     updateOperatorSettings({ locale: "uk", source: "chosen", timeZone: "Europe/Kyiv" }, NOW);
-    expect(writeAsksYouSettings({ enabled: true, capUsd: 3 }, new Date(NOW))).not.toBe(false);
+    setMemorySpendCapForTests(3);
     setSubscriptionApiConsent(true);
     writeTtsBackend("elevenlabs");
     writeTranscribeBackend("soniox");
@@ -144,7 +145,7 @@ export async function readInstall(install: Install, keys: { folderKey: string })
       manual: projectCurationSnapshot().manualProjects.map(entry => ({ project: entry.project, displayName: entry.displayName })),
       folderCanonical: canonicalProject(keys.folderKey),
       operator: readOperatorSettings(),
-      asks: readAsksYouSettings(),
+      memoryCap: readMemorySpendCapUsd(),
       tts: resolveTtsBackend(),
       transcribe: resolveTranscribeBackend(),
       forge: forgeAppRepositories(),

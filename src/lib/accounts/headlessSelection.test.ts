@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "./migration/contracts";
-import { accountQuotaVerdict, selectHeadlessAccount } from "./headlessSelection";
+import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, seatQuotaUsedPercent, selectHeadlessAccount } from "./headlessSelection";
 
 const NOW = Date.parse("2026-07-12T10:00:00.000Z");
 
@@ -29,6 +29,21 @@ const accounts = [
 ];
 
 const RESET = Math.floor(NOW / 1_000) + 86_400;
+
+test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite its stale companion window", freshWindow => {
+  const sample = observation("incumbent", 10, RESET);
+  sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET + 86_400, observedAt: Math.floor((NOW - 6 * 60_000) / 1_000), source: "live" };
+  sample.limits!.session!.observedAt = Math.floor((NOW - 6 * 60_000) / 1_000);
+  if (freshWindow === "session") {
+    sample.limits!.session!.usedPercent = 95;
+    sample.limits!.session!.observedAt = Math.floor((NOW - 1_000) / 1_000);
+  } else {
+    sample.limits!.weekly.usedPercent = 95;
+    sample.limits!.weekly.observedAt = Math.floor((NOW - 1_000) / 1_000);
+  }
+  expect(seatQuotaUsedPercent(sample, NOW)).toBeNull();
+  expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(95);
+});
 
 test.each(["claude", "codex"] as const)("%s spends the soonest binding window before a larger balance", (engine) => {
   const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET)].map(sample => ({ ...sample, engine }));

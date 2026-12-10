@@ -4,9 +4,8 @@ import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
-import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
+import { AnsweredForYou, DecisionList, DecisionTabs, SavedAnswers, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
@@ -29,7 +28,6 @@ import type { FileEntry, ResourcesSystem } from "@/lib/types";
 
 import { LegatusIncident } from "./LegatusIncident";
 import { LegatusSeatLines } from "./LegatusSeatLines";
-import { NeedsYouWaitRows, nonFormWaits } from "./NeedsYouWaitRows";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
 
@@ -67,33 +65,27 @@ export function legatusScreenState(read: LegatusScreenRead | null): LegatusScree
 }
 
 /** The column over every project's forms, the Legatus reports, and «Answered for you». */
-export interface LegatusWaits {
-  /** The header's list; the column lists the entries that are not forms after the forms. */
-  entries: readonly MobileAttentionEntry[];
-  onOpen: (entry: MobileAttentionEntry) => void;
-}
-
-export function LegatusColumn({ project, tab, onTab, focus, count, touch = false, waits }: {
+export function LegatusColumn({ project, tab, onTab, focus, count, touch = false }: {
   project: string | null;
-  waits?: LegatusWaits;
   tab: DecisionTab;
   onTab: (tab: DecisionTab) => void;
   focus?: { reviewId?: string; nonce: number } | null;
   count: number;
   touch?: boolean;
 }) {
-  const others = waits ? nonFormWaits(waits.entries) : [];
-  const tail = waits && others.length ? { count: others.length, node: <NeedsYouWaitRows entries={others} onOpen={waits.onOpen} touch={touch} /> } : undefined;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-card" data-decision-column={tab} data-legatus-column="">
       <DecisionTabs tab={tab} onTab={onTab} count={count} touch={touch} answered />
       {tab === "decisions"
-        ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} {...(tail ? { tail } : {})} />
+        ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} />
         : tab === "answered"
           ? <AnsweredForYou touch={touch} />
-          : project
-            ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
-            : <ReportsNone touch={touch} />}
+          : <>
+            <SavedAnswers project={ALL_DECISIONS} touch={touch} />
+            {project
+              ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
+              : <ReportsNone touch={touch} />}
+          </>}
     </div>
   );
 }
@@ -199,8 +191,6 @@ export interface LegatusScreenProps {
   onOpenProject: (project: string) => void;
   /** Phone: the Legatus chat as the standard conversation screen. */
   onOpenConversation?: (file: FileEntry) => void;
-  /** The header's list, for the waits that are not forms. */
-  waits?: LegatusWaits;
   /** The page's own read of the seats, which the sidebar's row shares; absent, the screen reads its own. */
   screen?: LegatusScreenState;
   /** A known read and machine load, drawn without requests (the evidence drivers pass them). */
@@ -208,7 +198,7 @@ export interface LegatusScreenProps {
   initialSystem?: ResourcesSystem | null;
 }
 
-export function LegatusScreen({ files, projectDisplayNames, needsByProject, waitingCount, now, phone = false, mobileShell = null, onOpenProject, onOpenConversation, screen, initial, initialSystem, waits }: LegatusScreenProps) {
+export function LegatusScreen({ files, projectDisplayNames, needsByProject, waitingCount, now, phone = false, mobileShell = null, onOpenProject, onOpenConversation, screen, initial, initialSystem }: LegatusScreenProps) {
   const { t } = useLocale();
   const own = useLegatusScreen(!screen, initial);
   const legatus = screen ?? own;
@@ -262,9 +252,9 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
     ),
     facts: <LegatusFacts project={legatusKey} now={now} engine={engine} workers={workers} />,
     incident: incident !== null,
-    column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,
+    column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} />,
     count: waitingCount,
-  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers, engine, incident]);
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, workers, engine, incident]);
 
   /* The orchestrators stand in the seat's own column: its width, whether the
      default or one the operator dragged, so the screen has one left and one right edge. */
@@ -293,6 +283,11 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
     />
   );
   const failedLine = legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
+  const quotaLine = read?.quotaWait ? (
+    <p role="status" data-legatus-quota-wait="" className="m-0 rounded-surface border border-border bg-warning-soft px-3 py-2 text-ui text-warning">
+      {t(`legatus.quotaWait.${read.quotaWait}`)}
+    </p>
+  ) : null;
   const notStarted = state === "loading" ? (
     <p role="status" className="m-0 flex items-center gap-2 px-3 py-3 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.loading")}</p>
   ) : state === "member" ? <OwnerRuns /> : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
@@ -311,6 +306,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         >
           <div data-legatus-screen={state} className="kb kb-viewer flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
             {failedLine}
+            {quotaLine}
             {read?.seat && read.project ? (
               <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
                 onOpenConversation={(file) => onOpenConversation?.(file)}
@@ -337,7 +333,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
             {/* The column grows with its rows under the screen's one scroll: a
                 form opened here is read and answered without a second scroller. */}
             <section data-legatus-column-flow="" className="flex shrink-0 flex-col overflow-clip rounded-surface border border-border bg-card">
-              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} focus={formFocus} count={waitingCount} {...(waits ? { waits } : {})} touch />
+              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} focus={formFocus} count={waitingCount} touch />
             </section>
             {grid}
           </div>
@@ -359,7 +355,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         </header>
         {notStarted}
         <div className="flex min-h-0 flex-1 flex-col border-t border-border">
-          <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} />
+          <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} />
         </div>
       </section>
     );
@@ -382,6 +378,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           <div className="kb-pane">
             <div className="kb-page" ref={pageRef}>
               {failedLine ? <div className={`kb-viewer pt-2 ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{failedLine}</div> : null}
+              {quotaLine ? <div className={`kb-viewer pt-2 ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{quotaLine}</div> : null}
               {seat}
               <div id={gridId} tabIndex={-1} data-legatus-grid-column="" className={`kb-viewer pb-6 pt-4 outline-none ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{grid}</div>
             </div>

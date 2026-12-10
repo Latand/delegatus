@@ -2,7 +2,7 @@ import { PUBLICATION_LANGUAGE } from "@/lib/forge/publicationLanguage";
 import { shortId } from "@/lib/shortIds";
 import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryState";
-import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineStage } from "./types";
+import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
 import { isReleasePublishStage } from "./releaseTagPolicy";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
@@ -13,6 +13,21 @@ export function isMergerBatchStage(stage: PipelineStage, role: EffectivePipeline
 }
 
 const RELAY_PLACEHOLDER = "{{prev.output}}";
+
+export function acceptedSkipInputHead(pipeline: Pipeline, activation: PipelineEdgeActivation | null | undefined): string | undefined {
+  if (activation?.edge !== "pass") return undefined;
+  const acceptedSha = pipeline.runs.find(run => run.stageId === activation.stageId)?.attempts
+    .find(attempt => !attempt.historical && attempt.n === activation.attempt)?.acceptedSkipSha;
+  if (!acceptedSha) return undefined;
+  const successor = pipeline.cursor && pipeline.runs.find(run => run.stageId === pipeline.cursor!.stageId);
+  if (!successor) return acceptedSha;
+  const activationAttempts = successor.attempts.filter(attempt => !attempt.historical
+    && attempt.activatedBy?.stageId === activation.stageId
+    && attempt.activatedBy.attempt === activation.attempt
+    && attempt.activatedBy.edge === activation.edge);
+  if (activationAttempts.length > 1 || activationAttempts.some(attempt => attempt.restartContext)) return undefined;
+  return pipeline.lastPassedCommit ?? acceptedSha;
+}
 
 export function pipelineDeliveryGuidance(pipeline: Pipeline): string[] {
   if (pipeline.delivery?.publish !== "disabled") return [];
@@ -121,6 +136,7 @@ export function renderStagePrompt(
   const baseLine = pipeline.baseRef
     ? [`This pipeline's worktree started from commit ${shortId(pipeline.baseRef)}${pipeline.baseBranch ? ` on ${pipeline.baseBranch}` : ""}.`]
     : [];
+  const acceptedSkipHead = pipeline.cursor?.stageId === stage.id ? acceptedSkipInputHead(pipeline, pipeline.cursor.activatedBy) : undefined;
   const merger = isMergerBatchStage(stage, role);
   const branchContract = [
     `Pipeline branch: ${pipeline.branch}. ${merger
@@ -163,6 +179,7 @@ export function renderStagePrompt(
     access,
     hostAccess,
     ...baseLine,
+    ...(acceptedSkipHead ? [`Start from exactly commit ${acceptedSkipHead}, the lane's current accepted revision after the previous stage's skip. Report a failure if the checkout differs.`] : []),
     ...branchContract,
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",

@@ -1,6 +1,9 @@
 import { expect, spyOn, test, spawn, fs, path, accountManager, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, createPipelineFromRequest, loadPipelines, savePipelines, patchPipeline, RUN_STAGES, ORIGIN_MAIN_SHA, harness, durableStageTurnEvidence, create, forbiddenSleep, frozenWallClock, HOST_UNAVAILABLE, failedReceipt, stagedRecoveryHarness, aliveStagedLaunch, stageHostChild, productionHostSeams, activationDrainFixture, expectPipelineLeaseFree, reserveActivationOnly } from "./engine.fixture";
 import type { Snapshot, PipelinePorts } from "./engine.fixture";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
+import { prepareStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { agentHistoryGuardEnv } from "@/lib/git/agentHistoryGuard";
+import { realExec } from "@/lib/workflows/provision";
 
 const RAW_ADMISSION_BUSY = ["database is locked", "database is busy", "SQLITE_BUSY", "SQLITE_LOCKED",
   "the delivery record's write lock is held by another writer (spawn membership record); holder=registry.staged-recovery pid=321 age=2500ms"] as const;
@@ -119,6 +122,37 @@ test("a spawn-recovery park left by an earlier controller reopens once its agent
   expect(loadPipelines()[0]).toMatchObject({ state: "running", stateDetail: null });
   expect(f.attempt()).toMatchObject({ n: 1, state: "running", agentPath: f.transcript });
   expect(f.messages()).toBe(1);
+});
+
+test("a late original stage turn can commit after a provisional recovery park", async () => {
+  const f = await aliveStagedLaunch();
+  const git = async (args: string[], env: Record<string, string | undefined> = {}) => {
+    const result = await realExec("git", args, f.root, env);
+    expect(result.code, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  await git(["init", "--initial-branch=main"]);
+  await git(["config", "user.name", "Fixture"]);
+  await git(["config", "user.email", "noreply@example.invalid"]);
+  fs.writeFileSync(path.join(f.root, "base.txt"), "base\n");
+  await git(["add", "base.txt"]);
+  await git(["commit", "-m", "base"]);
+  const binding = await prepareStageGitGuard(f.launchId(), f.root, realExec, f.h.ports.now(), async () => {});
+  const agentEnv = agentHistoryGuardEnv({ ...process.env, ...binding }, "Fixture", "noreply@example.invalid");
+  f.advance(10 * 60_000);
+  await f.wake();
+  expect(loadPipelines()[0]!.state).toBe("needs_decision");
+  const receipt = stageGitReceiptDirectory(f.launchId());
+  expect(fs.readFileSync(path.join(receipt, "owner"), "utf8")).not.toBe("/dev/null");
+  fs.writeFileSync(path.join(f.root, "late.txt"), "original launch\n");
+  await git(["add", "late.txt"], agentEnv);
+  await git(["commit", "-m", "late original work"], agentEnv);
+  const head = await git(["rev-parse", "HEAD"]);
+  expect(fs.existsSync(path.join(receipt, "commits", head))).toBe(true);
+  f.working();
+  await f.wake();
+  expect(loadPipelines()[0]).toMatchObject({ state: "running" });
+  expect(f.attempt()).toMatchObject({ state: "running", launchId: f.launchId() });
 });
 
 

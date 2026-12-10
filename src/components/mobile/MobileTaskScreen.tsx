@@ -31,7 +31,7 @@ import { PhoneTaskSpend } from "@/components/kanban/TaskSpend";
 import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewButton";
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
-import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, pipelineNeedsYou, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
+import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { attemptNavTarget, latestAttempt, resolveStageNavFile, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fileModelLabel } from "@/components/utils";
@@ -817,7 +817,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   }, [landed, drafts, projectPipelines, onOpenPipeline, taskId]);
   const laneBlock = (summary: KanbanPipeline) => {
     const { pipeline } = summary;
-    const needs = pipelineNeedsYou(pipeline);
+    /* Amber only where a form waits on the operator; a parked lane is its seat's. */
+    const needs = laneState(pipeline).owner === "you";
     /* A live lane shows its stages as the pipeline screen draws them (#2148):
        numbered rows with who runs each, and the current stage's report and
        "Open conversation", so the usual next tap is on this screen. A
