@@ -28,11 +28,15 @@ export const SEAT_LAUNCH_STRANDED_REASON = "seat launch reservation was never di
     retires the intent by itself; null means it clears when its launch settles. */
 export interface SeatTransitionBlocker {
   clientRequestId: string;
+  /** The pending intent's seatEpoch; with clientRequestId it names the intent a close is guarded by. */
+  seatEpoch: number | null;
   launchId: string | null;
   designatedAt: string;
   automatic: boolean;
   state: "stranded" | "launching" | "unadmitted" | "failing" | "unknown";
   clearsAt: string | null;
+  /** No live launch holds it, so the operator, Legatus or the seat may close it with a reason. */
+  closable: boolean;
 }
 
 export function seatLaunchNeverDispatched(error: string | null | undefined): boolean {

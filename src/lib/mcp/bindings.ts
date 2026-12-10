@@ -6783,6 +6783,15 @@ async function rotateOrchestrator(
     );
   }
   const project = canonicalOrchestratorProject(required(args, "project"));
+  if (args.closeStuckIntent !== undefined) {
+    /* Not a rotation: the route closes the named pending intent in the Viewer,
+       the one process that owns the seat store, and decides who may. */
+    const closed = await dispatchControl(control)("/api/orchestrator/rotate", {
+      project,
+      closeStuckIntent: args.closeStuckIntent,
+    }, callerCapabilityHeaders());
+    return redactPayload({ project, closed: closed.closed === true, replayed: closed.replayed === true, seat: closed.seat ?? null });
+  }
   /* The route refreshes an omitted core to the current default and retains
      bounded handoff history. Explicit mandate text overrides that core.
      The legacy keep flag is forwarded for compatibility and ignored there. */

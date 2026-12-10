@@ -512,7 +512,9 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
    * automatic replacement, a rotate route that refuses with the blocker the seat command names, and the gone-host
    * status that offers Rotate. At 390x844 (phone, touch) and 1280x800, in uk and en, it opens the rotation draft,
    * confirms once and reads the refusal: status first, then the reason, then what clears it, every line whole on
-   * screen, the request and launch ids only in the reason's tooltip.
+   * screen, the request and launch ids only in the reason's tooltip. On desktop the same intent then ages past
+   * its bound: the live panel names it as stuck, and «Close the stuck change» needs a confirm with its reason
+   * before it sends exactly one close.
    *
    *   CHROME_BIN=<absolute chrome path> LLV_KANBAN_BROWSER_TEST=1 \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "stuck pending intent"
@@ -533,8 +535,12 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
     const holderKey = "seat-autorotate-blocked-fixture";
     const holderLaunch = "launch_blocked_seat_fixture";
     const heldAt = new Date(Date.now() - 60_000).toISOString();
-    const blockedBy = { clientRequestId: holderKey, launchId: holderLaunch, designatedAt: heldAt, automatic: true,
-      state: "stranded", clearsAt: new Date(Date.now() + 60_000).toISOString() };
+    const blockedBy = { clientRequestId: holderKey, seatEpoch: 4, launchId: holderLaunch, designatedAt: heldAt, automatic: true,
+      state: "stranded", clearsAt: new Date(Date.now() + 60_000).toISOString(), closable: true };
+    /* The desktop step ages the same intent past its bound: the panel then names it as stuck and offers the close. */
+    let phase: "refused" | "stuck" | "closed" = "refused";
+    const stuckAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    const closes: Array<Record<string, unknown>> = [];
     const seat = { project, seatEpoch: 3, conversationId: incumbentId, path: incumbentPath, mandate, promptVersion: null,
       predecessorConversationId: null, state: "active", intent: { clientRequestId: "fixture-seat-designation-3", mode: "spawn", launchId: null, error: null },
       designatedAt, activatedAt: designatedAt };
@@ -556,8 +562,10 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
           return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
         })) });
       },
-      "/api/orchestrator/seat": () => Response.json({ seat, pending, exists: true, lastFailure: null, viewerMcpRegistered: true,
-        previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat": () => Response.json({ seat,
+        pending: phase === "closed" ? null : phase === "stuck" ? { ...pending, designatedAt: stuckAt } : pending,
+        pendingBlocker: phase === "closed" ? null : phase === "stuck" ? { ...blockedBy, designatedAt: stuckAt, clearsAt: null, state: "unknown" } : blockedBy,
+        exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null }),
       "/api/orchestrator/seat/status": () => Response.json({
         project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
         effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
@@ -570,7 +578,13 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
       "/api/orchestrator/seat/transcript": () => Response.json({ conversationId: incumbentId, file: row }),
       "/api/orchestrator/rotate": async (request: Request) => {
         if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-        sent.push(await request.json().catch(() => ({})) as Record<string, unknown>);
+        const posted = await request.json().catch(() => ({})) as Record<string, unknown>;
+        if (posted.closeStuckIntent) {
+          closes.push(posted);
+          phase = "closed";
+          return Response.json({ ok: true, closed: true, project });
+        }
+        sent.push(posted);
         return Response.json({ error: "an orchestrator seat transition is already in progress for this project (stranded)",
           code: "seat_intent_in_progress", admission: "refused", seat: pending, blockedBy }, { status: 409 });
       },
@@ -590,6 +604,8 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
       const surfaces = [{ phone: true, width: 390, height: 844 }, { phone: false, width: 1280, height: 800 }] as const;
       for (const { phone, width, height } of surfaces) for (const lang of ["uk", "en"] as const) {
         sent.length = 0;
+        closes.length = 0;
+        phase = "refused";
         const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
         const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
         const text = reading.text as Record<string, unknown>;
@@ -636,7 +652,34 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
           check(await reason.getAttribute("title") === translate(lang, "orchPanel.blockedIds", { request: holderKey, launch: holderLaunch }),
             `the tooltip reads «${await reason.getAttribute("title")}»`);
           check(!(await words(notice)).includes("already in progress"), "the raw route error is shown");
+          check(await notice.locator("[data-orchestrator-close-stuck]").count() === 0, "a close is offered inside the automatic bound");
           await frame("refused");
+          if (!phone) {
+            /* The same intent past its bound: the live panel names it as stuck, and the close needs a confirm and a reason. */
+            phase = "stuck";
+            await draft.locator("[data-orchestrator-rotate-cancel]").click();
+            const stuck = page.locator('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+            await stuck.waitFor({ timeout: 30_000 });
+            await read("stuck title", stuck.locator("p").first());
+            check(await words(stuck.locator("p").first()) === translate(lang, "orchPanel.stuckTitle"), "the stuck notice is not titled as stuck");
+            const close = stuck.locator("[data-orchestrator-close-stuck]");
+            await read("close", close);
+            check(await words(close) === translate(lang, "orchPanel.stuckClose"), `the close reads «${await words(close)}»`);
+            await close.click();
+            const reasonField = stuck.locator("[data-orchestrator-close-stuck-reason]");
+            await read("close reason", reasonField);
+            await read("close confirm", stuck.locator("[data-orchestrator-close-stuck-submit]"));
+            check(closes.length === 0, "opening the confirm closed the intent");
+            await frame("stuck-confirm");
+            await stuck.locator("[data-orchestrator-close-stuck-submit]").click();
+            for (const deadline = Date.now() + 15_000; !closes.length && Date.now() < deadline;) await Bun.sleep(100);
+            const closing = closes[0]?.closeStuckIntent as Record<string, unknown> | undefined;
+            check(closes.length === 1 && closing?.clientRequestId === holderKey && closing.seatEpoch === 4
+              && closing.reason === translate(lang, "orchPanel.stuckReasonDefault"), `the close sent ${JSON.stringify(closes)}`);
+            await page.locator("[data-orchestrator-stuck-intent]").waitFor({ state: "detached", timeout: 30_000 });
+            check(sent.length === 1, `closing sent ${sent.length - 1} more rotations`);
+            await frame("closed");
+          }
           check(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
         } catch (error) {
           failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);

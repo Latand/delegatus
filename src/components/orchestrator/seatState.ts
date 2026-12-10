@@ -42,6 +42,8 @@ export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
 export interface OrchestratorSeatStatus {
   seat: OrchestratorSeat | null;
   pending: OrchestratorSeat | null;
+  /** What the pending intent waits on and whether it may be closed. */
+  pendingBlocker?: SeatTransitionBlocker | null;
   /** The latest terminal failure that still needs attention. History remains
       durable after a healthy host or later designation clears this banner. */
   lastFailure?: SeatFailureRecord | null;
@@ -102,6 +104,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   const raw = body as {
     seat?: unknown;
     pending?: unknown;
+    pendingBlocker?: unknown;
     lastFailure?: unknown;
     settledFailureRequestId?: unknown;
     hostObservation?: unknown;
@@ -116,6 +119,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   return {
     seat: seatOf(raw?.seat),
     pending: seatOf(raw?.pending),
+    ...(seatTransitionBlockerOf(raw?.pendingBlocker) ? { pendingBlocker: seatTransitionBlockerOf(raw?.pendingBlocker) } : {}),
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
@@ -1112,12 +1116,32 @@ export function seatTransitionBlockerOf(raw: unknown): SeatTransitionBlocker | n
   const state = BLOCKER_STATES.find(candidate => candidate === value.state) ?? "unknown";
   return {
     clientRequestId: value.clientRequestId,
+    seatEpoch: typeof value.seatEpoch === "number" && Number.isInteger(value.seatEpoch) ? value.seatEpoch : null,
     launchId: typeof value.launchId === "string" ? value.launchId : null,
     designatedAt: typeof value.designatedAt === "string" ? value.designatedAt : "",
     automatic: value.automatic === true,
     state,
     clearsAt: typeof value.clearsAt === "string" && Number.isFinite(Date.parse(value.clearsAt)) ? value.clearsAt : null,
+    closable: value.closable === true,
   };
+}
+
+/** How long a pending intent waits before the panel offers to close it: the
+    same two minutes after which the server retires a launch nobody sent. */
+export const STUCK_SEAT_INTENT_AFTER_MS = 2 * 60_000;
+
+/**
+ * The pending intent the panel offers to close: no live launch holds it, it
+ * still blocks the seat, and it has waited past the bound that automatic
+ * retirement uses. The blocker must name the intent the read still shows.
+ */
+export function stuckSeatIntent(status: OrchestratorSeatStatus | null, now = Date.now()): SeatTransitionBlocker | null {
+  const pending = status?.pending ?? null;
+  const blocker = status?.pendingBlocker ?? null;
+  if (!pending || pending.intent.error !== null || !blocker?.closable) return null;
+  if (blocker.clientRequestId !== pending.intent.clientRequestId || blocker.seatEpoch !== pending.seatEpoch) return null;
+  const age = now - Date.parse(pending.designatedAt);
+  return Number.isFinite(age) && age >= STUCK_SEAT_INTENT_AFTER_MS ? blocker : null;
 }
 
 export function classifySeatFailure(

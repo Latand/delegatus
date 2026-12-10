@@ -45,6 +45,7 @@ import {
   ORCHESTRATOR_ROLE_TABLE_HEADING,
 } from "./prompt";
 import {
+  closeStuckSeatIntent,
   executeOrchestratorRotation,
   executeOrchestratorSeatRequest,
   executeLegatusSeatRequest,
@@ -3622,4 +3623,81 @@ test("a started replacement waits on unverified capacity and fails with its own 
     registry.close();
     if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME; else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
   }
+});
+
+test("a stuck intent closes with its reason only for its own seat, Legatus or the operator, guarded by epoch and key", async () => {
+  const { registry, old, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-stuck-close";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    strand(key);
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      retireUnconsumedLaunch: productionSeatCommandDependencies.retireUnconsumedLaunch,
+      now: () => "2026-07-29T00:01:00.000Z",
+    });
+    const reason = "Closed from the seat panel: its launch never started.";
+    const body = (overrides: Record<string, unknown> = {}) => ({ project: "proj-a",
+      closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason, ...overrides } });
+    const untouched = () => expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+
+    expect(await closeStuckSeatIntent(body(), { kind: "other" }, deps)).toMatchObject({ status: 403, body: { code: "close_stuck_intent_forbidden" } });
+    expect(await closeStuckSeatIntent(body(), { kind: "agent", conversationId: "conversation_worker" }, deps))
+      .toMatchObject({ status: 403, body: { code: "close_stuck_intent_forbidden" } });
+    expect(await closeStuckSeatIntent(body({ seatEpoch: pendingEpoch + 1 }), { kind: "operator" }, deps))
+      .toMatchObject({ status: 409, body: { code: "stuck_intent_mismatch", pending: { clientRequestId: key, seatEpoch: pendingEpoch } } });
+    expect(await closeStuckSeatIntent(body({ clientRequestId: "another-intent" }), { kind: "operator" }, deps))
+      .toMatchObject({ status: 409, body: { code: "stuck_intent_mismatch" } });
+    expect(await closeStuckSeatIntent(body({ reason: " " }), { kind: "operator" }, deps)).toMatchObject({ status: 400 });
+    untouched();
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+
+    // The project's own seat closes it, inside the automatic bound too.
+    const closed = await closeStuckSeatIntent(body(), { kind: "agent", conversationId: old.id }, deps);
+    expect(closed).toMatchObject({ status: 200, body: { ok: true, closed: true } });
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "failed", error: reason });
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ pending: null, active: { conversationId: old.id } });
+    expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error",
+      seat: { seatEpoch: pendingEpoch, intent: { clientRequestId: key, error: reason } } });
+    // A replay of the same close answers the record it left.
+    expect(await closeStuckSeatIntent(body(), { kind: "operator" }, deps)).toMatchObject({ status: 200, body: { closed: true, replayed: true } });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a stuck-intent close is refused while the intent's launch is live, and Legatus may close an intent with no launch", async () => {
+  const { registry, reserve, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-live-close";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    reserve(key);
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      now: () => "2026-07-29T02:00:00.000Z",
+    });
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const live = await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason: "stuck" } },
+      { kind: "operator" }, deps);
+    expect(live).toMatchObject({ status: 409, body: { code: "stuck_intent_launch_live", blockedBy: { state: "launching", closable: false } } });
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    expect(failOrchestratorSeatIntent("proj-a", key, "fixture cleanup", AT)).not.toBeNull();
+
+    // Legatus: its own designation, then a delivery intent on proj-a that holds no launch.
+    const legatus = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-closer" }, () => true, dependencies({ resolveProject: undefined }).deps);
+    expect(legatus.status, JSON.stringify(legatus.body)).toBe(200);
+    const legatusConversation = String((legatus.body.seat as { conversationId: string }).conversationId);
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "existing-stuck",
+      mode: "existing", engine: "claude", now: AT });
+    const existingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const closed = await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: "existing-stuck", seatEpoch: existingEpoch,
+      reason: "Legatus closed a delivery that never landed." } }, { kind: "agent", conversationId: legatusConversation }, deps);
+    expect(closed).toMatchObject({ status: 200, body: { closed: true } });
+    expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error",
+      seat: { intent: { clientRequestId: "existing-stuck", error: "Legatus closed a delivery that never landed." } } });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
 });

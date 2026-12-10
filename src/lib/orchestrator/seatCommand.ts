@@ -1,4 +1,4 @@
-import { ensureLegatusProject, localLegatusProject } from "./legatusSeat";
+import { ensureLegatusProject, legatusSeatForProject, localLegatusProject } from "./legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { conversationWorkspaceReach, memberWorkspacePrincipal, type WorkspacePrincipal, type WorkspaceReach } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
@@ -579,8 +579,9 @@ export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: Seat
     : settlement.kind === "unreserved" ? ["unadmitted", after(READ_FAILURE_GRACE_MS)]
       : settlement.kind === "failed" ? ["failing", after(READ_FAILURE_GRACE_MS)]
         : ["unknown", null];
-  return { clientRequestId: seat.intent.clientRequestId, launchId: seat.intent.launchId, designatedAt: seat.designatedAt,
-    automatic: !!seat.intent.automaticReplacement, state, clearsAt };
+  return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
+    designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state, clearsAt,
+    closable: state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
 }
 
 function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
@@ -1793,6 +1794,74 @@ export function handleOrchestratorRotationRequest(
   admission?: SeatLaunchAdmission,
 ): Promise<SeatCommandResult> {
   return executeOrchestratorRotation(rawBody, dependencies, rotationActor(request), admission);
+}
+
+/** Who may close a stuck seat intent: the operator, Legatus, or the project's
+    own seat. A member, an anonymous caller and every other agent are refused. */
+export type StuckIntentCloser = { kind: "operator" } | { kind: "agent"; conversationId: string } | { kind: "other" };
+
+export const STUCK_INTENT_REASON_MAX = 400;
+
+/**
+ * Close a pending seat intent that holds the project's seat transitions, with
+ * the caller's reason, in the process that owns the seat store. It is guarded
+ * by the project, the pending intent's seatEpoch and its clientRequestId, and
+ * refused while that intent's launch is live: a live launch seats or fails by
+ * itself. A launch nothing dispatches is retired first under its own
+ * compare-and-set, so a replay that claimed it in the meantime keeps it.
+ */
+export async function closeStuckSeatIntent(
+  rawBody: Record<string, unknown>,
+  closer: StuckIntentCloser,
+  dependencies: SeatCommandDependencies = activeSeatCommandDependencies(),
+): Promise<SeatCommandResult> {
+  const refuse = (status: number, code: string, error: string, extra: Record<string, unknown> = {}): SeatCommandResult =>
+    ({ status, body: { ok: false, code, error, admission: "refused", ...extra } });
+  const namedProject = typeof rawBody.project === "string" ? validExplicitProject(rawBody.project) : null;
+  if (!namedProject) return refuse(400, "invalid_project", "project must be a valid project key");
+  const project = canonicalOrchestratorProject(namedProject);
+  const close = rawBody.closeStuckIntent && typeof rawBody.closeStuckIntent === "object"
+    ? rawBody.closeStuckIntent as Record<string, unknown> : {};
+  const clientRequestId = text(close.clientRequestId);
+  const seatEpoch = close.seatEpoch;
+  const reason = text(close.reason).trim();
+  if (!clientRequestId || typeof seatEpoch !== "number" || !Number.isInteger(seatEpoch)) {
+    return refuse(400, "invalid_stuck_intent", "closeStuckIntent needs the pending intent's clientRequestId and seatEpoch");
+  }
+  if (!reason || reason.length > STUCK_INTENT_REASON_MAX) {
+    return refuse(400, "invalid_stuck_intent", `closeStuckIntent needs a reason of 1-${STUCK_INTENT_REASON_MAX} characters`);
+  }
+  const slots = orchestratorSeatFor(project);
+  const authorized = closer.kind === "operator" || closer.kind === "agent" && (
+    slots.active?.conversationId === closer.conversationId || !!legatusSeatForProject(closer.conversationId, project));
+  if (!authorized) {
+    return refuse(403, "close_stuck_intent_forbidden", "only the operator, Legatus or this project's own seat may close a stuck seat intent");
+  }
+  const pending = slots.pending;
+  if (!pending || pending.intent.clientRequestId !== clientRequestId || pending.seatEpoch !== seatEpoch) {
+    const closed = slots.history.find(entry => entry.reason === "terminal_error"
+      && entry.seat.intent.clientRequestId === clientRequestId && entry.seat.seatEpoch === seatEpoch);
+    if (closed) return { status: 200, body: { ok: true, closed: true, replayed: true, project, seat: closed.seat } };
+    return refuse(409, "stuck_intent_mismatch", "no pending seat intent has that seatEpoch and clientRequestId",
+      { pending: pending ? { clientRequestId: pending.intent.clientRequestId, seatEpoch: pending.seatEpoch } : null });
+  }
+  const blocker = seatTransitionBlocker(pending, dependencies);
+  const live = () => refuse(409, "stuck_intent_launch_live",
+    "the pending intent's launch is live or unreadable; it seats or fails by itself", { blockedBy: seatTransitionBlocker(pending, dependencies) });
+  if (!blocker.closable) return live();
+  const settlement = () => dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId });
+  if (blocker.state === "stranded") {
+    if (!dependencies.retireStrandedLaunch) return live();
+    await dependencies.retireStrandedLaunch(clientRequestId, reason);
+    if (settlement().kind !== "failed") return live();
+  } else if (blocker.state === "unadmitted") {
+    if (!dependencies.retireUnconsumedLaunch) return live();
+    await dependencies.retireUnconsumedLaunch(clientRequestId, reason);
+    if (settlement().kind === "settled") return live();
+  }
+  const terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason, dependencies.now());
+  if (!terminalized) return refuse(409, "stuck_intent_mismatch", "the pending seat intent changed before it could be closed");
+  return { status: 200, body: { ok: true, closed: true, project, seat: terminalized.seat } };
 }
 
 let seatCommandDependenciesForTests: SeatCommandDependencies | null = null;

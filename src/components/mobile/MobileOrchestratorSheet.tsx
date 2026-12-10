@@ -1438,7 +1438,7 @@ function MandateView({ seat }: { seat: OrchestratorSeat }) {
 function IntentError({ project, error, retry, rotate, failedAt, blockedBy }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string; blockedBy?: SeatTransitionBlocker }) {
   const { t } = useSeatLocale(project);
   const failureCopy = seatFailureCopy(error, retry);
-  if (blockedBy) return <SeatBlockedNotice blocker={blockedBy} t={t} />;
+  if (blockedBy) return <SeatBlockedNotice blocker={blockedBy} t={t} project={project} />;
   return (
     <div className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5" role="alert" data-orchestrator-intent-error>
       <p className="flex items-center gap-1.5 text-ui font-semibold text-danger">

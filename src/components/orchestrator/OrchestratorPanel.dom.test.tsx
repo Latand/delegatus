@@ -127,6 +127,7 @@ interface SeatFile {
   deputies?: unknown[];
   lastFailure?: Record<string, unknown> | null;
   recoveryAlarm?: Record<string, unknown> | null;
+  pendingBlocker?: Record<string, unknown> | null;
 }
 
 let seatStatus: SeatFile;
@@ -1787,8 +1788,10 @@ test("a rotation refused by another request's pending intent names what holds th
     intent: { clientRequestId: "seat-autorotate-held", mode: "spawn", launchId: "launch-held", error: null,
       automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } },
   };
-  const blockedBy = { clientRequestId: "seat-autorotate-held", launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
-    automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z" };
+  const heldAt = new Date(Date.now() - 60_000).toISOString();
+  holder.designatedAt = heldAt;
+  const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 2, launchId: "launch-held", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.now() + 60_000).toISOString(), closable: true };
   seatStatus = { seat: activeSeat(), pending: holder, exists: true };
   incumbentStatus = incumbent();
   rotateResponses = [{ status: 409, body: { error: "an orchestrator seat transition is already in progress for this project (stranded)",
@@ -1816,6 +1819,8 @@ test("a rotation refused by another request's pending intent names what holds th
   expect(notice!.textContent).not.toContain("seat-autorotate-held");
   expect(notice!.textContent).not.toContain("already in progress");
   expect(reason.getAttribute("title")).toBe(translate("en", "orchPanel.blockedIds", { request: "seat-autorotate-held", launch: "launch-held" }));
+  // Inside the automatic bound nothing is offered for closing.
+  expect(notice!.querySelector("[data-orchestrator-close-stuck]")).toBeNull();
   // The incumbent keeps the seat and its conversation stays on screen.
   expect(panelState(host)).toBe("live");
   expect(incumbentRow(host)).not.toBeNull();
@@ -1826,6 +1831,48 @@ test("a rotation refused by another request's pending intent names what holds th
   await settle();
   expect(rotatePosts).toHaveLength(2);
   expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
+});
+
+test("a stuck pending intent is named in the live panel and closes only after a confirm, with the reason", async () => {
+  const heldAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  const holder = { ...pendingSeat(null), seatEpoch: 3, designatedAt: heldAt,
+    intent: { clientRequestId: "seat-autorotate-stuck", mode: "spawn", launchId: null, error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } } };
+  const pendingBlocker = { clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, launchId: null, designatedAt: heldAt,
+    automatic: true, state: "unadmitted", clearsAt: new Date(Date.parse(heldAt) + 15_000).toISOString(), closable: true };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true, pendingBlocker };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 200, body: { ok: true, closed: true, project: "atlas" } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+
+  const notice = host.querySelector('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+  expect(notice?.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.stuckTitle"));
+  expect(notice!.querySelector("[data-orchestrator-blocked-reason]")?.textContent).toContain(translate("en", "orchPanel.blocked.unadmitted"));
+  const open = notice!.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement;
+  expect(open.textContent).toBe(translate("en", "orchPanel.stuckClose"));
+  flushSync(() => open.click());
+  await settle();
+  // Opening the confirm sends nothing.
+  expect(rotatePosts).toEqual([]);
+  const reason = host.querySelector("[data-orchestrator-close-stuck-reason]") as HTMLTextAreaElement;
+  expect(reason.value).toBe(translate("en", "orchPanel.stuckReasonDefault"));
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-cancel]") as HTMLButtonElement).click());
+  expect(host.querySelector("[data-orchestrator-close-stuck-confirm]")).toBeNull();
+  expect(rotatePosts).toEqual([]);
+
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement).click());
+  await settle();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-submit]") as HTMLButtonElement).click());
+  await settle();
+  expect(rotatePosts).toEqual([{ project: "atlas", closeStuckIntent: {
+    clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, reason: translate("en", "orchPanel.stuckReasonDefault"),
+  } }]);
+  // The re-read shows no pending intent, so the notice is gone and the seat stays.
+  expect(host.querySelector("[data-orchestrator-stuck-intent]")).toBeNull();
+  expect(panelState(host)).toBe("live");
 });
 
 test("a durable terminal error on a pending rotation is never hidden — it renders over the incumbent, with retry", async () => {
