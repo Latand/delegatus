@@ -47,13 +47,18 @@ compatibility raises the major version.
 - **OpenCode sessions appear in Delegatus, read-only.** They are read from
   OpenCode's local store and grouped under their project. A session whose
   folder now holds a different repository is withheld ([#4875]).
-- **Let an agent finish a failed update.** The Update panel offers it beside
-  the reason an update failed. A deployer starts with that failure and the
-  verified revision, and asks you before every step that changes the running
-  Delegatus; pressing again while it works opens it ([#4855]).
-- **A deployment reports which interrupted agents recovered.** The receipt and
-  one notice to the requesting seat carry the counts and what is still
-  unresolved, within five minutes ([#4749]).
+- **Let an agent finish a failed update.** On managed and checkout installs the
+  Update panel offers it beside the reason an update failed. A deployer receives
+  that failure and a target revision: on a managed install, the newest verified
+  one when there is one. While verification is pending it gets the failed target
+  with no permission to deploy it, and is told to investigate read-only. Its
+  instructions tell it to ask you before every step that changes the running
+  Delegatus. Pressing again while it works opens it ([#4855]).
+- **A deployment reports what became of interrupted agents.** Delegatus watches
+  them for up to five minutes, and the deployment receipt counts those
+  recovered, still owed work and given up. The requesting seat's tick announces
+  the settled deployment; only when something needs a decision does that notice
+  add how many are still owed or given up ([#4749]).
 - **Projects that share a name say where each one lives.** The project rail and
   the phone's project list add a second line with the part of the path that
   tells them apart ([#4918]).
@@ -132,8 +137,10 @@ compatibility raises the major version.
   ([#4676], [#4708], [#4711], [#4715], [#4732], [#4781], [#4820], [#4859],
   [#4863]).
 - **Delivery and issues.** Auto-merge now works in a private repository on the
-  GitHub Free plan, using the checks reported on the pull request, and an issue
-  stays open when a successor lane delivers only part of it ([#4662], [#4886]).
+  GitHub Free plan once the target branch declares its required checks in
+  `.delegatus/required-checks.json` and they pass on the reviewed pull request.
+  An issue stays open when a successor lane delivers only part of it ([#4662],
+  [#4886]).
 - **Board and seat tools.** Archived lanes answer to their id without false
   unmerged-work reminders, `list_pipelines` and `list_tasks` return the asking
   project's rows with working pages, a long `update_task` append is stored once,
@@ -153,8 +160,8 @@ compatibility raises the major version.
   relay; an answer holds the reply without the agent's progress notes; service
   notices stay out of groups; a clarification and the messages you point at are
   passed on; mentions and links render; a decision form arrives as plain text
-  when the bot lacks rich sending ([#4670], [#4733], [#4819], [#4865], [#4879],
-  [#4929]).
+  when your paired relay bot clone can send text and lacks rich sending
+  ([#4670], [#4733], [#4819], [#4865], [#4879], [#4929]).
 - **Ordinary and large Excel workbooks pass Telegram inspection** ([#4817],
   [#4832]).
 - **Learned rules you accepted through a form survive curation,** and the memory
