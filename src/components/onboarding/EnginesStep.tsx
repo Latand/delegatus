@@ -61,7 +61,8 @@ export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: C
  * - connected: a completed read shows an account with its credential present
  *   (`authPresent`, or `authHealth` "authenticated"), and the command is not
  *   missing. Limits play no part: a stale reading, `loginState` "idle" or a
- *   window used up to 100 % leaves a signed-in account connected.
+ *   window used up to 100 % leaves a signed-in account connected. A stale
+ *   reading is carried as `stale`, which only withholds the banner's move.
  * - not connected: a completed read shows no such account, or the command is
  *   missing.
  * - not known yet: the first read is out, or the read failed or never answered.
@@ -71,7 +72,15 @@ export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: C
 export function engineStatus(state: Pick<EngineAccountsState, "accounts" | "active" | "status">, cli: CliPresence): EngineStatus {
   if (cli === "missing") return { connected: false, missing: true, account: null };
   if (state.status !== "ready") return { connected: false, unknown: state.status === "loading" ? "loading" : "failed", account: null };
-  return { connected: engineConnected(state), account: engineAccount(state) };
+  const connected = engineConnected(state);
+  const account = engineAccount(state);
+  /* The reading that backs the status is stale when the account that speaks for the engine carries a quota reading the server
+     marked stale; an engine with no signed-in account is read through its accounts that do not confirm a sign-out. The
+     status still says what the read found. The mapping's banner offers no move on it (`AgentMappingTable`). */
+  const stale = connected
+    ? account?.limits?.freshness === "stale"
+    : state.accounts.some((candidate) => candidate.limits?.freshness === "stale" && candidate.authHealth !== "signed_out");
+  return { connected, account, ...(stale ? { stale: true } : {}) };
 }
 
 /** Antigravity's three states, from its recorded sign-in: connected once a check or a launch recorded the sign-in of an

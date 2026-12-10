@@ -47083,7 +47083,10 @@ describe("the Settings window", () => {
 });
 
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
-   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
+   Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the desktop", async () => {
@@ -49251,7 +49254,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
     { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
-    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: the critic and the orchestrator still need Claude", uk: "Ролі · лише Antigravity: критикові й оркестратору ще потрібен Claude" } },
+    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
     { token: "roles-changed", label: { en: "Roles · Builder pointed at Antigravity, which is not signed in", uk: "Ролі · розробника призначено на Antigravity, де входу немає" } },

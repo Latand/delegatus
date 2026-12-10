@@ -255,7 +255,7 @@ import { completedFileScan, lastScannedFiles, lastScannedProjectCatalog, type Fi
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { appendRoleMappingAudit, changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
@@ -6084,28 +6084,22 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     );
   }
 
+  const confirmedAntigravity = args.confirmAntigravity;
+  if (confirmedAntigravity !== undefined && (!Array.isArray(confirmedAntigravity) || confirmedAntigravity.some((row) => typeof row !== "string" || !row.trim() || row.length > 64))) {
+    throw new Error("confirmAntigravity must be a list of row keys such as builder or builder:frontend");
+  }
   const actor = {
     kind: attribution.kind,
     conversationId: attribution.conversationId,
     role: attribution.role,
     ...(attribution.via ? { via: attribution.via } : {}),
   };
-  let rows: RoleMappingAuditRow[] = [];
   let change: RoleMappingChange;
   try {
     change = changeRoleMapping(patch, {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-      record: (before, after, merged) => {
-        rows = changedMappingRows(before.roles, merged);
-        appendRoleMappingAudit({
-          at: new Date().toISOString(),
-          actor,
-          clientRequestId: text(args.clientRequestId) || null,
-          revisionBefore: before.revision,
-          revisionAfter: after.revision,
-          rows,
-        });
-      },
+      writer: { actor, clientRequestId: text(args.clientRequestId) || null },
+      ...(confirmedAntigravity !== undefined ? { confirmedAntigravity: confirmedAntigravity as string[] } : {}),
     });
   } catch (error) {
     if (error instanceof RoleStoreError || error instanceof FileTransactionBusyError) throw error;
@@ -6115,12 +6109,20 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_audit_unavailable" },
     );
   }
+  if (change.state === "antigravity_unconfirmed") {
+    const named = change.rows.map((row) => row.row);
+    throw new McpToolRefusal(
+      `role mapping refused, nothing written: it would move ${named.join(", ")} onto Antigravity (Gemini). A role runs there only when the operator has explicitly confirmed that move for that row. Ask the operator; once they say yes, resend with confirmAntigravity: ${JSON.stringify(named)}.`,
+      { code: "role_presets_antigravity_unconfirmed", rows: change.rows },
+    );
+  }
   if (change.state === "stale") {
     throw new McpToolRefusal(
       `the role mapping changed since revision ${expectedRevision}; nothing was written. The current registry is attached; resend against ${change.current.revision}.`,
       { code: "role_presets_stale_revision", ...roleRegistryAnswer(change.current, { detail: true }), choices: roleLaunchChoices() },
     );
   }
+  const rows: RoleMappingAuditRow[] = changedMappingRows(change.before.roles, change.merged);
   return redactPayload({
     changed: rows.length > 0,
     revision: change.after.revision,
