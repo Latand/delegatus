@@ -152,3 +152,43 @@ test("binding posts only fixed arguments and caller capability; live Telegram re
     await live.relay_owner_history({ action: "groups" }); expect(seen).toHaveLength(2);
   } finally { if (original === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV]; else process.env[VIEWER_SPAWN_CAPABILITY_ENV] = original; }
 });
+
+test("D1a: chats and its handles pass the real MCP schema, binding and Viewer route", async () => {
+  const double = await historyDouble();
+  double.state.targetGroups = { second: [{ chat_id: -201, title: "Second clone group" }] };
+  const relay = { ...double.relay, id: "directory-route", targets: [...double.relay.targets,
+    { ...double.relay.targets[0]!, id: "second", name: "Second clone", answered_by: "service" as const }] };
+  const spies = [spyOn(ownerHistoryProduction, "switches").mockReturnValue({ owner_tools: true }),
+    spyOn(ownerHistoryProduction, "relays").mockReturnValue([relay]),
+    spyOn(ownerHistoryProduction, "timeZone").mockReturnValue("UTC"),
+    spyOn(ownerHistoryProduction, "now").mockImplementation(() => double.state.now),
+    spyOn(ownerHistoryProduction, "discoverChats").mockResolvedValue([{ chatId: "-201", title: "Second clone group" }])];
+  setCallerConversationResolverForTests(() => "conversation_worker");
+  const bodies: unknown[] = [];
+  const control = {
+    post: async (route: string, body: unknown) => {
+      bodies.push(body);
+      const response = await POST(new NextRequest(`http://127.0.0.1${route}`, { method: "POST",
+        headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) }, body: JSON.stringify(body) }));
+      expect(response.status).toBe(200);
+      return response.json();
+    },
+  };
+  try {
+    const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+    const directory = await service.callTool("relay_owner_history", { action: "chats", query: "clone", kind: "group" });
+    expect(directory).toMatchObject({ ok: true, available: true, nextCursor: null,
+      chats: [{ chat: "group:second:-201", kind: "group", title: "Second clone group", via: "Second clone", channels: ["clone_post"] }] });
+    expect(bodies).toEqual([{ op: "chats", query: "clone", kind: "group" }]);
+    const page = await service.callTool("relay_owner_history", { action: "messages", chat: "group:second:-201" });
+    expect(page).toMatchObject({ ok: true, available: true, chat: "group:second:-201", title: "Second clone group" });
+    expect(double.state.exchanges.at(-1)?.request.path).toBe("/v1/targets/second/owner/groups/-201/messages");
+    for (const args of [{ action: "messages", chat: "-101", query: "x" }, { action: "groups", kind: "group" }])
+      expect(await service.callTool("relay_owner_history", args)).toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(bodies).toHaveLength(2);
+  } finally {
+    setCallerConversationResolverForTests(null);
+    for (const spy of spies) spy.mockRestore();
+    await double.close();
+  }
+});

@@ -6448,7 +6448,9 @@ async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDepend
     && (args.action !== "messages" || !ownerHistoryFiltersSchema.safeParse(args).success)) {
     throw new McpToolRefusal("Use valid filters on action messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
   }
-  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", ...ownerHistoryFilterKeys]
+  if ((args.query !== undefined || args.kind !== undefined) && args.action !== "chats")
+    throw new McpToolRefusal("query and kind are only for action chats.", { code: "invalid_arguments", retryable: false });
+  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", "query", "kind", ...ownerHistoryFilterKeys]
     .filter(key => args[key] !== undefined).map(key => [key, args[key]])) };
   const deadline = Math.min(Date.now() + 30_000, context?.deadlineAt ?? Infinity);
   for (;;) {
