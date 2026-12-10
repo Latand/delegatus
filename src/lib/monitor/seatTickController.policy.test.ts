@@ -485,6 +485,39 @@ test.each(["rotated", "failed"] as const)("a definitively failed dead-seat reviv
   expect(rig.deps.readState!(PROJECT).lastWakeAt).toBe(OVERDUE.lastWakeAt);
 });
 
+test.each(["success", "exhaustion"] as const)("a pending host-loss rotation reconciles its %s receipt and releases ownership", async outcome => {
+  let failedFreshReceipt = false;
+  const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE,
+    seatActivity: { conversationId: CONVERSATION, lifecycle: "gone", reason: "host_gone_turn_settled", host: { state: "gone", kind: "structured", pid: null } },
+    deliverWith: async () => { failedFreshReceipt = true; return { ok: false, outcome: "failed", status: 503, error: "resume failed to publish", code: "structured_revival_impossible" }; },
+  });
+  rig.deps.mcpHealth = () => failedFreshReceipt ? { status: "untracked", detail: "successor launch is settling" }
+    : { status: "dead", detail: "old MCP has no heartbeat" };
+  let slots: { active: unknown; pending: unknown; history: unknown[] } = { active: rig.seat, pending: null, history: [] };
+  rig.deps.sources!.seatFor = () => slots as never;
+  let key = "";
+  rig.deps.seatRecovery = { rotate: async body => {
+    key = String(body.clientRequestId);
+    slots = { ...slots, pending: { intent: { clientRequestId: key } } };
+    return { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending" } };
+  } };
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.deps.readState!(PROJECT).hostRecovery).toMatchObject({ state: "pending", id: key });
+
+  if (outcome === "success") {
+    slots = { active: { conversationId: SUCCESSOR, seatEpoch: 8, intent: { clientRequestId: key } }, pending: null, history: [] };
+  } else {
+    slots = { ...slots, pending: null, history: [{ reason: "terminal_error", seat: { intent: {
+      clientRequestId: key, error: "The automatic replacement account no longer has verified, allowed quota capacity.",
+    } } }] };
+  }
+  await runSeatTickCheck(PROJECT, { ...rig.deps, sources: { ...rig.deps.sources! } });
+  expect(rig.deps.readState!(PROJECT).hostRecovery).toMatchObject({ state: outcome === "success" ? "rotated" : "failed", told: true });
+  const notice = rig.cards.filter(({ card }) => card.ref === "seat-host-recovery" && card.state === "open");
+  expect(notice).toHaveLength(1);
+  expect(notice[0]!.card.record).toContain(outcome === "success" ? "rotated" : "verified, allowed quota capacity");
+});
+
 test("a failed revival notice stays owed across controller restart until the board accepts it", async () => {
   const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE,
     seatActivity: { conversationId: CONVERSATION, host: { state: "gone", kind: "structured", pid: null }, reason: "host_gone_turn_settled" },
