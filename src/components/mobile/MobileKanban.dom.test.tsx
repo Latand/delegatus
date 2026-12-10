@@ -500,7 +500,7 @@ test("Done opens twenty cards at a time and counts them all", () => {
   expect(q(host, "[data-phone-kanban-more]")).toBeNull();
 });
 
-test("a card whose pipeline waits on the operator says the lane's state and draws the chain", () => {
+test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
   const files = [file(1)];
   const parked = {
     id: "parked", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "needs_decision", taskIds: ["t1"],
@@ -514,10 +514,11 @@ test("a card whose pipeline waits on the operator says the lane's state and draw
   } as unknown as Pipeline;
   const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads and hidden-tab traffic")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  expect(card.getAttribute("data-edge")).toBe("warning");
-  expect(q(card, "[data-phone-card-badge]")!.getAttribute("data-pstate")).toBe("needs_decision");
+  /* «Needs you» holds forms only (operator, 2026-12-04): no edge, no badge, no ⚠. */
+  expect(card.getAttribute("data-edge")).toBeNull();
+  expect(q(card, "[data-phone-card-badge]")).toBeNull();
   expect(q(card, '[data-density="card"]')!.getAttribute("data-pipeline")).toBe("parked");
-  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")!.textContent).toBe("1");
+  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")).toBeNull();
 });
 
 test("a tap on a stage pill of the card's lane opens that stage's agent, within 11 px of it; any other tap opens the task (2026-10-16)", () => {

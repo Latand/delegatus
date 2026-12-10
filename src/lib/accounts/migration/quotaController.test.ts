@@ -1,4 +1,4 @@
-import { afterAll, expect, spyOn, test } from "bun:test";
+import { afterAll, expect, jest, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +16,8 @@ process.env.LLV_STATE_DIR = path.join(QUOTA_SANDBOX, "state");
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { withAccountMutationLock, withAccountMutationLockAsync } = await import("@/lib/accounts/accountMutation");
 const { QuotaController, codexObservationFromProbe, durableQuotaObservation } = await import("./quotaController");
+const { recordLiveObservation } = await import("../liveLimits");
+const { selectHeadlessAccount } = await import("../headlessSelection");
 
 afterAll(() => {
   if (PREVIOUS_STATE === undefined) delete process.env.LLV_STATE_DIR;
@@ -41,6 +43,151 @@ test("controller keeps a successful provider authentication with unknown limits"
     expect(registry.snapshot().quotaObservations.claude.provider).toMatchObject({ authenticated: true, limits: null,
       provenance: { reason: "provider limits unknown" } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a timed-out account retains its probe slot while a spare keeps committing fresh observations", async () => {
+  jest.useFakeTimers();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-probe-owner-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const account: CodexAccount = { id: "slow-account", label: "Fixture", kind: "managed", home: path.join(root, "account"),
+    sessionsDir: path.join(root, "account", "sessions"), authPresent: true, loginPane: null, createdAt: 1 };
+  const spare = { ...account, id: "spare-account" };
+  const late = Promise.withResolvers<Awaited<ReturnType<QuotaProbePort["probe"]>>>();
+  const entered = Promise.withResolvers<void>();
+  let now = Date.parse("2026-07-12T10:00:00Z");
+  let slowCalls = 0;
+  const reading = (accountId: string, usedPercent: number) => ({ engine: "codex" as const, accountId,
+    authenticated: true, authCheckedAt: now,
+    limits: { session: { usedPercent, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
+    provenance: { source: "live" as const, reason: null, staleSince: null }, observedAt: now });
+  const controller = new QuotaController(registry, { list: () => [account, spare], active: () => account.id, credentialIdentity: () => "stable",
+    probe: async (_engine, candidate) => {
+      if (candidate.id === spare.id) return reading(spare.id, 25);
+      slowCalls++;
+      entered.resolve();
+      return late.promise;
+    },
+  }, "quota-owner-fixture", () => now, 5);
+  try {
+    const first = controller.tick("codex");
+    await entered.promise;
+    jest.advanceTimersByTime(5);
+    expect(await first).toBe("done");
+    const observation = (id: string) => registry.quotaObservations("codex").find(sample => sample.accountId === id);
+    expect(observation(spare.id)?.observedAt).toBe(new Date(now).toISOString());
+    now += 1_000;
+    expect(await controller.tick("codex")).toBe("done");
+    expect(observation(spare.id)?.observedAt).toBe(new Date(now).toISOString());
+    expect(slowCalls).toBe(1);
+    const revision = registry.storageDiagnostics().revision;
+    late.resolve(reading(account.id, 99));
+    await fs.promises.stat(root);
+    expect(observation(account.id)?.limits).toBeNull();
+    expect(registry.storageDiagnostics().revision).toBe(revision);
+  } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
+});
+
+test.each(["session", "weekly"] as const)("partial Claude observations cannot create verified headroom in %s", async omitted => {
+  const registry = new AgentRegistry(path.join(QUOTA_SANDBOX, `partial-${omitted}.json`));
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  const account: ClaudeAccount = { id: "fixture-primary", label: "Fixture", home: QUOTA_SANDBOX,
+    projectsDir: QUOTA_SANDBOX, authPresent: true, kind: "managed", createdAt: 1 };
+  const verified = { ...account, id: "fixture-spare" };
+  const window = (usedPercent: number) => ({ usedPercent, resetsAt: now / 1000 + 300 });
+  const reading = (id: string, viewedAt: number, session: number | null, weekly: number | null) => ({
+    engine: "claude" as const, accountId: id, authenticated: true, authCheckedAt: viewedAt, observedAt: viewedAt,
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: session === null ? null : window(session), weekly: weekly === null ? null : window(weekly), plan: null, capturedAt: viewedAt / 1000 },
+  });
+  const partial = reading(account.id, now, omitted === "session" ? null : 15, omitted === "weekly" ? null : 15);
+  const pick = () => selectHeadlessAccount([account, verified], registry.quotaObservations("claude"), null, [], now, undefined, undefined, "seat");
+  try {
+    recordLiveObservation(partial, "managed", { registry });
+    expect(pick()).toEqual({ kind: "unavailable" });
+    registry.recordQuotaObservation(durableQuotaObservation(reading(account.id, now - 1_000,
+      omitted === "session" ? 100 : 15, omitted === "weekly" ? 100 : 15), "fixture"));
+    recordLiveObservation(reading(verified.id, now, 40, 40), "managed", { registry });
+    await new QuotaController(registry, { list: () => [account], active: () => account.id,
+      probe: async () => partial }, "fixture", () => now).tick("claude");
+    const stored = registry.quotaObservations("claude").find(row => row.accountId === account.id);
+    expect(stored?.limits?.[omitted]).toMatchObject({ usedPercent: 100, observedAt: (now - 1000) / 1000 });
+    expect(pick()).toEqual({ kind: "available", accountId: verified.id });
+  } finally { registry.close(); }
+});
+
+test("the spare commits during the 20-second cycle while its peer and credential checks are still asynchronous", async () => {
+  jest.useFakeTimers();
+  const registry = new AgentRegistry(path.join(QUOTA_SANDBOX, "quota-cycle.json"));
+  const account: ClaudeAccount = { id: "fixture-slow", label: "Fixture", home: QUOTA_SANDBOX,
+    projectsDir: QUOTA_SANDBOX, authPresent: true, kind: "managed", createdAt: 1 };
+  const spare = { ...account, id: "fixture-spare" };
+  const slow = Promise.withResolvers<Awaited<ReturnType<QuotaProbePort["probe"]>>>();
+  const rechecking = Promise.withResolvers<void>();
+  const releaseCheck = Promise.withResolvers<void>();
+  const enteredWriter = Promise.withResolvers<void>();
+  const writer = registry.accountMutationWrite.bind(registry);
+  spyOn(registry, "accountMutationWrite").mockImplementation(async (label, operation, ...args) => {
+    const result = await writer(label, operation, ...args);
+    enteredWriter.resolve();
+    return result;
+  });
+  const now = Date.parse("2026-07-12T10:00:00Z");
+  let elapsed = 0;
+  let checks = 0;
+  const reading = (id: string) => ({ engine: "claude" as const, accountId: id, authenticated: true, authCheckedAt: now, observedAt: now,
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: { usedPercent: 40, resetsAt: null }, weekly: { usedPercent: 40, resetsAt: null }, plan: null, capturedAt: now / 1000 } });
+  const controller = new QuotaController(registry, {
+    list: () => [account, spare], active: () => account.id,
+    listAsync: async (_engine, only) => {
+      if (!only) elapsed = 5_000;
+      return [account, spare].filter(candidate => !only || only.has(candidate.id));
+    },
+    credentialIdentity: async (_engine, candidate) => {
+      if (candidate.id === spare.id && ++checks === 2) { rechecking.resolve(); await releaseCheck.promise; }
+      return "fixture-credential";
+    },
+    probe: async (_engine, candidate) => candidate.id === account.id ? slow.promise : reading(candidate.id),
+  }, "fixture", () => now);
+  try {
+    const tick = controller.tick("claude", () => 20_000 - elapsed);
+    await rechecking.promise;
+    elapsed += 500;
+    releaseCheck.resolve();
+    await enteredWriter.promise;
+    expect(registry.quotaObservations("claude").map(row => row.accountId)).toEqual([spare.id]);
+    elapsed = 20_000;
+    jest.advanceTimersByTime(15_000);
+    expect(await tick).toBe("done");
+    slow.resolve(reading(account.id));
+    await fs.promises.stat(QUOTA_SANDBOX);
+    expect(registry.quotaObservations("claude").map(row => row.accountId)).toEqual([spare.id]);
+  } finally { registry.close(); jest.useRealTimers(); }
+});
+
+test("expiry at the registry writer fences a reading that completed inside its provider timeout", async () => {
+  const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "quota-commit-cutoff-"));
+  const registry = new AgentRegistry(path.join(root, "registry.json"));
+  const account: CodexAccount = { id: "quota-account", label: "Fixture", kind: "managed", home: root,
+    sessionsDir: root, authPresent: true, loginPane: null, createdAt: 1 };
+  let remaining = 20_000;
+  const writer = registry.accountMutationWrite.bind(registry);
+  const commit = spyOn(registry, "accountMutationWrite").mockImplementation(async (label, operation, ...args) =>
+    writer(label, () => {
+      if (label === "quota.commit") remaining = 0;
+      return operation();
+    }, ...args));
+  const quota = new QuotaController(registry, { list: () => [account], active: () => account.id,
+    async probe(engine, candidate, now) {
+      return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, limits: null,
+        provenance: { source: "live", reason: null, staleSince: null }, observedAt: now };
+    },
+  });
+  try {
+    expect(await quota.tick("codex", () => remaining)).toBe("deferred");
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(registry.quotaObservations("codex")).toEqual([]);
+  } finally { commit.mockRestore(); registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("quota probes wait behind account deletion mutations", async () => {
@@ -872,16 +1019,13 @@ test("a failed probe keeps the last known limits instead of blanking them", asyn
       },
     }, "boot-carry-forward-test", () => current);
     await controller.tick("codex");
-    const firstObservedAt = registry.snapshot().quotaObservations.codex.default!.observedAt;
+    const first = registry.snapshot().quotaObservations.codex.default!;
     fail = true;
     current += 120_000;
     await controller.tick("codex");
     const carried = registry.snapshot().quotaObservations.codex.default!;
-    expect(carried.limits?.session?.usedPercent).toBe(30);
-    expect(carried.authenticated).toBeTrue();
-    expect(carried.provenance).toMatchObject({ source: "cache", reason: "quota-probe-failed" });
-    expect(carried.provenance.staleSince).toBe(firstObservedAt);
-    expect(carried.observedAt).toBe(firstObservedAt);
+    expect(first).toMatchObject({ authenticated: true, limits: { session: { usedPercent: 30 } }, provenance: { source: "live" } });
+    expect(carried).toEqual(first);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -995,7 +1139,8 @@ test("a failed home records a closed code while the controller sweeps later home
     }, "boot-sweep-test", () => Date.parse("2026-07-10T12:00:00.000Z"));
     await controller.tick("codex");
     expect(visited.sort()).toEqual(["default", "managed"]);
-    expect(registry.snapshot().quotaObservations.codex.default?.provenance.reason).toBe("quota-probe-failed");
+    expect(registry.snapshot().quotaObservations.codex.default).toMatchObject({ authenticated: null, authCheckedAt: null,
+      limits: null, provenance: { source: "unavailable", reason: "quota-probe-failed" } });
     expect(JSON.stringify(registry.snapshot())).not.toContain("secret");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -1080,7 +1225,7 @@ test("the controller records the probe's reset credits and carries them through 
     fail = true;
     await controller.tick("codex");
     const carried = registry.quotaObservations("codex")[0]!;
-    expect(carried.provenance.source).toBe("cache");
+    expect(carried.provenance.source).toBe("live");
     expect(carried.resetCredits).toMatchObject({ availableCount: 1 });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

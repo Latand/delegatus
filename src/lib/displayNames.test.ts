@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { overlayPromptDisplayTitles, projectDisplayName, projectMatchesQuery, rolePromptDisplayTitle } from "./displayNames";
+import { overlayPromptDisplayTitles, projectDisplayName, projectMatchesQuery, projectNamesakePlaces, rolePromptDisplayTitle } from "./displayNames";
 import type { FileEntry } from "./types";
 
 /* Presentation names (issue #345): every case here mirrors an identity the
@@ -55,6 +55,43 @@ describe("projectMatchesQuery", () => {
   test("an empty or whitespace query matches everything", () => {
     expect(projectMatchesQuery("anything", "")).toBe(true);
     expect(projectMatchesQuery("anything", "   ")).toBe(true);
+  });
+
+  test("matches the place drawn beside a shared name (#37)", () => {
+    expect(projectMatchesQuery("dir-1", "07-09", "new-chat", "2026-07-09")).toBe(true);
+    expect(projectMatchesQuery("dir-1", "07-09", "new-chat", "2026-07-10")).toBe(false);
+  });
+});
+
+describe("projectNamesakePlaces (#37)", () => {
+  const places = (rows: [project: string, displayName: string, root?: string][]) => Object.fromEntries(projectNamesakePlaces(
+    rows.map(([project, displayName]) => ({ project, displayName })),
+    new Map(rows.flatMap(([project, , root]) => (root ? [[project, root] as const] : []))),
+  ));
+
+  test("a name only one project has gets no place", () => {
+    expect(places([["a", "harbor", "/srv/work/harbor"], ["b", "Мої нотатки", "/srv/docs/Мої нотатки"]])).toEqual({});
+  });
+
+  test("same-named folders are told apart by the folder they stand in", () => {
+    expect(places([["a", "new-chat", "/srv/Codex/2026-07-09/new-chat"], ["b", "new-chat", "/srv/Codex/2026-07-10/new-chat/"]]))
+      .toEqual({ a: "2026-07-09", b: "2026-07-10" });
+  });
+
+  test("the place grows only as far up as a namesake shares it", () => {
+    expect(places([["a", "api", "/srv/one/apps/api"], ["b", "api", "/srv/two/apps/api"], ["c", "api", "/srv/tools/api"]]))
+      .toEqual({ a: "one/apps", b: "two/apps", c: "tools" });
+    /* One path ends where the other goes on. */
+    expect(places([["a", "api", "/apps/api"], ["b", "api", "/srv/apps/api"]])).toEqual({ a: "apps", b: "srv/apps" });
+  });
+
+  test("a project named otherwise than its folder is placed by the folder itself", () => {
+    expect(places([["a", "Harbor", "/srv/work/harbor"], ["b", "harbor", "/srv/work/harbor-fork"]])).toEqual({ a: "work", b: "harbor-fork" });
+  });
+
+  test("a namesake whose folder is unknown gets none and takes none away", () => {
+    expect(places([["a", "new-chat"], ["b", "new-chat", "C:\\work\\new-chat"]])).toEqual({ b: "work" });
+    expect(places([["a", "new-chat"], ["b", "new-chat"]])).toEqual({});
   });
 });
 

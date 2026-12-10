@@ -6,11 +6,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Z } from "@/components/layers";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type MessageKey } from "@/lib/i18n";
+import { navigateToFragment } from "@/lib/navigation/fragmentNavigation";
 import type { Snapshot } from "@/lib/selfUpdate/types";
 
 import { OPEN_SELF_UPDATE_EVENT } from "./openSelfUpdate";
 import { SelfUpdateConfirm } from "./SelfUpdateConfirm";
-import { actionError, targetText, type ActionResponse } from "./selfUpdateCopy";
+import { actionError, offeredRevision, targetText, type ActionResponse } from "./selfUpdateCopy";
 import { SelfUpdateView, type ActionOutcome, type ViewActions, type ViewState } from "./SelfUpdateView";
 import { selfUpdateTicket, useSelfUpdateFeed } from "./useSelfUpdateFeed";
 
@@ -28,6 +29,25 @@ function newKey(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const UPDATE_INTENT_KEY = "delegatus.self-update.intent.v1";
+
+function savedUpdateKey(): string {
+  try {
+    const saved = localStorage.getItem(UPDATE_INTENT_KEY);
+    if (saved && /^[A-Za-z0-9-]{1,64}$/.test(saved)) return saved;
+    const key = newKey();
+    localStorage.setItem(UPDATE_INTENT_KEY, key);
+    return key;
+  } catch {
+    return newKey();
+  }
+}
+
+function clearUpdateKey(key: string): void {
+  try { if (localStorage.getItem(UPDATE_INTENT_KEY) === key) localStorage.removeItem(UPDATE_INTENT_KEY); }
+  catch { /* Storage may be unavailable in a restricted browser context. */ }
 }
 
 function useClock(serverTime?: string): number {
@@ -64,14 +84,19 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
   const [openLogs, setOpenLogs] = useState<Set<string>>(() => new Set());
   const [pending, setPending] = useState<Set<string>>(() => new Set());
   /* What each action ended in, kept with the action that produced it: the
-     Update card's own (Update and Retry, key "update") and the install
-     action's apart from every other action's. An answer is written when it
+     Update card's own (Update and Retry, key "update", and the update agent,
+     key "agent") and the install action's apart from every other action's. An answer is written when it
      arrives, possibly after the person started another action, so it cannot go
      by whichever action began last. */
   const [outcomes, setOutcomes] = useState<Partial<Record<"update" | "install-action" | "header", ActionOutcome>>>({});
   const [webRestart, setWebRestart] = useState<{ pid: number | null } | null>(null);
   const [firstWebPid, setFirstWebPid] = useState<number | null | undefined>(undefined);
   const panelRef = useRef<HTMLDivElement>(null);
+  const openRef = useRef(true);
+  useEffect(() => {
+    openRef.current = true;
+    return () => { openRef.current = false; };
+  }, []);
   const [autoDrawn, setAutoDrawn] = useState<boolean | null>(null);
   const autoOut = useRef(false);
   const now = useClock(s?.meta.serverTime);
@@ -86,8 +111,9 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
   const replaced = Boolean(web && web.pid !== null && web.state === "healthy" && firstWebPid !== undefined && web.pid !== firstWebPid);
 
 
-  const act = useCallback(async (key: string, path: string, body?: unknown) => {
-    const place = key === "update" || key === "install-action" ? key : "header";
+  /* Resolves to the server's answer when it admitted the action, else null. */
+  const act = useCallback(async (key: string, path: string, body?: unknown): Promise<ActionResponse | null> => {
+    const place = key === "update" || key === "agent" ? "update" : key === "install-action" ? key : "header";
     const record = (outcome: ActionOutcome) => setOutcomes((value) => ({ ...value, [place]: outcome }));
     setPending((value) => new Set(value).add(key));
     setOutcomes({});
@@ -102,14 +128,21 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       const payload = await response.json().catch(() => null) as ActionResponse | null;
-      if (!response.ok) record({ error: actionError(response.status, payload) });
+      if (path === "/api/self-update/update" && body && typeof body === "object" && "key" in body
+        && typeof body.key === "string" && (response.ok || payload?.code === "no-verified-update" || payload?.code === "busy-update")) {
+        clearUpdateKey(body.key);
+      }
+      const latest = payload?.snapshot ?? payload;
+      const measuringOnly = key === "update" && payload?.code === "no-verified-update"
+        && latest?.managedUpdate?.state === "measuring";
+      if (!response.ok && !measuringOnly) record({ error: actionError(response.status, payload) });
       else if (payload?.optionalCheckFailures?.length) record({ error: null, optionalCheckFailures: payload.optionalCheckFailures });
       const next = response.ok ? payload as Snapshot | null : payload?.snapshot;
       if (next && next.meta) feed.accept(next, ticket);
-      return response.ok;
+      return response.ok ? payload ?? {} : null;
     } catch {
       record({ error: { code: "offline" } });
-      return false;
+      return null;
     } finally {
       setPending((value) => {
         const copy = new Set(value);
@@ -127,7 +160,8 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
     const action = actionWords();
     if (action) return t("selfUpdate.confirmApply.actionTitle", { action });
     if (confirming === "retry") return t("selfUpdate.confirmApply.retryTitle");
-    if (s.available && s.check.state === "update-available") return t("selfUpdate.confirmApply.title", { target: targetText(s.available.short, s.available.version || null) });
+    const offered = offeredRevision(s);
+    if (offered) return t("selfUpdate.confirmApply.title", { target: targetText(offered.short, offered.version || null) });
     return t("selfUpdate.confirmApply.nowTitle");
   };
 
@@ -151,7 +185,10 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
       if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
     });
     if (action === "install-action") void act("install-action", "/api/self-update/action");
-    else if (action === "update") void act("update", "/api/self-update/update", { key: newKey() });
+    else if (action === "update") {
+      const key = savedUpdateKey();
+      void act("update", "/api/self-update/update", { key });
+    }
     else if (action === "retry") void act("update", "/api/self-update/update", { key: newKey(), retry: true });
   };
 
@@ -185,6 +222,19 @@ export function SelfUpdateDialog({ onClose }: { onClose: () => void }) {
     check: () => { void act("check", "/api/self-update/check"); },
     update: () => setConfirming("update"),
     retry: () => setConfirming("retry"),
+    /* No confirmation here: the agent asks before every step that changes the
+       running Delegatus. The server starts one agent per failed update and
+       answers with it, so a second press opens the live one. A dialog closed
+       while the answer was out leaves the person where they went. */
+    updateAgent: () => {
+      const updateId = s?.updateAgent?.updateId;
+      if (!updateId) return;
+      void act("agent", "/api/self-update/agent", { updateId }).then((answer) => {
+        if (!answer?.conversationId || !openRef.current) return;
+        onClose();
+        navigateToFragment("#c=" + encodeURIComponent(answer.conversationId));
+      });
+    },
     restartWeb: () => {
       const pid = s?.processes.web.pid ?? null;
       void act("restart-web", "/api/self-update/restart", { role: "web" }).then((ok) => { if (ok) setWebRestart({ pid }); });

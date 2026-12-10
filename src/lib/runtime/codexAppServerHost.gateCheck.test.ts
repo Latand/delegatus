@@ -15,8 +15,12 @@ import { validCodexRequestReceipt } from "./codexRequestReceipt";
 import { RuntimeJournal } from "../../runtime-host/journal";
 import { projectEngineHostEvent } from "./engineHostEvents";
 
-for (const completion of ["after-reconnect", "during-handover", "dispatch-before-handover", "refused-dispatch-before-handover", "deadline", "changed-ticket", "native-resolved", "native-confirmed", "turn-ended"] as const)
-test.skipIf(process.platform !== "linux")(`a pending callback survives a real Viewer restart: ${completion}`, async () => {
+const legacyCases = ["after-reconnect", "during-handover", "dispatch-before-handover", "refused-dispatch-before-handover", "deadline", "changed-ticket", "native-resolved", "native-confirmed", "turn-ended"] as const;
+for (const { completion, structured } of [
+  ...legacyCases.map(completion => ({ completion, structured: false })),
+  ...(["dispatch-before-handover", "refused-dispatch-before-handover"] as const).map(completion => ({ completion, structured: true })),
+])
+test.skipIf(process.platform !== "linux")(`a pending callback survives a real Viewer restart: ${completion} (structured=${structured})`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gw-"));
   fs.chmodSync(directory, 0o700);
   const stageRoot = path.join(directory, "stage"), viewerRoot = path.join(directory, "viewer");
@@ -32,7 +36,7 @@ test.skipIf(process.platform !== "linux")(`a pending callback survives a real Vi
   const refused = completion === "refused-dispatch-before-handover";
   const config = { socket: path.join(directory, "rpc.sock"), directory, log: refused ? path.join(directory, "foreign.log") : log,
     result: path.join(directory, "result.json"), events: path.join(directory, "events"),
-    stop: path.join(directory, "stop"), count: path.join(directory, "count"), noReplay: true, duplicate: true,
+    stop: path.join(directory, "stop"), count: path.join(directory, "count"), noReplay: true, duplicate: true, structured,
     ...(completion === "native-confirmed" ? { confirmResolution: true } : {}) };
   fs.writeFileSync(descriptor, JSON.stringify(config));
   const children: ReturnType<typeof spawn>[] = [];
@@ -70,6 +74,9 @@ test.skipIf(process.platform !== "linux")(`a pending callback survives a real Vi
     if (completion === "dispatch-before-handover") fs.writeFileSync(path.join(ticket, "exit"), "37\n");
     else fs.writeFileSync(config.stop, "detach");
     expect(await first.closed, first.errors()).toBe(0);
+    const dispatched = stored().find(event => event.kind === "attention" && event.codexReceipt?.dispatch);
+    const retainedResult = dispatched?.kind === "attention" ? dispatched.codexReceipt?.gateWait?.result : undefined;
+    if (structured) expect(retainedResult).toBeDefined();
     expect(engine.child.exitCode).toBeNull();
     if (completion === "during-handover" || completion === "native-confirmed") fs.writeFileSync(path.join(ticket, "exit"), "37\n");
     if (completion === "changed-ticket") fs.writeFileSync(path.join(ticket, "completion.json"), JSON.stringify({ recorder, directoryIdentity: physical(ticket), deadlineUptimeMs: deadlineUptimeMs + 1000 }));
@@ -122,6 +129,7 @@ test.skipIf(process.platform !== "linux")(`a pending callback survives a real Vi
       return;
     }
     const result = JSON.parse(await next.line);
+    if (structured) expect(result).toEqual(retainedResult);
     expect(await next.closed, next.errors()).toBe(0);
     expect(fs.readFileSync(config.count, "utf8")).toBe("1");
     const runId = pending.codexReceipt!.gateWait!.runId!;
@@ -131,7 +139,7 @@ test.skipIf(process.platform !== "linux")(`a pending callback survives a real Vi
     expect(settled[0]).toMatchObject({ resolution: "answered", codexReceipt: { serverResolution: { outcome: "answered" } } });
     if (refused) {
       expect(result.success).toBe(false);
-      expect(result.contentItems[0].text).toContain("outside this stage's temporary root");
+      expect(structured ? result.errorMessage : result.contentItems[0].text).toContain("outside this stage's temporary root");
       expect(settled[0].kind === "attention-resolved" && settled[0].codexReceipt?.gateWait?.result).toEqual(result);
     } else if (completion === "changed-ticket") {
       expect(result.success).toBe(false);
@@ -139,7 +147,7 @@ test.skipIf(process.platform !== "linux")(`a pending callback survives a real Vi
       expect(result.contentItems[0].text).toContain("run identity changed");
     } else {
       expect(result.success).toBe(true);
-      expect(JSON.parse(result.contentItems[0].text)).toMatchObject(completion === "deadline"
+      expect(structured ? result.structuredContent : JSON.parse(result.contentItems[0].text)).toMatchObject(completion === "deadline"
         ? { runId, outcome: "unknown", terminal: false, reason: expect.stringContaining("expired") }
         : { runId, terminal: true, code: 37 });
     }

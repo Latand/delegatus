@@ -21,6 +21,7 @@ function autonomyView(record: SeatTickSettingsAnswer | null): AutonomyView {
   return { state: !autonomyActive(episode, Date.now()) ? "off" : episode?.until ? "timed" : "unlimited", until: episode?.until ?? null, startedAt: episode?.startedAt ?? null, episode };
 }
 import { maintenanceReading, seatTickAge, seatTickLocalTime, seatTickReading, type MaintenanceReading, type SeatTickReading, type StatusSegment } from "./seatTickView";
+import { AntigravityConfirm } from "../onboarding/AntigravityConfirm";
 import { offeredModels, runtimeForEngine, runtimeForModel, useMaintainerRole, type MaintainerRoleRead, type MaintainerRuntime } from "./useMaintainerRole";
 import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings";
 
@@ -273,6 +274,12 @@ export interface SeatTickDraftState {
   maintainer: MaintainerRoleRead;
   /** A refusal of the maintainer's runtime write, shown beside the picker. */
   runtimeError: string | null;
+  /** The drafted runtime moves the maintainer onto Antigravity (Gemini): nothing
+      is written until the operator confirms the move by name (`confirmAntigravity`)
+      or keeps the stored one. */
+  antigravityPending: boolean;
+  confirmAntigravity: () => void;
+  keepStoredRuntime: () => void;
   /** The tick and maintenance changes: one request. */
   change: SeatTickChange;
   /** Anything in the panel differs from what is stored. */
@@ -338,6 +345,8 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
   const [runtimeDraft, setRuntimeDraft] = useState<MaintainerRuntime | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [roleSaving, setRoleSaving] = useState(false);
+  const [antigravityPending, setAntigravityPending] = useState(false);
+  const { t } = useLocale();
   const stored: MaintainerRuntime | null = maintainer.config
     ? { engine: maintainer.config.engine, model: maintainer.config.model, effort: maintainer.config.effort }
     : null;
@@ -360,17 +369,40 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
        note that moved on the server refuses the whole save. */
     if (requestDirty && await read.save(change) && change.removeSeatNotes) setDraft(previous => ({ ...previous, removedNotes: [] }));
     if (roleDirty && runtimeDraft) {
-      /* The picker shows the new runtime as stored at once; a refusal puts the
-         operator's choice back as a draft beside the reason. A mapping that
-         moved under the panel shows the current value instead. */
-      const drafted = runtimeDraft;
-      setRuntimeDraft(null);
-      setRoleSaving(true);
-      const result = await maintainer.save(drafted);
-      setRoleSaving(false);
-      if (!result.ok) setRuntimeError(result.error);
-      if (!result.ok && !result.stale) setRuntimeDraft(drafted);
+      /* A role never lands on Antigravity (Gemini) without the operator's yes to
+         that move: the draft waits beside the picker, and nothing is sent. */
+      if (runtimeDraft.engine === "antigravity" && stored?.engine !== "antigravity") { setAntigravityPending(true); return; }
+      await writeRole(runtimeDraft, false);
     }
+  };
+
+  /* The picker shows the new runtime as stored at once; a refusal puts the
+     operator's choice back as a draft beside the reason. A mapping that moved
+     under the panel shows the current value instead. */
+  const writeRole = async (drafted: MaintainerRuntime, confirmed: boolean) => {
+    setRuntimeDraft(null);
+    setRoleSaving(true);
+    const result = await maintainer.save(drafted, { confirmAntigravity: confirmed });
+    setRoleSaving(false);
+    if (result.ok) return;
+    if (result.code === "antigravity_unconfirmed") {
+      /* The server saw a move the panel did not: ask, in the operator's words, rather than show its English. */
+      setRuntimeDraft(drafted);
+      setAntigravityPending(true);
+      return;
+    }
+    setRuntimeError(result.code === "role_presets_audit_unavailable" ? t("onboarding.agents.auditRefused") : result.error);
+    if (!result.stale) setRuntimeDraft(drafted);
+  };
+
+  const confirmAntigravity = () => {
+    if (!runtimeDraft || roleSaving) return;
+    setAntigravityPending(false);
+    void writeRole(runtimeDraft, true);
+  };
+  const keepStoredRuntime = () => {
+    setAntigravityPending(false);
+    setRuntimeDraft(null);
   };
 
   return {
@@ -388,10 +420,14 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
     runtime,
     setRuntime: (next) => {
       setRuntimeError(null);
+      setAntigravityPending(false);
       setRuntimeDraft(next);
     },
     maintainer,
     runtimeError,
+    antigravityPending,
+    confirmAntigravity,
+    keepStoredRuntime,
     change,
     dirty: requestDirty || roleDirty || autonomyDirty,
     saving: read.saving || roleSaving,
@@ -1130,6 +1166,9 @@ function SeatTickMaintenance({ maintenance, view, state, control, row, phone, on
         <AgentPicker runtime={runtime} maintainer={maintainer} state={state} phone={phone} />
       ) : maintainer.failed ? (
         <p role="status" data-seat-tick-agent-unreadable className="text-caption leading-4 text-warning">{t("seatTick.maintenance.agentUnreadable")}</p>
+      ) : null}
+      {state.antigravityPending ? (
+        <AntigravityConfirm labels={[t("onboarding.agents.role.maintainer")]} onConfirm={state.confirmAntigravity} onCancel={state.keepStoredRuntime} />
       ) : null}
       {state.runtimeError ? (
         <p role="alert" data-seat-tick-agent-error className="rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 text-danger">

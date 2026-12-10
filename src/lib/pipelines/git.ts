@@ -52,6 +52,8 @@ import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_EN
 
 export type PreservedProvisionRef = { ref: string; sha: string; unpublishedCommits: number };
 export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } | { ok: false; error: string }) & {
+  /** A bounded privacy metadata rewrite was proven from the published ancestor. */
+  metadataRewrite?: true;
   preservedLocalRef?: PreservedProvisionRef;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
@@ -1245,20 +1247,21 @@ export async function pipelineWorktreeChanges(
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
-async function compareStageTrees(pipeline: Pipeline, head: string, accepted: string, exec: ExecPort,
+async function compareStageTrees(pipeline: Pick<Pipeline, "worktreeDir">, head: string, accepted: string, exec: ExecPort,
   options: { parents?: string[]; resolvedTree?: string; resolvedCommit?: string; candidate?: string } = {}): Promise<ExecResult & { resolutionPaths?: string[]; resolutionPreserved?: boolean }> {
   const objects = (await exec("git", ["rev-parse", "--git-path", "objects"], pipeline.worktreeDir));
   if (objects.code !== 0) return objects;
   let proof: string | undefined;
   try {
-    proof = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
-    fs.mkdirSync(path.join(proof, "objects", "info"), { recursive: true });
-    fs.mkdirSync(path.join(proof, "refs"));
-    fs.mkdirSync(path.join(proof, "info"));
-    fs.writeFileSync(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
-    fs.writeFileSync(path.join(proof, "config"), "[core]\n\tbare = true\n");
-    fs.writeFileSync(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
-    fs.writeFileSync(path.join(proof, "info", "attributes"), "* merge=text\n");
+    proof = await fs.promises.mkdtemp(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
+    await fs.promises.mkdir(path.join(proof, "objects", "info"), { recursive: true });
+    await fs.promises.mkdir(path.join(proof, "refs"));
+    await fs.promises.mkdir(path.join(proof, "info"));
+    await fs.promises.writeFile(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
+    const format = head.length === 64 ? "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" : "";
+    await fs.promises.writeFile(path.join(proof, "config"), `[core]\n\tbare = true\n${format}`);
+    await fs.promises.writeFile(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
+    await fs.promises.writeFile(path.join(proof, "info", "attributes"), "* merge=text\n");
     const env = {
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_PARAMETERS: undefined,
@@ -1335,8 +1338,20 @@ async function compareStageTrees(pipeline: Pipeline, head: string, accepted: str
   } catch (error) {
     return { code: 128, stdout: "", stderr: `isolating the accepted content comparison: ${String(error)}` };
   } finally {
-    if (proof) fs.rmSync(proof, { recursive: true, force: true });
+    if (proof) await fs.promises.rm(proof, { recursive: true, force: true });
   }
+}
+
+/** The lane's final content is present when merging it into the base tip
+ * succeeds and leaves the base tip's tree unchanged. */
+export async function pipelineTreeContainsWork(repoDir: string, tip: string, laneHead: string, exec: ExecPort): Promise<boolean> {
+  const literalExec = withLiteralGitObjects(exec);
+  const result = await compareStageTrees({ worktreeDir: repoDir }, tip, laneHead, literalExec);
+  if (result.code === 1) return false;
+  if (result.code !== 0) throw new Error("local Git tree comparison unavailable");
+  const tree = await literalExec("git", ["rev-parse", `${tip}^{tree}`], repoDir);
+  if (tree.code !== 0) throw new Error("local Git base tree unavailable");
+  return result.stdout.split("\0")[0].trim() === tree.stdout.trim();
 }
 
 /** Transfer a pass only across clean main integrations. Ancestry alone also
@@ -1750,9 +1765,32 @@ export async function resetPipelineStage(pipeline: Pipeline, exec: ExecPort): Pr
 /** Returns the clean checked-out SHA only when this worktree still owns its
     persisted branch. Review evidence must name this exact revision. */
 export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
+  const checkout = await cleanPipelineCheckout(pipeline, exec);
+  return checkout.ok ? { ok: true, sha: checkout.sha } : checkout;
+}
+
+async function cleanPipelineCheckout(pipeline: Pipeline, exec: ExecPort, exact = false): Promise<
+  { ok: true; sha: string; branch: string } | { ok: false; error: string }
+> {
   const literalExec = withLiteralGitObjects(exec);
   if (!validPipelineBranch(pipeline.branch)) return { ok: false, error: "the pipeline branch is invalid" };
-  const status = (await literalExec("git", ["status", "--porcelain", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
+  if (exact) {
+    const identity = ["rev-parse", "--path-format=absolute"];
+    const checkout = await literalExec("git", [...identity, "--show-toplevel", "--git-common-dir"], pipeline.worktreeDir);
+    const source = await literalExec("git", [...identity, "--git-common-dir"], pipeline.repoDir);
+    if (checkout.code !== 0) return failure("identifying the lane checkout", checkout);
+    if (source.code !== 0) return failure("identifying the lane repository", source);
+    const [root, commonDir] = checkout.stdout.trimEnd().split("\n");
+    const mismatch = { ok: false as const, error: "the checkout does not belong to this lane repository; restore the lane worktree before retrying" };
+    if (!root || !commonDir) return mismatch;
+    try {
+      const [actualRoot, expectedRoot, actualRepo, expectedRepo] = await Promise.all(
+        [root, pipeline.worktreeDir, commonDir, source.stdout.trimEnd()].map(name => fs.promises.realpath(name)));
+      if (actualRoot !== expectedRoot || actualRepo !== expectedRepo) return mismatch;
+    } catch { return mismatch; }
+  }
+  const status = (await literalExec("git", ["status", "--porcelain",
+    ...(exact ? ["--untracked-files=normal", "--ignore-submodules=none"] : []), "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
   if (status.code !== 0) return failure("checking the pipeline worktree", status);
   if (status.stdout.trim()) return { ok: false, error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying review" };
   const branch = (await literalExec("git", ["branch", "--show-current"], pipeline.worktreeDir));
@@ -1767,6 +1805,53 @@ export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPo
   if (head.code !== 0) return failure("resolving the pipeline branch HEAD", head);
   const sha = head.stdout.trim();
   if (!/^[0-9a-f]{40}$/i.test(sha)) return { ok: false, error: "resolving the pipeline branch HEAD: expected an exact commit SHA" };
+  return { ok: true, sha, branch: checkedOut };
+}
+
+/** Resolve the requested object locally or fetch the lane's configured delivery
+    ref. The request pins the commit across fetch, checkout, and controller replay. */
+export async function alignPipelineSkipHead(pipeline: Pipeline, sha: string, exec: ExecPort): Promise<PipelineGitResult> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, error: "skip-stage requires the full accepted commit SHA" };
+  const { worktreeDir: cwd, delivery, lastPassedCommit } = pipeline;
+  const git = withLiteralGitObjects(exec);
+  const local = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!local.ok) return local;
+  const resolvesToCommit = async () => {
+    const object = await git("git", ["rev-parse", "--verify", `${sha}^{commit}`], cwd);
+    return object.code === 0 && object.stdout.trim() === sha;
+  };
+  if (!await resolvesToCommit()) {
+    if (delivery?.disposition === "owner" && delivery.active && delivery.publish === "enabled"
+      && delivery.ownerId === pipeline.id && delivery.target.remote) {
+      const fetched = await git("git", ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+        delivery.target.remote, delivery.target.branch], cwd);
+      if (fetched.code !== 0) return failure("fetching the accepted commit from the lane delivery branch", fetched);
+    }
+    if (!await resolvesToCommit()) return { ok: false, error: `accepted commit ${sha} is unavailable; check the SHA or make the commit available on the lane delivery branch` };
+  }
+  for (const [before, description] of [[lastPassedCommit, "the last accepted stage commit"], [local.sha, "the checked-out HEAD"]]) {
+    if (before === sha) continue;
+    const ancestor = await git("git", ["merge-base", "--is-ancestor", before, sha], cwd);
+    if (ancestor.code === 1) return { ok: false, error: `accepted commit ${sha} does not descend from ${description} ${before}; reconcile the branch and retry with the intended commit` };
+    if (ancestor.code !== 0) return failure(`checking ancestry from ${description}`, ancestor);
+  }
+  if (local.sha === sha) return verifyPipelineSkipHead(pipeline, sha, exec, local.branch);
+  const beforeWrite = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!beforeWrite.ok) return beforeWrite;
+  if (beforeWrite.sha !== local.sha || beforeWrite.branch !== local.branch) {
+    return { ok: false, error: "the skip checkout moved during verification; read the current branch and HEAD before retrying" };
+  }
+  const merged = await git("git", ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", sha], cwd);
+  if (merged.code !== 0) return failure("fast-forwarding the skip checkout to the accepted commit", merged);
+  return verifyPipelineSkipHead(pipeline, sha, exec, local.branch);
+}
+
+export async function verifyPipelineSkipHead(pipeline: Pipeline, sha: string, exec: ExecPort, branch?: string): Promise<PipelineGitResult> {
+  const current = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!current.ok) return current;
+  if (current.sha !== sha || (branch !== undefined && current.branch !== branch)) {
+    return { ok: false, error: `the skip checkout moved; verify the lane branch and restore its clean checkout at ${sha} before retrying` };
+  }
   return { ok: true, sha };
 }
 

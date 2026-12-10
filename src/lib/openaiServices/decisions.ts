@@ -1,5 +1,4 @@
-import { ASK_QUESTIONS, classifierText, classifyWithJev, JevError, JEV_TIMEOUT_MS, type JevVerdict } from "@/lib/asks/jev";
-import type { ClassifierProvider } from "./policy";
+import { JevError } from "@/lib/asks/jev";
 
 export const DECISIONS_MODEL = "gpt-6-luna";
 export const DECISIONS_ENDPOINT = "https://api.openai.com/v1/decisions";
@@ -14,14 +13,9 @@ export function decisionsRequest(body: GroundedRequest) {
       instructions: typeof question.instructions === "string" && question.criteria === undefined ? question.instructions
         : JSON.stringify({ instructions: question.instructions, ...(question.criteria === undefined ? {} : { criteria: question.criteria }) }) })) };
 }
-export function askDecisionsRequest(text: string) {
-  return { model: DECISIONS_MODEL, input: classifierText(text),
-    questions: Object.entries(ASK_QUESTIONS).map(([name, value]) => ({ type: "predicate", name, instructions: value.instructions })) };
-}
 export function decisionsCostCeilingUsd(request: unknown, allowance = 4096): number {
   return (allowance + Buffer.byteLength(JSON.stringify(request))) * DECISIONS_MAX_INPUT_PRICE_USD;
 }
-export const askDecisionsCeilingUsd = (text: string) => decisionsCostCeilingUsd(askDecisionsRequest(text), 1024);
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 export function decisionsUsage(value: unknown): { cost: number; inputTokens: number } | null {
@@ -53,12 +47,4 @@ export async function decideWithOpenAi(body: { questions: { name: string }[] }, 
   }
   if (expected.size) throw fail();
   return { scores, ...usage };
-}
-export async function classifyWithDecisions(text: string, options: { apiKey: string; fetch?: typeof fetch; timeoutMs?: number }): Promise<JevVerdict> {
-  const result = await decideWithOpenAi(askDecisionsRequest(text), { ...options, signal: AbortSignal.timeout(options.timeoutMs ?? JEV_TIMEOUT_MS) });
-  const { asks, waiting, decision } = result.scores;
-  return { score: Math.max(asks, waiting, decision), answers: { asks, waiting, decision }, inputTokens: result.inputTokens, costUsd: result.cost };
-}
-export function classify(text: string, resolved: { provider: ClassifierProvider; apiKey: string }): Promise<JevVerdict> {
-  return resolved.provider === "openai" ? classifyWithDecisions(text, resolved) : classifyWithJev(text, resolved);
 }

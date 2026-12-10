@@ -11,9 +11,7 @@ import {
   type LegacyImportOutcome,
 } from "@/lib/state/legacyImport";
 import { stateLockAttempt } from "@/lib/state/lockWait";
-import { readStateCollectionRevision, readStateImport, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
-
-import type { ReportLogAsk } from "./types";
+import { readStateImport, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 
 /*
  * What the "Asks you" classifier has decided (docs/research/attention-classifier.md
@@ -479,86 +477,6 @@ export function resetOperatorAsksStoreForTests(): void {
   for (const { collection } of runtime.collections.values()) collection.close();
   runtime.collections.clear();
   runtime.documents.clear();
-}
-
-/** Each conversation's newest ask, by durable id and by transcript path.
-    Built once per document: the board asks for it on every poll. */
-export function openAskIndex(file: OperatorAsksFileV1): Map<string, OperatorAskRecord> {
-  const held = runtime.indexes.get(file);
-  if (held) return held;
-  const index = new Map<string, OperatorAskRecord>();
-  runtime.indexes.set(file, index);
-  for (const ask of file.asks) {
-    const held = index.get(ask.subject);
-    if (held && held.messageAt > ask.messageAt) continue;
-    index.set(ask.subject, ask);
-    if (ask.conversationId) index.set(ask.conversationId, ask);
-    index.set(ask.path, ask);
-  }
-  return index;
-}
-
-export function reportLogAsk(ask: OperatorAskRecord): ReportLogAsk {
-  return {
-    id: ask.id,
-    at: new Date(ask.messageAt).toISOString(),
-    conversationId: ask.conversationId,
-    path: ask.path,
-    role: ask.role,
-    title: ask.title,
-    gist: ask.gist,
-  };
-}
-
-/** Moves whenever the store does, for the report log's `unchanged` answer:
-    the collection revision, or the legacy file's stat before the import. */
-export function operatorAsksSignature(file = operatorAsksFile()): string {
-  const database = legacyDatabasePath(file);
-  const revision = readStateCollectionRevision(database, OPERATOR_ASKS_COLLECTION);
-  if (revision !== null) return `asks:sqlite:${databaseIdentity(database)}:${revision}`;
-  try {
-    const stat = fs.statSync(file);
-    return `asks:${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    return "asks:missing";
-  }
-}
-
-/** Where the page after `ask` starts: its time, then its id for a tie. */
-export function askCursor(ask: Pick<OperatorAskRecord, "messageAt" | "id">): string {
-  return `${ask.messageAt}:${ask.id}`;
-}
-
-function parseAskCursor(cursor: string | null): { at: number; id: string } | null {
-  if (!cursor) return null;
-  const split = cursor.indexOf(":");
-  const at = Number(cursor.slice(0, split));
-  return split > 0 && Number.isFinite(at) ? { at, id: cursor.slice(split + 1) } : null;
-}
-
-/**
- * A project's ask lines, newest first, a page at a time: the lines past
- * `before` (a cursor from the page before, null for the newest), and the
- * cursor of the next page, null once none is older. Ask lines page on their
- * own cursor, apart from the reports, so every one is reachable however many
- * fall between two reports and on a project with no reports at all.
- */
-export function projectReportLogAsks(
-  inProject: (project: string) => boolean,
-  before: string | null,
-  limit: number,
-  file: OperatorAsksFileV1 = readOperatorAsks(),
-): { asks: ReportLogAsk[]; nextBefore: string | null } {
-  const cursor = parseAskCursor(before);
-  const older = file.asks
-    .filter((ask) => inProject(ask.project)
-      && (!cursor || ask.messageAt < cursor.at || (ask.messageAt === cursor.at && ask.id.localeCompare(cursor.id) > 0)))
-    .sort((left, right) => right.messageAt - left.messageAt || left.id.localeCompare(right.id));
-  const page = older.slice(0, Math.max(1, limit));
-  return {
-    asks: page.map(reportLogAsk),
-    nextBefore: older.length > page.length ? askCursor(page.at(-1)!) : null,
-  };
 }
 
 /** Test seam: the write collection, for fixtures that clear or damage the

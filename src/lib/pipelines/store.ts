@@ -8,7 +8,7 @@ import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { assertPipelineNotRetiring, admitAttemptRetirement } from "./retirementClaim";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { agentRegistry } from "@/lib/agent/registry";
-import { defaultStageFailEdge } from "./failEdgeBudget";
+import { defaultStageFailEdge, failEdgeExhaustion, passedBudgetFix } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { deepFreeze } from "@/lib/deepFreeze";
@@ -29,7 +29,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -996,10 +996,7 @@ export function pipelineLockWaitMs(): number {
  * earlier persist may have committed. Lease release never throws; failed
  * releases are retried in the background. */
 export async function withPipelineMutation<T>(
-  mutate: (pipelines: Pipeline[], persist: {
-    (): Promise<void>;
-    (records: readonly Pipeline[]): Promise<void>;
-  }) => Promise<T> | T,
+  mutate: (pipelines: Pipeline[], persist: (records?: readonly Pipeline[], withCommit?: StateCommitFence) => Promise<void>) => Promise<T> | T,
   observeHold?: (heldMs: number) => void,
 ): Promise<T> {
   return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(async (admitted) => (await waitForStateLock("pipelines.open", pipelineStore, { waitMs: pipelineLockWaitMs() })).mutate((pipelines, persist) => {
@@ -1128,21 +1125,32 @@ function releaseTerminalDelivery(pipeline: Pipeline): void {
   deliveryJournal(pipeline, "release", `pipeline ${pipeline.state}`);
 }
 
-/** A completed comparison can resume delivery at its passed terminal stage,
- * without repeating the work or inventing a review verdict. */
+/** Resume delivery at the passed attempt that completed a comparison. */
 export function completedComparisonPass(pipeline: Pipeline): string | null {
   if (pipeline.state !== "completed" || pipeline.delivery?.disposition !== "comparison"
     || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
-  const terminal = pipeline.stages.filter(stage => {
+  const terminal = new Set<string>();
+  for (const stage of pipeline.stages) {
+    if (stage.next !== null) continue;
     const attempt = pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1);
-    return stage.next === null && attempt?.state === "passed" && attempt.verdict?.status === "pass"
-      && attempt.completedAt && !attempt.historical;
-  });
-  return terminal.length === 1 ? terminal[0]!.id : null;
+    if (!attempt?.completedAt || attempt.historical) continue;
+    if (attempt.state === "passed" && attempt.verdict?.status === "pass") terminal.add(stage.id);
+    if (!stage.onFail || failEdgeExhaustion(stage.onFail) !== "advance") continue;
+    const fix = passedBudgetFix(pipeline, stage, attempt);
+    if (fix?.completedAt && fix.verdict?.status === "pass") {
+      const run = pipeline.runs.find(run => run.attempts.at(-1) === fix);
+      if (run) terminal.add(run.stageId);
+    }
+  }
+  return terminal.size === 1 ? [...terminal][0]! : null;
 }
 
 export function pipelineDeliveryLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): Pipeline | null {
   return pipelineStore().pipelineLookup(query);
+}
+
+export function hasLaterArchivedDeliveryOwner(target: PipelineDeliveryTarget, epoch: number, matches: (lane: Pipeline) => boolean): boolean {
+  return pipelineStore().hasLaterArchivedDeliveryOwner(target.repository, target.branch, epoch, matches);
 }
 
 export function unclaimedPipelinePublications(): Pipeline[] {
@@ -1170,6 +1178,25 @@ export async function withDeliveryMutationAsync<R>(operation: (tx: StateBoundedT
     admitted();
     return operation(tx);
   }, remaining()));
+}
+
+/** Update one record in place. Holding both leases keeps archival from moving
+ * the row between the lookup and the write. Active records take precedence. */
+export function withPipelineRecordMutation<R>(id: string, change: (pipeline: Pipeline | null, persist: () => void) => R): Promise<R> {
+  return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(admitted =>
+    waitForStateLock("pipelines.record-mutation", () => {
+      const { active, archive } = stores();
+      const archived: Pipeline[] = [];
+      return active.boundedPatch(2, tx => {
+        admitted();
+        const current = tx.get(id);
+        const pipeline = current ?? archive.get(id);
+        return change(pipeline, () => {
+          if (current) tx.put(current);
+          else if (pipeline) archived.push(pipeline);
+        });
+      }, undefined, { collection: archive, prepare: () => ({ records: archived }) });
+    }, { waitMs: pipelineLockWaitMs(), subject: id })));
 }
 
 /** Checkpoint callbacks are replayable. SQLite rolls the whole patch back on
@@ -1536,7 +1563,7 @@ export function loadPipelinesForTask(taskId: string): Pipeline[] {
   });
 }
 
-export function loadPipelinesForSeatAgenda(taskIds: readonly string[], laneIds: readonly string[]): Pipeline[] {
+export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[]): Pipeline[] {
   const lanes = new Map<string, Pipeline>();
   for (const row of readPipelineRowsForTasks(stateDatabaseFile(), taskIds, laneIds)) {
     const lane = decodePipeline(row);
