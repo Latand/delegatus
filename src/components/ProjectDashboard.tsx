@@ -112,7 +112,6 @@ import {
 } from "./projectModel";
 import { ArchiveRestore } from "./icons";
 import { ArchiveProjectButton, DeleteProjectButton } from "./ProjectTrash";
-import { AsksYouRow } from "./AsksYouRow";
 import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
@@ -2098,9 +2097,6 @@ function ProjectDashboardView({
       { kind: "custom", key: "bridge-reports", node: <BridgeReportsRow project={project} variant="sheet" /> },
       /* Role memory's rules window: always on, so a way in and no switch (docs/design/role-memory.md §3.1). */
       { kind: "custom", key: "learned-rules", node: <LearnedRulesRow project={project} size="sheet" /> },
-      /* "Asks you" is the installation's, not the project's; it sits here
-         because this is where the operator looks for what reports to them. */
-      { kind: "custom", key: "asks-you", node: <AsksYouRow variant="sheet" /> },
     ];
     if (archived) {
       rules.push({ kind: "divider", key: "d4" }, {
@@ -2224,7 +2220,6 @@ function ProjectDashboardView({
               </BarMenuSection>
               <BarMenuSection id="seat" title={t(seatWordKey(project, "dash.menu.seat"))} icon={seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={15} /> : <Bot className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
                 <BridgeReportsRow project={project} variant="menu" />
-                <AsksYouRow variant="menu" />
               </BarMenuSection>
               <BarMenuSection id="project" title={t("dash.menu.project")} icon={<Archive className="h-[15px] w-[15px] shrink-0" aria-hidden />}>
                 {archived ? (

@@ -1,4 +1,4 @@
-import { buildNeedsYouQueue, type MobileAttentionEntry } from "@/components/attention/attentionQueue";
+import { buildNeedsYouQueue, needsYouHolds, type MobileAttentionEntry } from "@/components/attention/attentionQueue";
 import { attentionReason, dismissalCovers } from "@/components/attention";
 import { needsYouEntrySince, needsYouRowText, needsYouSections, needsYouSubject } from "@/components/attention/needsYouPanel";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
@@ -39,7 +39,10 @@ export interface ClearedRow {
   cleared: { at: string; by: DismissedBy; note: string | null }; undo: DismissalTarget;
 }
 export interface NeedsYouAnswer {
-  project: string; at: string; count: number; staleCount: number; rows: NeedsYouRow[]; cleared: ClearedRow[]; omittedCount: number;
+  /** `count`: the open question forms waiting on the operator, the number the
+      header, the tab and the badge show. `rowCount`: every matching row of the
+      projection, forms or not, for the seat's diagnostics. */
+  project: string; at: string; count: number; rowCount: number; staleCount: number; rows: NeedsYouRow[]; cleared: ClearedRow[]; omittedCount: number;
   /** Waits in this project its seat answers first (docs/design/attention-auto-resolve.md):
       never in `count`, and on the seat's own agenda. */
   routedToSeat?: number;
@@ -262,7 +265,11 @@ export function needsYouAnswer(body: NeedsYouBody, decision: AutoView["decision"
   const cursor = projectionOmitted ? undefined : options.cursor;
   const start = cursor ? filtered.findIndex(r => r.id === cursor) + 1 : 0;
   if (cursor && !start) throw new DismissalError("INVALID_CURSOR", "The row cursor is no longer on this panel; read again");
-  const answer: NeedsYouAnswer = { project: canonicalOrchestratorProject(project), at: new Date(now * 1000).toISOString(), count: selected.length, staleCount: all.filter(r => r.stale).length,
+  /* `count` is what waits on the operator: the open forms only (operator,
+     2026-12-04), the same predicate as the header, the tab and the badge. The
+     rows stay the projection's diagnostics: a parked lane is the seat's agenda
+     and an answered form with a failing delivery is a record, neither a form. */
+  const answer: NeedsYouAnswer = { project: canonicalOrchestratorProject(project), at: new Date(now * 1000).toISOString(), count: selected.filter(needsYouHolds).length, rowCount: selected.length, staleCount: all.filter(r => r.stale).length,
     rows: [], cleared: readEnded(options) ? [] : clearedRows(body, decision, now, project, ports, options), omittedCount: filtered.length - start + projectionOmitted,
     ...(ports.unavailable.length ? { unavailable: [...new Set(ports.unavailable)] } : {}) };
   const sections = readEnded(options) ? 0 : needsYouSections(buildNeedsYouQueue(withoutArchivedPredecessors([...body.files]), body.pipelines, now, [], decision, body.tasks, body.seatDecisions, body.secretRequestNotices), project).filter(s => canonicalOrchestratorProject(s.project) === answer.project).length;

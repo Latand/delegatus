@@ -58,7 +58,7 @@ function fixture(lanes = [lane()]) {
 
 test("reported title closes the delivered issue as completed once, independently of PR body", async () => {
   const f = fixture();
-  f.lanes[0]!.workLinks = creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf });
+  f.lanes[0]!.workLinks = creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] });
   await f.sweep();
   expect(f.comments.map(c => c.body)).toEqual(["Landed in #3909."]);
   expect(f.writes.at(-1)).toContain("state_reason=completed");
@@ -69,24 +69,113 @@ test("reported title closes the delivered issue as completed once, independently
 
 test.each(["#3900 Build", "acme/widgets#3900 Build", "Issue #3900: Build", "Build (#3900)"])("creation accepts first-line issue reference %s", title => {
   const f = fixture(); f.lanes[0]!.task = `${title}\nDetails #7`;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toMatchObject([{ number: 3900 }]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] })).toMatchObject([{ number: 3900 }]);
 });
 test.each(["PR #3900 Build", "Build #3900 controls", "Build\n#3900", "other/widgets#3900 Build"])("creation ignores %s", title => {
   const f = fixture(); f.lanes[0]!.task = title;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toEqual([]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: REPO, cache: forgeViewOf(f.data), lanes: [] })).toEqual([]);
 });
 function cached(f: ReturnType<typeof fixture>, n: number, state: "open" | "merged" | "closed", title = "Widget work", head = "pipeline/lane") {
   f.data.repositories[REPO]!.prs[String(n)] = { url: `https://github.com/${REPO}/pull/${n}`, state, headRefName: head, createdAt: AT, checkedAt: AT, closes: [], title, ...(state === "merged" ? { mergedAt: AT } : {}) };
 }
-test("cached PR titles copy only the same-task predecessor and preserve partial markers", () => {
+test.each([false, true])("creation copies the recorded same-task predecessor with a warm cache=%s", warm => {
   const source = lane("source", 3845); source.workLinks = [link(7, true)];
   const unrelated = lane("unrelated", 3846); unrelated.workLinks = [link(8)];
-  const next = lane("next"); next.task = "#3845 successor";
-  const f = fixture([unrelated, source, next]); cached(f, 3845, "merged");
-  const opts = { repository: REPO, cache: forgeViewOf(f.data), lanes: f.lanes, pullRequestOf: f.ports.pullRequestOf };
+  const next = lane("next"); next.task = "#3845 successor"; next.createdAt = new Date(NOW).toISOString();
+  const f = fixture([unrelated, source, next]); if (warm) cached(f, 3845, "merged");
+  const opts = { repository: REPO, cache: forgeViewOf(f.data), lanes: f.lanes };
   expect(creationIssueLinks(next, opts)).toEqual([link(7, true)]);
-  source.taskIds = ["other"]; expect(creationIssueLinks(next, opts)).toEqual([]);
+  source.taskIds = ["other"]; expect(creationIssueLinks(next, opts)).toEqual(warm ? [] : [
+    { ...link(3845), kind: null, addedAt: next.createdAt },
+  ]);
   expect(creationIssueLinks(next, { ...opts, predecessorId: "source" })).toEqual([link(7, true)]);
+});
+test.each([
+  { warm: false, predecessor: true }, { warm: true, predecessor: true },
+  { warm: false, predecessor: false }, { warm: true, predecessor: false },
+])("legacy issue intent depends on its predecessor ($predecessor) with a warm cache=$warm", async ({ warm, predecessor }) => {
+  const current = lane();
+  current.task = predecessor ? "#3845: Continue widget work" : "#3909: Deliver widget controls";
+  const source = lane("source", 3845);
+  source.createdAt = "2026-11-01T10:00:00.000Z";
+  source.workLinks = [];
+  const later = lane("later");
+  later.createdAt = new Date(NOW).toISOString();
+  later.workLinks = [];
+  const f = fixture(predecessor ? [source, current] : [current, later]);
+  if (warm) cached(f, predecessor ? 3845 : 3909, "merged");
+  await f.sweep();
+  expect(f.issue.state).toBe(predecessor ? "open" : "closed");
+  expect(f.comments.map(c => c.body)).toEqual([predecessor
+    ? "Part of this issue landed in #3909: Deliver widget controls" : "Landed in #3909."]);
+  expect(current.issueDelivery).toMatchObject([{ mode: predecessor ? "part" : "close", state: predecessor ? "noted" : "closed" }]);
+  const io = [f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([f.reads.length, f.writes.length]).toEqual(io);
+});
+test.each(["attached", "ambiguous", "other-repository", "untyped"] as const)(
+  "a legacy successor settles its own PR with %s predecessor evidence", async evidence => {
+    const current = lane();
+    current.task = "#3845: Continue widget work";
+    const source = lane("source", 3845);
+    source.createdAt = "2026-11-01T10:00:00.000Z";
+    source.delivery = undefined;
+    source.merge = undefined;
+    source.workLinks = [{
+      ...link(3845),
+      repository: evidence === "other-repository" ? "other/widgets" : REPO,
+      kind: evidence === "untyped" ? null : "pr",
+    }];
+    if (evidence === "ambiguous") source.workLinks.push({ ...link(3846), kind: "pr" });
+    const f = fixture([source, current]);
+    const partial = evidence === "attached";
+    await f.sweep();
+    expect(current.issueDelivery).toMatchObject([{ pr: 3909, mode: partial ? "part" : "close", state: partial ? "noted" : "closed" }]);
+    expect(f.issue.state).toBe(partial ? "open" : "closed");
+    const route = `repos/${REPO}/issues/3900`;
+    const note = partial ? "Part of this issue landed in #3909: Deliver widget controls" : "Landed in #3909.";
+    expect(f.writes).toEqual([
+      ["api", `${route}/comments`, "--method", "POST", "-f", `body=${note}`],
+      ...(partial ? [] : [["api", route, "--method", "PATCH", "-f", "state=closed", "-f", "state_reason=completed"]]),
+    ]);
+    const io = [f.reads.length, f.writes.length];
+    await f.sweep();
+    expect([f.reads.length, f.writes.length]).toEqual(io);
+  },
+);
+test("a landed legacy predecessor with an attached PR is fenced by its partial successor", async () => {
+  const predecessor = lane("legacy", 3845);
+  predecessor.workLinks = [link(3900), { ...link(3845), kind: "pr" }];
+  predecessor.delivery = undefined;
+  predecessor.merge = undefined;
+  const successor = lane("successor", 3909);
+  successor.task = "#3845 Continue widget work";
+  successor.taskIds = [...predecessor.taskIds];
+  successor.createdAt = new Date(NOW + 1_000).toISOString();
+  successor.delivery!.target.branch = `refs/heads/${predecessor.branch}`;
+  successor.delivery!.target.repository = REPO;
+  successor.delivery!.epoch = 2;
+  successor.delivery!.journal = [{ at: AT, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  successor.workLinks = [link(3900, true)];
+  const f = fixture([predecessor, successor]);
+  cached(f, 3845, "merged", "Legacy implementation");
+  f.ports.repositoryOf = () => REPO;
+  f.ports.pullRequestOf = p => p.id === predecessor.id
+    ? { repository: REPO, number: 3845 }
+    : p.delivery?.target.pr ? { repository: REPO, number: p.delivery.target.pr } : null;
+  const run = f.ports.run;
+  f.ports.run = async args => {
+    if (args[1] === `repos/${REPO}/pulls/3845`) return JSON.stringify({ ...f.primary, number: 3845, title: "Legacy implementation" });
+    return run(args);
+  };
+
+  await f.sweep();
+
+  expect(f.issue.state).toBe("open");
+  expect(f.writes).toEqual([["api", `repos/${REPO}/issues/3900/comments`, "--method", "POST", "-f",
+    "body=Part of this issue landed in #3909: Deliver widget controls"]]);
+  expect(predecessor.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
 });
 test.each(["pr", "404"])("uncached title that resolves to %s is skipped without writes", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks![0]!.kind = null;
@@ -109,7 +198,92 @@ test("attach-link partial flag sets, preserves, clears and reports changes", () 
   expect(edit(added.links)).toMatchObject({ changed: false, links: [{ part: true }] });
   const cleared = edit(added.links, false); expect(cleared).toMatchObject({ changed: true });
   if (!cleared.ok) throw new Error("Clear refused");
-  expect(cleared.links[0]).not.toHaveProperty("part");
+  expect(cleared.links[0]?.part).toBe(false);
+  expect(edit([link()], false)).toMatchObject({ changed: true, links: [{ part: false }] });
+  expect(edit([], false)).toMatchObject({ changed: true, links: [{ part: false }] });
+  expect(edit(cleared.links)).toMatchObject({ changed: false, links: [{ part: false }] });
+});
+test("a successor's change to partial during credential acquisition prevents closure", async () => {
+  const f = fixture();
+  const p = f.lanes[0]!;
+  p.delivery!.epoch = 2;
+  p.workLinks = [{ ...link(), part: false }];
+  const write = f.ports.write;
+  f.ports.write = async (args, repository, before) => {
+    await Promise.resolve();
+    p.workLinks![0]!.part = true;
+    return write(args, repository, before);
+  };
+  await f.sweep();
+  expect(f.writes).toEqual([]);
+  expect(p.issueDelivery).toMatchObject([{ mode: "close", state: "pending" }]);
+  await f.sweep();
+  expect(f.comments.map(c => c.body)).toEqual(["Part of this issue landed in #3909: Deliver widget controls"]);
+  expect(f.writes).toHaveLength(1);
+  expect(f.issue.state).toBe("open");
+  expect(p.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+});
+test("a successor claim during credential acquisition supersedes the old lane's full intent", async () => {
+  const f = fixture();
+  const old = f.lanes[0]!;
+  old.workLinks = [{ ...link(), part: false }];
+  const successor = lane("successor");
+  successor.delivery!.target.branch = old.delivery!.target.branch;
+  successor.delivery!.epoch = 2;
+  const write = f.ports.write;
+  f.ports.write = async (args, repository, before) => {
+    await Promise.resolve();
+    if (!f.lanes.includes(successor)) f.lanes.push(successor);
+    return write(args, repository, before);
+  };
+  await f.sweep();
+  expect(f.writes).toEqual([]);
+  expect(successor.issueDelivery).toBeUndefined();
+  await f.sweep();
+  expect(f.writes).toHaveLength(1);
+  expect(f.comments.map(c => c.body)).toEqual(["Part of this issue landed in #3909: Deliver widget controls"]);
+  expect(f.issue.state).toBe("open");
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+});
+
+test.each([
+  { warm: false, before: true }, { warm: true, before: true }, { warm: false, before: false },
+])("the verified carrier landing fences an earlier claim ($before) with a warm cache=$warm", async ({ warm, before }) => {
+  const old = lane(), successor = lane("successor");
+  const f = fixture([old, successor]);
+  const workClosedAt = "2026-11-01T10:00:00.000Z";
+  const claimAt = before ? "2026-11-01T11:00:00.000Z" : new Date(NOW).toISOString();
+  for (const p of f.lanes) {
+    p.merge = undefined;
+    p.closedAt = workClosedAt;
+    p.delivery!.target.branch = old.delivery!.target.branch;
+  }
+  successor.createdAt = claimAt;
+  successor.delivery!.epoch = 2;
+  successor.delivery!.journal = [{ at: claimAt, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  cached(f, 3909, "closed");
+  if (warm) cached(f, 4000, "merged", "Merge batch: #3909", "merge-batch/widgets");
+  f.primary.merged_at = null;
+  f.primary.base.ref = "integration/widgets";
+  const run = f.ports.run;
+  f.ports.run = args => args[1]!.endsWith("/pulls/4000") ? Promise.resolve(JSON.stringify({
+    ...f.primary, number: 4000, merged_at: AT, base: { ref: "main", repo: { default_branch: "main" } },
+    head: { ref: "merge-batch/widgets" }, title: "Merge batch: #3909",
+  })) : run(args);
+  f.ports.carriedLanding = async () => ({ state: "landed", batch: 4000, mergedAt: AT, commit: "c".repeat(40) });
+  await f.sweep();
+  expect(f.issue.state).toBe(before ? "open" : "closed");
+  expect(f.writes.filter(args => args.includes("state=closed"))).toHaveLength(before ? 0 : 1);
+  expect(f.comments.map(c => c.body)).toEqual([
+    ...(before ? [] : ["Landed in #4000 (carrying #3909)."]),
+    "Part of this issue landed in #4000 (carrying #3909): Deliver widget controls",
+  ]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: before ? "skipped" : "closed", batch: 4000 }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted", batch: 4000 }]);
+  const io = [f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([f.reads.length, f.writes.length]).toEqual(io);
 });
 test.each(["open", "own-close", "other-close", "full-close"])("partial delivery handles %s and deduplicates the note", async kind => {
   const f = fixture(); f.lanes[0]!.workLinks = [link(3900, true)];
@@ -178,7 +352,7 @@ test("old deliveries make no issue writes, and Git-only lanes make no forge call
   expect(f.writes).toEqual([]);
   delete f.lanes[0]!.delivery; f.ports.since = () => AT;
   const reads = f.reads.length;
-  expect(creationIssueLinks(f.lanes[0]!, { repository: null, cache: forgeViewOf(f.data), lanes: [], pullRequestOf: f.ports.pullRequestOf })).toEqual([]);
+  expect(creationIssueLinks(f.lanes[0]!, { repository: null, cache: forgeViewOf(f.data), lanes: [] })).toEqual([]);
   await f.sweep(); expect(f.reads).toHaveLength(reads); expect(f.writes).toEqual([]);
 });
 test.each(["comment", "close", "reopen"])("a timed-out %s is reconciled before retry", async kind => {
@@ -311,12 +485,11 @@ test.each(["git-only", "ordinary", "issue", "refresh"])("creation reads only the
   const links = creationIssueLinks(p, {
     repository: kind === "git-only" ? null : REPO,
     cache: () => { reads.cache++; return forgeViewOf(f.data); },
-    lanes: () => { reads.lanes++; throw new Error("Creation must not scan unrelated lanes"); },
+    lanes: () => { reads.lanes++; expect(kind).toBe("issue"); return []; },
     ...(kind === "refresh" ? { predecessorId: "prior" } : {}),
     predecessor: id => { expect(id).toBe("prior"); reads.predecessor++; return { ...p, id, workLinks: [link(3900, true)] }; },
-    pullRequestOf: f.ports.pullRequestOf,
   });
-  expect(reads).toEqual({ cache: ["issue", "refresh"].includes(kind) ? 1 : 0, lanes: 0, predecessor: kind === "refresh" ? 1 : 0 });
+  expect(reads).toEqual({ cache: ["issue", "refresh"].includes(kind) ? 1 : 0, lanes: kind === "issue" ? 1 : 0, predecessor: kind === "refresh" ? 1 : 0 });
   expect(links).toHaveLength(["issue", "refresh"].includes(kind) ? 1 : 0);
   if (kind === "refresh") expect(links[0]?.part).toBe(true);
 });
@@ -336,6 +509,49 @@ test("a batch-branch delivery waits for its merge commit to reach the default br
   f.advance(); landed = true; await f.sweep();
   expect(f.issue.state).toBe("closed");
   expect(f.lanes[0]!.issueDelivery).toMatchObject([{ state: "closed" }]);
+});
+
+test("a successor claim between the work merge and observed arrival on main fences earlier closure", async () => {
+  const old = lane(), successor = lane("successor");
+  const claimAt = "2026-11-01T11:30:00.000Z";
+  old.workLinks = [{ ...link(), part: false }];
+  successor.createdAt = claimAt;
+  successor.workLinks = [link(3900, true)];
+  const delivery = successor.delivery!;
+  delivery.target.branch = old.delivery!.target.branch;
+  delivery.epoch = 2;
+  delivery.journal = [{ at: claimAt, kind: "claim", epoch: 2, ownerId: successor.id, reason: "target claimed", conversationId: null }];
+  const f = fixture([old, successor]);
+  f.primary.base.ref = "integration/widgets";
+  f.primary.merged_at = "2026-11-01T11:00:00.000Z";
+  let landed = false;
+  let comparisons = 0;
+  f.ports.readLanding = async () => {
+    comparisons++;
+    return JSON.stringify({
+      base_commit: { sha: f.primary.merge_commit_sha },
+      merge_base_commit: { sha: landed ? f.primary.merge_commit_sha : "d".repeat(40) },
+    });
+  };
+
+  await f.sweep();
+  expect(comparisons).toBe(2);
+  expect(f.writes).toEqual([]);
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "pending" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "pending" }]);
+
+  f.advance();
+  landed = true;
+  await f.sweep();
+  expect(comparisons).toBe(4);
+  expect(f.issue.state).toBe("open");
+  expect(old.issueDelivery).toMatchObject([{ mode: "close", state: "skipped" }]);
+  expect(successor.issueDelivery).toMatchObject([{ mode: "part", state: "noted" }]);
+  expect(f.writes).toEqual([["api", `repos/${REPO}/issues/3900/comments`, "--method", "POST", "-f",
+    "body=Part of this issue landed in #3909: Deliver widget controls"]]);
+  const io = [comparisons, f.reads.length, f.writes.length];
+  await f.sweep();
+  expect([comparisons, f.reads.length, f.writes.length]).toEqual(io);
 });
 
 test.each(["batch/widgets", "stage/widgets", "integration/widgets", "release"])("a partial delivery through %s stays open after reaching main", async branch => {

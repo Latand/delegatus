@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { JEV_ENDPOINT, JEV_MODEL, JEV_INPUT_PRICE_USD, JevError, redactForClassifier } from "@/lib/asks/jev";
-import { openRouterKeyPath } from "@/lib/asks/settings";
+import { openRouterKeyPath } from "@/lib/keys/openRouter";
 import { resolveService } from "@/lib/openaiServices/policy";
 import { decisionsRequest, decideWithOpenAi, decisionsCostCeilingUsd, DECISIONS_MODEL } from "@/lib/openaiServices/decisions";
 import { ROLE_SELECTION_PROMPT_VERSION, roleSelectionRubric, type SelectionPromptVersion } from "./roleSelectionPrompt";

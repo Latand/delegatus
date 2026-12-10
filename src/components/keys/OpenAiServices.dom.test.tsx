@@ -48,13 +48,8 @@ const keysList = await import("@/app/api/keys/route");
 const planStatus = await import("@/app/api/chatgpt-plan/route");
 const keyWrite = await import("@/app/api/keys/[id]/route");
 const voiceSettings = await import("@/app/api/voice-companion/settings/route");
-const asksYouRoute = await import("@/app/api/asks-you/route");
 const memorySettings = await import("@/app/api/memory/settings/route");
-const { AsksYouRow, usd } = await import("@/components/AsksYouRow");
-const { resetAsksYouSettingForTests } = await import("@/components/asksYouSetting");
 const { MemoryPanel, MemoryReadingProvider } = await import("@/components/memory/MemoryPage");
-const { asksYouSettingView } = await import("@/lib/asks/view");
-const { writeAsksYouSettings } = await import("@/lib/asks/settings");
 const { setSharedMemoryEnabled } = await import("@/lib/memory/settings");
 const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
 const { configFilePath } = await import("@/lib/configDir");
@@ -99,7 +94,7 @@ type Call = { url: string; method: string; body: unknown; presented: string | nu
 let calls: Call[] = [];
 /* A choice's save held until the test lets it go, to see the optimistic choice and to answer out of order. */
 let holdPut: ((release: () => void) => void) | null = null;
-/* A switch's save («Asks you», memory) held after its route has answered: the server has already kept or refused it. */
+/* Memory's switch save held after its route has answered: the server has already kept or refused it. */
 let holdSwitch: ((release: () => void) => void) | null = null;
 let refuse: ((call: Call) => Response | null) | null = null;
 /* A vendor's token answer held the same way: the token route has already read the policy, and a key or a choice changes before the mint lands. */
@@ -156,7 +151,6 @@ async function route(url: string, call: Call, state: Owned, init?: RequestInit):
   }
   if (url === "/api/voice-companion/settings") return call.method === "PUT" ? voiceSettings.PUT(browserRequest(url, init)) : voiceSettings.GET(browserRequest(url, init));
   if (url === "/api/transcribe/token") return transcribeToken.POST(browserRequest(url, init));
-  if (url === "/api/asks-you") return call.method === "PUT" ? asksYouRoute.PUT(browserRequest(url, init)) : asksYouRoute.GET();
   if (url.startsWith("/api/memory/settings")) return call.method === "PUT" ? memorySettings.PUT(browserRequest(url, init)) : memorySettings.GET(browserRequest(url, init));
   if (url === "/api/transcribe/backend") return call.method === "POST" ? transcribeBackend.POST(browserRequest(url, init)) : transcribeBackend.GET();
   /* Vendor stand-ins: only the transports leave this process in production. */
@@ -179,7 +173,7 @@ async function route(url: string, call: Call, state: Owned, init?: RequestInit):
 async function answer(url: string, call: Call, state: Owned, init?: RequestInit): Promise<Response> {
   if (holdPut && (url === "/api/openai-services" && call.method === "PUT" || url === "/api/transcribe/backend" && call.method === "POST")) await hold(state, holdPut);
   const response = await route(url, call, state, init).then(owning);
-  if (holdSwitch && call.method === "PUT" && (url === "/api/asks-you" || url.startsWith("/api/memory/settings"))) await hold(state, holdSwitch);
+  if (holdSwitch && call.method === "PUT" && url.startsWith("/api/memory/settings")) await hold(state, holdSwitch);
   return response;
 }
 function serve() {
@@ -213,7 +207,7 @@ afterEach(async () => {
   await act(drain);
   act(() => { for (const root of roots) root.unmount(); }); roots = [];
   await act(drain);
-  invalidateLiveToken(); minted.clear(); resetAsksYouSettingForTests(); resetOpenAiServicesForTests();
+  invalidateLiveToken(); minted.clear(); resetOpenAiServicesForTests();
   /* An «Open Keys» request no menu took would open the next test's menu on «Keys». */
   settleKeys();
   document.body.innerHTML = ""; setLocale("en");
@@ -267,7 +261,7 @@ async function removeOpenAiKey(host: HTMLElement) {
   await settle();
 }
 
-for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] as const) test(`${lang} ${size}: the six features list under the OpenAI row and name what serves each now; unsaved Rules follows the key and the other choices stay`, async () => {
+for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] as const) test(`${lang} ${size}: the five features list under the OpenAI row and name what serves each now; unsaved Rules follows the key and the other choices stay`, async () => {
   setLocale(lang);
   serve();
   const opened: string[] = [];
@@ -277,16 +271,16 @@ for (const lang of ["en", "uk"] as const) for (const size of ["menu", "sheet"] a
   expect(plan.getAttribute("data-chatgpt-plan-state")).toBe("not_connected");
   expect(plan.nextElementSibling?.hasAttribute("data-openai-services")).toBe(true);
   expect(words(host.querySelector("[data-openai-services] p"))).toBe(say(lang, "openaiServices.group"));
-  expect(listed(host)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
+  expect(listed(host)).toEqual(["memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
   expect(host.querySelector("[data-openai-services-codex]")).toBeNull();
   await saveOpenAiKey(host);
   expect(host.querySelector("[data-keys-row='openai']")!.getAttribute("data-keys-source")).toBe("file");
-  expect(listed(host)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenAI", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
+  expect(listed(host)).toEqual(["memory: OpenRouter", "rules: OpenAI", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
   expect(words(host.querySelector("[data-openai-services-codex]"))).toBe(say(lang, "openaiServices.codex"));
   /* The plan row's intro names only what the plan serves at this head (Voice Delegatus), and the Codex accounts are said once on the panel. */
   const intro = words(plan.querySelector("[data-chatgpt-plan-intro]")).toLocaleLowerCase(lang);
   expect(intro).toBe(say(lang, "chatgptPlan.intro").toLocaleLowerCase(lang));
-  for (const key of ["asksYou.label", "openaiServices.feature.memory", "roleMemory.row", "onboarding.voiceTitle", "openaiServices.feature.read"] as const) {
+  for (const key of ["openaiServices.feature.memory", "roleMemory.row", "onboarding.voiceTitle", "openaiServices.feature.read"] as const) {
     expect(intro).not.toContain(say(lang, key).toLocaleLowerCase(lang));
   }
   expect(intro).not.toContain("codex");
@@ -302,7 +296,7 @@ test("pick OpenAI, remove the key, save it again: the list, the page and the pol
   serve();
   const keys = await mount(<KeysMenuPage onImport={() => {}} onOpenService={() => {}} />);
   await saveOpenAiKey(keys);
-  for (const feature of ["asks", "dictation", "voice"] as const) {
+  for (const feature of ["memory", "dictation", "voice"] as const) {
     const page = await mount(<OpenAiFeaturePage feature={feature} />);
     const id = feature === "voice" ? "api" : "openai";
     expect(radio(page, id).disabled).toBe(false);
@@ -320,12 +314,12 @@ test("pick OpenAI, remove the key, save it again: the list, the page and the pol
   }
   await act(async () => { window.dispatchEvent(new Event("delegatus:provider-key-changed")); });
   await settle();
-  expect(listed(keys)).toEqual(["asks: OpenAI", "memory: OpenRouter", "rules: OpenAI", "dictation: OpenAI", "read: ElevenLabs", "voice: OpenAI"]);
+  expect(listed(keys)).toEqual(["memory: OpenAI", "rules: OpenAI", "dictation: OpenAI", "read: ElevenLabs", "voice: OpenAI"]);
 
   await removeOpenAiKey(keys);
   expect(keys.querySelector("[data-keys-row='openai']")!.getAttribute("data-keys-source")).toBe("missing");
   expect(words(keys.querySelector("[data-keys-row='openai'] [data-keys-note='removed']"))).toBe(say("en", "keys.removedNote"));
-  expect(listed(keys)).toEqual(["asks: OpenRouter, no key!", "memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox, no key!", "read: ElevenLabs", "voice: Codex V3, no key!"]);
+  expect(listed(keys)).toEqual(["memory: OpenRouter, no key!", "rules: OpenRouter", "dictation: Soniox, no key!", "read: ElevenLabs", "voice: Codex V3, no key!"]);
   expect(keys.querySelector("[data-openai-services-codex]")).toBeNull();
   const dictation = resolveService("dictation");
   expect(dictation).toMatchObject({ requested: "openai", effective: "soniox", held: true });
@@ -347,7 +341,7 @@ test("pick OpenAI, remove the key, save it again: the list, the page and the pol
   expect(asked).toEqual([{ key: "openai" }]);
 
   await saveOpenAiKey(keys);
-  expect(listed(keys)).toEqual(["asks: OpenAI", "memory: OpenRouter", "rules: OpenAI", "dictation: OpenAI", "read: ElevenLabs", "voice: OpenAI"]);
+  expect(listed(keys)).toEqual(["memory: OpenAI", "rules: OpenAI", "dictation: OpenAI", "read: ElevenLabs", "voice: OpenAI"]);
   expect(resolveService("voice").effective).toBe("api");
 });
 
@@ -471,7 +465,7 @@ async function openMenuOnKeys(where: keyof typeof surfaces) {
 }
 const back = (where: keyof typeof surfaces) => click(document.querySelector(surfaces[where].back));
 const openFeature = (feature: string) => click(document.querySelector(`[data-openai-service='${feature}']`));
-const asksRow = () => words(document.querySelector("[data-openai-service='asks'] [data-openai-service-now]"));
+const memoryRow = () => words(document.querySelector("[data-openai-service='memory'] [data-openai-service-now]"));
 const page = () => document.querySelector<HTMLElement>("[data-openai-feature-page]")!;
 const puts = () => calls.filter((call) => call.method === "PUT" && call.url === "/api/openai-services").map((call) => (call.body as { provider: string }).provider);
 
@@ -479,32 +473,32 @@ for (const where of ["desktop", "phone"] as const) test(`${where}: a choice stil
   serve();
   file("openai-api-key", `${OPENAI}\n`);
   await openMenuOnKeys(where);
-  expect(asksRow()).toBe("OpenRouter");
+  expect(memoryRow()).toBe("OpenRouter");
   const releases: Array<() => void> = [];
   holdPut = (go) => { releases.push(go); };
-  await openFeature("asks");
+  await openFeature("memory");
   await click(radio(page(), "openai"));
   await back(where);
   /* Pending: the list names the choice made on the page it left. */
-  expect(asksRow()).toBe("OpenAI");
+  expect(memoryRow()).toBe("OpenAI");
   expect(releases.length).toBe(1);
   await act(async () => { releases.shift()!(); });
   await settle();
-  expect(resolveService("asks").effective).toBe("openai");
-  expect(asksRow()).toBe("OpenAI");
-  await openFeature("asks");
+  expect(resolveService("memory").effective).toBe("openai");
+  expect(memoryRow()).toBe("OpenAI");
+  await openFeature("memory");
   expect(serving(page())).toBe("OpenAI");
 
   /* A refused choice after «Back»: the list goes back to what the server confirmed. */
   refuse = (call) => call.method === "PUT" ? Response.json({ error: "write_failed", code: "write_failed" }, { status: 500 }) : null;
   await click(radio(page(), "openrouter"));
   await back(where);
-  expect(asksRow()).toBe("OpenRouter");
+  expect(memoryRow()).toBe("OpenRouter");
   await act(async () => { releases.shift()!(); });
   await settle();
-  expect(resolveService("asks").effective).toBe("openai");
-  expect(asksRow()).toBe("OpenAI");
-  await openFeature("asks");
+  expect(resolveService("memory").effective).toBe("openai");
+  expect(memoryRow()).toBe("OpenAI");
+  await openFeature("memory");
   expect(serving(page())).toBe("OpenAI");
   expect(radio(page(), "openai").checked).toBe(true);
 });
@@ -515,12 +509,12 @@ for (const where of ["desktop", "phone"] as const) test(`${where}: choices made 
   await openMenuOnKeys(where);
   const releases: Array<() => void> = [];
   holdPut = (go) => { releases.push(go); };
-  await openFeature("asks");
+  await openFeature("memory");
   await click(radio(page(), "openai"));
   await click(radio(page(), "openrouter"));
   await back(where);
-  expect(asksRow()).toBe("OpenRouter");
-  await openFeature("asks");
+  expect(memoryRow()).toBe("OpenRouter");
+  await openFeature("memory");
   /* The reopened page shows the last press, still on its way. */
   expect(serving(page())).toBe("OpenRouter");
   await click(radio(page(), "openai"));
@@ -532,10 +526,10 @@ for (const where of ["desktop", "phone"] as const) test(`${where}: choices made 
     expect(serving(page())).toBe("OpenAI");
   }
   expect(puts()).toEqual(["openai", "openrouter", "openai"]);
-  expect(resolveService("asks").effective).toBe("openai");
+  expect(resolveService("memory").effective).toBe("openai");
   expect(radio(page(), "openai").checked).toBe(true);
   await back(where);
-  expect(asksRow()).toBe("OpenAI");
+  expect(memoryRow()).toBe("OpenAI");
 });
 
 test("a choice fixed by its variable disables every radio and shows that feature's lock sentence", async () => {
@@ -599,8 +593,8 @@ test("only a key saved here can be removed: a key set by its variable offers no 
 
 /* ---- A held choice can be let go --------------------------------------- */
 
-const fallbacks = { asks: "openrouter", memory: "openrouter", rules: "openrouter", dictation: "soniox", read: "elevenlabs", voice: "codex" } as const;
-const fallbackNames = { asks: "OpenRouter", memory: "OpenRouter", rules: "OpenRouter", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" } as const;
+const fallbacks = { memory: "openrouter", rules: "openrouter", dictation: "soniox", read: "elevenlabs", voice: "codex" } as const;
+const fallbackNames = { memory: "OpenRouter", rules: "OpenRouter", dictation: "Soniox", read: "ElevenLabs", voice: "Codex V3" } as const;
 const openaiOf = (feature: keyof typeof fallbacks) => feature === "voice" ? "api" : "openai";
 
 test("on every feature page a held choice can be let go: the provider serving it now is kept, and a saved key moves nothing back", async () => {
@@ -640,11 +634,11 @@ test("on every feature page a held choice can be let go: the provider serving it
   }
   await act(async () => { window.dispatchEvent(new Event("delegatus:provider-key-changed")); });
   await settle();
-  expect(listed(keys)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
+  expect(listed(keys)).toEqual(["memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
   expect(JSON.parse(fs.readFileSync(configFilePath("openai-services.json"), "utf8")).openai).toEqual({});
 
   await saveOpenAiKey(keys);
-  expect(listed(keys)).toEqual(["asks: OpenRouter", "memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
+  expect(listed(keys)).toEqual(["memory: OpenRouter", "rules: OpenRouter", "dictation: Soniox", "read: ElevenLabs", "voice: Codex V3"]);
   for (const feature of SERVICE_FEATURES) expect(resolveService(feature)).toMatchObject({ requested: fallbacks[feature], effective: fallbacks[feature], held: false });
 });
 
@@ -1080,42 +1074,34 @@ const PROJECT = "fixture-project";
 /* The muted line each switch is described by. */
 const hintOf = (host: HTMLElement, switchSelector: string) =>
   words(document.getElementById(host.querySelector(switchSelector)?.getAttribute("aria-describedby") ?? ""));
-/* «Asks you» and the memory page as the menu draws them, each from its own route read. */
-async function explanations() {
-  resetAsksYouSettingForTests();
-  const host = await mount(<><AsksYouRow variant="menu" /><MemoryReadingProvider project={PROJECT}><MemoryPanel /></MemoryReadingProvider></>);
-  const shown = { asks: hintOf(host, "[data-asks-you-switch]"), memory: hintOf(host, "[data-memory-switch]") };
+/* The memory page as the menu draws it, from its own route read. */
+async function explanation() {
+  const host = await mount(<MemoryReadingProvider project={PROJECT}><MemoryPanel /></MemoryReadingProvider>);
+  const shown = hintOf(host, "[data-memory-switch]");
   act(() => { roots.pop()!.unmount(); });
   host.remove();
   return shown;
 }
-for (const lang of ["en", "uk"] as const) for (const enabled of [false, true]) test(`${lang}, ${enabled ? "on" : "off"}: «Asks you» and the memory page name OpenAI once it serves them, and OpenRouter again after the key is removed`, async () => {
+for (const lang of ["en", "uk"] as const) for (const enabled of [false, true]) test(`${lang}, ${enabled ? "on" : "off"}: the memory page names OpenAI once it serves memory, and OpenRouter again after the key is removed`, async () => {
   setLocale(lang);
-  writeAsksYouSettings({ enabled });
   setSharedMemoryEnabled(PROJECT, enabled);
   file("openai-api-key", `${OPENAI}\n`);
   serve();
-  const expected = (provider: "openrouter" | "openai") => {
-    const view = asksYouSettingView();
-    expect(view.provider).toBe(provider);
-    const values = { spent: usd(view.spentUsd, lang), cap: usd(view.capUsd, lang) };
-    const asks = provider === "openai" ? (enabled ? "asksYou.openai.on" : "asksYou.openai.off") : (enabled ? "asksYou.on" : "asksYou.off");
-    return { asks: say(lang, asks, values), memory: say(lang, provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains") };
-  };
+  const expected = (provider: "openrouter" | "openai") => say(lang, provider === "openai" ? "memoryPage.openai.explains" : "memoryPage.explains");
 
-  expect(await explanations()).toEqual(expected("openrouter"));
+  expect(await explanation()).toEqual(expected("openrouter"));
 
-  for (const feature of ["asks", "memory"]) await services.PUT(browserRequest("/api/openai-services", { method: "PUT", body: JSON.stringify({ feature, provider: "openai" }) }));
-  const onOpenAi = await explanations();
+  await services.PUT(browserRequest("/api/openai-services", { method: "PUT", body: JSON.stringify({ feature: "memory", provider: "openai" }) }));
+  const onOpenAi = await explanation();
   expect(onOpenAi).toEqual(expected("openai"));
-  expect(`${onOpenAi.asks} ${onOpenAi.memory}`).not.toMatch(/OpenRouter|Jev/);
+  expect(onOpenAi).not.toMatch(/OpenRouter|Jev/);
 
   await keyRoute("openai", { method: "DELETE" });
-  expect(resolveService("asks")).toMatchObject({ effective: "openrouter", held: true });
-  expect(await explanations()).toEqual(expected("openrouter"));
+  expect(resolveService("memory")).toMatchObject({ effective: "openrouter", held: true });
+  expect(await explanation()).toEqual(expected("openrouter"));
 
   await keyRoute("openai", { method: "PUT", body: JSON.stringify({ value: OPENAI }) });
-  expect(await explanations()).toEqual(expected("openai"));
+  expect(await explanation()).toEqual(expected("openai"));
 });
 
 /* The menu keeps one memory reading across its pages, so the memory page opened again after a choice under «Keys» is the same mount, read before the choice. */
@@ -1171,61 +1157,37 @@ for (const where of ["desktop", "phone"] as const) test(`${where}: with only an 
   expect(hintOf(document.body, "[data-memory-switch]")).toBe(say("en", "memoryPage.openai.explains"));
 });
 
-for (const outcome of ["kept", "refused"] as const) test(`«Asks you» left mounted beside the asks page names the provider the server holds once a choice is ${outcome}`, async () => {
+for (const outcome of ["kept", "refused"] as const) test(`a provider chosen under «Keys» while the memory switch is saving is named by it once the save is ${outcome}`, async () => {
   file("openai-api-key", `${OPENAI}\n`);
   serve();
-  const row = await mount(<AsksYouRow variant="menu" />);
-  const feature = await mount(<OpenAiFeaturePage feature="asks" />);
-  const hint = () => hintOf(row, "[data-asks-you-switch]");
-  expect(hint()).toBe(say("en", "asksYou.off"));
-  if (outcome === "refused") {
-    await click(radio(feature, "openai"));
-    refuse = (call) => call.method === "PUT" ? Response.json({ error: "write_failed", code: "write_failed" }, { status: 500 }) : null;
-    await click(radio(feature, "openrouter"));
-    expect(resolveService("asks").effective).toBe("openai");
-  } else {
-    await click(radio(feature, "openai"));
-  }
-  expect(hint()).toBe(say("en", "asksYou.openai.off"));
-});
-
-for (const outcome of ["kept", "refused"] as const) test(`a provider chosen under «Keys» while the «Asks you» and memory switches are saving is named by both once the save is ${outcome}`, async () => {
-  file("openai-api-key", `${OPENAI}\n`);
-  serve();
-  const host = await mount(<><AsksYouRow variant="menu" /><MemoryReadingProvider project={PROJECT}><MemoryPanel /></MemoryReadingProvider></>);
-  const hint = { asks: () => hintOf(host, "[data-asks-you-switch]"), memory: () => hintOf(host, "[data-memory-switch]") };
-  const checked = (selector: string) => host.querySelector(selector)!.getAttribute("aria-checked");
-  expect([hint.asks(), hint.memory()]).toEqual([say("en", "asksYou.off"), say("en", "memoryPage.explains")]);
-  const values = () => { const view = asksYouSettingView(); return { spent: usd(view.spentUsd, "en"), cap: usd(view.capUsd, "en") }; };
+  const host = await mount(<MemoryReadingProvider project={PROJECT}><MemoryPanel /></MemoryReadingProvider>);
+  const hint = () => hintOf(host, "[data-memory-switch]");
+  const checked = () => host.querySelector("[data-memory-switch]")!.getAttribute("aria-checked");
+  expect(hint()).toBe(say("en", "memoryPage.explains"));
   const released: (() => void)[] = [];
   holdSwitch = (release) => released.push(release);
   if (outcome === "refused") refuse = (call) => call.method === "PUT" && call.url !== "/api/openai-services" ? Response.json({ error: "write_failed" }, { status: 500 }) : null;
-  await click(host.querySelector("[data-asks-you-switch]"));
   await click(host.querySelector("[data-memory-switch]"));
-  expect(released).toHaveLength(2);
-  /* Both are chosen under «Keys» while the switches' answers, computed before the choice, are still on their way. */
-  for (const feature of ["asks", "memory"]) await services.PUT(browserRequest("/api/openai-services", { method: "PUT", body: JSON.stringify({ feature, provider: "openai" }) }));
-  await act(async () => { serviceSettled("asks"); serviceSettled("memory"); });
+  expect(released).toHaveLength(1);
+  /* Chosen under «Keys» while the switch's answer, computed before the choice, is still on its way. */
+  await services.PUT(browserRequest("/api/openai-services", { method: "PUT", body: JSON.stringify({ feature: "memory", provider: "openai" }) }));
+  await act(async () => { serviceSettled("memory"); });
   await settle();
   holdSwitch = null;
   for (const release of released.splice(0)) release();
   await settle();
-  expect(resolveService("asks").effective).toBe("openai");
   expect(resolveService("memory").effective).toBe("openai");
   if (outcome === "kept") {
-    expect([checked("[data-asks-you-switch]"), checked("[data-memory-switch]")]).toEqual(["true", "true"]);
-    expect([hint.asks(), hint.memory()]).toEqual([say("en", "asksYou.openai.on", values()), say("en", "memoryPage.openai.explains")]);
+    expect(checked()).toBe("true");
+    expect(hint()).toBe(say("en", "memoryPage.openai.explains"));
     return;
   }
-  /* Refused: each switch is off as the server holds it and says so in place. */
-  expect(asksYouSettingView().enabled).toBe(false);
-  expect([checked("[data-asks-you-switch]"), checked("[data-memory-switch]")]).toEqual(["false", "false"]);
-  expect(hint.asks()).toBe(say("en", "asksYou.failed"));
-  expect(hint.memory()).toBe(say("en", "memory.save.failed"));
-  /* The view each switch holds is the server's newer one: pressed again, the switch flips at once and names OpenAI. */
+  /* Refused: the switch is off as the server holds it and says so in place. */
+  expect(checked()).toBe("false");
+  expect(hint()).toBe(say("en", "memory.save.failed"));
+  /* The view the switch holds is the server's newer one: pressed again, it flips at once and names OpenAI. */
   refuse = null;
   holdSwitch = (release) => released.push(release);
-  await click(host.querySelector("[data-asks-you-switch]"));
   await click(host.querySelector("[data-memory-switch]"));
-  expect([hint.asks(), hint.memory()]).toEqual([say("en", "asksYou.openai.on", values()), say("en", "memoryPage.openai.explains")]);
+  expect(hint()).toBe(say("en", "memoryPage.openai.explains"));
 });
