@@ -552,6 +552,25 @@ empty («Nobody has answered anything for you yet»), busy (seven rows, two
 after the deadline, two without a memory line), and the chat lines; kanban
 and phone drivers at every width, language and theme.
 
+**As built.** `src/components/decisions/AnsweredForYou.tsx` reads
+`GET /api/legatus/decisions` on opening, on a board change and every 15 s
+while the page is visible, with «Show older» on the log's cursor. The read
+adds three fields so a row never says something false: each choice's
+`recommended` («Why» names the form's recommendation only when every option
+Legatus took was the recommended one, else «No reason recorded»), the card's
+`taskTitle`, and `current` when the operator or a member changed the decision
+afterwards (the row then shows that choice and drops «It's mine»). «Change»
+reads the one round and opens its questions under the row, held in the row's
+own state because the draft store drops drafts of decided rounds, with the
+shared comment seeded from the decision and «Save change» held until the
+answers pass the server's own check («Other» needs the comment). A round that
+is gone (404 or no round), replaced or has variants becomes the composer draft;
+a failed read says so on the row and «Change» tries again. A saved change shows
+on its row at once, on any page shown. A member is not
+offered the tab, because the read answers the owner alone; a refused read says
+so apart from the empty list. The chat lines moved to slice 7, which owns
+Legatus's feed.
+
 ---
 
 ## Slice 9 — Direct answers and the installation switch (#4490)
