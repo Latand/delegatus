@@ -113,6 +113,31 @@ test("an inactive Codex account adds its transcript backfill to the stored histo
   expect(fetchCalls).toEqual([]);
 });
 
+test("a full read of an inactive account carries the 5-hour windows its stored history names; a stored-only read carries none", async () => {
+  const id = createManagedClaudeAccount("Claude Windows").id;
+  const reset5h = NOW + 3 * 3_600;
+  const reading = (session: number, weekly: number) => ({
+    session: { usedPercent: session, resetsAt: reset5h, windowMinutes: 300 },
+    weekly: { usedPercent: weekly, resetsAt: NOW + 4 * 86_400, windowMinutes: 10_080 },
+    plan: "max", capturedAt: null,
+  });
+  recordLimitSample("claude", id, reading(5, 30), "live", (NOW - 7_200) * 1000);
+  recordLimitSample("claude", id, reading(15, 31), "live", (NOW - 6_600) * 1000);
+  observe("claude", id, 33, 300);
+  const full = await readAccountBurndown("claude", id);
+  const weekly = full!.claude!.weekly;
+  expect(weekly.fiveHour!.windows.map((window) => [window.end, window.readings, window.usedPercent])).toEqual([[reset5h, 2, 15]]);
+  // Nobody read the account between its two sessions of readings and the registry observation.
+  expect(weekly.fiveHour!.noData.map((span) => span.reason)).toEqual(["no-readings", "no-readings"]);
+  expect(weekly.hits).toEqual([]);
+  // The curve payload stays {t, remaining}: reset moments never reach it.
+  expect(weekly.samples.every((sample) => Object.keys(sample).sort().join() === "remaining,t")).toBe(true);
+  const stored = await readAccountBurndown("claude", id, { transcriptBackfill: false });
+  expect("fiveHour" in stored!.claude!.weekly).toBe(false);
+  expect("hits" in stored!.claude!.weekly).toBe(false);
+  expect(fetchCalls).toEqual([]);
+});
+
 test("opening the full Codex history twice reuses its transcript scan", async () => {
   const account = createManagedCodexAccount("Codex Cached Panel");
   const sessions = account.sessionsDir;

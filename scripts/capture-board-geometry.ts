@@ -108,7 +108,16 @@
  * names, the readout whole on the first screen, the dialog inside the
  * viewport, no "No history yet" text, 4.5:1 contrast on the readout and the
  * legend keys drawn with the chart's dashes (estimated and even pace dashed,
- * remaining solid). The phone's projects sheet carries only the resources
+ * remaining solid). Accounts H (Claude) and I (Codex) carry the 5-hour
+ * windows of their week (docs/design/limits-chart-5h-windows.md §6): each
+ * opens once per prototype variant (`llvProto.limitsGrid` 1, 2, 3), and the
+ * case requires the window, no-data and hit marks the fixture names, the grid
+ * legend keys without overlap, 3:1 on the hit mark and the hatch, the popover
+ * over the hit window naming the hit and its source (and, for I, the early end)
+ * inside the dialog, uncovered, clear of the readout and at 4.5:1, then focus
+ * on the running window, ArrowLeft to the stretch before it and an Escape that
+ * closes only the popover. Every other account draws no grid, and Account G
+ * shows the no-window note. The phone's projects sheet carries only the resources
  * footer, so no chart opens there; the phone's accounts screen opens each
  * account's chart, and `src/components/mobile/issue1671Evidence.browser.test.tsx`
  * ("account burndown chart on the phone") covers it.
@@ -269,6 +278,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { OPEN_LINKED_SETTINGS_EVENT } from "../src/components/links/openLinkedSettings";
 import { ENGINE_MODELS } from "../src/lib/agent/models";
 import { translate } from "../src/lib/i18n";
+import { isLimitsGridAccount, LIMITS_GRID_EXPECT, LIMITS_GRID_VARIANT_KEY, LIMITS_GRID_VARIANTS, limitsGridWeekly } from "../src/components/burndownGridFixture";
 import { ANTIGRAVITY_INSTALL_COMMAND } from "../src/lib/onboarding/agentInstallCommands";
 import { clampSeatHeight, SEAT_HEIGHT_VERSION, SEAT_MIN_HEIGHT, SEAT_STORAGE_KEY, seatMaxHeight } from "../src/components/kanban/kanbanSeatStore";
 import { SEAT_TRANSCRIPT_FLOOR_PX } from "../src/lib/composerScroll";
@@ -6068,7 +6078,7 @@ async function resourcesMain(): Promise<void> {
 /* BOARD_CAPTURE_CASE=limits-chart: the burndown chart of any account           */
 /* ------------------------------------------------------------------------- */
 
-type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h";
+type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h" | "grid" | "grid-event";
 
 interface LimitsChartAccount {
   engine: "claude" | "codex";
@@ -6092,6 +6102,11 @@ const LIMITS_CHART_ACCOUNTS: LimitsChartAccount[] = [
   { engine: "codex", id: "codex-e", label: "Account E", state: "none", active: false, usedPercent: null, estimated: 1, known: 0, readAgo: null },
   { engine: "codex", id: "codex-f", label: "Account F", state: "reset", active: false, usedPercent: 88, estimated: 1, known: 0, readAgo: 2 * 86_400 },
   { engine: "codex", id: "codex-g", label: "Account G", state: "no-5h", active: false, usedPercent: 18, estimated: 0, known: 1, readAgo: 300 },
+  /* The 5-hour grid on the week (docs/design/limits-chart-5h-windows.md §6): a reading hit, idle
+     stretches and a span with no readings; a provider refusal, both sources, an early reset, readings
+     with no reset moment and a weekly hit on the curve. Each is drawn in the three prototype variants. */
+  { engine: "claude", id: "claude-h", label: "Account H", state: "grid", active: false, usedPercent: 60, estimated: 1, known: 2, readAgo: 120 },
+  { engine: "codex", id: "codex-i", label: "Account I", state: "grid-event", active: false, usedPercent: 100, estimated: 0, known: 1, readAgo: 120 },
 ];
 
 const LIMITS_CHART_WEEK = 7 * 86_400;
@@ -6147,7 +6162,7 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
   };
   const unreported = (windowSeconds: number) => ({ windowStart: null, resetsAt: null, windowSeconds, samples: [], windowUnreported: true });
   const left = 100 - (account.usedPercent ?? 0);
-  const weekly = (() => {
+  const weekly = isLimitsGridAccount(account.id) ? limitsGridWeekly(account.id, now) : (() => {
     switch (account.state) {
       case "partial": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => [...dense(ws + 8 * 3600, ws + 86_400, 96, 80), ...dense(now - 86_400, now, 70, left)]);
       case "stale": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => dense(ws, now - 6 * 3600, 100, left));
@@ -6156,15 +6171,102 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
       default: return series(LIMITS_CHART_WEEK, 2 * 86_400, (ws) => dense(ws, now, 100, left));
     }
   })();
+  // Every account outside the grid cases reported no 5-hour window this week: the chart says so in one line.
+  const weeklyWithGrid = isLimitsGridAccount(account.id) ? weekly : { ...weekly, fiveHour: null };
   const session = account.state === "no-5h" || account.state === "partial" || account.state === "stale" || account.state === "reset"
     ? unreported(5 * 3600)
     : account.state === "none"
       ? series(5 * 3600, 3600, () => [], { windowStart: null, resetsAt: null, lastReading: null })
       : series(5 * 3600, 2 * 3600, (ws) => dense(ws, now, 100, 60));
   const payload = { claude: null as unknown, codex: null as unknown, claudeAccountId: null as string | null, codexAccountId: null as string | null, historySince: new Date((now - 8 * 86_400) * 1000).toISOString() };
-  if (engine === "claude") { payload.claude = { session, weekly }; payload.claudeAccountId = accountId; }
-  else { payload.codex = { session, weekly }; payload.codexAccountId = accountId; }
+  if (engine === "claude") { payload.claude = { session, weekly: weeklyWithGrid }; payload.claudeAccountId = accountId; }
+  else { payload.codex = { session, weekly: weeklyWithGrid }; payload.codexAccountId = accountId; }
   return payload;
+}
+
+/** The 5-hour grid as the open chart draws it: marks, legend, and the window popover when one is open. */
+function readLimitsGrid() {
+  const parse = (value: string) => {
+    const m = value.match(/rgba?\(([^)]+)\)/);
+    if (!m) return null;
+    const [r, g, b, a] = m[1]!.split(/[ ,/]+/).filter(Boolean).map(Number);
+    return { r: r!, g: g!, b: b!, a: a ?? 1 };
+  };
+  const lum = (c: { r: number; g: number; b: number }) => {
+    const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  };
+  const ratio = (fg: { r: number; g: number; b: number } | null, bg: { r: number; g: number; b: number } | null) => {
+    if (!fg || !bg) return null;
+    const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+    return Math.round(((hi! + 0.05) / (lo! + 0.05)) * 100) / 100;
+  };
+  const opaqueBackground = (start: Element | null) => {
+    for (let node: Element | null = start; node; node = node.parentElement) {
+      const c = parse(getComputedStyle(node).backgroundColor);
+      if (c && c.a >= 0.99) return c;
+    }
+    return null;
+  };
+  const textRects = (element: Element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5).map((r) => ({ x: r.x, y: r.y, w: r.width, h: r.height }));
+  };
+  const dialog = document.querySelector<HTMLElement>("[data-burndown-dialog]");
+  const chart = dialog?.querySelector('svg[role="img"]') ?? null;
+  const card = opaqueBackground(dialog ?? null);
+  const legendItems = [...(dialog?.querySelectorAll("[data-burndown-key]") ?? [])].map((key) => ({
+    kind: key.getAttribute("data-burndown-key"),
+    rects: key.parentElement ? textRects(key.parentElement) : [],
+  }));
+  const overlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) =>
+    a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
+  const legendOverlaps = legendItems.flatMap((item, i) => legendItems.slice(i + 1).flatMap((other) =>
+    item.rects.some((r) => other.rects.some((o) => overlap(r, o))) ? [`${item.kind}/${other.kind}`] : []));
+  const hitFill = chart?.querySelector("[data-burndown-hit]");
+  const hatchLine = chart?.querySelector("pattern line");
+  const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
+  const bubble = popover?.closest<HTMLElement>('[role="tooltip"]') ?? null;
+  const readout = dialog?.querySelector("[data-burndown-readout]");
+  let popoverReport: Record<string, unknown> | null = null;
+  if (popover && bubble) {
+    const lines = [...popover.querySelectorAll<HTMLElement>("[data-line]")];
+    const rects = lines.flatMap((line) => textRects(line));
+    // The bubble ignores the pointer; let it answer elementFromPoint while it is measured.
+    const before = bubble.style.pointerEvents;
+    bubble.style.pointerEvents = "auto";
+    const covered = rects.some((r) => { const hit = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); return !hit || !bubble.contains(hit); });
+    bubble.style.pointerEvents = before;
+    const raised = opaqueBackground(bubble);
+    popoverReport = {
+      state: popover.getAttribute("data-state"),
+      lines: lines.map((line) => (line.textContent ?? "").trim()),
+      rects,
+      covered,
+      overReadout: readout ? rects.some((r) => textRects(readout).some((o) => overlap(r, o))) : false,
+      contrast: lines.map((line) => ratio(parse(getComputedStyle(line).color), raised)),
+      box: (() => { const b = bubble.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; })(),
+    };
+  }
+  const column = dialog?.querySelector<HTMLElement>("[data-burndown-column]")?.getBoundingClientRect();
+  const plot = dialog?.querySelector<HTMLElement>("[data-burndown-plot]")?.getBoundingClientRect();
+  return {
+    variant: chart?.getAttribute("data-proto-grid-variant") ?? null,
+    windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
+    noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
+    hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
+    keys: legendItems.map((item) => item.kind),
+    legendOverlaps,
+    hitContrast: hitFill ? ratio(parse(getComputedStyle(hitFill).fill), card) : null,
+    hatchContrast: hatchLine ? ratio(parse(getComputedStyle(hatchLine).stroke), card) : null,
+    note: dialog?.querySelector("[data-burndown-grid-note]")?.textContent ?? null,
+    plot: plot ? { x: plot.x, y: plot.y, w: plot.width, h: plot.height } : null,
+    column: column ? { x: column.x, w: column.width } : null,
+    dialog: (() => { const b = dialog?.getBoundingClientRect(); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })(),
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    popover: popoverReport,
+  };
 }
 
 /** Contrast of a text range against the first opaque background above it, and
@@ -6224,6 +6326,70 @@ function readLimitsChart() {
   };
 }
 
+/** The 5-hour grid of one grid account in one variant: its marks and legend, the popover over the
+    hit window (status first, inside the dialog, uncovered, clear of the readout, 4.5:1), the arrow
+    keys and the Escape order. Frames `limits-chart-{tag}.png` (taken by the caller) and `…-hover.png`. */
+async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", variant: number, grid: ReturnType<typeof readLimitsGrid>,
+  must: (ok: boolean, message: string) => void): Promise<void> {
+  if (!isLimitsGridAccount(accountId)) return;
+  const expected = LIMITS_GRID_EXPECT[accountId];
+  must(grid.variant === String(variant), `${tag}: the chart draws variant ${grid.variant}`);
+  must(grid.windows === expected.windows, `${tag}: ${grid.windows} window marks, expected ${expected.windows}`);
+  must(JSON.stringify(grid.noData) === JSON.stringify(expected.noData), `${tag}: no-data spans ${JSON.stringify(grid.noData)}, expected ${JSON.stringify(expected.noData)}`);
+  must(JSON.stringify(grid.hits) === JSON.stringify(expected.hitSources), `${tag}: hit marks ${JSON.stringify(grid.hits)}, expected ${JSON.stringify(expected.hitSources)}`);
+  must(["window", "nodata", "hit"].every((kind) => grid.keys.includes(kind)), `${tag}: the legend keys ${JSON.stringify(grid.keys)}`);
+  must(grid.legendOverlaps.length === 0, `${tag}: legend items overlap: ${grid.legendOverlaps.join(", ")}`);
+  must(grid.hitContrast !== null && grid.hitContrast >= 3, `${tag}: the hit mark contrast ${grid.hitContrast}`);
+  must(grid.hatchContrast !== null && grid.hatchContrast >= 3, `${tag}: the hatch stroke contrast ${grid.hatchContrast}`);
+  must(grid.plot !== null && grid.plot.h >= 44, `${tag}: the plot is ${grid.plot?.h ?? "missing"} px high`);
+  /* Hover the centre of the hit window's column. */
+  const mark = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]').nth(expected.hitWindow.index);
+  const box = await mark.boundingBox();
+  if (!box || !grid.plot) { must(false, `${tag}: the hit window has no box`); return; }
+  await page.mouse.move(box.x + box.width / 2, grid.plot.y + grid.plot.h / 2);
+  await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
+  await page.waitForTimeout(120);
+  const hover = await page.evaluate(readLimitsGrid);
+  const pop = hover.popover as { state: string; lines: string[]; rects: { x: number; y: number; w: number; h: number }[]; covered: boolean; overReadout: boolean; contrast: (number | null)[] } | null;
+  if (!pop) { must(false, `${tag}: hovering the hit window opened no popover`); return; }
+  const stem = (key: Parameters<typeof translate>[1], params: Record<string, string>) =>
+    translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
+  must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
+  must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001", source: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
+  for (const source of expected.sources) {
+    const word = translate(lang, source === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider");
+    must(pop.lines[0]!.includes(word), `${tag}: line 1 «${pop.lines[0]}» does not name «${word}»`);
+  }
+  if (expected.earlyEnd) must((pop.lines[1] ?? "").includes(stem("burndown.grid.endedEarly", { span: "\u0001" })), `${tag}: line 2 «${pop.lines[1]}» does not say the window ended early`);
+  must(pop.lines.length <= 3, `${tag}: the popover has ${pop.lines.length} lines`);
+  if (hover.dialog) {
+    const d = hover.dialog;
+    for (const r of pop.rects) {
+      must(r.x >= 0 && r.y >= 0 && r.x + r.w <= hover.viewport.w && r.y + r.h <= hover.viewport.h, `${tag}: a popover line at ${JSON.stringify(r)} leaves the viewport`);
+      must(r.x >= d.x - 1 && r.x + r.w <= d.x + d.w + 1 && r.y >= d.y - 1 && r.y + r.h <= d.y + d.h + 1, `${tag}: a popover line at ${JSON.stringify(r)} leaves the dialog`);
+    }
+  }
+  must(!pop.covered, `${tag}: something covers the popover`);
+  must(!pop.overReadout, `${tag}: the popover overlaps the readout`);
+  must(pop.contrast.every((c) => c !== null && c >= 4.5), `${tag}: popover line contrast ${JSON.stringify(pop.contrast)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-hover.png`) });
+  /* Keys: focus selects the running window, ArrowLeft moves to the stretch before it, Escape closes only the popover. */
+  await page.mouse.move(1, 1);
+  await page.waitForSelector("[data-burndown-window-popover]", { state: "detached", timeout: 2_000 }).catch(() => must(false, `${tag}: leaving the plot did not close the popover`));
+  await page.focus("[data-burndown-dialog] [data-burndown-plot]");
+  await page.waitForTimeout(80);
+  const focused = await page.evaluate(readLimitsGrid);
+  must((focused.popover as { state?: string } | null)?.state === "running", `${tag}: focus selects «${(focused.popover as { state?: string } | null)?.state}», not the running window`);
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(80);
+  const moved = await page.evaluate(readLimitsGrid);
+  must(moved.popover !== null && moved.column !== null && focused.column !== null && moved.column.x < focused.column.x, `${tag}: ArrowLeft did not move the selection left (${JSON.stringify(focused.column)} → ${JSON.stringify(moved.column)})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  const escaped = await page.evaluate(readLimitsGrid);
+  must(escaped.popover === null && escaped.dialog !== null, `${tag}: the first Escape left popover=${escaped.popover !== null} dialog=${escaped.dialog !== null}`);
+}
+
 async function limitsChartMain(): Promise<void> {
   seedHome();
   const failures: string[] = [];
@@ -6268,9 +6434,11 @@ async function limitsChartMain(): Promise<void> {
       await page.goto(`${baseUrl}/`);
       await page.waitForSelector('[data-footer-chart="claude-a"]', { timeout: 30_000 }).catch(() => {});
       const targets = LIMITS_CHART_ACCOUNTS.map((account) => account.id);
-      for (const id of targets) {
+      for (const id of targets) for (const variant of isLimitsGridAccount(id) ? LIMITS_GRID_VARIANTS : [null]) {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
-        const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
+        const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}${variant === null ? "" : `-v${variant}`}`;
+        /* The prototype reads its drawing when the chart mounts. */
+        if (variant !== null) await page.evaluate(([key, value]) => localStorage.setItem(key!, value!), [LIMITS_GRID_VARIANT_KEY, String(variant)]);
         const trigger = page.locator(`[data-footer-chart="${id}"]`);
         if (!(await trigger.count())) { must(false, `${tag}: no chart button for ${account.label}`); continue; }
         await trigger.scrollIntoViewIfNeeded();
@@ -6333,7 +6501,14 @@ async function limitsChartMain(): Promise<void> {
           else must(!session.hasChart && /5h|5 год/.test(session.text), `${tag}: the 5h tab does not name the missing window`);
           await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-5h.png`) });
         }
-        report[tag] = open;
+        const grid = await page.evaluate(readLimitsGrid);
+        if (variant === null) {
+          must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
+          if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
+        } else {
+          await checkLimitsGrid(page, tag, account.id, shot.lang, variant, grid, must);
+        }
+        report[tag] = { ...open, grid };
         await page.keyboard.press("Escape");
         await page.waitForSelector('[role="dialog"] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
       }

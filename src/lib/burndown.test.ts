@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { buildSeries, burndownForAccount, burndownSegments, computePace, GAP_S, idealRemaining, mergeSamples, WINDOW_SECONDS } from "./burndown";
-import type { BurndownPayload, BurndownSeries, EngineBurndown } from "./types";
+import { buildSeries, burndownForAccount, burndownSegments, computePace, drawnStart, fiveHourGrid, GAP_S, gridSegments, idealRemaining, mergeSamples, RESET_JITTER_S, WINDOW_SECONDS, type FiveHourGridInput } from "./burndown";
+import type { BurndownPayload, BurndownSeries, EngineBurndown, LimitSample, StoredLimitSample } from "./types";
 
 const start = 1_000_000;
 const week = WINDOW_SECONDS.weekly;
@@ -267,4 +267,185 @@ test("buildSeries without a live reading charts the stored history and reports i
   const series = buildSeries(forward, [], null, NOW, week, NOW + 86_400);
   expect(series.samples).toEqual(forward);
   expect(series.lastReading).toEqual(forward[1]);
+});
+
+/* ------------------------------------------------------- 5-hour windows */
+
+const H5 = WINDOW_SECONDS.session;
+const W0 = 1_800_000_000;
+const W1 = W0 + week;
+
+/** Read times every five minutes from `a` through `b`. */
+const every = (a: number, b: number, step = 300): number[] => Array.from({ length: Math.floor((b - a) / step) + 1 }, (_, i) => a + i * step);
+const weeklyAt = (times: number[], remaining: (t: number) => number = () => 80): LimitSample[] => times.map((t) => ({ t, remaining: remaining(t) }));
+const sessionAt = (times: number[], resetsAt: number | undefined, used: (i: number) => number): StoredLimitSample[] =>
+  times.map((t, i) => (resetsAt === undefined ? { t, remaining: 100 - used(i) } : { t, remaining: 100 - used(i), resetsAt }));
+const gridOf = (over: Partial<FiveHourGridInput>) => fiveHourGrid({
+  session: [], weekly: [], limitEvents: [], from: W0, to: W1, windowSeconds: H5, now: W0 + 2 * 86_400, sessionReported: false, ...over,
+});
+
+test("fiveHourGrid places consecutive windows where their reset moments say", () => {
+  const a = W0 + 3600, endA = a + H5, endB = endA + H5, now = endB + 600;
+  const session = [
+    ...sessionAt(every(a, endA - 300), endA, (i) => Math.min(40, i)),
+    ...sessionAt(every(endA, endB - 300), endB, (i) => Math.min(25, i)),
+  ];
+  const { fiveHour, hits } = gridOf({ session, weekly: weeklyAt(every(W0, now)), now });
+  expect(fiveHour!.windows.map((w) => [w.start, w.end, w.endedAt, w.usedPercent, w.readings])).toEqual([[a, endA, endA, 40, 60], [endA, endB, endB, 25, 60]]);
+  expect(fiveHour!.windows[0]!.firstReadingAt).toBe(a);
+  expect(fiveHour!.windows[0]!.lastReadingAt).toBe(endA - 300);
+  expect(fiveHour!.windowSeconds).toBe(H5);
+  expect(fiveHour!.noData).toEqual([]);
+  expect(hits).toEqual([]);
+});
+
+test("fiveHourGrid merges reset moments within the jitter and splits them beyond it", () => {
+  const reset = W0 + 600 + 3 * 3600;
+  const weekly = weeklyAt(every(W0, W0 + 1200));
+  const merged = gridOf({ now: W0 + 1200, weekly, session: [{ t: W0 + 600, remaining: 90, resetsAt: reset }, { t: W0 + 900, remaining: 88, resetsAt: reset + RESET_JITTER_S - 1 }] });
+  expect(merged.fiveHour!.windows.map((w) => [w.end, w.readings])).toEqual([[reset + RESET_JITTER_S - 1, 2]]);
+  const split = gridOf({ now: W0 + 1200, weekly, session: [{ t: W0 + 600, remaining: 90, resetsAt: reset }, { t: W0 + 900, remaining: 88, resetsAt: reset + RESET_JITTER_S + 1 }] });
+  expect(split.fiveHour!.windows).toHaveLength(2);
+});
+
+test("fiveHourGrid rejoins interleaved readings to their own window", () => {
+  // B opened after A's first reading; its reading comes between two of A's, as a backfill row lands between forward rows.
+  const resetA = W0 + 3 * 3600, resetB = W0 + 900 + H5 - 60;
+  const session: StoredLimitSample[] = [
+    { t: W0 + 600, remaining: 90, resetsAt: resetA },
+    { t: W0 + 900, remaining: 70, resetsAt: resetB },
+    { t: W0 + 1200, remaining: 85, resetsAt: resetA + 30 },
+  ];
+  const { fiveHour } = gridOf({ now: W0 + 1500, weekly: weeklyAt(every(W0, W0 + 1500)), session });
+  expect(fiveHour!.windows.map((w) => [w.end, w.readings, w.usedPercent])).toEqual([[resetA + 30, 2, 15], [resetB, 1, 30]]);
+});
+
+test("fiveHourGrid ends a window early where the next one began, never before its own last reading", () => {
+  const a = W0 + 3600, endA = a + H5;
+  // A reset two hours in: the next window's first request comes ten minutes after the last reading.
+  const nextFirst = a + 7200 + 600, endB = nextFirst + H5;
+  const session = [...sessionAt(every(a, a + 7200), endA, (i) => i), ...sessionAt(every(nextFirst, nextFirst + 3600), endB, () => 5)];
+  const now = nextFirst + 3600;
+  const { fiveHour } = gridOf({ now, weekly: weeklyAt(every(W0, now)), session });
+  const [first, second] = fiveHour!.windows;
+  expect(first!.end).toBe(endA);
+  expect(first!.endedAt).toBe(nextFirst);
+  expect(drawnStart(fiveHour!.windows, 1)).toBe(second!.start);
+  // The provider places the next window's opening before this one's last reading: it is drawn from that reading.
+  const lateStart = a + 7200 - 900;
+  const overlap = gridOf({ now, weekly: weeklyAt(every(W0, now)), session: [...sessionAt(every(a, a + 7200), endA, (i) => i), ...sessionAt(every(a + 7500, a + 9000), lateStart + H5, () => 5)] });
+  expect(overlap.fiveHour!.windows[0]!.endedAt).toBe(a + 7200);
+  expect(drawnStart(overlap.fiveHour!.windows, 1)).toBe(a + 7200);
+  const columns = gridSegments(overlap.fiveHour!, W0, now).filter((segment) => segment.kind === "window");
+  expect(columns[0]!.to).toBeLessThanOrEqual(columns[1]!.from);
+});
+
+test("fiveHourGrid calls a read gap of 19 minutes observed and one of 21 minutes no data", () => {
+  const gapAt = W0 + 3600;
+  const reads = (gap: number) => weeklyAt([...every(W0, gapAt), ...every(gapAt + gap, gapAt + gap + 3600)]);
+  const observed = gridOf({ now: gapAt + 19 * 60 + 3600, weekly: reads(19 * 60), sessionReported: true });
+  expect(observed.fiveHour!.noData).toEqual([]);
+  const missing = gridOf({ now: gapAt + 21 * 60 + 3600, weekly: reads(21 * 60), sessionReported: true });
+  expect(missing.fiveHour!.noData).toEqual([{ from: gapAt, to: gapAt + 21 * 60, reason: "no-readings" }]);
+});
+
+test("fiveHourGrid counts the lead and the tail as no data only past the gap threshold", () => {
+  const atEdge = (offset: number) => {
+    const first = W0 + GAP_S + offset;
+    const last = first + 300 * 24;
+    return gridOf({ now: last + GAP_S + offset, weekly: weeklyAt(every(first, last)), sessionReported: true });
+  };
+  expect(atEdge(0).fiveHour!.noData).toEqual([]);
+  const past = atEdge(1);
+  const last = W0 + GAP_S + 1 + 300 * 24;
+  expect(past.fiveHour!.noData).toEqual([
+    { from: W0, to: W0 + GAP_S + 1, reason: "no-readings" },
+    { from: last, to: last + GAP_S + 1, reason: "no-readings" },
+  ]);
+});
+
+test("fiveHourGrid reads a session sample whose reset already passed as idle", () => {
+  const times = every(W0, W0 + 3600);
+  const { fiveHour } = gridOf({ now: W0 + 3600, weekly: weeklyAt(times), session: times.map((t) => ({ t, remaining: 100, resetsAt: t - 10 })) });
+  expect(fiveHour!.windows).toEqual([]);
+  expect(fiveHour!.noData).toEqual([]);
+  expect(gridSegments(fiveHour!, W0, W0 + 3600)).toEqual([{ kind: "idle", from: W0, to: W0 + 3600 }]);
+});
+
+test("fiveHourGrid reads a weekly reading with no session window as idle when the plan reports one", () => {
+  const { fiveHour } = gridOf({ now: W0 + 3600, weekly: weeklyAt(every(W0, W0 + 3600)), sessionReported: true });
+  expect(fiveHour).toEqual({ windowSeconds: H5, windows: [], noData: [] });
+});
+
+test("fiveHourGrid marks session readings without a reset moment as their own no-data span", () => {
+  const known = W0 + 7200 + 300, reset = known + H5;
+  const session = [...sessionAt(every(W0, W0 + 7200), undefined, () => 10), ...sessionAt(every(known, known + 1800), reset, () => 12)];
+  const now = known + 1800;
+  const { fiveHour } = gridOf({ now, weekly: weeklyAt(every(W0, now)), session });
+  expect(fiveHour!.noData).toEqual([{ from: W0, to: known, reason: "no-reset-moment" }]);
+  expect(fiveHour!.windows.map((w) => w.end)).toEqual([reset]);
+  // With no reset moment anywhere the grid still exists, so the chart never claims the plan has no 5-hour window.
+  const old = gridOf({ now: W0 + 7200, weekly: weeklyAt(every(W0, W0 + 7200)), session: sessionAt(every(W0, W0 + 7200), undefined, () => 10) });
+  expect(old.fiveHour).not.toBeNull();
+  expect(old.fiveHour!.noData.map((span) => [span.from, span.reason])).toEqual([[W0, "no-reset-moment"]]);
+});
+
+test("fiveHourGrid marks a reading hit and attributes refusals by the governing window", () => {
+  const a = W0 + 3600, endA = a + H5;
+  const b = endA + 3600, endB = b + H5;
+  const c = endB + 3600, endC = c + H5;
+  const now = endC + 600;
+  const session = [
+    ...sessionAt(every(a, a + 7200), endA, (i) => Math.min(100, i * 5)),
+    ...sessionAt(every(b, b + 10_800), endB, () => 70),
+    ...sessionAt(every(c, c + 3600), endC, () => 20),
+  ];
+  const weekly = weeklyAt(every(W0, now), (t) => (t >= c ? 5 : 60));
+  const refusedA = a + 6300, refusedB = b + 10_800 + 60, refusedWeek = c + 3600;
+  const { fiveHour, hits } = gridOf({ now, weekly, session, limitEvents: [refusedA, refusedB, refusedWeek] });
+  const [windowA, windowB, windowC] = fiveHour!.windows;
+  // The reading reached 100% at the twentieth read; the later refusal adds its source and keeps the earlier moment.
+  expect(windowA!.hit).toEqual({ at: a + 6000, sources: ["reading", "provider-event"] });
+  // 70% used in the 5-hour window against 40% of the week: the 5-hour window refused.
+  expect(windowB!.hit).toEqual({ at: refusedB, sources: ["provider-event"] });
+  // 20% against 95%: the week refused.
+  expect(windowC!.hit).toBeNull();
+  expect(hits).toEqual([{ at: refusedWeek, sources: ["provider-event"] }]);
+});
+
+test("fiveHourGrid gives one weekly hit per run of 0% readings and joins a refusal inside it", () => {
+  const empty = W0 + 7200, now = W0 + 4 * 3600;
+  const weekly = weeklyAt(every(W0, now), (t) => (t >= empty && t < empty + 3600 ? 0 : t >= empty + 7200 ? 0 : 30));
+  const { hits } = gridOf({ now, weekly, sessionReported: true, limitEvents: [empty + 600] });
+  expect(hits).toEqual([{ at: empty, sources: ["reading", "provider-event"] }, { at: empty + 7200, sources: ["reading"] }]);
+});
+
+test("fiveHourGrid is null when the account reported no 5-hour window this week", () => {
+  const { fiveHour, hits } = gridOf({ now: W0 + 3600, weekly: weeklyAt(every(W0, W0 + 3600)) });
+  expect(fiveHour).toBeNull();
+  expect(hits).toEqual([]);
+});
+
+test("fiveHourGrid keeps the running window past now and the grid splits the rest into idle and no data", () => {
+  const now = W0 + 12 * 3600;
+  const a = now - 3600, endA = a + H5;
+  const session = sessionAt(every(a, now), endA, (i) => i);
+  // Read from the start, then nobody read for two hours before the window opened.
+  const weekly = weeklyAt([...every(W0, W0 + 8 * 3600), ...every(a, now)]);
+  const { fiveHour } = gridOf({ now, weekly, session });
+  expect(fiveHour!.windows.map((w) => [w.start, w.endedAt])).toEqual([[a, endA]]);
+  expect(endA).toBeGreaterThan(now);
+  const parts = gridSegments(fiveHour!, W0, now);
+  expect(parts.map((part) => [part.kind, part.from, part.to])).toEqual([
+    ["idle", W0, W0 + 8 * 3600],
+    ["no-data", W0 + 8 * 3600, a],
+    ["window", a, endA],
+  ]);
+});
+
+test("fiveHourGrid keeps the reading that names its window when two share a second", () => {
+  const t0 = W0 + 600, reset = t0 + H5;
+  const { fiveHour } = gridOf({ now: t0 + 300, weekly: weeklyAt(every(W0, t0 + 300)), session: [{ t: t0, remaining: 90 }, { t: t0, remaining: 90, resetsAt: reset }] });
+  expect(fiveHour!.windows.map((w) => w.end)).toEqual([reset]);
+  expect(fiveHour!.noData).toEqual([]);
 });

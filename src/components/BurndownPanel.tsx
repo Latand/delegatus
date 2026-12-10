@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 
-import { buildSeries, burndownForAccount, burndownSegments, computePace, idealRemaining, WINDOW_SECONDS, type BurndownSegments, type WindowKey } from "@/lib/burndown";
-import { getLocale, useLocale } from "@/lib/i18n";
+import { buildSeries, burndownForAccount, burndownSegments, computePace, GAP_S, gridSegments, idealRemaining, WINDOW_SECONDS, type BurndownSegments, type GridSegment, type WindowKey } from "@/lib/burndown";
+import { getLocale, useLocale, type TFunction } from "@/lib/i18n";
 import { handleOverlayEscape } from "@/lib/overlay";
-import type { BurndownPayload, BurndownSeries, EngineLimits, LimitSample } from "@/lib/types";
+import type { BurndownPayload, BurndownSeries, EngineLimits, FiveHourGrid, LimitHit, LimitSample } from "@/lib/types";
 
 import { X } from "./icons";
-import { windowLabel } from "./rateLimit";
+import { formatResetEta, windowLabel } from "./rateLimit";
+import { TooltipBubble, type BubblePosition } from "./TooltipBubble";
 import { engineTintOf } from "./utils";
 import { Z } from "@/components/layers";
 
@@ -71,10 +72,9 @@ function fmtReadingMoment(unix: number, now: number): string {
     has to assume (a gap in the history, the span since the last reading, a
     window nobody has read yet) is drawn dashed, in the same colour. Stretches to
     the panel width; non-scaling strokes keep the lines crisp. */
-function BurndownChart({ series, segments, tint, now }: { series: BurndownSeries; segments: BurndownSegments; tint: string; now: number }) {
-  const { windowStart, resetsAt, windowSeconds, samples } = series;
-  const x0 = windowStart ?? samples[0]?.t ?? now - windowSeconds;
-  const x1 = resetsAt ?? Math.max(now, samples[samples.length - 1]?.t ?? now);
+function BurndownChart({ series, segments, tint, now, grid = null }: { series: BurndownSeries; segments: BurndownSegments; tint: string; now: number; grid?: GridDrawing | null }) {
+  const { windowStart, resetsAt, samples } = series;
+  const { x0, x1 } = chartXRange(series, now);
   const span = x1 > x0 ? x1 - x0 : 1;
   const xScale = (t: number) => PAD.l + (Math.max(x0, Math.min(x1, t)) - x0) / span * PW;
   const yScale = (pct: number) => PAD.t + LEVEL_INSET + (100 - Math.max(0, Math.min(100, pct))) / 100 * (PH - 2 * LEVEL_INSET);
@@ -90,9 +90,10 @@ function BurndownChart({ series, segments, tint, now }: { series: BurndownSeries
   const nowX = xScale(now);
 
   return (
-    <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className="h-[150px] w-full" role="img">
-      {/* Plot frame + 50% guide */}
+    <svg viewBox={`0 0 ${VB_W} ${VB_H}`} preserveAspectRatio="none" className="h-[150px] w-full" role="img" data-proto-grid-variant={grid ? grid.variant : undefined}>
+      {/* Plot frame + 50% guide. The frame stays the plot's first rect: the drivers measure levels against it. */}
       <rect x={PAD.l} y={PAD.t} width={PW} height={PH} className="fill-none stroke-border" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+      {grid ? <GridUnder grid={grid} xScale={xScale} /> : null}
       <line x1={PAD.l} y1={yScale(50)} x2={PAD.l + PW} y2={yScale(50)} className="stroke-border" strokeWidth={1} strokeDasharray="2 3" vectorEffect="non-scaling-stroke" opacity={0.6} />
       {idealPath ? (
         <path d={idealPath} className="fill-none stroke-muted" strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke" opacity={0.7} />
@@ -113,6 +114,255 @@ function BurndownChart({ series, segments, tint, now }: { series: BurndownSeries
       {now > x0 && now < x1 ? (
         <line x1={nowX} y1={PAD.t} x2={nowX} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" opacity={0.7} />
       ) : null}
+      {grid ? <GridOver grid={grid} xScale={xScale} yZero={yScale(0)} tint={tint} /> : null}
+    </svg>
+  );
+}
+
+/** The x range the chart spans: the window, else what was read. */
+function chartXRange(series: BurndownSeries, now: number): { x0: number; x1: number } {
+  const { windowStart, resetsAt, windowSeconds, samples } = series;
+  const x0 = windowStart ?? samples[0]?.t ?? now - windowSeconds;
+  const x1 = resetsAt ?? Math.max(now, samples[samples.length - 1]?.t ?? now);
+  return { x0, x1 };
+}
+
+/* ------------------------------------------------- 5-hour windows on the week */
+
+/** Prototype switch for the three drawings (docs/design/limits-chart-5h-windows.md §5.2).
+    The publish stage keeps the chosen one and deletes this. */
+const PROTO_GRID_KEY = "llvProto.limitsGrid";
+type GridVariant = 1 | 2 | 3;
+
+function protoGridVariant(): GridVariant {
+  try {
+    const value = globalThis.localStorage?.getItem(PROTO_GRID_KEY);
+    return value === "2" ? 2 : value === "3" ? 3 : 1;
+  } catch {
+    return 1;
+  }
+}
+
+/** Strip in the bottom inset, under the 0% line (variant 2). */
+const STRIP_Y = 137;
+const STRIP_H = 7;
+/** Where a 5-hour hit sits: on the plot's top edge, or on the strip. */
+const HIT_Y = PAD.t + 5;
+
+interface GridDrawing {
+  variant: GridVariant;
+  fiveHour: FiveHourGrid;
+  hits: LimitHit[];
+  segments: GridSegment[];
+  selected: GridSegment | null;
+  hatchId: string;
+}
+
+function hitSource(hit: LimitHit): string {
+  return hit.sources.length > 1 ? "both" : hit.sources[0] ?? "reading";
+}
+
+/** What lies under the curve: the hatch, the window lines or columns, and the selection. */
+function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) => number }) {
+  const { variant, fiveHour, segments, selected, hatchId } = grid;
+  const windows = segments.flatMap((segment) => (segment.kind === "window" ? [segment] : []));
+  const column = (from: number, to: number) => ({ x: xScale(from), width: Math.max(0, xScale(to) - xScale(from)) });
+  return (
+    <g data-burndown-grid="">
+      <defs>
+        <pattern id={hatchId} patternUnits="userSpaceOnUse" width={4} height={4} patternTransform="rotate(45)">
+          <line x1={0} y1={0} x2={0} y2={4} className="stroke-muted" strokeWidth={1} />
+        </pattern>
+      </defs>
+      {variant !== 2 ? fiveHour.noData.map((span) => (
+        <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...column(span.from, span.to)} y={PAD.t} height={PH} fill={`url(#${hatchId})`} />
+      )) : null}
+      {variant !== 2 && selected ? (
+        <rect data-burndown-selected="" {...column(selected.from, selected.to)} y={PAD.t} height={PH} className="fill-accent" opacity={0.1} />
+      ) : null}
+      {variant === 1 ? windows.map((segment, i) => {
+        const on = selected === segment;
+        const previous = i > 0 ? windows[i - 1]! : null;
+        // The start gets its own line only where no window ended just before it.
+        const ownStart = !previous || segment.from - previous.to > 60;
+        const line = (t: number) => (
+          <line x1={xScale(t)} y1={PAD.t} x2={xScale(t)} y2={PAD.t + PH} className={on ? "stroke-accent" : "stroke-border"} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+        );
+        return (
+          <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
+            {ownStart || on ? line(segment.from) : null}
+            {line(segment.to)}
+          </g>
+        );
+      }) : null}
+      {variant === 3 ? windows.map((segment, i) => {
+        const on = selected === segment;
+        return (
+          <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
+            <rect {...column(segment.from, segment.to)} y={PAD.t} height={PH} className={i % 2 === 0 ? "fill-sunken" : "fill-transparent"} opacity={0.6} />
+            {on ? (
+              <>
+                <line x1={xScale(segment.from)} y1={PAD.t} x2={xScale(segment.from)} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                <line x1={xScale(segment.to)} y1={PAD.t} x2={xScale(segment.to)} y2={PAD.t + PH} className="stroke-accent" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+              </>
+            ) : null}
+          </g>
+        );
+      }) : null}
+    </g>
+  );
+}
+
+/** What lies over the curve: the strip (variant 2) and the limit-hit marks. */
+function GridOver({ grid, xScale, yZero, tint }: { grid: GridDrawing; xScale: (t: number) => number; yZero: number; tint: string }) {
+  const { variant, fiveHour, hits, segments, selected, hatchId } = grid;
+  const hitY = variant === 2 ? STRIP_Y : HIT_Y;
+  const strip = (from: number, to: number) => {
+    const x = xScale(from) + 0.5;
+    return { x, width: Math.max(0.5, xScale(to) - 0.5 - x), y: STRIP_Y, height: STRIP_H };
+  };
+  return (
+    <g data-burndown-grid-over="">
+      {variant === 2 ? (
+        <>
+          {fiveHour.noData.map((span) => (
+            <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...strip(span.from, span.to)} fill={`url(#${hatchId})`} />
+          ))}
+          {segments.map((segment) => segment.kind === "window" ? (
+            <rect key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={selected === segment ? "" : undefined}
+              {...strip(segment.from, segment.to)} fill={tint} fillOpacity={0.25 + 0.6 * segment.window.usedPercent / 100} />
+          ) : null)}
+          {selected ? (
+            <rect data-burndown-selected="" {...strip(selected.from, selected.to)} fill="none" className="stroke-accent" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+          ) : null}
+        </>
+      ) : null}
+      {fiveHour.windows.flatMap((window) => window.hit ? [window.hit] : []).map((hit) => (
+        <circle key={`h${hit.at}`} data-burndown-hit="" data-hit-kind="5h" data-source={hitSource(hit)} cx={xScale(hit.at)} cy={hitY} r={3} className="fill-danger" stroke="var(--surface-card)" strokeWidth={1} />
+      ))}
+      {hits.map((hit) => (
+        <circle key={`wh${hit.at}`} data-burndown-hit="" data-hit-kind="weekly" data-source={hitSource(hit)} cx={xScale(hit.at)} cy={yZero} r={3} className="fill-danger" stroke="var(--surface-card)" strokeWidth={1} />
+      ))}
+    </g>
+  );
+}
+
+/** The span a window or stretch covers, in local time: the date is named
+    once per calendar day and left out for today. */
+function fmtSpan(from: number, to: number, now: number): string {
+  const a = new Date(from * 1000);
+  const b = new Date(to * 1000);
+  if (sameCalendarDay(a, b)) {
+    return sameCalendarDay(a, new Date(now * 1000)) ? `${clockOf(a)} – ${clockOf(b)}` : `${dayOf(a)}, ${clockOf(a)} – ${clockOf(b)}`;
+  }
+  return `${dayOf(a)}, ${clockOf(a)} – ${dayOf(b)}, ${clockOf(b)}`;
+}
+
+export type GridPopoverTone = "danger" | "warning" | "accent" | "muted" | "hollow";
+export type GridPopoverState = "running" | "ended" | "hit" | "no-readings" | "no-reset-moment" | "idle";
+
+/** The popover of a selected stretch: status first, at most three lines, no identifiers. */
+export function gridPopover(t: TFunction, segment: GridSegment, weeklyHits: readonly LimitHit[], now: number): { state: GridPopoverState; tone: GridPopoverTone; lines: string[] } {
+  const source = (hit: LimitHit) => hit.sources.map((item) => t(item === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider")).join(", ");
+  const weeklyHit = weeklyHits.find((hit) => hit.at >= segment.from && hit.at < segment.to) ?? null;
+  const weeklyLine = weeklyHit ? t("burndown.grid.weeklyHit", { at: fmtReadingMoment(weeklyHit.at, now), source: source(weeklyHit) }) : null;
+  if (segment.kind === "window") {
+    const window = segment.window;
+    const running = now < window.endedAt;
+    const early = window.endedAt < window.end;
+    const span = fmtSpan(window.start, running ? window.end : window.endedAt, now);
+    const where = running
+      ? t("burndown.grid.endsIn", { span, eta: formatResetEta(window.end, now) })
+      : early ? t("burndown.grid.endedEarly", { span }) : span;
+    const status = window.hit
+      ? t("burndown.grid.hit", { at: fmtReadingMoment(window.hit.at, now), source: source(window.hit) })
+      : t(running ? "burndown.grid.running" : "burndown.grid.used", { used: Math.round(window.usedPercent) });
+    const unread = window.firstReadingAt - window.start > GAP_S || Math.min(now, window.endedAt) - window.lastReadingAt > GAP_S;
+    const left = 100 - window.usedPercent;
+    const tone: GridPopoverTone = window.hit || weeklyHit || left <= 10 ? "danger" : left <= 30 ? "warning" : running ? "accent" : "muted";
+    const state: GridPopoverState = window.hit ? "hit" : running ? "running" : "ended";
+    if (weeklyLine) return { state, tone, lines: [weeklyLine, status, where] };
+    if (window.hit) return { state, tone, lines: [status, where] };
+    return { state, tone, lines: unread ? [status, where, t("burndown.grid.readings", { span: fmtSpan(window.firstReadingAt, window.lastReadingAt, now) })] : [status, where] };
+  }
+  const span = fmtSpan(segment.from, segment.to, now);
+  const tone: GridPopoverTone = weeklyHit ? "danger" : "hollow";
+  if (segment.kind === "idle") {
+    const status = t("burndown.grid.idle");
+    return { state: "idle", tone, lines: weeklyLine ? [weeklyLine, status, span] : [status, span] };
+  }
+  const status = t(segment.reason === "no-readings" ? "burndown.grid.noReadings" : "burndown.grid.noResetMoment");
+  if (weeklyLine) return { state: segment.reason, tone, lines: [weeklyLine, status, span] };
+  const note = segment.reason === "no-readings"
+    ? t("burndown.grid.noReadingsNote")
+    : t("burndown.grid.noResetMomentNote", { date: dayOf(new Date(segment.to * 1000)) });
+  return { state: segment.reason, tone, lines: [status, span, note] };
+}
+
+const POPOVER_DOT: Record<GridPopoverTone, string> = {
+  danger: "bg-danger",
+  warning: "bg-warning",
+  accent: "bg-accent",
+  muted: "bg-muted",
+  hollow: "border border-muted",
+};
+
+/** Beside the selected column, inside the plot and clear of the hit marks on
+    its top edge, so it never covers the readout or the header. */
+function placeBesideColumn(plot: HTMLElement | null, column: HTMLElement | null, bubble: HTMLElement): BubblePosition | null {
+  if (!plot || !column) return null;
+  const area = plot.getBoundingClientRect();
+  const col = column.getBoundingClientRect();
+  const maxWidth = Math.max(120, Math.min(240, area.width - 8));
+  bubble.style.maxWidth = `${maxWidth}px`;
+  const box = bubble.getBoundingClientRect();
+  const right = col.right + 6;
+  const leftSide = col.left - 6 - box.width;
+  const inside = (x: number) => Math.max(area.left + 4, Math.min(x, area.right - 4 - box.width));
+  const left = right + box.width <= area.right - 4 ? right : leftSide >= area.left + 4 ? leftSide : inside(col.left + col.width / 2 - box.width / 2);
+  const viewportWidth = globalThis.innerWidth || area.right;
+  return { left: Math.max(8, Math.min(left, viewportWidth - box.width - 8)), top: area.top + 14, maxWidth };
+}
+
+function GridPopover({ id, plotRef, columnRef, popover, selectedKey }: {
+  id: string;
+  plotRef: RefObject<HTMLDivElement | null>;
+  columnRef: RefObject<HTMLDivElement | null>;
+  popover: { state: GridPopoverState; tone: GridPopoverTone; lines: string[] };
+  selectedKey: string;
+}) {
+  // The key re-places the bubble when the selection moves.
+  const place = useCallback((bubble: HTMLElement) => (selectedKey ? placeBesideColumn(plotRef.current, columnRef.current, bubble) : null), [plotRef, columnRef, selectedKey]);
+  return (
+    <TooltipBubble id={id} anchorRef={columnRef} place={place} className="rounded-md border border-border bg-raised px-2 py-1 text-[11px] leading-[15px] text-primary shadow-2">
+      <span data-burndown-window-popover="" data-state={popover.state} data-tone={popover.tone} className="flex flex-col gap-0.5">
+        {popover.lines.map((line, i) => i === 0 ? (
+          <span key={i} data-line={1} className="flex items-center gap-1.5 font-semibold">
+            <span aria-hidden className={`inline-block h-2 w-2 shrink-0 rounded-full ${POPOVER_DOT[popover.tone]}`} />
+            <span>{line}</span>
+          </span>
+        ) : (
+          <span key={i} data-line={i + 1} className="text-muted">{line}</span>
+        ))}
+      </span>
+    </TooltipBubble>
+  );
+}
+
+/** Legend keys for the grid, drawn as the chart draws each mark. */
+function GridKey({ kind, variant, tint, hatchId }: { kind: "window" | "nodata" | "hit"; variant: GridVariant; tint: string; hatchId: string }) {
+  return (
+    <svg data-burndown-key={kind} width={14} height={8} viewBox="0 0 14 8" aria-hidden className="shrink-0">
+      {kind === "hit" ? <circle cx={7} cy={4} r={3} className="fill-danger" /> : null}
+      {kind === "nodata" ? <rect x={0.5} y={0.5} width={13} height={7} fill={`url(#${hatchId})`} className="stroke-muted" strokeWidth={1} /> : null}
+      {kind === "window" && variant === 1 ? (
+        <>
+          <line x1={2} y1={0} x2={2} y2={8} className="stroke-muted" strokeWidth={1} />
+          <line x1={12} y1={0} x2={12} y2={8} className="stroke-muted" strokeWidth={1} />
+        </>
+      ) : null}
+      {kind === "window" && variant === 2 ? <rect x={0} y={1} width={14} height={6} fill={tint} fillOpacity={0.6} /> : null}
+      {kind === "window" && variant === 3 ? <rect x={0.5} y={0.5} width={13} height={7} className="fill-sunken stroke-border" strokeWidth={1} /> : null}
     </svg>
   );
 }
@@ -179,6 +429,12 @@ export function BurndownPanel({
   const [failed, setFailed] = useState(false);
   const [picked, setPicked] = useState<WindowKey | null>(null);
   const [now] = useState(() => Math.round(Date.now() / 1000));
+  const [gridVariant] = useState(protoGridVariant);
+  const [gridPick, setGridPick] = useState<number | null>(null);
+  const plotRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const popoverId = useId();
+  const hatchId = `burndown-hatch-${useId().replace(/[^a-zA-Z0-9_-]/gu, "")}`;
   const closeRef = useRef<HTMLButtonElement>(null);
   const who = `${label} · ${accountLabel}`;
 
@@ -238,6 +494,58 @@ export function BurndownPanel({
     if (segments.kind === "stale") return t("burndown.leftEstimated", { pct: Math.round(segments.level ?? 0), at: atText });
     return t("burndown.left", { pct: Math.round(segments.level ?? 0) });
   })();
+  /* The 5-hour grid: the weekly tab of a panel read that carries one. */
+  const fiveHour = window === "weekly" && series && !series.windowUnreported ? series.fiveHour : undefined;
+  const { x0: gridFrom, x1: gridTo } = series ? chartXRange(series, now) : { x0: now, x1: now };
+  const gridHorizon = Math.min(now, gridTo);
+  const gridParts = fiveHour && series?.windowStart != null && series.resetsAt != null ? gridSegments(fiveHour, gridFrom, gridHorizon) : [];
+  const gridHits = fiveHour ? series?.hits ?? [] : [];
+  const picked5h = gridPick !== null && gridPick < gridParts.length ? gridPick : null;
+  const selectedPart = picked5h !== null ? gridParts[picked5h]! : null;
+  const gridDrawing: GridDrawing | null = fiveHour && gridParts.length > 0
+    ? { variant: gridVariant, fiveHour, hits: gridHits, segments: gridParts, selected: selectedPart, hatchId }
+    : null;
+  /** The segment the week is in now: the running window, else the last one. */
+  const currentPart = (() => {
+    const at = gridParts.findIndex((part) => now >= part.from && now < part.to);
+    return at >= 0 ? at : gridParts.length - 1;
+  })();
+  const partAt = (clientX: number): number | null => {
+    const rect = plotRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return null;
+    const x = (clientX - rect.left) / rect.width * VB_W;
+    const at = gridFrom + (x - PAD.l) / PW * (gridTo > gridFrom ? gridTo - gridFrom : 1);
+    const index = gridParts.findIndex((part) => at >= part.from && at < part.to);
+    return index >= 0 ? index : null;
+  };
+  const columnStyle = selectedPart ? (() => {
+    const span = gridTo > gridFrom ? gridTo - gridFrom : 1;
+    const xOf = (at: number) => (PAD.l + (Math.max(gridFrom, Math.min(gridTo, at)) - gridFrom) / span * PW) / VB_W * 100;
+    return { left: `${xOf(selectedPart.from)}%`, width: `${Math.max(0, xOf(selectedPart.to) - xOf(selectedPart.from))}%` };
+  })() : null;
+  const onPlotKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (gridParts.length === 0) return;
+    const last = gridParts.length - 1;
+    const move: Record<string, (current: number | null) => number> = {
+      ArrowLeft: (current) => (current === null ? currentPart : Math.max(0, current - 1)),
+      ArrowRight: (current) => (current === null ? currentPart : Math.min(last, current + 1)),
+      Home: () => 0,
+      End: () => currentPart,
+    };
+    const step = move[event.key];
+    if (step) {
+      event.preventDefault();
+      setGridPick((current) => step(current !== null && current <= last ? current : null));
+      return;
+    }
+    // The first Escape closes the popover; the dialog's own handler takes the next one.
+    if (event.key === "Escape" && picked5h !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      setGridPick(null);
+    }
+  };
+
   const sinceText =
     engine === "claude" && (series?.samples.length ?? 0) < 2 && data?.historySince
       ? t("burndown.buildsFrom", { date: new Date(data.historySince).toLocaleDateString(locale === "uk" ? "uk-UA" : "en-US", { day: "numeric", month: "short" }) })
@@ -251,6 +559,12 @@ export function BurndownPanel({
       aria-label={t("burndown.openAria", { engine: who })}
       tabIndex={-1}
       onKeyDown={(event) => {
+        // An open window popover takes the first Escape, wherever focus is in the dialog.
+        if (event.key === "Escape" && picked5h !== null) {
+          event.stopPropagation();
+          setGridPick(null);
+          return;
+        }
         handleOverlayEscape(event, onClose);
         // The phone sheet is modal: Tab cycles inside it rather than into the screen behind.
         if (sheet && event.key === "Tab" && !event.defaultPrevented) {
@@ -279,7 +593,7 @@ export function BurndownPanel({
                 type="button"
                 role="tab"
                 aria-selected={window === key}
-                onClick={() => setPicked(key)}
+                onClick={() => { setPicked(key); setGridPick(null); }}
                 className={`rounded-[6px] px-2 py-0.5 text-[10.5px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${window === key ? "bg-sunken text-primary" : "text-muted hover:text-primary"}`}
               >
                 {tabLabel(key)}
@@ -306,8 +620,41 @@ export function BurndownPanel({
           <div className="py-6 text-center text-[12px] text-muted">{t("burndown.windowUnreported", { window: tabLabel(window) })}</div>
         ) : series && segments ? (
           <>
-            <BurndownChart series={series} segments={segments} tint={tint} now={now} />
-            <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-muted">
+            {gridDrawing ? (
+              <div
+                ref={plotRef}
+                data-burndown-plot=""
+                role="group"
+                tabIndex={0}
+                aria-label={t("burndown.grid.aria")}
+                aria-describedby={selectedPart ? popoverId : undefined}
+                className="relative touch-pan-y rounded-[4px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                onFocus={() => setGridPick((current) => current ?? currentPart)}
+                onKeyDown={onPlotKey}
+                onPointerDown={(event) => {
+                  const index = partAt(event.clientX);
+                  if (index !== null) setGridPick(index);
+                }}
+                onPointerMove={(event) => {
+                  // A mouse hovers; a finger selects while it is down and drags.
+                  if (event.pointerType !== "mouse" && event.buttons === 0) return;
+                  const index = partAt(event.clientX);
+                  if (index !== null || event.pointerType === "mouse") setGridPick(index);
+                }}
+                onPointerLeave={(event) => {
+                  if (event.pointerType === "mouse") setGridPick(null);
+                }}
+              >
+                <BurndownChart series={series} segments={segments} tint={tint} now={now} grid={gridDrawing} />
+                {columnStyle ? <div ref={columnRef} aria-hidden data-burndown-column="" className="pointer-events-none absolute top-0 h-full" style={columnStyle} /> : null}
+                {selectedPart ? (
+                  <GridPopover id={popoverId} plotRef={plotRef} columnRef={columnRef} popover={gridPopover(t, selectedPart, gridHits, now)} selectedKey={`${picked5h}:${selectedPart.from}`} />
+                ) : null}
+              </div>
+            ) : (
+              <BurndownChart series={series} segments={segments} tint={tint} now={now} />
+            )}
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted">
               <span className="flex items-center gap-1">
                 {idealDrawn ? (
                   <>
@@ -316,7 +663,7 @@ export function BurndownPanel({
                   </>
                 ) : null}
               </span>
-              <span className="flex items-center gap-2">
+              <span className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
                 {segments.estimated.length > 0 ? (
                   <span className="flex items-center gap-1">
                     <LegendKey kind="estimated" color={tint} dash="2 3" />
@@ -329,6 +676,24 @@ export function BurndownPanel({
                     {t("burndown.actual")}
                   </span>
                 ) : null}
+                {gridDrawing ? (
+                  <span className="flex items-center gap-1">
+                    <GridKey kind="window" variant={gridVariant} tint={tint} hatchId={hatchId} />
+                    {t("burndown.grid.keyWindow")}
+                  </span>
+                ) : null}
+                {gridDrawing && gridDrawing.fiveHour.noData.length > 0 ? (
+                  <span className="flex items-center gap-1">
+                    <GridKey kind="nodata" variant={gridVariant} tint={tint} hatchId={hatchId} />
+                    {t("burndown.grid.keyNoData")}
+                  </span>
+                ) : null}
+                {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour.windows.some((item) => item.hit)) ? (
+                  <span className="flex items-center gap-1">
+                    <GridKey kind="hit" variant={gridVariant} tint={tint} hatchId={hatchId} />
+                    {t("burndown.grid.keyHit")}
+                  </span>
+                ) : null}
               </span>
             </div>
             <div data-burndown-readout="" className="mt-2 text-[11.5px] font-semibold text-primary">
@@ -338,6 +703,7 @@ export function BurndownPanel({
             </div>
             {failed ? <div className="mt-1 text-[11px] text-muted">{t("burndown.failed")}</div> : null}
             {sinceText ? <div className="mt-1 text-[11px] text-muted">{sinceText}</div> : null}
+            {window === "weekly" && series.fiveHour === null ? <div data-burndown-grid-note="" className="mt-1 text-[11px] text-muted">{t("burndown.grid.unreported")}</div> : null}
           </>
         ) : null}
       </div>

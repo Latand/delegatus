@@ -55,6 +55,7 @@ function unreportedSeries(windowSeconds: number): BurndownSeries {
 
 let root: Root | null = null;
 afterEach(async () => {
+  localStorage.removeItem("llvProto.limitsGrid");
   fetchUrls = [];
   fetchFails = false;
   if (root) await act(async () => { root?.unmount(); });
@@ -62,13 +63,13 @@ afterEach(async () => {
   document.body.replaceChildren();
 });
 
-async function render(props: { accountId?: string; accountLabel?: string; reading?: EngineLimits | null; engine?: "claude" | "codex" } = {}): Promise<HTMLElement> {
+async function render(props: { accountId?: string; accountLabel?: string; reading?: EngineLimits | null; engine?: "claude" | "codex"; onClose?: () => void } = {}): Promise<HTMLElement> {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const engine = props.engine ?? "codex";
   await act(async () => {
     root = createRoot(host);
-    root.render(<BurndownPanel engine={engine} label={engine === "codex" ? "Codex" : "Claude"} plan="pro" accountId={props.accountId ?? "account-a"} accountLabel={props.accountLabel ?? "Account A"} reading={props.reading ?? null} onClose={() => {}} />);
+    root.render(<BurndownPanel engine={engine} label={engine === "codex" ? "Codex" : "Claude"} plan="pro" accountId={props.accountId ?? "account-a"} accountLabel={props.accountLabel ?? "Account A"} reading={props.reading ?? null} onClose={props.onClose ?? (() => {})} />);
   });
   return host;
 }
@@ -362,4 +363,248 @@ test("readings that stand alone are keyed with a dot, and a solid run with a lin
   payload = payloadFor("codex", "account-a", denseSeries());
   const run = await render();
   expect(run.querySelector('[data-burndown-key="actual"] line')).not.toBeNull();
+});
+
+/* ------------------------------------------------- 5-hour windows on the week */
+
+const H = 3600;
+const GRID_START = NOW - 72 * H;
+
+/** A week with four windows (a hit by both sources, one that ended early, the
+    one after it, the running one), a no-readings gap and old readings with no reset moment. */
+function gridWeekly(over: Partial<BurndownSeries> = {}): BurndownSeries {
+  return {
+    windowStart: GRID_START,
+    resetsAt: GRID_START + 7 * 86_400,
+    windowSeconds: 7 * 86_400,
+    samples: Array.from({ length: 73 }, (_, i) => ({ t: GRID_START + i * H, remaining: 100 - i * 0.5 })),
+    fiveHour: {
+      windowSeconds: 5 * H,
+      windows: [
+        { start: NOW - 30 * H, end: NOW - 25 * H, endedAt: NOW - 25 * H, usedPercent: 100, firstReadingAt: NOW - 30 * H + 120, lastReadingAt: NOW - 25 * H - 120, readings: 60, hit: { at: NOW - 26 * H, sources: ["reading", "provider-event"] } },
+        { start: NOW - 20 * H, end: NOW - 15 * H, endedAt: NOW - 17 * H, usedPercent: 40, firstReadingAt: NOW - 20 * H + 120, lastReadingAt: NOW - 17 * H - 120, readings: 36, hit: null },
+        { start: NOW - 17 * H, end: NOW - 12 * H, endedAt: NOW - 12 * H, usedPercent: 22, firstReadingAt: NOW - 17 * H + 120, lastReadingAt: NOW - 12 * H - 120, readings: 60, hit: null },
+        { start: NOW - 2 * H, end: NOW + 3 * H, endedAt: NOW + 3 * H, usedPercent: 29, firstReadingAt: NOW - 2 * H + 120, lastReadingAt: NOW - 60, readings: 24, hit: null },
+      ],
+      noData: [
+        { from: GRID_START, to: GRID_START + 3 * H, reason: "no-reset-moment" },
+        { from: NOW - 10 * H, to: NOW - 6 * H, reason: "no-readings" },
+      ],
+    },
+    hits: [],
+    ...over,
+  };
+}
+
+/* The grid's stretches, oldest first: no reset moment, idle, hit window, idle,
+   early-ended window, the window after it, idle, no readings, idle, running window. */
+
+function plotOf(): HTMLElement {
+  const plot = document.querySelector<HTMLElement>("[data-burndown-plot]");
+  if (!plot) throw new Error("no 5-hour grid plot");
+  return plot;
+}
+
+async function key(name: string, target: Element = plotOf()): Promise<void> {
+  await act(async () => { target.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true }) as unknown as Event); });
+}
+
+function popover(): { state: string | null; tone: string | null; lines: string[] } | null {
+  const node = document.querySelector("[data-burndown-window-popover]");
+  if (!node) return null;
+  return {
+    state: node.getAttribute("data-state"),
+    tone: node.getAttribute("data-tone"),
+    lines: [...node.querySelectorAll("[data-line]")].map((line) => (line.textContent ?? "").trim()),
+  };
+}
+
+test("the weekly chart draws one mark per 5-hour window, the hatch with its reason and the hit with its sources", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  const host = await render({ engine: "claude" });
+  const chart = host.querySelector('svg[role="img"]')!;
+  expect(chart.getAttribute("data-proto-grid-variant")).toBe("1");
+  expect(chart.querySelectorAll("[data-burndown-window]")).toHaveLength(4);
+  expect([...chart.querySelectorAll("[data-burndown-nodata]")].map((node) => node.getAttribute("data-reason"))).toEqual(["no-reset-moment", "no-readings"]);
+  expect([...chart.querySelectorAll("[data-burndown-hit]")].map((node) => node.getAttribute("data-source"))).toEqual(["both"]);
+  // The frame stays the plot's first rect, which the drivers measure levels against.
+  expect(chart.querySelector("rect")?.getAttribute("class")).toContain("stroke-border");
+  for (const kind of ["window", "nodata", "hit"]) expect(host.querySelector(`[data-burndown-key="${kind}"]`)).not.toBeNull();
+  expect(host.textContent ?? "").toContain("5h window");
+  expect(host.textContent ?? "").toContain("no data");
+  expect(host.textContent ?? "").toContain("limit hit");
+  expect(plotOf().getAttribute("aria-label")).toBe("5-hour windows, arrow keys move");
+  expect(popover()).toBeNull();
+});
+
+test("keys walk the stretches: End is the running window, arrows step, Home is the first, and Escape closes the popover before the dialog", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  let closed = 0;
+  await render({ engine: "claude", onClose: () => { closed++; } });
+  await key("End");
+  expect(popover()?.state).toBe("running");
+  expect(popover()?.tone).toBe("accent");
+  expect(popover()?.lines[0]).toBe("29% used · running");
+  expect(popover()?.lines[1]).toMatch(/^\d\d:\d\d – \d\d:\d\d · ends in 3h$|^.+, \d\d:\d\d – .+ · ends in 3h$/u);
+  expect(popover()?.lines).toHaveLength(2);
+  expect(plotOf().getAttribute("aria-describedby")).toBe(document.querySelector('[role="tooltip"]')?.id ?? "missing");
+  await key("ArrowLeft");
+  expect(popover()?.state).toBe("idle");
+  expect(popover()?.tone).toBe("hollow");
+  expect(popover()?.lines[0]).toBe("No 5-hour window open");
+  await key("ArrowLeft");
+  expect(popover()?.state).toBe("no-readings");
+  expect(popover()?.lines[0]).toBe("No readings");
+  expect(popover()?.lines[2]).toBe("5-hour windows here are unknown");
+  await key("Home");
+  expect(popover()?.state).toBe("no-reset-moment");
+  expect(popover()?.lines[0]).toBe("No 5-hour window data");
+  expect(popover()?.lines[2]).toMatch(/^Readings before .+ carry no reset time$/u);
+  // The first stretch stays first.
+  await key("ArrowLeft");
+  expect(popover()?.state).toBe("no-reset-moment");
+  await key("Escape");
+  expect(popover()).toBeNull();
+  expect(closed).toBe(0);
+  expect(document.querySelector("[data-burndown-dialog]")).not.toBeNull();
+  await key("Escape");
+  expect(closed).toBe(1);
+});
+
+test("an open popover takes the first Escape even when focus sits elsewhere in the dialog", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  let closed = 0;
+  await render({ engine: "claude", onClose: () => { closed++; } });
+  await key("End");
+  const close = document.querySelector('[data-burndown-dialog] button[aria-label="Close chart"]')!;
+  await key("Escape", close);
+  expect(popover()).toBeNull();
+  expect(closed).toBe(0);
+  await key("Escape", close);
+  expect(closed).toBe(1);
+});
+
+test("the popover is status first: a hit names its moment and sources, an early end says so", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  await render({ engine: "claude" });
+  await key("Home");
+  await key("ArrowRight");
+  await key("ArrowRight");
+  expect(popover()?.state).toBe("hit");
+  expect(popover()?.tone).toBe("danger");
+  expect(popover()?.lines[0]).toMatch(/^Limit hit .*at\u00a0\d\d:\d\d · reading 100%, provider refused$/u);
+  expect(popover()?.lines).toHaveLength(2);
+  await key("ArrowRight");
+  await key("ArrowRight");
+  expect(popover()?.state).toBe("ended");
+  expect(popover()?.tone).toBe("muted");
+  expect(popover()?.lines[0]).toBe("40% used");
+  expect(popover()?.lines[1]).toMatch(/ · ended early$/u);
+  await key("ArrowRight");
+  expect(popover()?.lines[0]).toBe("22% used");
+  expect(popover()?.lines[1]).not.toContain("ended early");
+});
+
+test("a window read only part of the way adds the span its readings cover as a third line", async () => {
+  const weekly = gridWeekly();
+  weekly.fiveHour!.windows[2] = { ...weekly.fiveHour!.windows[2]!, firstReadingAt: NOW - 15 * H, lastReadingAt: NOW - 13 * H };
+  payload = payloadFor("claude", "account-a", weekly);
+  await render({ engine: "claude" });
+  await key("Home");
+  for (let i = 0; i < 5; i++) await key("ArrowRight");
+  expect(popover()?.lines[0]).toBe("22% used");
+  expect(popover()?.lines[2]).toMatch(/^readings .*\d\d:\d\d – .*\d\d:\d\d$/u);
+});
+
+test("a weekly hit inside the selected stretch takes the first line and the stretch's status moves down", async () => {
+  payload = payloadFor("codex", "account-a", gridWeekly({ hits: [{ at: NOW - 8 * H, sources: ["reading"] }] }));
+  await render();
+  await key("End");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  expect(popover()?.lines).toEqual([expect.stringMatching(/^Weekly limit hit .* · reading 100%$/u), "No readings", expect.any(String)]);
+  expect(popover()?.tone).toBe("danger");
+  expect(document.querySelectorAll('svg[role="img"] [data-burndown-hit]')).toHaveLength(2);
+});
+
+test("the popover speaks Ukrainian in the Ukrainian locale", async () => {
+  const previous = getLocale();
+  try {
+    setLocale("uk");
+    payload = payloadFor("claude", "account-a", gridWeekly());
+    await render({ engine: "claude" });
+    expect(plotOf().getAttribute("aria-label")).toBe("5-годинні вікна, стрілки перемикають");
+    await key("End");
+    expect(popover()?.lines[0]).toBe("використано 29% · триває");
+    expect(popover()?.lines[1]).toMatch(/ · закінчиться через 3 год$/u);
+    await key("Home");
+    expect(popover()?.lines[0]).toBe("Немає даних про 5-годинні вікна");
+    await key("ArrowRight");
+    await key("ArrowRight");
+    expect(popover()?.lines[0]).toMatch(/^Ліміт вичерпано .*о\u00a0\d\d:\d\d · зчитування 100%, відмова провайдера$/u);
+  } finally {
+    setLocale(previous);
+  }
+});
+
+test("a mouse over a column selects its stretch, and leaving the plot closes the popover", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly());
+  await render({ engine: "claude" });
+  const plot = plotOf();
+  // The plot as wide as the chart's view box, so a client x is a view-box x.
+  plot.getBoundingClientRect = () => ({ left: 0, top: 0, right: 320, bottom: 150, width: 320, height: 150, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  const xOf = (t: number) => 4 + (t - GRID_START) / (7 * 86_400) * 312;
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointermove", { clientX: xOf(NOW - 27.5 * H), pointerType: "mouse", bubbles: true }) as unknown as Event); });
+  expect(popover()?.state).toBe("hit");
+  // A finger that is not down does not select.
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointermove", { clientX: xOf(NOW - H), pointerType: "touch", buttons: 0, bubbles: true }) as unknown as Event); });
+  expect(popover()?.state).toBe("hit");
+  // A tap selects the column under it.
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointerdown", { clientX: xOf(NOW - H), pointerType: "touch", buttons: 1, bubbles: true }) as unknown as Event); });
+  expect(popover()?.state).toBe("running");
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointermove", { clientX: xOf(NOW - 27.5 * H), pointerType: "mouse", bubbles: true }) as unknown as Event); });
+  await act(async () => { plot.dispatchEvent(new dom.PointerEvent("pointerout", { relatedTarget: document.body, pointerType: "mouse", bubbles: true }) as unknown as Event); });
+  expect(popover()).toBeNull();
+});
+
+test("each prototype variant draws one mark per window", async () => {
+  for (const variant of ["2", "3"]) {
+    localStorage.setItem("llvProto.limitsGrid", variant);
+    payload = payloadFor("claude", "account-a", gridWeekly());
+    const host = await render({ engine: "claude" });
+    const chart = host.querySelector('svg[role="img"]')!;
+    expect(chart.getAttribute("data-proto-grid-variant")).toBe(variant);
+    expect(chart.querySelectorAll("[data-burndown-window]")).toHaveLength(4);
+    expect(chart.querySelectorAll("[data-burndown-nodata]")).toHaveLength(2);
+    expect(chart.querySelectorAll("[data-burndown-hit]")).toHaveLength(1);
+    await act(async () => { root?.unmount(); });
+    root = null;
+    document.body.replaceChildren();
+  }
+});
+
+test("a series without a grid (an older server) draws no grid and no note", async () => {
+  payload = payloadFor("claude", "account-a", denseSeries());
+  const host = await render({ engine: "claude" });
+  expect(host.querySelector("[data-burndown-plot]")).toBeNull();
+  expect(host.querySelector("[data-burndown-window]")).toBeNull();
+  expect(host.querySelector("[data-burndown-grid-note]")).toBeNull();
+  expect(host.querySelector('svg[role="img"]')?.hasAttribute("data-proto-grid-variant")).toBe(false);
+});
+
+test("an account that reported no 5-hour window this week says so in one muted line and draws no grid", async () => {
+  payload = payloadFor("codex", "account-a", gridWeekly({ fiveHour: null, hits: [] }));
+  const host = await render();
+  expect(host.querySelector("[data-burndown-plot]")).toBeNull();
+  expect(host.querySelector("[data-burndown-grid-note]")?.textContent).toBe("This account reported no 5-hour window this week.");
+});
+
+test("the 5h tab draws no grid and closes an open popover", async () => {
+  payload = payloadFor("claude", "account-a", gridWeekly(), { ...denseSeries(), windowSeconds: 5 * H });
+  const host = await render({ engine: "claude" });
+  await key("End");
+  expect(popover()).not.toBeNull();
+  await act(async () => { tab(host, "5h").click(); });
+  expect(popover()).toBeNull();
+  expect(host.querySelector("[data-burndown-plot]")).toBeNull();
 });

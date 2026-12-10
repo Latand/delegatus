@@ -16701,6 +16701,127 @@ describe("account burndown chart on the phone", () => {
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
   }, 900_000);
+
+  /* The 5-hour windows on the week (docs/design/limits-chart-5h-windows.md §6.3): the `backup` row's chart answers with
+     the grid fixture (a reading hit, idle stretches and a span with no readings) in each prototype variant, at 390 and
+     430 px, both languages and schemes. Fails on window, no-data or hit marks the fixture does not name, a plot under
+     44 px, a tap on the hit window that opens no hit popover or one that leaves the sheet or lies over other text, or a
+     drag to the next column that the selection does not follow. Frames `phone-grid-…-v{n}.png` and `…-tap.png`. */
+  browserTest("the accounts screen's weekly chart draws the 5-hour windows in each prototype variant, and a tap and a drag select them", async () => {
+    const { accountRowRoutes } = await import("@/components/accountRowFrames");
+    const { LIMITS_GRID_EXPECT, LIMITS_GRID_VARIANT_KEY, LIMITS_GRID_VARIANTS, limitsGridWeekly } = await import("@/components/burndownGridFixture");
+    const out = path.resolve(process.env.LLV_ACCOUNT_CHART_OUT ?? ".artifacts/account-chart", "phone-grid"); fs.mkdirSync(out, { recursive: true });
+    const rows = accountRowRoutes();
+    const expected = LIMITS_GRID_EXPECT["claude-h"];
+    const routes = {
+      ...rows.routes,
+      "/api/limits/history": (request: Request) => {
+        const url = new URL(request.url);
+        const account = url.searchParams.get("account") ?? "";
+        const now = Math.floor(Date.now() / 1000);
+        const weekly = limitsGridWeekly("claude-h", now);
+        // The sparkline behind a row reads stored history, which carries no grid.
+        const stored = url.searchParams.get("backfill") === "stored";
+        const series = { session: { windowStart: null, resetsAt: null, windowSeconds: 5 * 3_600, samples: [] }, weekly: stored ? { ...weekly, fiveHour: undefined, hits: undefined } : weekly };
+        return Response.json({ claude: series, codex: null, claudeAccountId: account, codexAccountId: null, historySince: null });
+      },
+    };
+    const server = await serveEvidenceFixture(out, undefined, routes);
+    const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+    const failures: string[] = [];
+    const readGrid = () => {
+      const dialog = document.querySelector<HTMLElement>("[data-burndown-dialog]");
+      const chart = dialog?.querySelector('svg[role="img"]') ?? null;
+      const box = (element: Element | null | undefined) => { const rect = element?.getBoundingClientRect(); return rect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : null; };
+      const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
+      const bubble = popover?.closest('[role="tooltip"]') ?? null;
+      const popoverBox = box(bubble);
+      // Text of the sheet itself that the popover would lie over.
+      let foreign = false;
+      if (dialog && popoverBox) {
+        const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node && !foreign; node = walker.nextNode()) {
+          if (!node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const r of range.getClientRects()) {
+            if (r.width > 0.5 && r.left < popoverBox.right && r.right > popoverBox.left && r.top < popoverBox.bottom && r.bottom > popoverBox.top) { foreign = true; break; }
+          }
+        }
+      }
+      return {
+        variant: chart?.getAttribute("data-proto-grid-variant") ?? null,
+        windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
+        noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
+        hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
+        plot: box(dialog?.querySelector("[data-burndown-plot]")),
+        column: box(dialog?.querySelector("[data-burndown-column]")),
+        sheet: box(dialog),
+        popover: popover ? { state: popover.getAttribute("data-state"), lines: [...popover.querySelectorAll("[data-line]")].map((line) => (line.textContent ?? "").trim()), box: popoverBox, foreign } : null,
+        inner: { w: innerWidth, h: innerHeight },
+      };
+    };
+    try {
+      for (const width of [390, 430]) for (const locale of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const variant of LIMITS_GRID_VARIANTS) {
+        rows.control.reset("core");
+        const key = `phone-grid-${width}-${locale}-${theme}-v${variant}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=account-row&surface=phone&engine=claude`, { width, height: 844 }, theme, locale, "no-preference", true);
+        try {
+          // The prototype reads its drawing when the chart mounts.
+          await page.evaluate(([name, value]) => localStorage.setItem(name!, value!), [LIMITS_GRID_VARIANT_KEY, String(variant)]);
+          const press = '[data-account-chart="backup"]';
+          await page.locator(press).waitFor({ timeout: 15_000 });
+          await page.locator(press).scrollIntoViewIfNeeded();
+          await page.locator(press).tap();
+          await page.locator("[data-burndown-dialog] [data-burndown-plot]").waitFor({ timeout: 10_000 });
+          await page.waitForTimeout(150);
+          const drawn = await page.evaluate(readGrid);
+          if (drawn.variant !== String(variant)) failures.push(`${key}: the chart draws variant ${drawn.variant}`);
+          if (drawn.windows !== expected.windows) failures.push(`${key}: ${drawn.windows} window marks, expected ${expected.windows}`);
+          if (JSON.stringify(drawn.noData) !== JSON.stringify(expected.noData)) failures.push(`${key}: no-data spans ${JSON.stringify(drawn.noData)}`);
+          if (JSON.stringify(drawn.hits) !== JSON.stringify(expected.hitSources)) failures.push(`${key}: hit marks ${JSON.stringify(drawn.hits)}`);
+          if (!drawn.plot || drawn.plot.bottom - drawn.plot.top < 44) failures.push(`${key}: the plot is ${drawn.plot ? drawn.plot.bottom - drawn.plot.top : "missing"} px high`);
+          await page.screenshot({ path: path.join(out, `${key}.png`) });
+          /* A tap on the hit window's column opens its popover inside the sheet, over no other text. */
+          const marks = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]');
+          const hitBox = await marks.nth(expected.hitWindow.index).boundingBox();
+          const nextBox = await marks.nth(expected.hitWindow.index + 1).boundingBox();
+          if (!hitBox || !nextBox || !drawn.plot) { failures.push(`${key}: the hit window or the next has no box`); continue; }
+          const y = (drawn.plot.top + drawn.plot.bottom) / 2;
+          await page.touchscreen.tap(hitBox.x + hitBox.width / 2, y);
+          await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
+          await page.waitForTimeout(120);
+          const tapped = await page.evaluate(readGrid);
+          if (tapped.popover?.state !== "hit") failures.push(`${key}: the tap opened «${tapped.popover?.state ?? "nothing"}»`);
+          const hitStem = translate(locale, "burndown.grid.hit", { at: "\u0001", source: "\u0001" }).split("\u0001")[0]!.trim();
+          if (!tapped.popover?.lines[0]?.includes(hitStem) || !tapped.popover.lines[0].includes(translate(locale, "burndown.grid.sourceReading"))) failures.push(`${key}: line 1 reads «${tapped.popover?.lines[0]}»`);
+          const pop = tapped.popover?.box;
+          if (pop && tapped.sheet && (pop.left < tapped.sheet.left - 0.5 || pop.right > tapped.sheet.right + 0.5 || pop.top < tapped.sheet.top - 0.5 || pop.bottom > tapped.sheet.bottom + 0.5)) failures.push(`${key}: the popover ${JSON.stringify(pop)} leaves the sheet ${JSON.stringify(tapped.sheet)}`);
+          if (pop && (pop.left < 0 || pop.right > tapped.inner.w || pop.bottom > tapped.inner.h)) failures.push(`${key}: the popover leaves the viewport`);
+          if (tapped.popover?.foreign) failures.push(`${key}: the popover lies over other text of the sheet`);
+          await page.screenshot({ path: path.join(out, `${key}-tap.png`) });
+          /* A drag to the next column moves the selection with the finger. */
+          const cdp = await context.newCDPSession(page);
+          const from = { x: hitBox.x + hitBox.width / 2, y };
+          const to = { x: nextBox.x + nextBox.width / 2, y };
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [from] });
+          for (let step = 1; step <= 6; step++) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: from.x + (to.x - from.x) * step / 6, y }] });
+          }
+          await page.waitForTimeout(80);
+          const dragged = await page.evaluate(readGrid);
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          if (!dragged.column || !tapped.column || dragged.column.left <= tapped.column.left) failures.push(`${key}: the drag left the selection at ${JSON.stringify(dragged.column)} (was ${JSON.stringify(tapped.column)})`);
+          if (dragged.popover?.state === "hit") failures.push(`${key}: after the drag the popover still shows the hit window`);
+          await cdp.detach().catch(() => {});
+          if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${key}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
 });
 
 describe("ChatGPT plan settings", () => {
