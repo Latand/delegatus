@@ -177,13 +177,13 @@ function archive(pass: CuratorPass, sources: SeatTickAdmissionSources) {
   const paths = [...new Set([...(conversation?.generations.map(g => g.path) ?? []), ...(pass.transcriptPath ? [pass.transcriptPath] : []), ...(pass.launchId ? [`spawn:${pass.launchId}`] : [])])];
   if (paths.length) archiveConversationPaths(pass.project, "archive", paths, snapshot, { boardFor, applyBoardCommand: (input, record) => applyBoardCommand(input, { registrySnapshot: () => record }) });
 }
-export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null) {
+export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure: string | null, finalText?: string | null, settledHostStamp?: string | null) {
   const current = readPassAuthority(pass.id);
   if (!current || !passIsLive(current)) return current?.failure?.startsWith("abandoned:") ? `curation: failed, ${current.failure}` : null;
   const accountingGap = !failure ? importBatchAccountingGap(current) : null;
   const settledFailure = failure ?? (accountingGap ? `import-accounting: ${accountingGap}` : null);
   // Final state releases the machine claim even if archive placement is unavailable.
-  const next = patchPass(pass.id, { state: settledFailure ? "failed" : "succeeded", failure: settledFailure, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}) })!;
+  const next = patchPass(pass.id, { state: settledFailure ? "failed" : "succeeded", failure: settledFailure, endedAt: new Date(ports.sources.now()).toISOString(), ...(!settledFailure && settledHostStamp ? { settledHostStamp } : {}), ...(finalText ? { finalText } : {}) })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
   const detail = `curation: ${next.state === "failed" ? `failed, ${next.failure}` : `settled ${pass.id}, ${counts.calls} calls, ${counts.changed} rules changed`}`;
   try { (ports.archive ?? (p => archive(p, ports.sources)))(next); }

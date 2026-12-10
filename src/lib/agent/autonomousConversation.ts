@@ -38,6 +38,8 @@ export type SpawnedTurnObservation = {
   turnError?: string | null;
   /** Time of terminal evidence from the durable liveness record. */
   completedAt?: string | null;
+  /** Live structured process identified by the terminal observation of this launch. */
+  settledHostPid?: number;
   /** A failed receipt can coexist with a retained live host or descendants. */
   quiescent?: boolean;
 };
@@ -60,6 +62,9 @@ export async function observeSpawnedTurn(
   if (receipt?.state === "completed" && record && ["host_alive_turn_idle", "host_gone_turn_settled"].includes(record.reason) && record.lastRecordAt && Date.parse(record.lastRecordAt) >= Date.parse(run.launchedAt ?? run.claimedAt)) {
     const final = finalMessage(id!);
     return { ...bound, state: "ended", finalText: final.text, turnError: final.error,
+      ...(record.verified && record.reason === "host_alive_turn_idle" && record.host.kind === "structured"
+        && record.host.pid && record.conversationId === id && record.transcriptPath === receipt.artifactPath
+        ? { settledHostPid: record.host.pid } : {}),
       completedAt: record.lastRecordAt, quiescent: true };
   }
   return { ...bound, state: "running" };

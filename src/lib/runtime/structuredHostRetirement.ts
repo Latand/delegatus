@@ -1,8 +1,9 @@
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { observeAgentProcess } from "@/lib/agentState/process";
-import { AGENT_STATE_POLICY } from "@/lib/agentState/model";
+import { AGENT_STATE_POLICY, centralIdleEligible } from "@/lib/agentState/model";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { fileSignature, NATIVE_SIZE_REFUSALS } from "@/lib/agentState/transcript";
+import { settledCuratorHostStamp } from "@/lib/memory/curation/retirement";
 import { servingAgentStateService } from "@/lib/agentState/service";
 import { agentScopeCommand, differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -496,6 +497,7 @@ export type StructuredHostSeatStanding = "none" | "live" | "revoked";
  */
 export interface StructuredHostRetirementSubject {
   pipelineStanding?: Determinable<PipelineRetirementStanding>;
+  settledCuratorStamp?: string;
   key: SessionKey;
   keyId: string;
   conversationId: string | null;
@@ -620,7 +622,7 @@ function unflushedEvents(subject: StructuredHostRetirementSubject): StructuredHo
   };
 }
 
-type RetirementVerdictOptions = { now: number; idleMs: number; preservePipelineWaiver?: boolean };
+type RetirementVerdictOptions = { now: number; idleMs: number; preservePipelineWaiver?: boolean; preserveCuratorStamp?: string };
 
 function qualifiesForPipelineWaiver(standing: StructuredHostRetirementSubject["pipelineStanding"]): boolean {
   return standing?.determined === true && standing.value !== null && standing.value !== "held";
@@ -739,6 +741,10 @@ const CLAUSE_CHECKS: Record<
          rather than relying on the clause before it. */
       if (stat === null) return "the transcript is not present on disk";
       if (pipeline?.determined && pipeline.value === "held") return "the pipeline still owns work on this host";
+      if (options.preserveCuratorStamp && subject.settledCuratorStamp !== options.preserveCuratorStamp) {
+        return "the settled curator no longer owns this host and transcript";
+      }
+      if (subject.settledCuratorStamp) return null;
       if (qualifiesForPipelineWaiver(pipeline)) return null;
       if (options.preservePipelineWaiver) return "the pipeline no longer releases this host for prompt retirement";
       /* The revoked-seat waiver (#1245). Recency is evidence that a host is
@@ -761,7 +767,7 @@ const CLAUSE_CHECKS: Record<
     if (!recordedStart.determined) return recordedStart;
     const recordedBoot = recordedBootEpoch(subject);
     if (!recordedBoot.determined) return recordedBoot;
-    if (subject.scope && subject.observedProcessDead && subject.observedBootEpoch.determined
+    if (!subject.settledCuratorStamp && subject.scope && subject.observedProcessDead && subject.observedBootEpoch.determined
       && subject.scope.bootEpoch === subject.observedBootEpoch.value) return PASSES;
     if (!subject.observedStartIdentity.determined) return subject.observedStartIdentity;
     if (!subject.observedBootEpoch.determined) return subject.observedBootEpoch;
@@ -826,7 +832,7 @@ export interface StructuredHostUnflushedEvents {
 }
 
 export interface StructuredHostRetirementRecord {
-  reason?: "abandoned turn" | PipelineRetirementReason;
+  reason?: "abandoned turn" | "settled curator" | PipelineRetirementReason;
   /** Set when the host retired with events its dead owner never flushed. */
   unflushedEvents?: StructuredHostUnflushedEvents;
   key: string;
@@ -1300,6 +1306,7 @@ interface RetirementInputs {
   file: RegistryFile;
   conversationsBySession: Map<string, RegistryFile["conversations"][string]>;
   undelivered: Determinable<RetirementWorkIndex>;
+  transferring: RetirementWorkIndex;
   openOperations: RetirementWorkIndex;
   /** The seat file is one read per pass, not one per host: a candidate list is
       bounded but not small, and this is a file. Undetermined when it could not
@@ -1328,12 +1335,20 @@ function retirementInputs(sources: RetirementSources, nowMs: number, keys: reado
     const conversation = registryConversationsForEntryKey(file, key).at(-1);
     if (conversation) conversationsBySession.set(key, conversation);
   }
+  const handoffs = sources.handoffRows();
+  const transferring = new RetirementWorkIndex();
+  if (handoffs.determined) for (const row of handoffs.value) {
+    if (row.status !== "pending" && row.status !== "draining") continue;
+    transferring.addKey(`${row.engine}:${row.engineSessionId}`);
+    transferring.addConversation(row.conversationId);
+  }
   return {
     nowMs,
     requireAgentState: sources.requireAgentState ?? false,
     file,
     conversationsBySession,
-    undelivered: undeliveredHandoffIndex(sources.handoffRows(), file),
+    undelivered: undeliveredHandoffIndex(handoffs, file),
+    transferring,
     openOperations: openOperationIndex(file, nowMs),
     seatConversations: sources.seatConversations(),
     revokedConversations: sources.revokedConversations(),
@@ -1344,7 +1359,7 @@ function retirementInputs(sources: RetirementSources, nowMs: number, keys: reado
     durable store. Every one is re-read on the re-check, because every one of
     them can change under it. */
 interface RetirementReaders {
-  pipelineStanding: (target: RetirementTarget) => Determinable<PipelineRetirementStanding>;
+  pipelineStanding: (target: RetirementTarget, protectPipelineWork?: boolean) => Determinable<PipelineRetirementStanding>;
   durableEventTail: (sessionId: string) => Determinable<number>;
   realtimeBound: (conversationId: string) => Determinable<boolean>;
   transcriptStat: (pathname: string) => Determinable<{ mtimeMs: number } | null>;
@@ -1487,6 +1502,7 @@ function retirementSubject(
   inputs: RetirementInputs,
   readers: RetirementReaders,
   proof?: RegistryFile["entries"][string],
+  exitedCuratorStamp?: string,
 ): StructuredHostRetirementSubject {
   const columns = entry.structuredHost!;
   const hostProcess = recordedScopeProcess(columns)!;
@@ -1500,10 +1516,21 @@ function retirementSubject(
   const launchId = entry.structuredHostOperationId ?? null;
   const launchReceipt = launchId === null ? null : inputs.file.receipts[launchId] ?? null;
   const canonicalId = conversationId && retirementConversation(inputs.file, conversationId);
+  let settledCuratorStamp: string | undefined;
+  if (launchReceipt?.agentRole === "curator" && launchReceipt.clientAttemptId && canonicalId === conversationId
+    && !pipeline && inputs.transferring.count(keyId, canonicalId) === 0
+    && entry.status !== "handoff" && columns.releaseHandoffClaimEpoch === undefined
+    && columns.activeTurnRef === null && !columns.pendingAttention.length
+    && !columns.pendingPermissions?.length && conversation?.turn.state !== "busy") {
+    // Cleanup can release its writer after confirmed exit. Compare that case to
+    // the captured entry after the caller rechecked process and writer custody.
+    const custody = exitedCuratorStamp && proof ? proof : entry;
+    settledCuratorStamp = settledCuratorHostStamp(launchReceipt, conversation, custody);
+  }
   let pipelineStanding = readers.pipelineStanding({
     conversations: canonicalId ? conversationIdsResolvingTo(inputs.file, canonicalId) : [],
     engine: key.engine, sessionId: key.sessionId, agentPath: entry.artifactPath, launchId,
-  });
+  }, !!settledCuratorStamp);
   const finishedStage = qualifiesForPipelineWaiver(pipelineStanding);
 
   const central = cachedAgentObservation(subjectId(entry))
@@ -1560,7 +1587,14 @@ function retirementSubject(
     } else centralWhy = "central turn, transcript or ownership unverified";
   }
 
+  if (!pipelineStanding.determined || pipelineStanding.value !== null || abandonedTurn
+    || settledCuratorStamp && central && !exitedCuratorStamp && !(centralSettled && central.facts.turn.determined
+      && central.facts.turn.value.state === "closed" && centralIdleEligible(central.facts, inputs.nowMs, 0))) {
+    settledCuratorStamp = undefined;
+  }
+
   return {
+    settledCuratorStamp,
     pipelineStanding,
     key,
     keyId,
@@ -1725,10 +1759,10 @@ export async function runStructuredHostRetirementSweep(
     catch { pipelineReader = null; }
   };
   const readers: RetirementReaders = {
-    pipelineStanding: target => {
+    pipelineStanding: (target, protectPipelineWork) => {
       try {
         if (!pipelineReader) return undetermined("pipeline retirement evidence is unavailable");
-        return determined(pipelineReader.sweepStanding(target));
+        return determined(pipelineReader.sweepStanding(target, protectPipelineWork));
       } catch (error) { return undetermined(safeReason(error)); }
     },
     ownerProcess: dependencies.ownerProcess ?? observeAgentProcess,
@@ -1756,7 +1790,7 @@ export async function runStructuredHostRetirementSweep(
     identities: readonly ProcessIdentity[];
     readLatest: () => readonly ProcessIdentity[];
     authorizeGone: () => { error: string; clause?: StructuredHostRetirementClause } | null;
-    preservePipelineWaiver: boolean;
+    refreshOwnership: boolean;
   }>();
   const terminate = dependencies.terminate ?? ((ref: StructuredHostKillRef, originalInputs: RetirementInputs,
     transcriptSignature: string | null, originalSubject: StructuredHostRetirementSubject, preservePipelineWaiver: boolean) => {
@@ -1768,6 +1802,8 @@ export async function runStructuredHostRetirementSweep(
     const originalGenerationPath = originalInputs.conversationsBySession.get(`${ref.engine}:${ref.sessionId}`)
       ?.generations.find(generation => generation.id === ref.sessionId)?.path;
     const expectedRoot: ProcessIdentity = { pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch };
+    const preserveCuratorStamp = originalSubject.settledCuratorStamp;
+    const refreshOwnership = preservePipelineWaiver || !!preserveCuratorStamp;
     const authorize = (gone = false) => {
       const denied = (condition: string, clause?: StructuredHostRetirementClause) =>
         ({ status: 409 as const, error: `scope retirement target changed: ${condition}`, clause });
@@ -1803,6 +1839,12 @@ export async function runStructuredHostRetirementSweep(
       if (originalSubject.codexTurnLedger !== undefined && hostTurnRecordIdentity(originalSubject.key.sessionId) !== originalSubject.codexTurnLedger) {
         return denied("verdict turn-settled: Codex host ledger settlement changed");
       }
+      // Runtime release can invalidate the live turn projection before the
+      // scope is collected. Route the released curator through the existing
+      // confirmed-exit recheck, which still verifies its turn and custody.
+      if (!gone && preserveCuratorStamp && entry.status === "unhosted") {
+        return denied("verdict host-idle-or-dead: the host status is unhosted", "host-idle-or-dead");
+      }
       if (gone) {
         const originalConversation = originalInputs.conversationsBySession.get(`${ref.engine}:${ref.sessionId}`);
         const generations = (value: typeof conversation) => value?.generations.map(({ id, path }) => ({ id, path }));
@@ -1816,7 +1858,7 @@ export async function runStructuredHostRetirementSweep(
               && !isDeepStrictEqual(entry.structuredHost?.pendingAttention, observed.structuredHost?.pendingAttention))) return denied("live work");
         const memory = conversation ? structuredDeliveryHostForConversation(conversation.id)?.agentStateMemory?.() : null;
         if (memory && (memory.activeTurnRef !== null || memory.attentionUnverified || memory.pendingAttention.length > 0)) return denied("live memory");
-        const subject = retirementSubject(cleared ? observed : entry, inputs, readers, observed);
+        const subject = retirementSubject(cleared ? observed : entry, inputs, readers, observed, preserveCuratorStamp);
         // The same custody may release its claim after the captured tree exits.
         // Keep its proven dead writer for event settlement, after the epoch,
         // process and scope guards above; a replacement claim never gets here.
@@ -1830,13 +1872,13 @@ export async function runStructuredHostRetirementSweep(
         subject.nativeTurnSettled = originalSubject.nativeTurnSettled;
         for (const clause of STRUCTURED_HOST_RETIREMENT_CLAUSES) {
           if (clause === "process-identity" || clause === "turn-settled" || clause === "host-idle-or-dead") continue;
-          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, preservePipelineWaiver });
+          const answer = CLAUSE_CHECKS[clause](subject, { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
           if (!answer.determined || answer.value !== null) return denied(`verdict ${clause}: ${answer.determined ? answer.value : answer.why}`, clause);
         }
         return null;
       }
       const verdict = structuredHostRetirementVerdict(retirementSubject(entry, inputs, readers,
-        observed), { now: now(), idleMs, preservePipelineWaiver });
+        observed), { now: now(), idleMs, preservePipelineWaiver, preserveCuratorStamp });
       if (!verdict.retire) return denied(`verdict ${verdict.clause}: ${verdict.reason}`);
       return null;
     };
@@ -1853,7 +1895,7 @@ export async function runStructuredHostRetirementSweep(
             ? (entry.structuredTerminationSurvivors ?? []).map(identity => ({ ...identity })) : [];
         },
         authorizeGone: () => authorize(true),
-        preservePipelineWaiver,
+        refreshOwnership,
       });
       return ref.sessionId !== null && agentRegistry().deliveryWriteOrBusy({ label: "registry.idle-stop-capture" }, () => {
         captureRefusal = authorize();
@@ -1867,12 +1909,12 @@ export async function runStructuredHostRetirementSweep(
     };
     return terminateStructuredHostTree(ref, {
       authorize: () => captureRefusal ?? authorize(),
-      ...(preservePipelineWaiver ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
+      ...(refreshOwnership ? { authorizeAsync: async () => { await refreshPipelineEvidence(); return null; } } : {}),
       stopOrigin: { path: "idle-retirement-sweep", operationId: `${startedAtMs}:${ref.sessionId}` },
       orphanAlarmRegistry: agentRegistry(),
       graceMs,
       deadlineMs: graceMs + TERMINATION_DEADLINE_MARGIN_MS,
-      persistCapturedTree: preservePipelineWaiver ? async identities => {
+      persistCapturedTree: refreshOwnership ? async identities => {
         await refreshPipelineEvidence();
         return persistCapturedTree(identities);
       } : persistCapturedTree,
@@ -1934,7 +1976,7 @@ export async function runStructuredHostRetirementSweep(
         return { status: "failed", reason: "agent scope is still loaded or its boot identity differs" };
       }
     }
-    if (capture?.preservePipelineWaiver) await refreshPipelineEvidence();
+    if (capture?.refreshOwnership) await refreshPipelineEvidence();
     // Admission waits asynchronously under the registry's deadline, with an origin.
     return registry.deliveryWriteOrBusy({ label: "registry.idle-reconcile-gone" }, (): GoneHostReconciliation => {
       if (publicationState() !== "ready") return { status: "failed", reason: "retirement publication is no longer ready" };
@@ -2159,7 +2201,7 @@ export async function runStructuredHostRetirementSweep(
     const checkedAt = now();
     const plannedWithWaiver = needsPipelineWaiver(planning, startedAtMs, idleMs);
     const verdict = structuredHostRetirementVerdict(subject, { now: checkedAt, idleMs,
-      preservePipelineWaiver: plannedWithWaiver });
+      preservePipelineWaiver: plannedWithWaiver, preserveCuratorStamp: planning.settledCuratorStamp });
     if (!verdict.retire) {
       refuse(report, subject, verdict, true, processStatus(subject.process) === "alive");
       continue;
@@ -2211,7 +2253,7 @@ export async function runStructuredHostRetirementSweep(
     let stop: Pick<StructuredHostRetirementRecord, "via" | "pids"> | null = outcome.ok ? outcome : null;
     if (!outcome.ok) {
       const capture = captures.get(subject.keyId);
-      if (capture?.preservePipelineWaiver) await refreshPipelineEvidence();
+      if (capture?.refreshOwnership) await refreshPipelineEvidence();
       // The host can finish while termination awaits its runtime or writer.
       // Reconcile only a tree with no unresolved members; the gone path must
       // still prove scope collection and current registry custody itself.
@@ -2272,7 +2314,7 @@ export async function runStructuredHostRetirementSweep(
     }
     if (!stop) continue;
     const standing = subject.pipelineStanding?.determined ? subject.pipelineStanding.value : null;
-    const reason = subject.abandonedTurn ? "abandoned turn" : standing === "held" ? null : standing;
+    const reason = subject.abandonedTurn ? "abandoned turn" : subject.settledCuratorStamp ? "settled curator" : standing === "held" ? null : standing;
     report.retired.push({
       ...(reason ? { reason } : {}),
       ...(unflushed ? { unflushedEvents: unflushed } : {}),

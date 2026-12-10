@@ -3,13 +3,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { captureProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
+import { evaluateAgentState, fact, type AgentFacts } from "@/lib/agentState/model";
+import { entryRevision, subjectId } from "@/lib/agentState/store";
+import { cacheAgentObservation } from "@/lib/agentState/projectionCache";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { statePath } from "@/lib/configDir";
+import type { HandoffRow } from "./handoffQueue";
 import { determined, undetermined } from "./determinable";
 import { codexHostColumns } from "./registry";
 import { runStructuredHostRetirementSweep, type StructuredHostRetirementDependencies } from "./structuredHostRetirement";
 import { claimPass, patchPass, readPass } from "@/lib/memory/curation/store";
 import { roleMemoryCollection, roleScope } from "@/lib/memory/roleStore";
+import { reconcileCuration } from "@/lib/memory/curation/run";
+import { observeSpawnedTurn } from "@/lib/agent/autonomousConversation";
+import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
+import { writeSeatTickState } from "@/lib/monitor/seatTickState";
+import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { settle } from "@/lib/memory/curation/admission";
 import { defaultSeatTickAdmissionSources } from "@/lib/monitor/seatTickAdmissionSources";
 import { defaultSeatTickSources, gatherSeatTickInput } from "@/lib/monitor/seatTickSources";
@@ -17,6 +27,7 @@ import { DEFAULT_SEAT_TICK_POLICY } from "@/lib/monitor/seatTick";
 import { emptySeatTickState } from "@/lib/monitor/types";
 import { terminateStructuredHostTree } from "./structuredHostControl";
 import * as hostControl from "./structuredHostControl";
+import * as deliveryController from "./structuredDeliveryController";
 import { projectRetirementStatus } from "./structuredHostRetirementStatus";
 
 const NOW = Date.parse("2026-10-28T09:00:00Z");
@@ -25,7 +36,8 @@ const filename = statePath("fixture-registry.json");
 const requested = process.argv[2]!;
 const curator = requested.includes("curator");
 const scenario = requested.replace("gone-curator", "gone").replace("late-curator", "late").replace("scope-curator", "scope");
-const scopeRelease = scenario.startsWith("scope-release");
+const promptCurator = scenario.startsWith("prompt-curator");
+const scopeRelease = scenario.startsWith("scope-release") || promptCurator;
 let scopeRootExited = false;
 const terminationErrors: string[] = [];
 const gone = scenario.startsWith("gone");
@@ -35,7 +47,7 @@ const scoped = scopeRelease || scenario.startsWith("gone-scope") || scenario ===
 const currentBoot = systemBootEpoch()!;
 const oldBoot = `linux:${["00000000", "0000", "0000", "0000", "000000000000"].join("-")}:pidns:pid:[1]`;
 const reused = scenario === "gone-reused";
-const unknown = scenario === "identity-unknown";
+const unknown = scenario === "identity-unknown" || scenario === "prompt-curator-unknown";
 const liveLag = scenario === "live-lag" || unknown;
 const batchScenario = scenario.startsWith("batch-");
 const paging = scenario === "paging" || batchScenario;
@@ -43,7 +55,7 @@ const refuses = (index: number) => scenario === "batch-wrap" || index <= 8 || in
 if (!fs.existsSync(filename)) {
   const entries: Record<string, unknown> = {};
   const conversations: Record<string, unknown> = {};
-  const count = scopeRelease ? 1 : scenario === "batch-progress" ? 1024 : scenario === "batch-wrap" ? 32 : scenario === "paging" ? 524 : 6;
+  const count = scopeRelease && !promptCurator ? 1 : scenario === "batch-progress" ? 1024 : scenario === "batch-wrap" ? 32 : scenario === "paging" ? 524 : 6;
   const indices = Array.from({ length: count }, (_, index) => index + 1);
   // Registration order must not hide a sorted-page starvation regression.
   if (batchScenario) indices.sort((a, b) => Number(refuses(a)) - Number(refuses(b)) || a - b);
@@ -147,11 +159,15 @@ const dependencies: StructuredHostRetirementDependencies = {
   // These process/custody cases inject their facts and replay a real registry.
   // Central acquisition and its required serving projection have separate tests.
   snapshot: () => registry.readOnlySnapshot(),
-  publicationState: () => publication, handoffRows: () => determined([]),
+  publicationState: () => publication,
+  handoffRows: () => determined(scenario === "prompt-curator-handoff" ? [{
+    conversationId: "conversation_fixture_1", engine: "codex", engineSessionId: session(1),
+    status: "draining", pendingDeliveries: [], replayedDeliveryIds: [],
+  } as unknown as HandoffRow] : []),
   durableEventTail: () => determined(12), realtimeBound: () => determined(false),
   orchestratorSeatConversations: () => determined(new Set(paging || liveLag ? [] : ["conversation_fixture_3"])),
   revokedSeatConversations: () => determined(new Set()),
-  transcriptStat: () => determined({ mtimeMs: NOW - 24 * 3_600_000 }),
+  transcriptStat: () => determined({ mtimeMs: promptCurator ? NOW : NOW - 24 * 3_600_000 }),
   processIdentity: pid => unknown || identityUnknown ? undetermined("identity read unavailable") : determined(
     curatorPidReused && pid === 2_000_000_001 ? "replacement-process" : reused ? captureProcessIdentity(pid).startIdentity! : `fixture:${pid - 2_000_000_000}`),
   bootEpoch: () => determined(bootChanged ? "changed-boot" : scoped || reused ? currentBoot : "fixture-boot"),
@@ -224,6 +240,10 @@ const dependencies: StructuredHostRetirementDependencies = {
     },
     treePss: async (pids: readonly number[]) => {
       await Promise.resolve();
+      if (scenario === "prompt-curator-new-writer") {
+        const entry = registry.hostEntry({ engine: "codex", sessionId: session(1) })!;
+        registry.upsert({ ...entry, claimEpoch: entry.claimEpoch + 1 });
+      }
       if (lateGone) for (const pid of pids) disappeared.add(pid);
       return { bytes: 60, measuredProcesses: 1 };
     } },
@@ -278,10 +298,75 @@ if (curator && !fs.existsSync(curatorIdFile)) {
   });
   const pass = claimPass({ project: "fixture-project", repoDir: null, now: NOW })!;
   if (!pass) throw new Error("fixture curator pass was not claimed");
-  const running = patchPass(pass.id, { state: "running", conversationId: "conversation_fixture_1", launchedAt: new Date(NOW).toISOString() })!;
+  const curatorId = "conversation_fixture_1";
   fs.writeFileSync(curatorIdFile, JSON.stringify(pass.id));
-  settle(running, { sources: { ...defaultSeatTickAdmissionSources(), now: () => NOW }, archive: () => {} }, null, "Curation completed");
+  if (promptCurator) {
+    const project = pass.project;
+    const seatId = "conversation_fixture_3";
+    const at = new Date(NOW).toISOString();
+    const entry = registry.hostEntry({ engine: "codex", sessionId: session(1) })!;
+    const launch = registry.beginSpawnRequest({ engine: "codex", cwd: entry.cwd, explicitProject: project,
+      launchProfile: { title: "Scheduled curation fixture" }, conversationId: curatorId,
+      parentConversationId: scenario === "prompt-curator-root" ? null : seatId,
+      transport: "structured", clientAttemptId: pass.id, role: "curator" });
+    if (launch.kind !== "created") throw Error("fixture launch was refused");
+    const launchId = launch.receipt.launchId;
+    if (registry.stageStructuredSpawn(launchId, { ...entry, claimOwner: "fixture-writer" }).kind !== "settled"
+      || registry.finalizeStructuredSpawn(launchId).kind !== "settled") throw Error("fixture receipt failed to settle");
+    const seat = { conversationId: seatId, seatEpoch: 1, designatedAt: at };
+    patchPass(pass.id, { state: "running", admittedHost: seat, launchedAt: at, conversationId: curatorId,
+      launchId, transcriptPath: entry.artifactPath });
+    writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: 1, lastWakeAt: at });
+    const base = defaultSeatTickSources();
+    const sources = { ...base, registry: () => registry, now: () => NOW,
+      seatFor: () => ({ active: seat }) as never,
+      settings: (key: string) => ({ ...base.settings(key), enabled: true, updatedAt: at }),
+      liveness: async ({ conversationId }: { conversationId?: string }) => [{
+        verified: true, conversationId, transcriptPath: entry.artifactPath, reason: "host_alive_turn_idle",
+        lifecycle: "waiting", lastRecordAt: at, host: { kind: "structured", state: "alive",
+          pid: conversationId === seatId ? process.pid : entry.structuredHost!.process!.pid },
+      } as AgentLivenessRecord],
+    };
+    const ports = { sources, archive: () => {}, observe: (run: typeof pass) => observeSpawnedTurn(run, sources,
+      () => ({ text: "Curation completed", error: scenario === "prompt-curator-failed" ? "turn failed" : null })) };
+    await reconcileCuration(project, ports);
+    await reconcileCuration(project, ports);
+    if (scenario === "prompt-curator-active") registry.upsert({ ...registry.hostEntry(entry.key)!,
+      structuredHost: { ...entry.structuredHost!, activeTurnRef: "next-turn" } });
+    if (scenario === "prompt-curator-generation") registry.agentStateWrite(file => {
+      const conversation = file.conversations[curatorId]!;
+      conversation.generations.push({ ...conversation.generations.at(-1)!, id: session(7), path: statePath("successor.jsonl") });
+    });
+    if (scenario === "prompt-curator-transcript") fs.appendFileSync(entry.artifactPath, "new interactive turn\n");
+  } else {
+    const running = patchPass(pass.id, { state: "running", conversationId: curatorId, launchedAt: new Date(NOW).toISOString() })!;
+    settle(running, { sources: { ...defaultSeatTickAdmissionSources(), now: () => NOW }, archive: () => {} }, null, "Curation completed");
+  }
 }
+if (promptCurator) {
+  dependencies.requireAgentState = true;
+  spyOn(deliveryController, "hasStructuredDeliveryHost").mockImplementation(key => key.sessionId === session(1));
+  const entry = registry.hostEntry({ engine: "codex", sessionId: session(1) })!;
+  const identity = entry.structuredHost?.process;
+  if (identity) {
+    const subject = subjectId(entry), revision = entryRevision(entry);
+    const evidence = { source: "host-memory" as const, ref: "fixture", observedAt: NOW, subjectRevision: revision };
+    const stat = fs.statSync(entry.artifactPath, { bigint: true });
+    const transcript = fact({ artifact: entry.artifactPath, signature: fileSignature(stat), size: Number(stat.size),
+      mtimeMs: NOW, coveredFrom: 0, bytesRead: Number(stat.size) }, evidence);
+    const facts: AgentFacts = { subject, revision, transcript, engine: entry.key.engine, owner: fact("held", evidence),
+      process: fact({ identity, status: "alive" }, evidence), attention: fact([], evidence),
+      turn: fact({ state: "closed", nativeId: "fixture-turn", localRef: null, opening: null, closing: "host-terminal",
+        at: NOW, tools: 0 }, evidence), activity: fact({ tools: 0, flags: [], providerRetry: false }, evidence),
+      obligations: fact(scenario === "prompt-curator-background" ? ["background:fixture"] : [], evidence) };
+    cacheAgentObservation({ version: 1, subject, entryKey: sessionKeyId(entry.key), conversationId: "conversation_fixture_1",
+      facts, verdict: evaluateAgentState(facts, NOW), revision: 1, pendingPublication: false, divergence: null, rssBytes: null });
+  }
+}
+const workers = () => projectWorkerCounts({ pipelines: () => [], seats: () => [{ project: "fixture-project", conversationId: "conversation_fixture_3" }],
+  children: () => registry.liveWorkerChildren(), deputies: () => [] }).machine;
+const workersBefore = promptCurator ? workers() : undefined;
+const hostsBefore = promptCurator ? registry.liveStructuredHostCount() : undefined;
 const before = registry.readOnlySnapshot();
 const report = await runStructuredHostRetirementSweep(dependencies);
 const status = projectRetirementStatus({ project: "fixture-project" }, {
@@ -300,6 +385,8 @@ let curation;
 let signals;
 if (curator) {
   curation = readPass(JSON.parse(fs.readFileSync(curatorIdFile, "utf8")));
+}
+if (curator && !promptCurator) {
   const input = await gatherSeatTickInput("fixture-project", emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, {
     now: () => NOW, registry: () => registry,
     settings: defaultSeatTickSources().settings, lifecycleJournal: defaultSeatTickSources().lifecycleJournal,
@@ -313,7 +400,8 @@ if (curator) {
   });
   signals = input.signals.filter(signal => signal.id === "host-retirement");
 }
-console.log(JSON.stringify({ report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
+console.log(JSON.stringify({ hostsBefore, hostsAfter: promptCurator ? registry.liveStructuredHostCount() : undefined,
+  workersBefore, workersAfter: promptCurator ? workers() : undefined, report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
   status: status.status,
   remaining: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process).map(entry => sessionKeyId(entry.key)),
   remainingRows: Object.values(registry.readOnlySnapshot().entries).filter(entry => entry.structuredHost?.process)

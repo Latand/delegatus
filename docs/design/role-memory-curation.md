@@ -845,6 +845,12 @@ that were changed since. Rules changed since are listed and left alone. A
 revert archives nothing else: a scope over the bound settles at the next
 write.
 
+After a successful scheduled pass, the next eligible structured-host retirement
+sweep can release its worker without waiting for the transcript idle interval.
+Settlement binds that permission to the observed launch, process, writer and
+transcript. Recovery checks the same persisted evidence after restart. A failed
+pass, changed owner, active handoff or new work grants no early release.
+
 **Visibility.** Each check that decides something adds one journal clause
 (`curation: launched …`, `curation: settled …, 3 calls, 41 rules changed`,
 `curation: failed, no-account`). The window lists passes (3.8). There is no

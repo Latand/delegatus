@@ -34,6 +34,8 @@ export interface CuratorPass extends CuratorPassView {
   admittedHost?: { conversationId: string; seatEpoch: number; designatedAt: string | null };
   launchBody?: Record<string, unknown>;
   finalText?: string;
+  /** Exact structured host and transcript observed at successful settlement. */
+  settledHostStamp?: string;
   importBatch?: ImportBatch;
   decisionEvidence?: DecisionEvidenceRef[];
   decisionEvidenceHasMore?: boolean;
@@ -742,7 +744,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
   const projectRowsBefore = original ? projectRows(original.project) : [];
   return curationCollection(true)!.boundedPatch(12, tx => {
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
-    if (!passIsLive(held) && patch.state && ["claimed", "launching", "running"].includes(patch.state)) return held;
+    if (!passIsLive(held) && patch.state) return held;
     const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
     let pendingDecisionCopies: string[] | undefined;
     if (patch.state === "succeeded" && held.budgetSweepCandidates) {

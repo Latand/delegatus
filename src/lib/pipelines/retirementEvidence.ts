@@ -132,7 +132,7 @@ function absent(filename: string): boolean {
 export type RetirementTarget = { conversations: readonly string[]; engine?: RuntimeEngine; sessionId?: string; agentPath?: string | null; paneId?: string | null; launchId?: string | null };
 export type PipelineRetirementStanding = "held" | PipelineRetirementReason | null;
 export type PipelineRetirementReader = ((target: RetirementTarget, recovery?: RuntimeProviderRecoveryRef) => boolean)
-  & { sweepStanding(target: RetirementTarget): PipelineRetirementStanding };
+  & { sweepStanding(target: RetirementTarget, protectPipelineWork?: boolean): PipelineRetirementStanding };
 /** Async validation precedes admission. The sweep refreshes the projection
  * after waits and fences synchronously on pipeline revisions and target custody. */
 export async function pipelineRetirementReader(
@@ -170,7 +170,7 @@ export async function pipelineRetirementReader(
       finally { if (slot.pending === pending) slot.pending = undefined; }
     }
     const evidence = slot.value!;
-    const standing = (target: RetirementTarget, sweep: boolean, recovery?: RuntimeProviderRecoveryRef): PipelineRetirementStanding => withViewerOperation("pipelines.retirement-check", () => performanceSpans.sync("controller.ownership", () => {
+    const standing = (target: RetirementTarget, sweep: boolean, recovery?: RuntimeProviderRecoveryRef, protectPipelineWork = false): PipelineRetirementStanding => withViewerOperation("pipelines.retirement-check", () => performanceSpans.sync("controller.ownership", () => {
       if (sweep ? target.conversations.some(recordedHostHeld) : recorded(target)) return "held";
       if (statePath("state.sqlite") !== filename || (sweep
         ? evidence.version !== pipelineVersion(filename)
@@ -194,7 +194,7 @@ export async function pipelineRetirementReader(
         if (claim.source && !claim.publishing && sourceReleased) continue;
         if (recovery && !claim.publishing && claim.recoverable
           && claim.pipeline === recovery.pipelineId && claim.stage === recovery.stageId && claim.attempt === recovery.attempt) continue;
-        if (!sweep || claim.fenced) return "held";
+        if (!sweep || protectPipelineWork || claim.fenced) return "held";
         // Ordinary pipeline ownership withholds the quiet-interval waiver.
         // The sweep's runtime checks still govern idle and abandoned hosts.
         ordinaryIdle = true;
@@ -202,6 +202,6 @@ export async function pipelineRetirementReader(
       return ordinaryIdle ? null : reason;
     }));
     return Object.assign((target: RetirementTarget, recovery?: RuntimeProviderRecoveryRef) => standing(target, false, recovery) === "held",
-      { sweepStanding: (target: RetirementTarget) => standing(target, true) });
+      { sweepStanding: (target: RetirementTarget, protectPipelineWork?: boolean) => standing(target, true, undefined, protectPipelineWork) });
   });
 }
