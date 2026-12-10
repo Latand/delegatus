@@ -1,8 +1,25 @@
 import { expect, test } from "bun:test";
 import path from "node:path";
-import { TelegramBotError } from "./errors";
-import { readTelegramBotRefusals, type TelegramBotRefusal } from "./contracts";
+import { sendFailure, TelegramBotError } from "./errors";
+import { readTelegramBotRefusals, TELEGRAM_BOT_ERROR_TEXT, type TelegramBotRefusal } from "./contracts";
 import { BridgeReportTelegramAdmissionRefusal } from "@/lib/bridge/reportTelegram";
+
+test.each([
+  ["document_too_large", "The multipart upload exceeds the clone relay's request size limit."],
+  ["photo_invalid", "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read."],
+] as const)("only the exact local diagnostic selects the detailed %s refusal", (code, message) => {
+  const failure = { ok: false as const, kind: "http" as const, status: null, description: message,
+    retryAfterSeconds: null, migrateToChatId: null, classified: { code, fallback: false } };
+  expect(sendFailure(failure)).toMatchObject({ code, message });
+  for (const description of [null, "Unknown provider detail", `${message} Provider detail`]) {
+    expect(sendFailure({ ...failure, description })).toMatchObject({ code, message: TELEGRAM_BOT_ERROR_TEXT[code] });
+  }
+  const otherCode = code === "photo_invalid" ? "document_too_large" : "photo_invalid";
+  expect(sendFailure({ ...failure, classified: { code: otherCode, fallback: false } }))
+    .toMatchObject({ code: otherCode, message: TELEGRAM_BOT_ERROR_TEXT[otherCode] });
+  expect(sendFailure({ ...failure, classified: undefined, status: 400 }))
+    .toMatchObject({ code: "bad_request", message: TELEGRAM_BOT_ERROR_TEXT.bad_request });
+});
 
 /* The production build carries this module twice (the instrumentation bundle
    that creates the shared bot service and the route bundles). A query string

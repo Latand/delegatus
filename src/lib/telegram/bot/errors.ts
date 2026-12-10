@@ -35,12 +35,21 @@ export class TelegramBotError extends Error {
   }
 }
 
+// These exact descriptions originate in cloneTransport's local checks. Only
+// a trusted classification with the matching code can select this fixed text.
+const LOCAL_CLONE_FAILURE_TEXT: Partial<Record<TelegramBotErrorCode, string>> = Object.freeze({
+  document_too_large: "The multipart upload exceeds the clone relay's request size limit.",
+  photo_invalid: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+});
+
 /** Classify the provider response and expose only controlled messages. */
 export function sendFailure(result: Extract<BotCallResult, { ok: false }>): TelegramBotError {
   if (result.classified) {
     const { code } = result.classified;
     const seconds = result.retryAfterSeconds;
-    const message = code === "rate_limited" ? `Celestia is rate-limiting sends; retry after ${seconds ?? 1} s`
+    const localMessage = LOCAL_CLONE_FAILURE_TEXT[code];
+    const message = localMessage && result.description === localMessage ? localMessage
+      : code === "rate_limited" ? `Celestia is rate-limiting sends; retry after ${seconds ?? 1} s`
       : code === "send_uncertain" ? "Celestia could not confirm the send; keep the same send key to avoid a duplicate"
         : TELEGRAM_BOT_ERROR_TEXT[code];
     return new TelegramBotError(code, message, seconds === null ? {} : { retryAfterSeconds: seconds });

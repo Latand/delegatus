@@ -281,19 +281,19 @@ test("a fresh relay descriptor enables retry of a refused Office send under the 
   expect(sends[0]!.files.get("document")).toMatchObject({ name: office.filename, type: mime });
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test("a clone-only Office send exposes the fixed size refusal after local fallback fails", async () => {
+test("a clone-only Office send identifies the multipart request size cap after local fallback fails", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   limits.files.document.mime_types.push(officeFormats[0][1]);
   limits.max_body_bytes = 1;
   const sendClone = spyOn(port, "send");
   await expect(service.sendDocument({ ...common("oversize-envelope"), document: officeFile("xlsx") })).rejects.toMatchObject({
     code: "document_too_large",
-    message: "The document exceeds the size limit",
-    extra: { refusals: [expect.objectContaining({ code: "document_too_large", reason: "The document exceeds the size limit", source: "send" })] },
+    message: "The multipart upload exceeds the clone relay's request size limit.",
+    extra: { refusals: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })] },
   });
   expect(store.sendRow("document:fixture-writer", "oversize-envelope")).toMatchObject({
     state: "failed", errorCode: "document_too_large", messageIds: [],
-    attempts: [expect.objectContaining({ code: "document_too_large", reason: "The document exceeds the size limit", source: "send" })],
+    attempts: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })],
   });
   expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]);
@@ -388,18 +388,20 @@ test.each(documentGateCases.flatMap(([mode, code]) => [
     expect(sends).toEqual([]);
     expect(bot.callsOf("sendDocument")).toHaveLength(0);
   });
-test("document pixel-limit refusal exposes the fixed photo diagnostic", async () => {
+test("document pixel-limit refusal identifies the document dimension check", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   const [extension, mime] = officeFormats[0]; limits.files.document.mime_types.push(mime);
   limits.files.document.max_pixels = 20_000_000;
+  const sendClone = spyOn(port, "send");
   await expect(service.sendDocument({ ...common("document-pixel-limit"), document: officeFile(extension) })).rejects.toMatchObject({
-    code: "photo_invalid", message: "The photo is invalid",
-    extra: { refusals: [expect.objectContaining({ code: "photo_invalid", reason: "The photo is invalid", source: "send" })] },
+    code: "photo_invalid", message: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+    extra: { refusals: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })] },
   });
   expect(store.sendRow("document:fixture-writer", "document-pixel-limit")).toMatchObject({
     state: "failed", errorCode: "photo_invalid", messageIds: [],
-    attempts: [expect.objectContaining({ code: "photo_invalid", reason: "The photo is invalid", source: "send" })],
+    attempts: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })],
   });
+  expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 test.each(["multipart", "pixels"] as const)("the clone transport retains the internal %s diagnostic before public classification", async mode => {
