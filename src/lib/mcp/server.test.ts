@@ -760,7 +760,7 @@ describe("MCP tool service", () => {
     expect(completed).toEqual(["list_pipelines:failed"]);
   });
 
-  test("v1 tools with receipts return structured ids and replay a duplicate clientRequestId", async () => {
+  test("MCP receipts replay duplicates and WORK mutations re-enter the binding", async () => {
     const calls = new Map<string, number>();
     const bindings = Object.fromEntries(MCP_TOOL_NAMES.map((toolName) => [
       toolName,
@@ -783,8 +783,10 @@ describe("MCP tool service", () => {
       const replay = await service.callTool(toolName, args);
 
       expect(first).toMatchObject({ ok: true, toolName, clientRequestId: args.clientRequestId, replayed: false });
-      expect(replay).toEqual({ ...first, replayed: true });
-      expect(calls.get(toolName)).toBe(1);
+      // The WORK route checks current reach before replaying its SQLite receipt.
+      const routeReceipt = toolName === "work_queue_request" || toolName === "work_queue_decide";
+      expect(replay).toEqual({ ...first, replayed: !routeReceipt });
+      expect(calls.get(toolName)).toBe(routeReceipt ? 2 : 1);
     }
   });
 
@@ -2125,6 +2127,7 @@ describe("MCP tool service", () => {
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
       const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_clones", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "read_secret_request", "agent_fleet", "link_check_address"]);
+      optionalReadKeys.add("work_queue");
       for (const tool of listed.tools) {
         if (optionalReadKeys.has(tool.name)) expect(tool.inputSchema.required ?? []).not.toContain("clientRequestId");
         else expect(tool.inputSchema.required).toContain("clientRequestId");

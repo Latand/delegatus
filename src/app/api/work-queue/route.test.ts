@@ -30,6 +30,8 @@ const workspaceId = "w_" + "a".repeat(32);
 const install = "install-fixture";
 const plan = "Run the named tests using isolated state.\n";
 const digest = createHash("sha256").update(plan).digest("hex");
+const draftRole = { engine: "codex", model: "gpt-5.6-sol", effort: "medium", roleId: null,
+  promptScaffold: null, access: "read-write" } as const;
 const identities = ["builder", "sibling", "seat", "legatus", "foreign", "worker"] as const;
 type Identity = typeof identities[number];
 type Conversation = RegistryConversation["id"];
@@ -300,7 +302,7 @@ test("a taskless draft can move after withdrawal and the destination seat can en
   const draft = pipelineStore.buildPipeline({ id: "moving-draft", state: "draft", task: "Run the check",
     project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
       id: "build", kind: "run", prompt: "Run the check", next: null,
-      effectiveRole: { engine: "codex", model: "fixture-model", effort: "medium", roleId: null, promptScaffold: null, access: "read-write" },
+      effectiveRole: draftRole,
     }] });
   pipelineStore.savePipelines([draft]);
   persistedPipeline = true;
@@ -329,7 +331,7 @@ test.each(["close", "delete", "start"] as const)("draft %s preserves a live entr
   const draft = pipelineStore.buildPipeline({ id: "draft-with-queue", state: "draft", task: "Run the check",
     project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
       id: "build", kind: "run", prompt: "Run the check", next: null,
-      effectiveRole: { engine: "codex", model: "fixture-model", effort: "medium", roleId: null, promptScaffold: null, access: "read-write" },
+      effectiveRole: draftRole,
     }] });
   pipelineStore.savePipelines([draft]);
   persistedPipeline = true;
@@ -370,12 +372,10 @@ test("maintenance retires queued work after a started lane closes", async () => 
 test("a draft stage with a live entry must be withdrawn before removal and reuse of its id", async () => {
   const { defaultPipelinePorts, patchPipeline } = await import("@/lib/pipelines/engine");
   const review = { id: "review", kind: "run" as const, engine: "codex" as const, prompt: "Check the change", next: null };
-  const effectiveRole = { engine: "codex" as const, model: "fixture-model", effort: "medium" as const,
-    roleId: null, promptScaffold: null, access: "read-write" as const };
   const draft = pipelineStore.buildPipeline({ id: "editable-draft", state: "draft", task: "Run the check",
     project: "alpha", repoDir: directory, srcPath: null, srcConversationId: null, now: at, stages: [{
-      ...review, id: "build", prompt: "Run the check", next: "review", effectiveRole,
-    }, { ...review, effectiveRole }] });
+      ...review, id: "build", prompt: "Run the check", next: "review", effectiveRole: draftRole,
+    }, { ...review, effectiveRole: draftRole }] });
   pipelineStore.savePipelines([draft]);
   persistedPipeline = true;
   const ports = { ...defaultPipelinePorts(), now: () => at, exec: async () => ({ code: 1, stdout: "", stderr: "" }) };

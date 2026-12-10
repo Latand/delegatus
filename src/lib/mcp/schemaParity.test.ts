@@ -19,6 +19,7 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests, type RegistryConversation, type SpawnReceipt } from "@/lib/agent/registry";
 import * as legatusSeat from "@/lib/orchestrator/legatusSeat";
 import { WORK_QUEUE_WIRE_BYTES } from "@/lib/workQueue/input";
+import * as workQueueStore from "@/lib/workQueue/store";
 import { viewerMcpBindings } from "./bindings";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
@@ -58,15 +59,17 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
   const capabilityHash = spawnCapabilityDigest(capability);
   const conversationId = "conversation_fixture";
   const launchId = "launch_fixture";
+  const entryId = "wq_" + "b".repeat(12);
   const project = "fixture-project";
   const profile = emptyLaunchProfile({ cwd: directory, project });
   const key = { engine: "codex" as const, sessionId: "fixture" };
-  const launch = { key, launchId, conversationId, launchProfile: profile, state: "completed", spawnCapabilityDigest: capabilityHash } as SpawnReceipt;
+  const launch = { key, launchId, conversationId, launchProfile: profile, state: "completed", spawnCapabilityDigest: capabilityHash } as unknown as SpawnReceipt;
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const lookups = [
+    spyOn(workQueueStore, "newWorkEntryId").mockReturnValue(entryId),
     spyOn(registry, "conversation").mockImplementation(id => id === conversationId ? {
       id, engine: "codex", projectOwnership: { project }, generations: [{ id: key.sessionId, launchProfile: profile }],
-    } as RegistryConversation : null),
+    } as unknown as RegistryConversation : null),
     spyOn(registry, "spawnReceipt").mockImplementation(id => id === launchId ? launch : null),
     spyOn(registry, "spawnReceiptForHost").mockImplementation(host => host.sessionId === key.sessionId ? launch : null),
     spyOn(registry, "hostEntry").mockReturnValue(null),
@@ -130,8 +133,7 @@ test("WORK queue schemas agree with the real bindings and route", async () => {
       }
       expect(routeCalls).toBe(0);
       const enqueued = (await callRequest(request)).structuredContent;
-      expect(enqueued).toMatchObject({ status: "queued", revision: 1 });
-      const entryId = enqueued!.entryId as string;
+      expect(enqueued).toMatchObject({ entryId, status: "queued", revision: 1 });
       const admit = { action: "admit", clientRequestId: "work-admit", entryId, expectedRevision: 1 };
       expect(acceptsDecision(admit).valid).toBe(true);
       expect(acceptsDecision({ ...admit, action: "cancel" }).valid).toBe(false);

@@ -59,7 +59,7 @@ function activeBinding(pipeline: Pipeline, stageId: string): Binding | null {
     || pipeline.closedAt || pipeline.activationCloseRequested) return null;
   const attempt = latestOperationalStageAttempt(pipeline, stageId);
   if (!attempt?.launchId || !["running", "reviewing", "committing", "needs_decision"].includes(attempt.state)
-    || attempt.historical || attempt.retry) return null;
+    || attempt.historical) return null;
   const launch = agentRegistry().spawnReceipt(attempt.launchId);
   if (!launch?.key || launch.conversationId !== attempt.conversationId || launch.key.sessionId !== attempt.sessionId
     || !launch.spawnCapabilityDigest || launch.hostExit || agentRegistry().spawnReceiptForHost(launch.key)?.launchId !== launch.launchId) return null;

@@ -224,6 +224,7 @@ function encode(fields: Partial<WorkEntry>): [string, SQLQueryBindings][] {
 type SettingsValues = { mode: "manual" | "auto"; enforcement: "off" | "observe" | "enforce"; unmanaged: "allow" | "refuse"; concurrency: number };
 export type WorkSettings = SettingsValues & { revision: number; changedAt: number | null; changedBy: WorkActor | null };
 export type WorkSelection = { install?: string; projects?: readonly string[]; pipelineId?: string; stageId?: string; conversationId?: string; launchId?: string; entryId?: string };
+type NamedBindings = Record<string, string | number>;
 type Scheduled = { entry: WorkEntry; position: number; etaStartAt: number; etaEndAt: number; basis: string };
 type WorkRead = { settings: WorkSettings; concurrencyAvailable: boolean; active: WorkEntry[]; queued: Scheduled[]; settled: WorkEntry[];
   priorityActors: Map<string, WorkActor> };
@@ -278,15 +279,15 @@ function checkReadBudget(deadline: number, signal?: AbortSignal) {
 }
 
 function selected(filter: WorkSelection) {
-  const values: Record<string, SQLQueryBindings> = {};
+  const { projects, ...fields } = filter;
+  const values: NamedBindings = {};
   const clauses: string[] = [];
-  for (const [key, value] of Object.entries(filter)) {
+  if (projects !== undefined) {
+    values.projects = JSON.stringify(projects);
+    clauses.push("project IN (SELECT value FROM json_each($projects))");
+  }
+  for (const [key, value] of Object.entries(fields)) {
     if (value === undefined) continue;
-    if (key === "projects") {
-      values.projects = JSON.stringify(value);
-      clauses.push("project IN (SELECT value FROM json_each($projects))");
-      continue;
-    }
     if (key === "launchId" && !filter.conversationId) continue;
     values[key] = value;
     if (key === "conversationId") clauses.push("(json_extract(requested_by, '$.conversationId') = $conversationId"
@@ -742,10 +743,10 @@ export class WorkQueueStore {
       const settings = this.settings();
       const { sql, values } = selected(filter);
       const bindings = { ...values, now };
-      const active = this.db.query<WorkRow, Record<string, SQLQueryBindings>>("SELECT " + selectEntry
+      const active = this.db.query<WorkRow, NamedBindings>("SELECT " + selectEntry
         + " FROM " + activeSource + " WHERE 1" + sql
         + " ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, started_at, go_at, seq LIMIT 50").all(bindings).map(decode);
-      const terminal = filter.entryId ? this.db.query<WorkRow, Record<string, SQLQueryBindings>>(
+      const terminal = filter.entryId ? this.db.query<WorkRow, NamedBindings>(
         "SELECT " + selectEntry + " FROM work_entries WHERE id=$entryId AND (" + finished + " OR " + due + ")" + sql)
         .all(bindings).map(row => this.view(decode(row), now))
         : await this.recentHistory(sql, values, now, Math.max(0, Math.min(20, settled)), deadline, signal);
@@ -763,7 +764,7 @@ export class WorkQueueStore {
     }
   }
 
-  private async recentHistory(match: string, values: Record<string, SQLQueryBindings>, now: number,
+  private async recentHistory(match: string, values: NamedBindings, now: number,
     limit: number, deadline: number, signal?: AbortSignal): Promise<WorkEntry[]> {
     if (!limit) return [];
     type HistoryRow = { id: string; at: number; seq: number; matched: number };
@@ -771,8 +772,8 @@ export class WorkQueueStore {
     // At most the first 'limit' matching rows of each stream can appear in
     // the merged result. Page on the index before applying sparse scopes.
     for (const kind of Object.keys(history) as HistoryKind[]) {
-      const first = this.db.query<HistoryRow, Record<string, SQLQueryBindings>>(recentHistoryQuery(kind, false, match));
-      const next = this.db.query<HistoryRow, Record<string, SQLQueryBindings>>(recentHistoryQuery(kind, true, match));
+      const first = this.db.query<HistoryRow, NamedBindings>(recentHistoryQuery(kind, false, match));
+      const next = this.db.query<HistoryRow, NamedBindings>(recentHistoryQuery(kind, true, match));
       let cursor: HistoryRow | undefined;
       let found = 0;
       while (found < limit) {
@@ -803,7 +804,7 @@ export class WorkQueueStore {
     }));
   }
 
-  private async schedule(match: string, values: Record<string, SQLQueryBindings>, activeCount: number, settings: WorkSettings,
+  private async schedule(match: string, values: NamedBindings, activeCount: number, settings: WorkSettings,
     now: number, limit: number, deadline: number, signal?: AbortSignal): Promise<Scheduled[]> {
     if (!limit) return [];
     const occupied = this.db.query<{ ready: number }, { now: number }>("SELECT CASE status WHEN 'running'"
@@ -816,8 +817,8 @@ export class WorkQueueStore {
     const basis = settings.mode === "manual" ? "Uses queue estimates. Each start also waits for a go at an unknown time."
       : "Uses queue estimates and the machine's configured concurrency.";
     type RankRow = { id: string; rank: number; seq: number; estimateMs: number; matched: number };
-    const first = this.db.query<RankRow, Record<string, SQLQueryBindings>>(queuedRankQuery(false, match));
-    const next = this.db.query<RankRow, Record<string, SQLQueryBindings>>(queuedRankQuery(true, match));
+    const first = this.db.query<RankRow, NamedBindings>(queuedRankQuery(false, match));
+    const next = this.db.query<RankRow, NamedBindings>(queuedRankQuery(true, match));
     for (const priority of WORK_PRIORITIES) {
       let cursor: RankRow | undefined;
       for (;;) {
