@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 
 import { readAttachment, storeAttachment, sweepAttachments } from "./attachments";
 import { createTask, patchTask, type RecentCreate } from "./commands";
+import type { OperatorRequestRule } from "./operatorRequest";
 import { defaultTaskDue, formatDue, fromDueInput, isOverdue, toDueInputValue } from "./helpers";
 import { isTask, loadTasksFile, saveTasksFile } from "./store";
 import type { BoardTask, TaskAttachment } from "./types";
@@ -340,5 +341,115 @@ describe("new task date policy", () => {
     expect(replay).toMatchObject({ ok: true, replay: true, task: { dueAt: first.task.dueAt } });
     const matched = createTask(first.tasks, { ...input, clientRequestId: "next-occurrence", findingKey: "recurrence", dueAt: "2099-01-01T00:00:00Z" }, first.recentCreates, { ...deps, requireDue: true });
     expect(matched).toMatchObject({ ok: true, matched: true, task: { id: first.task.id, dueAt: first.task.dueAt } });
+  });
+});
+
+describe("operator request mark", () => {
+  const at = "2026-07-05T10:00:00.000Z";
+  const asked = "2026-07-01T08:00:00.000Z";
+  const seat: OperatorRequestRule = () => ({ markedBy: { kind: "seat", conversationId: "conversation_seat" }, via: "seat-chat", quoteRequired: true, clearReasonRequired: true });
+  const legatus: OperatorRequestRule = () => ({ markedBy: { kind: "legatus", conversationId: "conversation_legatus" }, via: "legatus", quoteRequired: true, clearReasonRequired: false });
+  const operator: OperatorRequestRule = () => ({ markedBy: { kind: "operator" }, via: "seat-chat", quoteRequired: false, clearReasonRequired: false });
+  const input = { project: "p", text: "Add the export button", placement: "unplaced" };
+
+  function marked(rule: OperatorRequestRule = seat, request: Record<string, unknown> = { askedAt: asked, quote: "Add the button" }) {
+    const made = createTask([], { ...input, operatorRequest: request }, [], { ...deps, operatorRequestRule: rule });
+    if (!made.ok) throw new Error(made.error);
+    return made.task;
+  }
+  const refusedOn = (field: string) => ({ ok: false, code: "TASK_INVALID_FIELD", field });
+
+  test("an owner's move from Inbox to Assigned stamps the move's time and leaves a marked task alone", () => {
+    const plain = createTask([], input, [], deps);
+    if (!plain.ok) throw new Error(plain.error);
+    const moveAt = "2026-07-06T11:00:00.000Z";
+    const stamp = { operatorRequestStamp: () => ({ via: "board" as const }) };
+    expect(patchTask([plain.task], plain.task.id, { status: "assigned" }, moveAt, stamp))
+      .toMatchObject({ ok: true, task: { operatorRequest: { askedAt: moveAt, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: moveAt } } });
+    const unstamped = patchTask([plain.task], plain.task.id, { status: "assigned" }, moveAt);
+    expect(unstamped.ok && unstamped.task.operatorRequest).toBeUndefined();
+    const held = patchTask([{ ...plain.task, status: "blocked" }], plain.task.id, { status: "assigned" }, moveAt, stamp);
+    expect(held.ok && held.task.operatorRequest).toBeUndefined();
+    const original = marked();
+    const moved = patchTask([original], original.id, { status: "assigned" }, moveAt, stamp);
+    expect(moved.ok && moved.task.operatorRequest).toEqual(original.operatorRequest);
+  });
+
+  test("the seat and Legatus declare with a quote; the operator may omit it", () => {
+    expect(marked().operatorRequest).toEqual({ askedAt: asked, via: "seat-chat", quote: "Add the button", markedBy: { kind: "seat", conversationId: "conversation_seat" }, markedAt: at });
+    expect(marked(legatus).operatorRequest).toMatchObject({ via: "legatus", markedBy: { kind: "legatus", conversationId: "conversation_legatus" } });
+    for (const rule of [seat, legatus]) {
+      expect(createTask([], { ...input, operatorRequest: { askedAt: asked } }, [], { ...deps, operatorRequestRule: rule })).toMatchObject(refusedOn("operatorRequest"));
+    }
+    expect(marked(operator, { askedAt: asked, via: "board" }).operatorRequest).toMatchObject({ via: "board", quote: null, markedBy: { kind: "operator" } });
+  });
+
+  test("a future ask and a long quote are refused; a credential in the quote is stored redacted", () => {
+    const declare = (request: Record<string, unknown>) => createTask([], { ...input, operatorRequest: request }, [], { ...deps, operatorRequestRule: seat });
+    expect(declare({ askedAt: "2026-07-05T10:00:01.000Z", quote: "Later" })).toMatchObject(refusedOn("operatorRequest"));
+    expect(declare({ askedAt: "yesterday", quote: "Soon" })).toMatchObject(refusedOn("operatorRequest"));
+    expect(declare({ askedAt: asked, quote: "x".repeat(281) })).toMatchObject(refusedOn("operatorRequest"));
+    expect(declare({ askedAt: asked, quote: "x".repeat(280) })).toMatchObject({ ok: true });
+    expect(declare({ askedAt: asked, quote: "Show it", via: "mail" })).toMatchObject(refusedOn("operatorRequest"));
+    const name = ["pass", "word"].join("");
+    expect(declare({ askedAt: asked, quote: `use ${name}=fixturevalue for it` }))
+      .toMatchObject({ ok: true, task: { operatorRequest: { quote: `use ${name}=[redacted] for it` } } });
+  });
+
+  test("a repeat keeps the first ask and records the latest", () => {
+    const task = marked();
+    const again = patchTask([task], task.id, { operatorRequest: { askedAt: "2026-07-04T00:00:00.000Z", quote: "Still not there" } }, at, { operatorRequestRule: legatus });
+    expect(again).toMatchObject({ ok: true, task: { operatorRequest: { askedAt: asked, lastAskedAt: "2026-07-04T00:00:00.000Z", quote: "Still not there", via: "seat-chat", markedAt: at } } });
+  });
+
+  test("a clear keeps the record; the seat must give a reason", () => {
+    const task = marked();
+    const clear = (rule: OperatorRequestRule, reason?: string) => patchTask([task], task.id,
+      { operatorRequest: null, ...(reason === undefined ? {} : { operatorRequestClearReason: reason }) }, at, { operatorRequestRule: rule });
+    expect(clear(seat)).toMatchObject(refusedOn("operatorRequestClearReason"));
+    expect(clear(seat, "x".repeat(201))).toMatchObject(refusedOn("operatorRequestClearReason"));
+    const cleared = clear(seat, "duplicate of the earlier card");
+    expect(cleared.ok && cleared.task.operatorRequest).toEqual({ ...task.operatorRequest!, cleared: { at, by: { kind: "seat", conversationId: "conversation_seat" }, reason: "duplicate of the earlier card" } });
+    for (const rule of [legatus, operator]) expect(clear(rule)).toMatchObject({ ok: true, task: { operatorRequest: { cleared: { reason: "" } } } });
+    const plain = createTask([], input, [], deps);
+    if (!plain.ok) throw new Error(plain.error);
+    expect(patchTask([plain.task], plain.task.id, { operatorRequest: null }, at, { operatorRequestRule: legatus })).toMatchObject(refusedOn("operatorRequest"));
+  });
+
+  test("closing a marked task needs a note in the same call, and the mark survives done and reopen", () => {
+    const task = marked();
+    expect(patchTask([task], task.id, { status: "done" }, at, { closeNeedsNote: true })).toMatchObject(refusedOn("note"));
+    expect(patchTask([task], task.id, { status: "done", note: "  " }, at, { closeNeedsNote: true })).toMatchObject(refusedOn("note"));
+    const closed = patchTask([task], task.id, { status: "done", note: "Shipped in the last build." }, at, { closeNeedsNote: true });
+    expect(closed).toMatchObject({ ok: true, task: { status: "done", operatorRequest: task.operatorRequest } });
+    if (!closed.ok) throw new Error(closed.error);
+    expect(patchTask(closed.tasks, task.id, { status: "inbox" }, at, { closeNeedsNote: true }))
+      .toMatchObject({ ok: true, task: { status: "inbox", operatorRequest: task.operatorRequest } });
+    /* A merge that finishes the task closes it without a note. */
+    expect(patchTask([task], task.id, { status: "done" }, at)).toMatchObject({ ok: true, task: { operatorRequest: task.operatorRequest } });
+    const plain = createTask([], input, [], deps);
+    if (!plain.ok) throw new Error(plain.error);
+    expect(patchTask([plain.task], plain.task.id, { status: "done" }, at, { closeNeedsNote: true })).toMatchObject({ ok: true });
+  });
+
+  test("a write without a caller rule can neither set nor clear the mark", () => {
+    const request = { askedAt: asked, quote: "Add the button" };
+    expect(createTask([], { ...input, operatorRequest: request }, [], deps)).toMatchObject(refusedOn("operatorRequest"));
+    expect(createTask([], { ...input, operatorRequest: request }, [], { ...deps, operatorRequestRule: () => null })).toMatchObject(refusedOn("operatorRequest"));
+    const task = marked();
+    for (const write of [{ operatorRequest: request }, { operatorRequest: null }, { operatorRequestClearReason: "no" }]) {
+      expect(patchTask([task], task.id, write, at)).toMatchObject(refusedOn("operatorRequest"));
+    }
+    const edited = patchTask([task], task.id, { text: "Renamed", status: "assigned" }, at);
+    expect(edited.ok && edited.task.operatorRequest).toEqual(task.operatorRequest);
+  });
+
+  test("a recurring finding applies a declared mark under the same rule", () => {
+    const first = createTask([], { ...input, findingKey: "export-button" }, [], deps);
+    if (!first.ok) throw new Error(first.error);
+    const again = { ...input, findingKey: "export-button", operatorRequest: { askedAt: asked, quote: "Add the button" } };
+    expect(createTask(first.tasks, again, first.recentCreates, deps)).toMatchObject(refusedOn("operatorRequest"));
+    expect(createTask(first.tasks, again, first.recentCreates, { ...deps, operatorRequestRule: seat }))
+      .toMatchObject({ ok: true, matched: true, task: { id: first.task.id, operatorRequest: { askedAt: asked } } });
   });
 });

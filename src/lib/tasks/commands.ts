@@ -24,11 +24,12 @@ import { readTaskPriorityInput } from "./priority";
 import { readTaskSummaryInput } from "./summary";
 import { readTaskSteps } from "./steps";
 import { readTaskProgress } from "./progress";
+import { activeOperatorRequest, readOperatorRequestWrite, stampedOperatorRequest, type OperatorRequestRule, type OperatorRequestStamp } from "./operatorRequest";
 import { assignmentAdmissionOrigin, assignmentIdentity, ensureTaskMembership, identityHeldBy, type MembershipIdentity } from "./membership";
 import { applyLineEdits, LINE_EDIT_KEYS, type LineEdits } from "@/lib/lineEdits";
 import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import { editStoredWorkLinks, normalizeWorkLinkInput, workLinkInputs, type NormalizedWorkLink, type StoredWorkLink, type WorkLinkKind, type WorkLinkVia } from "@/lib/forge/workLinks";
-import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskSource, type TaskStatus } from "./types";
+import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskOperatorRequest, type TaskSource, type TaskStatus } from "./types";
 
 /* The caps live beside the type, which a client component can import without
    pulling this module's node dependencies into the browser bundle. */
@@ -106,9 +107,17 @@ export interface CreateTaskInput {
   /** high, normal or low, read by `readTaskPriorityInput`: one that is no
       priority creates a normal task and adds a note to the answer. */
   priority?: unknown;
+  /** `{ askedAt, quote, via? }` marks the task as the operator's own ask;
+      accepted only from a transport that passes a caller rule. */
+  operatorRequest?: unknown;
+  operatorRequestClearReason?: unknown;
 }
 
 export interface PatchTaskInput {
+  /** `{ askedAt, quote, via? }` marks or repeats the operator's ask; `null`
+      clears the mark. Needs the transport's caller rule. */
+  operatorRequest?: unknown;
+  operatorRequestClearReason?: unknown;
   /** Explicit acceptance against the criteria frozen at creation. */
   accept?: unknown;
   summary?: unknown;
@@ -210,6 +219,12 @@ export interface PatchTaskOptions {
   /** Trusted transport attribution of a status change, never read from the
       request body. Without it a changed status records no writer. */
   statusActor?: PauseResumeActor;
+  /** Who may write `operatorRequest`; without it the field is refused. */
+  operatorRequestRule?: OperatorRequestRule;
+  /** Marks an unmarked task this write moves from inbox to assigned. */
+  operatorRequestStamp?: OperatorRequestStamp;
+  /** Refuses a close of an operator request that carries no note. */
+  closeNeedsNote?: boolean;
 }
 
 /** Injected so the pure command can ask the store whether an attachment ref's
@@ -244,6 +259,10 @@ export interface TaskCommandDeps {
   boardTaskCount?: (project: string, now: number) => number;
   /** Trusted transport attribution of the create; see {@link PatchTaskOptions.statusActor}. */
   statusActor?: PauseResumeActor;
+  /** See {@link PatchTaskOptions.operatorRequestRule}. */
+  operatorRequestRule?: OperatorRequestRule;
+  /** Marks a fresh create on a path where the server knows the operator asked. */
+  operatorRequestStamp?: OperatorRequestStamp;
 }
 
 /** The refusal both admission paths give when the board is full. */
@@ -534,6 +553,8 @@ export function createTask(
       // A recurring report preserves the estimate unless it supplies a new one.
       const updated = patchTask(existing, prior.id, { note: input.note ?? null,
         ...(Object.hasOwn(input, "progress") ? { progress: input.progress } : {}),
+        ...(input.operatorRequest !== undefined ? { operatorRequest: input.operatorRequest } : {}),
+        ...(input.operatorRequestClearReason !== undefined ? { operatorRequestClearReason: input.operatorRequestClearReason } : {}),
       }, now, deps);
       if (!updated.ok) return updated;
       const task: BoardTask = { ...updated.task, finding: { ...prior.finding, count: (prior.finding?.count ?? 1) + 1, lastSeenAt: now } };
@@ -591,6 +612,15 @@ export function createTask(
   if (input.status === "blocked" && !parks && deps.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
   const declaration = taskDeclaration(input.accounting, project, now, hold, existing, canonicalProject);
   if (!declaration.ok) return declaration;
+  let operatorRequest: TaskOperatorRequest | undefined;
+  if (input.operatorRequest !== undefined || input.operatorRequestClearReason !== undefined) {
+    const written = readOperatorRequestWrite(input, undefined, project, now, deps.operatorRequestRule);
+    if (!written.ok) return written;
+    operatorRequest = written.operatorRequest;
+  } else {
+    const stamp = deps.operatorRequestStamp?.(project);
+    if (stamp) operatorRequest = stampedOperatorRequest(stamp, now);
+  }
   const id = deps.id?.() ?? crypto.randomUUID();
   const previous = key === undefined ? undefined : existing
     .filter(row => row.project === project && row.findingKey === key && row.status === "done")
@@ -620,6 +650,7 @@ export function createTask(
     ...(color.kind === "set" ? { color: color.color } : {}),
     ...(priority.kind === "set" ? { priority: priority.priority } : {}),
     ...(deps.explicit ? { chosen: true as const } : {}),
+    ...(operatorRequest ? { operatorRequest } : {}),
     assignments: [],
     createdAt: now,
     updatedAt: now,
@@ -926,6 +957,16 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   if (!due.ok) return due;
   Object.assign(patch, due.patch);
 
+  if (input.operatorRequest !== undefined || input.operatorRequestClearReason !== undefined) {
+    const written = readOperatorRequestWrite(input, task.operatorRequest, task.project, now, options.operatorRequestRule);
+    if (!written.ok) return written;
+    if (written.operatorRequest) patch.operatorRequest = written.operatorRequest;
+  }
+  if (options.closeNeedsNote && patch.status === "done" && task.status !== "done" && !patch.note
+    && activeOperatorRequest({ operatorRequest: patch.operatorRequest ?? task.operatorRequest })) {
+    return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "note", error: "this task is an operator request: close it with a note in the same call" };
+  }
+
   const candidateKey = Object.hasOwn(patch, "findingKey") ? patch.findingKey : task.findingKey;
   if (candidateKey !== undefined && (patch.status ?? task.status) !== "done"
     && existing.some(row => row.id !== id && row.project === task.project && row.status !== "done" && row.findingKey === candidateKey)) {
@@ -945,6 +986,10 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   const updated: BoardTask = withTaskCompletion({ ...task, ...patch, updatedAt: presentationOnly ? task.updatedAt : now }, task);
   if (updated.accounting) updated.accounting = structuredClone(updated.accounting);
   retainAccountingHold(updated);
+  if (task.status === "inbox" && updated.status === "assigned" && !activeOperatorRequest(updated)) {
+    const stamp = options.operatorRequestStamp?.(task.project);
+    if (stamp) updated.operatorRequest = stampedOperatorRequest(stamp, now);
+  }
   if (Object.hasOwn(patch, "board")) {
     delete updated.boardAutoHidden;
     updated.boardChoice = true;

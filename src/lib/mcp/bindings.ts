@@ -1,5 +1,6 @@
 import { legatusMessageReceipt, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
-import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusSeatForProject, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { activeOperatorRequest, type OperatorRequestRule } from "@/lib/tasks/operatorRequest";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -2591,6 +2592,38 @@ async function withTaskCallLease<R>(context: McpToolCallContext = {}, operation:
   finally { deadline.signal.removeEventListener("abort", expire); deadline.release(); lease.expire(); }
 }
 
+/**
+ * Who may write a task's `operatorRequest`, from the server's attribution only:
+ * the operator's own session, the project's designated seat, or Legatus. A
+ * deputy, a worker, a stage, another project's seat and an unidentified caller
+ * get nothing.
+ */
+function operatorRequestRuleOf(dependencies: ViewerMcpDomainDependencies): OperatorRequestRule {
+  return project => {
+    const caller = attributionOf(dependencies);
+    if (caller.via) return null;
+    if (caller.kind === "gateway") return { markedBy: { kind: "operator" }, via: "seat-chat", quoteRequired: false, clearReasonRequired: false };
+    const conversationId = caller.conversationId;
+    if (!conversationId) return null;
+    const target = canonicalOrchestratorProject(project);
+    if (caller.kind === "manager"
+      && (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
+        .some(seat => seat.conversationId === conversationId && !!seat.project && canonicalOrchestratorProject(seat.project) === target)) {
+      return { markedBy: { kind: "seat", conversationId }, via: "seat-chat", quoteRequired: true, clearReasonRequired: true };
+    }
+    return legatusSeatForProject(conversationId, project)
+      ? { markedBy: { kind: "legatus", conversationId }, via: "legatus", quoteRequired: true, clearReasonRequired: false }
+      : null;
+  };
+}
+
+/** The quote is read by `get_task` only; lists and write answers leave it out. */
+function withoutRequestQuote<T extends { operatorRequest?: BoardTask["operatorRequest"] }>(task: T): T {
+  if (!task.operatorRequest) return task;
+  const { quote: _quote, ...mark } = task.operatorRequest;
+  return { ...task, operatorRequest: { ...mark, quote: null } };
+}
+
 async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   /* A new task runs on the machine that creates it (M.4); "here" is the only
      machine a create names. */
@@ -2615,7 +2648,9 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
        attaches only stored images within its reach. */
     const attachmentExists = reach === null ? undefined
       : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
-    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
+    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies),
+      operatorRequestRule: operatorRequestRuleOf(dependencies),
+      operatorRequestStamp: (project: string) => ownerRelayCaller(dependencies, project) ? { via: "owner-relay" as const } : null } : {}) });
     // Publish the new owner task and its seat-tick eligibility atomically.
     // Replays and matched findings retain the task's existing status.
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
@@ -2674,7 +2709,7 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const byId = new Map(result.tasks.map((task) => [task.id, task] as const));
   return { ...taskTextLanguageWarnings(text, dependencies), refined: result.refined, changedFields: [...new Set(Object.values(changes).flat())], changedFieldsByTask: changes, tasks: result.refined.map((entry) => {
     const task = byId.get(entry.taskId)!;
-    return fullAnswer(args) ? taskWithoutPrototypeDetails(task) : compactTask(task);
+    return fullAnswer(args) ? withoutRequestQuote(taskWithoutPrototypeDetails(task)) : compactTask(task);
   }), omittedRecordCount: fullAnswer(args) ? 0 : result.refined.length, ...answerHint(args, "get_task(taskId) or update_task with full:true returns the full task.") };
 }
 
@@ -2706,6 +2741,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   if (args.refine !== undefined) {
     if (Object.hasOwn(args, "summary")) throw new McpToolRefusal("Set summary in a separate update_task call with taskId; refine only names the task.", { code: "TASK_INVALID_FIELD", field: "summary", status: 400 });
     if (Object.hasOwn(args, "progress")) throw new McpToolRefusal("Set progress in a separate update_task call with taskId; refine only names the task.", { code: "TASK_INVALID_FIELD", field: "progress", status: 400 });
+    if (args.operatorRequest !== undefined) throw new McpToolRefusal("Set operatorRequest in a separate update_task call with taskId; refine only names the task.", { code: "TASK_INVALID_FIELD", field: "operatorRequest", status: 400 });
     if (maintainer) throw new McpToolRefusal("Maintenance uses explicit taskId and text for retitling.", { code: "maintainer_delete_refused", status: 403 });
     return refineBoardTask(args, dependencies);
   }
@@ -2751,7 +2787,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       : { kind: "agent" as const, conversationId: caller.conversationId };
     const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
-      dueStepLane: dueStepLaneOf(dependencies) });
+      dueStepLane: dueStepLaneOf(dependencies), operatorRequestRule: operatorRequestRuleOf(dependencies), closeNeedsNote: true });
     if (outcome.ok) {
       changedFields = changedFieldNames(before, outcome.task);
       updated = outcome.task;
@@ -7324,7 +7360,8 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
   const statuses = stringSet(args.statuses ?? args.status, ["inbox", "assigned", "blocked", "done"]);
   const scope = { project: board.project, statuses, placement: stringSet(args.placement, ["pinned", "unplaced"])[0] ?? "",
     openOnly: args.openOnly === true, updatedSince: sinceTime(args.updatedSince), ids: stringSet(args.ids), query: normalizedBoardQuery(text(args.query)),
-    priorities: stringSet(args.priority, [...TASK_PRIORITIES]) };
+    priorities: stringSet(args.priority, [...TASK_PRIORITIES]),
+    ...(args.operatorRequest === true ? { operatorRequest: true } : {}) };
   const productionSource = dependencies.taskSelectionSource === productionDomainDependencies.taskSelectionSource;
   const source = dependencies.taskSelectionSource?.();
   const pipelineSource = !source ? null
@@ -7333,7 +7370,7 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
       : dependencies.pipelineSelectionSource?.() ?? null;
   const number = pullRequestQuery(scope.query);
   const project = (source: Omit<TaskPipelineReadModel, "pipelineIds"> & { pipelineIds?: string[] }) => {
-    const task = projectReadText(source, context);
+    const task = withoutRequestQuote(projectReadText(source, context));
     return args.full === true ? withOwnership(task) : args.compact === false ? withOwnership(listTaskRow(task)) : compactTask(task);
   };
   let linksOmitted = false;
@@ -7369,6 +7406,7 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
       && (!statuses.length || statuses.includes(task.status)) && (!scope.openOnly || task.status !== "done")
       && (!scope.placement || task.placement === scope.placement)
       && (!scope.priorities.length || scope.priorities.includes(taskPriority(task)))
+      && (!scope.operatorRequest || !!activeOperatorRequest(task))
       && (!scope.updatedSince || task.updatedAt >= scope.updatedSince)
       && (!scope.ids.length || scope.ids.includes(task.id))
       && (matchingIds ? matchingIds.has(task.id) : !scope.query || task.text.toLowerCase().includes(scope.query)),

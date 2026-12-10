@@ -425,7 +425,8 @@ export async function answerDmTask(
       if (!canUseChoice()) return { state: undefined, result: "expired" };
       const made = createTask(state.tasks, { ...body, project: selected, placement: "unplaced", clientRequestId: key },
         state.recentCreates, { id: () => taskId, explicit: true, actor: "operator", defaultDue: true,
-          dueTimeZone, seatHolding: taskSeatHoldingSnapshot() });
+          dueTimeZone, seatHolding: taskSeatHoldingSnapshot(),
+          operatorRequestStamp: () => ({ via: "telegram-dm", askedAt: trigger.sent_at }) });
       if (!made.ok) return { state: undefined, result: "blocked" };
       const assigned = patchTask(made.tasks, taskId, { status: "assigned" }, made.task.createdAt,
         { actor: "operator", statusActor: { kind: "operator" } });

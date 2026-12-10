@@ -4313,6 +4313,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Everything an AGENT needs and the operator does not (the prompt, the working context, the rules, the ids, the file fences, a state card) goes in `details`, condensed. The card and the task's opened view show it behind one collapsed Details row, so long agent text costs the operator one line instead of the whole description.",
     "Write `text` in the operator's interface language (operatorLocale in get_orchestrator); `details` stays in whatever language serves the agent. A `text` in another language is stored with a warning.",
     "Pass `icon` (a lucide icon name) and `color` on every task you create, both picked by the rule below, so the card reads at a glance.",
+    "When the task is something the operator asked for and you are the project's orchestrator seat or Legatus, pass `operatorRequest` with their words and when they asked.",
     renderTaskColorRule(),
     renderTaskPriorityRule(),
   ].join(" "),
@@ -4325,6 +4326,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "When work stops, set hold with its kind and one-line reason, plus a reference or until date when relevant. Kind operator moves the task to Waiting for an action only the operator can take, such as answering a published decision form or supplying access or a setting they control. Other kinds keep the task in its work column. Delegatus brings the wait back to the seat when it clears or nobody carries it. Use worker for a free worker slot and resource for machine capacity. Clear or update the hold when work resumes.",
     "Use steps for partial outcomes: each step has a stable id, human text, declared state, and optional pipeline, issue or PR reference; attach hold to an open step when it waits.",
     "`text` and `details` are separate fields: an update carrying only `details` leaves `text` untouched, and the reverse. `text` stays the human title and description; agent context goes in `details`, and null or an empty string clears it.",
+    "`operatorRequest` marks a task the operator asked for (orchestrator seat or Legatus, with their words); null clears the mark. Closing a marked task needs a `note` in the same call.",
     "`refine` writes only the human part, as it always has. `text` and `refine.text` are written in the operator's interface language; another language is stored with a warning.",
     "To change one line of `details`, send `replaceLine`, `removeLine` or `appendLine` instead of the whole field; the answer carries detailsLength and the revision, never the field.",
     "`icon` and `color` set the card's lucide icon and colour; give both to a task you touch that lacks them, picked by the colour and icon rule in create_task's description.",
@@ -4719,6 +4721,12 @@ const taskHoldInputSchema = z.object({
   until: z.string().optional().describe("ISO date for limit or postponed waits."),
 }).describe("Structured reason a task or checklist step is waiting. Provenance and since are assigned by the server.");
 
+const taskOperatorRequestInputSchema = z.object({
+  askedAt: z.string().describe("ISO date, or instant with a zone, when the operator first asked; never later than now. A repeat on a marked task records the latest ask."),
+  quote: z.string().optional().describe("The operator's words, at most 280 characters. Required from the orchestrator seat and Legatus. Stored with credentials redacted; only get_task returns it."),
+  via: z.string().optional().describe("How the ask arrived: board, telegram-dm, owner-relay, seat-chat or legatus. Omitted records your own channel."),
+}).describe("Marks the task as the operator's own ask. Writable by this project's designated orchestrator seat, Legatus and the operator's own session.");
+
 const taskStepsInputSchema = z.array(z.object({
   id: utf16Text(40, 1, false, null).regex(/^[a-zA-Z0-9_-]{1,40}$/).describe("Stable step id: 1–40 ASCII bytes, letters/digits/underscore/hyphen only. Copy the exact id; never truncate it."),
   text: utf16Text(120, 1, true),
@@ -4848,6 +4856,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   create_task: z.object({
     accounting: taskDeclarationSchema.optional().describe("Freeze acceptance criteria, task class, original-task membership and defect correction link at creation. Unknown fields stay null."),
+    operatorRequest: taskOperatorRequestInputSchema.optional(),
     progress: z.number().int().min(0).max(100).nullable().optional()
       .describe("Task progress estimate from 0 to 100; omitted or null leaves it absent on creation. On a finding match, omitted preserves it and null clears it. Time and reporter are server-derived. Maintain it whenever you update the task."),
     includeHints: z.boolean().optional().describe("true includes the static readMore hint; full:true also includes it."),
@@ -4884,6 +4893,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("The machine that runs the task on a linked board; a new task always runs on the machine that creates it, so the only value is \"here\"."),
   }).passthrough(),
   update_task: z.object({
+    operatorRequest: taskOperatorRequestInputSchema.nullable().optional(),
+    operatorRequestClearReason: z.string().optional().describe("Why the operator mark is removed, at most 200 characters; goes only with operatorRequest: null. The orchestrator seat must give it."),
     accept: acceptTaskSchema.optional().describe("Record acceptance against creation criteria with evidence. Requires current expectedProject and expectedRevision. Done alone records no acceptance."),
     summary: taskSummaryInputSchema.nullable().optional().describe("The task's Summary panel: headline, two or three sentences, what is left. Replaces it; null clears it. Author and time are server-derived."),
     progress: z.number().int().min(0).max(100).nullable().optional()
@@ -5285,6 +5296,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     compact: z.unknown().optional().describe("Compact by default. false restores the previous projection with truncated details; full:true includes all details."),
     placement: z.unknown().optional().describe("pinned or unplaced; unknown values are ignored."),
     priority: z.unknown().optional().describe("One priority or an array: high, normal, low. Unknown values are ignored. Compact rows carry priority only when it is not normal."),
+    operatorRequest: z.unknown().optional().describe("true keeps only tasks marked as the operator's own ask; compact rows show askedAt and via."),
     limit: boundedNumericInput("list_tasks", "limit"),
     cursor: z.unknown().optional().describe("Pass nextCursor unchanged with the same filters and a fresh clientRequestId. Invalid cursors restart with cursorReset:true."),
     ids: z.unknown().optional().describe("Only these durable ids (array or comma-separated string). Unknown ids match no records."),

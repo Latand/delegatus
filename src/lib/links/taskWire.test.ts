@@ -74,3 +74,10 @@ test("a replacement round that was answered still crosses the wire as a full row
     expect(wire && "prototypeReviewReplica" in wire && wire.prototypeReviewReplica?.rounds.map(round => round.id)).toEqual([first.id, second.id]);
   }
 });
+
+test("an operator request mark never crosses to a linked board", () => {
+  const marked: BoardTask = { ...task, operatorRequest: { askedAt: "2026-10-09T00:00:00Z", via: "seat-chat", quote: "Fixture words", markedBy: { kind: "operator" }, markedAt: "2026-10-09T00:00:00Z" } };
+  const row = encodeTask(marked, self).row;
+  expect(row).not.toHaveProperty("operatorRequest");
+  expect(JSON.stringify(row)).not.toContain("Fixture words");
+});

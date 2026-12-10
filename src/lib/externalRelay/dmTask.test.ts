@@ -267,7 +267,7 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
   await reply(await claimThroughRelay(press), !author.is_owner);
   const [task] = newTasks();
   const url = `${publicAddress}/#task=${task!.id}`;
-  expect(task).toMatchObject({ project: atlas, status: "assigned" });
+  expect(task).toMatchObject({ project: atlas, status: "assigned", operatorRequest: { via: "telegram-dm", askedAt: stamp } });
   expect(completions.at(-1)).toEqual({
     lease_id: press.lease_id, outcome: "answered", duration_ms: 0,
     answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
@@ -310,6 +310,9 @@ test("an owner gets one assigned card and one owner directive on the inferred pr
   const [task] = tasks;
   expect(tasks).toHaveLength(1);
   expect(task).toMatchObject({ project: beacon, status: "assigned", text: "Fix Beacon build output\n\nFix Beacon build output" });
+  const mark = { askedAt: new Date(first.input.conversation[0]!.sent_at).toISOString(), via: "telegram-dm" as const,
+    quote: null, markedBy: { kind: "server" as const }, markedAt: task!.createdAt };
+  expect(task!.operatorRequest).toEqual(mark);
   const expectedLink = `${publicAddress}/#task=${task!.id}`;
   for (const result of answers) expect(result).toMatchObject({ outcome: "answered", answer: { buttons: [[{ url: expectedLink }]] } });
   expect(directives).toHaveLength(1);
@@ -332,7 +335,9 @@ test("an owner gets one assigned card and one owner directive on the inferred pr
   const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   if (exit !== 0) throw new Error(`Restarted relay exited with ${exit}\n${stdout}\n${stderr}`);
   expect(completions.at(-1)).toMatchObject({ answer: { buttons: [[{ url: expectedLink }]] } });
+  /* Four claims and a restart of the same DM: one card, one mark. */
   expect(newTasks()).toHaveLength(1);
+  expect(newTasks()[0]!.operatorRequest).toEqual(mark);
 });
 
 test("a trusted requester's card link belongs to the acknowledged button claim", async () => {

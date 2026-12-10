@@ -206,3 +206,68 @@ test("operator creates without a picked date receive a fresh 72-hour default", a
     expect((await picked.json()).task).toMatchObject({ dueAt: "2026-11-04T10:00:00.000Z", dueTz: "Europe/Kyiv" });
   } finally { setSystemTime(); }
 });
+
+/* Last in the file: it claims an owner, which puts this sandbox in team mode. */
+test("only the owner's create in Assigned is stamped as an operator request", async () => {
+  const { setCallerConversationResolverForTests } = await import("@/lib/agent/operatorAuthority");
+  const { internalServiceHeaders } = await import("@/lib/agent/callerClaims");
+  const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/capabilityHeader");
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { mintSession, MEMBER_COOKIE } = await import("@/lib/team/sessions");
+  const { createWorkspace } = await import("@/lib/team/workspaces");
+  const now = new Date("2026-12-09T10:00:00.000Z");
+  setSystemTime(now);
+  savePipelines([]);
+  saveTasks([]);
+  let sequence = 0;
+  const create = async (status: string | undefined, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}) => route.POST(new NextRequest("http://localhost/api/tasks", {
+    method: "POST", headers: { "content-type": "application/json", host: "localhost", ...headers },
+    body: JSON.stringify({ project: "request-fixture", text: `Ask ${++sequence}`, placement: "unplaced", ...(status ? { status } : {}), ...extra }),
+  }));
+  const made = async (response: Response) => {
+    expect(response.status).toBe(200);
+    return (await response.json()).task as BoardTask;
+  };
+  try {
+    const solo = await made(await create("assigned"));
+    expect(solo.status).toBe("assigned");
+    expect(solo.operatorRequest).toEqual({ askedAt: solo.createdAt, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: solo.createdAt });
+    expect(loadTasks().find(row => row.id === solo.id)?.operatorRequest).toEqual(solo.operatorRequest);
+
+    const inbox = await made(await create(undefined));
+    expect(inbox.status).toBe("inbox");
+    expect(inbox.operatorRequest).toBeUndefined();
+
+    /* The body cannot declare the mark: this route passes no caller rule. */
+    const declared = await create("assigned", {}, { operatorRequest: { askedAt: "2026-12-01", quote: "Do it" } });
+    expect(declared.status).toBe(400);
+
+    setCallerConversationResolverForTests(() => "conversation_agent");
+    try {
+      expect((await made(await create("assigned", { [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) }))).operatorRequest).toBeUndefined();
+    } finally {
+      setCallerConversationResolverForTests(null);
+    }
+    expect((await made(await create("assigned", internalServiceHeaders("mcp")))).operatorRequest).toBeUndefined();
+
+    const team = teamStore();
+    const ownerId = `m_${"a".repeat(32)}`, memberId = `m_${"b".repeat(32)}`;
+    const cookies = new Map<string, string>();
+    for (const [id, role] of [[ownerId, "owner"], [memberId, "member"]] as const) {
+      team.insertMember({ id, role, name: role, status: "active", color: "teal", telegram: null, createdAt: now.toISOString(), createdBy: "claim", revokedAt: null });
+      cookies.set(id, `${MEMBER_COOKIE}=${mintSession(team, id, "claim", { surface: "desktop", browser: "chrome" }, now.getTime()).value}`);
+    }
+    const workspaceId = `w_${"d".repeat(32)}`;
+    createWorkspace(team, team.owner()!, { id: workspaceId, name: "Request fixture", projects: ["request-fixture"] });
+    team.putWorkspaceMember(workspaceId, memberId, "member", ownerId, now.toISOString());
+
+    const byOwner = await made(await create("assigned", { cookie: cookies.get(ownerId)! }));
+    expect(byOwner.operatorRequest).toMatchObject({ via: "board", markedBy: { kind: "server" }, askedAt: byOwner.createdAt });
+    const byMember = await made(await create("assigned", { cookie: cookies.get(memberId)! }));
+    expect(byMember.status).toBe("inbox");
+    expect(byMember.operatorRequest).toBeUndefined();
+  } finally {
+    resetTeamStoreForTests();
+    setSystemTime();
+  }
+});
