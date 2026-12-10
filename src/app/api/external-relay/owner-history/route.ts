@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { guardOwnerHistoryRoute } from "@/lib/externalRelay/routeGuard";
-import { readOwnerHistory } from "@/lib/externalRelay/ownerHistory";
+import { ownerHistoryInputSchema, readOwnerHistory } from "@/lib/externalRelay/ownerHistory";
 import { fetchOwnerMedia, ownerMediaInputSchema } from "@/lib/externalRelay/ownerMedia";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { z } from "zod";
 
-const requestSchema = z.union([z.object({ op: z.enum(["groups", "messages"]), chat: z.string().optional(), from: z.string().optional(),
-  to: z.string().optional(), cursor: z.string().max(400).optional(), limit: z.number().int().optional() }).strict(),
+const requestSchema = z.union([ownerHistoryInputSchema.omit({ action: true }).extend({ op: ownerHistoryInputSchema.shape.action }),
   ownerMediaInputSchema.omit({ action: true }).extend({ op: z.literal("media") })]);
 export async function POST(request: NextRequest) {
   const refused = guardOwnerHistoryRoute(request);

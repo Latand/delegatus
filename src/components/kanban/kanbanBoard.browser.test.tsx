@@ -110,6 +110,35 @@ describe("accepted queued creation continuity", () => {
   }, 600_000);
 });
 
+/* A defining element is read where it first appears: every line of its text inside the window and inside each
+   box that clips it, with nothing drawn over it. Nothing is scrolled first. */
+const ink = (target: Locator) => target.evaluate((element) => {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.textContent?.trim()) continue;
+    const range = document.createRange(); range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) {
+      if (rect.width < 1 || rect.height < 1) continue;
+      let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
+      for (let box = node.parentElement; box; box = box.parentElement) {
+        const style = getComputedStyle(box);
+        if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+          const clip = box.getBoundingClientRect();
+          if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
+        }
+        /* A fixed box is clipped by the window alone. */
+        if (style.position === "fixed") break;
+      }
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+        clipped, covered: !hit || !element.contains(hit) });
+    }
+  }
+  return lines;
+});
+
 describe("#4273 seat transcript recovery rendering", () => {
   /* The board is answered with its newest rows only, and the seat's transcript is older than all of them. */
   const BOARD_WINDOW = 3;
@@ -162,34 +191,6 @@ describe("#4273 seat transcript recovery rendering", () => {
         : mode === "loading"
           ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
           : Response.json({ conversationId, file: null }),
-    });
-    /* A defining element is read where it first appears: every line of its text inside the window and inside each
-       box that clips it, with nothing drawn over it. Nothing is scrolled first. */
-    const ink = (target: Locator) => target.evaluate((element) => {
-      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (!node.textContent?.trim()) continue;
-        const range = document.createRange(); range.selectNodeContents(node);
-        for (const rect of range.getClientRects()) {
-          if (rect.width < 1 || rect.height < 1) continue;
-          let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
-          for (let box = node.parentElement; box; box = box.parentElement) {
-            const style = getComputedStyle(box);
-            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
-              const clip = box.getBoundingClientRect();
-              if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
-            }
-            /* A fixed box is clipped by the window alone. */
-            if (style.position === "fixed") break;
-          }
-          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-          lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
-            clipped, covered: !hit || !element.contains(hit) });
-        }
-      }
-      return lines;
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: Array<Record<string, unknown>> = [];
@@ -260,6 +261,246 @@ describe("#4273 seat transcript recovery rendering", () => {
     fs.writeFileSync(path.join(out, "rendered.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", boardWindow: BOARD_WINDOW, readings, failures }, null, 2)}\n`);
     expect(failures).toEqual([]);
     expect(readings).toHaveLength(48);
+  }, 600_000);
+});
+
+describe("a designated seat whose host is gone is replaced only by an explicit rotation", () => {
+  /*
+   * Reported 2026-10-18: a project's orchestrator was still designated, its transcript on disk and its host gone
+   * for days, and the phone's Create orchestrator dialog sent a create that the seat command refused in raw
+   * English, with only a retry of the same refusal. The seat's entry point now shows the designation, its gone
+   * host and a deliberate Rotate. This case renders exactly that state from synthetic answers: the seat read with
+   * its transcript present, the status read reporting the host gone as its rotation cause, and a runtime snapshot
+   * whose session for the seat is dead. At 390x844 (phone, touch) and 1280x800, in uk and en, it reads the gone
+   * host badge, the cause line and the Rotate control on the first screen, opens the rotation draft and cancels
+   * it, then opens it again and confirms. Opening and cancelling send no rotation and no create; the confirm
+   * sends exactly one rotation and no create.
+   *
+   *   CHROME_BIN=<absolute chrome path> LLV_KANBAN_BROWSER_TEST=1 \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "host is gone is replaced"
+   *
+   * Frames (<surface>-<size>-<lang>-<n>-<step>.png) and readings.json go to
+   * $LLV_EVIDENCE_DIR/gone-seat-replacement, or .artifacts/gone-seat-replacement without it.
+   */
+  browserTest("390x844 and 1280x800 in uk and en: badge, cause and Rotate; cancel sends nothing; confirm sends one rotation and no create", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "gone-seat-replacement");
+    fs.mkdirSync(out, { recursive: true });
+    const project = "atlas";
+    const incumbentId = "conversation_gone_seat_fixture";
+    const successorId = "conversation_successor_seat_fixture";
+    const incumbentPath = "/transcripts/atlas/gone-seat-fixture.jsonl";
+    const successorPath = "/transcripts/atlas/successor-seat-fixture.jsonl";
+    const mandate = "Keep the atlas board moving.";
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+    const designatedAt = new Date(Date.now() - 6 * DAY_MS).toISOString();
+    const reply = "Two lanes wait for review.";
+    const transcript = `${JSON.stringify({ timestamp: designatedAt, type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const seatOf = (conversationId: string, seatPath: string, seatEpoch: number, predecessorConversationId: string | null) => ({
+      project, seatEpoch, conversationId, path: seatPath, mandate, promptVersion: null, predecessorConversationId, state: "active",
+      intent: { clientRequestId: `fixture-seat-designation-${seatEpoch}`, mode: "spawn", launchId: null, error: null },
+      designatedAt, activatedAt: designatedAt,
+    });
+    const row = (conversationId: string, filePath: string, title: string, mtime: number) => ({
+      root: "claude-projects", name: filePath.split("/").at(-1)!, engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", path: filePath, project, title, mtime, conversationId,
+    });
+    const incumbentRow = row(incumbentId, incumbentPath, mandate, Math.floor(Date.parse(designatedAt) / 1_000) + 60);
+    const successorRow = row(successorId, successorPath, mandate, Math.floor(Date.now() / 1_000));
+    /* The runtime plane's own word for the seat: its session is dead, so the board classifies the host as gone. */
+    const session = (conversationId: string, artifactPath: string, host: "dead" | "hosted") => ({
+      conversationId, sessionKey: { engine: "claude", sessionId: `${conversationId}-session` }, hostKind: "claude-broker", host,
+      turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: "default",
+      parentConversationId: null, flowId: null, workflowId: null, cwd: "/repo/atlas", artifactPath,
+      capabilities: { steer: false, structuredAttention: true }, activeTurnId: null, pendingReconfigure: null,
+    });
+    /* One case's server state: whether a rotation has landed, and every create or rotation the page sent. */
+    let rotated = false;
+    let snapshots = 0;
+    const sent: Array<{ route: "create" | "rotate"; body: Record<string, unknown> }> = [];
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => {
+        const files = rotated ? [successorRow, incumbentRow] : [incumbentRow];
+        return Response.json({ files, projectCatalog: [{ project, conversations: files.length, smt: files[0]!.mtime }],
+          projectCwds: { [project]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} });
+      },
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === incumbentPath || read.path === successorPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": async (request: Request) => {
+        if (request.method !== "GET") {
+          sent.push({ route: "create", body: await request.json().catch(() => ({})) as Record<string, unknown> });
+          return Response.json({ error: "the fixture refuses a create over a designated seat" }, { status: 409 });
+        }
+        return Response.json({ seat: rotated ? seatOf(successorId, successorPath, 4, incumbentId) : seatOf(incumbentId, incumbentPath, 3, null),
+          pending: null, exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null });
+      },
+      "/api/orchestrator/seat/status": () => Response.json(rotated ? {
+        project, designated: true, conversationId: successorId, predecessorConversationId: incumbentId, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: successorPath,
+        liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 1_000 },
+        context: { tokens: 12_000, limit: 1_000_000, percent: 1, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null, rotation: { recommended: false, level: "none", reasons: [], causes: [], thresholdUnknown: false },
+      } : {
+        project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
+        liveness: { lifecycle: "gone", hostState: "gone", silentForMs: 6 * DAY_MS },
+        context: { tokens: 180_000, limit: 1_000_000, percent: 18, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null,
+        rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
+          reasons: ["the designated conversation's host is gone; rotate, or resume it with send_message_to_orchestrator"] },
+      }),
+      "/api/orchestrator/seat/transcript": () => Response.json(rotated
+        ? { conversationId: successorId, file: successorRow }
+        : { conversationId: incumbentId, file: incumbentRow }),
+      "/api/orchestrator/rotate": async (request: Request) => {
+        if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        sent.push({ route: "rotate", body: await request.json().catch(() => ({})) as Record<string, unknown> });
+        rotated = true;
+        return Response.json({ ok: true, launched: true, transport: "structured", launchId: "launch_successor_seat_fixture",
+          conversationId: successorId, state: "path-pending", initialMessage: "queued", path: null });
+      },
+      "/api/runtime/snapshot": () => {
+        snapshots += 1;
+        return Response.json({
+          schemaVersion: 1, snapshotSeq: snapshots, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
+          sessions: [session(incumbentId, incumbentPath, "dead"), ...(rotated ? [session(successorId, successorPath, "hosted")] : [])],
+          attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [],
+        });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      const surfaces = [{ phone: true, width: 390, height: 844 }, { phone: false, width: 1280, height: 800 }] as const;
+      for (const { phone, width, height } of surfaces) for (const lang of ["uk", "en"] as const) {
+        rotated = false;
+        snapshots = 0;
+        sent.length = 0;
+        const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
+        const tr = (key: Parameters<typeof translate>[1]) => translate(lang, key);
+        const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
+        const text = reading.text as Record<string, unknown>;
+        const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${label}: ${what}`); };
+        const words = async (target: Locator) => ((await target.textContent()) ?? "").replace(/\s+/g, " ").trim();
+        /* Each defining element: whole on the first screen, inside every box that clips it, nothing over it. */
+        const read = async (name: string, target: Locator) => {
+          await target.waitFor({ timeout: 20_000 });
+          const lines = await ink(target);
+          text[name] = lines;
+          if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+            failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+          }
+        };
+        const sentSoFar = () => sent.map((request) => request.route);
+        let step = 0;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat-driver=host-gone#p=${project}`,
+          { width, height }, "light", lang, "reduce", phone);
+        const frame = async (name: string) => page.screenshot({ path: path.join(out, `${label}-${++step}-${name}.png`) });
+        try {
+          /* 1. The seat's entry point: the designation with its gone host, never a Create invitation. */
+          const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+          if (phone) {
+            const card = page.locator(`[data-mobile2-seat-card="${project}"]`);
+            await card.waitFor({ timeout: 30_000 });
+            await page.waitForFunction((name) => document.querySelector(`[data-mobile2-seat-card="${name}"]`)?.getAttribute("data-mobile2-seat-state") === "dead",
+              project, { timeout: 20_000 });
+            check(await card.getAttribute("data-mobile2-seat-shape") === "seat", "the card is not the seat's own card");
+            const cardBadge = card.locator("[data-mobile2-seat-badge]").filter({ hasText: tr("orchPanel.badgeDead") }).first();
+            await read("card badge", cardBadge);
+            check(await words(cardBadge) === tr("orchPanel.badgeDead"), `the card's badge reads «${await words(cardBadge)}»`);
+            check(await card.locator("[data-mobile2-seat-invitation]").count() === 0, "the card invites a create");
+            await frame("card");
+            await card.locator("[data-mobile2-open=seat]").first().click();
+          }
+          await surface.waitFor({ timeout: 30_000 });
+          const badge = surface.locator(phone ? "[data-orchestrator-incumbent] [data-mobile2-seat-badge]" : '[data-orchestrator-badge="dead"]')
+            .filter({ hasText: tr("orchPanel.badgeDead") }).first();
+          await read("badge", badge);
+          check(await words(badge) === tr("orchPanel.badgeDead"), `the seat's badge reads «${await words(badge)}»`);
+          const cause = surface.locator("[data-orchestrator-rotation] [data-orchestrator-rotation-cause]");
+          await read("cause", cause.first());
+          check(JSON.stringify(await cause.allTextContents()) === JSON.stringify([tr("orchPanel.rotationDead")]),
+            `the cause lines read ${JSON.stringify(await cause.allTextContents())}`);
+          if (!phone) check(await words(surface.locator("[data-orchestrator-rotation] > p").first()) === tr("orchPanel.rotation"), "the banner title is not the localized advisory");
+          const rotate = surface.locator("[data-orchestrator-rotate]").first();
+          await read("rotate", rotate);
+          check(await words(rotate) === tr("orchPanel.rotate"), `the Rotate control reads «${await words(rotate)}»`);
+          check(await page.locator('[data-orchestrator-draft="create"], [data-orchestrator-sheet-mode="create"]').count() === 0, "a create draft is drawn");
+          for (const key of ["mobile2.seat.create", "orchPanel.confirm", "orchMobile.create"] as const) {
+            check(await page.getByText(tr(key), { exact: true }).filter({ visible: true }).count() === 0, `«${tr(key)}» is offered over the designated seat`);
+          }
+          await frame("seat");
+
+          /* 2. Opening the rotation draft reads; it sends nothing. */
+          const draft = page.locator(phone ? '[data-mobile2-sheet="rotate"]' : '[data-kanban-seat] [data-orchestrator-draft="rotate"]');
+          const openDraft = async () => {
+            await surface.locator("[data-orchestrator-rotate]").first().click();
+            if (phone) await page.locator('[data-mobile2-sheet="rotate"][data-orchestrator-sheet-mode="rotate"] [data-orchestrator-draft="rotate"]').waitFor({ timeout: 20_000 });
+            else await draft.waitFor({ timeout: 20_000 });
+          };
+          await openDraft();
+          const confirm = draft.locator("[data-orchestrator-confirm]");
+          const cancel = draft.locator("[data-orchestrator-rotate-cancel]");
+          await confirm.scrollIntoViewIfNeeded();
+          await read("confirm", confirm);
+          await read("cancel", cancel);
+          check(await words(confirm) === tr("orchPanel.rotateConfirm"), `the confirm reads «${await words(confirm)}»`);
+          check(await words(cancel) === tr(phone ? "mobile2.seat.draftCancel" : "orchPanel.rotateCancel"), `the cancel reads «${await words(cancel)}»`);
+          if (phone) {
+            check(await words(draft.locator("header [data-mobile2-seat-badge]")) === tr("orchPanel.badgeDead"), "the draft's header does not say the host is gone");
+            check(await draft.getByText(tr("orchPanel.rotateHeading"), { exact: true }).count() === 1, "the draft is not titled as a replacement");
+          }
+          check(await page.locator('[data-orchestrator-draft="create"], [data-orchestrator-sheet-mode="create"]').count() === 0, "a create draft is drawn beside the rotation");
+          await frame("draft");
+          check(sentSoFar().length === 0, `opening the draft sent ${JSON.stringify(sentSoFar())}`);
+
+          /* 3. Cancelling keeps the designation and sends nothing, including anything late. */
+          await cancel.click();
+          if (phone) await page.locator('[data-mobile2-sheet="rotate"]').waitFor({ state: "detached", timeout: 10_000 });
+          else await draft.waitFor({ state: "detached", timeout: 10_000 });
+          await page.waitForTimeout(1_500);
+          check(sentSoFar().length === 0, `cancelling sent ${JSON.stringify(sentSoFar())}`);
+          check(!rotated, "the designation moved after a cancel");
+          await read("badge after cancel", badge);
+          await frame("cancelled");
+
+          /* 4. Confirming sends exactly one rotation, no create. */
+          await openDraft();
+          await confirm.click();
+          for (const deadline = Date.now() + 15_000; !sent.length && Date.now() < deadline;) await Bun.sleep(100);
+          await page.waitForTimeout(2_000);
+          check(JSON.stringify(sentSoFar()) === JSON.stringify(["rotate"]), `confirming sent ${JSON.stringify(sentSoFar())}`);
+          const body = sent.find((request) => request.route === "rotate")?.body ?? {};
+          check(body.project === project, `the rotation names project ${JSON.stringify(body.project)}`);
+          check(typeof body.mandate === "string" && body.mandate.trim().length > 0, "the rotation carries no mandate");
+          check(typeof body.clientRequestId === "string" && body.clientRequestId.length > 0, "the rotation carries no request key");
+          check(!("replaceIncumbent" in body), "the rotation carries a create's replaceIncumbent");
+          reading.sent = sent.map((request) => ({ route: request.route, keys: Object.keys(request.body).sort() }));
+          reading.afterConfirm = await page.evaluate(() => ({
+            sheetMode: document.querySelector("[data-orchestrator-sheet-mode]")?.getAttribute("data-orchestrator-sheet-mode") ?? null,
+            panelMode: document.querySelector("[data-orchestrator-panel]")?.getAttribute("data-orchestrator-mode") ?? null,
+          }));
+          await frame("confirmed");
+          check(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+          await page.screenshot({ path: path.join(out, `${label}-failed.png`) }).catch(() => undefined);
+        } finally {
+          readings.push(reading);
+          await context.close();
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(4);
   }, 600_000);
 });
 
@@ -21756,134 +21997,6 @@ describe("orchestrator reports: the setup guide's optional Reports to Telegram s
   }, 600_000);
 });
 
-describe("asks you: an agent that asked the operator, on its card, in the report log and behind the switch", () => {
-  /*
-   * docs/research/attention-classifier.md §7, on the desktop board at 1440, en
-   * and uk: the export explorer ended its turn asking the operator, so its card
-   * says «asks you · Explorer»; the seat's report log carries that ask by time
-   * among the reports, «‹agent› asks you: ‹the sentence›», and the agent's name
-   * opens its conversation; the board's ⋯ carries the "Asks you" switch, on,
-   * with this month's spend. The phone at 390 is the phone driver's case.
-   *
-   *   CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 ASKS_YOU_PNG_DIR=… \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "asks you"
-   *
-   * PNGs go to `ASKS_YOU_PNG_DIR`, or `.artifacts/asks-you/`, never committed.
-   */
-  const OUT = path.resolve(process.env.ASKS_YOU_PNG_DIR ?? ".artifacts/asks-you");
-  const EVIDENCE = path.resolve("evidence/asks-you");
-
-  browserTest("the card names the ask, the log line opens the conversation, and the ⋯ switch shows the spend, at 1440 in en and uk", async () => {
-    fs.mkdirSync(OUT, { recursive: true });
-    fs.mkdirSync(EVIDENCE, { recursive: true });
-    const server = await serveEvidenceFixture(path.resolve(".artifacts/asks-you-bundle"));
-    const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown> = {};
-    const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) {
-        const label = `1440-${lang}-light`;
-        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
-        const fail = (text: string) => failures.push(`${label}: ${text}`);
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=asks-you`, VIEWPORT, "light", lang);
-        try {
-          /* The card: its state line names the reason and the agent's role
-             (docs/design/calm-task-cards-build.md §5.3). */
-          await page.waitForSelector(`${card("t-export")} [data-card-state="you"]`, { timeout: 30_000 });
-          await page.waitForSelector("[data-report-log] [data-report-ask]", { timeout: 30_000 });
-          await page.waitForTimeout(600);
-          const toast = await page.evaluate(() => document.querySelector("[data-attention-toast]")?.textContent?.trim() ?? null);
-          await page.locator("[data-attention-toast-dismiss]").click().catch(() => {});
-          await page.mouse.move(0, 0);
-          await page.waitForTimeout(600);
-          const exportCard = page.locator(card("t-export"));
-          await exportCard.scrollIntoViewIfNeeded();
-          await exportCard.screenshot({ path: path.join(OUT, `card-${label}.png`) });
-          await page.screenshot({ path: path.join(OUT, `board-${label}.png`) });
-          const foot = await page.evaluate((selector) => {
-            const words = document.querySelector(`${selector} [data-card-state-text]`) as HTMLElement | null;
-            return { text: words?.textContent?.trim() ?? "", cut: words ? words.scrollHeight > words.clientHeight + 1 : false };
-          }, card("t-export"));
-          if (!foot.text.startsWith(t("cardState.you.conversation", { need: `${t("needs.ask")} · ` }))) fail(`the card's reason reads ${JSON.stringify(foot)}`);
-
-          /* The report log: the ask by time among the reports, its agent a link. */
-          const seat = page.locator("[data-kanban-seat]");
-          await seat.screenshot({ path: path.join(OUT, `log-${label}.png`) });
-          const log = await page.evaluate(() => {
-            const rows = [...document.querySelectorAll("[data-report-log-entries] > li")];
-            const asks = rows.filter((row) => row.hasAttribute("data-report-ask"));
-            const firstAsk = rows.findIndex((row) => row.hasAttribute("data-report-ask"));
-            const times = rows.map((row) => Date.parse(row.querySelector("time")?.getAttribute("datetime") ?? ""));
-            return {
-              asks: asks.map((row) => ({
-                label: row.querySelector("[data-report-class-label]")?.textContent ?? "",
-                text: row.querySelector("p")?.textContent ?? "",
-                link: row.querySelector("a[data-report-link=conversation]")?.getAttribute("href") ?? null,
-                linkText: row.querySelector("a[data-report-link=conversation]")?.textContent ?? "",
-              })),
-              firstAsk,
-              ordered: times.every((time, index) => index === 0 || time <= times[index - 1]!),
-              sideways: (() => { const scroller = document.querySelector("[data-report-log] .overflow-y-auto"); return scroller ? scroller.scrollWidth - scroller.clientWidth : 0; })(),
-            };
-          });
-          const recent = log.asks[0];
-          /* Both asks fall inside the first page of reports: the one seven
-             minutes old and the one from almost three hours ago. */
-          if (log.asks.length !== 2) fail(`the first page holds ${log.asks.length} ask lines`);
-          if (!recent || recent.label !== t("reportLog.class.ask") || recent.link !== "#c=conversation_export-explore") fail(`the ask line reads ${JSON.stringify(recent)}`);
-          if (recent && recent.text !== `${recent.linkText} ${t("reportLog.askLine", { gist: "Keep the per-format presets, or fold them into one «Export» button with an advanced drawer?" })}`) fail(`the ask line's words: ${recent.text}`);
-          if (!log.ordered) fail("the log is not newest first");
-          if (log.sideways > 0) fail(`the log scrolls sideways by ${log.sideways}px`);
-          await seat.locator("[data-report-ask] a[data-report-link=conversation]").first().screenshot({ path: path.join(OUT, `log-link-${label}.png`) });
-
-          /* The ⋯ menu: the Asks you row, on, with the month's spend, on the
-             menu's "Orchestrator" page (#2557, the compact menus). */
-          await page.locator('[data-bar-group="more"] button').first().click();
-          await page.locator('[data-bar-menu-head="seat"]').click();
-          await page.locator('[data-bar-more-menu][data-bar-menu-view="seat"] [data-bar-menu-back="seat"]').waitFor({ timeout: 10_000 });
-          await page.locator("[data-bar-menu-group] [data-asks-you]").waitFor({ timeout: 10_000 });
-          await page.waitForFunction(() => document.querySelector("[data-bar-menu-group] [data-asks-you]")?.getAttribute("data-asks-you") === "on", undefined, { timeout: 10_000 });
-          await page.waitForTimeout(400);
-          await page.locator("[data-bar-more-menu]").screenshot({ path: path.join(OUT, `menu-${label}.png`) });
-          const row = await page.evaluate(() => {
-            const element = document.querySelector("[data-bar-menu-group] [data-asks-you]")!;
-            const toggle = element.querySelector<HTMLElement>("[data-asks-you-switch]")!;
-            const name = element.querySelector("span.flex-1")!;
-            const menu = element.closest("[data-bar-menu-group]")!.getBoundingClientRect();
-            const hint = element.querySelector('[role="status"]')!;
-            return {
-              checked: toggle.getAttribute("aria-checked"), label: name.textContent?.trim() ?? "", hint: hint.textContent?.trim() ?? "",
-              inside: hint.getBoundingClientRect().right <= menu.right + 1 && toggle.getBoundingClientRect().right <= menu.right + 1,
-            };
-          });
-          if (row.checked !== "true" || row.label !== t("asksYou.label") || !row.hint.includes("Jev") || !row.hint.includes("0,19") && !row.hint.includes("0.19") || !row.inside) fail(`the switch row ${JSON.stringify(row)}`);
-          await page.keyboard.press("Escape");
-          if (await page.locator("[data-bar-menu-group]").count()) await page.locator('[data-bar-group="more"] button').first().click();
-          await page.waitForFunction(() => !document.querySelector("[data-bar-menu-group]"), undefined, { timeout: 10_000 });
-          await page.mouse.move(0, 0);
-          await page.waitForTimeout(300);
-
-          /* The link opens the agent's conversation. */
-          await page.locator("[data-report-ask] a[data-report-link=conversation]").first().click();
-          await page.waitForFunction(() => location.hash === "#c=conversation_export-explore", undefined, { timeout: 10_000 }).catch(() => fail(`the link left the hash at ${page.url()}`));
-          await page.waitForTimeout(1_200);
-          await page.screenshot({ path: path.join(OUT, `opened-${label}.png`) });
-          const opened = await page.evaluate(() => [...document.querySelectorAll("[data-kanban-member-open], [data-reader-path], [data-conversation-path]")].some((element) => (element.getAttribute("data-reader-path") ?? element.getAttribute("data-conversation-path") ?? "").includes("export-explore")));
-          readings[label] = { toast, foot, log, row, opened };
-          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(EVIDENCE, "desktop.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 600_000);
-});
-
 describe("narrow shelf card titles read as words", () => {
   /*
    * #2194: in the narrow layout (a board 1200–1399 px wide, 220 px shelves) a
@@ -23765,6 +23878,318 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const { LEGATUS_POLL_MS } = await import("@/components/legatus/useLegatusScreen");
+    const out = path.join(OUT, "quota-wait");
+    const work = path.resolve(".artifacts/legatus-quota-wait-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const sockets = ownedBrowserSocketEnvironment();
+    const readings: Record<string, unknown> = {};
+    try {
+      const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      try {
+        for (const width of [390, 1440]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+          const phone = width === 390;
+          const viewport = { width, height: phone ? 844 : 900 };
+          const at = new Date("2026-12-09T10:00:00Z");
+          const { context, page, pageErrors } = await openFixture(browser,
+            `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2`,
+            viewport, theme, lang, "reduce", phone, 1, at, at);
+          try {
+            await page.waitForSelector("[data-needs-you-fixture-ready]", { state: "attached" });
+            await page.evaluate(() => {
+              const browserWindow: Window = window;
+              const fixtureFetch = browserWindow.fetch;
+              browserWindow.fetch = async (input, init) => {
+                const response = await fixtureFetch(input, init);
+                if (input !== "/api/legatus" || !response.ok || (init?.method ?? "GET") !== "GET") return response;
+                const waiting = document.documentElement.hasAttribute("data-fixture-quota-wait");
+                return Response.json({ ...await response.json(), quotaWait: waiting ? "no-candidate" : null });
+              };
+              document.documentElement.setAttribute("data-fixture-quota-wait", "");
+            });
+            await page.clock.runFor(1_000);
+            if (phone) {
+              await page.locator('[data-mobile2-open="projects"]').click();
+              await page.clock.runFor(500);
+              await page.locator("[data-mobile2-legatus]").click();
+            } else {
+              const dismiss = page.locator("[data-attention-toast-dismiss]");
+              if (await dismiss.count()) await dismiss.first().click();
+              await page.locator("[data-attention-count]").click();
+            }
+            await page.clock.runFor(1_000);
+            const screen = page.locator('[data-legatus-screen="running"]');
+            await screen.waitFor();
+            expect(await screen.locator(phone ? "[data-legatus-column-flow]" : "[data-legatus-grid-column]").count()).toBe(1);
+            const warning = screen.locator('[data-legatus-quota-wait][role="status"]');
+            for (const [phase, waiting] of [["appeared", true], ["recovered", false], ["returned", true]] as const) {
+              if (phase !== "appeared") {
+                await page.evaluate((value) => document.documentElement.toggleAttribute("data-fixture-quota-wait", value), waiting);
+                await page.clock.runFor(LEGATUS_POLL_MS);
+              }
+              await warning.waitFor({ state: waiting ? "visible" : "detached" });
+              const name = `${width}-${lang}-${theme}-${phase}`;
+              if (waiting) {
+                const reading = await warning.evaluate((node) => {
+                  const box = node.getBoundingClientRect();
+                  return { text: node.textContent?.trim(), whole: box.top >= 0 && box.bottom <= innerHeight &&
+                    box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth };
+                });
+                expect(reading).toEqual({ text: translate(lang, "legatus.quotaWait.no-candidate"), whole: true });
+                readings[name] = reading;
+              } else {
+                readings[name] = { visible: false };
+              }
+              await page.screenshot({ path: path.join(out, `${name}.png`) });
+              expect(pageErrors).toEqual([]);
+            }
+          } finally { await context.close(); }
+        }
+        fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+      } finally { await browser.close(); }
+    } finally { sockets.close(); server.stop(); }
+  }, 120_000);
+
+  /* «Needs you» holds forms only (docs/design/needs-attention.md; operator, 2026-12-04). `?legatus=empty&scenario=stops`
+     puts six stopped lanes, two secret requests and one form on the installation: the column lists the form and the two
+     requests, each request in two lines that open into its entry form, and the island, the tab, the rail and the phone's
+     ⚠ all say 3. `&asks=one` leaves one form beside five stopped lanes: every counter says 1, and answering the form
+     takes them all to 0. `&asks=none` leaves five stopped lanes and nothing to answer: every counter says nothing, the
+     desktop's «Needs you» stays muted and opens an empty column, and the phone draws no ⚠. No card in the column hides,
+     and in every scene the project's board marks no stopped lane as waiting on the operator: no ⚠ on a column, no
+     amber card, no «Answer», no need badge; the stop is told in grey. */
+  const STOPS_OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "needs-you-cards");
+  browserTest("needs-you forms only: three forms beside six stopped lanes, one form answered beside five, and nothing beside five", async () => {
+    const work = path.resolve(".artifacts/needs-you-cards-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(STOPS_OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const LANE_TITLES = ["Payment reminders in the bot", "Нагадування в боті про оплату", "Catalogue search with filters", "Пошук по каталогу з фільтрами"];
+    try {
+      for (const scene of ["forms", "one", "none"] as const) for (const width of [1440, 1000, 440, 390] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width < 600;
+        const height = phone ? 844 : 900;
+        const name = `${scene}-${width}-${lang}-${theme}`;
+        const url = `${server.base}?lang=${lang}&legatus=empty&scenario=stops${scene === "forms" ? "" : `&asks=${scene}`}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", phone);
+        const fail = (what: string) => failures.push(`${name}: ${what}`);
+        const scope = phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]";
+        const shot = (part: string) => page.screenshot({ path: path.join(STOPS_OUT, `${name}-${part}.png`) });
+        const settle = async () => {
+          await page.waitForSelector(phone ? "[data-mobile2-bar]" : "[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
+        };
+        const openList = async () => {
+          await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
+          await page.waitForSelector(`${scope} [data-decision-list] [data-decision-card]`, { timeout: 20_000 });
+          await page.waitForTimeout(400);
+        };
+        const read = () => page.evaluate(({ scope, phone, titles }) => {
+          const root = document.querySelector<HTMLElement>(scope);
+          const number = (selector: string) => Number((document.querySelector(selector)?.textContent ?? "0").replace(/\D+/g, "") || "0");
+          const lines = (node: Element | null) => {
+            if (!node) return 0;
+            const tops = new Set<number>();
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              const range = document.createRange();
+              range.selectNodeContents(text);
+              for (const line of range.getClientRects()) tops.add(Math.round(line.top));
+            }
+            return tops.size;
+          };
+          return {
+            island: phone ? Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? "0") : number("[data-attention-count]"),
+            islandMuted: phone ? null : document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero") ?? null,
+            phoneEntry: phone ? document.querySelector('[data-mobile2-open="attention"]') !== null : null,
+            title: document.title,
+            tab: root ? Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.getAttribute("data-decision-tab-count") ?? "0") : null,
+            rail: phone ? null : number("[data-rail-legatus] [data-rail-needs]"),
+            listed: root ? Number(root.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1") : null,
+            empty: root ? (root.querySelector<HTMLElement>("[data-decision-list-empty]")?.innerText ?? null) : null,
+            questions: root ? root.querySelectorAll("[data-prototype-questions]").length : 0,
+            hides: root ? root.querySelectorAll("[data-wait-dismiss], [data-wait-undo], [data-legatus-wait], [data-needs-technical]").length : 0,
+            laneWords: root ? titles.filter((title) => root.innerText.includes(title)) : [],
+            cards: root ? [...root.querySelectorAll<HTMLElement>("[data-wait-card]")].map((card) => {
+              const box = card.getBoundingClientRect();
+              const reason = card.querySelector<HTMLElement>("[data-wait-reason]")!;
+              const project = card.querySelector<HTMLElement>("[data-wait-project]");
+              const target = card.querySelector<HTMLElement>("[data-wait-details]")!.getBoundingClientRect();
+              return {
+                id: card.querySelector<HTMLElement>("[data-decision-row]")?.dataset.decisionRow ?? "",
+                text: card.innerText.replace(/\s+/g, " ").trim(), height: Math.round(box.height),
+                reasonLines: lines(reason), projectCut: Boolean(project && project.scrollWidth > project.clientWidth + 0.5),
+                inside: box.left >= -0.5 && box.right <= innerWidth + 0.5 && target.right <= box.right + 0.5,
+                target: [Math.round(target.width), Math.round(target.height)],
+              };
+            }) : [],
+          };
+        }, { scope, phone, titles: LANE_TITLES });
+        /* The project's board under the bar: a stopped lane's card waits in grey and asks nothing of the operator. */
+        const held = translate(lang, "cardState.waiting.stop", { why: "" }).trim();
+        const readBoard = () => page.evaluate(({ phone, owes, held }) => {
+          const board = document.querySelector<HTMLElement>(phone ? "[data-phone-kanban]" : "[data-kanban-board]");
+          const all = (selector: string) => (board ? board.querySelectorAll<HTMLElement>(selector).length : 0);
+          const text = board?.innerText ?? "";
+          return {
+            drawn: Boolean(board),
+            lit: all(phone ? '[data-phone-card][data-needs="1"], [data-phone-card-shell][data-attention="needs"]' : '.card[data-attention="needs"]'),
+            columnNeeds: all(phone ? "[data-phone-tab-needs]" : ".column .needs.num"),
+            answers: all("[data-card-answer], [data-phone-card-answer]"),
+            badges: all("[data-phone-card-badge]"),
+            owes: owes.filter((word) => text.includes(word)),
+            held: board ? [...board.querySelectorAll<HTMLElement>('[data-card-state="waiting"]')].filter((node) => (node.textContent ?? "").startsWith(held)).length : 0,
+          };
+        }, { phone, owes: [translate(lang, "cardState.you.plain")], held });
+        try {
+          await settle();
+          const board = await readBoard();
+          readings[`${name}-board`] = board;
+          if (!board.drawn) fail("the project's board is not drawn");
+          else {
+            if (board.lit || board.columnNeeds || board.answers || board.badges || board.owes.length) fail(`a stopped lane waits on the operator on the board ${JSON.stringify(board)}`);
+            if (board.held < 1) fail(`no card tells its lane's stop in grey ${JSON.stringify(board)}`);
+          }
+          await shot("0-board");
+          if (scene === "one") {
+            const before = await read();
+            readings[`${name}-closed`] = before;
+            if (before.island !== 1 || (before.rail ?? 1) !== 1) fail(`the counters read ${JSON.stringify([before.island, before.rail])} with one form`);
+            if (!before.title.startsWith("(1) ")) fail(`the tab title reads ${before.title}`);
+            if (phone && !before.phoneEntry) fail("the phone draws no ⚠ with one form");
+            if (!phone && before.islandMuted !== false) fail("the desktop's «Needs you» is muted with one form");
+            await shot("1-closed");
+            await openList();
+            const listed = await read();
+            readings[`${name}-list`] = listed;
+            if (listed.tab !== 1 || listed.listed !== 1) fail(`the list reads ${JSON.stringify([listed.tab, listed.listed])}, wanted 1`);
+            if (listed.cards.length || listed.questions !== 1) fail(`the list holds ${listed.cards.length} requests and ${listed.questions} forms, wanted the one form`);
+            if (listed.hides || listed.laneWords.length) fail(`a stopped lane or a hide control stands in the list ${JSON.stringify([listed.hides, listed.laneWords])}`);
+            await shot("2-list");
+            /* Answering the one form takes it away, and every counter with it. */
+            /* A column holding one form opens it; a folded row is pressed first. */
+            const row = page.locator(`${scope} [data-decision-row="pr_stops_form"]`);
+            if (await row.count()) await row.first().click();
+            const form = page.locator(`${scope} [data-decision-card="open"][data-decision-review="pr_stops_form"]`);
+            await form.waitFor({ timeout: 10_000 });
+            await form.locator('[data-prototype-option="choice:1"]').click();
+            await form.locator("[data-decision-send]").scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            await shot("3-form-open");
+            await form.locator("[data-decision-send]").click();
+            const cleared = await page.waitForFunction((phone) => (phone
+              ? !document.querySelector("[data-mobile2-attention-count]")
+              : Boolean(document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero"))), phone, { timeout: 30_000 }).then(() => true, () => false);
+            if (!cleared) fail("answering the one form left a counter standing");
+            if (phone && await page.locator('[data-mobile2-sheet="attention"] [data-mobile2-close]').count()) await page.locator('[data-mobile2-sheet="attention"] [data-mobile2-close]').first().click().catch(() => {});
+            await page.waitForTimeout(400);
+            const after = await read();
+            readings[`${name}-answered`] = after;
+            if (after.island !== 0 || (after.rail ?? 0) !== 0) fail(`after the answer the counters read ${JSON.stringify([after.island, after.rail])}`);
+            if (/^\(\d+\) /.test(after.title)) fail(`after the answer the tab title reads ${after.title}`);
+            if (phone && after.phoneEntry) fail("after the answer the phone still draws a ⚠");
+            if (!phone && after.islandMuted !== true) fail("after the answer the desktop's «Needs you» is not muted");
+            if (after.listed !== null && after.listed > 0) fail(`after the answer the list still holds ${after.listed}`);
+            await shot("4-answered");
+          } else if (scene === "forms") {
+            await openList();
+            const first = await read();
+            readings[`${name}-list`] = first;
+            if ([first.island, first.tab, first.listed, ...(first.rail === null ? [] : [first.rail])].some((count) => count !== 3)) fail(`the counters read ${JSON.stringify([first.island, first.tab, first.rail, first.listed])}, wanted 3`);
+            if (!first.title.startsWith("(3) ")) fail(`the tab title reads ${first.title}`);
+            if (first.cards.length !== 2) fail(`${first.cards.length} request cards, wanted 2`);
+            if (first.questions !== 1) fail("the form lost its question");
+            if (first.hides) fail(`${first.hides} hide controls, stop rows or technical headings in the column`);
+            if (first.laneWords.length) fail(`a stopped lane stands in the column: ${first.laneWords.join(", ")}`);
+            for (const card of first.cards) {
+              if (card.height > (phone ? 64 : 60)) fail(`${card.id} is ${card.height} px tall`);
+              if (card.reasonLines !== 1) fail(`${card.id}: the reason takes ${card.reasonLines} lines`);
+              if (card.projectCut) fail(`${card.id}: its project is cut`);
+              if (!card.inside) fail(`${card.id}: leaves the card or the screen`);
+              if (phone && (card.target[0]! < 44 || card.target[1]! < 44)) fail(`${card.id}: its press target is ${JSON.stringify(card.target)}`);
+              if (/_SECRET|_TOKEN|\.env/.test(card.text)) fail(`${card.id} shows raw words: ${card.text}`);
+            }
+            await shot("1-list");
+            await page.locator(`${scope} [data-wait-card]`).last().scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            await shot("2-list-end");
+            /* A request opens into its entry form. */
+            await page.locator(`${scope} [data-decision-row^="sr_"]`).first().click();
+            const entry = page.locator(`${scope} [data-secret-request]`);
+            await entry.waitFor();
+            await entry.scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            if (!(await entry.locator('input[type="password"]').isVisible())) fail("the opened request shows no entry field");
+            /* Its explanation wraps whole over the field: no ellipsis, nothing past its box. */
+            const reason = await entry.locator("[data-secret-reason]").evaluate((node) => ({
+              text: node.textContent ?? "", cut: getComputedStyle(node).textOverflow === "ellipsis" || node.scrollWidth > node.clientWidth + 0.5 }));
+            readings[`${name}-secret-reason`] = reason;
+            if (reason.cut || !reason.text) fail(`the opened request's explanation is cut: «${reason.text}»`);
+            await shot("3-secret-open");
+            /* A reload asks for the same scene and reads the same three. */
+            await page.goto("about:blank");
+            await page.goto(url);
+            await settle();
+            await openList();
+            const again = await read();
+            readings[`${name}-reloaded`] = again;
+            if (again.island !== 3 || again.listed !== 3) fail(`after a reload the counters read ${JSON.stringify([again.island, again.listed])}`);
+          } else {
+            const before = await read();
+            readings[`${name}-closed`] = before;
+            if (before.island !== 0 || (before.rail ?? 0) !== 0) fail(`the counters read ${JSON.stringify([before.island, before.rail])} with no form`);
+            if (/^\(\d+\) /.test(before.title)) fail(`the tab title reads ${before.title}`);
+            if (phone && before.phoneEntry) fail("the phone draws a ⚠ with no form");
+            if (!phone && before.islandMuted !== true) fail("the desktop's «Needs you» is not muted with no form");
+            await shot("1-closed");
+            if (!phone) {
+              await page.locator("[data-attention-count]").first().click();
+              await page.waitForSelector(`${scope} [data-decision-list-empty]`, { timeout: 20_000 });
+              await page.waitForTimeout(300);
+            } else {
+              /* The Legatus screen draws the same column; it lists nothing. */
+              await page.locator('[data-mobile2-open="projects"]').click();
+              await page.locator("[data-mobile2-legatus]").click();
+              await page.waitForSelector("[data-legatus-column] [data-decision-list-empty]", { timeout: 20_000 });
+              await page.waitForTimeout(300);
+            }
+            const open = await page.evaluate(() => {
+              const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+              const empty = column.querySelector<HTMLElement>("[data-decision-list-empty]")!;
+              const box = empty.getBoundingClientRect();
+              return {
+                tab: Number(column.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.getAttribute("data-decision-tab-count") ?? "0"),
+                listed: Number(column.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"),
+                empty: empty.innerText, inside: box.top >= 0 && box.bottom <= innerHeight && box.right <= innerWidth + 0.5,
+                cut: empty.scrollWidth > empty.clientWidth + 0.5,
+                stops: column.querySelectorAll("[data-wait-card], [data-legatus-wait], [data-wait-dismiss], [data-needs-technical]").length,
+              };
+            });
+            readings[`${name}-column`] = open;
+            if (open.tab !== 0 || open.listed !== 0) fail(`the open column reads ${JSON.stringify(open)}`);
+            if (open.stops) fail(`${open.stops} stop cards or hide controls in the column`);
+            if (!open.inside || open.cut) fail(`the empty line is cut or off screen ${JSON.stringify(open)}`);
+            await shot("2-column-empty");
+          }
+          if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          await shot("failed").catch(() => {});
+          fail(error instanceof Error ? error.message : String(error));
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(STOPS_OUT, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 
   /* The orchestrators' order (operator, 2026-12-02): `?legatus=order` lists eight seats here and one on a linked
      machine. Ticking seats come first, the shortest interval first and, at one interval, the most recently active;
@@ -28901,7 +29326,7 @@ describe("«Готово» above the report log", () => {
  * slice 1), over the needs-you fixture's `scenario=forms`: the real Viewer
  * with 631 unaccepted finished items, seats that answer their workers' and
  * lanes' waits, and N waiting forms. Normal is the operator's 9, empty is 0,
- * busy is 27. Every state at every desktop width the slice names and one
+ * two is 2, busy is 27. Every state at every desktop width the slice names and one
  * between each pair, in uk and en, light and dark: the header button at N and
  * at zero (muted, no number), the panel with form rows only and no «Готово»,
  * and the seat's decisions tab, strip and folded-seat chip equal to the
@@ -28914,7 +29339,7 @@ describe("«Needs you» counts the forms that wait", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(path.join(out, "bundle-root"), "src/components/attention/needsYouPanel.fixture.tsx");
     const browser = await chromium.launch(LAUNCH);
-    const STATES = [["normal", 9], ["empty", 0], ["busy", 27]] as const;
+    const STATES = [["normal", 9], ["empty", 0], ["two", 2], ["busy", 27]] as const;
     const WIDTHS = [1440, 1220, 1000, 884, 768, 664] as const;
     const readings: Record<string, unknown>[] = [];
     const failures: string[] = [];
@@ -39688,53 +40113,6 @@ describe("idle seat interval eligibility", () => {
 });
 
 
-describe("stopped lanes show their age in «Needs you»", () => {
-  browserTest("the Legatus column and the phone's sheet say how long each parked lane has stood, in both languages and themes", async () => {
-    const out = path.join(os.tmpdir(), `llv-stopped-needs-you-${process.pid}`); fs.mkdirSync(out, { recursive: true });
-    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "needs-you"); fs.mkdirSync(evidence, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/attention/needsYouPanel.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const readings: unknown[] = [];
-    const failures: string[] = [];
-    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
-    try {
-      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1024, 1440]) {
-        const phone = width === 390;
-        const tag = `${width}-${lang}-${theme}`;
-        /* The two parked lanes stand in two projects; «Needs you» lists every project's waits in one list. */
-        const url = `${server.base}?lang=${lang}&stopped=long${phone ? "&overview=1" : ""}`;
-        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
-        try {
-          await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-          const toast = page.locator("[data-attention-toast-dismiss]");
-          if (phone) { await page.locator('[data-mobile2-open="attention"]').first().click(); await page.locator('[data-mobile2-sheet="attention"]').waitFor(); }
-          else { await page.locator("[data-attention-count]").click(); await page.locator("[data-legatus-column]").waitFor(); }
-          const laneAges = page.locator(`${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-legatus-wait="pipeline"] [data-attention-age]`);
-          await laneAges.first().waitFor();
-          while (await toast.count()) await toast.first().click();
-          await page.waitForTimeout(250);
-          const ages = await laneAges.evaluateAll(nodes => nodes.map(node => {
-            const box = node.getBoundingClientRect();
-            const clipped = node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline";
-            return { words: node.textContent ?? "", left: box.left, right: box.right, clipped };
-          }));
-          /* The fixture's oldest lane has stood 22 days; another three days. */
-          const expected = lang === "uk" ? ["стоїть 22 д", "стоїть 3 д"] : ["stopped 22d", "stopped 3d"];
-          for (const words of expected) check(ages.some(age => age.words.includes(words)), `${tag}: no lane row reads «${words}»: ${ages.map(age => age.words).join(" | ")}`);
-          for (const age of ages) check(!age.clipped && age.left >= -1 && age.right <= width + 1, `${tag}: «${age.words}» is cut (${Math.round(age.left)}–${Math.round(age.right)} of ${width})`);
-          await page.screenshot({ path: path.join(evidence, `${tag}.png`) });
-          const oldest = laneAges.filter({ hasText: expected[0]! }).first();
-          if (await oldest.count()) { await oldest.evaluate(node => node.scrollIntoView({ block: "center" })); await page.waitForTimeout(150); await page.screenshot({ path: path.join(evidence, `${tag}-oldest.png`) }); }
-          check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
-          readings.push({ name: tag, width, lang, theme, ages });
-        } finally { await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
-
 describe("operator-selected needs-you rules", () => {
   browserTest("completed reports and reversible prototype hiding at 1440 and 390", async () => {
     const out = path.resolve(".artifacts/needs-you-rules");
@@ -45394,6 +45772,166 @@ describe("relay reply-chain conversation list", () => {
 });
 
 
+/*
+ * Project names from the transcript to the list and the details (#37): the
+ * payload is the production scan of seeded Codex transcripts
+ * (`projectNames.fixture.ts`), so a name drawn here went the whole way. Frames
+ * go to LLV_PROJECT_NAMES_OUT, or `.artifacts/project-names/`.
+ */
+describe("project names: a Unicode folder, sibling worktrees and folders that share a name", () => {
+  browserTest("every project reads as its folder is named, namesakes say where they live, and the details give the whole path", async () => {
+    const out = path.resolve(process.env.LLV_PROJECT_NAMES_OUT ?? ".artifacts/project-names");
+    fs.mkdirSync(out, { recursive: true });
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-project-names-"));
+    const at = (name: string) => path.join(sandbox, name);
+    for (const name of ["home", "state", "tmp"]) fs.mkdirSync(at(name));
+    const scan = Bun.spawnSync([process.execPath, path.resolve("src/components/kanban/projectNames.fixture.ts"), at("files.json")], {
+      stdout: "pipe", stderr: "pipe",
+      env: { PATH: process.env.PATH, HOME: at("home"), XDG_CONFIG_HOME: at("home/.config"), XDG_CACHE_HOME: at("home/.cache"), LLV_STATE_DIR: at("state"), TMPDIR: at("tmp") },
+    });
+    if (scan.exitCode !== 0) throw new Error(`the scan failed: ${scan.stderr.toString()}`);
+    const payload = JSON.parse(fs.readFileSync(at("files.json"), "utf8")) as { files: FileEntry[]; projectCwds: Record<string, string> };
+    fs.rmSync(sandbox, { recursive: true, force: true });
+
+    const lectures = "Конспекти лекцій з теорії ймовірностей";
+    const documents = "/Users/user/Documents";
+    /* What the list must say, in the order of the newest work: name, place, folder. */
+    const expected: [name: string, place: string | null, folder: string][] = [
+      ["Мої нотатки", null, `${documents}/Мої нотатки`],
+      ["new-chat", "2026-07-09", `${documents}/Codex/2026-07-09/new-chat`],
+      ["new-chat", "2026-07-10", `${documents}/Codex/2026-07-10/new-chat`],
+      [lectures, "Осінній семестр", `${documents}/Навчання/Осінній семестр/${lectures}`],
+      [lectures, "Весняний семестр", `${documents}/Навчання/Весняний семестр/${lectures}`],
+      ["harbor", null, "/Users/user/work/studio/harbor"],
+    ];
+    const keys = expected.map(([, , folder]) => Object.entries(payload.projectCwds).find(([, cwd]) => cwd === folder)?.[0] ?? "");
+    expect(new Set(keys.filter(Boolean)).size).toBe(expected.length);
+    expect(payload.files.filter((file) => file.project === keys.at(-1)).map((file) => file.worktree ?? null)).toEqual([null, "harbor-search", "harbor-export"]);
+
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/files": payload, "/api/tasks": { tasks: [] },
+      "/api/conversations": (request: Request) => {
+        const project = new URL(request.url).searchParams.get("project");
+        const items = payload.files.filter((file) => !project || file.project === project);
+        return Response.json({ items, total: items.length, nextCursor: null });
+      },
+      "/api/orchestrator/seat": { seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: true, previous: [], currentTask: null, all: { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } } },
+    });
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* Each text's own ranges against the window and every box that clips it. */
+    const cut = (page: Page, selector: string) => page.evaluate((selector) => {
+      const problems: string[] = [];
+      for (const root of document.querySelectorAll<HTMLElement>(selector)) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) {
+            if (!rect.width) continue;
+            let inside = rect.left >= -0.5 && rect.right <= innerWidth + 0.5 && rect.top >= -0.5 && rect.bottom <= innerHeight + 0.5;
+            for (let parent = node.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+              const style = getComputedStyle(parent);
+              if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+              const box = parent.getBoundingClientRect();
+              if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.top < box.top - 0.5 || rect.bottom > box.bottom + 0.5) inside = false;
+            }
+            if (!inside) problems.push(node.textContent.trim());
+          }
+        }
+      }
+      return [...new Set(problems)];
+    }, selector);
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [820, 900], [390, 844]] as const) {
+        const phone = width === 390;
+        const tag = `${lang}-${theme}-${width}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=project-names#p=${keys[0]}`, { width, height }, theme, lang, "reduce", phone);
+        const rowOf = (key: string) => (phone ? `[data-mobile2-project='${key}']` : `[data-rail-project='${key}']`);
+        const placeOf = phone ? "[data-mobile2-project-place]" : "[data-rail-place]";
+        const openList = async () => { if (phone && !(await page.locator("[data-mobile2-sheet='projects']").count())) await page.locator("[data-mobile2-open='projects']").first().click(); };
+        const shot = (state: string) => page.screenshot({ path: path.join(out, `${tag}-${state}.png`) });
+        try {
+          await openList();
+          await page.locator(rowOf(keys.at(-1)!)).waitFor();
+          const rows = await page.evaluate(({ rows, placeOf }) => rows.map((selector) => {
+            const row = document.querySelector<HTMLElement>(selector)!;
+            return { text: row.innerText, place: row.querySelector(placeOf)?.textContent ?? null, height: row.getBoundingClientRect().height };
+          }), { rows: keys.map(rowOf), placeOf });
+          const listed = await page.locator(phone ? "[data-mobile2-project-row]" : "[data-rail-project]").count();
+          if (listed !== expected.length) failures.push(`${tag}: ${listed} projects are listed`);
+          expected.forEach(([name, place], index) => {
+            const row = rows[index]!;
+            if (!row.text.includes(name) || row.place !== place) failures.push(`${tag}: «${name}» in «${place}» is drawn as ${JSON.stringify(row)}`);
+            if (phone && row.height < 43.5) failures.push(`${tag}: the row of «${name}» is ${row.height} px tall`);
+          });
+          /* An encoded path, or a key, anywhere on the page. */
+          const encoded = await page.evaluate(() => document.body.innerText.match(/-Users-\S*|\b(?:dir|repo)-[0-9a-f]{16,}/g));
+          if (encoded) failures.push(`${tag}: encoded names on screen ${JSON.stringify(encoded)}`);
+          for (const text of await cut(page, phone ? placeOf : `[data-rail-name], ${placeOf}`)) failures.push(`${tag} list: «${text}» is cut`);
+          await shot("list");
+          readings.push({ tag, rows });
+
+          /* The details of one folder of each kind: its project's own screen, then its name and whole path. */
+          for (const [state, index] of [["unicode", 0], ["namesake", 2], ["worktrees", 5]] as const) {
+            const [name, , folder] = expected[index]!;
+            await openList();
+            await page.locator(rowOf(keys[index]!)).click();
+            await page.waitForFunction((key) => location.hash.includes(key), keys[index]!);
+            if (phone) await page.locator("[data-mobile2-sheet='projects']").waitFor({ state: "detached" });
+            const title = page.locator(phone ? "[data-mobile2-title]" : "h1").first();
+            await title.waitFor();
+            if (!(await title.innerText()).includes(name)) failures.push(`${tag} ${state}: the project's screen is titled «${await title.innerText()}»`);
+            await page.waitForTimeout(250);
+            await shot(`${state}-project`);
+            /* Both worktrees' conversations are in the repository's project, and each one's window names its worktree. */
+            if (state === "worktrees" && !phone) {
+              await page.locator("[data-bar-recent-toggle]").click();
+              const rows = page.locator("[data-desktop-conversations-row]");
+              await rows.first().waitFor();
+              if (await rows.count() !== 3) failures.push(`${tag} ${state}: the project lists ${await rows.count()} conversations`);
+              await shot(`${state}-conversations`);
+              await page.locator("[data-desktop-conversations-row]", { hasText: "Додай пошук за назвою" }).locator("button, a").first().click();
+              const tree = page.locator(".ch-tree").first();
+              await tree.waitFor();
+              if ((await tree.innerText()).trim() !== "harbor-search") failures.push(`${tag} ${state}: the conversation names «${await tree.innerText()}»`);
+              for (const text of await cut(page, ".ch-tree")) failures.push(`${tag} ${state}: «${text}» is cut`);
+              await shot(`${state}-conversation`);
+              await page.keyboard.press("Escape");
+              await tree.waitFor({ state: "hidden" });
+            }
+            if (phone) {
+              await openList();
+              await page.locator(`[data-mobile2-project-menu='${keys[index]}']`).click();
+            } else {
+              await page.locator(rowOf(keys[index]!)).hover();
+              await page.locator(`[data-rail-row-menu='${keys[index]}']`).click();
+            }
+            await page.locator("[data-row-menu-item='rename']").click();
+            const details = page.locator("[data-project-rename-folder]");
+            await details.waitFor();
+            if (!(await details.innerText()).includes(folder)) failures.push(`${tag} ${state}: the details say «${await details.innerText()}»`);
+            if (await page.locator("[data-project-rename-input]").inputValue() !== name) failures.push(`${tag} ${state}: the details name another project`);
+            for (const text of await cut(page, "[data-project-rename-folder]")) failures.push(`${tag} ${state}: «${text}» is cut`);
+            await shot(`${state}-details`);
+            await page.locator("[data-project-rename-cancel]").click();
+            await details.waitFor({ state: "detached" });
+            await page.keyboard.press("Escape");
+          }
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await shot("failure");
+          throw error;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2));
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+});
+
 describe("finished work leaves In progress", () => {
   browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1")("terminal containers withdraw stale asks and retain the live ask", async () => {
     const before = process.env.FINISHED_WORK_STAMP === "before";
@@ -46545,7 +47083,10 @@ describe("the Settings window", () => {
 });
 
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
-   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
+   Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the desktop", async () => {
@@ -48713,7 +49254,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
     { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
-    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: the critic and the orchestrator still need Claude", uk: "Ролі · лише Antigravity: критикові й оркестратору ще потрібен Claude" } },
+    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
     { token: "roles-changed", label: { en: "Roles · Builder pointed at Antigravity, which is not signed in", uk: "Ролі · розробника призначено на Antigravity, де входу немає" } },

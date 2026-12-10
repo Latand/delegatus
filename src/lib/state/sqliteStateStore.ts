@@ -6,6 +6,7 @@ import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskList
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
 import { blockingWaitRole, type StateLockHolder } from "@/lib/blockingWaits";
@@ -673,6 +674,7 @@ const stateSchema = [
     FOREIGN KEY(collection) REFERENCES state_collections(collection) ON DELETE CASCADE
   )`,
   ...legatusTimerSchema,
+  ...rolePanelSchema,
   `CREATE INDEX IF NOT EXISTS role_memory_merge_target ON state_rows(json_extract(value_json,'$.mergedInto'), row_key)
     WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
       AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL`,
@@ -1007,6 +1009,7 @@ function openRawDatabase(filename: string): Database {
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         for (const sql of stateSchema) db.exec(sql);
+        backfillRolePanel(db, names);
         installTaskTimes(db);
         if (!names.has("role_memory_snapshot_wording")) backfillRuleSnapshotHashes(db);
         if (!names.has("pipeline_request_receipts")) backfillPipelineRequestReceipts(db);
@@ -3363,6 +3366,7 @@ export class SqliteStateCollection<T> {
         : db.query<{ value_json: string }, [string, string, string]>(`SELECT value_json FROM state_rows
             WHERE collection = ? AND collection IN ('pipelines', 'pipelines_archive') AND json_valid(value_json) AND json_extract(value_json, '$.delivery.target.repository') = ?
             AND json_extract(value_json, '$.delivery.target.branch') = ?
+            AND json_extract(value_json, '$.delivery.disposition') = 'owner'
             ${query.active ? "AND json_extract(value_json, '$.delivery.active') = 1 AND json_extract(value_json, '$.delivery.disposition') = 'owner'" : ""}
             ORDER BY json_extract(value_json, '$.delivery.epoch') DESC LIMIT 1`).get(collection, query.repository, query.branch);
       if (!row) return [];
@@ -3377,6 +3381,24 @@ export class SqliteStateCollection<T> {
 
   pipelineLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): T | null {
     return this.lookupPipeline(this.readDb, query);
+  }
+
+  hasLaterArchivedDeliveryOwner(repository: string, branch: string, epoch: number, matches: (row: T) => boolean): boolean {
+    if (this.options.collection !== "pipelines") throw new Error("delivery history requires the pipeline collection");
+    const db = this.readDb;
+    const rows = db.query<{ value_json: string }, [string, string, number]>(`
+      SELECT value_json FROM state_rows INDEXED BY pipeline_delivery_history
+      WHERE collection = 'pipelines_archive' AND collection IN ('pipelines', 'pipelines_archive') AND json_valid(value_json)
+        AND json_extract(value_json, '$.delivery.target.repository') = ?
+        AND json_extract(value_json, '$.delivery.target.branch') = ?
+        AND json_extract(value_json, '$.delivery.epoch') > ?
+        AND json_extract(value_json, '$.delivery.disposition') = 'owner'
+    `).all(repository, branch, epoch);
+    return rows.some(row => {
+      const decoded = this.decodeRow(row.value_json, db);
+      if (!decoded) throw new Error("invalid indexed pipeline owner");
+      return matches(decoded);
+    });
   }
 
   unclaimedPipelinePublications(): T[] {

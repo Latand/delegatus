@@ -1217,7 +1217,7 @@ These are the felt lines `L` of §5 and the sufficiency minimums of §6.
 | Live workers | all re-hosted by the successor and answering at the end; no progress step lost or repeated; no gap over 20 s; no ping unanswered outside the switch window | A worker is the operator's agent: the transition may pause it, never lose its place or leave it without a host. |
 | Runtime-host calls | through the production client: p95 ≤ 250 ms, max ≤ 2 s; no call timed out or failed on the socket, the startup's included; the host alive at the end; ≥ 40 calls | Production timed out on this path while every probe passed against an idle host. A timeout is counted by the client itself for every call of the process, so a deadline reached anywhere refuses, whatever the gate's own traffic measured. |
 | Failures | no SQLITE_BUSY, no runtime timeout, no failed write; the successor reports and exits 0; the incumbent's demotion exits 0 | A refused or timed-out write loses the work it carried, which no latency bound measures. |
-| Evidence | pending and uncertain deliveries byte-identical and hot, except that settlement may end one whose recipient is proven dead in the seeded registry (`state` becomes `failed` with a settlement reason, nothing else changes, and the terminal row may be archived); every MCP grant decided the same by writers and the successor | Speed bought by dropping evidence or authority is a regression the latency bounds cannot see. A proven target death makes settlement due (`delivery-terminal-waits.md`), and every open delivery in the synthetic registry addresses a dead conversation. |
+| Evidence | four open deliveries to a live worker stay byte-identical and hot. The twenty to proven dead recipients settle (`state` becomes `failed` with a settlement reason, the other fields stay identical, and the terminal row may be archived). Writers and the successor make the same MCP grant decisions. | Losing evidence or authority can escape the latency bounds. Proven target death makes settlement due (`delivery-terminal-waits.md`). |
 | Stability | every measured answer of every scope carries the rows, conversations and projects of its settled answer from before the first write, and its pinned conversation; no answer is empty | Rows that appear, vanish or change project read as conversations jumping on the board. The history spans eight projects, so the board's ten-project window holds all of it whichever project a write makes the newest. |
 | Browser views | each of eight views: board drawn ≤ 10 s from navigation; `/api/files` p95 ≤ 5 s, max ≤ 10 s; any other ordinary API request ≤ 10 s whether answered, failed or still open, and none answered 5xx or failed; main thread ≤ 1 s before the board drew, p95 ≤ 50 ms and max ≤ 500 ms after; a wheel answered ≤ 500 ms; selection held, no missing-conversation notice, a board answer while the writers ran; ≥ 50 writes, none failed; the serving process's own event loop ≤ 1 s while the views opened, p95 ≤ 50 ms and max ≤ 500 ms while they operated, with ≥ 300 samples, and a run that did not read it is refused | What the operator sees is the page, not the handler. The HTTP bounds above held while the page took 15-19 s to draw: `/api/accounts` enumerated every conversation of the history once per completed account migration, through a lazy reader that stats the database twice per row, and held the server's thread for two thirds of a minute-long run ("What changed" lists the page's other whole-history reads). |
 | Sufficiency | full dataset (≥ 53,000 rows, ≥ 90 % cold; ≥ 10,971 receipts with 892 structured failures, 122 legacy failures and 133 conflicts; 20 pending launches and 666 retained deliveries preserved); ≥ 50 writes per writer, ≥ 20 keyed reads, ≥ 8 warm builds, ≥ 64 board requests, ≥ 8 compared rounds, ≥ 2 workers, pending and uncertain deliveries present | A run that measured nothing passes nothing. |
@@ -1236,12 +1236,12 @@ shim through `LLV_CANDIDATE_PERFORMANCE_BIN` makes release B exit 7 without a
 report, which leaves A serving and hosting its workers, and the same output
 read through the deployment adapter refuses the candidate; `--induce
 worker-kill` kills a re-hosted worker; `--induce runtime-stall` puts a
-pass-through socket the gate controls before the runtime host and leaves
-every call unanswered through warm operation, so the releases' own client
-deadlines time them out, and the refusal read through the host-command
-adapter and acted on by the coordinator retires the candidate without a
-promote. `candidateBrowserRun.test.ts` drives the browser helper against a
-board fast in every way but one: it passes clean, and a
+pass-through socket the gate controls before the runtime host. The proxy
+leaves requests on reused connections unanswered while the real host stays
+alive. The fault window gives the release's own deadlines time to expire.
+The host-command adapter reads that refusal and the coordinator retires the
+candidate without promoting it. `candidateBrowserRun.test.ts` drives the
+browser helper against a board with controlled response timings: it passes clean, and a
 `/api/tmux/targets` that never answers or a `/api/runtime/snapshot` that
 answers 503 refuses it through the same adapter and coordinator. A server
 held for 800 ms while requests complete produces a timing warning; a missing
@@ -1254,6 +1254,17 @@ host-command adapter, to be retired the same way. The full pass runs with
 `CHROME_BIN`. A report that passes with actual failures, without or with garbled
 measurements, without the browser views, or under an induced fault is read as
 a refusal.
+
+The **Candidate performance (scale 0.1)** check runs those five cases on the
+PR head for changes that touch the runtime host, delivery settlement,
+registry or gate. It uses the Dockerfile's Bun pin, a production build and
+the hosted runner's Chrome. It repeats the slow-candidate case under fresh
+state and forces a terminal write on one hot synthetic delivery after the
+successor exits. The job requires five passing cases in the ordinary run and
+an exit of 1 with the `retained launch or delivery evidence changed`
+assertion in the mutated run. The job retains both test logs and JUnit
+reports with the commit and tree. The scale-1 census retains its own opt-in
+and artifact workflow.
 
 Since #4286 the controls also cover the new paths (§10): each §2 refusal of an
 envelope, including one measured on 0 rows or at scale 0.1; each §4 signal
