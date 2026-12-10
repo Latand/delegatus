@@ -1,67 +1,137 @@
 # The clone as the owner's Telegram hands and a remote control for Delegatus
 
-Status: design only, for the operator's decision before any build. Written against Delegatus `main` at `b8d2baf0` (2026-12-10) and Celestia `main` at `2f6b1da3`. Delegatus file and line references are to `b8d2baf0`. Celestia references are to `2f6b1da3`, read with `git show` from a local Celestia checkout; Celestia paths are relative to its `apps/backend/`. Every Celestia change below is a **request for Celestia lanes**, carried by its seat. This stage wrote this one file.
+Status: design only. This is the second revision on 2026-12-10, after the operator answered the follow-up form (questions A–E, 14:53 UTC). No operator question is open, so the slices in §7 can be briefed. Written against Delegatus `main` at `b8d2baf0` (2026-12-10) and Celestia `main` at `2f6b1da3`. Delegatus file and line references are to `b8d2baf0`. Celestia references are to `2f6b1da3`, read with `git show` from a local Celestia checkout; Celestia paths are relative to its `apps/backend/` unless they start at the repository root. Every Celestia change below is a **request for Celestia lanes**, carried by its seat. This stage wrote this one file.
+
+The repository is public. The operator's words are paraphrased here with their date and the kind of source; the verbatim wording stays in the private records the section "Evidence read" names.
 
 ## Originating requirement
 
-The operator, 2026-12-10 about 12:30 UTC, relayed verbatim by the Legatus seat onto board epic `fcd0d928`. The words are private and are paraphrased here:
+The operator, 2026-12-10 about 12:30 UTC, relayed verbatim by the Legatus seat onto board epic `fcd0d928`:
 
 1. The clone bot should be able to do as much as possible. It is a managed clone of Celestia, so its token stays with Celestia.
 2. Celestia can already read and send private messages through Telegram Business mode. Combine that conveniently, so that through Delegatus the operator can read Telegram wherever needed and send any message to anyone.
 3. The same from Telegram (the relay): control Delegatus and all of the operator's linked installations.
 4. Memory must work properly, so that something learned in one place is remembered everywhere.
 
-Legatus scoped the stage as six topics: token and Business custody, tools, control from the relay, one memory, UI, and triage of the open relay tasks. The design goes to the operator before implementation.
+The operator's first form on the epic, answered 2026-12-10 14:15 UTC:
 
-## Operator questions (at most five)
+| Question | Answer | Was it the recommended option? |
+|---|---|---|
+| Q1 Sending | Business replies only after his tap, plus clone posts to the allowed list; no direct sending from his account | Yes |
+| Q2 Which Business chats | All chats that Business covers | No (the form recommended chats he selects in the clone bot) |
+| Q3 Where he may ask the clone to read his Telegram | From everywhere, groups included | No (the form recommended his private chat with the clone only) |
+| Q4 Memory across linked installs | Rules of shared projects, one switch per link, off by default | Yes |
+| Q5 Celestia's assistant and Delegatus memory | Separate | Yes |
 
-Each question changes what gets built. Earlier answers are not asked again (see "Settled earlier").
+His comment on that form, paraphrased: make sure the design matches how he set this feature up when he first composed it and how it is meant to work; he believes some questions were asked without taking that into account.
 
-**Q1. "Send to anyone": how far?** In Business mode Celestia can only reply in a private chat whose last inbound message is under 24 hours old (`application/usecase/business_mode/owner_relay.py:63`, `:98`). It cannot start a chat.
-- (a) Business replies, each confirmed by the owner's tap in Telegram, plus the clone's posts as itself to the allowed-recipients list chosen on 30.11. No new trust tier.
-- (b) As (a), plus a write tier on the personal-account connector that Delegatus already runs read-only (§2.2). Agents could then start chats as the owner, each send confirmed through a Delegatus form. Before it is enabled, the session must move out of the agents' OS user.
-- (c) Only the MTProto write tier.
+The follow-up form on the epic, answered 2026-12-10 14:53 UTC:
 
-**Recommendation: (a) now. Consider (b) only if real cases show (a) is not enough.**
+| Question | Answer | Was it the recommended option? |
+|---|---|---|
+| A. He asks the clone in a group to read another chat: where does the content go? | Everything goes straight into the group | No (the form recommended a short reply in the group and the content in his private chat) |
+| B. Business and the clone's list cannot reach a new person (no message to him in 24 hours, never started the clone) | Acceptable for now, as long as every send is attempted; he can write such people himself | Yes |
+| C. A Business reply can only resend a file already in that chat | Fix Celestia: files of any kind must be sendable | Yes |
+| D. A "remember" said to the clone reaches only Delegatus memory | Celestia must know too | No (the form recommended Delegatus memory only) |
+| E. Who may read his private chats through Business | The narrow list: his sessions, seats, Legatus, and the relay at his request | Yes |
 
-**Q2. Which Business chats may Delegatus read and answer?** Celestia has not built a chat-scope source. `UnavailableBusinessRelayScope` returns `None`, so every route answers 503 (`infrastructure/di/providers/business_owner_relay.py:15-27`), and activation waits for this answer. On 7.12 a read-only Celestia check confirmed that the Business connection is enabled with reply and read rights. It could not tell whether Telegram's recipient settings cover all chats or only selected ones.
-- (a) The owner selects chats in the clone bot, inside Telegram's Business recipients. Each chat is opted in on its own and can be paused at any time.
-- (b) Every chat that Telegram's Business settings cover.
-- (c) A list kept in Delegatus.
+His comment on the follow-up form, paraphrased:
+- A request he gives the clone in its group is not always "read a chat". It can be a task, any action, or reading another chat. The clone must understand which from the context.
+- It must have the list of chats available, so that it can find what it needs and do the whole thing itself. So that API must be exposed and secured, and the relay, that is Delegatus, asks Celestia directly when it wants to read.
+- This needs no special machinery. The agent gets the right tools, and the work is to design those tools well.
+- On B: what matters is that a send is attempted. He and his people can write to a new person themselves.
+- On C: sending files has to work properly, files of any kind.
+- On D: when he says "remember" to the clone, he usually means Celestia's memory for that chat. Delegatus can decide from context to write it there or into Delegatus memory. Both must be possible. By default, a "remember" concerns the bot in that group.
 
-**Recommendation: (a).**
+## The design in short
 
-**Q3. Reading Telegram from the relay chat itself.** Today an agent that is answering in Telegram may not read group history (`src/lib/externalRelay/routeGuard.ts:108-110`), because the answer can land in a group.
-- (a) Allow reads only when the owner writes to the clone in their private chat. Groups stay refused.
-- (b) Never. Read only from Delegatus.
-- (c) Allow reads everywhere the owner writes, including groups.
+Wherever the owner writes to the clone, in his private chat with it or in a group, the request runs as one owner-tier Delegatus agent (R1). The agent reads the intent from context. It can create a task, steer a seat, act on a linked install, read a chat, send a message or remember something. No keyword or command decides this. The agent has these tools:
+- a chat directory across his Business chats, the groups where Celestia or a clone sits, and the clone's own private chats;
+- reading any listed chat;
+- sending, either as a Business reply under his name after his tap or as a clone post;
+- memory, either Celestia's memory of a chat or Delegatus rules;
+- the existing Delegatus tools.
 
-**Recommendation: (a).**
+The Telegram tools call Celestia's owner API with the pairing credential. Celestia holds every token and rechecks the owner's rights on every call. The answer goes back to the chat where he asked, group or private (A).
 
-**Q4. Memory across linked installs.**
-- (a) For projects that two linked installs share, exchange the project's learned rules over the link, behind a per-link switch that is off by default. Machine rules stay on their machine.
-- (b) No exchange. Each install remembers for itself, and the relay routes each request to the install that owns the project.
-- (c) Exchange all rules, machine rules included.
+## A. The operator's earlier model of this feature
 
-**Recommendation: (a).**
+Only the operator's own words count here: messages he wrote, his form answers, and relays marked as his request. Agent summaries are not listed. Sources are named by kind; the private record each comes from is listed under "Evidence read".
 
-**Q5. Should Delegatus memory reach Celestia's own assistant?**
-- (a) No. Delegatus is the one store, and what Celestia knows arrives as read-only `short_term_memory`. Celestia's assistant, which answers other people, never sees Delegatus memory.
-- (b) A new Celestia contract that writes facts the owner approves one at a time.
-- (c) Two-way sync.
+| # | Date (UTC) and source kind | What the operator required or decided (paraphrase) |
+|---|---|---|
+| R1 | 2026-10-10 ~04:50, voice in the Delegatus seat's chat; his questionnaire answers the same day (`relay-owner-tier.md`) | When he, the clone's owner, writes to the clone from any place where the clone may answer with AI, the request runs as a full Delegatus agent with full access to his computer and all Delegatus tools, and can steer the orchestrator and add tasks. Everyone else is unchanged. Other people's messages reach the agent only as data. Celestia's owner flag is the owner check. |
+| R2 | 2026-10-11 voice relayed by the voice gateway; 2026-10-12 in both seats' chats; 2026-10-12 16:34 decision form (`relay-owner-group-history-install.md`) | Read his Telegram group history through Celestia, only for groups where Celestia or a clone is present and he is a member, as owner tools behind the same switch; Celestia checks the rights. Any agent may read it, like the bot's chats; the voice assistant must be able to read it too. |
+| R3 | 2026-10-22 ~12:05, voice comment on a Celestia decision form, relayed verbatim by the Celestia seat | Delegatus sends straight into a group through the clone that sits there, with no AI request. Delegatus stops keeping a bot token: connecting Celestia is enough, Celestia names its clones, and Delegatus reads and sends through them, initiated from Delegatus. |
+| R4 | 2026-11-02 ~13:40, voice in the Delegatus seat's chat | Celestia runs the clone bots and Delegatus has no access to their tokens, so clone actions go through Celestia's API. |
+| R5 | 2026-11-02 ~13:55, same chat | A principle for all of it: agent first. Everything is decided through the agent, and the UI only shows state. |
+| R6 | 2026-11-02 ~13:45, task comment | A team member can be linked to a Telegram account, so that the relay can later send people messages from that store of ids. |
+| R7 | 2026-11-30 16:26, decision-form answer and comment, relayed verbatim by the Celestia seat | The clone may post as itself to an allowed list. He manages that list by telling the orchestrator to extend it, so that Delegatus can always send wherever he says, to any chat. Tasks are executed only for people on the trusted list. |
+| R8 | 2026-12-01 ~11:20–11:25, owner relay and operator terminal, recorded on task `9d176ac1` | An owner request through the relay must reach the linked installation ("do it"). Relay work runs on Claude; Codex is not used for it. |
+| R9 | 2026-12-04 21:04, his own message in the Legatus seat's chat | Find out whether the relay can send as a Business message through Business Connection. If it can, attach it to Celestia so that the agent (Legatus, whom he addressed) can both read and send on his behalf through the bot. |
+| R10 | 2026-12-05 09:43, decision form on Celestia task `13d5c4d0` | Turn on reading and replies at once in all chats selected in Telegram (he chose this over the recommended one-chat pilot). A reply carries text, or a document with a caption. Show the messages already stored for the chat plus new ones. The question he answered stated that he confirms each send himself and that replies are possible for 24 hours after the last incoming message. |
+| R11 | 2026-12-07 ~11:30, decision form from the Celestia seat (no task) | The Business bot covers all his private chats; exceptions are possible, none named. |
+| R12 | 2026-12-10 ~12:30, relayed verbatim by Legatus | The originating requirement above. |
+| R13 | 2026-12-10 14:15, decision form on the epic | The five answers Q1–Q5 and the comment above. |
+| R14 | 2026-12-10 14:53, follow-up decision form on the epic | The five answers A–E and the comment above: a request is general intent, the agent has a chat directory and the tools to read, send, attach any file and remember, and Delegatus asks Celestia directly through a secured API. |
 
-**Recommendation: (a).**
+Searches for the operator's own words on memory across the relay or across installations found nothing before R12. The one-time memory transfer to a new installation (`install-memory-transfer.md`) and the linked-installs footprint rule (`linked-installs.md`) are recorded only as agent paraphrases. They appear here as constraints and are not counted as his words.
 
-## Settled earlier (not re-asked)
+## B. Each requirement against the previous revision and this one
 
-- **Owner tier, 2026-10-10.** When the clone's owner writes, the request runs as a full Delegatus agent with the `viewer` MCP. Everyone else gets the restricted answer (`docs/design/relay-owner-tier.md`).
-- **Clone posts, 2026-11-30.** The owner's form answer in task `04941d1a`: the clone posts as itself only to an allowed-recipients list that the owner manages by telling the orchestrator. Tasks are accepted only from trusted requesters.
-- **Linked installs from the relay, 2026-12-01.** The owner clarified on task `9d176ac1` that an owner request through the relay must reach a linked install with the owner's authority. Main still refuses this (§3).
-- **Board widget, 2026-12-01.** Build it and keep it off until Telegram allows it (task `0c3ab6c4`). It is not part of this epic.
+The previous revision is this file at `12001b5a`.
 
-## Was this solved before?
+| # | Previous revision | This revision |
+|---|---|---|
+| R1 | **Contradicted for reading.** Control from anywhere was kept (§3), but Q3 recommended reads from his private chat only and D4 refused groups. It cited the owner tier as settled and dropped its "from any place". | An owner-tier run has the same tools in every chat where he writes, groups included, and answers in that chat (D4, answer A). |
+| R2 | Honoured for groups. **Omitted** the voice assistant for the new Business reads. Kept the refusal for live relay runs, which was a design-stage choice (`relay-owner-group-history-install.md` §4.3) that was never put to him. | Group history stays readable by any installation agent. Business and clone private reads reach the voice assistant through its registry entry (D1b, D1c). The live-run refusal is lifted for tier-owner runs only (D4). |
+| R3 | Honoured. | Unchanged. Clone posts already carry files of any Telegram type (§0). |
+| R4 | Honoured (§1). | Unchanged. |
+| R5 | **Contradicted.** Consent was a Settings toggle (D0) plus a new opt-in inside the clone bot (C1). | Every switch is set through an agent tool, and the owner approves it in one action. Pages show state (§5). The in-bot opt-in is cut (Deferred). |
+| R6 | Omitted. | Noted. The allowed list (D7) is where such ids are used; the identity store stays with its own task. |
+| R7 | Honoured (D7). | Unchanged. The limit that neither channel can open a chat with a new person is accepted (answer B), and every send is attempted (D2). |
+| R8 | Linked installs honoured (D5). Engine omitted. | D5 unchanged. Relay slices run on Claude (§7). |
+| R9 | **Omitted** as a source. Legatus was not among the callers. | R9 is the source of the Business half. Legatus is on the narrow caller list (§2.1, answer E). |
+| R10 | **Contradicted.** Q2 recommended chats he selects one by one, the option he turned down on 05.12. Document replies were described without saying that Celestia can only resend a document already in the same chat. | Scope is every chat the connection covers (C1). A Business reply can attach a new file of any type (C6, answer C). |
+| R11 | **Contradicted.** It said the 07.12 check could not tell the scope, and it left out his answer to the 07.12 form. | C1 uses the scope he gave. |
+| R12 | Anchor. | Anchor. |
+| R13 | Not yet given. | Applied throughout. |
+| R14 | Not yet given. | Applied throughout. §2 is rebuilt around it. |
 
-Searches on 2026-12-10: `search_memory` (Business, relay memory, send-on-behalf; project-scoped and unscoped) found nothing relevant. `search_transcripts` found the 7.12 Celestia check of the Business connection (rights granted, chat scope unknown) and the two decisions above. Related designs, all built: owner tier, owner group history (`relay-owner-group-history-install.md`, #4495 on the Celestia side), trusted requesters (`relay-trusted-requesters.md`), the bot account (`telegram-bot-account.md`), seat messages over links (`linked-seats-and-activity.md`) and one-time memory transfer (`install-memory-transfer.md`). No earlier design covers Business tools for agents, or memory across installs.
+## C. Q1–Q5: what was settled before, what was re-asked, how the answer fits
+
+| Q | Settled before | Re-asked? | How the 10.12 answer fits |
+|---|---|---|---|
+| Q1 Sending | R7: clone posts to a list he manages. R10: each Business send confirmed by him. | Partly. Only the direct-account tier was new. The form did not say that Business cannot start a chat and needs an incoming message in the last 24 hours. | Matches R7 and R10. It does not reach people who have not written to him. Answer B accepts that, provided each send is attempted and a refusal is reported plainly (D2). |
+| Q2 Business scope | R10: all chats selected in Telegram, over a pilot. R11: all private chats. | **Yes, fully.** The form recommended the option he had turned down. | Same answer for the third time. No conflict. |
+| Q3 Reading from Telegram | R1: owner requests from any place where the clone answers. R2: any agent reads group history. | **Yes.** The private-only option came from an untested design choice. | Same as R1 and R2. Answer A adds that the result is posted in the chat where he asked, group included. |
+| Q4 Memory over links | Nothing from him. | No, new. | Fits. D6b keeps the linked-installs footprint rule. |
+| Q5 Celestia's assistant | Nothing from him. | No, new. | Fits together with answer D. The two stores stay separate and nothing syncs. On his request, an agent writes into Celestia's memory of a chat (D8), and that is the default target of a "remember" said to the clone. |
+
+## D. The follow-up questions A–E and what the design now does
+
+The previous attempt of this stage asked these five questions. All five are answered, and no open conflict remains.
+
+| Question | Answer (2026-12-10 14:53) | Where the design applies it |
+|---|---|---|
+| A. Where read content goes when he asks in a group | Straight into the group. Requests are general intent, and the agent needs a chat directory. | §2.0, D4, D1a–D1c. All results go to the chat of the request. Group members see what he asked to be shown there. |
+| B. New people are unreachable | Accepted for now, with an attempt every time | §2.3. `relay_owner_reply` always calls Celestia and never pre-refuses from a cached window. A refusal names its cause (C4) and returns the drafted text so that he can send it himself. |
+| C. New files in Business replies | Yes, any kind of file | C6 and D2b, with the same preview and tap |
+| D. Where "remember" goes | Celestia's memory for that chat by default. Delegatus memory when the context calls for it. Both are possible. | §2.4 and §4, C7 and D8 |
+| E. Who reads his private chats | The narrow list | §2.1. The same list guards Business and clone private reads, Business sends and Celestia memory writes. |
+
+## Settled decisions this design builds on
+
+- **Owner tier, 2026-10-10 (R1).** An owner request runs as a full Delegatus agent with the `viewer` MCP, from any place where the clone may answer with AI.
+- **Group history, 2026-10-12 (R2).** Owner tools behind one switch, readable by any agent and by the voice assistant.
+- **No bot token in Delegatus, 2026-10-22 and 2026-11-02 (R3, R4).**
+- **Agent first, 2026-11-02 (R5).**
+- **Allowed recipients, 2026-11-30 (R7).** Clone posts go to a list he manages through the orchestrator. Requests come only from trusted requesters.
+- **Linked installs from the relay, 2026-12-01 (R8).**
+- **Business scope and form, 2026-12-05, 2026-12-07 and 2026-12-10 (R10, R11, Q2).** All chats the connection covers, each send confirmed by him, stored and new messages shown.
+- **Q1, Q3, Q4, Q5 of 2026-12-10 (R13).**
+- **A–E of 2026-12-10 (R14).**
+- **Board widget, 2026-12-01.** Built and kept off until Telegram allows it (task `0c3ab6c4`). It is not part of this epic.
 
 ## 0. What already exists
 
@@ -69,95 +139,144 @@ There are four Telegram paths today. Three are in Delegatus, and the fourth is t
 
 | Path | Holds the credential | Reads | Sends | Who may use it |
 |---|---|---|---|---|
-| Personal-account connector (MTProto) | Delegatus: `<state>/telegram/session.json`, 0600 (`src/lib/telegram/sessionStore.ts:11-28`); a session exists on this install | Everything the owner's account sees: the audited read-only list, including `search_messages`, `search_global` and `get_history` (`src/lib/telegram/connector.ts:66-89`) | Nothing: the connector refuses any non-read-only surface (`connector.ts:20-40`) | Operator-root sessions: `telegram` is granted to that class by default (`src/lib/agent/mcpAllowlist.ts:43-48`). Owner relay runs get `viewer` only (`src/lib/externalRelay/ownerRun.ts:1860`). |
+| Personal-account connector (MTProto) | Delegatus: `<state>/telegram/session.json`, 0600 (`src/lib/telegram/sessionStore.ts:11-28`). A session file exists on this install. Legatus reported on 2026-12-04 that the session had stopped working on 2026-12-02; this revision did not re-check it. | Everything the owner's account sees: the audited read-only list, including `search_messages`, `search_global` and `get_history` (`src/lib/telegram/connector.ts:66-89`) | Nothing: the connector refuses any non-read-only surface (`connector.ts:20-40`) | Operator-root sessions: `telegram` is granted to that class by default (`src/lib/agent/mcpAllowlist.ts:43-48`). Owner relay runs get `viewer` only (`src/lib/externalRelay/ownerRun.ts:1860`). |
 | Delegatus's own bot (Bot API) | Delegatus | Messages the bot received in allowlisted chats | `telegram_bot_send` into allowlisted chats, as the bot | Agents through the `viewer` MCP |
-| Celestia clone through the pairing | Celestia holds the clone token; Delegatus holds the pairing credential (`src/lib/externalRelay/store.ts:80`) | Owner group history and media, behind the owner-tools switch (`ownerHistory.ts:183`, `switches.ts:5-16`); the switch is on in this install, set by hand, because no route or UI writes it | Clone posts as itself, only to the owner or listed recipients (`cloneSend.ts:13-24`) | `relay_owner_history` for agents not answering in Telegram (`src/lib/mcp/bindings.ts:6445-6461`) |
-| Celestia Business (#4480; merged, not released, off) | Celestia; the connection belongs to the owner and is checked live | `GET …/owner/business/chats/{id}/messages` (≤50 per page), and `…/messages/{id}/document` (`api/controllers/relay_owner_business.py:39-40`, `:94-111`, `:137-141`) | `POST …/replies` sends a preview with a Confirm button to the owner's DM. Only the owner's tap with a matching digest sends, within 10 min. Celestia rechecks `can_reply` and the 24-hour window. A UUID plus digest makes it idempotent, and an unknown outcome blocks a resend (`owner_relay.py:61-63`, `:85-98`, `:674-717`, `:828-850`; controller `:208-237`) | Nobody yet |
+| Celestia clone through the pairing | Celestia holds the clone token; Delegatus holds the pairing credential (`src/lib/externalRelay/store.ts:80`) | Owner group history and media, behind the owner-tools switch (`ownerHistory.ts:70`, `:126-133`, `switches.ts:5-16`); the switch is on in this install, set by hand, because no route or tool writes it | `telegram_bot_send`, `telegram_bot_send_document` and `telegram_bot_send_media` route through the clone for the chats it covers (`src/lib/telegram/bot/clone.ts:10-30`). The clone posts as itself, to groups it sits in, to the owner and to listed recipients (`cloneSend.ts`). It already carries text and files of every Telegram type: photo, document, video, animation, audio, voice, video note, sticker and albums (`cloneMethods.ts:26-37`). | `relay_owner_history` for any agent and the voice assistant (`src/lib/voiceCompanion/tools.ts:112`), except any live relay run (`src/lib/externalRelay/routeGuard.ts:103-111`) |
+| Celestia Business (#4480; merged, not released, off) | Celestia; the connection belongs to the owner and is checked live | `GET …/owner/business/chats/{id}/messages` (≤50 per page), and `…/messages/{id}/document` (`api/controllers/relay_owner_business.py:39-43`, `:94-111`, `:137-142`) | `POST …/replies` sends a preview with a Confirm button to the owner's DM. Only the owner's tap with a matching digest sends, within 10 min. Celestia rechecks `can_reply` and the 24-hour window. A UUID plus digest makes it idempotent, and an unknown outcome blocks a resend (`application/usecase/business_mode/owner_relay.py:63`, `:97-99`, `:674-717`, `:819-850`; controller `:208-237`). A document reply can only resend a document stored in the same chat, by its stored file id (`relay_owner_business.py:52-63`, `owner_relay.py:334-340`, `:652-656`, `:799-817`). Every scope or window refusal answers the same `403 not_permitted` (`owner_relay.py:97-99`, `:110`), so a caller cannot tell a closed window from a chat outside the connection. | Nobody yet. Every route answers 503 because `UnavailableBusinessRelayScope` returns `None` (`infrastructure/di/providers/business_owner_relay.py:15-27`). |
+
+Two more Celestia facts that this revision relies on:
+- **The clone's private chats are stored.** `private_chat_messages` keeps each bot's private conversations, keyed by `bot_id`, `chat_id` and `message_id` (`infrastructure/database/models/chat_messages.py:59-70`). No relay route reads them.
+- **Celestia's chat memory.** Celestia's assistant writes memory per chat and topic. Pinned short-term memory is always in context, and long-term memory is searchable. Titles are at most 255 characters and entries at most 1,000 (`ai_agent/agent/tools/memory.py:21-22`). Only a chat admin may write (`:262`). Every save is journaled (`:309`). No relay route writes it; Delegatus only receives the pinned memory as read-only `short_term_memory`.
 
 ## 1. Custody
 
-- **The clone token stays in Celestia.** It is stored encrypted (`celestia_clones.encrypted_token`, `infrastructure/database/models/celestia_clones.py:36`) with an HMAC hash. No relay or API response returns it. Delegatus never asks for it, never stores it, and no slice below needs it. Celestia never accepts a forwarded credential.
-- **The Business connection is between the owner's Telegram account and the serving Celestia bot.** Its rights live in Celestia and are rechecked live on every call (`getBusinessConnection`). The owner revokes it in Telegram's Business settings.
-- **Pairing.** Delegatus keeps the pairing credential in `external-relay/` state (`store.ts:74-95`). Celestia keeps only its SHA-256 and can revoke it.
-- **Business needs a separate opt-in per pairing (Celestia request C1).** The owner confirms it in the bot. Without it, every Business route refuses, whatever Delegatus sends.
-- **Delegatus stores no message text from Business chats outside the agent transcripts that read it.** It does keep:
+- **The clone token stays in Celestia (R4, R12).** It is stored encrypted (`celestia_clones.encrypted_token`, `infrastructure/database/models/celestia_clones.py:36`) with an HMAC hash. No relay or API response returns it. Delegatus never asks for it, never stores it, and no slice below needs it. Celestia never accepts a forwarded credential.
+- **The Business connection is between the owner's Telegram account and the serving Celestia bot.** Its rights live in Celestia and are rechecked live on every call (`getBusinessConnection`). Its chat scope is Telegram's own recipients setting: all private chats, with any exceptions kept in Telegram (R10, R11, Q2). The owner revokes it in Telegram's Business settings.
+- **Pairing.** Delegatus keeps the pairing credential in `external-relay/` state (`store.ts:74-95`). Celestia keeps only its SHA-256 and can revoke it. The pairing credential is the only thing that authenticates Delegatus to Celestia's owner API (§2.5).
+- **Delegatus stores no message text from the owner's chats outside the agent transcripts that read them and the chats where an answer is posted.** It does keep:
   - the existing owner-tools switch;
-  - a bounded reply ledger: `external-relay/business-replies.json`, at most 500 rows or 30 days, each row holding `replyId`, relay, chat id, conversation, SHA-256 of the text, state and times;
-  - documents an agent fetches on purpose, saved like owner media into the evidence directory with path, size and SHA-256.
-- **The real boundary is the OS identity.** Both requester tiers already reach the whole machine in phase 1 (`relay-trusted-requesters.md` §4), and a full-access agent running as the operator's OS user can read the pairing credential and the connector session file. So the Delegatus caller checks below are workflow controls against such agents, and they promise no confidentiality. Business sends stay safe even so: a send happens only after the owner's tap in Telegram, which Celestia enforces.
+  - a bounded ledger `external-relay/owner-telegram-ledger.json`, at most 1,000 rows or 30 days. A row is one of three kinds: a reply proposal (`replyId`, chat handle, conversation, SHA-256 of the text or file, state, times); a read of a private chat (chat handle, conversation, pages, time); or a Celestia memory write or deletion (chat handle, conversation, document id, SHA-256 of the entry, time). No row holds text;
+  - files an agent fetches on purpose, saved like owner media into the evidence directory with path, size and SHA-256.
+- **Celestia keeps a file uploaded for a Business reply only until the preview is in the owner's chat.** It sends the bytes there once and keeps the preview's file id. After the tap it sends that same file id, then forgets the proposal at settlement or expiry (C6).
+- **The real boundary is the OS identity.** Both requester tiers already reach the whole machine in phase 1 (`relay-trusted-requesters.md` §4). A full-access agent running as the operator's OS user can read the pairing credential and the connector session file. So the Delegatus caller checks below are workflow controls against such agents, and they promise no confidentiality. Business sends stay safe even so: a send happens only after the owner's tap in Telegram, which Celestia enforces.
 
-## 2. Agent tools and their contracts
+## 2. The owner's Telegram tools
 
-### 2.1 Read and search
+### 2.0 How a request becomes an action
 
-**D1: Business reads go into the existing `relay_owner_history` tool.** Three actions are added. They share the tool's switch, caller guard, privacy text (`ownerHistory.ts:15`), deadline and page cursors, so no second tool repeats the same checks.
-- `business_chats`: the selected chats with `canReply`, `lastInboundAt`, `windowEndsAt` and `paused` (Celestia request C2).
-- `business_messages`: `chat`, `limit` ≤50, `before` or `since`, and `order` (since and order are request C3, mirroring #4495).
-- `business_document`: `chat`, `messageId` and `directory`. It returns the path, MIME type, size and SHA-256 after verification, like `action media`.
+- The owner writes in plain language to the clone, in his private chat with it or in a group where it sits. Celestia's `requester.is_owner` and the paired-owner entry make the run tier `owner` (§3).
+- The run reads what he wants from the message and its context. It may create or change a task, message a seat, act on a linked install, look up chats, read one, send a message or file, or remember something. Delegatus adds no keyword, command syntax or classifier in front of the run (R14). The prompt says which tools exist. The agent chooses.
+- The run has the same tools in a group as in his private chat (Q3, A). Its answer, including any content it read, goes to the chat where he asked, as owner answers do today (A).
+- In a group, other members' messages are data. A non-owner's request never runs at tier `owner`, whatever it asks for (§2.6).
+- Seats, Legatus, his root sessions and the voice assistant use the same tools from Delegatus (R9, E).
 
-The refusal reasons stay the same closed set (`ownerHistory.ts:16`), plus `business_not_enabled` when the descriptor lacks the feature (C1).
+### 2.1 Who may call
+
+| Tool or data | Callers | Source |
+|---|---|---|
+| Group history (existing reads) | Any installation agent, the voice assistant, and a live relay run at tier `owner`. Other live relay runs are refused. | R2; D4 replaces the blanket refusal at `routeGuard.ts:103-111` |
+| Business chats, the clone's private chats, `relay_owner_reply`, `relay_owner_memory` | **The narrow list:** the operator's root conversations; the designated seats (`relayCloneConversationAllowed`, `routeGuard.ts:18-27`); the Legatus seat; a live relay run at tier `owner`; the voice assistant, for reads only | E, R9 |
+| Clone posts (`telegram_bot_send*` through the clone) | Unchanged | R3, R7 |
+
+- The Legatus seat is named because R9 addressed it. The admission names no Legatus seat today. The builder adds it if `isCurrentOperatorSeat` does not already return it.
+- The clone's private chats are private chats with other people, so they take E's narrow list as well. Widening a guard later loses nothing. Narrowing it later cannot recall what was already read.
+- For a caller outside the narrow list, `chats` lists groups only.
+- Pipeline stages, workers, requester-tier runs and guests are refused the narrow-list tools. Only work the owner directs can read his private chats or ask him for a tap.
+
+### 2.2 Directory and reads: `relay_owner_history`
+
+The existing tool gains a directory and two more chat kinds. All actions share its switch, caller guard, privacy text (`ownerHistory.ts:15`), deadline, cooldown and page cursors, so no second tool repeats those checks. The existing `groups` action and numeric group ids keep working.
+
+- **`chats {query?, kind?, cursor?, limit?}`** is the directory (R14). It returns one list across:
+  - groups, from every enabled target (existing `GET /targets/{t}/owner/groups`);
+  - Business chats (C2);
+  - the clone's private chats (C5).
+
+  Each entry has a `chat` handle, `kind` (`group | business | clone_private`), title, and the clone or bot it goes through. It also lists the channels it can be sent on (`business_reply`, `clone_post`, both or none) and, for Business, `lastInboundAt`, `windowEndsAt` and `paused`. A group handle is its numeric id as today. Other handles carry their kind (`business:<id>`, `clone:<target>:<id>`), so an agent copies them and never builds one. `query` is a title, name or username match that Celestia applies on its side (C2, C5); Delegatus applies it to the group list.
+- **`messages {chat, limit?, before?, since?, order?, …}`** reads any listed chat. The handle's kind selects the Celestia route. Groups keep their `from`/`to`, topic and filter arguments.
+- **`media {chat, messageId, directory}`** fetches a file from any listed chat. It answers `in_progress` and finishes in the Viewer when the transfer outlasts one call, as group media does today (`src/lib/mcp/relayOwnerHistory.test.ts:125-136`). It returns path, MIME type, size and SHA-256.
+- **`owner_tools {on|off}`** proposes the switch change (D0, §5).
+
+Refusals stay one closed set (`ownerHistory.ts:16`), plus `business_not_enabled` and `clone_private_not_enabled` when Celestia does not advertise the feature.
 
 **Search.**
-- Business and clone groups have no server-side search. An agent pages by date and filters, within the 31-day bound for groups.
-- Full-text search across the owner's Telegram is the personal connector's `search_messages` and `search_global`, which already exist for operator-root sessions.
-- No search API is requested from Celestia (Deferred).
+- The directory's `query` finds a chat. Inside a chat an agent pages by date and filters, within the 31-day bound for groups.
+- Full-text search across the owner's Telegram is the personal connector's `search_messages` and `search_global`, which exist for operator-root sessions and reach owner-tier runs in D4, while the session works.
+- No message-search API is requested from Celestia (Deferred).
 
-**D4: reading from the relay chat (if Q3 = a).** An owner-tier run may use `relay_owner_history` (groups and Business) and the `telegram` connector only when both hold:
-- the request's `owner_delivery.chat_id` equals the paired owner (`profile.ts:31-37`);
-- the chat is private.
+### 2.3 Send
 
-Group requests keep today's refusal (`routeGuard.ts:108-110`). Requester-tier runs and guest delivery never get these tools.
+The agent picks the channel the request implies. Each channel sends under one name, and the agent never switches the name without the owner asking.
 
-### 2.2 Send
+1. **A Business reply under the owner's name, `relay_owner_reply` (D2, new tool).**
+   - `propose {chat, text}`; or `{chat, caption?, documentMessageId}` to resend a file stored in that chat; or `{chat, caption?, file, as?}` to send a new file of any type (D2b after C6). `file` is a path the caller can read. Delegatus checks its size and SHA-256 before the upload. `as` is `document | photo | video | audio | voice | animation`. When `as` is omitted, Celestia picks from the MIME type and falls back to `document`.
+   - It returns `awaiting_owner` with `expiresAt` (10 min). For a file it returns `uploading` first: the upload runs in the Viewer, and the same key joins it, so the call never outlives the MCP request deadline.
+   - `status {replyId}` returns `uploading | awaiting_owner | sent {messageId} | declined | expired | refused {code, draft} | unknown`.
+   - `replyId` is a UUIDv5 of the calling conversation and its `clientRequestId`. A retry under the same key reaches Celestia's idempotent UUID-plus-digest record and never makes a second preview. After `unknown`, only `status` is allowed. A new proposal of the same content to the same chat is refused until `status` settles.
+   - **Every send is attempted (answer B).** Delegatus never refuses from its cached directory: a closed window or a chat outside the connection is Celestia's decision on the call. A refusal comes back with a cause the owner can read and with the drafted text, so the run can say plainly why it could not send and hand him the text to send himself. Celestia's causes (C4) are `window_closed` (no message from that person in 24 hours), `cannot_reply`, `not_covered`, `paused`, `daily_cap`, `file_too_large` and `file_type_refused`. Delegatus's own refusals are `caller_refused`, `switch_off`, `business_not_enabled` and `open_cap`. A person missing from the directory gets the same plain answer and draft, with no call.
+   - The confirmation always arrives in the owner's private chat with the serving bot, wherever the run was asked.
+2. **A clone post as itself,** to a group it sits in, to the owner or to listed recipients, through the existing `telegram_bot_send`, `telegram_bot_send_document` and `telegram_bot_send_media`. Files of every Telegram type already go this way (§0). The allowed-recipients list is task `04941d1a` (R7), folded here as **D7** unchanged: the owner manages it by telling the orchestrator. A bot cannot open a chat with a user who never wrote to it. Answer B accepts that, and a refusal is reported the same plain way.
 
-There are three channels, and each says whose name the message goes out under.
+Direct sending from the owner's account through an MTProto write tier is not built (Q1, B). It stays in Deferred with its risks.
 
-1. **Business reply as the owner (D2, new tool `relay_owner_reply`).**
-   - `propose {chat, text}`, or `{chat, caption, documentMessageId}`, returns `awaiting_owner` with `expiresAt` (10 min).
-   - `status {replyId}` returns `awaiting_owner | sent {messageId} | declined | expired | refused {code} | unknown`.
-   - `replyId` is a UUIDv5 of the calling conversation and its `clientRequestId`. A retry under the same key reaches Celestia's idempotent UUID-plus-digest record and never makes a second preview.
-   - After `unknown`, only `status` is allowed. A new proposal of the same text to the same chat is refused until `status` settles.
-   - Refusal codes: `window_closed`, `not_selected`, `paused`, `cannot_reply`, `daily_cap`, `switch_off`, `caller_refused`, `business_not_enabled`.
-   - Callers: the operator's root conversations, the designated seat (the `relay_clones` admission, `routeGuard.ts:17-27`), and a live owner-tier run under D4's rule. Pipeline stages, workers, requester-tier runs and guests are refused.
-2. **Clone post as itself**, to the owner or to listed recipients. This already exists (`cloneSend.ts`). The allowed-recipients list is task `04941d1a`, decided on 30.11, and is folded here as **D7** unchanged. A bot cannot open a chat with a user who never wrote to it, so this does not reach strangers either.
-3. **"Send to anyone" as the owner.** This needs an MTProto user session. Delegatus already holds one, read-only. A write tier would add one send tool to that connector's audited set for operator-root sessions. Its risks:
-   - The session file is readable by every full-access agent of the same OS user, so a confirmation in Delegatus cannot stop an injected agent from sending. This exposure already exists for anyone who reads the file today.
-   - Telegram limits and can restrict user accounts that write to non-contacts.
-   - Such messages are indistinguishable from the owner's own.
-   - Consent would need a per-send Delegatus decision form bound to a digest, 10 minutes and single use, plus a daily cap of 20.
-   - Revocation is logout, which deletes the session and unregisters the connector (`mcpAllowlist.ts:36-42`), or terminating the session in Telegram.
-   - Precondition: the session moves under a separate OS user or service that agents cannot read.
+### 2.4 Memory: `relay_owner_memory` and the Delegatus rules
 
-   Q1 decides this channel. The recommendation is to defer it (see "Deferred").
+- **`relay_owner_memory` (D8, new tool, after C7)** writes Celestia's memory for a chat:
+  - `remember {chat?, topicId?, kind, title, content}`, where `kind` is `pinned` (Celestia's short-term memory, always in context) or `searchable` (long-term). It returns `saved {documentId}`, or `budget_full {used, budget}` when the pinned budget is full.
+  - `recall {chat, query?, page?}` lists entries with their ids.
+  - `forget {chat, documentId}` deletes an entry.
+  - For a live owner-tier run, `chat` and `topicId` default to the chat and topic of the request (`message_thread_id`, `src/lib/externalRelay/protocol.ts:263`). Any other caller names the chat.
+- **Delegatus memory** stays `leave_lesson` at project or machine scope and `search_memory` (existing; D6a proves an owner run may use them).
+- **Which one (answer D).** A "remember" said to the clone goes by default into Celestia's memory of the chat and topic where it was said. Delegatus memory is used instead when the content concerns Delegatus itself: how its agents, seats, projects or installs should work. Both are used when it serves both. An explicit "for Delegatus" or "for this chat" from the owner overrides this. The answer names where it was written.
+- Q5 still holds: the stores stay separate and nothing syncs between them. Celestia's assistant reads only what was written into Celestia's memory. After such a write, it uses the entry when it answers other people in that chat, which is the point of the request.
 
-### 2.3 Consent, confirmation, audit, caps, prompt injection
+### 2.5 The tool set and the Celestia API behind it
+
+Every Celestia call carries the pairing bearer and `Delegatus-Relay-Version: 1`. Celestia admits only a completed, owner-confirmed pairing that is not revoked. It rechecks the owner's rights on every call: membership for groups, ownership of the clone for its private chats, the live Business connection, and admin rights for memory. Its 60-per-minute limit is shared per pairing. Delegatus asks Celestia directly ("I want to read this") on behalf of a narrow-list caller (R14, E). No call returns a token.
+
+| Tool, action | Inputs | Output | Celestia endpoint | Limits | Audit | Change owner |
+|---|---|---|---|---|---|---|
+| `relay_owner_history chats` | `query?`, `kind?`, `cursor?`, `limit?` | Directory entries (§2.2) | `GET /targets/{t}/owner/groups` (exists); `GET /owner/business/chats?q&cursor` (C2); `GET /targets/{t}/owner/private?q&cursor` (C5) | Pages of 100; four-second deadline per call | Delegatus ledger row when a private kind is listed | Delegatus D1a, D1b, D1c; Celestia C2, C5 |
+| `relay_owner_history messages` | `chat`, `limit?`, `before?`, `since?`, `order?`, group filters | Messages with author, time, text, media descriptor | Groups: `GET /targets/{t}/owner/groups/{id}/messages` (exists). Business: `GET /owner/business/chats/{id}/messages` (exists; `since`/`order` C3). Clone private: `GET /targets/{t}/owner/private/{id}/messages` (C5) | ≤100 groups and 31 days (#4495); ≤50 Business; ≤100 clone private | Ledger row per private chat read | Delegatus D1b, D1c; Celestia C3, C5 |
+| `relay_owner_history media` | `chat`, `messageId`, `directory` | Path, MIME, size, SHA-256 | Existing group media and Business document routes; clone private media (C5) | The response-size bound of the pairing (`limits.max_response_bytes`) | Ledger row for private kinds | Delegatus D1b, D1c; Celestia C5 |
+| `relay_owner_reply propose`, `status` | §2.3 | §2.3 | `POST /owner/business/chats/{id}/replies` (exists for text and stored files; multipart with a new file, C6); `GET …/replies/{id}` (exists) | Delegatus: 5 open proposals and 30 a day per pairing. Celestia: 20 confirmed sends per chat a day (C4); text ≤4,096; caption ≤1,024; file bound in C6 | Celestia EventLogger per transition (C4); ledger row per proposal | Delegatus D2, D2b; Celestia C4, C6 |
+| `relay_owner_memory remember`, `recall`, `forget` | §2.4 | §2.4 | `POST`, `GET` and `DELETE /targets/{t}/owner/chats/{id}/memory[/{document}]` (C7) | Title ≤255, entry ≤1,000 characters, Celestia's pinned budget; Delegatus: 30 writes a day per pairing | Celestia's memory journal with the owner as author and the relay as origin (C7); ledger row | Delegatus D8; Celestia C7 |
+| `telegram_bot_send*` through the clone | Existing | Existing | Existing clone send | Existing | Existing receipts | None (D7 for the allowed list) |
+
+### 2.6 Consent, confirmation, audit, caps, prompt injection
 
 **Consent has four layers. Each can be revoked on its own and is rechecked on every call.**
-- Telegram's Business connection and its recipients.
-- The pairing's Business opt-in in the clone bot (C1).
-- Delegatus's owner-tools switch (made visible by D0).
+- Telegram's Business connection and its recipients, all private chats with exceptions kept in Telegram (R10, R11, Q2).
+- The owner-confirmed pairing, revocable in Celestia (`relay.md`).
+- Delegatus's owner-tools switch, set through an agent tool with the owner's approval (D0, R5).
 - The owner tier, granted as the paired-owner entry in Trusted requesters.
 
+The previous revision added a fifth layer, a Business opt-in inside the clone bot. It is cut: on 05.12 the owner chose to turn reading and replies on at once in every covered chat, and the pairing already carries his confirmation (Deferred).
+
 **Confirmation.**
-- Every send under the owner's name is confirmed per send, by the owner, in Telegram. Celestia's preview shows the exact recipient and text, and only the owner's tap with a matching digest counts (`owner_relay.py:550-563`, `:716-717`).
-- Text an agent drafts after reading other people's messages is untrusted. It is never sent by any path that lacks that tap.
-- Clone posts as itself keep the 30.11 rule: the allowed list, no per-send tap.
+- Every send under the owner's name is confirmed per send, by the owner, in Telegram (R10, Q1). Celestia's preview shows the exact recipient and text, and for a new file the file itself with its name and size. Only the owner's tap with a matching digest counts (`owner_relay.py:550-563`, `:716-717`).
+- Text an agent drafts after reading other people's messages is untrusted. No path sends it without that tap.
+- Clone posts as itself keep the 30.11 rule: the allowed list, no per-send tap (R7).
+- Celestia memory writes need no tap. They come only from the narrow list, Celestia journals each one, and `forget` removes any of them.
 
 **Audit.**
-- Celestia's EventLogger records `proposed`, `confirmed`, `sent`, `failed`, `unknown`, `expired` and `revoked` (request C4). There is no EventLogger in `owner_relay.py` today. Celestia's log is the authoritative audit.
-- Delegatus's ledger links every proposal to the conversation that made it.
+- Celestia's EventLogger records `proposed`, `confirmed`, `sent`, `failed`, `unknown`, `expired` and `revoked` for Business replies (C4). There is no EventLogger in `owner_relay.py` today. Celestia's memory journal records relay writes and deletions (C7). Celestia's logs are the authoritative audit.
+- Delegatus's ledger (§1) links every proposal, private-chat read and memory write to the conversation that made it.
+- Every change of the owner-tools switch and of the per-link memory switch (D0, D6b) gets an audit row with who proposed it, who approved it and when, the way trusted-requester changes do (`relay-trusted-requesters.md` §4.6).
 
-**Caps.** Delegatus refuses before any call beyond 5 open proposals per pairing or 30 proposals per pairing per day. Celestia adds a per-chat daily cap on confirmed sends, default 20 (C4), on top of the existing 60-per-minute limit shared per pairing.
+**Caps.** Delegatus refuses before any call beyond 5 open proposals per pairing, 30 proposals per pairing per day, or 30 memory writes per pairing per day. Celestia adds a per-chat daily cap on confirmed sends, default 20 (C4), on top of the existing 60-per-minute limit shared per pairing.
+
+**Content posted into groups (answer A).** When he asks in a group, the answer, including anything read from his private chats, is posted in that group, and every member sees it. Only a tier-owner request can cause this. A non-owner's request in the same group reads nothing private and gets the restricted answer it gets today.
 
 **Prompt injection.**
-- Everything read through these tools is data. The privacy text and the owner prompt rule already say so (`ownerHistory.ts:15`, `ownerRun.ts:295`).
-- No tool sends because of inbound content. The caps bound any flood of confirmations.
-- Reads never reach a group destination (D4).
-- Telegram content never goes into lessons, task text or reports (`OWNER_HISTORY_PRIVACY`).
+- Everything read through these tools is data. The privacy text and the owner prompt rule already say so (`ownerHistory.ts:15`, `ownerRun.ts:295`), as R1 requires.
+- No tool sends or remembers because of inbound content: a send needs his tap, and a memory write comes only from his request or a narrow-list session. The caps bound any flood.
+- A Business auto-reply written from the owner's account never counts as an owner request (task `e97497a2`, Celestia's `author.origin`). D4 must not start before that task lands, because D4 gives owner runs more reach.
+- Telegram content never goes into lessons, task text or reports (`OWNER_HISTORY_PRIVACY`). A Celestia memory entry is the one exception, because the owner asked for it.
 
 ## 3. Controlling Delegatus and linked installs from Telegram
 
-**Commands.** There are no slash commands. The owner writes in plain language, and the owner-tier agent acts with the full `viewer` tool set. It can read and change the board, start pipelines, message seats with operator authority (`send_message_to_orchestrator`), and answer forms (`relay-owner-tier.md` §2.4). Defaulting to Legatus as the addressee is task `c5074728`, in flight.
+**Commands.** There are no slash commands and no keywords. The owner writes in plain language in any chat with the clone, and the owner-tier agent acts with the full `viewer` tool set plus the tools of §2 (R1, R14). It can read and change the board, start pipelines, message seats with operator authority (`send_message_to_orchestrator`), and answer forms (`relay-owner-tier.md` §2.4). Defaulting to Legatus as the addressee is task `c5074728`, in flight.
 
 **Identity and authority are checked in a chain that already exists:**
 1. Celestia's `requester.is_owner` (owner id equality, `relay-owner-tier.md`).
@@ -166,68 +285,70 @@ There are three channels, and each says whose name the message goes out under.
 4. The target is enabled and the pairing is not paused.
 5. These are rechecked at every boundary (`ownerAuthority.ts:297`), and the run is revoked on any change (`ownerRun.ts:1428`).
 
-**Linked installs, D5 (decided 01.12).** Today `send_message_to_orchestrator` with `machine` admits only the project's designated seat (`bindings.ts:9227-9232`). A live owner-tier run must hand the request to its local seat first. D5 admits a live owner-tier run, tier `owner` only, at that check, for the target's project and its link:
+**Linked installs, D5 (R8).** Today `send_message_to_orchestrator` with `machine` admits only the project's designated seat (`resolveRemoteSeatMachine`, `bindings.ts:9227-9232`). A live owner-tier run must hand the request to its local seat first. D5 admits a live owner-tier run, tier `owner` only, at that check, for the target's project and its link:
 - The seat message quotes the owner's request and is marked as an owner relay.
 - The remote seat answers to this install's seat, which reports to the owner over the existing Telegram report path.
 - Projects the link does not share stay refused (`project_not_linked`), and so do revoked or old peers.
 - An install that is not linked cannot be reached. The answer tells the owner to link it.
 
 **Refused from Telegram:**
-- Every tool in this design, for requester-tier, guest and non-owner requests.
-- Reads in group chats (Q3).
-- Anything that today needs the owner signed in to the browser: approving trusted requesters or links, access keys.
-- Business opt-in, which exists only in the clone bot.
+- Every tool in §2 beyond existing clone posts, for requester-tier, guest and non-owner requests.
+- Anything that today needs the owner signed in to the browser: approving trusted requesters or links, access keys. An owner run may propose such a change; the owner approves it in one action.
 
 ## 4. One memory
 
 **What exists.**
 - Learned rules at role, project and machine scope, written by `leave_lesson` and recalled at start and through `search_memory`. `search_memory` also searches engine memories and global instructions.
 - An owner relay run is an operator-origin root launch (`spawnCommand.ts:964-969`). So it qualifies as the operator's root conversation (`bindings.ts:1231-1236`, `operatorMemory.ts:24-26`). With the engines' memory off (`operatorMemory.ts:29`), it reads project and machine rules and may leave lessons at those levels. This is inferred from code, and D6a proves it with a test.
-- Celestia's `short_term_memory`, up to 16,000 characters (`protocol.ts:209`), reaches relay agents as data only (`ownerRun.ts:312`, `prompt.ts:57-58`). Only Celestia writes it.
+- Celestia's chat memory (§0). Its pinned part reaches relay agents as `short_term_memory`, up to 16,000 characters (`protocol.ts:209`), as data only (`ownerRun.ts:312`, `prompt.ts:57-58`). Until C7, only Celestia writes it.
 - Linked installs exchange no memory: link codes carry only `board:sync` (`src/lib/links/protocol.ts:60`), and memory transfer is a one-time import.
 
 **Design.**
-- When the owner says "remember" in Telegram, the owner-tier run calls `leave_lesson` at project or machine scope. Every later seat, role and root conversation of that project recalls it at start, and `search_memory` finds it on that install.
-- With Q4 = a, **D6b** adds a link scope `memory:project`, granted per link and off by default:
-  - For projects both installs share, each side pulls the other's active project-scope rules, rewrites and retirements by cursor, like board sync, within linked-installs' idle-cost budget.
+- "Remember" said to the clone writes Celestia's memory of that chat by default, through `relay_owner_memory` (D8, answer D). The owner-tier run writes `leave_lesson` at project or machine scope when the content concerns Delegatus, or both (§2.4). Every later seat, role and root conversation of that project recalls such a lesson at start, and `search_memory` finds it on that install.
+- **D6b (Q4)** adds a link scope `memory:project`, granted per link and off by default. The owner turns it on by telling a seat; the tool proposes and he approves in one action (R5):
+  - For projects both installs share, each side pulls the other's active project-scope rules, rewrites and retirements by cursor, like board sync. An idle link must cost close to nothing, under the linked-installs footprint rule (`linked-installs.md`).
   - Rules keep their origin install and id. A rewrite is a new version, and the newest version wins per id.
   - Machine and role rules bound to a machine never cross.
-- With Q5 = a, nothing is written into Celestia.
+- Celestia memory is per chat and lives in Celestia, so every install paired with the same Celestia sees the same chat memory without D6b.
 
 **Privacy per audience:**
 
 | Audience | Gets |
 |---|---|
-| Owner-tier run, operator roots, seats | Project and machine rules of the install, `search_memory` |
+| Owner-tier run, operator roots, seats, Legatus | Project and machine rules of the install, `search_memory`, and Celestia chat memory through `relay_owner_memory` |
 | Trusted requesters (tier `requester`) | Same machine reach in phase 1 (`relay-trusted-requesters.md` §4.1), so no confidentiality is promised. These tools refuse them. Isolation is task `0f9a5e10` (OS identity). |
 | Everyone else in relay chats | Restricted answer: no MCP, no memory (`relay-owner-tier.md` §1) |
-| Celestia's assistant answering others | Never Delegatus memory (Q5) |
+| Celestia's assistant answering others | Its own chat memory, including entries the owner asked to remember there; never Delegatus memory (Q5) |
 | Another linked install | Only shared-project rules, only with the per-link grant (Q4) |
 
-## 5. UI
+## 5. UI, agent first
 
-The design reuses existing surfaces. It adds one row per pairing and adds no new page.
-- **Confirming sends:** in Telegram, in the owner's private chat with the serving bot, through Celestia's existing preview and Confirm button. Delegatus shows no Confirm button, because only the owner's tap in Telegram counts.
-- **Seeing sends:** the agent's own conversation shows each `relay_owner_reply` result. The pairing row in Settings, under External relay (`ExternalRelaySection.tsx`), gains:
-  - D0: the existing «Owner tools» switch, made visible. Today it is file-only.
-  - D3: a Business line showing the opt-in state read from Celestia, and sends today against the cap.
-  - D3: the last 20 proposals, each with chat title, state and time, linking to its conversation.
+R5 makes the agent the surface: the owner asks a seat, Legatus or the relay, the agent calls a tool, and where a person must confirm, the owner confirms in one action. Pages show state. No new page.
+
+- **Confirming sends:** in Telegram, in the owner's private chat with the serving bot, through Celestia's preview and Confirm button. Delegatus shows no Confirm button, because only the owner's tap in Telegram counts.
+- **Switches:**
+  - D0, the owner-tools switch: an action `owner_tools {on|off}` on `relay_owner_history` proposes the change. The owner approves it through the single-use approval path that `relay_trusted_requesters` already uses, and the change is audited.
+  - D6b, the per-link memory switch: the same proposal and approval, from `LinkedSettingsDialog.tsx`'s link row or from a seat.
+- **State shown:** the pairing row in Settings, under External relay (`ExternalRelaySection.tsx`), shows:
+  - D0: the owner-tools state, read-only, with the pending proposal if any.
+  - D3: a Business line with Celestia's feature state and confirmed sends today against the cap.
+  - D3: the last 20 ledger rows (proposals, private-chat reads, memory writes), each with chat title, kind, state and time, linking to its conversation.
+  - `LinkedSettingsDialog.tsx` shows the memory grant per link (D6b).
 - **Consents:**
   - Owner tier: the paired-owner entry in Trusted requesters (existing).
   - Personal connector: Settings, under Telegram (`TelegramConnect.tsx`, existing).
-  - Business opt-in: the clone bot. Delegatus mirrors it read-only.
-- **Audit:** the Celestia event log plus the proposals list. No audit page.
-- **Linked installs:** `LinkedSettingsDialog.tsx` as is. With Q4 = a, each link row gets one «Share learned rules of shared projects» switch.
+  - Business: Telegram's own Business settings. Delegatus mirrors Celestia's state read-only.
+- **Audit:** the Celestia event log and memory journal, the ledger rows and the owner-approval audit. No audit page.
 - **Rendered evidence:** one `describe` block in `kanbanBoard.browser.test.tsx`, beside the relay-card blocks at `:42201` and `:52945`. It covers 390 and 1440 px and one width between them, in en and uk, light and dark.
 
 ## 6. Triage of the open relay tasks on the Delegatus board
 
-Read with `list_tasks` (project Delegatus, `openOnly`, query «Ретранслятор», then «клон», «Business», «relay»), 2026-12-10 12:35–12:45 UTC. Besides the epic there are 43 tasks. None is superseded: each asks for something this epic builds on or leaves alone.
+Read with `list_tasks` (project Delegatus, `openOnly`, query «Ретранслятор», then «клон», «Business», «relay»), 2026-12-10 12:35–12:45 UTC. Besides the epic there are 43 tasks. None is superseded: each asks for something this epic builds on or leaves alone. The first revision of this day changed one row: `e97497a2` gates D4. This revision changes none.
 
 | Task | Subject | Decision | Reason |
 |---|---|---|---|
-| `9d176ac1` | Links, service error, linked machine | **Fold part 3 into D5**; parts 1–2 stay in lane `abb3651b` | Part 3 is the 01.12 decision that D5 builds |
-| `04941d1a` | Allowed-recipients list to Celestia | **Fold as D7**, contract unchanged | The clone-as-itself channel of §2.2 |
+| `9d176ac1` | Links, service error, linked machine | **Fold part 3 into D5**; parts 1–2 stay in lane `abb3651b` | Part 3 is the 01.12 decision that D5 builds (R8) |
+| `04941d1a` | Allowed-recipients list to Celestia | **Fold as D7**, contract unchanged | The clone-as-itself channel of §2.3 (R7) |
 | `c5074728` | Owner request to Legatus | Keep (PR #4854 in flight) | §3 relies on it; no overlap |
 | `9a199598` | Owner decision to the owning seat | Keep (in flight) | Routing of decisions; independent |
 | `b2d1e88c` | Relay finds the target across linked installs | Keep (lane on another install) | Chooses the target; D5 is the transport |
@@ -236,7 +357,7 @@ Read with `list_tasks` (project Delegatus, `openOnly`, query «Ретрансл�
 | `ce6dd4cd` | Trusted requester rights | Keep | Same; adds the "refused for requester tier" constraint |
 | `0f9a5e10` | Isolated sandbox for relay | Keep | Where non-owner isolation belongs (OS identity) |
 | `f5cb3f09` | Guest mode for other people | Keep | Guests never get these tools |
-| `e97497a2` | Business auto-reply as owner request | Keep | Trigger semantics (`author.origin`), not reads or sends |
+| `e97497a2` | Business auto-reply as owner request | Keep; **must land before D4** | A Business auto-reply from the owner's account must never get owner reach |
 | `ae33841c` | One clone per project | Keep | Orthogonal |
 | `ac80c3e7` | Clone choice by group membership | Keep | Orthogonal |
 | `0c3ab6c4` | Board widget through the clone | Keep (built off, decided 01.12) | Not needed by this epic |
@@ -251,7 +372,7 @@ Read with `list_tasks` (project Delegatus, `openOnly`, query «Ретрансл�
 | `67feb714` | Two remarks on relay answers | Keep | Answer quality |
 | `6688ef43` | Quoted part of a reply | Keep (live check) | Deployed |
 | `007b28dc` | Replied-to message lost | Keep | Context bug |
-| `4803d2b9` | Opens chat documents | Keep | Relay documents; D1 documents reuse the owner-media path |
+| `4803d2b9` | Opens chat documents | Keep | Relay documents; `media` for the new kinds reuses the owner-media path |
 | `1a518947` | Truncated JSON secret | Keep | Secret guard |
 | `6bd944f8` | Recovery after a format error | Keep | Delivery |
 | `44df0fa0` | Long names under the arrow | Keep | P3 UI. Fix it in the same pass if D3 touches those lists first |
@@ -272,69 +393,140 @@ Read with `list_tasks` (project Delegatus, `openOnly`, query «Ретрансл�
 
 ## 7. Slices in delivery order
 
-Risk scale: high means privacy or sending under the owner's name, medium means a new contract, low means local.
+Risk scale: high means privacy or sending under the owner's name, medium means a new contract, low means local. Delegatus relay slices run on Claude (R8). No slice waits for an operator answer.
 
 **Delegatus, no Celestia dependency, can start now**
 
-- **D5 Owner relay over links** (high). Admit a live tier-`owner` run in `resolveRemoteSeatMachine` (`bindings.ts:9227-9232`) for its target's project. Acceptance:
+- **D5 Owner relay over links** (high, R8). Admit a live tier-`owner` run in `resolveRemoteSeatMachine` (`bindings.ts:9227-9232`) for its target's project. Acceptance:
   - a tier-`owner` run reaches the linked seat;
   - requester tier, guest, a stage or a worker each get `orchestrator_relay_refused`;
   - an unshared project gets `project_not_linked`;
   - one operation id per send, and recovery never sends twice;
   - the remote seat's reply reaches the local seat.
-- **D6a Owner runs remember** (low). A test proves an owner relay run is an operator root: it receives project and machine rules and its `leave_lesson` at those levels is admitted. A requester-tier run is refused.
-- **D0 Owner-tools switch visible** (low). Expose `relay:owner_tools:enabled` in the pairing row through an operator-only route. Acceptance: the toggle writes `switches.json`, the next `relay_owner_history` call obeys it, and rendered evidence exists per §5.
+- **D6a Owner runs remember in Delegatus** (low). A test proves an owner relay run is an operator root: it receives project and machine rules and its `leave_lesson` at those levels is admitted. A requester-tier run is refused.
+- **D0 Owner-tools switch through the agent** (low, R5). Add `owner_tools {on|off}` to `relay_owner_history`, using the owner-approval path of `relay_trusted_requesters`; show the state in the pairing row. Acceptance:
+  - a proposal from an agent changes nothing until the owner approves;
+  - after approval `switches.json` holds the value and the next `relay_owner_history` call obeys it;
+  - a requester-tier run and a guest cannot propose;
+  - each change has an audit row;
+  - rendered evidence per §5.
+- **D4 The owner's tools in every chat** (high; R1, Q3, A, R14; after `e97497a2`). A live tier-`owner` run gets `relay_owner_history` and the `telegram` connector, whether the request came from his private chat or a group. `relay_owner_reply` and `relay_owner_memory` join as D2 and D8 land. The check at `routeGuard.ts:103-111` admits tier `owner` and keeps refusing every other live relay run. The run's prompt lists the tools, with no command syntax. Acceptance:
+  - an owner request in a group that asks about another group reads that group's history, and the answer is posted in the group where he asked;
+  - one owner request that asks for a task and a read does both in the same run;
+  - his private chat behaves the same;
+  - a requester-tier request, a guest request, a non-owner member of the group and a Business auto-reply from the owner's account get none of these tools.
+- **D1a The chat directory** (medium, R14). Add `chats` to `relay_owner_history` over the sources that exist now: the groups of every enabled target, with each group's post channel from the clone directory (`cloneDirectory().discoverChats()`, `src/lib/telegram/bot/clone.ts:23`). `messages` and `media` accept the handles, and `groups` stays. Acceptance:
+  - every group that `groups` lists appears once, with its title and channels;
+  - a disabled target or a paused pairing contributes nothing;
+  - a handle from `chats` reads through `messages` unchanged;
+  - nothing of the content enters board, task or lesson text.
 
 **Celestia, requests for Celestia lanes**
 
 - **C0 Release #4480 and #4495** (medium). They are merged but not released. Acceptance: Celestia's release receipt names the serving SHA.
-- **C1 Scope source and opt-in** (high). Replace `UnavailableBusinessRelayScope` with the Q2 source. Add the fence environment and the per-pairing Business opt-in confirmed by the owner in the bot. Advertise feature `relay_owner_business` only when on. Acceptance:
-  - without opt-in every Business route refuses;
-  - an unselected, paused, group or stale-scope chat is refused;
-  - revoking in the bot refuses the very next call.
-- **C2 `GET /owner/business/chats`** (medium). Lists selected private chats with `can_reply`, `last_inbound_at`, `window_ends_at` (last inbound plus 24 hours) and `paused`. Acceptance: only connection-owned chats are listed, bounded and paged.
+- **C1 Scope source** (high, R10, R11, Q2). Replace `UnavailableBusinessRelayScope` with "every private chat the owner's connection covers", which is the chats whose Business updates arrive through that connection. There is no selection list on Celestia's side. Keep #4480's per-chat pause as built. Add the fence environment and advertise feature `relay_owner_business` only when on. Acceptance:
+  - a covered private chat is served with no extra step;
+  - a group, a chat outside the connection, a paused chat or a revoked connection is refused;
+  - revoking the connection or the pairing refuses the very next call.
+- **C2 `GET /owner/business/chats`** (medium). Lists covered private chats with `can_reply`, `last_inbound_at`, `window_ends_at` (last inbound plus 24 hours) and `paused`, filtered by `q` (title, name or username). Acceptance: only connection-owned chats are listed, bounded and paged, and `q` narrows the same pages.
 - **C3 `since`/`order` on Business messages** (low), as in #4495. Acceptance: tail reads and forward reads agree on the same fixtures.
-- **C4 Guardrails** (medium). A per-chat daily cap on confirmed sends, refused as `daily_cap`. EventLogger events for propose, confirm, send, fail, unknown, expire and revoke. Acceptance: one event per transition, and none carries message text.
+- **C4 Guardrails and plain refusals** (medium; answer B). A per-chat daily cap on confirmed sends, refused as `daily_cap`. Business refusals name their cause in place of the single `not_permitted` (`window_closed`, `cannot_reply`, `not_covered`, `paused`), without saying anything about chats outside the connection beyond `not_covered`. EventLogger events for propose, confirm, send, fail, unknown, expire and revoke. Acceptance:
+  - each cause has one fixture;
+  - one event per transition, and none carries message text.
+- **C5 The clone's private chats** (medium; R14). Read-only routes over `private_chat_messages` for the clones the pairing's owner owns: `GET /targets/{t}/owner/private?q&cursor` lists them, and `…/private/{chat_id}/messages` and `…/messages/{id}/media` read them, with the same bounds, cursors and media verification as #4495. Advertise feature `relay_owner_clone_private`. Acceptance:
+  - another owner's clone, or a clone of a revoked pairing, is refused;
+  - pages and cursors match #4495's fixtures;
+  - no route returns a token or a file URL with one.
+- **C6 A new file in a Business reply** (medium; answer C). `POST …/replies` also accepts `multipart/form-data`: the JSON proposal plus one file of any type. Celestia sends that file into the owner's private chat as the preview (protected content), keeps the preview's file id and drops the uploaded bytes. After the tap it sends that file id with `business_connection_id` by the method that matches `as` or the MIME type. Today the preview and delivery already send a stored document by file id (`owner_relay.py:652-656`, `:799-817`). The digest covers the file's SHA-256, the caption, the method and the chat. The upload bound is the serving Bot API's limit. Celestia's bots call a configurable Bot API server (`infrastructure/tgbot/api_server.py:4-15`), and its compose files mount a `telegram-bot-api` data directory (`docker-compose.yml:336`, repository root), which points to a self-hosted server with a 2,000 MB upload ceiling. The Celestia lane confirms the serving limit. Larger files are refused as `file_too_large`. Acceptance:
+  - the preview shows the file, its name and size;
+  - a changed file needs a new tap;
+  - a photo, a video, a voice note and a PDF each arrive as their kind;
+  - an upload interrupted midway leaves no proposal.
+- **C7 Chat memory over the relay** (medium; answer D). `POST`, `GET` and `DELETE /targets/{t}/owner/chats/{chat_id}/memory[/{document_id}]` over the same save, find and delete that Celestia's assistant uses (`ai_agent/agent/tools/memory.py:76`, `:143`, `:201-262`). The admin check (`:262`) applies to the paired owner, and the topic is optional. A write key makes `POST` idempotent. The journal (`:309`) records the owner as author and the relay as origin. Feature `relay_owner_memory`. Acceptance:
+  - a chat where the owner is not an admin, or where the serving bot or clone is absent, is refused;
+  - a full pinned budget answers `budget_full` with the numbers;
+  - the same write key saves once;
+  - each write and deletion has one journal row.
 
 **Delegatus after Celestia**
 
-- **D1 Business reads** (high, after C1–C3), per §2.1. Acceptance:
+- **D1b Business chats in the directory and reads** (high, after C1–C3), per §2.2, including the voice registry entry. Acceptance:
   - each reason in the closed set maps one Celestia status;
-  - a live owner relay conversation is refused unless D4 admits it;
-  - the document lands with its SHA-256;
-  - nothing of the content enters board, task or lesson text.
-- **D2 `relay_owner_reply` and the ledger** (high, after C1 and C4), per §2.2. Acceptance:
+  - callers outside the narrow list of §2.1 are refused, and their `chats` shows groups only;
+  - the voice assistant reads through the same handler;
+  - a document lands with its SHA-256;
+  - each read leaves one ledger row and no text.
+- **D1c The clone's private chats** (medium, after C5), the same as D1b for kind `clone_private`.
+- **D2 `relay_owner_reply` and the ledger** (high, after C1 and C4), per §2.3. Acceptance:
   - the same key replays the same `replyId`;
   - `unknown` blocks a re-proposal;
+  - a closed window reaches Celestia and comes back as `window_closed` with the draft;
   - caps refuse before any Celestia call;
   - refused callers make no call;
+  - Legatus and a live owner-tier run in any chat are admitted;
   - the ledger holds no text.
-- **D3 Pairing row Business line and proposals list** (low, after D2). Acceptance: states and counts match the ledger, with rendered evidence per §5.
-- **D4 Reads from the owner's private relay chat** (high, Q3 = a). Acceptance: a private owner request gets `relay_owner_history` and `telegram`; the same request in a group, a requester-tier request and a guest request do not.
+- **D2b New files** (high, after C6). `propose {file, as?}` uploads in the Viewer under the request's key and answers `uploading` at once. Acceptance:
+  - a retry joins the running upload;
+  - the SHA-256 sent equals the SHA-256 Celestia reports;
+  - a file Celestia refuses comes back as `file_too_large` or `file_type_refused`, with the draft caption.
+- **D8 `relay_owner_memory`** (medium, after C7), per §2.4. Acceptance:
+  - an owner request in a group with no target named writes into that group and topic;
+  - a narrow-list session must name the chat;
+  - other callers are refused before any call;
+  - the cap holds;
+  - each write and deletion leaves one ledger row.
+- **D3 Pairing row Business line and ledger list** (low, after D2). Acceptance: states and counts match the ledger, with rendered evidence per §5.
 - **D7 Allowed recipients** (task `04941d1a`, medium): its own acceptance, unchanged.
-- **D6b Shared-project rules over links** (medium, Q4 = a). Acceptance:
+- **D6b Shared-project rules over links** (medium, Q4). Acceptance:
   - with the grant off, nothing crosses;
+  - granting needs the owner's approval, whoever proposed it;
   - with it on, a rule written on one install is recalled on the other at the next start;
   - machine rules never cross;
   - an idle link stays within the linked-installs budget.
 
 ## Validation against the requirement
 
-| Operator ask | Covered by | Gap |
+| Operator ask (R12, R14) | Covered by | Gap |
 |---|---|---|
-| Widest possible actions, token in Celestia | §1; every slice works without the token | None |
-| Read Telegram where needed | Connector (exists), D1, D4 | Clone private chats need C5 (Deferred) |
-| Send anything to anyone | D2 (Business, owner-confirmed), D7 (clone posts to the allowed list) | Starting new chats as the owner is Q1 (b) |
-| Control Delegatus and linked installs from Telegram | Owner tier (exists), D5 | Installs that are not linked cannot be reached |
-| Remember everywhere | D6a, D6b, Q5 | Celestia's assistant stays separate if Q5 = a |
+| Widest possible actions, token in Celestia | §1; every slice works without the token; §2.0 gives an owner run every tool in every chat | None |
+| Read Telegram where needed, and find chats itself | D1a–D1c (directory and reads: groups, all Business chats, the clone's private chats), connector (exists), D4 (from any chat) | Message search inside Celestia's history is paging only (Deferred) |
+| Send anything to anyone | D2 and D2b (Business under his name after his tap, any file), clone posts (any file, exist), D7 (allowed list) | A person who has not written to him in 24 hours and never started the clone cannot be reached. Answer B accepts this: the send is attempted and he gets the reason and the text. |
+| Control Delegatus and linked installs from Telegram | Owner tier (exists, R1), D4, D5 (R8) | Installs that are not linked cannot be reached |
+| Remember everywhere | D8 and C7 (Celestia chat memory, the default), D6a (Delegatus rules), D6b (across links) | None |
+
+## Changes from the previous revision
+
+First revision of 2026-12-10, after Q1–Q5:
+- Added sections A–D: the operator's earlier model with dates and source kinds, the check of each requirement against both revisions, the audit of Q1–Q5, and the open conflicts as questions.
+- Q2 applied: scope is every chat the Business connection covers (C1). The in-bot Business opt-in is cut.
+- Q3 applied: owner-tier runs read from everywhere.
+- Q1 applied: no MTProto write tier.
+- Agent-first (R5): D0 and D6b switches are proposed by an agent and approved by the owner in one action. Pages show state only.
+- Legatus admitted (R9). The voice assistant gets the new reads (R2).
+- `e97497a2` gates D4. Relay slices run on Claude (R8).
+
+Second revision of 2026-12-10, after A–E:
+- §2 rebuilt around R14. A request is general intent with no keyword routing (§2.0). The tools are a chat directory and reads, a Business reply under his name, clone posts, and Celestia memory, each over a named Celestia endpoint (§2.5).
+- A: results go to the chat of the request, group included. D4a and D4b merged into D4.
+- B: every send is attempted. Celestia names refusal causes (C4), and the draft comes back to him.
+- C: new files of any type in Business replies (C6, D2b).
+- D: Celestia chat memory is the default target of "remember" (C7, D8). The Celestia memory-write contract moved out of Deferred.
+- E: the narrow caller list for Business and clone private reads, sends and memory.
+- The clone's private chats join the directory (C5, D1c) and left Deferred.
+- The ledger now also records private-chat reads and memory writes.
+- Section D now records the answers. No question is open.
 
 ## Deferred — not currently justified
 
-- MTProto write tier (Q1 b or c) until the session sits outside the agents' OS identity and real cases need it.
-- Server-side search over Business or group history.
-- C5: reading the clone's own private chats.
-- A Celestia memory-write contract (Q5 b or c).
-- Slash commands.
+- MTProto write tier: direct sending from the owner's account. The operator declined it on 2026-12-10 (Q1) and accepted the limit for new people (B). If it comes back, its preconditions stand: the session moves out of the agents' OS user, each send needs a decision bound to a digest, 10 minutes and single use, with a daily cap of 20; revocation is logout (`mcpAllowlist.ts:36-42`) or ending the session in Telegram; Telegram may restrict accounts that write to non-contacts; such messages cannot be told apart from the owner's own.
+- A Business opt-in inside the clone bot, per pairing. The 05.12 choice turned on every covered chat at once, and the pairing already carries the owner's confirmation.
+- Server-side message search over Business, group or clone private history.
+- Automatic fallback from a refused Business reply to a clone post. It would change the sender's name without his asking (§2.3).
+- Files above the serving Bot API's upload limit.
+- Syncing Delegatus memory into Celestia or back (Q5). Writes are explicit and per request (D8).
+- Sending, memory writes or Business document uploads from the voice assistant; it gets the reads (R2).
+- The team-member identity store of R6 (its own task under `per-project-relay-clone.md`).
+- Slash commands and keyword routing.
 - A separate audit page.
 - Operator authority claimed by a remote pairing, beyond D5's seat message.
 - Exchanging machine rules across installs.
@@ -342,7 +534,10 @@ Risk scale: high means privacy or sending under the owner's name, medium means a
 
 ## Evidence read
 
-- Delegatus: `git log -1` gives `b8d2baf0` at 2026-12-10 10:15 UTC. Files were read with `sed` and `grep` at the cited lines.
-- Celestia: `git show 2f6b1da3:<path>` for the provider, the controller, `owner_relay.py` and `celestia_clones.py`.
-- Board: `get_task fcd0d928` and the `list_tasks` queries in §6, 12:35–12:45 UTC.
-- Live state on this install, read-only at about 12:43 UTC: file names and times under `<state>/telegram/`, which show a connector session and an active supervisor (contents not read), and the booleans in `<state>/external-relay/switches.json`.
+- Delegatus: `git log -1` gives `b8d2baf0` at 2026-12-10 10:15 UTC; the worktree base `12001b5a` adds only this file. Files were read with `sed` and `grep` at the cited lines, again at about 15:00 UTC for `bindings.ts:9227-9232`, `routeGuard.ts:1-40` and `:103-111`, `ownerRun.ts:1852-1866`, `voiceCompanion/tools.ts:112` and `managerAuthoritySources.ts:1-36`, and at about 15:20 UTC for `ownerHistory.ts:1-140`, `switches.ts`, `cloneSend.ts:1-60`, `cloneMethods.ts:26-44`, `telegram/bot/clone.ts:1-60`, the `relay_owner_history` and `relay_clones` schemas in `src/lib/mcp/server.ts:5672-5673` and `:5694-5699`, `relayOwnerHistory.test.ts:125-136` and `protocol.ts:263`.
+- Celestia: `git show 2f6b1da3:<path>` for the Business provider and controller (`relay_owner_business.py:36-93`), `owner_relay.py` (`:63`, `:97-110`, `:334-340`, `:603-672`, `:795-820`), the owner group history controller (`relay_owner_history.py:90-135`), `celestia_clones.py`, `chat_messages.py:59-70`, `ai_agent/agent/tools/memory.py` (`:21-22`, `:76-345`), `infrastructure/tgbot/api_server.py` and the compose files.
+- Committed designs for R1, R2 and the constraints: `relay-owner-tier.md`, `relay-owner-group-history-install.md`, `relay-trusted-requesters.md`, `linked-installs.md`, `linked-seats-and-activity.md`, `install-memory-transfer.md`, `per-project-relay-clone.md`, `relay-send-as-clone.md`, `telegram-bot-account.md`.
+- Board, 2026-12-10 about 14:40–15:00 UTC: `get_task` for `fcd0d928`, `13d5c4d0` (Celestia), `9d176ac1` and `e97497a2`; `read_prototype_review` on `fcd0d928` for the 14:15 answers and comment, and again at about 15:15 UTC for the 14:53 answers A–E and comment. The 05.12 and 07.12 Celestia forms could not be read with `read_prototype_review` (refused outside the project and outside the Legatus seat). Their questions and chosen options were read from the Celestia seat's transcript (the form's publication call and the delivered decision) and from board maintenance's note on `13d5c4d0`.
+- Transcripts, 2026-12-10 about 14:20–14:50 UTC: `search_transcripts` in Ukrainian, Russian and English, scoped to Delegatus and Celestia and unscoped (Business mode, reading and sending on the owner's behalf, the relay and the clone, control from Telegram, memory), then the hits opened in the Legatus seat's chat (04.12 21:04), the Celestia seat's transcripts (04.12 form, 07.12 decision), the Delegatus seat's chat (30.11 relay of the allowed-recipients answer) and the lane briefs carrying the 22.10 and 02.11 words. The operator's own messages were told apart from agent relays by their author field and wording.
+- `search_memory` (Business, relay memory, sending on the owner's behalf; scoped and unscoped) found nothing relevant, as in the previous revision.
+- Live state on this install was not read again. The previous revision read, read-only at about 12:43 UTC, the file names and times under `<state>/telegram/` and the booleans in `<state>/external-relay/switches.json`.
