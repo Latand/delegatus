@@ -315,7 +315,7 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
     // enough: it is reached when the target's own window is merely stale. A
     // stale window or a moved account revision is unverified and is read
     // again at the next settlement.
-    const observations = registry.quotaObservations(engine);
+    const observations = engine === "claude" || engine === "codex" ? registry.quotaObservations(engine) : [];
     const allowed = !!target && (engine === "claude" || engine === "codex")
       ? allowedAccountIdsForProject(project, engine, accountProjectBindings()) : null;
     const targetUsed = target ? seatQuotaUsedPercent(observations.find(item => item.accountId === target), now, model) : null;

@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import type { FileEntry } from "@/lib/types";
 
@@ -512,8 +513,8 @@ describe("the rotate draft renders the same two states the create draft does (#9
     const holder = "seat-autorotate-held";
     const pending = seat({ state: "pending", conversationId: null, designatedAt: "2026-12-10T13:21:00.000Z",
       intent: { clientRequestId: holder, mode: "spawn", launchId: null, error: null } });
-    const blocker = { clientRequestId: holder, seatEpoch: pending.seatEpoch, launchId: null, designatedAt: pending.designatedAt,
-      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    const blocker: SeatTransitionBlocker = { clientRequestId: holder, seatEpoch: pending.seatEpoch, launchId: null, designatedAt: pending.designatedAt,
+      automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
     const at = (iso: string) => Date.parse(iso);
     const read = (overrides: Partial<typeof blocker> = {}, error: string | null = null) =>
       status({ seat: seat(), pending: { ...pending, intent: { ...pending.intent, error } }, pendingBlocker: { ...blocker, ...overrides } });
@@ -604,7 +605,7 @@ describe("confirm outcomes decide whether the next attempt reuses its key", () =
 
   test("a seat held by another request's intent is a refusal that names it; this key's own is not", () => {
     const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
-      automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
     expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy }, key))
       .toEqual({ kind: "terminal", error: "in progress", clientRequestId: key, blockedBy });
     expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, clientRequestId: key } }, key)).toBeNull();

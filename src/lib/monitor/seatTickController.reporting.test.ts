@@ -410,7 +410,7 @@ describe("seat auto-rotation through production seams", () => {
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
     expect(f.reports()).toHaveLength(0); expect(f.cards()).toHaveLength(0);
     const privatePath = path.join(process.env.HOME!, "private", "launch-fixture.txt");
-    expect(abandonStillbornOrchestratorSeat({ project: PROJECT, clientRequestId: key, launchId,
+    expect(abandonStillbornOrchestratorSeat({ project: PROJECT, clientRequestId: key,
       error: `fixture asynchronous launch failure ${privatePath}` })?.restored?.conversationId).toBe(f.original.conversationId);
     await f.check(); await f.check();
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed"); expect(f.cards()).toHaveLength(1); expect(f.cards()[0]!.status).toBe("inbox");

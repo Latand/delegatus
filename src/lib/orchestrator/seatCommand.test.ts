@@ -3758,11 +3758,11 @@ test("a launch still recording its membership is never retired by a read or a cl
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const write = registry.accountMutationWrite.bind(registry);
-  const held = spyOn(registry, "accountMutationWrite").mockImplementation(async (...args: Parameters<typeof write>) => {
+  const held = spyOn(registry, "accountMutationWrite").mockImplementation((async (...args: Parameters<typeof write>) => {
     // Pause the fresh admission at its membership write.
     if (args[0] === "spawn membership record") { reached.resolve(); await gate.promise; }
     return write(...args);
-  });
+  }) as typeof write);
   try {
     const admission = registry.beginSpawnRequestAsync({ engine: "claude", cwd: sandbox, clientAttemptId: key, transport: "structured",
       accountId: "account-b", explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Seat successor", model: "opus" } });
@@ -3840,7 +3840,8 @@ test("a stranded launch a replay claimed and then failed is recorded as tried, n
     expect(entry!.seat.intent.launchRetired).toBeUndefined();
     expect(seatLaunchNeverDispatched(entry!.seat.intent)).toBe(false);
     // A person's close text that happens to match the automatic reason proves nothing either.
-    expect(seatLaunchNeverDispatched({ ...entry!.seat.intent, error: SEAT_LAUNCH_STRANDED_REASON })).toBe(false);
+    const closedByPerson = { ...entry!.seat.intent, error: SEAT_LAUNCH_STRANDED_REASON };
+    expect(seatLaunchNeverDispatched(closedByPerson)).toBe(false);
   } finally { setAgentRegistryForTests(null); registry.close(); }
 });
 
