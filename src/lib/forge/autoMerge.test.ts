@@ -1068,11 +1068,11 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     completed.delivery = completedDelivery(completed);
     completed.stages.push({ id: "critique", kind: "run", prompt: "critique", next: null, outputs: ["docs/critique.md"], onFail: { to: "build", maxRounds: 2 }, effectiveRole: REVIEWER } as Pipeline["stages"][number]);
     completed.runs.push({ stageId: "critique", attempts: [{ n: 1, state: "passed", completedAt: completed.closedAt, effectiveRole: REVIEWER, report: { provenance: { head: HEAD_A } } }] } as unknown as Pipeline["runs"][number]);
-    const h = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
+    const h = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merge("L1")).toMatchObject({ state: "merged", reviewedHead: HEAD_B, chain: [HEAD_A] });
     expect(h.merges()).toHaveLength(1);
-    const pushed = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_B })] });
+    const pushed = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_B })] });
     await pushed.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => pushed.merges().length > 0);
     expect(pushed.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_B] });
     completed.publishedCommit = HEAD_A;
