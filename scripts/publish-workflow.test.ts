@@ -31,7 +31,10 @@ test("publication workflows parse and every embedded shell step passes bash -n",
   for (const file of ["publish.yml", "macos-newcomer.yml"]) {
     const source = readFileSync(join(import.meta.dir, "..", ".github", "workflows", file), "utf8");
     const parsed = Bun.YAML.parse(source) as {
-      jobs?: Record<string, { steps?: { name?: string; run?: string; with?: { ref?: string; path?: string } }[] }>;
+      jobs?: Record<string, {
+        defaults?: { run?: { "working-directory"?: string } };
+        steps?: { name?: string; run?: string; with?: { ref?: string; path?: string } }[];
+      }>;
     };
     expect(parsed.jobs, `${file} has jobs`).toBeDefined();
     let shellSteps = 0;
@@ -43,6 +46,10 @@ test("publication workflows parse and every embedded shell step passes bash -n",
         const checkoutIndex = steps.findIndex(step => step.with?.ref === "${{ github.workflow_sha }}" && step.with.path === "workflow-source");
         expect(checkoutIndex, `${file}/${jobName} checks out its workflow revision`).toBeGreaterThanOrEqual(0);
         expect(readerIndex, `${file}/${jobName} checks out the reader before use`).toBeGreaterThan(checkoutIndex);
+        if (file === "publish.yml") {
+          expect(steps[0]?.with?.path).toBe("release-source");
+          expect(job.defaults?.run?.["working-directory"]).toBe(steps[0]?.with?.path);
+        }
         readerJobs += 1;
       }
       for (const step of steps) {
@@ -108,12 +115,14 @@ test.each(["preflight", "verify", "macOS"] as const)("fresh registry CLI drives 
   for (const scenario of ["published", "missing", "delayed", "error", "malformed", "invalid-metadata", "missing-field", "network"] as const) {
     const directory = mkdtempSync(join(tmpdir(), "release-registry-cli-"));
     temporaryDirectories.push(directory);
-    for (const child of ["bin", "scripts", "workflow-source/scripts", "home", "config", "state", "tmp"]) mkdirSync(join(directory, child), { recursive: true });
-    writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "fixture-package", version: "1.2.3" }));
+    const checkout = step === "macOS" ? directory : join(directory, "release-source");
+    for (const child of ["bin", "workflow-source/scripts", "home", "config", "state", "tmp"]) mkdirSync(join(directory, child), { recursive: true });
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    writeFileSync(join(checkout, "package.json"), JSON.stringify({ name: "fixture-package", version: "1.2.3" }));
     // Model a release checkout whose reader predates --registry-view. The
     // workflow must run the reader checked out from its own revision instead.
     writeFileSync(
-      join(directory, "scripts/release-verify.ts"),
+      join(checkout, "scripts/release-verify.ts"),
       [
         'await Bun.write("old-release-reader-used", "yes");',
         'console.error("expected a v-prefixed release version");',
@@ -149,7 +158,7 @@ globalThis.fetch = async (url, options) => {
     writeFileSync(join(directory, "bin/sleep"), '#!/bin/sh\nprintf "%s\\n" "$1" >> sleeps\n');
     for (const command of ["bun", "npm", "sleep"]) chmodSync(join(directory, "bin", command), 0o755);
     const output = join(directory, "output");
-    const result = spawnSync("bash", ["-c", script], { cwd: directory, encoding: "utf8", timeout: 30_000, env: {
+    const result = spawnSync("bash", ["-c", script], { cwd: checkout, encoding: "utf8", timeout: 30_000, env: {
       ...process.env, PATH: `${join(directory, "bin")}:${process.env.PATH}`, HOME: join(directory, "home"),
       XDG_CONFIG_HOME: join(directory, "config"), LLV_STATE_DIR: join(directory, "state"), TMPDIR: join(directory, "tmp"),
       RUNNER_TEMP: directory, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(directory, "summary"),
@@ -159,10 +168,10 @@ globalThis.fetch = async (url, options) => {
     } });
     const failed = ["error", "malformed", "invalid-metadata", "missing-field", "network"].includes(scenario) || step === "macOS" && scenario === "missing";
     expect(result.status, `${step}/${scenario}: ${result.stderr}`).toBe(failed ? 1 : 0);
-    expect(existsSync(join(directory, "old-release-reader-used")), `${step}/${scenario} used the release checkout reader`).toBe(false);
-    const reads = linesFrom(join(directory, "reads"));
+    expect(existsSync(join(checkout, "old-release-reader-used")), `${step}/${scenario} used the release checkout reader`).toBe(false);
+    const reads = linesFrom(join(checkout, "reads"));
     expect(reads.length).toBeGreaterThan(0);
-    expect(linesFrom(join(directory, "timeouts"))).toEqual(reads.map(() => step === "macOS" ? "5000" : "30000"));
+    expect(linesFrom(join(checkout, "timeouts"))).toEqual(reads.map(() => step === "macOS" ? "5000" : "30000"));
     expect(reads.every(url => url.endsWith("/1.2.3") || url.endsWith("/dist-tags"))).toBe(true);
     if (step !== "macOS" && failed) expect(reads).toHaveLength(1);
     if (step !== "macOS" && scenario === "error") expect(result.stderr).toContain("E503");
@@ -224,8 +233,9 @@ function runVerifyScenario({
   const state = join(directory, "state");
   const runner = join(directory, "runner");
   const temporary = join(directory, "tmp");
+  const checkout = join(directory, "release-source");
   mkdirSync(bin);
-  mkdirSync(join(directory, "scripts"));
+  mkdirSync(join(checkout, "scripts"), { recursive: true });
   mkdirSync(join(directory, "workflow-source", "scripts"), { recursive: true });
   mkdirSync(home);
   mkdirSync(config);
@@ -243,7 +253,7 @@ function runVerifyScenario({
     npm,
     [
       "#!/bin/sh",
-      'if [ "$1" != "workflow-source/scripts/release-verify.ts" ] || [ "$2" != "--registry-view" ]; then exec "$NPM_TEST_BUN" "$@"; fi',
+      'if [ "$1" != "../workflow-source/scripts/release-verify.ts" ] || [ "$2" != "--registry-view" ]; then exec "$NPM_TEST_BUN" "$@"; fi',
       'shift 2; set -- view "$@"',
       'printf \'%s\\n\' "$*" >> "$NPM_TEST_CALLS"',
       'if [ "$1" != "view" ]; then exit 90; fi',
@@ -292,7 +302,7 @@ function runVerifyScenario({
   );
   chmodSync(npm, 0o755);
   writeFileSync(
-    join(directory, "scripts", "release-verify.ts"),
+    join(checkout, "scripts", "release-verify.ts"),
     [
       'await Bun.write("old-release-reader-used", "yes");',
       'console.error("expected a v-prefixed release version");',
@@ -314,6 +324,7 @@ function runVerifyScenario({
 
   const result = Bun.spawnSync({
     cmd: ["bash", "-c", verifyPublishedPackage],
+    cwd: checkout,
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
@@ -392,6 +403,12 @@ test("the exact npm package is built before a narrow hermetic release gate", () 
   expect(packageStep).toBeGreaterThan(-1);
   expect(releaseGate).toBeGreaterThan(packageStep);
   expect(workflow).toContain('npm pack --pack-destination "$package_dir"');
+  const inventoryDownload = workflow.indexOf("name: Download prepare archive inventory");
+  const inventoryGuard = workflow.indexOf("bun ../workflow-source/scripts/verify-pack-inventory.ts");
+  expect(inventoryDownload).toBeGreaterThan(-1);
+  expect(inventoryDownload).toBeLessThan(packageStep);
+  expect(inventoryGuard).toBeGreaterThan(packageStep);
+  expect(inventoryGuard).toBeLessThan(releaseGate);
   expect(workflow).toContain("package/bin/cli.mjs");
   expect(workflow).toContain("package/bin/mcp-server.mjs");
   expect(workflow).toContain("package/dist/mcp-server.mjs");
@@ -430,7 +447,7 @@ test("registry preflight makes trusted publication idempotent and verifies the r
   );
   expect(preflight).toBeGreaterThan(-1);
   expect(preflight).toBeLessThan(packageStep);
-  expect(workflow).toContain('bun workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json');
+  expect(workflow).toContain('bun ../workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json');
   expect(workflow).toContain("ref: ${{ github.workflow_sha }}");
   expect(workflow).toContain("path: workflow-source");
   expect(workflow).toContain("grep -q 'E404'");

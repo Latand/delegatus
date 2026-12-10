@@ -147,6 +147,9 @@ jobs:
   publish:
     needs: verify-tag
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: release-source
     permissions:
       contents: read
       id-token: write # OIDC for npm trusted publishing
@@ -157,9 +160,11 @@ jobs:
         with:
           ref: ${{ needs.verify-tag.outputs.revision }}
           fetch-depth: 0
+          path: release-source
 
       # Registry reads use the script shipped with this workflow revision.
       # The release checkout can be an older immutable tag during recovery.
+      # Keep the workflow checkout beside the package source for Next tracing.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -190,7 +195,7 @@ jobs:
           error_file="$(mktemp "${RUNNER_TEMP}/npm-view.XXXXXX")"
 
           set +e
-          published_json="$(bun workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json 2>"$error_file")"
+          published_json="$(bun ../workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json 2>"$error_file")"
           view_status=$?
           set -e
 
@@ -284,6 +289,26 @@ jobs:
         if: steps.registry.outputs.exists == 'false'
         run: npm audit signatures
 
+      - name: Download prepare archive inventory
+        if: steps.registry.outputs.exists == 'false'
+        timeout-minutes: 6
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REVISION: ${{ needs.verify-tag.outputs.revision }}
+        run: |
+          set -euo pipefail
+
+          asset="npm-prepare-${RELEASE_REVISION}.txt"
+          for attempt in {1..20}; do
+            if gh release download "$RELEASE_TAG" --pattern "$asset" --output - > "$RUNNER_TEMP/npm-prepare-inventory.txt"; then
+              exit 0
+            fi
+            if (( attempt < 20 )); then sleep 15; fi
+          done
+          echo "Could not download prepare archive inventory $asset from $RELEASE_TAG. See docs/RELEASING.md." >&2
+          exit 1
+
       - name: Build and inspect npm package
         id: package
         if: steps.registry.outputs.exists == 'false'
@@ -302,6 +327,7 @@ jobs:
           tarball="${tarballs[0]}"
           inventory="$package_dir/inventory.txt"
           tar -tzf "$tarball" > "$inventory"
+          bun ../workflow-source/scripts/verify-pack-inventory.ts "$RUNNER_TEMP/npm-prepare-inventory.txt" "$inventory"
           for required_entry in \
             package/package.json \
             package/bin/cli.mjs \
@@ -416,7 +442,7 @@ jobs:
             local registry_output
 
             set +e
-            registry_output="$(bun workflow-source/scripts/release-verify.ts --registry-view "$@" --json 2>"$error_file")"
+            registry_output="$(bun ../workflow-source/scripts/release-verify.ts --registry-view "$@" --json 2>"$error_file")"
             registry_status=$?
             set -e
             printf -v "$output_variable" '%s' "$registry_output"

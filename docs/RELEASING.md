@@ -240,7 +240,8 @@ chooses «Випустити й більше не питати» or turns the ch
    It checks the release PR's own delta and verifies that the frozen cut is an
    ancestor of the integrated main commit. A squash may include product PRs
    merged after the cut. The release tag records the cut, so those later PRs
-   remain eligible for the next changelog.
+   remain eligible for the next changelog. Save the [prepare archive inventory](#npm-prepare-archive-inventory)
+   from the reviewed npm tarball for this integrated commit before pushing the tag.
 5. Obtain the operator's go when the release setting requires it. Recheck
    release blockers and rerun the same preflight immediately before any push.
    Follow its action:
@@ -256,7 +257,9 @@ chooses «Випустити й більше не питати» or turns the ch
    `Delegatus X.Y.Z` and uses that version's `CHANGELOG.md` section, including
    its reference links, as its notes. Only that job receives `contents: write`,
    using the repository's `GITHUB_TOKEN`; no additional secret is needed.
-   Each publication job reports its own result and runs even if the other fails.
+   Attach the prepared inventory as soon as the GitHub Release appears. The npm
+   job waits for the asset before packing and publishes only after comparing
+   the packed paths with it.
    `macos-newcomer.yml` follows successful npm publication through
    [GitHub's workflow_run trigger](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
    It installs the exact version from the publisher's immutable receipt,
@@ -265,6 +268,42 @@ chooses «Випустити й більше не питати» or turns the ch
    for npm version/latest/integrity, all three Docker tags with amd64 and arm64
    on the same manifest, and successful macOS installation. It is read-only
    and safe to repeat after an interruption.
+
+### npm prepare archive inventory
+
+From the verified integrated checkout, set `PREPARE_ARCHIVE` to the retained
+tarball that passed the release preparation checks. Save only its package paths
+as the inventory. Check the packed manifest's revision before naming the asset.
+
+```bash
+set -euo pipefail
+release_revision="$(git rev-parse HEAD)"
+inventory_dir="$(mktemp -d)"
+inventory="$inventory_dir/npm-prepare-$release_revision.txt"
+tar -xOzf "$PREPARE_ARCHIVE" package/package.json > "$inventory_dir/package.json"
+node scripts/package-revision.mjs --verify "$inventory_dir/package.json" "$release_revision"
+tar -tzf "$PREPARE_ARCHIVE" > "$inventory"
+```
+
+Once the tag's GitHub Release exists, attach the inventory to that release.
+Set `RELEASE_TAG` to the verified tag.
+
+```bash
+gh release upload "$RELEASE_TAG" "$inventory"
+```
+
+If the asset does not arrive during the npm job's wait, attach it and dispatch
+the workflow with the existing tag. CI accepts only packed paths present in the
+prepare inventory, with these exceptions under `dist/standalone/.next/` for
+JavaScript filenames that can vary between builds.
+
+- `server/chunks/` JavaScript files with numeric webpack IDs.
+- `static/chunks/` JavaScript files with a 16-digit lowercase hexadecimal content hash.
+- `_buildManifest.js` and `_ssgManifest.js` under `static/<21-character Next build ID>/`.
+
+A path with a `.git` or `workflow-source` component fails even if the prepare
+archive contains it. The comparison checks paths. The package inspection still
+checks required entries and the packaged release revision.
 
 ### Recover a merged release without a tag
 
