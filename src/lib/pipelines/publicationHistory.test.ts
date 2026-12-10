@@ -1,7 +1,7 @@
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, test } from "bun:test";
 import { pipelineCorpus } from "./fixtures/corpus";
-import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyCommitContent, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { formatPrivacyReport } from "../../../scripts/privacy-publication-gate";
 import { isStoredPipeline, loadPipelines, savePipelines } from "./store";
 import { pipelineCompactRow } from "./listProjection";
@@ -11,6 +11,17 @@ import { realExec, type ExecPort } from "../workflows/provision";
 
 const SHA = "a".repeat(40);
 const DELAYS = [60_000, 300_000, 900_000];
+
+test("a privacy rewrite needs a refused content notice for the accepted commit", () => {
+  const prefix = `commit_content: ${SHA.slice(0, 12)} file-sha256:${"f".repeat(64)}`;
+  const report = formatPrivacyReport(new Map([["credential", 1]]), [`${prefix}:4 credential`]);
+  expect(publicationPrivacyCommitContent(report, SHA)).toBe(true);
+  expect(publicationPrivacyCommitContent(report, "b".repeat(40))).toBe(false);
+  expect(publicationPrivacyCommitContent(report.replace("commit_content:", "commit_message:"), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(report.replace("FAIL", "PASS"), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(formatPrivacyReport(new Map([["tool_unavailable", 1]]), [`${prefix} tool_unavailable`]), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(`${report}pre-push: verified completed checks for this publication; transport admitted`, SHA)).toBe(false);
+});
 
 test("only a configuration-only scanner report is a gate fault", () => {
   const configuration = formatPrivacyReport(new Map([["configuration_error", 1]]), ["notice: scanner input unavailable"]);

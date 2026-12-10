@@ -26,6 +26,17 @@ export function publicationPrivacyRefusal(line: string): boolean {
   return /^PRIVACY GATE:[ \t]*FAIL$|^pre-push: privacy:.*(?:failed|refused)/.test(line.trim());
 }
 
+/** The added-lines scan names the refused commit and a digest of its path. */
+export function publicationPrivacyCommitContent(output: string, sha: string): boolean {
+  if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
+  const notice = `commit_content: ${sha.slice(0, 12).toLowerCase()} `;
+  const lines = output.split("\n").map(line => line.trim());
+  return lines.includes("PRIVACY GATE: FAIL")
+    && !lines.includes(TRANSPORT_ADMITTED) && !publicationRemoteRefusalLine(output)
+    && lines.some(line => line.startsWith(notice)
+      && /^file-sha256:[0-9a-f]{64}(?::\d+)? (?!inspection_error$|tool_unavailable$|configuration_error$)[a-z_]+$/.test(line.slice(notice.length)));
+}
+
 /** Every failed scanner report must contain only its configuration fault.
  * Missing or mixed summaries retain the scanner's refusal. */
 export function publicationPrivacyConfigurationFault(output: string): boolean {

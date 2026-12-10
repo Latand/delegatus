@@ -7,7 +7,7 @@ import { dependencyInstallFailure, prepareLockedDependencies } from "./lockedDep
 import { stateDir } from "@/lib/configDir";
 import { shortId } from "@/lib/shortIds";
 export { preparePipelineSetup } from "./setupRecipe";
-import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
+import { publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyCommitContent, publicationPrivacyConfigurationFault, publicationPrivacyRefusal } from "./publicationHistory";
 export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1872,6 +1872,30 @@ export async function currentPipelineRemoteBranchHead(pipeline: Pipeline, exec: 
   return { ok: true, sha: remote.sha };
 }
 
+/** Both heads must be single commits on the current delivery tip, or on the
+ * pinned lane base when the delivery branch has yet to be published. */
+export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: string, exec: ExecPort): Promise<PipelineGitResult> {
+  const git = withLiteralGitObjects(exec);
+  const refused = pipeline.lastPassedCommit;
+  const boundaryError = { ok: false as const, error: "the refused commit and acceptedSha must share the same single published parent or lane base" };
+  const commits = await git("git", ["show", "-s", "--no-show-signature", "--no-notes", "--format=%H %P", refused, accepted, "--"], pipeline.worktreeDir);
+  const [refusedLine] = commits.stdout.trim().split("\n");
+  const parent = refusedLine?.split(" ")[1];
+  if (commits.code !== 0 || !parent || !/^[0-9a-f]{40}$/i.test(parent)
+    || commits.stdout.trim() !== `${refused} ${parent}\n${accepted} ${parent}`) return boundaryError;
+  const remote = await readRemotePipelineBranch(pipeline, git, "checking the remote pipeline branch", pipeline.delivery!.target.branch);
+  if (!remote.ok) return remote;
+  if (parent !== (remote.sha || (pipeline.publishedCommit ? "" : pipeline.baseRef))) return boundaryError;
+  if (pipeline.publishedCommit && pipeline.publishedCommit !== parent) {
+    const recorded = await git("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, parent], pipeline.worktreeDir);
+    if (recorded.code !== 0) return { ok: false, error: "the remote parent does not preserve the lane's recorded published history" };
+  }
+  const checkout = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!checkout.ok) return checkout;
+  if (checkout.sha !== accepted) return { ok: false, error: "the lane worktree moved during rewrite verification" };
+  return { ok: true, sha: accepted };
+}
+
 export type PipelinePublishResult = PipelinePublicationResult;
 
 /** A captured stream can end before PEM's footer. Consume an opened block
@@ -2536,6 +2560,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           ...(deadlineKind === "admission" ? { admissionDeadline: true } : {}),
           ...(deadlineKind === "memory" ? { memoryAdmissionDeferred: true } : {}),
           ...(privacyConfigurationFault ? { privacyConfigurationFault: true } : {}),
+          ...(rawPhase === "privacy" && publicationPrivacyCommitContent(rawOutput, request.acceptedSha)
+            ? { privacyCommitContentRefused: true } : {}),
           ...(!preparingDependencies && rawPhase !== "privacy" && publicationApp403(output) ? { retryableApp403: true, observedAt: now() } : {}),
           ...(timedOut ? { timedOutMs: Number(timedOut[1]) } : {}), ...(hookStop ? { hookBudgetMs: hookStop.ms, hookStoppedCheck: hookStop.check } : {}) };
       }

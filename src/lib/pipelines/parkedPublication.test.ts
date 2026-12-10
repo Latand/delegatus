@@ -1333,6 +1333,156 @@ test("a privacy refusal of an unchanged head is never retried or bypassed: the p
   } finally { h.cleanup(); }
 });
 
+test.each(["published parent", "lane base"] as const)("a parked commit-content refusal accepts an amend on the %s", async boundary => {
+  const h = fixture();
+  try {
+    const published = boundary === "published parent";
+    const parent = published ? h.passed : h.lane.baseRef;
+    const ref = h.lane.delivery!.target.branch;
+    if (published) h.git("push", "-q", "origin", `${parent}:${ref}`);
+    h.git("reset", "-q", "--hard", parent);
+    const file = path.join(h.repo, "output.txt");
+    fs.writeFileSync(file, "refused fixture content\n");
+    h.git("add", "output.txt");
+    h.git("commit", "-qm", "passed output");
+    const refused = h.git("rev-parse", "HEAD");
+    const remoteHead = () => h.git("ls-remote", "--heads", "origin", ref).split(/\s+/)[0];
+    const refusedObject = () => spawnSync("git", ["--git-dir", h.remote, "cat-file", "-e", refused], { encoding: "utf8" }).status;
+    // Keep checking every proposed history, including a follow-up that removes
+    // the flagged line from its final tree but still carries the refused commit.
+    fs.writeFileSync(h.hook, [
+      "#!/bin/sh",
+      "while read -r local_ref head remote_ref remote_head; do",
+      `  if git merge-base --is-ancestor '${refused}' "$head"; then`,
+      "    echo 'pre-push: privacy' >&2",
+      "    echo 'PRIVACY GATE: FAIL' >&2",
+      "    echo 'credential: 1' >&2",
+      `    echo 'commit_content: ${refused.slice(0, 12)} file-sha256:${"f".repeat(64)}:1 credential' >&2`,
+      ...(published ? ["    printf '%05000d\\n' 0 >&2"] : []),
+      "    exit 1",
+      "  fi",
+      "done",
+      "",
+    ].join("\n"), { mode: 0o700 });
+    h.lane.state = "running"; h.lane.stateDetail = null;
+    h.lane.lastPassedCommit = refused;
+    h.lane.publishedCommit = published ? parent : null;
+    h.lane.srcConversationId = "conversation_creator";
+    const attempt = h.lane.runs[0]!.attempts[0]!;
+    const completedAt = "2026-10-04T10:00:00.000Z";
+    Object.assign(attempt, { conversationId: "conversation_producer", agentPath: path.join(h.root, "producer.jsonl"),
+      completedAt, reviewedHead: refused });
+    savePipelines([h.lane]);
+    let clock = Date.parse(completedAt) + 60_000;
+    let blocked = false;
+    let repairs = 0;
+    let producerActive = false;
+    const ports = { ...h.ports, now: () => new Date(clock).toISOString(), scheduleTick: () => {},
+      conversationAgentActive: async () => producerActive,
+      conversationTurnInterrupted: async () => null,
+      publicationRepairProducerGone: async () => false,
+      publicationRepairProducerState: async () => producerActive ? "active" as const : "idle" as const,
+      conversationDeliveryOutstanding: () => false,
+      stageRepairDelivery: async () => ({ operationId: "repair-delivery", state: "delivered" as const, safeToReplace: false }),
+      durableTurnEvidence: async () => blocked ? { turn: "terminal" as const, lastRecordAt: clock, message: {
+        ts: clock, text: '```json\n{"status":"fail","blocked":true,"blockedReason":"The refused commit requires an amend."}\n```',
+      } } : { turn: "busy" as const, message: null },
+      resumeSeveredTurn: async () => { repairs++; return true; },
+    };
+    const tick = async () => { for (let n = 0; n < 3; n++) await tickPipelines([], ports); };
+    const retry = { action: "retry-stage", expectedStageId: "build", expectedAttempt: attempt.n } as const;
+    await tick();
+    expect(repairs).toBe(1);
+    expect(h.current()).toMatchObject({ state: "running", cursor: { state: "committing" }, lastPassedCommit: refused });
+    expect(h.current().delivery!.operation!.result).toMatchObject({ ok: false, failure: { privacyCommitContentRefused: true } });
+    expect(remoteHead()).toBe(published ? parent : "");
+    expect(refusedObject()).toBe(1);
+    expect(h.pushes()).toBe(1);
+
+    fs.writeFileSync(file, "corrected fixture content\n");
+    h.git("add", "output.txt");
+    h.git("commit", "-qm", "follow-up");
+    const followUp = h.git("rev-parse", "HEAD");
+    h.git("reset", "-q", "--soft", refused);
+    h.git("commit", "-q", "--amend", "--no-edit");
+    const rewritten = h.git("rev-parse", "HEAD");
+    const publish = { action: "publish", acceptedSha: rewritten } as const;
+    for (const state of ["running", "paused"] as const) {
+      if (state === "paused") expect((await patchPipeline(h.lane.id, { action: "pause", reason: "Reviewing amend" }, ports)).error).toBeUndefined();
+      expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({ status: 409, code: "STAGE_CHANGED",
+        error: expect.stringContaining(`the pipeline is ${state} and waits on no stage`) });
+      expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({ status: 409,
+        error: "accepting a moved head requires a parked passed stage in committing" });
+    }
+
+    h.git("reset", "-q", "--hard", refused);
+    expect((await patchPipeline(h.lane.id, { action: "resume" }, ports)).error).toBeUndefined();
+    blocked = true;
+    clock += 1_000;
+    await tick();
+    const parked = h.current();
+    const operation = parked.delivery!.operation!;
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail!.split("\n")[0]).toContain("use publish with acceptedSha");
+    expect(parked.stateDetail).toContain("The refused commit requires an amend.");
+    if (!published) {
+      // Older records retain only the scanner's textual notice.
+      delete operation.result!.failure!.privacyCommitContentRefused;
+      savePipelines([parked]);
+    }
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: refused }, ports)).toMatchObject({ status: 409 });
+    h.git("reset", "-q", "--hard", followUp);
+    expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: followUp }, ports)).toMatchObject({
+      status: 409, error: expect.stringContaining("same single published parent or lane base"),
+    });
+    h.git("reset", "-q", "--hard", rewritten);
+    expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({
+      status: 409, error: expect.stringContaining("use publish with acceptedSha"),
+    });
+    const outsider = { kind: "agent", role: "worker", conversationId: "conversation_other" } as const;
+    expect(await patchPipeline(h.lane.id, publish, { ...ports, exec: async () => { throw new Error("unauthorized Git read"); } }, outsider))
+      .toMatchObject({ status: 403 });
+    h.git("config", "status.showUntrackedFiles", "no");
+    const untracked = path.join(h.repo, "untracked.txt");
+    const dirtyAfterRemoteRead = { ...ports, exec: async (...args: Parameters<typeof realExec>) => {
+      const result = await ports.exec(...args);
+      if (args[0] === "git" && args[1][0] === "ls-remote") fs.writeFileSync(untracked, "uncommitted\n");
+      return result;
+    } };
+    expect(await patchPipeline(h.lane.id, publish, dirtyAfterRemoteRead)).toMatchObject({
+      status: 409, error: expect.stringContaining("uncommitted changes"),
+    });
+    fs.unlinkSync(untracked);
+    const remoteMoved = { ...ports, exec: async (...args: Parameters<typeof realExec>) =>
+      args[0] === "git" && args[1][0] === "ls-remote" ? { code: 0, stdout: `${refused}\t${ref}\n`, stderr: "" } : ports.exec(...args) };
+    expect(await patchPipeline(h.lane.id, publish, remoteMoved)).toMatchObject({
+      status: 409, error: expect.stringContaining("same single published parent or lane base"),
+    });
+    producerActive = true;
+    expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({
+      status: 409, error: expect.stringContaining("the producer repair turn may still be running"),
+    });
+    producerActive = false;
+    expect(h.current().delivery!.operation!.id).toBe(operation.id);
+    expect(h.current().lastPassedCommit).toBe(refused);
+    expect(h.pushes()).toBe(1);
+
+    const creator = { kind: "agent", role: "worker", conversationId: "conversation_creator" } as const;
+    expect((await patchPipeline(h.lane.id, publish, ports, published ? creator : { kind: "operator" })).error).toBeUndefined();
+    expect(h.current()).toMatchObject({ lastPassedCommit: rewritten, publishedCommit: published ? parent : null,
+      delivery: { operation: { sha: rewritten, state: "pending" } } });
+    await tick();
+    const done = h.current();
+    expect(done).toMatchObject({ state: "completed", lastPassedCommit: rewritten, publishedCommit: rewritten });
+    expect(done.runs[0]!.attempts).toMatchObject([{ n: attempt.n, state: "passed", verdict: attempt.verdict, completedAt, reviewedHead: refused }]);
+    expect(done.publicationRecovery?.[refused]?.history).toMatchObject([{ operationId: operation.id, cause: "check-failure" }]);
+    expect(remoteHead()).toBe(rewritten);
+    expect(refusedObject()).toBe(1);
+    expect(h.pushes()).toBe(2);
+    expect(repairs).toBe(1);
+  } finally { h.cleanup(); }
+});
+
 test("the publication hook environment drops the Viewer's settings and keeps the hook's own inputs", async () => {
   const { pipelinePublicationHookEnv } = await import("./git");
   const env = pipelinePublicationHookEnv({ NODE_ENV: "production", PATH: "/usr/bin", HOME: "/sandbox/home", LANG: "en_US.UTF-8",
