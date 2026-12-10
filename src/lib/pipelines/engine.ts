@@ -5773,7 +5773,7 @@ function publicationRewriteRefusal(pipeline: Pipeline): RefusedPublication | nul
 
 function publicationRewriteRepairSettled(attempt: PipelineStageAttempt): boolean {
   const repair = attempt.publicationRepair;
-  return !repair || !!repair.settledAt && repair.outcome?.status === "rejected" && !repair.committedSha
+  return !repair || !!repair.settledAt && (repair.outcome?.status === "rejected" || repair.outcome?.status === "accepted") && !repair.committedSha
     && (!repair.rollback || repair.rollback.phase === "done");
 }
 
@@ -5886,6 +5886,9 @@ async function retryRefusedPublication(
     detail: (app403 ? APP_PUSH_WAIT_REASON : deadlineCause
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : published.error)).slice(0, 400),
     recoverable }, notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
+  if (failure?.privacyCommitContentRefused === true) {
+    pipeline.publicationRecovery![operation.sha]!.privacyCommitContentRefused = true;
+  }
   if (!recoverable) return false;
   const recovery = pipeline.publicationRecovery![operation.sha]!;
   const appDeadline = operation.app403Deadline ? unixMs(operation.app403Deadline)
@@ -5931,6 +5934,9 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
       ?? (notLanded ? publicationInterruptionCause(failure) : failure ? publicationFailureCause(failure) : result.error)).slice(0, 400),
     recoverable: result.remote === "unreachable" || recoverablePublication(result) },
     notLanded && !failure ? [0, ...PUBLICATION_RETRY_DELAYS_MS.slice(1)] : PUBLICATION_RETRY_DELAYS_MS);
+  if (failure?.privacyCommitContentRefused === true || publicationPrivacyCommitContent(failure?.outputTail ?? "", operation.sha)) {
+    pipeline.publicationRecovery![operation.sha]!.privacyCommitContentRefused = true;
+  }
 }
 
 const PR_INSPECTION_RETRY_MS = [1_000, 5_000, 15_000];
@@ -6867,6 +6873,24 @@ async function settlePublicationRepairWithCustody(
     && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
     && stageCommitRepairDeclined(durable.message?.text ?? "") !== null;
+  const completed = !!repair.requestedAt && durable?.turn === "terminal"
+    && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
+    && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
+    && evidence?.active === false
+    && !!worker?.attempt.conversationId
+    && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
+    && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
+  if (publicationRewriteRefusal(pipeline) && completed && !declined) {
+    // A producer's successful response cannot adopt or queue a replacement
+    // for a privacy-refused commit. Keep its checkout for explicit review,
+    // including histories that do not qualify for the one-commit amend path.
+    repair.outcome = { status: "accepted" };
+    repair.settledAt = ports.now();
+    attempt.error = PUBLICATION_REWRITE_ACTION;
+    await park(pipeline, attempt.error);
+    await persist();
+    return false;
+  }
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
   // An explicit publication retry replaces the refused operation. Preserve
   // the rejection as history while allowing that new push, with no new turn.
@@ -7175,8 +7199,19 @@ async function settleRejectedPublicationRepair(
   const repair = attempt.publicationRepair!;
   // A clean unchanged head needs no discard. Preserve the original timeout
   // and delivery refusal records; their retry path still checks live producers.
+  const clean = await currentPipelineBranchHead(pipeline, ports.exec);
+  if (clean.ok && clean.sha !== repair.sha && publicationRewriteRefusal(pipeline)) {
+    // A producer can report that it is blocked after a clean amend already
+    // exists. Preserve that externally created rewrite for the explicit
+    // acceptedSha decision when it proves the same unpublished parent.
+    const rewrite = await verifyPublicationRewrite(pipeline, clean.sha, ports.exec);
+    if (rewrite.ok) {
+      if (repair.rollback) repair.rollback.phase = "done";
+      await persist();
+      return true;
+    }
+  }
   if (!repair.rollback) {
-    const clean = await currentPipelineBranchHead(pipeline, ports.exec);
     if (clean.ok && clean.sha === repair.sha) return true;
     if (repair.preserveTree) {
       retirePendingStageReservation(pipeline);

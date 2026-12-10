@@ -1883,6 +1883,25 @@ export async function verifyPublicationRewrite(pipeline: Pipeline, accepted: str
   const parent = refusedLine?.split(" ")[1];
   if (commits.code !== 0 || !parent || !/^[0-9a-f]{40}$/i.test(parent)
     || commits.stdout.trim() !== `${refused} ${parent}\n${accepted} ${parent}`) return boundaryError;
+  const advertised = await git("git", ["ls-remote", "--refs", "--", pipeline.delivery!.target.remote], pipeline.worktreeDir,
+    pipelineLiteralGitEnv(), { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+  if (advertised.code !== 0) return failure("checking whether the refused commit was published", advertised);
+  for (const row of advertised.stdout.trim().split("\n").filter(Boolean)) {
+    const [tip, ref, extra] = row.trim().split(/\s+/);
+    if (!/^[0-9a-f]{40}$/i.test(tip) || !ref?.startsWith("refs/") || extra) {
+      return { ok: false, error: "the remote did not return exact advertised refs for the refused commit check" };
+    }
+    const known = await git("git", ["cat-file", "-e", `${tip}^{commit}`], pipeline.worktreeDir);
+    if (known.code !== 0) {
+      const fetched = await git("git", ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+        pipeline.delivery!.target.remote, tip], pipeline.worktreeDir, pipelineLiteralGitEnv(),
+      { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+      if (fetched.code !== 0) return failure("fetching an advertised remote ref for the refused commit check", fetched);
+    }
+    const reachable = await git("git", ["merge-base", "--is-ancestor", refused, tip], pipeline.worktreeDir);
+    if (reachable.code === 0) return { ok: false, error: "the refused commit is already reachable from an advertised remote ref" };
+    if (reachable.code !== 1) return failure("checking remote reachability of the refused commit", reachable);
+  }
   const remote = await readRemotePipelineBranch(pipeline, git, "checking the remote pipeline branch", pipeline.delivery!.target.branch);
   if (!remote.ok) return remote;
   if (parent !== (remote.sha || (pipeline.publishedCommit ? "" : pipeline.baseRef))) return boundaryError;
@@ -2786,6 +2805,15 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
+  }
+  const excluded = Object.values(pipeline.publicationRecovery ?? {}).filter(record => record.privacyCommitContentRefused === true)
+    .map(record => record.sha);
+  if (excluded.length) {
+    const history = await exec("git", ["rev-list", acceptedSha], pipeline.worktreeDir, pipelineLiteralGitEnv());
+    if (history.code !== 0) return failure("checking the accepted history against refused privacy commits", history);
+    const proposed = new Set(history.stdout.split(/\s+/).filter(Boolean));
+    const refused = excluded.find(sha => proposed.has(sha));
+    if (refused) return { ok: false, error: `publication refused: accepted history contains commit ${shortId(refused)} previously refused by the per-commit privacy check` };
   }
   const local = (await currentPipelineBranchHead(pipeline, exec));
   if (!local.ok) return local;

@@ -1333,7 +1333,12 @@ test("a privacy refusal of an unchanged head is never retried or bypassed: the p
   } finally { h.cleanup(); }
 });
 
-test.each(["published parent", "lane base"] as const)("a parked commit-content refusal accepts an amend on the %s", async boundary => {
+test.each([
+  { boundary: "published parent", producerReply: "blocked" },
+  { boundary: "lane base", producerReply: "blocked" },
+  { boundary: "published parent", producerReply: "pass" },
+  { boundary: "lane base", producerReply: "pass" },
+] as const)("a parked commit-content refusal accepts an amend on the $boundary after a $producerReply producer reply", async ({ boundary, producerReply }) => {
   const h = fixture();
   try {
     const published = boundary === "published parent";
@@ -1374,7 +1379,7 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
       completedAt, reviewedHead: refused });
     savePipelines([h.lane]);
     let clock = Date.parse(completedAt) + 60_000;
-    let blocked = false;
+    let repairReported = false;
     let repairs = 0;
     let producerActive = false;
     const ports = { ...h.ports, now: () => new Date(clock).toISOString(), scheduleTick: () => {},
@@ -1384,8 +1389,10 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
       publicationRepairProducerState: async () => producerActive ? "active" as const : "idle" as const,
       conversationDeliveryOutstanding: () => false,
       stageRepairDelivery: async () => ({ operationId: "repair-delivery", state: "delivered" as const, safeToReplace: false }),
-      durableTurnEvidence: async () => blocked ? { turn: "terminal" as const, lastRecordAt: clock, message: {
-        ts: clock, text: '```json\n{"status":"fail","blocked":true,"blockedReason":"The refused commit requires an amend."}\n```',
+      durableTurnEvidence: async () => repairReported ? { turn: "terminal" as const, lastRecordAt: clock, message: {
+        ts: clock, text: producerReply === "blocked"
+          ? '```json\n{"status":"fail","blocked":true,"blockedReason":"The refused commit requires an amend."}\n```'
+          : '```json\n{"status":"pass","summary":"The replacement is ready for explicit review."}\n```',
       } } : { turn: "busy" as const, message: null },
       resumeSeveredTurn: async () => { repairs++; return true; },
     };
@@ -1398,6 +1405,7 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
     expect(remoteHead()).toBe(published ? parent : "");
     expect(refusedObject()).toBe(1);
     expect(h.pushes()).toBe(1);
+    const operation = h.current().delivery!.operation!;
 
     fs.writeFileSync(file, "corrected fixture content\n");
     h.git("add", "output.txt");
@@ -1407,6 +1415,16 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
     h.git("commit", "-q", "--amend", "--no-edit");
     const rewritten = h.git("rev-parse", "HEAD");
     const publish = { action: "publish", acceptedSha: rewritten } as const;
+    // A second advertised ref proves the refused object was published even
+    // though the lane delivery branch still points at its parent.
+    const archived = spawnSync("git", ["--git-dir", h.remote, "fetch", h.repo, `${refused}:refs/heads/archive`], { encoding: "utf8" });
+    expect(archived.status).toBe(0);
+    expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({ status: 409,
+      error: "the refused commit is already reachable from an advertised remote ref" });
+    expect(h.current().lastPassedCommit).toBe(refused);
+    expect(h.current().delivery!.operation!.id).toBe(operation.id);
+    expect(spawnSync("git", ["--git-dir", h.remote, "update-ref", "-d", "refs/heads/archive"], { encoding: "utf8" }).status).toBe(0);
+    expect(spawnSync("git", ["--git-dir", h.remote, "gc", "--prune=now", "--quiet"], { encoding: "utf8" }).status).toBe(0);
     for (const state of ["running", "paused"] as const) {
       if (state === "paused") expect((await patchPipeline(h.lane.id, { action: "pause", reason: "Reviewing amend" }, ports)).error).toBeUndefined();
       expect(await patchPipeline(h.lane.id, retry, ports)).toMatchObject({ status: 409, code: "STAGE_CHANGED",
@@ -1415,16 +1433,18 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
         error: "accepting a moved head requires a parked passed stage in committing" });
     }
 
-    h.git("reset", "-q", "--hard", refused);
     expect((await patchPipeline(h.lane.id, { action: "resume" }, ports)).error).toBeUndefined();
-    blocked = true;
+    if (producerReply === "pass") h.git("reset", "-q", "--hard", followUp);
+    repairReported = true;
     clock += 1_000;
     await tick();
     const parked = h.current();
-    const operation = parked.delivery!.operation!;
     expect(parked.state).toBe("needs_decision");
+    expect(parked.lastPassedCommit).toBe(refused);
+    expect(parked.delivery!.operation!.sha).toBe(refused);
+    expect(parked.delivery!.operation!.state).toBe("settled");
     expect(parked.stateDetail!.split("\n")[0]).toContain("use publish with acceptedSha");
-    expect(parked.stateDetail).toContain("The refused commit requires an amend.");
+    if (producerReply === "blocked") expect(parked.stateDetail).toContain("The refused commit requires an amend.");
     if (!published) {
       // Older records retain only the scanner's textual notice.
       delete operation.result!.failure!.privacyCommitContentRefused;
@@ -1456,7 +1476,7 @@ test.each(["published parent", "lane base"] as const)("a parked commit-content r
     const remoteMoved = { ...ports, exec: async (...args: Parameters<typeof realExec>) =>
       args[0] === "git" && args[1][0] === "ls-remote" ? { code: 0, stdout: `${refused}\t${ref}\n`, stderr: "" } : ports.exec(...args) };
     expect(await patchPipeline(h.lane.id, publish, remoteMoved)).toMatchObject({
-      status: 409, error: expect.stringContaining("same single published parent or lane base"),
+      status: 409, error: "the refused commit is already reachable from an advertised remote ref",
     });
     producerActive = true;
     expect(await patchPipeline(h.lane.id, publish, ports)).toMatchObject({

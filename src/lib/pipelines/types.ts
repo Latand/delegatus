@@ -1086,6 +1086,8 @@ export type PipelineRepairDelivery = {
 
 export type PipelinePublicationRecovery = {
   sha: string;
+  /** This exact commit was refused by the per-commit privacy content scan. */
+  privacyCommitContentRefused?: true;
   /** Recoverable failures across attempts, manual retries and ownership epochs. */
   failures: number;
   /** Failed publication attempts; superseded admissions are excluded. */

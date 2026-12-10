@@ -250,6 +250,18 @@ function fixture() {
   return { pipeline, attempt };
 }
 
+test("a decisive privacy content refusal survives JSON storage and delivery ownership merge", () => {
+  const { pipeline } = fixture();
+  pipeline.publicationRecovery = { [SHA]: { sha: SHA, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true } };
+  const reloaded = JSON.parse(JSON.stringify(pipeline));
+  expect(isStoredPipeline(reloaded)).toBe(true);
+  const olderOwner = structuredClone(reloaded.publicationRecovery);
+  const newerOwner = structuredClone(reloaded.publicationRecovery);
+  delete newerOwner![SHA]!.privacyCommitContentRefused;
+  expect(mergePublicationRecovery(olderOwner, newerOwner)![SHA]!.privacyCommitContentRefused).toBe(true);
+  expect(mergePublicationRecovery(undefined, reloaded.publicationRecovery)![SHA]!.privacyCommitContentRefused).toBe(true);
+});
+
 test("per-head failure history records causes, retry times and the terminal bound exactly once", () => {
   const { pipeline, attempt } = fixture();
   for (let n = 1; n <= 5; n++) {

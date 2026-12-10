@@ -161,6 +161,8 @@ export function mergePublicationRecovery(previous: Pipeline["publicationRecovery
     if (!old) { merged[sha] = structuredClone(row); continue; }
     const entries = new Map([...old.history, ...row.history].map(entry => [entry.operationId, entry]));
     merged[sha] = { sha, failures: Math.max(old.failures, row.failures),
+      ...(old.privacyCommitContentRefused === true || row.privacyCommitContentRefused === true
+        ? { privacyCommitContentRefused: true as const } : {}),
       ...((old.app403Since || row.app403Since) ? { app403Since: [old.app403Since, row.app403Since].filter((at): at is string => !!at).sort()[0] } : {}),
       totalAttempts: Math.max(old.totalAttempts, row.totalAttempts, [...entries.values()].filter(entry => entry.cause !== "superseded").length),
       history: [...entries.values()].sort((a, b) => a.epoch - b.epoch || a.at.localeCompare(b.at)).slice(-HISTORY_LIMIT) };
@@ -175,6 +177,7 @@ export function isPublicationRecovery(value: unknown): boolean {
     if (!/^[0-9a-f]{40}$/i.test(sha) || !item || typeof item !== "object" || Array.isArray(item)) return false;
     const row = item as PipelinePublicationRecovery;
     return row.sha === sha && Number.isSafeInteger(row.failures) && row.failures >= 0
+      && (row.privacyCommitContentRefused === undefined || row.privacyCommitContentRefused === true)
       && (row.app403Since === undefined || typeof row.app403Since === "string" && Number.isFinite(Date.parse(row.app403Since)))
       && Number.isSafeInteger(row.totalAttempts) && Array.isArray(row.history) && row.history.length <= HISTORY_LIMIT
       && row.totalAttempts >= row.failures && row.totalAttempts >= row.history.filter(entry => entry?.cause !== "superseded").length
