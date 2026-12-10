@@ -129,6 +129,20 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   expect(serialized).not.toContain(String(BOT_ID));
 });
 
+test("the poller sends team sign-in replies with literal names and code", async () => {
+  const code = String(123456);
+  const names = "[Person](https://example.org) [Owner](tg://user?id=5)";
+  const reply = `Sign-in code ${code} for ${names} <b>Team</b>`;
+  service = newService({ signInHook: () => reply });
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("sendMessage", ok({ message_id: 2, date: T0 }));
+  await connectWithChats([said(privateChat, 1, 1, "/start fixture-code")]);
+
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([
+    { chat_id: privateChat.id, text: reply },
+  ]);
+});
+
 test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
   service = newService({ signInHook: () => "Sign-in refused" });
   transport.script("getMe", me());
@@ -1498,9 +1512,19 @@ test("plain sends keep invalid web authorities visible and link an IPv6 destinat
 
 test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
   await allowedTeam();
-  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
-  const sameHost = "https://example.org/x";
   const url = "https://example.org";
+  const withUserInfo = new URL(url);
+  withUserInfo.username = "member";
+  const literal = [
+    "[https://bank.example](https://other.example)",
+    "[bank.example/path](https://other.example)",
+    "[Official site: bank.example](https://evil.example)",
+    `[Sources: example.org, www.bank.example](${url})`,
+    `[Visit https://bank.example/path](${url})`,
+    `[example.org](${withUserInfo.href})`,
+    `[site](${url.replace("://", "://@")})`,
+  ].join("\n");
+  const sameHost = "Official site: example.org (https://EXAMPLE.org/docs/file.md)";
   const text = `${literal} ${sameHost} site 1`;
   transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
   await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
@@ -1510,6 +1534,30 @@ test("plain sends expose both addresses for a different host and link same-host 
     { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
     { type: "text_link", offset: text.length - 1, length: 1, url },
   ] });
+});
+
+test("plain sends link indented list items and prose while keeping indented code literal", async () => {
+  await allowedTeam();
+  const url = "https://example.org";
+  const link = `[docs](${url})`;
+  const cases = [
+    { source: `- a\n    - ${link}`, text: "- a\n    - docs",
+      entities: [{ type: "text_link", offset: 10, length: 4, url }] },
+    { source: "Intro\n    [x](tg://user?id=5)", text: "Intro\n    x",
+      entities: [{ type: "text_mention", offset: 10, length: 1, user: { id: 5 } }] },
+    { source: "😀 Intro\n\t[𐐷x](tg://user?id=5)", text: "😀 Intro\n\t𐐷x",
+      entities: [{ type: "text_mention", offset: 10, length: 3, user: { id: 5 } }] },
+    { source: `1. a\n\n    - ${link}\nOutside\n\n    ${link}\n\t${link}`,
+      text: `1. a\n\n    - docs\nOutside\n\n    ${link}\n\t${link}`,
+      entities: [{ type: "text_link", offset: 12, length: 4, url }] },
+    { source: `    ${link}\n\t${link}`, text: `    ${link}\n\t${link}` },
+  ];
+  for (const [index, { source, text, entities }] of cases.entries()) {
+    transport.script("sendMessage", ok({ message_id: 130 + index, date: T0 }));
+    await service.send({ chat: "team-reports", conversationId: null, clientRequestId: `indented-link-${index}`, text: source });
+    expect(transport.callsOf("sendMessage").at(-1)!.params)
+      .toEqual({ chat_id: TEAM.id, text, ...(entities ? { entities } : {}) });
+  }
 });
 
 test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {
