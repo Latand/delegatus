@@ -56,6 +56,8 @@ type ProjectionRepresentation = {
 type ProjectionResult = {
   representation: ProjectionRepresentation;
   cacheStatus: "hit" | "joined" | "miss" | "stale";
+  /** Joined a build started for other inputs than this caller asked about. */
+  behind?: true;
 };
 type CachedProjection = { key: string; representation: ProjectionRepresentation };
 // v3: decision notices retain their publishing source for form currency.
@@ -84,6 +86,8 @@ const projectionCacheStore = globalThis as typeof globalThis & {
   __llvBoardHistory?: BoardHistory;
   __llvBoardEncoder?: BoardEncoder;
   __llvFilesProjectionInflight?: Map<string, Promise<ProjectionRepresentation>>;
+  /** The input key each in-flight build was started for; goes with the build. */
+  __llvFilesProjectionInflightKeys?: WeakMap<Promise<ProjectionRepresentation>, string>;
   __llvFilesProjectionPersistenceTail?: Promise<void>;
   __llvFilesPersistedProjectionChecked?: boolean;
   __llvFilesProjectionSequence?: number;
@@ -117,6 +121,10 @@ function boardEncoder(): BoardEncoder {
 function projectionInflight(): Map<string, Promise<ProjectionRepresentation>> {
   projectionCacheStore.__llvFilesProjectionInflight ??= new Map();
   return projectionCacheStore.__llvFilesProjectionInflight;
+}
+
+function projectionInflightKeys(): WeakMap<Promise<ProjectionRepresentation>, string> {
+  return projectionCacheStore.__llvFilesProjectionInflightKeys ??= new WeakMap();
 }
 
 function stateFileSignature(filename: string): string {
@@ -418,7 +426,8 @@ async function projectionFor(
     if (cached) {
       return { representation: cached.representation, cacheStatus: "stale" };
     }
-    return { representation: await current, cacheStatus: "joined" };
+    return { representation: await current, cacheStatus: "joined",
+      ...(projectionInflightKeys().get(current) === key ? {} : { behind: true as const }) };
   }
 
   const promise = (async () => {
@@ -528,6 +537,7 @@ async function projectionFor(
     return representation;
   })();
   projectionInflight().set(scopeKey, promise);
+  projectionInflightKeys().set(promise, key);
   void promise.catch(() => undefined).finally(() => {
     if (projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
   });
@@ -873,7 +883,7 @@ async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; 
      and one that could not write its result keeps it too. */
   const retained = !!cached && (projected.representation === cached && projected.cacheStatus !== "hit"
     || !!projectionCacheStore.__llvFilesWorkerWriteFailedSince);
-  return { body: projected.representation.body, stale: projected.cacheStatus === "stale" || retained };
+  return { body: projected.representation.body, stale: projected.cacheStatus === "stale" || !!projected.behind || retained };
 }
 
 

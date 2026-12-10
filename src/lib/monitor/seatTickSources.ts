@@ -111,6 +111,7 @@ import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
 import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
+import { ownerMember } from "@/lib/team";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
 import { markedRequests, reagedOperatorRequests, withOperatorRequests, type MarkedRequest, type TaskLanes } from "./operatorRequests";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
@@ -3042,7 +3043,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
     priority: task.priority, createdAt: task.createdAt, dueHistory: task.dueHistory,
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  })), sourceById, seatTaskLanes(hotLanes), now);
+  })), sourceById, seatTaskLanes(hotLanes), now, ownerMember);
   const ownLanes = performanceSpans.sync("seat-tick.project", () => ownSettledLanes(
     input.project, input.seat, input.state.announcedLanes ?? [], projectRows(hotLanes, input.project), !!seatTickCatchUp({ ...input, now, settings })), hotLanes.length);
   const openIds = openSeatPipelineIds(hotLanes);
@@ -3146,7 +3147,7 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
   /* An operator request ages with the clock while its row stands still. */
   const tasks = cache.requests.length
-    ? reagedOperatorRequests(cache.tasks, cache.requests, seatTaskLanes(cache.pipelinesSource), now)
+    ? reagedOperatorRequests(cache.tasks, cache.requests, seatTaskLanes(cache.pipelinesSource), now, ownerMember)
     : cache.tasks;
   const refreshed: SeatTickCheckInput = {
     ...input, now, pipelines, tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
@@ -3647,7 +3648,7 @@ async function gatherSeatTickInputWork(
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     /* The guard is the guarantee; this only saves wakes (M.4). */
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  })), sourceById, seatTaskLanes(hotLanes), now);
+  })), sourceById, seatTaskLanes(hotLanes), now, ownerMember);
 
   const announcedLanes = retainedLaneAnnouncements(state.announcedLanes ?? [], projectRows(hotLanes, canonical), canonical, seat, now, policy.backlogAfterMs);
   const ownLanes = performanceSpans.sync("seat-tick.project",

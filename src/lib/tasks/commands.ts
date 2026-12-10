@@ -962,8 +962,10 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (!written.ok) return written;
     if (written.operatorRequest) patch.operatorRequest = written.operatorRequest;
   }
+  /* The stored mark counts too: clearing it in the closing call takes the
+     note from nobody. */
   if (options.closeNeedsNote && patch.status === "done" && task.status !== "done" && !patch.note
-    && activeOperatorRequest({ operatorRequest: patch.operatorRequest ?? task.operatorRequest })) {
+    && (activeOperatorRequest(task) || activeOperatorRequest(patch))) {
     return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "note", error: "this task is an operator request: close it with a note in the same call" };
   }
 
@@ -1199,6 +1201,7 @@ export function mergeAssignments(assignments: TaskAssignment[], patches: Assignm
       state: patch.state,
       error: patch.error,
       at: patch.at,
+      ...(previous?.startedAt ? { startedAt: previous.startedAt } : {}),
       ...(patch.accountId !== undefined ? { accountId: patch.accountId } : {}),
       ...(patch.engine !== undefined ? { engine: patch.engine } : {}),
     };

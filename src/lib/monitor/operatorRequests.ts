@@ -4,16 +4,17 @@
  * seat tick already holds: it reads no store.
  *
  * Movement is work: a lane created, a stage attempt started or finished, a
- * merge, a delivery to an assigned agent, a form the owner or Legatus
- * answered. Edits of the card never count, so a request cannot be silenced by
- * touching it.
+ * merge, a message delivered or a launch started for an assigned agent, a form
+ * the owner or Legatus answered. Edits of the card never count, so a request
+ * cannot be silenced by touching it.
  */
 import { createHash } from "node:crypto";
 
 import type { NeedsYouRow } from "@/lib/attention/needsYouRead";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { ownerAnswerAt } from "@/lib/prototypeReview/model";
 import { activeOperatorRequest } from "@/lib/tasks/operatorRequest";
-import type { BoardTask, TaskAssignment } from "@/lib/tasks/types";
+import type { BoardTask } from "@/lib/tasks/types";
 
 import { redactMonitorText } from "./redact";
 import { recentReminderVersion } from "./seatTickReminders";
@@ -25,6 +26,9 @@ export const OPERATOR_REQUEST_AGED_AFTER_MS = 48 * 3_600_000;
     which a date no longer counts at all (decision D3). */
 export const OPERATOR_REQUEST_QUEUE_LIMIT_MS = 7 * 24 * 3_600_000;
 
+/** The delivered-ledger key of one request's last naming, before its hash. */
+export const OPERATOR_REQUEST_REMINDER_PREFIX = "reminder:operator-request:";
+
 const PAGE_ROWS = 8;
 const PAGE_CHARS = 1_200;
 const DAY_MS = 24 * 3_600_000;
@@ -32,14 +36,13 @@ const DAY_MS = 24 * 3_600_000;
 export type OperatorRequestTask = Pick<BoardTask, "id" | "status" | "operatorRequest" | "hold" | "assignments" | "prototypeReviews">
   & { pipelineIds?: readonly string[] };
 
-/** A delivery carried work to an agent. A `linked` row records one only when a
-    launch made it; plain membership and a failed launch carried nothing. */
-function delivered(assignment: TaskAssignment): boolean {
-  return assignment.state === "delivered" || assignment.state === "spawning" || assignment.state === "handoff"
-    || (assignment.state === "linked" && !!assignment.launchId);
-}
+/** Whether a member holds the install owner's role, for a form answer recorded
+    before answers carried it. */
+export type OwnerMember = (memberId: string) => boolean;
 
-function movement(task: OperatorRequestTask, lanes: readonly Pipeline[], askedAt: string): number {
+const noOwnerMember: OwnerMember = () => false;
+
+function movement(task: OperatorRequestTask, lanes: readonly Pipeline[], askedAt: string, ownerOf: OwnerMember): number {
   let latest = Date.parse(askedAt);
   const moved = (stamp: string | null | undefined) => {
     const at = stamp ? Date.parse(stamp) : Number.NaN;
@@ -53,14 +56,17 @@ function movement(task: OperatorRequestTask, lanes: readonly Pipeline[], askedAt
     }
     moved(lane.merge?.mergedAt);
   }
-  for (const assignment of task.assignments) if (delivered(assignment)) moved(assignment.at);
-  /* The owner or Legatus answered. An older row records no author and is the
-     operator's; the owner of a team answers as a member marked `byOwner`. A
-     colleague's or an agent's answer moves nothing. */
+  /* A delivered message, or a launch seen to have started. A reservation, a
+     failed launch and text left in a composer carried nothing to an agent. */
+  for (const assignment of task.assignments) {
+    moved(assignment.startedAt);
+    if (assignment.state === "delivered") moved(assignment.at);
+  }
+  /* The owner or Legatus answered. A colleague's or an agent's answer moves
+     nothing, and leaves an earlier owner's answer standing. An answer no newer
+     than the clock needs no look at its author. */
   for (const { decision } of task.prototypeReviews ?? []) {
-    if (!decision) continue;
-    const author = decision.decidedBy?.kind ?? "operator";
-    if (decision.byOwner || author === "operator" || author === "legatus") moved(decision.at);
+    if (decision && Date.parse(decision.at) > latest) moved(ownerAnswerAt(decision, ownerOf));
   }
   return latest;
 }
@@ -124,11 +130,12 @@ export function operatorRequestAgeing(
   lanes: readonly Pipeline[],
   forms: readonly NeedsYouRow[] | null,
   now: number,
+  ownerOf: OwnerMember = noOwnerMember,
 ): SeatTickRequestAgeing | null {
   const mark = activeOperatorRequest(task);
   if (!mark || task.status === "done") return null;
   const linked = lanes.filter(lane => lane.taskIds?.includes(task.id) || task.pipelineIds?.includes(lane.id));
-  const movedAt = new Date(movement(task, linked, mark.askedAt)).toISOString();
+  const movedAt = new Date(movement(task, linked, mark.askedAt, ownerOf)).toISOString();
   const escalated = linked.length === 0 && now - Date.parse(mark.askedAt) >= OPERATOR_REQUEST_QUEUE_LIMIT_MS;
   const round = task.prototypeReviews?.at(-1);
   const standing = unasked(movedAt, escalated, task.hold, now);
@@ -148,6 +155,7 @@ export function withOperatorRequests(
   rows: ReadonlyMap<string, BoardTask>,
   lanesOf: TaskLanes,
   now: number,
+  ownerOf: OwnerMember = noOwnerMember,
 ): SeatTickTaskInput[] {
   let marked = false;
   const filled = tasks.map(task => {
@@ -155,7 +163,7 @@ export function withOperatorRequests(
     const mark = row && activeOperatorRequest(row);
     if (!row || !mark) return task;
     marked = true;
-    const ageing = operatorRequestAgeing(row, lanesOf(task.id), null, now);
+    const ageing = operatorRequestAgeing(row, lanesOf(task.id), null, now, ownerOf);
     return { ...task, operatorRequest: { askedAt: mark.askedAt, via: mark.via }, ...(ageing ? { ageing } : {}) };
   });
   return marked ? filled : tasks;
@@ -177,11 +185,12 @@ export function reagedOperatorRequests(
   marked: readonly MarkedRequest[],
   lanesOf: TaskLanes,
   now: number,
+  ownerOf: OwnerMember = noOwnerMember,
 ): SeatTickTaskInput[] {
   let next: SeatTickTaskInput[] | null = null;
   for (const { index, row } of marked) {
     const task = tasks[index]!;
-    const ageing = operatorRequestAgeing(row, lanesOf(row.id), null, now);
+    const ageing = operatorRequestAgeing(row, lanesOf(row.id), null, now, ownerOf);
     if (!ageing || JSON.stringify(ageing) === JSON.stringify(task.ageing)) continue;
     next ??= tasks.slice();
     next[index] = { ...task, ageing };
@@ -208,7 +217,7 @@ export function seatTickRequestPage(input: SeatTickCheckInput): SeatTickRequestP
   const aged = marked.filter(entry => entry.ageing.state === "aged")
     .sort((a, b) => Date.parse(a.ageing.movedAt) - Date.parse(b.ageing.movedAt) || a.task.id.localeCompare(b.task.id));
   if (!aged.length) return undefined;
-  const key = (id: string) => `reminder:operator-request:${createHash("sha256").update(id).digest("hex")}`;
+  const key = (id: string) => `${OPERATOR_REQUEST_REMINDER_PREFIX}${createHash("sha256").update(id).digest("hex")}`;
   const ledger = input.state.itemsShown ?? [];
   const shown = new Set(ledger.filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));
   const namedAt = new Map(ledger.map(version => [version.split("@")[0]!, Number(version.split("@")[1]) || 0]));

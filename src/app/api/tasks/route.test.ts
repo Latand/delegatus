@@ -238,6 +238,11 @@ test("only the owner's create in Assigned is stamped as an operator request", as
     expect(inbox.status).toBe("inbox");
     expect(inbox.operatorRequest).toBeUndefined();
 
+    const until = "2026-12-12T10:00:00.000Z";
+    const held = await made(await create("assigned", {}, { hold: { kind: "postponed", note: "after the next window", until } }));
+    expect(held).toMatchObject({ status: "assigned", hold: { kind: "postponed", until }, operatorRequest: { askedAt: held.createdAt, via: "board" } });
+    expect(loadTasks().find(row => row.id === held.id)).toMatchObject({ status: "assigned", hold: held.hold, operatorRequest: held.operatorRequest });
+
     /* The body cannot declare the mark: this route passes no caller rule. */
     const declared = await create("assigned", {}, { operatorRequest: { askedAt: "2026-12-01", quote: "Do it" } });
     expect(declared.status).toBe(400);

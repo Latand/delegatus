@@ -2,7 +2,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
-import { seatTickRequestPage } from "./operatorRequests";
+import { OPERATOR_REQUEST_REMINDER_PREFIX, seatTickRequestPage } from "./operatorRequests";
 import { seatTickTaskPage } from "./seatTickReminders";
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
@@ -2656,12 +2656,16 @@ function mergeAgendaVersions(before: readonly string[], delivered: readonly stri
   const reminders = merged.filter(token => recentReminderVersion(token, now));
   const sweep = retainedWaitingSweepVersion(merged);
   const cursor = sweep && !recentReminderVersion(sweep, now) ? [sweep] : [];
-  const ordinary = merged.filter(token => !recentReminderVersion(token, now) && token !== sweep);
-  if (!activeStallTokens) return [...ordinary.slice(-2000), ...cursor, ...reminders];
+  const older = merged.filter(token => !recentReminderVersion(token, now) && token !== sweep);
+  /* When each operator request was last named orders the next page, so those
+     stamps are bounded apart from the history other items push through. */
+  const requests = older.filter(token => token.startsWith(OPERATOR_REQUEST_REMINDER_PREFIX)).slice(-2000);
+  const ordinary = older.filter(token => !token.startsWith(OPERATOR_REQUEST_REMINDER_PREFIX));
+  if (!activeStallTokens) return [...ordinary.slice(-2000), ...requests, ...cursor, ...reminders];
   const active = new Set(activeStallTokens.map(token => `stall:${createHash("sha256").update(token).digest("hex")}`));
   const retained = ordinary.filter(token => active.has(token));
   const history = ordinary.filter(token => !active.has(token)).slice(-2000);
-  return [...history, ...retained, ...cursor, ...reminders];
+  return [...history, ...retained, ...requests, ...cursor, ...reminders];
 }
 
 /** Production landings use the exact frozen text. The renderer may have cut

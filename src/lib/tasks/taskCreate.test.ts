@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 
 import { readAttachment, storeAttachment, sweepAttachments } from "./attachments";
-import { createTask, patchTask, type RecentCreate } from "./commands";
+import { createTask, patchTask, type PatchTaskOptions, type RecentCreate } from "./commands";
 import type { OperatorRequestRule } from "./operatorRequest";
 import { defaultTaskDue, formatDue, fromDueInput, isOverdue, toDueInputValue } from "./helpers";
 import { isTask, loadTasksFile, saveTasksFile } from "./store";
@@ -430,6 +430,18 @@ describe("operator request mark", () => {
     const plain = createTask([], input, [], deps);
     if (!plain.ok) throw new Error(plain.error);
     expect(patchTask([plain.task], plain.task.id, { status: "done" }, at, { closeNeedsNote: true })).toMatchObject({ ok: true });
+  });
+
+  test("clearing the mark in the closing call does not waive the note", () => {
+    const task = marked();
+    const rule: PatchTaskOptions["operatorRequestRule"] = () => ({ markedBy: { kind: "operator" }, via: "seat-chat", quoteRequired: false, clearReasonRequired: false });
+    const tasks = [task];
+    const before = JSON.stringify(tasks);
+    const options = { closeNeedsNote: true, operatorRequestRule: rule };
+    expect(patchTask(tasks, task.id, { status: "done", operatorRequest: null }, at, options)).toMatchObject(refusedOn("note"));
+    expect(JSON.stringify(tasks)).toBe(before);
+    expect(patchTask(tasks, task.id, { status: "done", operatorRequest: null, note: "Never the operator's." }, at, options))
+      .toMatchObject({ ok: true, task: { status: "done", operatorRequest: { cleared: { at } } } });
   });
 
   test("a write without a caller rule can neither set nor clear the mark", () => {

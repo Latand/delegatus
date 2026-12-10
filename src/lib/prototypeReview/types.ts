@@ -85,6 +85,9 @@ export interface PrototypeDecision {
       owner's answer moves an operator request while `decidedBy` keeps naming
       the member for delivery and audit. Local only. */
   byOwner?: true;
+  /** When the owner or Legatus last answered an earlier revision of this round,
+      so someone else's amendment never takes that answer back. Local only. */
+  ownerAnsweredAt?: string;
   /** Bound to the local report preview and the operator policy in force at approval. */
   reportOperatorProof?: true;
   issueReportApproval?: import("@/lib/issueReports/policy").LegatusReportApproval;
@@ -168,7 +171,7 @@ export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicat
     frames: Array<Omit<PrototypeFrame, "image" | "original"> & { image: PrototypeMediaView; original?: PrototypeMediaView }>;
     videos: Array<{ media: PrototypeMediaView; caption: string }>;
   }>;
-  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "reportOperatorProof" | "byOwner" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
+  decision?: Omit<PrototypeDecision, "delivery" | "decidedBy" | "telegramUserId" | "nativeAssociationApproval" | "issueReportApproval" | "reportOperatorProof" | "byOwner" | "ownerAnsweredAt" | "revision"> & { delivery: { state: PrototypeDeliveryState; retryable: boolean; phase?: PrototypeDeliveryPhase; settlement?: PrototypeDecision["delivery"]["settlement"]; acknowledgement?: PrototypeDecision["delivery"]["acknowledgement"] };
     /** Who decided, on a local read only; the replica never carries it. */
     author?: PrototypeDecisionAuthor };
 }

@@ -4996,3 +4996,39 @@ test("the seat's form read says when its board body was kept from an earlier bui
     await stopTestWorker();
   }
 }, 60_000);
+
+test("a cold form read that joins a build started for older inputs counts as unread", async () => {
+  const store = globalThis as typeof globalThis & {
+    __llvFilesProjectionInflight?: Map<string, Promise<unknown>>;
+    __llvFilesProjectionWorkerTail?: Promise<void>;
+  };
+  setFilesResponseWorkerRuntimeForTests({
+    launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+    env: { ...process.env, LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off",
+      HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+    timeoutMs: 30_000,
+  });
+  let release = () => {};
+  try {
+    scannedFiles = [];
+    const { operatorSeatAgenda } = await import("./operatorProjection");
+    /* The first build waits for its turn while the inputs move under it. */
+    store.__llvFilesProjectionWorkerTail = new Promise<void>((resolve) => { release = resolve; });
+    const first = operatorSeatAgenda("project-a");
+    for (let attempt = 0; attempt < 500 && !store.__llvFilesProjectionInflight?.size; attempt += 1) await Bun.sleep(2);
+    expect(store.__llvFilesProjectionInflight?.size).toBe(1);
+    const same = operatorSeatAgenda("project-a");
+    await Bun.sleep(50);
+    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    const moved = operatorSeatAgenda("project-a");
+    await Bun.sleep(50);
+    release();
+    expect((await first).forms.stale).toBeUndefined();
+    expect((await same).forms.stale).toBeUndefined();
+    expect((await moved).forms.stale).toBe(true);
+  } finally {
+    release();
+    setFilesResponseWorkerRuntimeForTests(null);
+    await stopTestWorker();
+  }
+}, 60_000);

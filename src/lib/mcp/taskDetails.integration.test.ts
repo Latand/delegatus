@@ -8,7 +8,7 @@ import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
  * clear — plus the truncation `list_tasks` applies to keep its already large
  * answer bounded, and the guidance the tools publish about which is which.
  */
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -255,11 +255,15 @@ test("a verified owner relay's create is stamped; a trusted requester's and an o
   const { procBackend } = await import("@/lib/proc");
   const owner = { namespace: "telegram", id: "101" };
   const trusted = { id: "requester", kind: "requester" as const, key: "u1", project: "details-project", label: "Trusted person", addedAt: "2026-10-01T00:00:00.000Z", source: "board" as const };
-  const deadlineAt = Date.now() + 60_000;
+  /* A frozen clock keeps the trusted requester's lease live for every call, so
+     only its tier can keep the mark off. */
+  const clock = Date.now();
+  setSystemTime(clock);
+  const deadlineAt = clock + 60_000;
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "requester-lease-"));
   const lease = { requestId: "trusted-request", leaseId: "lease", relayId: "relay-trusted", targetId: "target-trusted", runDir, deadlineAt, stallMs: 45_000 };
   await openRequesterLease(lease);
-  requesterLeaseWriter(lease).acknowledge(Date.now());
+  requesterLeaseWriter(lease).acknowledge(clock);
   writeRelayFile(externalRelayFile("relays"), { v: 1, relays: [
     { id: "relay", paused: false, owner, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] },
     { id: "relay-trusted", paused: false, owner, targets: [{ id: "target-trusted", enabled: true, project: trusted.project, requesters: { revision: 1, entries: [trusted] } }] },
@@ -272,17 +276,23 @@ test("a verified owner relay's create is stamped; a trusted requester's and an o
       ownerTurn: { request: { text: "File this", requestText: null }, leaseDeadlineAt: deadlineAt,
         entry: { id: trusted.id, kind: trusted.kind, project: trusted.project, label: trusted.label, tier: "requester" } } },
   ] });
-  /* The trusted requester's turn is live, so only its tier keeps the mark off. */
-  expect(liveOwnerRelayConversation("conversation_trusted_relay")).toBe(true);
-  for (const [conversationId, via] of [["conversation_owner_relay", "owner-relay"], ["conversation_trusted_relay", undefined], ["conversation_ordinary", undefined]] as const) {
-    const p = await as({ kind: "agent", conversationId, role: null });
-    try {
-      const task = (await p.call("create_task", withTaskDue({ project: "details-project", text: `Filed by ${conversationId}` }))).task;
-      expect(stored(task.id).operatorRequest?.via).toBe(via);
-      if (via) expect(stored(task.id).operatorRequest).toMatchObject({ markedBy: { kind: "server" }, askedAt: stored(task.id).createdAt });
-    } finally {
-      await p.close();
+  try {
+    expect(liveOwnerRelayConversation("conversation_trusted_relay")).toBe(true);
+    for (const [conversationId, via, status] of [["conversation_owner_relay", "owner-relay", "assigned"],
+      ["conversation_trusted_relay", undefined, "assigned"], ["conversation_ordinary", undefined, "inbox"]] as const) {
+      const p = await as({ kind: "agent", conversationId, role: null });
+      try {
+        const task = (await p.call("create_task", withTaskDue({ project: "details-project", text: `Filed by ${conversationId}` }))).task;
+        /* Assigned shows the call itself was answered as a live relay's. */
+        expect(stored(task.id).status).toBe(status);
+        expect(stored(task.id).operatorRequest?.via).toBe(via);
+        if (via) expect(stored(task.id).operatorRequest).toMatchObject({ markedBy: { kind: "server" }, askedAt: stored(task.id).createdAt });
+      } finally {
+        await p.close();
+      }
     }
+  } finally {
+    setSystemTime();
   }
 });
 

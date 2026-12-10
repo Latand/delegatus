@@ -56,9 +56,8 @@ describe("movement", () => {
       [task(), [lane({ runs: [{ stageId: "build", attempts: [{ n: 1, startedAt: iso(ASKED), completedAt: iso(later) }] }] })]],
       [task(), [lane({ merge: { mergedAt: iso(later) } })]],
       [task({ assignments: [assignment("delivered", later)] }), []],
-      [task({ assignments: [assignment("spawning", later)] }), []],
-      [task({ assignments: [assignment("handoff", later)] }), []],
-      [task({ assignments: [assignment("linked", later, { launchId: "launch-one" })] }), []],
+      [task({ assignments: [assignment("linked", ASKED, { launchId: "launch-one", startedAt: iso(later) })] }), []],
+      [task({ assignments: [assignment("failed", ASKED, { launchId: "launch-one", startedAt: iso(later) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "operator" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "legatus", conversationId: "conversation_legatus" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later) })] }), []],
@@ -78,12 +77,23 @@ describe("movement", () => {
       task({ progress: { value: 80, setAt: iso(later), by: { kind: "operator" } } }),
       task({ operatorRequest: { ...task().operatorRequest!, lastAskedAt: iso(later) } }),
       task({ assignments: [assignment("failed", later), assignment("linked", later)] }),
+      task({ assignments: [assignment("linked", later, { launchId: "launch-one" }), assignment("spawning", later), assignment("handoff", later)] }),
       task({ prototypeReviews: [round({ decision: answer(later, { kind: "agent", conversationId: "conversation_seat" }) })] }),
       task({ prototypeReviews: [round({ decision: answer(later, { kind: "member", memberId: "member-colleague" }) })] }),
     ];
     for (const row of edits) expect(movedAt(row, [stalledLane])).toBe(iso(ASKED));
     const moved = patchTask([task()], ID, { status: "assigned" }, iso(later));
     expect(moved.ok && movedAt(moved.task)).toBe(iso(ASKED));
+  });
+
+  test("an earlier owner's answer stands under a colleague's amendment, and an older owner record is proved by the member's role", () => {
+    const colleague = { kind: "member", memberId: "member-colleague" } as const;
+    const amended = task({ prototypeReviews: [round({ decision: { ...answer(later + DAY, colleague), ownerAnsweredAt: iso(later) } })] });
+    expect(movedAt(amended)).toBe(iso(later));
+    const older = task({ prototypeReviews: [round({ decision: answer(later, { kind: "member", memberId: "member-owner" }) })] });
+    const ownerOf = (memberId: string) => memberId === "member-owner";
+    expect(operatorRequestAgeing(older, [], null, ASKED + 10 * DAY, ownerOf)!.movedAt).toBe(iso(later));
+    expect(movedAt(older)).toBe(iso(ASKED));
   });
 
   test("a lane of another task and a lane not loaded contribute nothing", () => {
@@ -168,6 +178,12 @@ describe("a decision form that asks about the task", () => {
       seatForm({ questions: question("Start it now?", "Keep 1a2b3c4d waiting") }),
       seatForm({ variants: [{ number: 1, name: "Now", description: "Starts 1A2B3C4D today", frames: [], videos: [] }] }),
     ]) expect(operatorRequestAgeing(task(), [], [named], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + DAY) } });
+  });
+
+  test("a form that writes more than a hundred ids still names its last one", () => {
+    const others = Array.from({ length: 150 }, (_, index) => (0xa0000000 + index).toString(16)).join(" ");
+    const named = seatForm({ variants: [{ number: 1, name: "All", description: `${others} 1a2b3c4d`, frames: [], videos: [] }] });
+    expect(operatorRequestAgeing(task(), [], [named], now)!.state).toBe("asked");
   });
 
   test("an undecided round counts only while the read form source lists it as waiting", () => {

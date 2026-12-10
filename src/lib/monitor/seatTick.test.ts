@@ -3194,6 +3194,17 @@ describe("operator requests in the wake", () => {
     expect(seen.slice(0, 2 * ids.length)).toEqual([...ids, ...ids]);
   });
 
+  test("the day a request was last named outlives the ledger's general history", () => {
+    const tasks = [requested("request-one")];
+    const first = wakeOf({ tasks });
+    const landed = seatTickWakeCommit(first.state, plan(first.verdict, "fp-1", 0), NOW);
+    const named = landed.itemsShown!.find(version => version.startsWith("reminder:operator-request:"))!;
+    /* Two days on, more other items land than the history keeps. */
+    const flooded = { ...plan(first.verdict, "fp-2", 0), itemsShown: Array.from({ length: 2_100 }, (_, index) => `item-${index}@v`) };
+    const later = seatTickWakeCommit(landed, flooded, NOW + 2 * DAY);
+    expect(later.itemsShown).toContain(named);
+  });
+
   test("a row is credited only by a landed wake that carried it, and returns a day later", () => {
     const tasks = [requested("request-one")];
     const first = wakeOf({ tasks });

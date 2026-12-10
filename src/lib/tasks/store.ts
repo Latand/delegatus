@@ -194,7 +194,8 @@ export function isTaskAssignment(value: unknown): value is TaskAssignment {
     (assignment.statusBeforeLink === undefined || isTaskStatus(assignment.statusBeforeLink)) &&
     isAssignmentState(assignment.state) &&
     (typeof assignment.error === "string" || assignment.error === null) &&
-    typeof assignment.at === "string"
+    typeof assignment.at === "string" &&
+    (assignment.startedAt === undefined || typeof assignment.startedAt === "string")
   );
 }
 

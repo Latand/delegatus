@@ -132,6 +132,9 @@ export interface TaskAssignment {
   /** Last delivery error, shown on the ⚠ edge; null when delivered. */
   error: string | null;
   at: string; // ISO of the last attempt
+  /** When this row's launch started, written once its first message is
+      confirmed, on operator-request tasks only. `at` stays the reservation. */
+  startedAt?: string;
   /** Account fixed when the agent is first launched; retries keep this owner. */
   accountId?: string | null;
   /** Engine paired with accountId. A Claude account id can equal a Codex id. */

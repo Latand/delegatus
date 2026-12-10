@@ -212,6 +212,38 @@ test.each(["web owner", "web colleague", "telegram owner", "telegram colleague"]
   expect(operatorRequestAgeing(held, [], null, NOW + 60_000)!.movedAt).toBe(who === "owner" ? at : askedAt);
 });
 
+test.each(["current", "older"])("a colleague's amendment keeps the owner's answer time on an operator request: %s owner record", async kind => {
+  const at = new Date(NOW).toISOString();
+  const askedAt = new Date(NOW - 5 * 24 * 3_600_000).toISOString();
+  const colleague = "m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const person = (id: string, role: "owner" | "member") => ({ id, name: role, role, status: "active" as const, color: "sky" as const,
+    telegram: null, createdAt: at, createdBy: "claim" as const, revokedAt: null });
+  teamStore().insertMember(person(MEMBER, "owner"));
+  teamStore().insertMember(person(colleague, "member"));
+  const workspace = `w_${"b".repeat(32)}`;
+  createWorkspace(teamStore(), person(MEMBER, "owner"), { id: workspace, name: "Answers", projects: ["project-a"] });
+  teamStore().putWorkspaceMember(workspace, colleague, "member", MEMBER, at);
+  saveTasks([{ ...task(), operatorRequest: { askedAt, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: askedAt } }]);
+  const answerAs = (member: string, option: number) => {
+    const cookie = mintSession(teamStore(), member, "claim", { surface: "desktop", browser: "chrome" }, Date.now()).value;
+    decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${cookie}` } }), "task-a",
+      { reviewId: ID, chosen: [], comment: "", answers: [{ questionId: "where", options: [option] }] }, world);
+  };
+  answerAs(MEMBER, 1);
+  /* A record from before answers carried the owner's role. */
+  if (kind === "older") saveTasks(loadTasks().map(row => {
+    const next = structuredClone(row);
+    delete next.prototypeReviews![0]!.decision!.byOwner;
+    return next;
+  }));
+  setSystemTime(NOW + 3_600_000);
+  answerAs(colleague, 2);
+  await settlePrototypeDeliveriesForTests();
+  const held = loadTasks()[0]!;
+  expect(held.prototypeReviews![0]!.decision!).toMatchObject({ decidedBy: { kind: "member", memberId: colleague }, ownerAnsweredAt: at });
+  expect(operatorRequestAgeing(held, [], null, NOW + 7_200_000)!.movedAt).toBe(at);
+});
+
 test("B: the real conversation ingress keeps its member gate for legacy and revoked actors", async () => {
   teamStore().insertMember({ id: MEMBER, name: "Owner", role: "owner", status: "active", color: "sky", telegram: null, createdAt: new Date(NOW).toISOString(), createdBy: "claim", revokedAt: null });
   for (const actor of [{ kind: "operator" as const }, { kind: "member" as const, memberId: "m_missing" }]) {

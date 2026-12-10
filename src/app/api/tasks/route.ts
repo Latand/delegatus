@@ -101,10 +101,12 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });
-    if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && owner && body.status === "assigned") {
+    if (outcome.ok && !outcome.replay && !outcome.matched && outcome.task.status === "inbox" && owner && body.status === "assigned") {
       /* A create answers Inbox; the owner's create in Assigned is the same
-         move into that column, made in the same write. */
-      const assigned = patchTask(outcome.tasks, outcome.task.id, { status: "assigned" }, outcome.task.createdAt,
+         move into that column, made in the same write. A hold that parks
+         nothing travels with it: a status move alone would drop it. */
+      const assigned = patchTask(outcome.tasks, outcome.task.id,
+        { status: "assigned", ...(outcome.task.hold ? { hold: body.hold } : {}) }, outcome.task.createdAt,
         { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, operatorRequestStamp: () => ({ via: "board" }) });
       if (assigned.ok) outcome = { ...outcome, tasks: assigned.tasks, task: assigned.task };
     }

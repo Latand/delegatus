@@ -93,7 +93,8 @@ seat or Legatus declares it with the operator's words and the time of the
 ask, the same authority the operator gave seats for the WORK queue's
 `operator-request` class. A marked task's clock counts from its last
 **movement**: a linked lane created, a stage attempt started or finished, a
-merge, a delivery to an assigned agent, or an answered form. Notes, dates,
+merge, a message delivered or a launch started for an assigned agent, or an
+answered form. Notes, dates,
 holds and other edits never move the clock. After 48 hours without movement and
 without a live **choice** (a dated hold, a live WORK entry, or a waiting form on
 the task), the request is *aged*. An aged request gets its own section in the
@@ -377,8 +378,9 @@ One pure function, `operatorRequestAgeing(task, lanes, forms, now)` in a new
 | a linked lane created | `lane.createdAt`, lanes from `task.pipelineIds` or `lane.taskIds` | work was started |
 | a stage attempt started or finished | `runs[].attempts[].startedAt`, `.completedAt` | the same stamps as the board report's `movedAt` (`boardReportRun.ts:182-184`) and `laneMovedAt` (`src/lib/pipelines/laneMovement.ts:13-25`) |
 | a merge | `lane.merge.mergedAt` | delivered |
-| a delivery to an assigned agent | `task.assignments[].at` | a launch or message carried the work |
-| an answered form on the task | `prototypeReviews[].decision.at` with `decidedBy` operator or Legatus, or `byOwner` on a team owner's answer recorded as a member (`src/lib/prototypeReview/types.ts`) | someone with the operator's authority moved it |
+| a message delivered to an assigned agent | `task.assignments[].at` on a `delivered` row | the message carried the work |
+| a launch started for an assigned agent | `task.assignments[].startedAt`, written by the controller's task reconcile once the launch's first message is confirmed, on marked tasks only (`src/lib/tasks/reconcile.ts`) | a reservation, a failed launch and text left in a composer carried nothing |
+| an answered form on the task | `ownerAnswerAt(decision)` (`src/lib/prototypeReview/model.ts`): the answer of the operator, Legatus or the team's owner, proved by `byOwner` or, for an older record, by the member's role; an amendment by anyone else keeps the earlier time in `ownerAnsweredAt` | someone with the operator's authority moved it |
 
 | Does not count | Why |
 |---|---|
@@ -392,8 +394,9 @@ One pure function, `operatorRequestAgeing(task, lanes, forms, now)` in a new
 
 The function reads only rows the tick already holds: the project's task
 inputs, the lanes it loads for the same check (`hotLanes` in
-`seatTickSources.ts`) and the form rows on the task itself. It adds no store
-read per check.
+`seatTickSources.ts`) and the form rows on the task itself. One case reads
+more: a member's form answer written without `byOwner`, newer than the rest of
+the clock, looks up that member's role.
 
 ### 3.2 The seat's three choices, and how each is recorded
 
@@ -419,7 +422,8 @@ characters; the form's notice carries those ids) and the tick's form source was
 read in this check (`seatTickFormPage`,
 `src/lib/monitor/seatTickForms.ts:5-29`). A read served from a board body kept
 from an earlier build counts as not read. A form published after the read waits
-for the next check. The same read
+for the next check. A read that joins a board build
+started for other inputs counts as not read. The same read
 decides a round on the task: it counts while that source lists a waiting row
 for the task, so a withdrawn round stops counting. When that source
 was skipped, as in both wakes read on 2026-12-09, only the round on the task
@@ -473,7 +477,9 @@ Operator requests: 3 without movement over 48 h (no choice recorded), 2 queued, 
 
 - At most 8 rows, and 1,200 characters for the whole section with its header;
   the header counts every state. A request no wake has named comes first,
-  oldest movement first, then the one named longest ago.
+  oldest movement first, then the one named longest ago. The stamps that record
+  each naming are kept apart from the ledger's general history, so other items
+  cannot push them out.
 - A wake reason `operator-request` ("3 operator requests without movement
   over 48 h") is added to `SeatTickWakeReasonKind` and its list
   (`src/lib/monitor/types.ts:184-262`) and to the versioned reasons
@@ -697,8 +703,9 @@ Acceptance criteria:
 
 - **A1.1** Over HTTP, an owner create in `assigned` carries `operatorRequest`
   with `via: "board"`, `markedBy: server` and `askedAt` equal to `createdAt`.
-  An owner create in `inbox`, a team member's create, and an agent's or a
-  service's create through the same route carry none.
+  A dated hold on that create stays with the task. An owner create in `inbox`,
+  a team member's create, and an agent's or a service's create through the same
+  route carry none.
 - **A1.2** The owner's move of an unmarked task from `inbox` to `assigned`
   stamps it with the move's time; a member's move does not; a move of a marked
   task leaves its marker as it was.
@@ -717,8 +724,8 @@ Acceptance criteria:
   record. The seat's clear without `operatorRequestClearReason` is refused;
   Legatus's and the gateway's succeed without one.
 - **A1.8** Close (D2): an `update_task` that moves a marked task to `done`
-  without a `note` in the same call is refused with `TASK_INVALID_FIELD` on
-  `note`; with a note it succeeds and the marker stays on the done task. A
+  without a `note` in the same call, also when that call clears the mark, is
+  refused with `TASK_INVALID_FIELD` on `note`; with a note it succeeds and the marker stays on the done task. A
   later move out of `done` keeps the marker.
 - **A1.9** `list_tasks operatorRequest:true` returns exactly the marked,
   uncleared tasks; its compact rows show `askedAt` and `via` and no quote;
@@ -753,6 +760,7 @@ Files that change:
 | new `src/lib/monitor/operatorRequests.ts` | `operatorRequestAgeing(task, lanes, forms, now)` (§3.1–§3.4); the constants 48 hours (§3.3) and 7 days (§3.2 and D3) beside it; the section's page builder (§4.1) |
 | `src/lib/monitor/types.ts` | reason kind `operator-request` in `SeatTickWakeReasonKind` and its list (`:184-262`); `SeatTickTaskInput` (`:670-696`) gains `operatorRequest { askedAt, via }` and `ageing { state, movedAt, choice }`; the page type |
 | `src/lib/monitor/seatTickSources.ts` | both task-input builders (`:3038-3043`, `:3627-3636`) fill the marker and the ageing state from the task row (its `assignments`, `prototypeReviews` and `pipelineIds`) and the lanes the check already loads (`sources.pipelines()`, `:886`) |
+| `src/lib/tasks/reconcile.ts`, `src/lib/accounts/migration/controller.ts` | the persisted task reconcile records `startedAt` on a marked task's launch rows from the launch receipt |
 | `src/lib/monitor/seatTick.ts` | the candidate reason and its page under `taskPageDue` (`:1345`); `operator-request` in `versionedReasons` (`:1589`) |
 | `src/lib/monitor/seatTickReminders.ts` | rows the new section names are left out of the Tasks page, beside its existing exclusions (`:231-233`) |
 | `src/lib/monitor/report.ts` | the section before the Tasks page in `seatTickWakeMessage` (`:338`) |

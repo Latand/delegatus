@@ -21,7 +21,7 @@ import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
+import { ownerAnswerAt, prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import { decisionLock, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -410,11 +410,12 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
     if (prior?.issueReportApproval) round.priorDelegatedReport = { at: prior.at, revision: prior.revision ?? 1 };
+    const ownerAnsweredAt = prior && ownerAnswerAt(prior, ownerMember);
     round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
       ...(reportOperatorProof ? { reportOperatorProof } : {}),
       ...(issueReportApproval ? { issueReportApproval } : {}),
-      decidedBy: actor, ...(actor.kind === "member" && ownerMember(actor.memberId) ? { byOwner: true as const } : {}), ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
+      decidedBy: actor, ...(actor.kind === "member" && ownerMember(actor.memberId) ? { byOwner: true as const } : {}), ...(ownerAnsweredAt ? { ownerAnsweredAt } : {}), ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
   }, !inProcess(request) || request.kind === "operator-in-process");
