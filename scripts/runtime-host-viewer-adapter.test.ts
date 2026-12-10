@@ -2353,7 +2353,7 @@ test.each(provisioningCases)("candidate provisioning reports $name", async ({ na
   `);
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1")
-      return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+      return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
     return new Response('<script src="/_next/static/app.js"></script>');
   } });
   const candidate = { ...release, endpoint: server.url.origin, artifactEvidence: true, mcpRuntime: {
@@ -2469,7 +2469,7 @@ test("rollback starts and health-checks the standby before publishing it", async
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -2558,7 +2558,7 @@ test.each([
         return new Response(scenario === "unrelated-500" ? "Internal Server Error" : bootFailure, { status });
       }
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
-        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
       }
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>');
@@ -2715,7 +2715,7 @@ test("rollback checkpoints hot state before publishing a legacy target", async (
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -2777,7 +2777,7 @@ test("rollback publishes destination authority before changing the stable target
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
-        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
       }
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { "content-type": "text/html" } });
@@ -2832,7 +2832,7 @@ test("rollback resumes after a crash between destination authority and target pu
     fetch(request) {
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
-        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
       }
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { "content-type": "text/html" } });
@@ -2895,7 +2895,7 @@ test("SQLite rollback recovers an interrupted promotion before health and keeps 
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { status: previousWriterReady() ? 200 : 503 },
         );
       }
@@ -3021,7 +3021,7 @@ test("rollback retains the SQLite target when mirror checkpointing fails", async
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
           { headers: { connection: "close" } },
         );
       }
@@ -3251,7 +3251,7 @@ for (const legacyGuard of [false, true]) {
   let nativeIdentity: ReturnType<typeof captureProcessIdentity> | null = null;
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "managed-docker-rollback-"));
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true });
     if (new URL(request.url).pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
     return new Response('<script src="/_next/static/app.js"></script>');
   } });
@@ -3414,6 +3414,7 @@ exec '${process.execPath}' '${adapter}' "$1"
 async function rollbackAgainst(options: {
   healthyAfterRounds: number;
   releaseReady?: boolean;
+  servingActivationReady?: boolean;
   dockerScript?: string;
   environment?: Record<string, string>;
 }) {
@@ -3437,7 +3438,8 @@ async function rollbackAgainst(options: {
       const headers = { connection: "close" };
       if (rounds <= options.healthyAfterRounds) return new Response("Internal Server Error", { status: 500, headers });
       if (capability) return Response.json({ capability: "viewer-deployments", version: 1,
-        registryBackendMode: "sqlite", releaseReady: options.releaseReady ?? true }, { headers });
+        registryBackendMode: "sqlite", releaseReady: options.releaseReady ?? true,
+        servingActivationReady: options.servingActivationReady ?? true }, { headers });
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true", { headers });
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { ...headers, "content-type": "text/html" } });
     },
@@ -3510,11 +3512,14 @@ test("rollback of an unhealthy standby preserves traffic, MCP and writer authori
 test("rollback refuses a standby whose serving activation is incomplete", async () => {
   const result = await rollbackAgainst({
     healthyAfterRounds: 0,
-    releaseReady: false,
+    // A passive port can report releaseReady=true; only serving activation
+    // proves the stateful startup ran before rollback publication.
+    releaseReady: true,
+    servingActivationReady: false,
     environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
   });
   expect(result.code).toBe(1);
-  expect(result.stderr).toContain("release startup is incomplete");
+  expect(result.stderr).toContain("serving activation is incomplete");
   expect(result.changedDuringProbe).toBe(false);
   expect(result.target).toEqual(result.candidate);
   expect(result.authority).toEqual(result.startingAuthority);

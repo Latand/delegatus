@@ -122,6 +122,16 @@ export function viewerDeploymentReleaseReady(status: number, body: string): bool
   }
 }
 
+/** Rollback publication needs proof that activation ran with traffic ownership.
+ * `releaseReady` intentionally also admits passive candidate prechecks. */
+export function viewerDeploymentServingActivationReady(status: number, body: string): boolean {
+  if (!hasViewerDeploymentCapability(status, body)) return false;
+  try {
+    const capability = JSON.parse(body) as { servingActivationReady?: unknown };
+    return capability.servingActivationReady === true;
+  } catch { return false; }
+}
+
 export interface ViewerStructuredHostStartupProgress {
   state: "pending" | "failed" | "ready";
   phase: string;
@@ -243,6 +253,7 @@ export interface ViewerHealthGateOutcome {
   expectedRegistryBackendMode: string;
   observedRegistryBackendMode: string | null;
   releaseReady: boolean;
+  servingActivationReady?: boolean;
   expectedAssetsMatch: boolean;
 }
 
@@ -279,6 +290,9 @@ function failedGate(outcome: ViewerHealthGateOutcome): string | null {
   }
   if (!outcome.releaseReady) {
     return "Viewer release startup is incomplete: the capability route answered 200 with releaseReady false";
+  }
+  if (outcome.servingActivationReady === false) {
+    return "Viewer serving activation is incomplete";
   }
   if (!outcome.expectedAssetsMatch) return "stable listener does not serve the candidate asset set";
   if (outcome.assets.length === 0) {

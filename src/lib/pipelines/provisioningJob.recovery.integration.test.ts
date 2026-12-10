@@ -209,7 +209,7 @@ exec "$FIXTURE_GIT" "$@"
       const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
         const pathname = new URL(request.url).pathname;
         if (pathname === "/api/runtime/deployments/capabilities/v1") {
-          return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", releaseReady: true });
+          return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", releaseReady: true, servingActivationReady: true });
         }
         if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
         return new Response('<script src="/_next/static/app.js"></script>');
@@ -245,15 +245,15 @@ esac
         const restored = await deployment.run("rollback").result;
         expect(restored[0], restored[2]).toBe(0);
         expect(deployment.readTarget()).toEqual(previous);
-        // The live-writer interval above had exactly one Git dispatch. Once
-        // the native lock is released, pre-v1 safely probes the existing
-        // checkout with its own worktree-add adoption dispatch.
-        expect(entries()).toHaveLength(2);
+        // Rollback publication only restores authority. The legacy controller
+        // remains responsible for its own adoption dispatch after startup.
+        expect(entries()).toHaveLength(1);
         const old = startFixtureController({ lane: lane.id, launches, end, wallFile }, legacyTree!, {
           ...env, [HOT_STATE_RELEASE_REVISION_ENV]: previous.revision,
         });
         controllers.push(old);
         expect(await old.child.exited, await old.output).toBe(0);
+        await waitForFixture(() => entries().length === 2, "legacy controller adoption dispatch");
         expect(entries()).toHaveLength(2);
         expect((await read())?.runs[0]?.attempts).toHaveLength(1);
         expect(fixtureLaunchCount(launches, lane.worktreeDir)).toBe(1);
@@ -419,7 +419,7 @@ esac
         fs.readFileSync = (file, ...args) => file === "/proc/${owner.pid}/cgroup"
           ? "0::/docker-${container.id}.scope\\n" : read(file, ...args);
       `);
-      promote = deployment.run("promote", { preload, env: { FIXTURE_STOP_REQUESTED: stopRequested, FIXTURE_STOPPED: stopped } });
+      promote = deployment.run("promote", { preload, env: { NODE_ENV: "test", FIXTURE_STOP_REQUESTED: stopRequested, FIXTURE_STOPPED: stopped } });
       await waitForFixture(() => fs.existsSync(stopRequested) || promote!.child.exitCode !== null
         || deployment.readTarget().revision === candidate.revision, "managed retirement before promotion");
       expect(fs.existsSync(stopRequested)).toBe(true);

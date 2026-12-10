@@ -27,6 +27,7 @@ import {
   probeExcerpt,
   viewerDeploymentRegistryBackendMode,
   viewerDeploymentReleaseReady,
+  viewerDeploymentServingActivationReady,
   viewerDeploymentStructuredHostStartup,
   viewerRefusesUnauthorized,
   viewerHealthFailureDetail,
@@ -178,6 +179,12 @@ test("deployment capability requires the candidate-owned versioned endpoint", as
   expect(viewerDeploymentReleaseReady(200, JSON.stringify({
     capability: "viewer-deployments",
     version: 1,
+  }))).toBe(true);
+  expect(viewerDeploymentServingActivationReady(200, JSON.stringify({
+    capability: "viewer-deployments", version: 1, releaseReady: true,
+  }))).toBe(false);
+  expect(viewerDeploymentServingActivationReady(200, JSON.stringify({
+    capability: "viewer-deployments", version: 1, servingActivationReady: true,
   }))).toBe(true);
   expect(viewerDeploymentReleaseReady(200, JSON.stringify({
     capability: "viewer-deployments",

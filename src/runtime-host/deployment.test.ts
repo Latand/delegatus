@@ -603,7 +603,8 @@ test("a fenced rollback stays recoverable until its native writer exits", async 
     }
     expect(attempts).toBe(3);
     expect(recovered).toMatchObject({ phase: "rolled-back", terminal: true });
-    expect(adapter.current.revision).toBe(recovered?.previous?.revision);
+    expect(recovered?.previous).toBeDefined();
+    expect(adapter.current.revision).toBe(recovered!.previous!.revision);
   } finally { store.close(); }
 });
 

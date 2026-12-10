@@ -137,6 +137,7 @@ import {
   promotedViewerReadinessPhase,
   viewerDeploymentRegistryBackendMode,
   viewerDeploymentReleaseReady,
+  viewerDeploymentServingActivationReady,
   viewerDeploymentStructuredHostStartup,
   viewerHealthFailureDetail,
   viewerHealthRequestPlan,
@@ -793,6 +794,7 @@ async function probeRoutes(
   endpoint: string,
   expectedAssetsEndpoint?: string,
   reportPhase?: (phase: string) => void,
+  requireServingActivation = false,
 ): Promise<ViewerHealthEvidence> {
   const token = serviceToken(candidate);
   const probeHeaders = probeHeadersFrom(stateDir);
@@ -809,6 +811,8 @@ async function probeRoutes(
   const registryBackendMatches = observedRegistryBackendMode === expectedRegistryBackendMode;
   const releaseReady = expectedAssetsEndpoint === undefined
     || viewerDeploymentReleaseReady(capability.status, capability.text);
+  const servingActivationReady = !requireServingActivation
+    || viewerDeploymentServingActivationReady(capability.status, capability.text);
   const html = authenticated?.status === 200 ? authenticated.text : root.text;
   const paths = referencedAssets(html);
   const assets = await Promise.all(paths.map(async (asset) => ({ path: asset, status: (await fetchStatus(`${endpoint}${asset}`)).status })));
@@ -844,6 +848,7 @@ async function probeRoutes(
     && deploymentCapable
     && registryBackendMatches
     && releaseReady
+    && servingActivationReady
     && expectedAssetsMatch;
   const startup = expectedAssetsEndpoint === undefined ? null : viewerDeploymentStructuredHostStartup(capability.status, capability.text);
   if (startup) {
@@ -865,6 +870,7 @@ async function probeRoutes(
         expectedRegistryBackendMode,
         observedRegistryBackendMode,
         releaseReady,
+        servingActivationReady,
         expectedAssetsMatch,
       }) ?? "Viewer health gate failed",
     }),
@@ -920,6 +926,7 @@ async function verifyViewer(
   reportPhase?: (phase: string) => void,
   restartBudgetMs?: number,
   assertRestored?: () => void,
+  requireServingActivation = false,
 ): Promise<ViewerHealthEvidence> {
   const evidence = await waitForViewerReadiness({
     endpoint,
@@ -930,7 +937,7 @@ async function verifyViewer(
       return state;
     },
     probe: async () => {
-      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase);
+      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase, requireServingActivation);
       assertRestored?.();
       return health;
     },
@@ -1367,7 +1374,7 @@ interface ViewerReleaseSwitchIntent {
 function checkpointFromIntent(value: unknown): HotStateAuthority["checkpoint"] | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Viewer release switch intent is invalid");
-  const checkpoint = value as { acknowledgedAt?: unknown; revisions?: Record<string, unknown> };
+  const checkpoint = value as { acknowledgedAt?: unknown; provisioningStopped?: unknown; revisions?: Record<string, unknown> };
   const revisions = checkpoint.revisions;
   const numbers = revisions
     ? [revisions.flows, revisions.pipelines, revisions.pipelinesArchive, revisions.workflows]
@@ -2311,7 +2318,7 @@ async function main(): Promise<unknown> {
       reportAdapterPhase(action, "verifying the rollback Viewer release");
       const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
       const evidence = await verifyViewer(previous, previous.endpoint, previous.endpoint, undefined,
-        Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertBoundary);
+        Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertBoundary, true);
       assertBoundary();
       if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
     };
