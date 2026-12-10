@@ -11,11 +11,56 @@ import { CopilotAcpHost } from "./copilotAcpHost";
 import { FileRuntimeEventStore } from "./eventStore";
 import { AgentMemoryCell, GIB, planAgentMemory } from "./agentMemory";
 import { killOwnedRun, type LiveRun } from "@/lib/agent/headless";
-import { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, type StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
+import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { SERVING_CONTAINER_PRIORITY } from "../../runtime-host/containerPriority";
 import { stopTerminalStructuredOrphan } from "./registry";
+import { withStructuredSetupCustody } from "./structuredSetupCustody";
 
 const kernelTest = process.env.LLV_SIGNAL_SANDBOX_KERNEL_TEST === "1" ? test : test.skip;
+
+kernelTest("a failed managed resume releases the waiter and launcher outside its verified namespace", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-resume-waiter-"));
+  const store = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  let child: ChildProcess | undefined;
+  try {
+    const artifactPath = path.join(root, ["10000000", "0000", "4000", "8000", "000000000003"].join("-") + ".jsonl");
+    const conversation = store.ensureConversation("claude", artifactPath, "default");
+    const key = { engine: "claude" as const, sessionId: conversation.generations.at(-1)!.id };
+    const { launchId, admissionOwner } = beginLegacySpawnFixture(store, {
+      engine: "claude", cwd: root, transport: "structured", accountId: "default",
+      conversationId: conversation.id, purpose: "resume-successor", expectedArtifactPath: artifactPath,
+    }).receipt;
+    const owner = admissionOwner!;
+    const claimed = store.claimStructuredHost(key, owner, { allowUnhosted: true,
+      setupEntry: { artifactPath, cwd: root, accountId: "default" },
+      setupHost: { kind: "claude-broker", endpoint: "stdio:pending", process: null, eventCursor: 0, protocolVersion: null,
+        writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] } })!;
+    store.beginStructuredHostSetup(launchId, owner, Date.parse("2026-11-18T12:00:00Z"));
+    const evidence: StructuredSetupCleanupEvidence = {};
+    const env = fixtureEnv(root);
+    const managed = await withStructuredSetupCustody({
+      beforeExec: () => store.recordStructuredHostSetup(launchId, owner),
+      record: identity => store.recordStructuredHostSetup(launchId, owner, identity),
+      recordWaiterOffLoop: async identity => store.recordStructuredHostSetupWaiter(launchId, owner, identity),
+      contain: (roots, members) => { evidence.cleanupCovered = roots; evidence.cleanupSurvivors = members; },
+    }, () => spawnManagedEngine("/bin/sleep", ["30"], { env, detached: true }, null));
+    child = managed;
+    const domain = signalDomain(child)!;
+    const launcher = captureProcessIdentity(child.pid!);
+    const waiter = (managed as typeof managed & { waiterIdentity: ReturnType<typeof captureProcessIdentity> }).waiterIdentity;
+    expect(launcher.pid).not.toBe(domain.monitor.pid);
+    expect(evidence.cleanupCovered).toContainEqual(waiter);
+    expect(evidence.cleanupSurvivors).toContainEqual(launcher);
+    await close(child);
+    for (const identity of [...evidence.cleanupSurvivors!, waiter]) expect(processIdentityStatus(identity)).toBe("dead");
+    expect(store.failStructuredSpawn(launchId, "engine discovery failed", {
+      releaseSetupOwner: owner, failedResumeWriter: { key, epoch: claimed.claimEpoch }, setupCleanupEvidence: evidence,
+    }).claimed).toBeTrue();
+    expect(store.spawnReceipt(launchId)).toMatchObject({ admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(store.claimStructuredHost(key, owner, { allowUnhosted: true })?.claimEpoch).toBe(claimed.claimEpoch + 1);
+  } finally { if (child) await close(child); store.close(); fs.rmSync(root, { recursive: true, force: true }); }
+}, 20_000);
 
 kernelTest("the namespace supervisors retain inherited OOM priority while the native engine is scored", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-kernel-score-"));

@@ -107,6 +107,11 @@ function commonGitDirectory(directory: string): string {
   }
 }
 
+export function repositoryGitDirectories(root: string): { gitDir: string; commonDir: string } | null {
+  const gitDir = gitDirectory(root);
+  return gitDir ? { gitDir, commonDir: commonGitDirectory(gitDir) } : null;
+}
+
 function originRemote(config: string): string | null {
   let origin = false;
   for (const line of config.split(/\r?\n/)) {
@@ -203,11 +208,11 @@ function realRoot(root: string): string {
 }
 
 export function projectIdentityFromRepositoryRoot(root: string): RepositoryProjectIdentity | null {
-  const directory = gitDirectory(root);
-  if (!directory) return null;
+  const directories = repositoryGitDirectories(root);
+  if (!directories) return null;
   let config: string;
   try {
-    config = fs.readFileSync(path.join(commonGitDirectory(directory), "config"), "utf8");
+    config = fs.readFileSync(path.join(directories.commonDir, "config"), "utf8");
   } catch {
     return null;
   }

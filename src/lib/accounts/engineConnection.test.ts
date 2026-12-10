@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import * as claudeAccounts from "./claude";
 
-import { CLI_PROBE_TTL_MS, cliDisplayPath, cliInstalls, cliReport, cliResolvable, engineCliPresence, engineConnectedFrom, engineNotConnectedMessage, probeCli, probeCliVersion, versionFromOutput, type CliReports } from "./engineConnection";
+import { CLI_PROBE_TTL_MS, cliDisplayPath, cliInstalls, cliReport, cliResolvable, engineCliPresence, engineConnectedFrom, engineNotConnectedMessage, engineReadinessAsync, probeCli, probeCliVersion, versionFromOutput, type CliReports } from "./engineConnection";
 
 test("an engine is connected when an account holds credentials inside the project's allowed set", () => {
   expect(engineConnectedFrom([], null)).toBe(false);
@@ -14,6 +15,34 @@ test("an engine is connected when an account holds credentials inside the projec
   expect(engineConnectedFrom([{ id: "a", authPresent: false, credentialState: "unknown" }], null)).toBe(true);
   expect(engineConnectedFrom([{ id: "a", authPresent: true }], ["b"])).toBe(false);
   expect(engineConnectedFrom([{ id: "a", authPresent: true }, { id: "b", authPresent: true }], ["b"])).toBe(true);
+});
+
+test("Claude readiness awaits slow credential discovery without blocking the Viewer loop", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-async-readiness-"));
+  const previous = { PATH: process.env.PATH, LLV_STATE_DIR: process.env.LLV_STATE_DIR };
+  const bin = path.join(dir, "claude");
+  fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  process.env.PATH = dir;
+  process.env.LLV_STATE_DIR = path.join(dir, "state");
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const list = spyOn(claudeAccounts, "listClaudeAccounts").mockImplementation(() => { throw new Error("synchronous account lookup used"); });
+  const listAsync = spyOn(claudeAccounts, "listClaudeAccountsAsync").mockImplementation(async () => {
+    await held;
+    return [{ id: "fixture", label: "Fixture", kind: "managed", home: dir, projectsDir: dir, authPresent: true, createdAt: 1 }];
+  });
+  try {
+    let timerRan = false;
+    const readiness = engineReadinessAsync("claude", null);
+    setTimeout(() => { timerRan = true; release(); }, 0);
+    expect(await readiness).toBe("connected");
+    expect(timerRan).toBe(true);
+  } finally {
+    list.mockRestore(); listAsync.mockRestore();
+    if (previous.PATH === undefined) delete process.env.PATH; else process.env.PATH = previous.PATH;
+    if (previous.LLV_STATE_DIR === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous.LLV_STATE_DIR;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the refusal names the stage, the engine and the three ways out", () => {

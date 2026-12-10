@@ -20,8 +20,7 @@ export interface CommitInfo extends CommitCounts { machine: string }
 
 export class ProfileRepository {
   readonly directory: string;
-  private readonly deadline = Date.now() + 60_000;
-  constructor(id: string) {
+  constructor(id: string, private readonly deadline = Date.now() + 60_000) {
     if (!/^[a-f0-9-]{36}$/u.test(id)) throw new ProfileError("invalid_binding", 500);
     this.directory = statePath("profiles", id + ".git");
   }

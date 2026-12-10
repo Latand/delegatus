@@ -44,6 +44,9 @@ test("every operation checks the caller before reading or creating a private pro
           await GET(request(headers)), await history(request(headers, "GET", undefined, "/history")),
           await download(request(headers, "POST", undefined, "/export")), await POST(request(headers, "POST", create)),
           await POST(request(headers, "POST", { action: "record" })),
+          await POST(request(headers, "POST", { action: "bind", url: "https://tiles.invalid/tray" })),
+          await POST(request(headers, "POST", { action: "sync" })),
+          await POST(request(headers, "POST", { action: "unbind" })),
           await POST(request(headers, "POST", { action: "acknowledge", id: "r_" + "1".repeat(16), review: "a".repeat(64) })),
           await POST(request(headers, "POST", { action: "exclude", id: "r_" + "1".repeat(16), excluded: true })),
         ]) {

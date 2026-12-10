@@ -35,6 +35,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { deputyDeliveryRefusal } from "@/lib/orchestrator/deputies";
 import { admitOrchestratorRelay } from "@/lib/orchestrator/relay";
+import { markGuestOwnerHandoffAttempt } from "@/lib/externalRelay/ownerAuthority";
 import { runtimeReceiptForSend } from "@/lib/runtime/sendSettlement";
 import { attachmentsAreOrphaned, structuredAttachmentOutcome, type AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import type { InboxFileAdmissionResult } from "@/lib/inboxFiles";
@@ -271,6 +272,11 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       return receipt.state === "delivered"
         ? NextResponse.json({ ...response, ok: true as const, outcome: "delivered" as const })
         : NextResponse.json({ ...response, ok: false, outcome: receipt.state, error: receipt.reason ?? "delivery failed", resend: receipt.resend }, { status: 409 });
+    }
+    if (relay.origin.role === "owner-relay" && relay.origin.conversationId
+      && !await markGuestOwnerHandoffAttempt(relay.origin.conversationId).catch(() => false)) {
+      return NextResponse.json({ error: "The relay handoff attempt could not be recorded.",
+        code: "relay_evidence_unavailable", admission: "refused" }, { status: 409 });
     }
   }
 

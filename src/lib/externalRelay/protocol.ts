@@ -227,6 +227,7 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.
@@ -363,7 +364,7 @@ export const requestSchema = z.preprocess((raw, context) => {
   const { input } = request;
   const { requester } = input;
   const choice = request.button_choice;
-  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES)
+  if (choice && (request.delivery === "guest" || !request.features?.includes(RELAY_DM_TASK_CHOICES) || !request.features.includes("requester_context")
     || request.chat?.type !== "private" || request.chat.key !== choice.chat_key
     || requester?.key !== choice.sender_key || requester.is_anonymous_admin || !requesterTrigger(input)))
     context.addIssue({ code: "custom", path: ["button_choice"], message: "invalid private-chat button choice" });
@@ -499,12 +500,17 @@ export const offersHandoff = (request: ExternalRelayRequest) =>
 export type RelayMention = { author_key: string; offset: number; length: number };
 export type RelayUrlButton = { text: string; url: string };
 export type RelayAttachment = { attachment_id: string; kind: RelayMediaKind; caption?: string };
+export type RelayServiceStatus = {
+  code: "handoff_no_receipt" | "handoff_uncertain" | "no_answer" | "missing_outcome";
+  language: "en" | "uk" | null;
+};
 export type ExternalRelayAnswer = {
   format?: "plain" | "rich_markdown";
   buttons?: RelayUrlButton[][];
   choice_buttons?: z.infer<typeof relayChoiceButtonsSchema>;
   mentions?: RelayMention[];
   attachments?: RelayAttachment[];
+  service?: RelayServiceStatus;
   action: "reply" | "ignore";
   text: string;
   reply_to: string | null;
@@ -601,6 +607,21 @@ export const compactCompletionSchema = z.union([
 export const ownerHistoryGroupsSchema = z.object({ groups: z.array(z.object({
   chat_id: z.number().int(), title: z.string(),
 }).strict()) }).strict();
+const ownerHistoryFilterId = z.number().int().min(1).max(2147483647);
+export const ownerHistoryFiltersSchema = z.object({
+  since: time.max(32).regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/)
+    .refine(value => {
+      const utcYear = new Date(value).getUTCFullYear();
+      return !value.startsWith("0000-") && utcYear >= 1 && utcYear <= 9999;
+    }).optional().describe("Inclusive RFC 3339 send time with seconds, a UTC offset or Z, and up to six fractional digits. Excludes sinceMessageId."),
+  sinceMessageId: ownerHistoryFilterId.optional().describe("Exclusive lower bound by message ID. Excludes since."),
+  order: z.enum(["oldest-first", "newest-first"]).optional().describe("Traversal by message ID. Defaults to oldest-first."),
+  topicId: ownerHistoryFilterId.optional().describe("Exact forum topic ID."),
+}).refine(({ since, sinceMessageId }) => since === undefined || sinceMessageId === undefined);
+export const ownerHistoryFilterKeys = Object.keys(ownerHistoryFiltersSchema.shape) as Array<keyof z.infer<typeof ownerHistoryFiltersSchema>>;
+export const ownerHistoryDecimalCursor = z.string().regex(/^[1-9][0-9]{0,9}$/);
+// The relay emits a 59-character base64url body within the 62-character wire cap.
+export const ownerHistoryScopedCursor = z.string().regex(/^h1\.[A-Za-z0-9_-]{1,59}$/);
 export const ownerHistoryPageSchema = z.object({
   chat_id: z.number().int(), title: z.string(), timezone: z.string(), start: time, end: time,
   oldest_stored_at: z.iso.datetime().nullable(),
@@ -616,7 +637,7 @@ export const ownerHistoryPageSchema = z.object({
     }).strict().nullable(),
     truncated: z.boolean(),
   }).strict()).max(100),
-  next_cursor: z.string().regex(/^[1-9][0-9]{0,9}$/).nullable(),
+  next_cursor: z.union([ownerHistoryDecimalCursor, ownerHistoryScopedCursor]).nullable(),
 }).strict();
 export type OwnerHistoryGroups = z.infer<typeof ownerHistoryGroupsSchema>;
 export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
@@ -624,7 +645,7 @@ export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
 /** H4 never accepts arbitrary provider text as a refusal or filename path. */
 export const ownerMediaPreparingSchema = z.object({ status: z.literal("preparing"), retry_after_s: z.number().int().min(1).max(30) }).strict();
 export const ownerMediaRefusalSchema = z.object({ error: z.object({
-  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited"]),
+  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited", "not_in_owner_chat"]),
   message: z.string().optional(), retry_after_s: z.number().int().positive().optional(),
   limit_bytes: z.number().int().nonnegative().safe().optional(), size_bytes: z.number().int().nonnegative().safe().optional(),
 }).strict() }).strict();

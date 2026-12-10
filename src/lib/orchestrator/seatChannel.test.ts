@@ -211,7 +211,7 @@ test("withdrawn owner messages stay with their retry owner", async () => fixture
 test("the disposition table includes every producer namespace and preserves unknown keys", () => {
   for (const key of ["prototype-decision:round", bridgeDirectiveId("telegram_reply", 0), "voice-fixture", spawnNoticeMessageId("child", "turn")])
     expect(seatDeliveryDisposition({ clientMessageId: key })).toBe("owner");
-  for (const key of ["seat-tick:project:1", boardReportMessageId("project", 1), "seat-autorotate-nudge-fixture", deputyNoteKey("ask"), "orchmandate_fixture"])
+  for (const key of ["seat-tick:project:1", boardReportMessageId("project", 1), "seat-autorotate-nudge-fixture", deputyNoteKey("ask"), "orchmandate_fixture", "seat-quota-fixture"])
     expect(seatDeliveryDisposition({ clientMessageId: key })).toBe("epoch");
   for (const key of ["recorded-check:fixture", "composer", "mcp_orchestrator_fixture", bridgeDirectiveId("turn_fixture", 1), null])
     expect(seatDeliveryDisposition({ clientMessageId: key })).toBe("channel");

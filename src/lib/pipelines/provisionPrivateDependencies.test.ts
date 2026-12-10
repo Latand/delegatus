@@ -138,13 +138,22 @@ test("a staged install marker reconciles after restart without dispatching a sec
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test("a completed staged scratch receipt publishes after restart without another install", async () => {
+test.each(["legacy", "leased"])("a completed %s staged scratch receipt publishes after restart without another install", async kind => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "private-scratch-recovery-"));
   try {
     const source = path.join(root, "source"), checkout = path.join(root, "checkout"), claim = "scratch-recovery-claim";
     const scratch = path.join(checkout, `.delegatus-dependencies-${claim}`), staged = path.join(scratch, "node_modules");
     await fs.mkdir(source);
+    await fs.mkdir(checkout);
+    if (kind === "leased") {
+      const modulePath = path.resolve("src/lib/pipelines/dependencyScratch.ts");
+      const exited = Bun.spawn([process.execPath, "-e", `import {createDependencyScratch} from ${JSON.stringify(modulePath)};
+        await createDependencyScratch(process.cwd(), ${JSON.stringify(claim)});`],
+        { cwd: checkout, stdout: "ignore", stderr: "pipe" });
+      expect(await exited.exited, await new Response(exited.stderr).text()).toBe(0);
+    }
     await fs.mkdir(staged, { recursive: true });
+    if (kind === "legacy") await fs.writeFile(path.join(scratch, "keep"), "unclaimed");
     const manifest = Buffer.from('{"name":"fixture-tools"}\n'), lock = Buffer.from('{"lockfileVersion":1}\n');
     await fs.writeFile(path.join(checkout, "package.json"), manifest);
     await fs.writeFile(path.join(checkout, "bun.lock"), lock);
@@ -171,6 +180,8 @@ test("a completed staged scratch receipt publishes after restart without another
     expect(effects).toEqual(["private-publish", "private-cleanup"]);
     expect(receipts).toEqual([{ claim, inputs, device: prior.device, inode: prior.inode, mode: "staged" }]);
     expect(await fs.readFile(path.join(checkout, "node_modules", "package.json"), "utf8")).toBe("installed\n");
+    if (kind === "legacy") expect(await fs.readFile(path.join(scratch, "keep"), "utf8")).toBe("unclaimed");
+    else expect(await fs.readdir(checkout)).not.toContain(path.basename(scratch));
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

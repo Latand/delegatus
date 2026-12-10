@@ -9,8 +9,13 @@
    the operator's alone. */
 import { NextResponse, type NextRequest } from "next/server";
 
-import { internalServiceClaim } from "@/lib/agent/callerClaims";
-import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
+import { INTERNAL_SERVICE_HEADER, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { operatorBrowserRequest, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { operatorLocale } from "@/lib/operator/settings";
+import { validUpdateId } from "@/lib/orchestrator/deployerGrant";
+import { requestSession } from "@/lib/team/sessions";
+import { existingTeamStore } from "@/lib/team/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 import { DIALOG_WRITER, type AutoWriter } from "./auto";
@@ -145,7 +150,33 @@ export async function postUpdate(request: NextRequest): Promise<NextResponse> {
   const key = typeof input.key === "string" ? input.key : "";
   if (!/^[A-Za-z0-9-]{1,64}$/.test(key)) return invalid("bad-key", "key must be 1–64 letters, digits or dashes");
   const service = selfUpdateService();
-  return answer(input.retry === true ? await service.retry(key) : await service.startUpdate(key));
+  return answer(input.retry === true ? await service.retry() : await service.startUpdate(key));
+}
+
+/** Starts or opens the deployer for the failed update displayed by the panel. */
+export async function postAgent(request: NextRequest): Promise<NextResponse> {
+  const rejection = rejectCrossOrigin(request);
+  if (rejection) return rejection;
+  const ownerBrowser = () => {
+    if (request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || request.headers.has(INTERNAL_SERVICE_HEADER)
+      || !operatorBrowserRequest(request)) return false;
+    try {
+      return !existingTeamStore()?.hasActiveOwner() || requestSession(request)?.member.role === "owner";
+    } catch { return false; }
+  };
+  const denied = () => NextResponse.json({ error: "A signed-in owner browser session is required" }, { status: 403, headers: noStore });
+  if (!ownerBrowser()) return denied();
+  const { updateId } = await body(request);
+  if (!validUpdateId(updateId)) return NextResponse.json({ code: "stale-update", error: "A failed update id is required" }, { status: 409, headers: noStore });
+  const { viewerTitleLocale } = await import("@/lib/agent/spawnCommand");
+  if (!ownerBrowser()) return denied();
+  const language = viewerTitleLocale(operatorLocale(), request.headers.get("accept-language"));
+  const result = await selfUpdateService().startUpdateAgent(updateId, language, ownerBrowser);
+  if (!ownerBrowser()) return denied();
+  if (result.ok && "conversationId" in result) {
+    return NextResponse.json({ state: result.state, conversationId: result.conversationId }, { status: result.state === "live" ? 200 : 202, headers: noStore });
+  }
+  return answer(result);
 }
 
 /** `{ role: "web" | "runtime-host", confirm }`. The runtime host drops the

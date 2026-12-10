@@ -46,8 +46,8 @@
 
    `--induce-slow-ms <n>` holds every write of release A for n ms,
    `--induce worker-kill|worker-stall` kills or stops one re-hosted worker,
-   `--induce runtime-stall` leaves every runtime-host call unanswered through
-   warm operation, and `--induce server-stall` holds the event loop of the
+   `--induce runtime-stall` leaves calls on reused runtime sockets unanswered
+   through warm operation, and `--induce server-stall` holds the event loop of the
    production server once while the browser views operate. They exist so the
    gate's own tests can prove such candidates are refused. */
 
@@ -76,6 +76,7 @@ import { CandidateBrowserStartupError, captureBrowserStartupStderr, startCandida
 import { CANDIDATE_HISTORY_PROJECT, CANDIDATE_HISTORY_SCOPE, CANDIDATE_HISTORY_PASS } from "./candidateStateDataset";
 import type { CandidateBrowserMeasurements } from "./candidateBrowser";
 import { startCandidateLoadSampler } from "./candidateLoadSampler";
+import { RUNTIME_SNAPSHOT_DEADLINE_MS } from "@/lib/runtime/deadlines";
 
 const SCOPES = 8;
 const WARM_MS = 12_000;
@@ -1152,6 +1153,7 @@ async function candidateGateBody(): Promise<{
   const scale = Number(option("--scale") ?? "1");
   const inducedDelayMs = Number(option("--induce-slow-ms") ?? "0");
   const induced = options("--induce").filter((name): name is Induced => (INDUCED as readonly string[]).includes(name));
+  const runtimeStall = induced.includes("runtime-stall");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-candidate-performance-"));
   const log: string[] = [];
   const note = (line: string) => {
@@ -1181,18 +1183,10 @@ async function candidateGateBody(): Promise<{
     const dataset = buildRegistryPerformanceDataset(
       env.LLV_STATE_DIR!,
       scale >= 1 ? REGISTRY_PERFORMANCE_SHAPE : scaledRegistryPerformanceShape(scale),
-      { sessionsRoot: path.join(env.HOME!, ".codex", "sessions") },
+      { sessionsRoot: path.join(env.HOME!, ".codex", "sessions"), openDeliveriesToWorker: true },
     );
     previousReleaseSchema(dataset.filename);
     note(`dataset ${dataset.rows} rows, ${dataset.coldRows} cold, ${dataset.conversations.length} transcripts, seeded in ${Math.round(dataset.seedMs)}ms`);
-    /* The runtime host every release, and the browser half's server, reach
-       through the production client; it reads the same retained registry. */
-    runtimeHost = await startCandidateRuntimeHost({
-      runtimeBin: runtimeBin(), cwd: process.cwd(), env, directory: path.join(root, "rt"),
-      faults: induced.includes("runtime-stall"),
-    });
-    env.LLV_RUNTIME_HOST_SOCKET = runtimeHost.socket;
-    note(`runtime host ${runtimeHost.pid} answering`);
     const workers: WorkerSpec[] = dataset.workers.map((worker, index) => ({ ...worker, socket: path.join(root, "w", `${index}.sock`) }));
     const deliveryIds = [...dataset.pendingDeliveryIds, ...dataset.uncertainDeliveryIds];
     const { deadRecipientDeliveryIds, deliveryEvidenceVerdict } = await import("./candidateDeliveryEvidence");
@@ -1203,8 +1197,21 @@ async function candidateGateBody(): Promise<{
     /* Settlement may end these when it runs: their recipient is proven dead. */
     const deadRecipientIds = deadRecipientDeliveryIds(censusDb, deliveryIds);
     censusDb.close();
+    const livingRecipientIds = new Set(dataset.livingRecipientDeliveryIds);
+    if (livingRecipientIds.size !== 4 || deliveryIds.some(id => deadRecipientIds.has(id) === livingRecipientIds.has(id))) {
+      throw new Error("the delivery seed must have four open deliveries to a live worker and proven dead recipients for the rest");
+    }
     const deliveriesBefore = rowsOf(dataset.filename, "heldDeliveries", retainedDeliveryIds);
+    if ([...livingRecipientIds].some(id => deliveriesBefore.get(id)?.cold !== false)) {
+      throw new Error("the living recipients' open deliveries must start hot");
+    }
     const pendingLaunches = rowsOf(dataset.filename, "receipts", pendingLaunchIds);
+    /* Capture the seed before starting any process that could settle a row. */
+    runtimeHost = await startCandidateRuntimeHost({
+      runtimeBin: runtimeBin(), cwd: process.cwd(), env, directory: path.join(root, "rt"), faults: runtimeStall,
+    });
+    env.LLV_RUNTIME_HOST_SOCKET = runtimeHost.socket;
+    note(`runtime host ${runtimeHost.pid} answering`);
     /* Eight scopes, each pinning a different conversation with a transcript. */
     const pinned = Array.from({ length: SCOPES }, (_, scope) => dataset.conversationPaths[(scope * 7 + 3) % dataset.conversationPaths.length]!);
     const scopeQuery = (scope: number) => `/api/files?view=summary&path=${encodeURIComponent(pinned[scope]!)}`;
@@ -1346,7 +1353,7 @@ async function candidateGateBody(): Promise<{
     })();
 
     /* ---- warm operation ---- */
-    if (induced.includes("runtime-stall")) { runtimeHost.stall(true); note("induced: the runtime host stopped answering"); }
+    if (runtimeStall) { runtimeHost.stall(true); note("induced: reused runtime sockets stopped answering"); }
     fs.writeFileSync(file("writes-start"), "1");
     const external = child("writer", [
       "--registry", dataset.filename,
@@ -1362,10 +1369,14 @@ async function candidateGateBody(): Promise<{
         await Bun.sleep(Math.max(0, SCOPE_ROUND_MS - (performance.now() - startedAt)));
       }
     };
-    await phase(WARM_MS);
-    if (induced.includes("runtime-stall")) {
+    // Allow the first snapshot to warm a connection, then let the caller's own
+    // snapshot deadline expire on a later request using that pooled connection.
+    await phase(runtimeStall ? WARM_MS + RUNTIME_SNAPSHOT_DEADLINE_MS : WARM_MS);
+    if (runtimeStall) {
       runtimeHost.stall(false);
-      note(`induced: the runtime host answers again after holding ${runtimeHost.stalled()} call(s)`);
+      const held = runtimeHost.stalled();
+      if (held === 0) throw new Error("runtime stall did not hold a request on a reused connection");
+      note(`induced: held ${held} runtime call(s) on reused connections`);
     }
 
     /* ---- release handover: B boots beside the serving A ---- */
@@ -1469,8 +1480,8 @@ async function candidateGateBody(): Promise<{
       deliveriesBefore, deliveriesAfter: rowsOf(dataset.filename, "heldDeliveries", retainedDeliveryIds),
       launchesBefore: pendingLaunches, launchesAfter: rowsOf(dataset.filename, "receipts", pendingLaunchIds),
     });
-    const deliveryPreserved = deliveryEvidence.preserved;
-    note(`delivery evidence: ${deliveryEvidence.settledOnDeadRecipients} of ${deadRecipientIds.size} open deliveries to dead recipients settled; changed ${deliveryEvidence.changed.length}${deliveryEvidence.changed.length ? `: ${deliveryEvidence.changed.slice(0, 8).join(", ")}` : ""}`);
+    const deliveryPreserved = deliveryEvidence.preserved && deliveryEvidence.settledOnDeadRecipients === deadRecipientIds.size;
+    note(`delivery evidence: ${deliveryEvidence.settledOnDeadRecipients} of ${deadRecipientIds.size} open deliveries to dead recipients settled, ${livingRecipientIds.size} open deliveries seeded for a live worker, changed ${deliveryEvidence.changed.length}${deliveryEvidence.changed.length ? `: ${deliveryEvidence.changed.slice(0, 8).join(", ")}` : ""}`);
     if (externalOutcome.error) note(`separate writer: ${externalOutcome.error}`);
     /* Keep completion separate from the elapsed time of an unfinished activation. */
     const activationOf = (report: Record<string, unknown>, since: number | null) => {
@@ -1671,8 +1682,8 @@ async function curatorMain(): Promise<void> {
 }
 
 if (import.meta.main && option("--seed-census")) {
-  const { buildRegistryPerformanceDataset } = await import("@/lib/agent/registryPerformanceDataset");
-  const dataset = buildRegistryPerformanceDataset(option("--seed-census")!);
+  const { buildRegistryPerformanceDataset, REGISTRY_PERFORMANCE_SHAPE } = await import("@/lib/agent/registryPerformanceDataset");
+  const dataset = buildRegistryPerformanceDataset(option("--seed-census")!, REGISTRY_PERFORMANCE_SHAPE, { openDeliveriesToWorker: true });
   previousReleaseSchema(dataset.filename);
   console.log(JSON.stringify({ rows: dataset.rows, receipts: dataset.receipts, payloadBytes: dataset.payloadBytes }));
   process.exit(0);

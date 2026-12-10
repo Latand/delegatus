@@ -2,7 +2,7 @@ import { codexServiceTierRefusal, tierOffers, CodexServiceTierUnavailableError }
 import { accountsCollectionRevision } from "./accountsStore";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { accountForSpawn, activeCodexAccountId, codexAccountListed, codexAccountsMutationLocked, codexHomeOwningSessionPath, CorruptCodexAccountsError, createManagedCodexAccount, listCodexAccounts, setActiveCodexAccount, UnknownAccountError, type CodexAccount } from "./codex";
-import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
+import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, listClaudeAccountsAsync, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "./claudeLogin";
 import { managedCodexRuntime } from "./codexRuntime";
 import { activeAntigravityAccountId, antigravityAccountContext, antigravityAccountForSpawn, antigravityAuthCheckedAt, antigravityHomeOwningSessionPath, listAntigravityAccounts } from "./antigravity";
@@ -33,6 +33,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     resetsAt: value?.resetsAt ?? null,
   })).slice(0, 3);
   const verdict = accountQuotaVerdict(observations, accountId, now, model);
+  const authAge = now - Date.parse(observation?.authCheckedAt ?? "");
   return {
     model: model ?? null,
     selectedAccountId: accountId,
@@ -42,7 +43,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     observationAt: observation?.observedAt ?? null,
     authCheckedAt: observation?.authCheckedAt ?? null,
     observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= 300_000,
-    authFresh: !!observation && now >= Date.parse(observation.authCheckedAt) && now - Date.parse(observation.authCheckedAt) <= 300_000,
+    authFresh: authAge >= 0 && authAge <= 300_000,
     windows,
   };
 }
@@ -166,10 +167,13 @@ export async function resolveHealthySpawnAccount(
   const allowed = allowedAccountIds === null ? null : new Set(allowedAccountIds);
   const registry = agentRegistry();
   const routing = routedAccountId(engine) ?? undefined;
+  const claudeAccounts = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
+    ? recordUnreadable && named ? new Set([named]) : undefined
+    : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
   const selectionInput = {
     project,
     engine,
-    accounts: engine === "claude" ? listClaudeAccounts() : listCodexAccounts(),
+    accounts: engine === "claude" ? claudeAccounts : listCodexAccounts(),
     observations: registry.quotaObservations(engine),
     bindings,
     preferredId: routing ?? null,
@@ -273,10 +277,7 @@ export async function resolveHealthySpawnAccount(
      the machine picked with the fence unread. That is the same thing the Codex
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
-  const accounts = recordUnreadable
-    ? listClaudeAccounts().filter((account) => account.id === named)
-    : listClaudeAccounts().filter((account) =>
-      allowed === null || allowed.has(account.id) || account.id === named);
+  const accounts = claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no

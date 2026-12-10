@@ -153,6 +153,7 @@ import { useSeatParallelBusy } from "./orchestrator/useSeatParallelBusy";
 import { useRetiredOrchestrator } from "./orchestrator/RetiredOrchestratorBanner";
 import { publishSeatDeputy, useSeatProjectFor } from "./orchestrator/seatDeputies";
 import { parseSeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { seatKey } from "@/lib/seatWords";
 import {
   getServerVoiceComposerHostMounted,
   getServerVoiceSlot,
@@ -2396,9 +2397,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       attachments.settleDelivered(draft.images, draft.files);
       if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
       else if (chipProject) settleTaskChips(chipProject, draft.chips);
-      setStatus({ kind: "ok", text: t("composer.parallelSentDirectly") });
+      setStatus({ kind: "ok", text: t(seatKey(file.project, "composer.parallelSentDirectly")) });
     }
-  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, t]);
+  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, file.project, t]);
   const [payloadStorageError, setPayloadStorageError] = useState<string | null>(null);
   const payloadOwner = useRef(cardId);
   const settlingPayloads = useRef(new Set<string>());
@@ -3615,7 +3616,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The dead row's Send cell is no longer a blanket refusal, so its verdict is
      read like every other surface's: enabled for a conversation the send path
      can raise, and disabled with the reason for one it cannot. */
-  const effectiveSendBlockedReason = (retiredOrchestrator ? t("retiredOrchestrator.sendBlocked") : null)
+  const effectiveSendBlockedReason = (retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked")) : null)
     ?? sendBlockedReason
     ?? (caps.controls.send.state === "disabled" ? t(caps.controls.send.reason) : null)
     ?? (unresolvedOwnership ? t("strip.resolving") : null);
@@ -3623,7 +3624,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       sits in `delivering` for a recipient that cannot answer. */
   const rejectRetiredSend = (outboxId?: string): boolean => {
     if (!retiredRecipient.current) return false;
-    const reason = t("retiredOrchestrator.sendBlocked");
+    const reason = t(seatKey(file.project, "retiredOrchestrator.sendBlocked"));
     setStatus({ kind: "err", text: reason });
     if (outboxId && readOutbox(cardId).find(entry => entry.id === outboxId)?.state !== "delivered") {
       updateOutbox(cardId, outboxId, { state: "failed", settledAt: nowMs(), error: reason });
@@ -6106,7 +6107,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? [{
             id: "ask-in-parallel",
             label: t("composer.askInParallel"),
-            description: t(seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint"),
+            description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
             disabled: busy || voiceSending || sendBlocked,
             onSelect: askInParallel,
           } as const]

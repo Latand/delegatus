@@ -112,7 +112,7 @@ test("issue title survives creation without a client attach, and MCP preserves o
     stages: [{ id: "build", kind: "run", prompt: "Build", next: null }],
   }) as { pipelineId: string };
   const pipelineId = created.pipelineId;
-  const read = async () => (await bindings.get_pipeline({ full: true, pipelineId }) as { pipeline: { workLinks: Array<{ number: number; part?: true }> } }).pipeline.workLinks;
+  const read = async () => (await bindings.get_pipeline({ full: true, pipelineId }) as { pipeline: { workLinks: Array<{ number: number; part?: boolean }> } }).pipeline.workLinks;
   expect(await read()).toMatchObject([{ number: 72 }]);
   const partial = await bindings.pipeline_action({ clientRequestId: "issue-part-set", pipelineId, action: "attach-link", link: "#72", part: true }) as { changedFields: string[] };
   expect(partial.changedFields).toContain("workLinks");
@@ -120,7 +120,7 @@ test("issue title survives creation without a client attach, and MCP preserves o
   await bindings.pipeline_action({ clientRequestId: "issue-part-keep", pipelineId, action: "attach-link", link: "#72" });
   expect(await read()).toMatchObject([{ part: true }]);
   await bindings.pipeline_action({ clientRequestId: "issue-part-clear", pipelineId, action: "attach-link", link: "#72", part: false });
-  expect((await read())[0]).not.toHaveProperty("part");
+  expect(await read()).toMatchObject([{ part: false }]);
   await expect(bindings.pipeline_action({ clientRequestId: "issue-part-invalid", pipelineId, action: "attach-link", link: "#72", part: "yes" })).rejects.toThrow(/part must be a boolean/);
   await bindings.pipeline_action({ clientRequestId: "issue-title-detach", pipelineId, action: "detach-link", link: "#72" });
   expect(await read()).toBeUndefined();

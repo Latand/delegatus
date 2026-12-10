@@ -4,15 +4,15 @@
 @import "../../../../src/app/globals.css";
 @source "./";
 
-/* The player replaces the band's picture and three lines (design §8): they
+/* The player replaces the band's picture and three lines (design §3.1): they
    stay in the DOM, hidden, so the step's own code is unchanged. */
 [data-xp-band] > :not([data-xp-host]) { display: none; }
-[data-xp-band] { flex-direction: column; }
+[data-xp-band] { flex-direction: column; position: relative; }
 
-/* The dialog below 860 px (768, 820) keeps the desktop order, the band
-   before the facts, so the show is whole on the step's first screen. On the
-   phone the facts still come first, and the band sits before the notes, so
-   autoplay can begin (design §8). */
+/* The dialog below 860 px (820) keeps the desktop order, the band before the
+   facts, so the show is whole on the step's first screen. On the phone the
+   facts and the Legatus frame come first and the band sits before the notes,
+   so the show starts while the person scrolls the step (design §8.2). */
 @media (min-width: 640px) and (max-width: 859px) {
   [data-onboarding-orchestrator] > [data-xp-band] { order: 0; }
 }
@@ -21,48 +21,102 @@
   [data-onboarding-orchestrator] > :nth-child(3) { order: 3; }
 }
 
-/* Quiet parts of the map: strokes and fills recede, words keep their tone. One
-   level, applied once (an avatar sits inside its .xp-ink span), that still
-   keeps strokes and marks at 3:1 on the stage in both themes. */
-.xp-item, .xp-arrow { transition: opacity var(--motion-slow) var(--ease-standard); }
+/* ── The stage: the film's dark screen (design §4.2, §8.1). ──
+   tokens.css scopes the dark palette to any [data-theme="dark"] subtree, but
+   its surface and border aliases (--color-sunken: var(--surface-sunken), …)
+   are resolved once on :root, so inside a dark subtree of a light page they
+   keep the light values. The stage re-declares them where the dark surfaces
+   are set; the build lane needs the same lines (README §13). */
+.xp-stage[data-theme="dark"] {
+  --color-canvas: var(--surface-canvas);
+  --color-card: var(--surface-card);
+  --color-sunken: var(--surface-sunken);
+  --color-raised: var(--surface-raised);
+  --color-board: var(--surface-board);
+  --color-well: var(--surface-well);
+  --color-quiet: var(--surface-quiet);
+  --color-border: var(--border-default);
+  --color-strong: var(--border-strong);
+}
+.xp-stage {
+  color: var(--color-primary);
+  background-color: var(--color-sunken);
+  /* Faint concentric rings about the stage's centre, fading toward the corners. */
+  background-image:
+    radial-gradient(circle at 50% 50%, transparent 0, transparent 40%, var(--color-sunken) 78%),
+    repeating-radial-gradient(circle at 50% 50%, transparent 0 22px, color-mix(in srgb, var(--color-primary) 2.5%, transparent) 22px 24px);
+  /* Paper: cream with ink on the dark screen; a white card on a light stage (question 1, option 2). */
+  --xp-paper: var(--color-brand);
+  --xp-ink: var(--color-on-brand);
+}
+@media (prefers-color-scheme: light) {
+  .xp-stage:not([data-theme="dark"]) { --xp-paper: var(--color-card); --xp-ink: var(--color-primary); }
+}
+
+/* ── Paper (design §4.2): what the person reads. ── */
+.xp-paper {
+  background: var(--xp-paper);
+  color: var(--xp-ink);
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.35), 0 1px 2px rgb(0 0 0 / 0.3);
+}
+.xp-paper-under { background: color-mix(in srgb, var(--xp-paper) 72%, var(--xp-ink)); }
+.xp-stage:not([data-theme="dark"]) .xp-paper { border: 1px solid var(--color-strong); box-shadow: var(--shadow-1); }
+.xp-paper-soft { color: color-mix(in srgb, var(--xp-ink) 72%, var(--xp-paper)); }
+.xp-paper-rule { background: color-mix(in srgb, var(--xp-ink) 18%, var(--xp-paper)); }
+.xp-paper-ring { border-color: color-mix(in srgb, var(--xp-ink) 55%, var(--xp-paper)); background: color-mix(in srgb, var(--xp-ink) 8%, var(--xp-paper)); }
+.xp-paper-option { background: color-mix(in srgb, var(--xp-ink) 6%, var(--xp-paper)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--xp-ink) 14%, var(--xp-paper)); }
+.xp-paper-picked { background: color-mix(in srgb, var(--color-accent) 26%, var(--xp-paper)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-accent) 60%, var(--xp-ink)); }
+.xp-paper-radio { border-color: color-mix(in srgb, var(--xp-ink) 60%, var(--xp-paper)); }
+.xp-paper-radio-on { border-color: var(--xp-ink); background: radial-gradient(circle, var(--xp-ink) 0 2.5px, transparent 3px); }
+.xp-paper-pill { background: color-mix(in srgb, var(--color-accent) 28%, var(--xp-paper)); color: var(--xp-ink); }
+.xp-paper-field { background: color-mix(in srgb, white 55%, var(--xp-paper)); border-color: color-mix(in srgb, var(--xp-ink) 30%, var(--xp-paper)); }
+/* Status words on paper: the stage's tones mixed toward the ink, 4.5:1 on cream. */
+.xp-paper-warning { color: color-mix(in srgb, var(--color-warning) 42%, var(--xp-ink)); }
+.xp-paper-success { color: color-mix(in srgb, var(--color-success) 40%, var(--xp-ink)); }
+.xp-paper-link { color: color-mix(in srgb, var(--color-accent) 55%, var(--xp-ink)); }
+.xp-paper-off { border-color: color-mix(in srgb, var(--xp-ink) 45%, var(--xp-paper)); background: color-mix(in srgb, var(--xp-ink) 10%, var(--xp-paper)); }
+.xp-paper-knob { background: color-mix(in srgb, var(--xp-ink) 60%, var(--xp-paper)); }
+/* The unfolding card's skin: the row's lavender, or a blank sheet (the log turning into the report). */
+.xp-paper-skin[data-xp-skin="accent"] { background: var(--color-accent); color: var(--color-sunken); }
+.xp-paper-skin[data-xp-skin="paper"] { background: var(--xp-paper); }
+/* The two crops of 02-tasks.svg; their tone fills stand in if the file does not load (design §7.2). */
+.xp-tile { background-repeat: no-repeat; }
+.xp-tile-lamp { background-color: #cdbfc4; }
+.xp-tile-chair { background-color: #c6cdbd; }
+
+/* ── Nodes ── */
+.xp-square { background: var(--color-accent-soft); border-color: color-mix(in srgb, var(--color-accent) 45%, transparent); }
+.xp-halo { box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 30%, transparent), 0 0 18px 4px color-mix(in srgb, var(--color-accent) 35%, transparent); }
+/* Away (the person) and off (Legatus): the disc as an outline in the muted tone, which keeps 3:1. */
+.xp-away, .xp-off { background: transparent !important; box-shadow: inset 0 0 0 1.5px var(--color-muted); border-color: transparent !important; }
+.xp-away svg { color: var(--color-muted) !important; }
+.xp-off .xp-face { filter: grayscale(1); opacity: 0.75; }
+
+/* The riding dot: 6 px, glowing, in the line's tone (design §4.5). */
+.xp-dot {
+  position: absolute; left: 0; top: 0; width: 6px; height: 6px; border-radius: 9999px;
+  background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 30%, transparent), 0 0 10px 2px currentColor;
+  offset-anchor: center; opacity: 0;
+}
+.xp-ring-pulse { box-shadow: 0 0 0 2px var(--color-accent); }
+
+/* Quiet parts of the map: strokes and fills recede to 0.8, words keep their tone (design §4.9). On A7 every
+   part returns in the flow's order (--xp-delay). */
+.xp-item .xp-ink, .xp-arrow { transition: opacity var(--motion-slow) var(--ease-standard); transition-delay: var(--xp-delay, 0ms); }
 .xp-item[data-xp-quiet] .xp-ink { opacity: 0.8; }
-.xp-item[data-xp-quiet] .xp-box { border-color: var(--color-border); background-color: transparent; box-shadow: none; }
 .xp-arrow[data-xp-quiet] { opacity: 0.8; }
-.xp-item .xp-ink, .xp-item .xp-box { transition: opacity var(--motion-slow) var(--ease-standard), background-color var(--motion-slow) var(--ease-standard); }
 
-/* Legatus: the Landmark mark in the neutral role disc. The dark theme takes
-   the role's lighter tone with a dark mark, so the disc keeps 3:1 on the
-   near-black stage. */
-.xp-legatus { background: var(--rf-neutral-fill); color: #fff; }
-:root[data-theme="dark"] .xp-legatus { background: var(--rf-neutral-2); color: var(--color-sunken); }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .xp-legatus { background: var(--rf-neutral-2); color: var(--color-sunken); }
-}
+/* The position line's current segment fills while the show plays by itself. */
+.xp-fill { animation-name: xp-fill; animation-timing-function: linear; animation-fill-mode: both; }
+@keyframes xp-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
 
-/* Asleep (the orchestrator before your first message): the avatar dimmed and
-   grey, its z beside it, its label at full tone. */
-.xp-asleep > .xp-ring { opacity: 0.55; filter: grayscale(1); }
+/* The band's question line sits on its top border, so it adds no height to the step. */
+[data-xp-question-note] { position: absolute; top: -8px; left: 12px; padding: 0 4px; background: var(--color-card); }
 
-/* Away (the person) and off (Legatus): the disc as an outline in the muted
-   tone, which keeps 3:1 where a faded fill did not. */
-.xp-away, .xp-off { background: transparent !important; color: var(--color-muted) !important; box-shadow: inset 0 0 0 1.5px var(--color-muted); }
+/* A still stage draws each slide's final picture: what leaves during the movement is not drawn. */
+[data-xp-still] [data-xp-until] { display: none; }
 
-/* The variant line sits on the band's top border, so it adds no height to the step. */
-[data-xp-band] { position: relative; }
-[data-xp-variant-note] { position: absolute; top: -8px; left: 12px; padding: 0 4px; background: var(--color-card); }
-
-/* A running lane: the accent bar's light moves along it. */
-@media (prefers-reduced-motion: no-preference) {
-  .xp-running {
-    background-image: linear-gradient(90deg, transparent 0, color-mix(in srgb, var(--color-card) 55%, transparent) 50%, transparent 100%);
-    background-size: 40px 100%;
-    background-repeat: no-repeat;
-    animation: xp-run 1.4s linear infinite;
-  }
-}
-@keyframes xp-run { from { background-position: -40px 0; } to { background-position: calc(100% + 40px) 0; } }
-
-/* Under reduced motion nothing in the players moves, transitions included (design §7.4). */
+/* Under reduced motion nothing in the players moves, transitions included (design §9.4). */
 @media (prefers-reduced-motion: reduce) {
   [data-xp-player], [data-xp-player] *, [data-xp-disclosure], [data-xp-disclosure] * { transition: none !important; }
 }

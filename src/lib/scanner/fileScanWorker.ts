@@ -61,6 +61,7 @@ function fileCatalogScan(value: unknown): value is FileCatalogScan {
     && Array.isArray(value.projectCatalog)
     && typeof value.complete === "boolean"
     && (value.conversationCatalog === undefined || Array.isArray(value.conversationCatalog))
+    && (value.openCodeMembership === undefined || value.openCodeMembership === null || typeof value.openCodeMembership === "string")
     && (value.pinOverlayPaths === undefined || Array.isArray(value.pinOverlayPaths));
 }
 

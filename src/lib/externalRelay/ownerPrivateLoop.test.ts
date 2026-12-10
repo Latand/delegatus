@@ -72,7 +72,7 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     relays: () => [{ ...paired, origin: server.origin }], now: Date.now, origin: server.origin });
   const service = new TelegramBotService({ ...productionTelegramBotDependencies(), openStore: () => store, removeStoreFiles: () => {},
     clones: { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat), valid: (route, chat) => clones.valid(route, chat),
-      confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
     transportFor: () => transport, saveToken: t => { token = t; }, removeToken: () => { token = null; },
     withStoredToken: consume => token ? consume(token, "123") : null,

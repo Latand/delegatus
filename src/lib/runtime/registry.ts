@@ -1,7 +1,8 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
+import { structuredResumeClaimRefusal, structuredTerminationUnverified } from "@/lib/agent/registry";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { recordHostStop, withHostStopOrigin } from "./hostExit";
+import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -1083,8 +1084,9 @@ async function endRecordedStructuredTree(
   const engine = key.engine;
   if (engine !== "claude" && engine !== "codex" && engine !== "copilot" && engine !== "antigravity") return false;
   const root: ProcessIdentity = { pid: processIdentity.pid, startIdentity, bootEpoch };
-  const targetScope = recordedAgentScope(startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost);
-  const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
+  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const targetScope = recordedAgentScope(entry?.structuredHost);
+  const recordedDomain = entry?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
   let capture: StructuredTerminationCapture | null = null;
@@ -1095,6 +1097,7 @@ async function endRecordedStructuredTree(
       return { status: 409, error: "the row no longer records this process" };
     }
     if (!sameAgentScope(recordedAgentScope(current.structuredHost), targetScope)) return { status: 409, error: "agent scope target changed" };
+    if (!isDeepStrictEqual(current.structuredHost?.signalDomain, recordedDomain)) return { status: 409, error: "agent signal domain target changed" };
     if (!mayEnd(current)) return { status: 409, error: "a live writer claim owns this process" };
     return null;
   };
@@ -1250,7 +1253,7 @@ export async function stopOrphanedStructuredHost(
     }
   }
   options.recheck?.();
-  const stopped = await endRecordedStructuredTree(registry, key, engine, "structured-orphan-owner-gone",
+  const stopped = await endRecordedStructuredTree(registry, key, engine, ORPHANED_HOST_REAP,
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
     current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null
@@ -1263,6 +1266,7 @@ export async function stopOrphanedStructuredHost(
     return { state: "stopped" };
   }
   const after = startupHostSnapshot(registry, key).entries[rowKey];
+  if (structuredTerminationUnverified(after)) return refused(structuredResumeClaimRefusal("termination-unverified", after));
   if (!after || !structuredHostOrphaned(after)) return { state: "not-orphaned" };
   const survivors = after.structuredTerminationSurvivors?.length ?? 0;
   return refused(survivors > 0

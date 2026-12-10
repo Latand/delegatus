@@ -404,12 +404,12 @@ test("clearing one report resolves it in the log and leaves the seat's other que
     return needsYouAnswer({ files: [file], pipelines: [], tasks: [] }, null, Date.parse("2026-09-24T10:00:00Z") / 1000, PROJECT, { tasks: [], pipelines: [], reports: log, dismissals: [], admissions: [], unavailable: [] }) as unknown as Record<string, unknown>;
   } });
   const first = readBridgeReportLog().reports[0]!.seq;
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-before" })).toMatchObject({ count: 2 });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-before" })).toMatchObject({ count: 0, rowCount: 2 });
   expect(await service.callTool("dismiss_attention", { clientRequestId: "report-clear", target: { kind: "report", seq: first }, reason: "The later turn answered this" })).toMatchObject({ ok: true });
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-after" })).toMatchObject({ count: 1, cleared: [{ undo: { kind: "report", seq: first }, cleared: { note: "The later turn answered this" } }] });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-after" })).toMatchObject({ count: 0, rowCount: 1, cleared: [{ undo: { kind: "report", seq: first }, cleared: { note: "The later turn answered this" } }] });
   expect(readBridgeReportLog().resolvedAsks).toMatchObject([{ seq: first }]);
   expect(await service.callTool("dismiss_attention", { clientRequestId: "report-undo", target: { kind: "report", seq: first }, undo: true })).toMatchObject({ ok: true });
-  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-restored" })).toMatchObject({ count: 2, cleared: [] });
+  expect(await service.callTool("dismiss_attention", { clientRequestId: "reports-restored" })).toMatchObject({ count: 0, rowCount: 2, cleared: [] });
 });
 
 test("a worker, another project's seat and an unidentified maintainer cannot read or dismiss this project's rows", async () => {

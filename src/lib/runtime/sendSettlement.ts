@@ -11,6 +11,7 @@ import { SEND_SEAT_REVOKED_REASON, seatChannelRecord } from "@/lib/orchestrator/
 export { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import {
   agentRegistry,
+  structuredDeployStopped,
   structuredClaimIdentity,
   conversationRegistryEntries,
   deliveryRegistryEntriesForKey,
@@ -1353,6 +1354,12 @@ async function settleSendReceipt(
   const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
+  const canRecoverFromCut = (file: RegistryFile): boolean => {
+    if (receipt) return pristineJournalAdmission(receipt);
+    const reservation = deliveryForOperation(file, operationId);
+    return !!reservation && reservation.command.operationId === operationId
+      && !retryAttemptOwner(file, operationId) && pristineReservation(reservation);
+  };
   let file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
   let subject = settlementSubject(file, operationId, ports);
   const now = (ports.now ?? Date.now)();
@@ -1361,8 +1368,7 @@ async function settleSendReceipt(
     if (entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch) {
       const ordinaryDue = now >= (parseTime(subject.acceptedAt) ?? 0) + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS);
       const orphan = entry.pendingAction === null && ordinaryDue && structuredHostOrphaned(entry);
-      const native = entry.structuredHost?.process ?? entry.hostExitProcess;
-      const checkCut = !orphan && receipt && pristineJournalAdmission(receipt) && native && processIdentityStatus(native) === "dead";
+      const checkCut = !orphan && canRecoverFromCut(file) && structuredDeployStopped(entry);
       if (orphan || checkCut) {
         if (orphan) await registry.observeOrphanRecovery(entry, now);
         else await registry.observeDeployStop(entry, now);
@@ -1395,6 +1401,12 @@ async function settleSendReceipt(
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
     const currentSubject = settlementSubject(current, operationId, ports);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
+    const entry = recipientEntry(current, subject.conversationId);
+    if (!forced && !currentSubject?.failedSwitch && entry && entry.orphanRecovery?.claimEpoch !== entry.claimEpoch
+      && canRecoverFromCut(current) && structuredDeployStopped(entry)) {
+      recipientChanged = true;
+      return false;
+    }
     if (!forced && currentSubject && !recipientProvenDead(registry, current, subject.conversationId)
       && (currentSubject.failedSwitch !== subject.failedSwitch
         || (observedRecipient && (recipientObservation(current) !== observedRecipient.publication

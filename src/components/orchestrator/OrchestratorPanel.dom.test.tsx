@@ -106,6 +106,7 @@ const feedDependencies = {
 
 const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH, UNBOUND_STATUS_RETRY_MS } = await import("./OrchestratorPanel");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
+const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("./openSeatTick");
 const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("./useSeatFile");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
@@ -125,6 +126,7 @@ interface SeatFile {
   viewerMcpRegistered?: boolean;
   deputies?: unknown[];
   lastFailure?: Record<string, unknown> | null;
+  recoveryAlarm?: Record<string, unknown> | null;
 }
 
 let seatStatus: SeatFile;
@@ -149,6 +151,9 @@ let incumbentReadDown: boolean;
 let seatReadGate: Promise<void> | null;
 let transcriptRead: (signal: AbortSignal | null | undefined) => Promise<Response>;
 const realFetch = globalThis.fetch;
+/** `GET /api/orchestrator/seat/unconfirmed`: the alarm's review, and who asked for it. */
+let unconfirmedAnswer: Record<string, unknown> | null = null;
+let unconfirmedReads: string[] = [];
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
   const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -173,9 +178,13 @@ function installFetch(): void {
       incumbentReads += 1;
       if (incumbentReadDown) return { ok: false, status: 503, json: async () => ({}) } as Response;
       const target = new URL(url, "http://localhost").searchParams.get("project");
-      return { ok: true, status: 200, json: async () => (target === "atlas" ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
+      return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
+    if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) {
+      unconfirmedReads.push(new URL(url, "http://localhost").searchParams.get("project") ?? "");
+      return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
+    }
     if (url.startsWith("/api/orchestrator/seat?")) {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
@@ -2210,6 +2219,31 @@ test("the kanban seat's inline header draws the predecessor link as a glyph, wit
   expect(docked.getAttribute("aria-label")).toBeNull();
 });
 
+test("the dock names and draws Legatus's own seat as Legatus, and a project's seat as its orchestrator", async () => {
+  const dock = mountDock([]);
+  const read = () => {
+    const header = dock.host.querySelector('[data-seat-head="dock"]')!;
+    return {
+      role: dock.host.querySelector('[data-role-host="dock"]')!.getAttribute("data-role"),
+      mark: header.querySelector("[data-role-mark]")!.getAttribute("data-role-mark"),
+      /* The frame mark's emblem: Legatus's own columns, never the role-less agent's Bot. */
+      emblem: [...header.querySelector("[data-role-mark] svg")!.classList].find((name) => name !== "lucide" && name.startsWith("lucide-")),
+      avatar: header.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar"),
+      title: header.querySelector(".font-semibold")!.textContent,
+      /* The line under the title: the project's name, which for Legatus is the title again. */
+      subtitle: header.querySelector(".font-semibold")!.parentElement!.querySelector(".text-caption")?.textContent ?? null,
+      /* The header keeps its fixed height whether it carries one line or two. */
+      height: header.classList.contains("h-11"),
+    };
+  };
+  dock.open("legatus:install-1");
+  await settle();
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-shield", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
+  dock.open("atlas");
+  await settle();
+  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", emblem: "lucide-waypoints", avatar: "orchestrator", title: "Orchestrator", subtitle: "atlas", height: true });
+});
+
 test("the Legatus seat wears its own title and mark, draws its lines under the header and its column, and «Needs you» pressed anywhere opens that column", async () => {
   resetDecisionSurfacesForTests();
   incumbentStatus = incumbent();
@@ -2219,7 +2253,7 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
     belowHeader: <p data-test-legatus-lines="">state, gauge, disclosure</p>,
     column: (tab: string) => { columns.push(tab); return <div data-test-legatus-column={tab} />; },
     count: 4,
-    workersFact: <span data-test-legatus-workers="">workers 14 / 30</span>,
+    facts: <p data-test-legatus-facts="">Tick every 20 min Codex workers 14 / 30</p>,
   };
   /* A press before the seat is drawn: the column opens when it is. */
   requestLegatusNeeds();
@@ -2235,11 +2269,14 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   const head = host.querySelector("[data-seat-head]")!;
   expect(head.querySelector(".seat-title strong")!.textContent).toBe("Legatus");
   expect(head.querySelector(".seat-title .proj")).toBeNull();
-  expect(head.querySelector("[data-legatus-mark]")).not.toBeNull();
+  /* Its mark is Legatus's own costume and frame role, never the orchestrator's headset (slice 14a). */
+  expect(head.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+  expect(head.querySelector("[data-role-mark]")!.getAttribute("data-role-mark")).toBe("legatus");
+  expect(head.querySelector('[data-role-avatar="orchestrator"]')).toBeNull();
   expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
-  /* The header's facts row counts the machine's workers in the project limit chip's place. */
-  expect(head.querySelector("[data-orchestrator-identity] [data-test-legatus-workers]")).not.toBeNull();
-  expect(head.querySelector("[data-worker-limit-chip]")).toBeNull();
+  /* The header's second row is the facts alone: no control and no incident row of a project's seat in it. */
+  expect([...head.querySelector(".seat-meta")!.children].map((child) => child.hasAttribute("data-test-legatus-facts"))).toEqual([true]);
+  expect(head.querySelector("[data-orchestrator-incumbent], [data-seat-tick-switch], [data-orchestrator-rotate], [data-worker-limit-chip]")).toBeNull();
   /* Four forms wait across projects, and the seat's word is still its own turn's: the column counts the forms. */
   expect(head.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("needs-you");
   /* The pending press opened the column on «Needs you», once. Too narrow to stand
@@ -2256,6 +2293,117 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   await act(async () => { requestLegatusNeeds(); await settle(); });
   expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();
   resetDecisionSurfacesForTests();
+});
+
+/** A browser commits React's update between two listeners of one native event;
+    a dispatch from script does not. Every window listener bound while this is on
+    flushes after it runs. */
+function flushBetweenWindowListeners(): { restore: () => void } {
+  const target = dom as unknown as { addEventListener: (...args: unknown[]) => void; removeEventListener: (...args: unknown[]) => void };
+  const add = target.addEventListener;
+  const remove = target.removeEventListener;
+  const wrapped = new Map<unknown, unknown>();
+  target.addEventListener = function (this: unknown, type, listener, options) {
+    if (type !== "keydown" && type !== "pointerdown") return add.call(this, type, listener, options);
+    const flushing = wrapped.get(listener) ?? ((event: unknown) => { flushSync(() => (listener as (event: unknown) => void)(event)); });
+    wrapped.set(listener, flushing);
+    return add.call(this, type, flushing, options);
+  };
+  target.removeEventListener = function (this: unknown, type, listener, options) {
+    return remove.call(this, type, wrapped.get(listener) ?? listener, options);
+  };
+  return { restore: () => { target.addEventListener = add; target.removeEventListener = remove; } };
+}
+
+test("the Legatus seat's controls stand behind its settings button: opened by it and by a request for the tick panel, closed by Escape with the focus back", async () => {
+  resetDecisionSurfacesForTests();
+  resetPendingSeatTickPanel();
+  incumbentStatus = incumbent({ project: "legatus:install-1" });
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const legatus = { belowHeader: null, column: () => null, count: 0, facts: <p>facts</p> };
+  const host = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.append(host as never);
+  const root = createRoot(host);
+  roots.add(root);
+  const listeners = flushBetweenWindowListeners();
+  /* New callbacks and arrays each time, as a poll hands the header. */
+  const render = () => root.render(
+    <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
+  );
+  flushSync(render);
+  await settle();
+  flushSync(() => undefined);
+  const settings = host.querySelector("[data-seat-settings]") as HTMLButtonElement;
+  expect(settings.getAttribute("aria-label")).toBe("Legatus controls: rotate, model, account and mandate");
+  const popover = () => dom.document.querySelector("[data-seat-settings-popover]") as unknown as HTMLElement | null;
+  expect(popover()).toBeNull();
+  settings.focus();
+  await act(async () => { settings.click(); await settle(); });
+  expect(settings.getAttribute("aria-expanded")).toBe("true");
+  /* Every control of a project seat's row, one labelled row each, the tick as a button with no slider. */
+  expect([...popover()!.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Model", "Account", "Context", "Tick", "Reports", "Read aloud"]);
+  expect(popover()!.querySelector("[role=slider], [data-seat-tick-switch]")).toBeNull();
+  for (const control of ["[data-orchestrator-rotate]", "[data-seat-reports-chip]", "button[data-seat-tick-chip]", "[data-orchestrator-context]"]) expect(popover()!.querySelector(control)).not.toBeNull();
+  /* Dispatched outside `act`, so React commits between two listeners as it does in a browser. */
+  const dismiss = async (event: unknown, target: unknown = window) => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    (target as EventTarget).dispatchEvent(event as Event);
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    await act(async () => { await settle(); });
+  };
+  const escape = () => dismiss(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const pressOutside = () => dismiss(new dom.MouseEvent("pointerdown", { bubbles: true }), dom.document.body);
+  /* A panel opened from the settings, with the header re-rendered under it: each press closes one window. */
+  for (const [chipSelector, panelSelector] of [["button[data-seat-tick-chip]", "[data-seat-tick-popover]"], ["[data-seat-reports-chip]", "[data-seat-reports-popover]"]] as const) {
+    for (const press of [escape, pressOutside]) {
+      if (!popover()) await act(async () => { settings.focus(); settings.click(); await settle(); });
+      const chip = popover()!.querySelector(chipSelector) as HTMLButtonElement;
+      await act(async () => { chip.focus(); chip.click(); await settle(); });
+      expect(dom.document.querySelector(panelSelector)).not.toBeNull();
+      await act(async () => { render(); await settle(); });
+      await press();
+      expect(dom.document.querySelector(panelSelector)).toBeNull();
+      expect(popover()).not.toBeNull();
+      if (press === escape) expect(dom.document.activeElement as unknown).toBe(chip);
+      await press();
+      expect(popover()).toBeNull();
+    }
+  }
+  await act(async () => { settings.focus(); settings.click(); await settle(); });
+  await escape();
+  expect(popover()).toBeNull();
+  expect(dom.document.activeElement as unknown).toBe(settings);
+  listeners.restore();
+  /* The board's notice asks for the tick panel: the settings open and their tick answers. */
+  await act(async () => { requestSeatTickPanel("legatus:install-1"); await settle(); });
+  expect(popover()).not.toBeNull();
+  expect(dom.document.querySelector('[data-seat-tick-popover="legatus:install-1"]')).not.toBeNull();
+  resetPendingSeatTickPanel();
+});
+
+test("an open incident takes the Legatus seat's word and dot, on the open head and on the folded strip, and never a project seat's", async () => {
+  incumbentStatus = incumbent();
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const word = async (slots: { incident?: boolean } | null, collapsed = false) => {
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    dom.document.body.append(host as never);
+    const root = createRoot(host);
+    roots.add(root);
+    const legatus = slots ? { belowHeader: null, column: () => null, count: 0, facts: null, ...slots } : undefined;
+    flushSync(() => root.render(
+      <OrchestratorPanel project={slots ? "legatus:install-1" : "atlas"} projectName="Seat" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" collapsed={collapsed} seatRead={read} {...(legatus ? { legatus: legatus as never } : {})} />,
+    ));
+    await settle();
+    flushSync(() => undefined);
+    const state = host.querySelector(".seat-title .state")!;
+    return { text: state.textContent, danger: state.classList.contains("failed") };
+  };
+  expect(await word({ incident: true })).toEqual({ text: "incident", danger: true });
+  expect(await word({ incident: true }, true)).toEqual({ text: "incident", danger: true });
+  const calm = await word({ incident: false });
+  expect(calm.text).not.toBe("incident");
+  expect(calm.danger).toBe(false);
+  expect(await word(null)).toEqual(calm);
 });
 
 test("a panel handed its host's seat read shows that seat and never polls the seat route itself (#1695 kanban seat)", async () => {
@@ -2474,4 +2622,172 @@ test("a failure with no plain sentence is still shown as it was recorded", async
 
   expect(failureText(host)).toBe("the project's folder could not be found on disk");
   expect(failureHint(host)).toBe(translate("en", "orchPanel.errorHint"));
+});
+
+const recoveryAlarm = (overrides: Record<string, unknown> = {}) => ({
+  kind: "unfinished-session", role: "orchestrator", projectName: "Atlas", conversationId: "conversation_orch", seatEpoch: 2,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  ...overrides,
+});
+
+/** The seat as the kanban board draws it: folded by default, the fold being its parent's. */
+function mountFoldedSeat(files: FileEntry[]): { host: HTMLElement; folds: () => boolean[] } {
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const history: boolean[] = [];
+  let collapsed = true;
+  const render = () => flushSync(() => root.render(
+    <OrchestratorPanel project="atlas" projectName="Atlas" projectCwd="/repos/atlas" files={files} variant="seat" collapsed={collapsed}
+      onClose={() => { collapsed = !collapsed; history.push(collapsed); setTimeout(render, 0); }} />,
+  ));
+  render();
+  return { host: host as unknown as HTMLElement, folds: () => [...history] };
+}
+
+test("a blocked recovery shows its words with a Replace button beside them that opens the rotate draft and sends nothing", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  const refreshed = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  const alarm = refreshed.querySelector('[data-seat-recovery-alarm="unfinished-session"]')!;
+  expect(alarm.getAttribute("role")).toBe("alert");
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
+  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+    "Попередній сеанс не завершився, тому новий не запущено.",
+    "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються.",
+  ]);
+  /* The seat's own word agrees with the alarm instead of calling a silent seat «working». */
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).toBe("unresponsive");
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.textContent).toBe("не відповідає");
+  const button = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  expect(button.textContent).toBe("Замінити оркестратора");
+  expect(alarm.querySelector('[data-seat-recovery-action="review"]')).toBeNull();
+  flushSync(() => button.click());
+  await settle();
+  expect(refreshed.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("Replace on a folded seat unfolds it, so the rotate draft it opens is drawn rather than folded away", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "replacement-failed" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const { host, folds } = mountFoldedSeat([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  /* Folded, the alarm and its button are the seat's one drawn body. */
+  expect(host.querySelector('[data-seat-head="strip"]')).not.toBeNull();
+  const button = host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  flushSync(() => button.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(folds()).toEqual([false]);
+  expect(host.querySelector('[data-seat-head="full"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("a Replace pressed on a project board for Legatus's seat opens this seat's draft once, and only for the conversation it named", async () => {
+  const { requestSeatReplace, resetSeatReplaceRequestForTests } = await import("./seatReplaceRequest");
+  resetSeatReplaceRequestForTests();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  /* A request for a seat that has since been replaced opens nothing. */
+  requestSeatReplace("atlas", "conversation_predecessor");
+  const stale = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  /* Another project's request is left standing for its own seat. */
+  requestSeatReplace("legatus:install", "conversation_legatus");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  requestSeatReplace("atlas", "conversation_orch");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  resetSeatReplaceRequestForTests();
+});
+
+test("a recovered session with unconfirmed messages shows the count, and Review lists exactly those messages in place", async () => {
+  setLocale("uk");
+  unconfirmedReads = [];
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
+  }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 1, notKept: 2, rows: [
+    { operationId: "op_one", admittedAt: new Date(Date.now() - 30 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Перевір нічний деплой.", images: 0, settled: true },
+    { operationId: "op_two", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: false },
+  ] };
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  const alarm = host.querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]')!;
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
+  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+    "5 повідомлень без підтвердження доставки. Повторно вони не надсилаються.",
+    expect.stringMatching(/^Востаннє сеанс не відповідав о (\d{1,2} \S+, )?\d\d:\d\d\.$/),
+  ] as string[]);
+  /* Recovered: the seat's own word stands again. */
+  expect(host.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("unresponsive");
+  expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
+  const review = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!;
+  expect(review.textContent).toBe("Переглянути повідомлення");
+  expect(review.getAttribute("aria-expanded")).toBe("false");
+  flushSync(() => review.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(unconfirmedReads).toEqual(["atlas"]);
+  expect(review.getAttribute("aria-expanded")).toBe("true");
+  const rows = [...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
+  expect(rows.map((row) => row.getAttribute("data-seat-unconfirmed-row"))).toEqual(["op_one", "op_two"]);
+  expect(rows[0]!.textContent).toMatch(/від вас · спроба завершилась без підтвердження/);
+  expect(rows[0]!.textContent).toContain("Перевір нічний деплой.");
+  expect(rows[1]!.textContent).toMatch(/від: Рев'юер · спроба ще не завершилась/);
+  expect(rows[1]!.textContent).toContain("+ 1 зображення");
+  /* The rest names its two causes apart: one kept past the list's bound, two gone. */
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-listed]")!.textContent).toBe("Ще 1 старіше повідомлення збережено, але тут його не показано.");
+  expect(alarm.querySelector("[data-seat-unconfirmed-not-kept]")!.textContent).toBe("Ще 2 повідомлення враховано, але вже не збережено, тому їх не показано.");
+  /* The review only reads: no resend, no rotation, no designation. */
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+  expect(dom.location.hash).not.toBe("#c=conversation_orch");
+  unconfirmedAnswer = null;
+});
+
+test("a review answered for another seat is not shown under this alarm", async () => {
+  setLocale("en");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_other", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
+    { operationId: "op_foreign", admittedAt: new Date().toISOString(), sender: { kind: "operator" }, text: "not this seat's", images: 0, settled: true },
+  ] };
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(host.querySelector("[data-seat-unconfirmed-row]")).toBeNull();
+  expect(host.querySelector("[data-seat-unconfirmed-failed]")!.textContent).toBe("The messages could not be read.");
+  unconfirmedAnswer = null;
+});
+
+test("an alarm for another conversation, or none, draws nothing", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ conversationId: "conversation_predecessor" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
 });

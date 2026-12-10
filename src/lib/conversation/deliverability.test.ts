@@ -83,6 +83,22 @@ test.each(["claude", "codex"] as const)("a %s host whose recorded owner process 
   }
 });
 
+test.skipIf(!["linux", "darwin"].includes(process.platform))("a PID and start token reused across boots require a resume", async () => {
+  const identity = captureProcessIdentity(process.pid);
+  const previous = { ...identity, bootEpoch: process.platform === "darwin" ? "darwin:1:0"
+    : identity.bootEpoch!.replace(/^linux:[^:]+/, `linux:${["00000000", "0000", "4000", "8000", "000000000001"].join("-")}`) };
+  const { registry, conversation } = recordHost("claude", previous, previous);
+  const target = { conversationId: conversation.id };
+  try {
+    const snapshot = registry.conversationDeliverabilitySnapshot(target);
+    expect(await conversationDeliverabilityFromRecord(snapshot, target)).toMatchObject({
+      condition: "reclaimed", resumeRequired: true, processRecorded: true, deliverable: false,
+    });
+    expect(registry.claimStructuredHost({ engine: "claude", sessionId: conversation.generations.at(-1)!.id }, identity,
+      { allowUnhosted: true })?.claimEpoch).toBe(2);
+  } finally { registry.close(); }
+});
+
 test.each([true, false])("a processless resume names its writer while its identity may own the claim, complete=%s", async complete => {
   const identity = captureProcessIdentity(process.pid);
   const writer = complete ? identity : { ...identity, startIdentity: null };

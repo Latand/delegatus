@@ -86,7 +86,7 @@ export function validCurationOperation(value: unknown): value is CurationOperati
     && !!row.counts && countFields.every(field => integer(row.counts[field])) && row.counts.calls === 1
     && !!row.maintenance && [row.maintenance.counts, row.maintenance.knownValues, row.maintenance.cleanup].every(value => value === "pending" || value === "complete");
 }
-type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string; pendingDecisionCopies?: string[] } | { kind: "conversation"; conversationId: string; pass: string };
+type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; lastSucceededAt?: string; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string; pendingDecisionCopies?: string[] } | { kind: "conversation"; conversationId: string; pass: string };
 function archiveSweepMode(machine: Row | null | undefined) {
   if (machine?.kind !== "machine" || !machine.budgetSweepCompletedAt) return "all";
   return machine.decisionArchiveSweepCompletedAt ? "complete" : "decisions";
@@ -789,6 +789,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         return rule?.kind === "rule" && !rule.versionOf && rule.source.origin === "decision";
       });
       if (machine?.kind === "machine" && machine.current === id) tx.put({ ...machine, current: null,
+        ...(next.state === "succeeded" ? { lastSucceededAt: next.endedAt ?? held.claimedAt } : {}),
         ...(completed && !held.decisionEvidenceHasMore ? { decisionsThrough: held.claimedAt, decisionReviewedIds: [] }
           : next.state === "succeeded" && reviewed.size
             ? { decisionReviewedIds: [...new Set([...(machine.decisionReviewedIds ?? []), ...reviewed])] } : {}),

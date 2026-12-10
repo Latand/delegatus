@@ -734,13 +734,32 @@ The visibility check has two parts, and either one stops pushing with
 «Репозиторій публічний — синхронізацію зупинено»:
 
 1. **Can a stranger read it?** Delegatus runs `git ls-remote` against the
-   HTTPS form of the remote with every credential disabled (no credential
+   final transfer URL with every credential disabled (no credential
    helper, no prompt, no SSH key). Success means anyone can read the
-   repository. This works on any host that serves git over HTTPS.
+   repository. Probe, fetch and push share one Git directory and transport
+   environment for the entire sync, including TLS trust, proxy bypass and DNS
+   search settings. The anonymous read removes credential variables and Git
+   credential settings. The Git children share a temporary home so the anonymous
+   read cannot pick up implicit HTTP credentials. Configured Git helpers run
+   with their original credential home. The proxy
+   must be a plain HTTP or HTTPS endpoint without embedded credentials.
+   Other proxy settings, TLS failures and unrecognized transport errors stop
+   sync with `visibility_unknown`.
+   An access challenge, forbidden response or hidden repository proceeds
+   to the second check.
 2. **Does the forge say it is private?** For a GitHub remote, the
    authenticated repository read must answer `private: true`. For another
    host, where no such answer exists, the owner confirms once that they
    control who reads it; the confirmation is recorded with its time.
+
+Before contacting the remote, Delegatus resolves Git's fetch and push URLs
+and the wrapper's App rewrite. A rewrite to a different repository stops sync
+with `remote_rewritten`. An SSH binding rewritten to the App's HTTPS URL uses
+that URL for the visibility check, fetch and push. If the final URL still uses
+SSH, sync stops with `visibility_unknown` before any network read or write.
+Binding a forge alias or single-label host returns
+`remote_host_alias` or `remote_host_requires_domain`. Previously saved
+bindings report the same reason on sync and the owner can replace them.
 
 Observed read-only on 2026-12-01 at 12:48 UTC from this machine's existing
 GitHub credential: the authenticated repository read answered

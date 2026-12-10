@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { loadPipelinesForList } from "@/lib/pipelines/store";
+import { loadPipelinesForList, pipelineChangeSource } from "@/lib/pipelines/store";
 import { pipelineActivitySettled } from "@/lib/pipelines/types";
 import { liveOrWaitingConversationCwds } from "@/lib/pipelines/worktreeSweep";
 import { assertRetentionTestPath, RetentionTestSafetyError } from "@/lib/retentionTestSafety";
@@ -31,19 +31,22 @@ export function openLaneUseCheck(): (directory: string) => boolean {
 }
 
 /** The same test for a removal pass, which asks it many times for every root
- * and needs the current answer each time. Lanes are read at every question.
- * Conversations are read again once anything was committed to the registry, and
+ * and needs the current answer each time. Lane and conversation snapshots are
+ * read again on their respective store changes. Conversations are limited to
  * only those working in a scratch namespace, since no other directory can
  * answer yes: reading the whole registry at every question outlasted a root's
  * window on a large installation, so nothing was ever removed. */
 export function scratchRootUseCheck(): (directory: string) => boolean {
   let read: { stamp: string | null; directories: string[] } | null = null;
+  let lanes: { revision: number; directories: string[] } | null = null;
   return directory => {
+    const revision = pipelineChangeSource().revision();
+    if (lanes?.revision !== revision) lanes = { revision, directories: openLaneDirectories() };
     const registry = agentRegistry(), stamp = registry.worktreeProtectionStamp();
     // The stamp is taken first: a commit during the read shows at the next question.
     if (!read || stamp === null || read.stamp !== stamp) read = { stamp, directories: liveOrWaitingConversationCwds(
       registry.worktreeProtectionSnapshot([statePath("scratch"), attemptTempConfigParent()]), undefined, undefined, false) };
-    return openLaneDirectories().some(worksIn(directory)) || read.directories.some(worksIn(directory));
+    return lanes.directories.some(worksIn(directory)) || read.directories.some(worksIn(directory));
   };
 }
 

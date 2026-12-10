@@ -10,6 +10,10 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
+import { useSeatLocale } from "@/hooks/useSeatLocale";
+import { seatRole } from "@/lib/roleFrames";
+import { seatKey } from "@/lib/seatWords";
 import { formatResetClock } from "../rateLimit";
 import { clockDuration, humanizeDuration } from "../turnDuration";
 import { fileModelLabel, fmtAgeWith } from "../utils";
@@ -387,8 +391,8 @@ export function mobileBoardOf(props: MobileBoardData): MobileBoardModel {
  * footer says what the board is missing and opens the create draft. There is
  * no mic on it, because there is nothing yet to dictate to.
  */
-export function MobileBoardDock({ onTell, create = false, unresolved = false }: { onTell: () => void; create?: boolean; unresolved?: boolean }) {
-  const { t } = useLocale();
+export function MobileBoardDock({ project, onTell, create = false, unresolved = false }: { project?: string; onTell: () => void; create?: boolean; unresolved?: boolean }) {
+  const { t } = useSeatLocale(project);
   return (
     <button
       type="button"
@@ -399,9 +403,11 @@ export function MobileBoardDock({ onTell, create = false, unresolved = false }: 
       className="flex min-h-11 w-full items-center gap-2 rounded-full border border-border bg-sunken pl-2 pr-1.5 text-left text-body text-muted active:bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
       onClick={onTell}
     >
-      <span aria-hidden className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-accent-soft text-accent">
-        <Bot className="h-[15px] w-[15px]" />
-      </span>
+      {seatRole(project) === "legatus" ? <RoleAvatar role="legatus" size={28} /> : (
+        <span aria-hidden className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-accent-soft text-accent">
+          <Bot className="h-[15px] w-[15px]" />
+        </span>
+      )}
       <span className={`min-w-0 flex-1 truncate ${create ? "text-accent" : ""}`}>
         {t(unresolved ? "mobile2.board.orchestrator" : create ? "mobile2.seat.createDock" : "mobile2.board.tellOrchestrator")}
       </span>
@@ -467,7 +473,7 @@ export function MobileBoard(props: MobileBoardProps) {
     <div ref={scroll} onScroll={captureAnchor} data-mobile2-board className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden pb-3">
       {seat ? (
         <>
-          <Section label={t("mobile2.board.orchestrator")} id="orchestrator" />
+          <Section label={t(seatKey(props.project, "mobile2.board.orchestrator"))} id="orchestrator" />
           {seat}
         </>
       ) : null}

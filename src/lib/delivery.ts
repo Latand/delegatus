@@ -10,6 +10,7 @@ import { listFiles } from "@/lib/scanner";
 import { pathAllowed } from "@/lib/scanner/roots";
 import { transcriptLiveOwnership, type TranscriptLiveOwnership } from "@/lib/scanner/transcripts";
 import { recoverDeadStructuredConversation, StructuredResumeUnpublishedError } from "@/lib/runtime/structuredRecovery";
+import { structuredDeliveryHostForConversation } from "@/lib/runtime/structuredDeliveryController";
 import { StageAttemptSettledError } from "@/lib/runtime/stageGitEnvironment";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { ActuationLease } from "@/lib/deliveryActuation";
@@ -91,6 +92,7 @@ export interface DeliverySuccess {
   ok: true;
   target: string | null;
   outcome?: "delivered-to-live" | "resumed" | "held" | "pending" | "reconfigured" | "queued" | "delivering" | "delivered";
+  reason?: "claude-delivery-unresolved";
   imagePaths?: string[];
   /** Set when delivery started a successor host for a finished conversation. */
   spawned?: boolean;
@@ -159,13 +161,17 @@ export async function resumeConversation(
   const rejected = supersededRejection(registry, known);
   if (rejected) return rejected;
   const recover = overrides.recover ?? recoverDeadStructuredConversation;
-  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => ({
-    ok: true,
-    target: null,
-    outcome: recovered.hold ? "held" : "resumed",
-    spawned: recovered.spawned,
-    structured: true,
-  });
+  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => {
+    const unresolved = structuredDeliveryHostForConversation(recovered.conversationId, registry)?.resumeDeliveryUnresolved === true;
+    return {
+      ok: true,
+      target: null,
+      outcome: recovered.hold || unresolved ? "held" : "resumed",
+      ...(unresolved ? { reason: "claude-delivery-unresolved" as const } : {}),
+      spawned: recovered.spawned,
+      structured: true,
+    };
+  };
   try {
     const recovered = await recover({ path: filePath }, { registry });
     if (recovered) return bridged(recovered);

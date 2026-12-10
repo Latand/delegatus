@@ -26,7 +26,7 @@ function readable() {
 /** What a log row adds to Legatus's own record: the deadline marker, the operator's adoption and the cited rule's words. */
 export function legatusDecisionExtras(reviewId: string, author: LegatusAuthor) {
   const mark = readable()?.query<{ mine_at: string; mine_by: string }, [string]>("SELECT mine_at, mine_by FROM legatus_decision_marks WHERE review_id = ?").get(reviewId);
-  const rule = author.ruleId ? citedRuleForOperator(author.ruleId) : null;
+  const rule = author.ruleId ? citedRuleForOperator(author.ruleId, author.ruleHash) : null;
   return {
     ...(author.via === "deadline" ? { afterDeadline: true as const } : {}),
     ...(mark ? { mine: { at: mark.mine_at, by: JSON.parse(mark.mine_by) as LegatusMarkActor } } : {}),

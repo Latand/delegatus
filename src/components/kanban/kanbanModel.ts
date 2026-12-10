@@ -11,7 +11,7 @@ import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
 import { deriveTaskSteps, type TaskStepsSummary } from "@/lib/tasks/steps";
 import { priorityRank } from "@/lib/tasks/priority";
 import type { FileEntry } from "@/lib/types";
-import { byNeedAge, conversationNeed, laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
+import { byNeedAge, conversationNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
 import { mobileRowState, nowFragment, type MobileRowState, type MobileRowStateKey } from "@/components/mobile/mobileBoardModel";
 import { latestAttempt, stageAttempts, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { deckKey } from "@/components/scheme/agentLinks";
@@ -934,12 +934,13 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       .sort((a, b) => pipelineWorkAt(b) - pipelineWorkAt(a) || a.id.localeCompare(b.id))
       .map(pipelineSummary);
     const provisioning = summaries.filter((summary) => summary.pipeline.state === "provisioning").length;
-    /* Why the card needs the operator, and what someone cleared. A lane
-       dismissed on either surface asks nothing here either: `laneNeed` reads
-       the phone queue's own predicate (`pipelineAsks`). */
+    /* Why the card needs the operator, and what someone cleared. A lane's
+       stop is no reason: «Needs you» holds forms only (operator, 2026-12-04),
+       so a stopped lane goes to its project's seat and its card says it in
+       grey (`laneState`); a lane routed to a form waits through that form. */
     const reasons: NeedReason[] = [];
     const cleared: ClearedNeed[] = [];
-    for (const found of [...members.map((member) => conversationNeed(member.file, now)), ...summaries.map((summary) => laneNeed(summary.pipeline))]) {
+    for (const found of members.map((member) => conversationNeed(member.file, now))) {
       if (!found) continue;
       if (found.cleared) cleared.push(found.cleared);
       else reasons.push(found.need);

@@ -134,8 +134,6 @@ interface CurrentReleaseControllerLoaders {
   /** Optional for the same reason. */
   loadWorktreeSweep?: () => Promise<{ startWorktreeSweep: () => void }>;
   /** Optional for the same reason. */
-  loadAsksClassifier?: () => Promise<{ startAsksClassifier: () => void }>;
-  /** Optional for the same reason. */
   loadAttentionReconcile?: () => Promise<{ startAttentionReconcile: () => void }>;
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
@@ -152,6 +150,7 @@ interface CurrentReleaseControllerLoaders {
 }
 
 interface ViewerRuntimeActivationSteps {
+  migrateWaitingFormRefs?: () => Promise<void>;
   initializeOperatorCapability: () => Promise<void>;
   runIdentityMigration?: () => Promise<void> | void;
   runClaudeLoginRecovery?: () => Promise<void>;
@@ -496,7 +495,6 @@ export async function startCurrentReleaseControllers(
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
     loadDeputySweep: () => import("@/lib/orchestrator/deputySweep"),
     loadRoleMappingRetirements: () => import("@/lib/roles/retirements"),
-    loadAsksClassifier: () => import("@/lib/asks/controller"),
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
@@ -663,15 +661,6 @@ export async function startCurrentReleaseControllers(
     worktreeSweep?.startWorktreeSweep();
   } catch (error) {
     console.error("[worktree sweep] start failed", error instanceof Error ? error.name : "unknown");
-  }
-  /* "Asks you" (docs/research/attention-classifier.md §7), on the same clock
-     for the same reason. Each sweep reads the switch first; off, it reads one
-     small file and stops. */
-  try {
-    const asks = await loaded(loaders.loadAsksClassifier?.());
-    asks?.startAsksClassifier();
-  } catch (error) {
-    console.error("[asks you] start failed", error instanceof Error ? error.name : "unknown");
   }
   /* Waits that no longer ask anyone leave «Waiting for you» on their own
      (docs/design/attention-auto-resolve.md), on the same clock. */
@@ -1053,6 +1042,10 @@ export async function completeViewerRuntimeActivation(
   steps: ViewerRuntimeActivationSteps,
   onStep?: () => void,
 ): Promise<void> {
+  if (steps.migrateWaitingFormRefs) {
+    await steps.migrateWaitingFormRefs();
+    onStep?.();
+  }
   await steps.initializeOperatorCapability();
   onStep?.();
   if (steps.runIdentityMigration) {
@@ -1230,6 +1223,23 @@ export async function registerViewerRuntime(): Promise<void> {
   const releaseRevision = () => hotStateWriterRevision(hotStateDirectory);
   let activatedReleaseRevision: string | null = null;
   const startupAbort = new AbortController();
+  let profileTimer: ReturnType<typeof setInterval> | undefined;
+  let profileTick: Promise<void> | undefined;
+  const stopProfileTicks = async () => {
+    clearInterval(profileTimer);
+    profileTimer = undefined;
+    await profileTick;
+  };
+  const startProfileTicks = () => {
+    if (profileTimer) return;
+    profileTimer = setInterval(() => {
+      if (profileTick || !isCurrent()) return;
+      profileTick = import("@/lib/memory/localProfile/service").then(service => service.profileSyncTick())
+        .catch(() => console.error("[memory profile] sync tick unavailable"))
+        .finally(() => { profileTick = undefined; });
+    }, 60_000);
+    profileTimer.unref();
+  };
   const worktreeRecovery = createViewerWorktreeRecovery(async (signal, assertAuthority) => {
     const { recoverWorktreesInWorker } = await import("@/lib/state/durability");
     assertAuthority();
@@ -1256,7 +1266,13 @@ export async function registerViewerRuntime(): Promise<void> {
     const { stopRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
     stopRecordedCheckObserver();
     const { releaseStructuredHostsForViewerDemotion } = await import("@/lib/runtime/startup");
-    await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary() });
+    const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+    const handoff = deploymentHandoff(statePath("self-update"));
+    let released = false;
+    try {
+      await releaseStructuredHostsForViewerDemotion({ boundary: viewerReleaseBoundary(), onCut: handoff?.onCut, onCompletedTurn: handoff?.onCompletedTurn });
+      released = true;
+    } finally { handoff?.close(released); }
   };
   /* Until the cutover boundary is established this release holds no state: the
      adapter checkpoints a fence on its own, and a booting release that answered
@@ -1336,11 +1352,12 @@ export async function registerViewerRuntime(): Promise<void> {
     assertStartupActive();
     activationStep();
     const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
-    await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
-      migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
-    assertStartupActive();
-    activationStep();
     await completeViewerRuntimeActivation({
+      migrateWaitingFormRefs: async () => {
+        await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+          migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+        assertStartupActive();
+      },
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {
         const { recoverClaudeLoginsAtStartup } = await import("@/lib/accounts/claudeLogin");
@@ -1354,8 +1371,10 @@ export async function registerViewerRuntime(): Promise<void> {
         ? () => {
             const startup = startupBarrier.run(async () => {
               const { adoptStructuredHostsAtStartup } = await import("@/lib/runtime/startup");
+              const { deploymentHandoff } = await import("@/lib/selfUpdate/protectedWork");
+              const handoff = deploymentHandoff(statePath("self-update"), "successor");
               await runStructuredHostStartup(
-                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal }),
+                () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
             });
@@ -1384,6 +1403,7 @@ export async function registerViewerRuntime(): Promise<void> {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
+        startProfileTicks();
       },
       publishHotStateActivation: () => {
         if (authority) activatedAuthority = markHotStateActivationReady(hotStateDirectory, authority);
@@ -1424,6 +1444,7 @@ export async function registerViewerRuntime(): Promise<void> {
     },
     onFenceRequested: async (request) => {
       await quiesceStartup();
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
@@ -1446,9 +1467,11 @@ export async function registerViewerRuntime(): Promise<void> {
         return isCurrent() && current?.mode === "sqlite" && current.releaseRevision === revision && current.epoch === authority.epoch;
       };
       (await import("@/lib/pipelines/provisioningJob")).resumeProvisioningJobsAfterFenceWithdrawal(currentAuthority);
+      if (currentAuthority()) startProfileTicks();
     },
     resumeWorktreeRecovery: worktreeRecovery.start,
     onDemoted: async ({ fenced }) => {
+      await stopProfileTicks();
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       (await import("@/lib/projects/cloudEnvironmentController")).stopCloudEnvironmentController();
       try {

@@ -16,6 +16,7 @@ import path from "node:path";
 
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
+import { RETIREMENT_WRITER } from "./audit";
 import { ROLE_DEFAULTS } from "./defaults";
 import { shippedVariantConfig } from "./paramConfig";
 import { hasRoleOverrides, loadRoleOverrides, roleOverridesFile, sameConfig, saveRoleOverrides, withRoleRegistryLock } from "./store";
@@ -90,7 +91,7 @@ export function applyRoleMappingRetirements(
   // Validation can now refuse while opening the transaction, before the
   // callback reads the draft. Retirements retain their advisory failure mode.
   try { loadRoleOverrides(); } catch (error) { if (stateLockDeferral(error)) throw error; return { state: "unreadable" }; }
-  return withRoleRegistryLock(() => applyRetirementsLocked(retirements, now));
+  return withRoleRegistryLock(() => applyRetirementsLocked(retirements, now), RETIREMENT_WRITER);
 }
 
 function applyRetirementsLocked(retirements: readonly RoleMappingRetirement[], now: () => string): RoleMappingRetirementOutcome {
