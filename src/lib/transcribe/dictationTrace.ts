@@ -1,3 +1,32 @@
+/** Why the client retired a live connection. "unknown" is read for snapshots
+ * written before this was recorded. */
+export const DICTATION_RETIRE_REASONS = [
+  "unknown",
+  /** The socket closed without the client asking. */
+  "network-close",
+  /** The socket reported an error event, or could not be created. */
+  "socket-error",
+  /** The socket did not open within its deadline. */
+  "connect-deadline",
+  /** Sending the start request or audio threw. */
+  "send-failed",
+  /** The provider sent an error frame (its numeric code is kept beside). */
+  "provider-error",
+  /** The provider ended the stream while the recording continued (its session cap). */
+  "provider-finished",
+  /** A final's timestamp identity could not be trusted, so its audio is recognized again. */
+  "identity",
+  /** A frame, its token array or the retained text passed a client size limit. */
+  "frame-limit",
+  /** The send buffer stayed full without taking a chunk for the stall limit. */
+  "socket-full",
+  /** The connection answered nothing, not even the finalize probe. */
+  "stall",
+] as const;
+export type DictationRetireReason = typeof DICTATION_RETIRE_REASONS[number];
+/** Retirements kept per session, in order; later ones are counted in `reconnects` only. */
+export const DICTATION_RETIRE_LIMIT = 16;
+
 /** Numeric counters and closed vocabularies only. No audio, text, key or raw error. */
 export interface DictationTrace {
   id: string;
@@ -19,6 +48,10 @@ export interface DictationTrace {
   replayedFinals: number;
   /** Reconnect attempts scheduled after a dropped or stalled connection or a failed segment upload. */
   reconnects: number;
+  /** Why each live connection was retired, in order, up to DICTATION_RETIRE_LIMIT. */
+  retireReasons: DictationRetireReason[];
+  /** The last numeric `error_code` a provider error frame carried; null when none did. */
+  providerErrorCode: number | null;
   closeCode: number | null;
   closeReason: "none" | "normal" | "abnormal" | "error";
   tokenOutcome: "pending" | "ok" | "deadline" | "unavailable";
@@ -31,7 +64,7 @@ export function newDictationTrace(): DictationTrace {
   return { id: crypto.randomUUID(), revision: 0, startedAt: Date.now(), stoppedAt: null, endedAt: null,
     path: "pending", provider: "pending", tokenMs: null, connectMs: null, sampleRate: 0,
     capturedSamples: 0, sentSamples: 0, bufferedSamples: 0, peakBufferedSamples: 0,
-    finalSegments: 0, commits: 0, replayedFinals: 0, reconnects: 0, closeCode: null, closeReason: "none",
+    finalSegments: 0, commits: 0, replayedFinals: 0, reconnects: 0, retireReasons: [], providerErrorCode: null, closeCode: null, closeReason: "none",
     tokenOutcome: "pending", connectOutcome: "unused", drainOutcome: "unused", batchOutcome: "unused", outcome: "recording" };
 }
 const STORAGE_KEY = "delegatus.dictation.diagnostics";

@@ -4,10 +4,11 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { dictationTraceSchema } from "@/lib/transcribe/dictationTraceStore";
-import { DICTATION_BUFFER_SAMPLES, DICTATION_STALL_MS } from "@/lib/transcribe/dictationSession";
+import { DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_PROBE_MS, DICTATION_STALL_MS } from "@/lib/transcribe/dictationSession";
 import { DICTATION_RECONNECT_MS, DICTATION_UNCONFIRMED_SECONDS } from "@/lib/transcribe/dictationBuffer";
 import { CAP_SECONDS } from "@/lib/dictationTimer";
 import { translate } from "@/lib/i18n/core";
+import { SONIOX_FINALIZE_MESSAGE } from "@/lib/transcribe/sonioxLive";
 import { invalidateLiveToken, useDictation, type UseDictationResult } from "./useDictation";
 
 const dom = new Window();
@@ -764,17 +765,53 @@ test("reconnect: a late frame or close from the replaced socket changes nothing"
   expect(await stopped).toBe(""); expect(commits).toEqual(["fresh"]); expect(uploads).toHaveLength(0);
 });
 
-test("reconnect: a socket that stays open but answers nothing is replaced", async () => {
+const probesOf = (ws: Socket) => ws.sent.filter(v => v === SONIOX_FINALIZE_MESSAGE).length;
+
+test("reconnect: a socket that stays open but answers nothing, not even the finalize probe, is replaced", async () => {
   mount(); await current.start(); const first = Socket.latest!; first.open();
   audio(1600, 0.25); await advance(DICTATION_STALL_MS - 1); audio(1600, 0.5);
-  expect(Socket.latest).toBe(first); expect(first.readyState).toBe(Socket.OPEN);
+  expect(probesOf(first)).toBe(0);
+  // Quiet for the stall limit: asked to finalise, not yet replaced.
   await advance(1); audio(1600, 0.75);
+  expect(probesOf(first)).toBe(1); expect(first.readyState).toBe(Socket.OPEN);
+  await advance(DICTATION_PROBE_MS - 1); audio(1600, 0.25);
+  expect(probesOf(first)).toBe(1); expect(first.readyState).toBe(Socket.OPEN); expect(Socket.latest).toBe(first);
+  await advance(1); audio(1600, 0.5);
   expect(first.readyState).toBe(3); await settle(); expect(current.reconnecting).toBe(true);
   await advance(1000); await tick();
   const second = Socket.latest!; expect(second).not.toBe(first); second.open();
-  expect(pcmOf(second)).toEqual([...Array(1600).fill(8191), ...Array(1600).fill(16383), ...Array(1600).fill(24575)]);
-  const stopped = current.stop(); second.emit(segment("whole", 0, 300)); second.emit({ finished: true });
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(8191), ...Array(1600).fill(16383), ...Array(1600).fill(24575), ...Array(1600).fill(8191), ...Array(1600).fill(16383)]);
+  const stopped = current.stop(); second.emit(segment("whole", 0, 500)); second.emit({ finished: true });
   expect(await stopped).toBe(""); expect(commits).toEqual(["whole"]); expect(uploads).toHaveLength(0);
+  expect(traces.at(-1)).toMatchObject({ retireReasons: ["stall"], reconnects: 1, outcome: "complete" });
+});
+
+test("probe: a socket silent through a three-minute pause that answers the finalize probe is kept, and <fin> never reaches the draft", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open();
+  audio(1600, 0.25); ws.emit(segment("said", 0, 100));
+  audio(1600, 0.5); ws.emit({ tokens: [{ text: " more", is_final: false, start_ms: 100 }] });
+  const sentMs = () => pcmOf(ws).length / 16;
+  let answered = 0; let sawReconnecting = false;
+  for (let second = 0; second < 180; second++) {
+    audio(16000, 0);
+    // The provider says nothing during the pause unless it is asked to finalise.
+    if (probesOf(ws) > answered) {
+      ws.emit(answered === 0
+        ? { tokens: [{ text: " more", is_final: true, start_ms: 100, end_ms: 200 }, { text: "<end>", is_final: true }, { text: "<fin>", is_final: true }], final_audio_proc_ms: sentMs() }
+        : { tokens: [{ text: "<fin>", is_final: true }], final_audio_proc_ms: sentMs() });
+      answered++;
+    }
+    await advance(1000);
+    if (second % 30 === 29) { await settle(); sawReconnecting ||= current.reconnecting; expect(current.liveText).not.toContain("<fin>"); }
+  }
+  expect(answered).toBeGreaterThanOrEqual(10);
+  expect(Socket.latest).toBe(ws); expect(ws.readyState).toBe(Socket.OPEN); expect(sawReconnecting).toBe(false); expect(errors).toEqual([]);
+  audio(1600, 0.75); const end = sentMs(); ws.emit(segment("after", end - 100, end));
+  const stopped = current.stop(); ws.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["said", "more", "after"]); expect(uploads).toHaveLength(0);
+  expect(traces.at(-1)).toMatchObject({ reconnects: 0, retireReasons: [], outcome: "complete" });
+  // Each probe answer released the finalised silence, so the pause never accumulated.
+  expect((traces.at(-1) as { peakBufferedSamples: number }).peakBufferedSamples).toBeLessThan(20 * 16000);
 });
 
 test("reconnect: an answering socket never counts as stalled during a pause", async () => {
@@ -1089,4 +1126,83 @@ test("rotation: a stream the provider ends at its session limit continues on a n
   second.emit(segment("after", 0, 200));
   const stopped = current.stop(); second.emit({ finished: true });
   expect(await stopped).toBe(""); expect(commits).toEqual(["before", "after"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
+});
+
+/* Each way a live connection is retired is recorded, so a stall can be told from an identity failure afterwards. */
+const retirePaths: Array<[string, string, (ws: Socket) => void | Promise<void>]> = [
+  ["a network close", "network-close", ws => ws.drop()],
+  ["a socket error event", "socket-error", ws => { ws.dispatchEvent(new Event("error")); }],
+  ["a provider error frame", "provider-error", ws => ws.emit({ error_code: 503, error_message: "overloaded" })],
+  ["a stream the provider ended while recording", "provider-finished", ws => ws.emit({ finished: true })],
+  ["two finals sharing one timestamp range", "identity", ws => ws.emit({ tokens: [
+    { text: "a", is_final: true, start_ms: 0, end_ms: 50 }, { text: "b", is_final: true, start_ms: 0, end_ms: 50 }] })],
+  ["an endpoint after untimed finals", "identity", ws => ws.emit({ tokens: [{ text: "a", is_final: true }, { text: "<end>", is_final: true }] })],
+  ["an oversized frame", "frame-limit", ws => { ws.dispatchEvent(new MessageEvent("message", { data: " ".repeat(1048577) })); }],
+  ["a send that throws", "send-failed", ws => { ws.send = () => { throw new Error("closed"); }; audio(1600); }],
+  ["a send buffer that stays full", "socket-full", async ws => { ws.bufferedAmount = 300000; audio(1600); await advance(DICTATION_STALL_MS); audio(1600); }],
+  ["a connection that ignores the probe", "stall", async () => {
+    audio(1600); await advance(DICTATION_STALL_MS); audio(1600); await advance(DICTATION_PROBE_MS); audio(1600);
+  }],
+];
+test.each(retirePaths)("retire reason: %s is recorded as %s", async (_, reason, retire) => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open(); audio(1600); ws.emit({ tokens: [] });
+  await retire(ws); await settle();
+  expect(ws.readyState).toBe(3); expect(current.reconnecting).toBe(true); expect(errors).toEqual([]);
+  expect(await current.stop()).toBe("recovered tail");
+  expect(traces.at(-1)).toMatchObject({ retireReasons: [reason], providerErrorCode: reason === "provider-error" ? 503 : null });
+});
+
+test("retire reason: a socket that never opens is recorded as connect-deadline", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; audio(1600); await advance(DICTATION_CONNECT_MS); await settle();
+  expect(current.reconnecting).toBe(true);
+  expect(await current.stop()).toBe("recovered tail"); expect(ws.sent).toEqual([]);
+  expect(traces.at(-1)).toMatchObject({ retireReasons: ["connect-deadline"], providerErrorCode: null });
+});
+
+/* The outage clock starts when the failing attempt or stall began, so the budget runs out before the buffer fills. */
+test("batch: a route that never answers ends on the reconnect budget, never on a full buffer", async () => {
+  mount(); tokenAnswer = async () => new Response(null, { status: 409 });
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    if (!String(url).endsWith("/transcribe")) return oldFetch(url as string, init);
+    uploads.push((init!.body as FormData).get("file") as File);
+    return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError"))));
+  }) as typeof fetch;
+  try {
+    await current.start(); await tick();
+    let second = 0;
+    for (; second < 400 && errors.length === 0; second++) { audio(16000, 0.25); await advance(1000); }
+    await settle();
+    expect(errors).toHaveLength(1);
+    const lost = (["en", "uk"] as const).flatMap(locale => [translate(locale, "dictation.reconnectLost", { seconds: 90 }), translate(locale, "dictation.reconnectFailed", { seconds: 90 })]);
+    expect(lost).toContain(errors[0]);
+    expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.bufferLimit"))).not.toContain(errors[0]);
+    expect(unclaimed).toEqual([]); expect(commits).toEqual([]);
+    const trace = traces.at(-1) as { outcome: string; peakBufferedSamples: number; reconnects: number };
+    expect(trace.outcome).toBe("incomplete"); expect(trace.reconnects).toBeGreaterThan(0);
+    expect(trace.peakBufferedSamples).toBeLessThan(DICTATION_BUFFER_SAMPLES);
+    // Segment attempts, then one recovery upload of everything retained.
+    expect(samplesOf(uploads.at(-1)!)).toBe(trace.peakBufferedSamples);
+  } finally { globalThis.fetch = oldFetch; }
+});
+
+test("reconnect: connections that open but never answer spend the budget from the first quiet send, before the buffer fills", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  // A minute of speech the provider answers but has not confirmed yet.
+  for (let second = 0; second < 60; second++) { audio(16000, 0.25); first.emit({ tokens: [] }); await advance(1000); }
+  // From here on every connection opens and then answers nothing, not even the probe.
+  const seen = new Set<Socket>([first]);
+  for (let second = 0; second < 200 && errors.length === 0; second++) {
+    const ws = Socket.latest!;
+    if (!seen.has(ws)) { seen.add(ws); ws.open(); }
+    audio(16000, 0.5); await advance(1000);
+  }
+  await tick(); await settle();
+  expect(errors).toHaveLength(1);
+  expect((["en", "uk"] as const).map(locale => translate(locale, "dictation.reconnectFailed", { seconds: 90 }))).toContain(errors[0]);
+  expect(unclaimed).toEqual(["recovered tail"]);
+  const trace = traces.at(-1) as { outcome: string; peakBufferedSamples: number; retireReasons: string[] };
+  expect(trace.outcome).toBe("reconnect-limit"); expect(trace.retireReasons.every(reason => reason === "stall")).toBe(true);
+  expect(trace.peakBufferedSamples).toBeLessThan(DICTATION_BUFFER_SAMPLES);
+  expect(samplesOf(uploads[0])).toBe(trace.peakBufferedSamples);
 });

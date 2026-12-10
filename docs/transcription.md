@@ -64,12 +64,15 @@ when that final upload fails too.
 Batch uploads use PCM16 WAV at no more than 16 kHz. The buffer holds only audio
 the provider has not confirmed yet, never the whole recording: a Soniox
 endpoint, a transcribed batch segment or a pause Soniox has finalised with no
-word pending releases what came before it. It holds up to 180 seconds at the
-capture rate (2,880,000 samples, 5,760,000 bytes at 16 kHz). That covers one
-minute of unconfirmed audio, the 90-second retry budget and the last attempt's
-30-second deadline. A full buffer still stops with an explicit status.
+word pending releases what came before it. It holds up to 190 seconds at the
+capture rate (3,040,000 samples, 6,080,000 bytes at 16 kHz). That covers one
+minute of unconfirmed audio, the 90-second retry budget and the longest
+attempt that can start inside it (40 seconds for a live reconnect, including
+its stall wait). The budget counts from when the failing attempt began, so it
+runs out before the buffer fills. A full buffer still stops with an explicit
+status.
 
-A recording runs for the whole hour on each path:
+A recording runs for the whole hour on the Soniox, OpenAI and batch paths:
 
 - **Soniox** documents 300 minutes per real-time stream (an older reference
   page says 65). The temporary key asks for the recording cap plus a minute for
@@ -83,6 +86,9 @@ A recording runs for the whole hour on each path:
   that WebRTC transport cannot replay the early audio, so OpenAI dictation runs
   as batch segments: each minute's text enters the draft as it is transcribed.
 - **Batch** segments are separate uploads with no session to expire.
+
+ElevenLabs live dictation has no reconnect yet: a dropped connection still
+stops it, and its session limit under the one-hour cap is not verified.
 The HTTP upload limit remains 16 MB. See [dictation recovery and server
 diagnostics](design/dictation-recovery.md) for deadlines and investigation steps.
 
