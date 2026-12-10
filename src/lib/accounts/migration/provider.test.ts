@@ -952,6 +952,104 @@ test("a second provider instance that republishes a successor discards its pendi
   }
 });
 
+test.each([true, false])("Claude migration uses the durable memory project with the trial on the owner: %s", async trialOwnsConversation => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-project-source-"));
+  roots.push(base);
+  const { projectForCwd } = await import("@/lib/scanner/describe");
+  const { chooseSource } = await import("@/lib/memory/fixtures/source");
+  const { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } = await import("@/lib/memory/source");
+  const { applyClaudeSpawnPolicy } = await import("@/lib/agent/spawnPolicy");
+  const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const startedAt = "2026-10-07T09:00:00.000Z";
+  const cwd = path.join(base, "working-tree");
+  const ownerDir = path.join(base, "owned-tree");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(ownerDir);
+  const ownerProject = projectForCwd(ownerDir)!;
+  const cwdProject = projectForCwd(cwd)!;
+  expect(ownerProject).toBeTruthy();
+  expect(cwdProject).toBeTruthy();
+  expect(ownerProject).not.toBe(cwdProject);
+
+  const previousState = process.env.LLV_STATE_DIR, structuredFlag = process.env.LLV_STRUCTURED_HOSTS;
+  process.env.LLV_STATE_DIR = path.join(base, "state");
+  process.env.LLV_STRUCTURED_HOSTS = "1";
+  fs.mkdirSync(process.env.LLV_STATE_DIR);
+  const registry = new AgentRegistry(path.join(base, "provider-registry.json"));
+  const source = accountRoot("claude", base, "source");
+  const target = accountRoot("claude", base, "target");
+  const nativeMemory = "Keep the fixture review summary.";
+  fs.mkdirSync(path.join(target.home, "memory"));
+  fs.writeFileSync(path.join(target.home, "memory", "MEMORY.md"), nativeMemory);
+  fs.writeFileSync(path.join(target.home, "settings.json"), JSON.stringify({ autoMemoryDirectory: "~/memory" }));
+  const nativeId = ["54545454", "5454", "4454", "8454", "545454545454"].join("-");
+  const transcript = path.join(target.transcriptRoot, `${nativeId}.jsonl`);
+  const receipt: ProviderReceipt = { operationId: "claude-project-memory-successor", nativeId, path: transcript,
+    continuityPaths: [transcript], historyHash: "fixture-history",
+    host: { kind: "claude-fork", identity: nativeId, epoch: 1, verifiedAt: startedAt } };
+  fs.writeFileSync(transcript, JSON.stringify({ sessionId: nativeId }) + "\n", { mode: 0o600 });
+  const provider = new RegisteredSuccessorProvider({
+    accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => source }, registry,
+    startCodex: async () => { throw Error("unexpected Codex client"); }, claudeStatus: async () => ({ loggedIn: true }),
+    verifyClaudeHost: async () => true, cancelClaude: async () => "absent", now: () => startedAt,
+  });
+  const controller = (process as typeof process & {
+    __llvStructuredDeliveryController?: { registerActiveHost: ((item: unknown) => Promise<() => Promise<void>>) | null };
+  }).__llvStructuredDeliveryController!;
+  const originalRegister = controller.registerActiveHost;
+  controller.registerActiveHost = async () => async () => {};
+  const settingsWritten: { autoMemoryEnabled?: boolean; env?: { CLAUDE_CODE_DISABLE_AUTO_MEMORY?: string } }[] = [];
+  const adopt = spyOn(ClaudeStreamBrokerHost, "adopt").mockImplementation(async (sessionId, options) => {
+    const settings = applyClaudeSpawnPolicy(options.claudeConfigDir!, {
+      cleanMemory: options.cleanMemory, project: options.project, cwd: options.cwd,
+      publicationEnv: options.env, baseSettingsPath: options.spawnPolicyBaseSettingsPath, profileId: "migration-project",
+    });
+    settingsWritten.push(JSON.parse(fs.readFileSync(settings.settingsPath, "utf8")));
+    expect(options.project).toBe(ownerProject);
+    // The test double handles publication after the real settings writer has run.
+    return {
+      identity: { sessionId }, setWriterFence() {}, onStateChange: () => () => {}, release: async () => {},
+      health: async () => ({ status: "idle", sessionKey: sessionId, endpoint: "stdio:successor", pid: process.pid,
+        processStartIdentity: null, eventCursor: 0, protocolVersion: "test-v1", activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null }),
+    } as unknown as ClaudeStreamBrokerHost;
+  });
+  try {
+    chooseSource("engines");
+    const trial = trialOwnsConversation ? ownerProject : cwdProject;
+    expect(await selectProjectMemorySource(trial, null, () => true, startedAt)).toBeNull();
+    const importId = readMemorySourceFile(trial)!.importId!;
+    expect(await advanceMemorySource(importId, "draining", "2026-10-07T09:01:00.000Z", undefined, trial)).toBe(true);
+    expect(await advanceMemorySource(importId, "active", "2026-10-07T09:02:00.000Z", undefined, trial)).toBe(true);
+    const profile = emptyLaunchProfile({ cwd, project: cwdProject, title: "Migrate a project conversation" });
+    const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd, explicitProject: ownerProject, launchProfile: profile, role: "builder" });
+    if (begun.kind !== "created") throw Error("conversation reservation failed");
+    const sourceId = ["53535353", "5353", "4353", "8353", "535353535353"].join("-");
+    const settled = registry.settleSpawn(begun.receipt.launchId, {
+      key: { engine: "claude", sessionId: sourceId }, artifactPath: path.join(source.transcriptRoot, `${sourceId}.jsonl`),
+      cwd, accountId: "source", status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
+    });
+    if (settled.kind !== "settled") throw Error("conversation settlement failed");
+    expect(settled.conversation.projectOwnership?.project).toBe(ownerProject);
+    await provider.publishHost(receipt, { engine: "claude", conversationId: settled.conversation.id, targetAccountId: "target", launchProfile: profile });
+    expect(settingsWritten).toHaveLength(1);
+    expect(settingsWritten[0]?.autoMemoryEnabled).toBe(trialOwnsConversation ? false : undefined);
+    expect(settingsWritten[0]?.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe(trialOwnsConversation ? "1" : undefined);
+    const delivery = memoryDeliveries().find(row => row.delivery.conversationId === settled.conversation.id)?.delivery;
+    expect(delivery).toMatchObject({ project: ownerProject, engine: "claude", confirmed: true, engineMemory: trialOwnsConversation ? [] : [
+      { kind: "claude-index", hash: crypto.createHash("sha256").update(nativeMemory).digest("hex") },
+    ] });
+  } finally {
+    try { await provider.cleanup(receipt); }
+    finally {
+      registry.close();
+      adopt.mockRestore();
+      controller.registerActiveHost = originalRegister;
+      if (structuredFlag === undefined) delete process.env.LLV_STRUCTURED_HOSTS; else process.env.LLV_STRUCTURED_HOSTS = structuredFlag;
+      if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    }
+  }
+});
+
 test.each(["codex", "claude"] as const)("a %s migration successor confirms its memory delivery and runs in the conversation's CPU cell", async (engine) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), `llv-provider-${engine}-successor-cpu-`));
   roots.push(base);

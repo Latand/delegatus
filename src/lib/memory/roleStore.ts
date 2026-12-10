@@ -18,7 +18,7 @@ import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, reta
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
-import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
+import { curationRevision, curationView, machinePassAuthority, passForConversationAuthority, passIsLive, projectOnlyCuration } from "./curation/store";
 import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleScopeRowKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
@@ -485,15 +485,29 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
   const project = canonicalProject(input.source.project);
   if (project === "*" || Number(input.lessons.length > 0) + Number(input.rewrite !== undefined) + Number(input.none !== null) + Number(input.problem !== undefined) !== 1
     || input.lessons.length > MAX_LESSONS_PER_ATTEMPT || input.lessons.some(lesson => !["role", "project", "machine"].includes(lesson.scope))) throw new RoleMemoryRefusal("LESSON_INVALID", "give exactly one of none, rewrite, lesson or problem for a concrete project");
-  joinMovedScopes(now);
   const lessonScope = (lesson: LessonInput) => lesson.scope === "machine" ? MACHINE_SCOPE
     : lesson.scope === "project" ? projectScope(project)
     : roleScope(project, lesson.role ?? input.source.roleId!);
+  const curatorCorrection = input.correction && input.source.roleId === "curator";
+  const restrictedProject = () => {
+    if (!curatorCorrection) return null;
+    const pass = passForConversationAuthority(input.source.conversationId) ?? { project };
+    return projectOnlyCuration(pass) ? canonicalProject(pass.project) : null;
+  };
+  const checkLessonScopes = () => {
+    const owner = restrictedProject();
+    if (owner && (owner !== project || input.lessons.some(lesson => scopeProject(lessonScope(lesson)) !== owner))) {
+      throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "this curator can write only this project's rules");
+    }
+  };
+  checkLessonScopes();
+  joinMovedScopes(now, curatorCorrection ? () => movedScopeKeysForProject(project) : undefined);
   const rewriteScopes = readableScopes(project, input.source.roleId);
   const legatusScope = crossProjectRoleScope("legatus");
   const policyScopes = input.source.origin === "operator" ? [...rewriteScopes, legatusScope] : rewriteScopes;
   const basePolicy = retentionPolicy(project, input.rewrite ? policyScopes : input.lessons.map(lessonScope));
   const result = roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
+    checkLessonScopes();
     const requested = input.request ? tx.get(requestKey(input.request.pipelineId, input.request.stageId, input.request.attempt)) : null;
     const request = requested?.kind === "request" ? requested : null;
     if (input.request && !request) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "this stage attempt was not asked for a lesson");
@@ -519,6 +533,8 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     if (input.rewrite) {
       const target = readRuleForWrite(tx, input.rewrite.id);
       const scope = target?.kind === "rule" ? canonicalScope(target.scope) : "";
+      const owner = restrictedProject();
+      if (owner && scopeProject(scope) !== owner) throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "this curator can write only this project's rules");
       const held = tx.get(`s:${scope}`);
       const operatorForm = input.source.origin === "operator" && scope === legatusScope
         && target?.state === "active" && (formFromProject(target, project) || holdsMergedProjectForm(target, projectAliasKeys(project)));

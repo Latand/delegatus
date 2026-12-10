@@ -43,7 +43,12 @@ function fixture(name: string, options: { engineMemoryInFirstWeek: boolean; ledg
     else {
       ledger.exec("CREATE TABLE deliveries (sequence INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)");
       // The oldest kept start precedes every window, so the ledger answers for all of them.
-      ledger.query("INSERT INTO deliveries(body) VALUES (?)").run(JSON.stringify({ at: "2026-09-30T00:00:00.000Z", engineMemory: [] }));
+      const putDelivery = ledger.query("INSERT INTO deliveries(body) VALUES (?)");
+      putDelivery.run(JSON.stringify({ at: "2026-09-30T00:00:00.000Z", project: "B", engineMemory: [] }));
+      for (const pipeline of pipelines) for (const run of pipeline.runs) for (const attempt of run.attempts) {
+        putDelivery.run(JSON.stringify({ at: attempt.startedAt, confirmed: true, project: pipeline.project,
+          attempt: { pipelineId: pipeline.id, stageId: run.stageId, attempt: attempt.n }, engineMemory: [] }));
+      }
       ledger.query("INSERT INTO deliveries(body) VALUES (?)").run(JSON.stringify({ at: at(DRAINED, 3), engineMemory: options.engineMemoryInFirstWeek ? [{ kind: "codex-summary", hash: "h", bytes: 1, loadedBytes: 1 }] : [] }));
     }
     ledger.close();
@@ -113,6 +118,16 @@ test("the project command reads its own trial record and excludes the other proj
   expect(report.project).toBe("A");
   expect(report.windows).toHaveLength(1);
   expect(report.windows[0]).toMatchObject({ valid: true, failedReview: { reviewed: 10 }, load: { byProject: { A: 20 } } });
+  const ledger = new Database(path.join(dir, "role-memory", "delivery.sqlite"));
+  try {
+    ledger.run("DELETE FROM deliveries WHERE json_extract(body, '$.attempt.pipelineId') = ?", ["week1-0"]);
+  } finally { ledger.close(); }
+  const uncovered = await runScript([...flags, "--project", "A"]);
+  expect(uncovered.code).toBe(0);
+  expect(JSON.parse(uncovered.stdout)).toMatchObject({
+    windows: [{ valid: false, unverified: ["delivery-ledger-incomplete"] }],
+    decision: { outcome: "pending", usedWindows: [] },
+  });
   const foreign = await runScript([...flags, "--project", "B"]);
   expect(foreign.code).toBe(2);
   expect(foreign.stderr).toContain("project has no recorded trial");

@@ -43,14 +43,18 @@ function lane(id: string, build: MetricsAttempt[], review: MetricsAttempt[], pro
 // A ledger whose oldest kept start precedes every fixture window.
 const LEDGER = [{ at: "2026-09-01T00:00:00.000Z", engineMemory: [] }];
 const input = (pipelines: MetricsPipeline[], extra: Partial<MetricsInput> = {}): MetricsInput => ({ pipelines, memory: [], imports: [], deliveries: LEDGER, ...extra });
+const receipts = (pipelines: MetricsPipeline[]) => pipelines.flatMap(pipeline => pipeline.runs.flatMap(run => run.attempts.flatMap(attempt =>
+  attempt.startedAt ? [{ at: attempt.startedAt, confirmed: true, conversationId: attempt.conversationId,
+    attempt: { pipelineId: pipeline.id, stageId: run.stageId, attempt: attempt.n }, engineMemory: [] }] : [])));
+const pilotInput = (pipelines: MetricsPipeline[]) => input(pipelines, { deliveries: receipts(pipelines) });
 /** A read time after every fixture window's review grace. */
 const LATE = "2026-11-01T00:00:00.000Z";
 
 test("the decision, guards and load are invariant to a second project's work", () => {
-  const baseline = lane("own-base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3))], "old-A");
-  const trial = lane("own-trial", [builder(1, at(TRIAL, 1))], [reviewer(1, at(TRIAL, 3))]);
+  const baseline = lane("own-base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3), { verdict: { status: "pass" } })], "old-A");
+  const trial = lane("own-trial", [builder(1, at(TRIAL, 1))], [reviewer(1, at(TRIAL, 3), { verdict: { status: "pass" } })]);
   const scope = { key: "A", canonical: (key: string) => key === "old-A" ? "A" : key };
-  const own = input([baseline, trial]);
+  const own = pilotInput([baseline, trial]);
   const expected = weeklyReport(own, BASE, [TRIAL], LATE, scope);
   const foreign = Array.from({ length: 20 }, (_, i) => lane(`foreign-${i}`, [builder(1, at(TRIAL, i + 1), { effectiveRole: { roleId: "builder", model: "changed" } })],
     [reviewer(1, at(TRIAL, i + 3), { verdict: { status: "fail" } })], "B"));
@@ -58,7 +62,7 @@ test("the decision, guards and load are invariant to a second project's work", (
     memory: [{ kind: "rule", id: "foreign-budget", scope: "role:B:builder", departures: [{ at: at(TRIAL, 2), reason: "budget", curated: false }] }],
     imports: [{ kind: "import", project: "B", legacyGenerations: [trial.runs[0].attempts[0].sessionId] },
       { kind: "candidate", occurrences: [{ project: "B" }], dispositions: [{ at: at(TRIAL, 1), kind: "adopt" }] }],
-    deliveries: [...LEDGER, { at: at(TRIAL, 2), attempt: { pipelineId: "foreign-0" }, engineMemory: ["foreign hash"] }],
+    deliveries: [...receipts([baseline, trial]), ...receipts(foreign), ...LEDGER, { at: at(TRIAL, 2), attempt: { pipelineId: "foreign-0" }, engineMemory: ["foreign hash"] }],
   });
   const scoped = weeklyReport(data, BASE, [TRIAL], LATE, scope);
   expect(scoped).toEqual(expected);
@@ -66,15 +70,33 @@ test("the decision, guards and load are invariant to a second project's work", (
   expect(scoped.windows[0]).toMatchObject({ load: { attemptsStarted: 2, byProject: { A: 2 } }, guards: { engineMemoryStarts: 0 }, valid: true });
   expect(scoped.decision.outcome).toBe("delegatus");
   expect(weeklyReport(data, BASE, [TRIAL], LATE).decision.outcome).not.toBe(scoped.decision.outcome);
-  expect(weeklyReport({ ...data, deliveries: [...LEDGER, { at: at(TRIAL, 2), project: "A", engineMemory: ["target hash"] }] }, BASE, [TRIAL], LATE, scope)
+  expect(weeklyReport({ ...data, deliveries: [...receipts([baseline, trial]), { at: at(TRIAL, 2), project: "A", engineMemory: ["target hash"] }] }, BASE, [TRIAL], LATE, scope)
     .windows[0].invalidBecause).toContain("engine-memory-loaded");
+});
+
+test("foreign receipts and prepared starts cannot fill gaps in the selected project's delivery ledger", () => {
+  const base = presetLane("base", at(BASE, 1), { engine: "codex", model: "m1" });
+  const trial = presetLane("pilot", at(TRIAL, 1), { engine: "codex", model: "m1" });
+  const foreign = { ...trial, project: "B", id: "foreign" };
+  const ownTrial = receipts([trial]);
+  const data = input([base, trial, foreign], { deliveries: [
+    { ...LEDGER[0]!, project: "B" }, ...receipts([base, foreign]),
+    { ...ownTrial[0]!, project: "A", confirmed: false },
+    { ...ownTrial[1]!, project: "B" },
+  ] });
+  const scope = { key: "A" };
+  const report = weeklyReport(data, BASE, [TRIAL], LATE, scope);
+  expect(report.windows[0]).toMatchObject({ valid: false, failedReview: { reviewed: 1 }, guards: { engineMemoryStarts: null }, unverified: ["delivery-ledger-incomplete"] });
+  expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [], heldWindows: [{ index: 0, because: ["delivery-ledger-incomplete"] }] });
+  expect(weeklyReport({ ...data, deliveries: [...receipts([base, foreign]), ...ownTrial] }, BASE, [TRIAL], LATE, scope).decision.outcome).toBe("delegatus");
+  expect(weeklyReport({ ...data, deliveries: [...receipts([foreign]), ...ownTrial] }, BASE, [TRIAL], LATE, scope).decision.reason).toContain("project baseline is unverified");
 });
 
 test("the project week holds the same scaffold and preset across the comparison", () => {
   const baseline = lane("base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3))]);
   const attempt = builder(1, at(TRIAL, 1), { effectiveRole: { roleId: "builder", engine: "codex", model: "m3", promptScaffold: "changed scaffold" } });
   const trial = lane("trial", [attempt], [reviewer(1, at(TRIAL, 3))]);
-  const report = weeklyReport(input([baseline, trial]), BASE, [TRIAL], LATE, { key: "A", endedAt: at(TRIAL, 60) });
+  const report = weeklyReport(pilotInput([baseline, trial]), BASE, [TRIAL], LATE, { key: "A", endedAt: at(TRIAL, 60) });
   expect(report.windows[0].invalidBecause).toEqual(["held-still-changed", "preset-changed", "trial-ended-early"]);
   expect(report.decision.outcome).toBe("pending");
 });
@@ -477,22 +499,29 @@ const presetLane = (id: string, start: string, runtime: { engine: string; model:
 test.each(["model", "effort"] as const)("a changed explicit %s with comparable load withholds the project recommendation", field => {
   const baseline = { engine: "codex", model: "m1", effort: "high" };
   const unchanged = [presetLane("base", at(BASE, 1), baseline, baseline), presetLane("trial", at(TRIAL, 1), baseline, baseline)];
-  expect(weeklyReport(input(unchanged), BASE, [TRIAL], LATE, { key: "A" }).decision.outcome).toBe("delegatus");
+  expect(weeklyReport(pilotInput(unchanged), BASE, [TRIAL], LATE, { key: "A" }).decision.outcome).toBe("delegatus");
   const runtime = { ...baseline, [field]: field === "model" ? "m2" : "medium" };
   const changed = [unchanged[0]!, presetLane("trial", at(TRIAL, 1), runtime, runtime)];
-  const report = weeklyReport(input(changed), BASE, [TRIAL], LATE, { key: "A" });
+  const report = weeklyReport(pilotInput(changed), BASE, [TRIAL], LATE, { key: "A" });
   expect(report.windows[0]).toMatchObject({ valid: false, load: { attemptsStarted: 2 }, invalidBecause: ["comparison-variants-changed"] });
   expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [] });
 });
 
-test("a reviewer model change during the review grace withholds the project recommendation", () => {
-  const base = lane("base", [builder(1, at(BASE, 165))], [reviewer(1, at(BASE, 170))]);
-  const review = reviewer(1, at(TRIAL, 170), { effectiveRole: { roleId: "reviewer", engine: "codex", model: "m3", promptScaffold: "reviewer scaffold" } });
-  const trial = lane("trial", [builder(1, at(TRIAL, 165))], [review]);
-  const report = weeklyReport(input([base, trial]), BASE, [TRIAL], LATE, { key: "A" });
-  expect(report.windows[0]).toMatchObject({ failedReview: { reviewed: 1 }, invalidBecause: ["preset-changed"] });
-  expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [] });
-});
+for (const roleId of ["reviewer", "verifier"]) {
+  test(`a ${roleId} model change during the review grace withholds the project recommendation`, () => {
+    const gate = (window: typeof BASE, model: string) => reviewer(1, at(window, 170), {
+      verdict: { status: "pass" }, effectiveRole: { roleId, engine: "codex", model, promptScaffold: "gate scaffold" },
+    });
+    const base = lane("base", [builder(1, at(BASE, 165))], [gate(BASE, "m2")]);
+    const trial = lane("trial", [builder(1, at(TRIAL, 165))], [gate(TRIAL, "m3")]);
+    const scope = { key: "A" };
+    const report = weeklyReport(pilotInput([base, trial]), BASE, [TRIAL], LATE, scope);
+    expect(report.windows[0]).toMatchObject({ failedReview: { reviewed: 1 }, invalidBecause: ["preset-changed"], unverified: [] });
+    expect(report.decision).toMatchObject({ outcome: "pending", usedWindows: [] });
+    const unchanged = lane("trial", [builder(1, at(TRIAL, 165))], [gate(TRIAL, "m2")]);
+    expect(weeklyReport(pilotInput([base, unchanged]), BASE, [TRIAL], LATE, scope).decision.outcome).toBe("delegatus");
+  });
+}
 
 test("§6.5: a builder or reviewer preset changed inside the week invalidates it and keeps it out of the decision", () => {
   const early = Array.from({ length: 6 }, (_, i) => presetLane(`early-${i}`, at(TRIAL, 1 + i), { engine: "codex", model: "m1" }));

@@ -105,6 +105,25 @@ test("a write for the previous project cannot change the newly opened project's 
   expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
 });
 
+test.each(["en", "uk"] as const)("%s: Settings displays the inherited sync schedule, off state and failure", async lang => {
+  setLocale(lang);
+  const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
+  for (const [patch, expected] of [
+    [{ lastAt: null }, t("memorySource.sync.never")],
+    [{ intervalHours: 0 }, t("memorySource.sync.off")],
+    [{ failure: "interrupted" }, t("memorySource.sync.failed", { reason: t("memorySource.reason.interrupted") })],
+  ] as const) {
+    serve(() => ({ ...VIEWS.engines, project: "atlas", sync: { ...VIEWS.engines.sync, ...patch } }));
+    const host = await render();
+    expect(stateOf(host)).toBe("engines");
+    expect(lineOf(host)).toContain(expected);
+    expect(puts).toEqual([]);
+    await act(async () => { root!.unmount(); });
+    host.remove();
+    root = undefined;
+  }
+});
+
 test.each(["en", "uk"] as const)("%s: Settings offers a separate installation reversal and reloads the project on success", async lang => {
   setLocale(lang);
   const inherited = { project: "atlas", choice: "delegatus", phase: "active", orchestrator: false } satisfies MemorySourceView;

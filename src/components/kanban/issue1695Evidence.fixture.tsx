@@ -4854,13 +4854,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const base = { project: PROJECT, choice: null, phase: null, orchestrator: true };
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body));
+      if (scene === "memory-project-inherited-refused" && body.source === "engines" && Object.keys(body).length === 1) return json({ error: "write_failed" }, 409);
       if (body.project !== PROJECT || body.undo !== trial.id) return json({ error: "wrong project or trial" }, 400);
       return scene === "memory-project-refused" ? json({ error: "write_failed" }, 409)
         : json({ ...base, trial: { ...trial, undo: { at: "2026-10-26T00:00:00.000Z", by: "operator" } } });
     }
     if (url.searchParams.get("project") !== PROJECT) return json({ error: "wrong project" }, 400);
     if (scene === "memory-project-default") return json(base);
-    if (scene === "memory-project-inherited") return json({ ...base, choice: "delegatus", phase: "active" });
+    if (scene === "memory-project-inherited" || scene === "memory-project-inherited-refused") return json({ ...base, choice: "delegatus", phase: "active" });
     if (scene === "memory-project-importing") return json({ ...base, choice: "delegatus", phase: "importing", trial, import: {
       counts: { files: 566, parts: 575, pendingFiles: 446, pendingParts: 455, pendingLoadedParts: 231, adopted: 80, dropped: 40 },
       remainingGenerations: 0, hold: null,

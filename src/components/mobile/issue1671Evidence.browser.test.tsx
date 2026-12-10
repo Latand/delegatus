@@ -14802,7 +14802,7 @@ describe("memory source settings", () => {
         const viewport = { width, height: width === 360 ? 740 : width === 375 ? 812 : 844 };
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=keys&header=1`, viewport, theme, lang, "reduce", true, 2);
         try {
-          for (const state of MEMORY_SOURCE_FRAME_STATES.filter((state) => !state.startsWith("engines-sync"))) {
+          for (const state of MEMORY_SOURCE_FRAME_STATES) {
             const key = `memory-source-${state}-${lang}-${theme}-${width}`;
             try {
               await seedMemorySourceState(state, undefined, "atlas");
@@ -14815,10 +14815,10 @@ describe("memory source settings", () => {
               await row.waitFor();
               const first = state === "pressed" ? "unchosen" : state === "refused" ? "active" : MEMORY_SOURCE_FRAME_ROW[state];
               await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, first);
-              if (state === "pressed" || state === "refused") {
-                await row.locator("[data-memory-source-switch]").click();
-                await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
-                if (state === "refused") {
+              if (state === "pressed" || state === "refused" || state === "inherited-refused") {
+                await row.locator(state === "inherited-refused" ? "[data-memory-source-reverse-installation]" : "[data-memory-source-switch]").click();
+                if (state !== "inherited-refused") await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
+                if (state !== "pressed") {
                   for (let wait = 0; wait < 100 && !releaseWrite; wait++) await page.waitForTimeout(20);
                   (releaseWrite as (() => void) | null)?.(); releaseWrite = null;
                   await row.locator("[data-memory-source-failed]").waitFor();
@@ -14871,14 +14871,15 @@ describe("memory source settings", () => {
               const view = state === "read-failed" ? null : await (await GET(new Request(`${server.base}api/memory/source?project=atlas`))).json();
               const words = state === "read-failed" ? memorySourceLine(null, true, t, lang)
                 : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang, undefined, true);
-              const expected = state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
+              const expected = state === "inherited-refused" ? `${t("memorySource.restoreInstallationFailed")} ${words}`
+                : state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
               readings.push({ key, state, lang, theme, width, file: `${key}.png`, expected, pageErrors: [...pageErrors], ...geometry });
               if (geometry.rowState !== MEMORY_SOURCE_FRAME_ROW[state]) failures.push(`${key}: row reads ${geometry.rowState}`);
               if (geometry.line !== expected) failures.push(`${key}: line «${geometry.line}» is not «${expected}»`);
               if (geometry.title !== t("memorySource.title")) failures.push(`${key}: title «${geometry.title}»`);
               const checked = MEMORY_SOURCE_FRAME_ON[state];
               if (geometry.checked !== (checked === null ? null : String(checked))) failures.push(`${key}: switch reads ${geometry.checked}`);
-              if (state === "inherited" && (!geometry.actionEnabled || geometry.action !== t("memorySource.restoreInstallation") || !geometry.textRanges?.action.length))
+              if (checked === null && (!geometry.actionEnabled || geometry.action !== t("memorySource.restoreInstallation") || !geometry.textRanges?.action.length))
                 failures.push(`${key}: installation reversal is missing or unreadable`);
               if (geometry.cut) failures.push(`${key}: ${geometry.cut} text lines cut by an edge`);
               if (geometry.lineClipped) failures.push(`${key}: the state line is clipped inside its box`);
@@ -14894,8 +14895,11 @@ describe("memory source settings", () => {
           }
         } finally { await context.close(); }
       }
-      /* Each frame pressed once: the held press and the refused one. */
-      if (writes.length !== 2 * 2 * 3 * 2 || writes.some((body) => JSON.stringify(body) !== JSON.stringify({ project: "atlas", source: "delegatus" }) && JSON.stringify(body) !== JSON.stringify({ project: "atlas", undo: "frame-refused" }))) failures.push(`writes ${JSON.stringify(writes.slice(0, 4))} (${writes.length})`);
+      for (const expected of [{ project: "atlas", source: "delegatus" }, { project: "atlas", undo: "frame-refused" }, { source: "engines" }]) {
+        const count = writes.filter(body => JSON.stringify(body) === JSON.stringify(expected)).length;
+        if (count !== 2 * 2 * 3) failures.push(`expected 12 presses with ${JSON.stringify(expected)}, got ${count}`);
+      }
+      if (writes.length !== 2 * 2 * 3 * 3) failures.push(`unexpected total writes: ${writes.length}`);
     } finally {
       await browser.close(); server.stop();
       if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;

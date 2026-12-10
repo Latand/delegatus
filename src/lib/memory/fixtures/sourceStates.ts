@@ -22,7 +22,7 @@ import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestrat
    the unchosen and the Delegatus states; the driver holds or refuses the write. */
 export const MEMORY_SOURCE_FRAME_STATES = [
   "unchosen", "unchosen-failed", "preparing", "importing", "importing-held", "draining", "draining-last-held", "draining-held", "active",
-  "active-undone", "active-partly-undone", "inherited",
+  "active-undone", "active-partly-undone", "inherited", "inherited-refused",
   "engines", "engines-sync-off", "engines-sync-failed", "engines-sync-capped", "engines-sync-hourly-never", "read-failed", "pressed", "refused",
 ] as const;
 export type MemorySourceFrameState = typeof MEMORY_SOURCE_FRAME_STATES[number];
@@ -30,12 +30,12 @@ export type MemorySourceFrameState = typeof MEMORY_SOURCE_FRAME_STATES[number];
 /** The row's state attribute each frame must show. */
 export const MEMORY_SOURCE_FRAME_ROW: Record<MemorySourceFrameState, string> = {
   unchosen: "unchosen", "unchosen-failed": "unchosen", preparing: "preparing", importing: "importing", "importing-held": "importing", draining: "draining",
-  "draining-last-held": "draining", "draining-held": "draining", active: "active", "active-undone": "active", "active-partly-undone": "active", inherited: "active", engines: "engines", "engines-sync-off": "engines", "engines-sync-failed": "engines",
+  "draining-last-held": "draining", "draining-held": "draining", active: "active", "active-undone": "active", "active-partly-undone": "active", inherited: "active", "inherited-refused": "active", engines: "engines", "engines-sync-off": "engines", "engines-sync-failed": "engines",
   "engines-sync-capped": "engines", "engines-sync-hourly-never": "engines", "read-failed": "unknown", pressed: "preparing", refused: "active",
 };
 /** The inherited state shows the installation action in place of a project switch. */
 export const MEMORY_SOURCE_FRAME_ON = Object.fromEntries(MEMORY_SOURCE_FRAME_STATES.map((state) =>
-  [state, state === "inherited" ? null : ["preparing", "importing", "draining", "active"].includes(MEMORY_SOURCE_FRAME_ROW[state])])) as Record<MemorySourceFrameState, boolean | null>;
+  [state, state === "inherited" || state === "inherited-refused" ? null : ["preparing", "importing", "draining", "active"].includes(MEMORY_SOURCE_FRAME_ROW[state])])) as Record<MemorySourceFrameState, boolean | null>;
 
 const PROGRESS = { files: 566, parts: 575, pendingFiles: 446, pendingParts: 455, pendingLoadedParts: 231, adopted: 80, dropped: 40 };
 const FRAME_HOST = "frame-host";
@@ -56,7 +56,7 @@ export async function seedMemorySourceState(state: MemorySourceFrameState, now =
     const file = statePath("memory-source.json");
     if (project) {
       const trial = projectMemoryTrialPath(stateDir(), project);
-      if (value?.source === "delegatus" && state !== "inherited") {
+      if (value?.source === "delegatus" && MEMORY_SOURCE_FRAME_ON[state] !== null) {
         const previous = state === "refused" ? { schemaVersion: 1 as const, source: "engines" as const, changedAt: at(400) } : null;
         writeJsonDurably(trial, { project, source: value, previous, startedBy: "operator" } satisfies ProjectMemoryTrial);
         fs.rmSync(file, { force: true });
@@ -82,7 +82,7 @@ export async function seedMemorySourceState(state: MemorySourceFrameState, now =
   switch (state) {
     /* A failed read is the driver's own answer; the state under it is the unchosen one. */
     case "unchosen": case "pressed": case "read-failed": source(null); return;
-    case "inherited":
+    case "inherited": case "inherited-refused":
       await writeImportRows([{ ...record({ progress: DONE, flippedAt: at(60), drainedAt: at(20) }), project: undefined }]);
       source(delegatus("active"));
       return;
@@ -140,7 +140,7 @@ export async function seedMemorySourceState(state: MemorySourceFrameState, now =
         : state === "engines-sync-capped" ? { lastAt: at(25), result: "capped" as const, added: 1 }
         : state === "engines-sync-hourly-never" ? undefined
         : { lastAt: at(180), result: "ok" as const, added: 4 };
-      await writeImportRows([record({ progress: DONE, flippedAt: at(60), drainedAt: at(20), remainingGenerations: [], ...(sync ? { sync } : {}) })]);
+      await writeImportRows([record({ project: undefined, progress: DONE, flippedAt: at(60), drainedAt: at(20), remainingGenerations: [], ...(sync ? { sync } : {}) })]);
       source({ ...delegatus("active"), source: "engines", changedAt: at(10) });
       return;
     }

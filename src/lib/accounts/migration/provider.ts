@@ -46,6 +46,7 @@ interface StructuredHostPublicationInput {
   receipt: ProviderReceipt;
   target: AccountContext;
   profile: LaunchProfile;
+  memoryProject?: string | null;
   registry: AgentRegistry;
   ownsOperation?: () => Promise<boolean>;
   assertCurrent?: () => void;
@@ -530,7 +531,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     // A migration successor never widens native delegation, regardless of the
     // source profile, so its memories feature follows that denied policy.
     assertAdoptionCurrent();
-    const project = memoryLaunchProject(input.profile.project ?? input.profile.learnedRules?.project, input.profile.cwd);
+    const project = memoryLaunchProject(input.memoryProject ?? input.profile.learnedRules?.project, input.profile.cwd);
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true, project);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, project, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
@@ -709,7 +710,7 @@ async function publishClaudeSuccessorHost(
       () => tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId, guard.LLV_STAGE_GIT_RECEIPT),
     );
     const launchPaths = claudeHostLaunchPaths(input.target);
-    const project = memoryLaunchProject(input.profile.project ?? input.profile.learnedRules?.project, input.profile.cwd);
+    const project = memoryLaunchProject(input.memoryProject ?? input.profile.learnedRules?.project, input.profile.cwd);
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, project, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
@@ -1742,6 +1743,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         receipt,
         target,
         profile,
+        memoryProject,
         registry,
         ownsOperation: input.ownsOperation,
         assertCurrent: input.assertCurrent,

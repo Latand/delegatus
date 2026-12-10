@@ -8324,7 +8324,7 @@ async function memorySourceMain(): Promise<void> {
         return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "write_failed" }) });
       });
       try {
-        for (const [state, place] of [...MEMORY_SOURCE_FRAME_STATES.filter((state) => !state.startsWith("engines-sync")).map((one) => [one, "project"] as const), ["unchosen", "overview"] as const]) {
+        for (const [state, place] of [...MEMORY_SOURCE_FRAME_STATES.map((one) => [one, "project"] as const), ["unchosen", "overview"] as const]) {
           const tag = `memory-source-${state}-${lang}-${colorScheme}-${width}${place === "overview" ? "-overview" : ""}`;
           try {
             await seedMemorySourceState(state, undefined, project);
@@ -8347,15 +8347,16 @@ async function memorySourceMain(): Promise<void> {
             await row.waitFor();
             const first = state === "pressed" ? "unchosen" : state === "refused" ? "active" : MEMORY_SOURCE_FRAME_ROW[state];
             await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, first, { timeout: 30_000 });
-            if (state === "pressed" || state === "refused") {
-              await row.locator("[data-memory-source-switch]").click();
-              await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
-              if (state === "refused") {
+            if (state === "pressed" || state === "refused" || state === "inherited-refused") {
+              await row.locator(state === "inherited-refused" ? "[data-memory-source-reverse-installation]" : "[data-memory-source-switch]").click();
+              if (state !== "inherited-refused") await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, state === "pressed" ? "preparing" : "engines");
+              if (state !== "pressed") {
                 for (let wait = 0; wait < 100 && !releaseWrite; wait++) await page.waitForTimeout(20);
                 (releaseWrite as (() => void) | null)?.(); releaseWrite = null;
                 await row.locator("[data-memory-source-failed]").waitFor();
               }
             }
+            await row.scrollIntoViewIfNeeded();
             await page.mouse.move(1, 890);
             await page.waitForTimeout(150);
             const geometry = await page.evaluate(() => {
@@ -8363,9 +8364,11 @@ async function memorySourceMain(): Promise<void> {
               const host = panel.querySelector<HTMLElement>("[data-header-menu-memory-source]")!;
               const line = host.querySelector<HTMLElement>("[data-memory-source-line]")!;
               const title = host.querySelector<HTMLElement>("[data-memory-source-title]")!;
-              const control = host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
+              const action = host.querySelector<HTMLButtonElement>("[data-memory-source-reverse-installation]");
+              const control = action ?? host.querySelector<HTMLElement>("[data-memory-source-switch]")!;
               const box = panel.getBoundingClientRect();
-              const bounds = { top: Math.max(box.top, 0), bottom: Math.min(box.bottom, innerHeight), left: Math.max(box.left, 0), right: Math.min(box.right, innerWidth) };
+              const clip = host.closest("[data-settings-scroller]")?.getBoundingClientRect() ?? box;
+              const bounds = { top: Math.max(clip.top, 0), bottom: Math.min(clip.bottom, innerHeight), left: Math.max(clip.left, 0), right: Math.min(clip.right, innerWidth) };
               const rects = (element: HTMLElement) => {
                 const out: DOMRect[] = [];
                 const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -8376,8 +8379,8 @@ async function memorySourceMain(): Promise<void> {
                 }
                 return out;
               };
-              const lineRects = rects(line), titleRects = rects(title);
-              const cut = [...lineRects, ...titleRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
+              const lineRects = rects(line), titleRects = rects(title), actionRects = action ? rects(action) : [];
+              const cut = [...lineRects, ...titleRects, ...actionRects].filter((rect) => rect.top < bounds.top - 0.5 || rect.bottom > bounds.bottom + 0.5 || rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5).length;
               const s = control.getBoundingClientRect();
               const overlaps = [...lineRects, ...titleRects].filter((rect) => rect.left < s.right && rect.right > s.left && rect.top < s.bottom && rect.bottom > s.top).length;
               /* A neighbouring row's text under this row's box would be drawn over. */
@@ -8386,9 +8389,11 @@ async function memorySourceMain(): Promise<void> {
                 .flatMap((node) => rects(node)).filter((rect) => rect.top < r.bottom - 0.5 && rect.bottom > r.top + 0.5 && rect.left < r.right && rect.right > r.left).length;
               return {
                 rowState: host.getAttribute("data-memory-source-state"), checked: control.getAttribute("aria-checked"),
+                action: action?.textContent ?? null, actionEnabled: Boolean(action && !action.disabled),
+                ...(action ? { textRanges: { title: titleRects.map(r => r.toJSON()), line: lineRects.map(r => r.toJSON()), action: actionRects.map(r => r.toJSON()) } } : {}),
                 line: line.textContent ?? "", title: title.textContent ?? "", lines: new Set(lineRects.map((rect) => Math.round(rect.top))).size, cut, overlaps, neighbours,
                 lineClipped: line.scrollWidth > line.clientWidth + 1 || line.scrollHeight > line.clientHeight + 1,
-                switchInside: s.left >= bounds.left - 0.5 && s.right <= bounds.right + 0.5 && s.top >= bounds.top - 0.5 && s.bottom <= bounds.bottom + 0.5,
+                controlBox: s.toJSON(), controlInside: s.width > 0 && s.height > 0 && s.left >= bounds.left - 0.5 && s.right <= bounds.right + 0.5 && s.top >= bounds.top - 0.5 && s.bottom <= bounds.bottom + 0.5,
                 panel: { left: Math.round(box.left), top: Math.round(box.top), width: Math.round(box.width), height: Math.round(box.height) },
                 panelInView: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, panelOverflowX: panel.scrollWidth - panel.clientWidth,
                 rowHeight: Math.round(r.height), colour: getComputedStyle(line.querySelector("span:last-child") ?? line).color,
@@ -8402,18 +8407,22 @@ async function memorySourceMain(): Promise<void> {
             const view = state === "read-failed" ? null : await (await GET(sourceRequest)).json();
             const words = state === "read-failed" ? memorySourceLine(null, true, t, lang)
                 : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang, undefined, true);
-            const expected = state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
+            const expected = state === "inherited-refused" ? `${t("memorySource.restoreInstallationFailed")} ${words}`
+              : state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
             report.frames.push({ tag, state, place, lang, colorScheme, width, file: `${tag}.png`, crop, expected, pageErrors: [...pageErrors], ...geometry });
             const fail = (message: string) => report.failures.push(`${tag}: ${message}`);
             if (geometry.rowState !== MEMORY_SOURCE_FRAME_ROW[state]) fail(`row reads ${geometry.rowState}`);
             if (geometry.line !== expected) fail(`line «${geometry.line}» is not «${expected}»`);
             if (geometry.title !== t("memorySource.title")) fail(`title «${geometry.title}»`);
-            if (geometry.checked !== String(MEMORY_SOURCE_FRAME_ON[state])) fail(`switch reads ${geometry.checked}`);
+            const checked = MEMORY_SOURCE_FRAME_ON[state];
+            if (geometry.checked !== (checked === null ? null : String(checked))) fail(`switch reads ${geometry.checked}`);
+            if (checked === null && (!geometry.actionEnabled || geometry.action !== t("memorySource.restoreInstallation") || !geometry.textRanges?.action.length))
+              fail("installation reversal is missing or unreadable");
             if (geometry.cut) fail(`${geometry.cut} text lines cut by an edge`);
             if (geometry.lineClipped) fail("the state line is clipped inside its box");
-            if (geometry.overlaps) fail(`the switch covers ${geometry.overlaps} text lines`);
+            if (geometry.overlaps) fail(`the control covers ${geometry.overlaps} text lines`);
             if (geometry.neighbours) fail(`${geometry.neighbours} lines of another row lie under this row`);
-            if (!geometry.switchInside) fail("the switch leaves the panel");
+            if (!geometry.controlInside) fail("the control leaves the Settings scroller");
             if (!geometry.panelInView) fail(`the Settings page leaves the window ${JSON.stringify(geometry.panel)}`);
             if (geometry.panelOverflowX > 1) fail(`the panel overflows sideways by ${geometry.panelOverflowX}`);
             if (pageErrors.length) fail(pageErrors.join("; "));
@@ -8425,7 +8434,7 @@ async function memorySourceMain(): Promise<void> {
         }
       } finally { await context.close(); }
     }
-    if (writes !== 2 * 2 * 2 * 2) report.failures.push(`the presses sent ${writes} writes, expected one per pressed and refused frame`);
+    if (writes !== 2 * 2 * 2 * 3) report.failures.push(`the presses sent ${writes} writes, expected one per pressed and refused frame`);
   } finally { await browser?.close(); await stop(server); }
   fs.writeFileSync(path.join(evidenceDir, "readings.json"), JSON.stringify(report, null, 2) + "\n");
   if (report.failures.length) throw new Error(report.failures.join("; "));

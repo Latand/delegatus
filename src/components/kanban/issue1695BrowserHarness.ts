@@ -3158,16 +3158,23 @@ const PLAN_FRAMES = [
 ] satisfies SettingsFrame[];
 
 const SETTINGS_FRAMES: SettingsFrame[] = [
-  ...(["default", "importing", "active", "undo", "refused", "inherited"] as const).map((state): SettingsFrame => ({
+  ...(["default", "importing", "active", "undo", "refused", "inherited", "inherited-refused"] as const).map((state): SettingsFrame => ({
     surface: "window", name: `memory-project-${state}`, scene: `memory-project-${state}`, section: "memory",
     defining: "[data-header-menu-memory-source]",
     steps: async (page) => {
       const row = "[data-header-menu-memory-source]";
       const first = state === "default" ? "unchosen" : state === "importing" ? "importing" : "active";
       await page.locator(`${row}[data-memory-source-state="${first}"]`).waitFor();
-      if (state === "inherited") {
-        await page.locator(`${row} [data-memory-source-reverse-installation]:not([disabled])`).waitFor();
+      if (state === "inherited" || state === "inherited-refused") {
+        const action = page.locator(`${row} [data-memory-source-reverse-installation]:not([disabled])`);
+        await action.waitFor();
         if (await page.locator(`${row} [data-memory-source-switch]`).count()) throw Error("the inherited choice shows a project switch");
+        if (state === "inherited-refused") {
+          await action.click();
+          await page.locator(`${row}[data-memory-source-state="active"] [data-memory-source-failed]`).waitFor();
+          await action.waitFor();
+        }
+        return;
       }
       if (state !== "undo" && state !== "refused") return;
       const control = page.locator("[data-memory-source-switch]");
@@ -3806,7 +3813,7 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
         if (frame.defining && !frame.details && !frame.landed) await page.locator(frame.defining).first().scrollIntoViewIfNeeded().catch(() => undefined);
         const read = await page.evaluate(readSettingsSurface, {
           phone, defining: frame.defining ?? null, absent: frame.absent?.source ?? null, landed: frame.landed === true,
-          captureDefiningText: frame.name === "memory-project-inherited",
+          captureDefiningText: frame.name.startsWith("memory-project-inherited"),
         });
         reading.failures.push(...read.failures);
         reading.end = read.end;

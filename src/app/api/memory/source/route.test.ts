@@ -192,18 +192,30 @@ test("the operator sets the sync interval; other callers and invalid values chan
   expect(readMemorySourceFile()).toBeNull();
 });
 
-test("GET carries the sync schedule in the engines position with a ready import, counts only", async () => {
+test("projects inheriting engines read the installation sync schedule, off state and failure", async () => {
   chooseSource("draining");
   expect((await (await get()).json()).sync).toBeUndefined();
   const { importCollection } = await import("@/lib/memory/importStore");
-  importCollection(true)!.boundedPatch(2, tx => tx.put({ kind: "import", id: "fixture-import", state: "ready", at: "2026-10-17T00:00:00.000Z", previous: null, backup: path.join(root, "backups", "engine-memory", "fixture-import"), files: 1, candidates: 1, parts: 1,
-    sync: { lastAt: "2026-10-22T00:00:00.000Z", result: "ok", added: 3 } }));
+  const record = { kind: "import", id: "fixture-import", state: "ready", at: "2026-10-17T00:00:00.000Z", previous: null, backup: path.join(root, "backups", "engine-memory", "fixture-import"), files: 1, candidates: 1, parts: 1,
+    sync: { lastAt: "2026-10-22T00:00:00.000Z", result: "ok", added: 3 } } as const;
+  const imports = importCollection(true)!;
+  imports.boundedPatch(2, tx => tx.put(record));
   fs.writeFileSync(path.join(root, "memory-source.json"), JSON.stringify({ ...readMemorySourceFile(), source: "engines" }));
   const body = await (await get()).json();
   expect(body.sync).toEqual({ intervalHours: 24, lastAt: "2026-10-22T00:00:00.000Z", nextAt: expect.any(String), added: 3, capped: false, failure: null });
-  expect(JSON.stringify(body)).not.toContain(root);
+  const scoped = await (await get("atlas")).json();
+  expect(scoped).toMatchObject({ project: "atlas", choice: "engines", sync: { ...body.sync, nextAt: expect.any(String) } });
+  expect(JSON.stringify(scoped)).not.toContain(root);
   expect((await PUT(request({ syncIntervalHours: 0 }))).status).toBe(200);
-  expect((await (await get()).json()).sync).toMatchObject({ intervalHours: 0, nextAt: null });
+  expect((await (await get("atlas")).json()).sync).toMatchObject({ intervalHours: 0, nextAt: null });
+  expect((await PUT(request({ syncIntervalHours: 24 }))).status).toBe(200);
+  imports.boundedPatch(2, tx => tx.put({ ...record, sync: { ...record.sync, result: "failed", reason: "interrupted" } }));
+  expect((await (await get("atlas")).json()).sync).toMatchObject({ intervalHours: 24, failure: "interrupted" });
+  seedSeat();
+  const switching = await PUT(request({ project: "atlas", source: "delegatus" }));
+  expect(switching.status).toBe(200);
+  expect((await switching.json()).sync).toBeUndefined();
+  expect((await (await get("boreal")).json()).sync).toMatchObject({ failure: "interrupted" });
 });
 
 test("an import that failed after the current choice is named on the read; a newer choice or Delegatus hides it", async () => {

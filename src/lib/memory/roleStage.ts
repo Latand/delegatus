@@ -8,6 +8,7 @@ import { lessonRequestLines, type HandedFindings } from "./roleRender";
 import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
 import { assertGenericRule, problemInput } from "./roleProblems";
 import { scopeKind } from "./roleScopes";
+import { passForConversationAuthority } from "./curation/store";
 import { roleMemoryEnabled, roleMemorySelectorEnabled } from "./settings";
 import { operatorMemoryEnabled } from "./operatorMemory";
 import { lessonText, lessonTextLength, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type RewriteInput, type ProblemInput } from "./roleTypes";
@@ -213,11 +214,13 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
 /** Non-pipeline role identity and project come from the authenticated registry caller. */
 export function leaveCorrectionForRole(caller: { project: string | null; conversationId: string; roleId: string | null }, args: LessonAnswerArgs, now = new Date().toISOString()) {
   const roleId = caller.roleId;
-  if (args.correction !== true || !caller.project || caller.project === "*" || !roleId || !(ROLE_IDS as readonly string[]).includes(roleId)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a correction needs a registered role and concrete project");
-  if (!roleMemoryEnabled(caller.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
+  const pass = roleId === "curator" ? passForConversationAuthority(caller.conversationId) : null;
+  const project = pass?.project ?? caller.project;
+  if (args.correction !== true || !project || project === "*" || !roleId || !(ROLE_IDS as readonly string[]).includes(roleId)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a correction needs a registered role and concrete project");
+  if (!roleMemoryEnabled(project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
   const parsed = parseLessons(args, roleId);
-  const result = leaveCorrectionLessons({ source: { origin: "conversation", project: caller.project, roleId, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, now });
-  return { project: caller.project, roleId: caller.roleId, ...result };
+  const result = leaveCorrectionLessons({ source: { origin: "conversation", project, roleId, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, now });
+  return { project, roleId, ...result };
 }
 
 /** The binding supplies the server-resolved operator root conversation and its

@@ -16,7 +16,7 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATI
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { readImportRecord } from "../importStore";
 import { roleMemoryEnabled } from "../settings";
-import { projectMemoryTrial } from "../source";
+import { projectMemoryTrialOpen } from "../source";
 import { legacyDecisionPairs } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
@@ -337,13 +337,8 @@ export function passScopes(project: string): string[] {
   const existing = curationScopes(p).map(row => canonicalScope(row.scope));
   return [...new Set([...ROLE_IDS.map(role => roleScope(p, role)), ...existing, ...ROLE_IDS.map(crossProjectRoleScope), projectScope(p), MACHINE_SCOPE])];
 }
-function projectTrialOpen(project: string): boolean {
-  const trial = projectMemoryTrial(project);
-  return Boolean(trial && !trial.undo && !trial.failed);
-}
-
 export function projectOnlyCuration(pass: Pick<CuratorPass, "project" | "projectOnly" | "importBatch">): boolean {
-  return pass.projectOnly === true || projectTrialOpen(pass.project)
+  return pass.projectOnly === true || projectMemoryTrialOpen(pass.project)
     || Boolean(pass.importBatch && readImportRecord(pass.importBatch.importId)?.project);
 }
 
@@ -363,7 +358,7 @@ const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries
 function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
   const collection = roleMemoryCollection();
   const canonical = canonicalProject(project);
-  const projectOnly = projectTrialOpen(canonical);
+  const projectOnly = projectMemoryTrialOpen(canonical);
   const key = JSON.stringify([statePath("state.sqlite"), canonical, projectOnly]);
   const sourceVersion = curationReadVersion();
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);

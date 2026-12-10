@@ -33,7 +33,7 @@ import { importCandidate } from "../fixtures/import";
 import { selectImportBatch } from "../importCuration";
 import { readImportRecord, writeImportRows } from "../importStore";
 import { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } from "../source";
-import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
+import { leaveCorrectionForRole, leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, versionedRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
@@ -158,6 +158,9 @@ test("after its import drains, a project trial curates its own rules and leaves 
   const before = keys.map(key => memory.get(key));
   const now = CURATION_INTERVAL_MS + 20;
   const ordinary = claimPass({ project, repoDir: null, now: START + now })!;
+  // The caller's cwd points to B, while its pass belongs to A.
+  const curator = { project: formProject, roleId: "curator", conversationId: "conversation_project_curator" };
+  patchPass(ordinary.id, { state: "running", conversationId: curator.conversationId });
   expect(ordinary.importBatch).toBeUndefined();
   expect(ordinary.decisionEvidence).toBeUndefined();
   expect(ordinary.budgetSweepCandidates).toBeUndefined();
@@ -168,6 +171,10 @@ test("after its import drains, a project trial curates its own rules and leaves 
   }
   const rewritten = "Confirm which review surface the current project uses before changing its workflow.";
   applyCuration(ordinary, { scopes: order(ownScope), rewrite: [{ id, rule: rewritten, note: why }] }, at(now + 1), { refreshKnownValues: false });
+  const correction = { rule: "Read the current review record before repeating guidance.", why: "The previous pass carried forward a superseded practice." };
+  expect(() => leaveCorrectionForRole(curator, { correction: true, lesson: { ...correction, scope: "machine" } }, at(now + 1))).toThrow(/only this project's rules/);
+  const left = leaveCorrectionForRole(curator, { correction: true, lesson: { ...correction, scope: "project" } }, at(now + 1)).left[0]!;
+  expect(activeRule(left.id)).toMatchObject({ scope: ownScope, rule: correction.rule, operatorCorrection: true });
   patchPass(ordinary.id, { state: "succeeded", endedAt: at(now + 2) });
   expect(activeRule(id)).toMatchObject({ scope: ownScope, rule: rewritten });
   expect(keys.map(key => memory.get(key))).toEqual(before);

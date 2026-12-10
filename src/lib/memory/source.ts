@@ -74,6 +74,11 @@ export function readMemorySourceFile(project?: string | null): MemorySourceFile 
   });
 }
 
+export function projectMemoryTrialOpen(project: string): boolean {
+  const trial = projectMemoryTrial(project);
+  return Boolean(trial && !trial.undo && !trial.failed);
+}
+
 function readSource(file: string): unknown {
   const cache = host.__delegatusMemorySourceFiles ??= new Map();
   let stat: fs.Stats;

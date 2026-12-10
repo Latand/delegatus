@@ -24,16 +24,17 @@ function hasSeat(project: string) {
 }
 
 function sourceView(project?: string) {
+  const source = memorySource(project);
   const trial = projectMemoryTrial(project);
   const includeImport = !project || trial && !trial.undo && !trial.failed;
   const status = includeImport ? memoryImportStatus(project) : null;
-  const sync = project ? null : memorySyncState();
+  const sync = source.choice === "engines" ? memorySyncState() : null;
   const failure = memoryImportFailure(project);
   const admission = status ? memoryImportAdmissionHold(project) : null;
   const undo = status ? memoryImportUndo(project) : null;
   const imported = status ? { ...status, ...(admission ? { admission } : {}), ...(undo ? { undo } : {}) } : null;
   const body: MemorySourceView = {
-    ...memorySource(project), project, orchestrator: project ? hasSeat(project) : installationHasOrchestrator(),
+    ...source, project, orchestrator: project ? hasSeat(project) : installationHasOrchestrator(),
     ...(trial && !trial.failed ? { trial: { id: trial.source.importId!, startedAt: trial.source.importStartedAt!,
       previousChoice: trial.previous?.source === "engines" ? "engines" : null, drainedAt: trial.source.drainedAt,
       ...(trial.undo ? { undo: { at: trial.undo.at, by: trial.undo.by } } : {}) } } : {}),

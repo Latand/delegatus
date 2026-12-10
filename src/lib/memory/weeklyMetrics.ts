@@ -44,7 +44,8 @@ export interface MetricsDelivery {
   at: string;
   project?: string | null;
   conversationId?: string;
-  attempt?: { pipelineId: string };
+  attempt?: { pipelineId: string; stageId?: string; attempt?: number };
+  confirmed?: boolean;
   engineMemory?: readonly unknown[];
 }
 export interface MetricsInput {
@@ -74,7 +75,7 @@ export interface MetricsProject {
   endedAt?: string;
 }
 
-function projectMetrics(input: MetricsInput, project: MetricsProject) {
+function projectMetrics(input: MetricsInput, project: MetricsProject): MetricsInput {
   const canonical = project.canonical ?? (value => value);
   const belongs = (value: unknown) => typeof value === "string" && canonical(value) === project.key;
   const pipelines = input.pipelines.filter(row => belongs(row.project)).map(row => ({ ...row, project: project.key }));
@@ -87,10 +88,11 @@ function projectMetrics(input: MetricsInput, project: MetricsProject) {
     byConversation.set(attempt.conversationId, projects);
   }
   const attributed = (row: MetricsDelivery) => {
-    if (row.project) return row.project;
-    if (row.attempt && byPipeline.has(row.attempt.pipelineId)) return byPipeline.get(row.attempt.pipelineId);
     const projects = row.conversationId ? byConversation.get(row.conversationId) : undefined;
-    return projects?.size === 1 ? projects.values().next().value : row.project;
+    const inferred = (row.attempt && byPipeline.get(row.attempt.pipelineId))
+      ?? (projects?.size === 1 ? projects.values().next().value : undefined);
+    if (row.project && inferred && canonical(row.project) !== canonical(inferred)) return null;
+    return row.project ?? inferred;
   };
   const ledger = Array.isArray(input.deliveries) ? input.deliveries as readonly MetricsDelivery[] : null;
   const ids = new Set(pipelines.map(row => row.id));
@@ -110,12 +112,7 @@ function projectMetrics(input: MetricsInput, project: MetricsProject) {
     projects: Object.fromEntries(Object.entries(input.workerLimit.projects ?? {}).filter(([key]) => belongs(key)).map(([, row]) => [project.key, row])),
     history: input.workerLimit.history?.filter(row => row.scope === "machine" || belongs(row.project)),
   };
-  const scoped: MetricsInput = { ...input, pipelines, memory, imports, workerLimit, deliveries: ledger ? ledger.filter(row => belongs(attributed(row))) : input.deliveries };
-  return {
-    input: scoped,
-    ledgerFrom: ledger?.reduce((from, row) => Number.isFinite(ms(row.at)) ? Math.min(from, ms(row.at)) : from, Infinity),
-    unattributed: ledger?.filter(row => attributed(row) === undefined && row.engineMemory?.length),
-  };
+  return { ...input, pipelines, memory, imports, workerLimit, deliveries: ledger ? ledger.filter(row => belongs(attributed(row))) : input.deliveries };
 }
 
 const GRACE_MS = 24 * 60 * 60 * 1000;
@@ -229,6 +226,11 @@ function legacyGenerations(imports: MetricsInput["imports"]): Set<string> {
 /** When a window's observations end: reviews and fix rounds count until 24 hours after it (§6.1). */
 export const observedUntil = (window: MetricsWindow) => ms(window.to) + GRACE_MS;
 
+function observedReview(stage: MetricsPipeline["stages"][number] | undefined, attempt: MetricsAttempt, cutoff: number) {
+  const verdict = reviewGate(stage, attempt) ? reviewVerdict(attempt) : null;
+  return verdict?.at && ms(verdict.at) <= cutoff ? verdict : null;
+}
+
 /** A lane is a pipeline whose first builder attempt that no fail edge activated started in the window.
     Every observation of it (review rounds, their findings, fix rounds) ends at the grace cutoff, so a
     closed window's numbers never change with later work. */
@@ -239,8 +241,8 @@ export function laneMetrics(pipeline: MetricsPipeline, window: MetricsWindow): L
     && attempt.activatedBy?.edge !== "fail" && attempt.startedAt).map(({ attempt }) => attempt.startedAt!).sort()[0];
   if (!start || !inside(start, window)) return null;
   const cutoff = observedUntil(window);
-  const rounds = attempts.filter(({ stage, attempt }) => reviewGate(stage, attempt))
-    .flatMap(({ attempt }) => { const verdict = reviewVerdict(attempt); return verdict?.at && ms(verdict.at) <= cutoff ? [verdict] : []; })
+  const rounds = attempts
+    .flatMap(({ stage, attempt }) => { const verdict = observedReview(stage, attempt, cutoff); return verdict ? [verdict] : []; })
     .sort((a, b) => ms(a.at) - ms(b.at));
   const first = rounds[0];
   const reviewed = !!first;
@@ -380,8 +382,42 @@ export function windowDepartures(memory: MetricsInput["memory"], window: Metrics
   return { evictions, adoptedArchived, complete };
 }
 
+type MetricsLaunch = { pipeline: MetricsPipeline; stage: MetricsPipeline["stages"][number] | undefined; stageId: string; attempt: MetricsAttempt };
+
+function projectDeliveryCoverage(ledger: readonly MetricsDelivery[], sample: readonly MetricsLaunch[], window: MetricsWindow) {
+  const byAttempt = new Map<string, MetricsDelivery[]>();
+  const byConversation = new Map<string, MetricsDelivery[]>();
+  const attemptKey = (pipelineId: string, stageId: string, number: number) => JSON.stringify([pipelineId, stageId, number]);
+  const exposed = new Set(ledger.filter(row => inside(row.at, window) && row.engineMemory?.length));
+  for (const row of ledger) {
+    const identity = row.attempt;
+    if (identity?.stageId && identity.attempt !== undefined) {
+      const key = attemptKey(identity.pipelineId, identity.stageId, identity.attempt);
+      const rows = byAttempt.get(key) ?? [];
+      rows.push(row);
+      byAttempt.set(key, rows);
+    } else if (row.conversationId && !identity) {
+      const rows = byConversation.get(row.conversationId) ?? [];
+      rows.push(row);
+      byConversation.set(row.conversationId, rows);
+    }
+  }
+  let complete = true;
+  for (const { pipeline, stageId, attempt } of sample) {
+    const exact = byAttempt.get(attemptKey(pipeline.id, stageId, attempt.n)) ?? [];
+    const legacy = attempt.conversationId ? byConversation.get(attempt.conversationId) ?? [] : [];
+    const from = ms(attempt.startedAt);
+    const cutoff = Math.min(ms(attempt.completedAt) || Infinity, observedUntil(window));
+    const matches = [...exact, ...legacy].filter(row => ms(row.at) >= from && ms(row.at) <= cutoff
+      && (!row.conversationId || !attempt.conversationId || row.conversationId === attempt.conversationId));
+    if (!matches.some(row => row.confirmed !== false && Array.isArray(row.engineMemory))) complete = false;
+    for (const row of matches) if (row.engineMemory?.length) exposed.add(row);
+  }
+  return { complete, exposed: exposed.size };
+}
+
 /** Metrics, load and guards for one window. `baselineAttempts` drives the load guard. */
-export function windowReport(input: MetricsInput, window: MetricsWindow, baselineAttempts?: number, ledgerFrom?: number, project?: string): WindowReport {
+export function windowReport(input: MetricsInput, window: MetricsWindow, baselineAttempts?: number, project?: string): WindowReport {
   const legacy = legacyGenerations(input.imports);
   const lanes: LaneMetrics[] = [];
   let excludedLegacy = 0;
@@ -431,20 +467,23 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
     }
   }
 
-  const started: { pipeline: MetricsPipeline; stage: MetricsPipeline["stages"][number] | undefined; attempt: MetricsAttempt }[] = [];
+  const started: MetricsLaunch[] = [];
   // The outcome counts reviews and fix rounds that completed in the grace
   // period. Their launch conditions belong to this sample too.
-  const graceStarts: typeof started = [];
+  const graceStarts: MetricsLaunch[] = [];
+  const countedReviews = new Set<MetricsLaunch>();
   const reviewedIds = new Set(reviewed.map(lane => lane.pipelineId));
+  const cutoff = observedUntil(window);
   for (const pipeline of input.pipelines) {
     const stages = new Map(pipeline.stages.map(stage => [stage.id, stage]));
     for (const run of pipeline.runs) for (const attempt of run.attempts) {
       if (attempt.historical) continue;
-      const launch = { pipeline, stage: stages.get(run.stageId), attempt };
+      const launch = { pipeline, stage: stages.get(run.stageId), stageId: run.stageId, attempt };
+      const countedReview = project && reviewedIds.has(pipeline.id) && observedReview(launch.stage, attempt, cutoff);
+      if (countedReview) countedReviews.add(launch);
       if (inside(attempt.startedAt, window)) started.push(launch);
       else if (project && reviewedIds.has(pipeline.id) && attempt.startedAt && ms(attempt.startedAt) >= ms(window.to)
-        && (attempt.activatedBy?.edge === "fail" && ms(attempt.startedAt) <= observedUntil(window)
-          || reviewGate(launch.stage, attempt) && ms(reviewVerdict(attempt)?.at ?? "") <= observedUntil(window))) graceStarts.push(launch);
+        && attempt.activatedBy?.edge === "fail" && ms(attempt.startedAt) <= cutoff) graceStarts.push(launch);
     }
   }
   // Concurrency clips every completed attempt that overlaps the window, including one started before it.
@@ -469,7 +508,9 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   const scaffolds = { builder: new Map<string, Set<string>>(), reviewer: new Map<string, Set<string>>() };
   const presets = { builder: new Map<string, Set<string>>(), reviewer: new Map<string, Set<string>>() };
   let incompleteConditions = false;
-  for (const { pipeline, stage, attempt } of [...started, ...graceStarts]) {
+  const sample = [...new Set([...started, ...graceStarts, ...countedReviews])];
+  for (const launch of sample) {
+    const { pipeline, stage, attempt } = launch;
     const role = attempt.effectiveRole;
     const roleId = role?.roleId ?? stage?.effectiveRole?.roleId ?? stage?.role?.roleId;
     if (inside(attempt.startedAt, window)) {
@@ -479,12 +520,15 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
       count(load.byProject, pipeline.project);
       if (role?.roleId === "builder" || role?.roleId === "reviewer") count(load.presets[role.roleId], `${role.engine ?? "unknown"}/${role.model ?? "unknown"}`);
     }
-    // Review gates that lack a recorded role still contribute verdicts.
-    const comparisonRole = project && !roleId && reviewGate(stage, attempt) ? "reviewer" : roleId;
+    // The scoped comparison covers the review gates whose verdicts entered
+    // the sample, including verifiers, and retains their actual role variant.
+    const comparisonRole = project
+      ? countedReviews.has(launch) ? "reviewer" : roleId === "builder" && !reviewGate(stage, attempt) ? "builder" : null
+      : roleId;
     if (comparisonRole !== "builder" && comparisonRole !== "reviewer") continue;
     if (!project && role?.roleId !== comparisonRole) continue;
     if (!role?.engine || !role.model || !role.promptScaffold) incompleteConditions = true;
-    const variant = JSON.stringify([pipeline.project, effectiveRoleParams(comparisonRole, stage?.role?.params), [stage?.engine ?? null, stage?.model ?? null, stage?.effort ?? null]]);
+    const variant = JSON.stringify([pipeline.project, roleId ?? comparisonRole, effectiveRoleParams(roleId ?? comparisonRole, stage?.role?.params), [stage?.engine ?? null, stage?.model ?? null, stage?.effort ?? null]]);
     const hashes = scaffolds[comparisonRole].get(variant) ?? new Set<string>();
     hashes.add(createHash("sha256").update(role?.promptScaffold ?? "").digest("hex"));
     scaffolds[comparisonRole].set(variant, hashes);
@@ -495,14 +539,19 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
 
   const ledger = Array.isArray(input.deliveries) ? input.deliveries as readonly MetricsDelivery[] : null;
   const unverified: string[] = departures.complete ? [] : ["departure-log-incomplete"];
+  let engineMemoryStarts: number | null = null;
   if (!ledger) unverified.push(`delivery-ledger-${(input.deliveries as { unavailable: string }).unavailable}`);
-  else {
+  else if (project) {
+    const evidence = projectDeliveryCoverage(ledger, sample, window);
+    if (!evidence.complete) unverified.push("delivery-ledger-incomplete");
+    if (evidence.complete || evidence.exposed) engineMemoryStarts = evidence.exposed;
+  } else {
     // The ledger keeps its newest starts only. A start before its oldest row may have loaded engine memory unseen.
-    const firstStart = Math.min(...started.flatMap(({ attempt }) => attempt.startedAt ? [ms(attempt.startedAt)] : []));
-    const earliest = ledgerFrom ?? Math.min(...ledger.map(row => ms(row.at)).filter(Number.isFinite));
+    const firstStart = started.reduce((from, { attempt }) => Math.min(from, ms(attempt.startedAt)), Infinity);
+    const earliest = ledger.reduce((from, row) => Number.isFinite(ms(row.at)) ? Math.min(from, ms(row.at)) : from, Infinity);
     if (Number.isFinite(firstStart) && !(earliest <= firstStart)) unverified.push("delivery-ledger-incomplete");
+    engineMemoryStarts = ledger.filter(row => inside(row.at, window) && (row.engineMemory?.length ?? 0) > 0).length;
   }
-  const engineMemoryStarts = ledger ? ledger.filter(row => inside(row.at, window) && (row.engineMemory?.length ?? 0) > 0).length : null;
   const attemptsChange = baselineAttempts ? (started.length - baselineAttempts) / baselineAttempts : null;
   const heldChanges = (input.heldChanges ?? []).filter(at => inside(at, window)).length;
   const changed = (variants: Map<string, Set<string>>) => [...variants.values()].filter(hashes => hashes.size > 1).length;
@@ -623,23 +672,20 @@ function comparisonChanges(base: WindowReport, trial: WindowReport): string[] {
   ];
 }
 
-/** The baseline is reported with its guards but never invalidates a trial window. §6.6 runs over the
-    windows in order and stops before the first one that cannot decide yet: a window still inside its
-    24-hour review grace at `now` (§6.1), or one whose delivery ledger cannot check the §6.5 guard. */
+/** §6.6 stops before the first window awaiting review grace or verification.
+    A scoped decision also requires a verified baseline for the same project. */
 export function weeklyReport(input: MetricsInput, baseline: MetricsWindow, windows: readonly MetricsWindow[], now: string, project?: MetricsProject): WeeklyReport {
   const at = ms(now);
   if (!Number.isFinite(at)) throw Error("the report needs the time it is read at");
-  const scoped = project ? projectMetrics(input, project) : null;
-  const data = scoped?.input ?? input;
-  const base = windowReport(data, baseline, undefined, scoped?.ledgerFrom, project?.key);
+  const data = project ? projectMetrics(input, project) : input;
+  const base = windowReport(data, baseline, undefined, project?.key);
   const reports = windows.map(window => {
-    const report = windowReport(data, window, base.load.attemptsStarted, scoped?.ledgerFrom, project?.key);
+    const report = windowReport(data, window, base.load.attemptsStarted, project?.key);
     if (project) {
       const between = data.heldChanges?.filter(change => inside(change, { from: baseline.to, to: window.from })).length ?? 0;
       report.guards.heldChanges += between;
       report.invalidBecause = [...new Set([...report.invalidBecause, ...comparisonChanges(base, report), ...(between ? ["held-still-changed"] : [])])];
     }
-    if (scoped?.unattributed?.some(row => inside(row.at, window))) report.unverified.push("engine-memory-project-unattributed");
     if (project?.endedAt && ms(project.endedAt) < ms(window.to)) report.invalidBecause.push("trial-ended-early");
     report.valid = report.invalidBecause.length === 0 && report.unverified.length === 0;
     return { ...report, provisional: observedUntil(window) > at };
@@ -649,6 +695,7 @@ export function weeklyReport(input: MetricsInput, baseline: MetricsWindow, windo
     ? [{ index, because: [...report.provisional ? [`reviews-until-${report.observedUntil}`] : [], ...report.unverified] }] : []);
   const held = (reason: string): WeeklyReport["decision"] => ({ outcome: "pending", usedWindows: [], primary: null, corroborating: null, invalidWindows: [], reason, heldWindows });
   if (observedUntil(baseline) > at) return { ...result, decision: held(`the baseline's reviews may still complete until ${base.observedUntil}`) };
+  if (project && base.unverified.length) return { ...result, decision: held(`the project baseline is unverified (${base.unverified.join(", ")})`) };
   const decidable = reports.slice(0, heldWindows[0]?.index ?? reports.length);
   const decision = decide(decisionSample(base), decidable.map(report => ({ sample: decisionSample(report), valid: report.valid, invalidBecause: report.invalidBecause })));
   const next = heldWindows[0];
