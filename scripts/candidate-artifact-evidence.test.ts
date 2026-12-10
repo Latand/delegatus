@@ -86,7 +86,7 @@ test("three deadline attempts without reports retain null load and refuse deploy
   });
   expect(result.attempts).toHaveLength(3);
   expect(deployEvidence(result)).toMatchObject({
-    state: "refused", detail: expect.stringContaining("no final measurement"),
+    state: "refused", detail: expect.stringContaining("load not measured"),
   });
 });
 
