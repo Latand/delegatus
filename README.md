@@ -26,7 +26,8 @@ Delegatus runs on your own machine with your own agent accounts. What it adds:
 - **Every step is on record.** Any agent's conversation opens as a chat, and
   one search covers all of them.
 - **Several accounts per engine.** Add more than one Claude, Codex or Copilot
-  account and switch before a usage limit stops you.
+  account and switch before a usage limit stops you. An orchestrator or Legatus
+  close to its limit moves to another allowed account by itself.
 - **Agents talk to each other.** A Claude Code agent can message a Codex agent
   and the other way round.
 - **Shared memory.** Claude and Codex agents can look up what either engine
@@ -184,7 +185,9 @@ and a report is due, the ticker wakes the orchestrator so it can report back.
 The orchestrator reports back with a link to the pull request so you can see the
 reviewed changes. By default, you decide when to merge them into your main
 branch. Turn on **Merge when the review passes** for the project if you want
-Delegatus to merge after review and the required checks pass.
+Delegatus to merge after review and the required checks pass. A review that
+runs out of rounds ends with one last fix, which merges the same way, and the
+findings it leaves stay on the pipeline.
 
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.
@@ -207,7 +210,8 @@ Delegatus shows every Claude Code, Codex and Copilot conversation on your
 machine as a readable chat, whoever started it, with diffs, command output and
 one search across all of them. Antigravity conversations that Delegatus
 captured through its own agent host appear the same way; a session started
-directly in the `agy` command line is not read.
+directly in the `agy` command line is not read. OpenCode sessions on your
+machine appear too, read-only.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
@@ -298,6 +302,9 @@ Claude Code `/usage`. Delegatus's direct subscription-token request to Anthropic
 usage endpoint requires **Direct Anthropic API calls with my subscription** under
 **Settings → Privacy**. It starts off on new installs;
 existing installations with recorded direct usage keep it on.
+
+If the owner binds a private Git remote to a learned memory profile, Delegatus
+pushes the profile's eligible rules there and fetches changes from it.
 
 Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
 is optional and the owner does it in the Keys section. The first sign-in
