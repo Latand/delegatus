@@ -115,15 +115,26 @@ async function interruptedLegacyMerge() {
   const shared = snapshot(ref(2), changed);
   const { record } = await applyProfileMerge({ base: local, remote: shared });
   expect(record).toMatchObject({ scopes: [], automatic: [], conflicts: [] });
+  // On a shared-base advance the former S3 writer saved the prior base as
+  // parent and omitted localHead. Before this apply that base was the pack tip.
+  expect(record.base).toBe(head);
   const repo = new ProfileRepository(accepted.profileId);
   const git = (...args: string[]) => execFileSync("git", ["--git-dir", repo.directory, ...args], { encoding: "utf8" }).trim();
   expect(git("rev-parse", PROFILE_REF)).toBe(base.ref);
   expect(git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n")).not.toContain(head);
-  return { base: base.ref, head, shared: shared.ref, git };
+  return { base: base.ref, head, shared: shared.ref, repo, git };
 }
 
-test.each(["history", "bundle"])("a legacy merge replays an interrupted local commit through %s", first => inProfileInstall(async root => {
+function withLegacyParent(parent: string | null, check: (db: Database) => Promise<void>) {
+  return withDamagedRow("binding", "$.localHead", undefined, () => withDamagedRow("binding", "$.parent", parent, check));
+}
+
+test.each([
+  ["history", "local"], ["bundle", "local"],
+  ["history", "displaced"], ["bundle", "displaced"],
+])("a legacy merge replays an interrupted local commit through %s with a %s parent", (first, savedParent) => inProfileInstall(async root => {
   const { base, head, shared, git } = await interruptedLegacyMerge();
+  const parent = savedParent === "local" ? base : head;
   const readBundle = async () => {
     const file = path.join(root, "recovered.bundle");
     fs.writeFileSync(file, Buffer.from(await (await exportProfile()).arrayBuffer()));
@@ -132,32 +143,48 @@ test.each(["history", "bundle"])("a legacy merge replays an interrupted local co
   const readHistory = async () => {
     expect((await profileHistory(null)).commits.map(commit => commit.commit)).toEqual([head, base]);
   };
-  await withDamagedRow("binding", "$.localHead", undefined, async () => {
-    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent: base });
+  await withLegacyParent(parent, async () => {
+    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent });
     await (first === "history" ? readHistory() : readBundle());
     expect(git("rev-parse", PROFILE_REF)).toBe(head);
     await readHistory();
     await readBundle();
-    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent: base });
+    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent });
   });
 }));
 
-test("legacy replay refuses a different ref and a pack with a different parent", () => inProfileInstall(async () => {
-  const { base, git } = await interruptedLegacyMerge();
-  git("update-ref", "-d", PROFILE_REF, base);
-  await withDamagedRow("binding", "$.localHead", undefined, async () => {
+test("legacy replay refuses a ref outside the accepted commit's parent transition", () => inProfileInstall(async () => {
+  const { base, head, repo, git } = await interruptedLegacyMerge();
+  const alternate = await repo.commit(base, new Map([["tiles.md", "An alternate set of tiles.\n"]]), new Set(),
+    { added: 1, changed: 0, removed: 0, machine: "Tiles" });
+  await repo.settle(alternate.base, base, () => Buffer.from(alternate.pack!, "base64"));
+  await withLegacyParent(head, async () => {
     await expect(profileHistory(null)).rejects.toThrow("profile_changed");
-    await withDamagedRow("binding", "$.parent", null, async () => {
-      await expect(exportProfile()).rejects.toThrow("profile_changed");
-      expect(git("for-each-ref", "--format=%(objectname)", PROFILE_REF)).toBe("");
+    await expect(exportProfile()).rejects.toThrow("profile_changed");
+    expect(git("rev-parse", PROFILE_REF)).toBe(alternate.base);
+  });
+}));
+
+test("legacy replay refuses a ref moved after the head read", () => inProfileInstall(async () => {
+  const { base, head, git } = await interruptedLegacyMerge();
+  await withLegacyParent(head, async () => {
+    const readHead = ProfileRepository.prototype.head;
+    const race = spyOn(ProfileRepository.prototype, "head").mockImplementationOnce(async function (this: ProfileRepository) {
+      const observed = await readHead.call(this);
+      git("update-ref", "-d", PROFILE_REF, base);
+      return observed;
     });
+    try {
+      await expect(profileHistory(null)).rejects.toThrow("profile_changed");
+      expect(git("for-each-ref", "--format=%(objectname)", PROFILE_REF)).toBe("");
+    } finally { race.mockRestore(); }
   });
 }));
 
 test("legacy replay refuses a generation changed during the Git read", () => inProfileInstall(async () => {
-  const { base, git } = await interruptedLegacyMerge();
+  const { base, head, git } = await interruptedLegacyMerge();
   const { generation } = await getBinding();
-  await withDamagedRow("binding", "$.localHead", undefined, async db => {
+  await withLegacyParent(head, async db => {
     const change = db.query("UPDATE state_rows SET value_json = json_set(value_json, '$.generation', ?) WHERE collection = 'memory_profile_sync' AND row_key = 'binding'");
     const readHead = ProfileRepository.prototype.head;
     const race = spyOn(ProfileRepository.prototype, "head").mockImplementationOnce(async function (this: ProfileRepository) {

@@ -59,18 +59,27 @@ export class ProfileRepository {
     if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
     const head = await this.head();
     if (head === base) return;
-    if (head !== (parent ?? "")) return head;
+    if (!legacyReplay && head !== (parent ?? "")) return head;
     try {
       const pack = acceptedPack();
       if (pack) await this.git(["unpack-objects"], pack);
       if (legacyReplay) {
-        // The binding did not name the target, so verify the ancestry of the pack's commit.
-        const ancestry = await this.git(["rev-list", "--parents", "-n", "1", base]);
-        if (ancestry !== (parent === null ? base : base + " " + parent)) throw new ProfileError("profile_changed", 409);
+        // Legacy S3 could store a shared ref as the parent. Read the original
+        // commit headers so only its actual local parent can authorize replay.
+        const raw = await this.git(["--no-replace-objects", "cat-file", "--batch"], base + "\n");
+        const [object, ...headers] = raw.split("\n\n", 1)[0].split("\n");
+        const parents = headers.filter(line => line.startsWith("parent ")).join("\n");
+        if (!object.startsWith(base + " commit ") || parents !== (head ? "parent " + head : ""))
+          throw new ProfileError("profile_changed", 409);
         legacyReplay.assertCurrent();
       }
-      await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]);
-    } catch (error) { if (await this.head() !== base) throw error; }
+      await this.git(["update-ref", PROFILE_REF, base, head || ZERO]);
+    } catch (error) {
+      const current = await this.head();
+      if (current === base) return;
+      if (legacyReplay && current !== head) throw new ProfileError("profile_changed", 409);
+      throw error;
+    }
   }
 
   /** Reapply the restored projection as a descendant. Its tree is already in

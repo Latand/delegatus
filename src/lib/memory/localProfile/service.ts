@@ -312,8 +312,8 @@ async function committed() {
   const repo = new ProfileRepository(row.profileId);
   if (!row.localHead) {
     if (!row.lastMerge || !row.commitCount) throw new ProfileError("no_commit", 409);
-    // Older merge rows kept only the shared base. The accepted pack identifies
-    // the local commit, and the binding still records its expected Git parent.
+    // Older merge rows reused the base and parent fields for shared history.
+    // The accepted pack identifies the local commit.
     const store = await bindings();
     const assertCurrent = () => {
       if (bindingRow(store)?.generation !== row.generation) throw new ProfileError("profile_changed", 409);
