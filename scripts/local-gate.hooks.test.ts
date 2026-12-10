@@ -7,7 +7,8 @@ import { createGateSandbox, discover, endingOf, gateTemporaryRoot, isolatedEnvir
 import { createHookFixture } from "./local-gate.fixture";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "../src/lib/processIdentity";
-import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
+import { signalFixtureIdentity, stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
+import { GATE_ALLOCATION_FILE } from "../src/lib/gateSandboxProof";
 import { createGateTestFixtures } from "./gateTest.fixture";
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -331,6 +332,24 @@ test("gate creation preserves unrelated filesystem failures and a refused fallba
   expect(calls).toBe(1);
 });
 
+test("a gate removes its fresh allocation when the owner journal cannot be written", () => {
+  const temp = mkdtempSync(path.join(tmpdir(), "gate-registration-")); roots.push(temp);
+  const prior = process.env.LLV_GATE_SANDBOX_RECORD;
+  process.env.LLV_GATE_SANDBOX_RECORD = path.join(temp, "missing", "sandboxes.ndjson");
+  let directory: string | undefined;
+  try {
+    expect(() => createGateSandbox(process.platform, prefix => {
+      directory = mkdtempSync(prefix);
+      return directory;
+    }, { NODE_ENV: "test", TMPDIR: temp })).toThrow();
+    expect(directory).toBeDefined();
+    expect(existsSync(directory!)).toBeFalse();
+  } finally {
+    if (prior === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD;
+    else process.env.LLV_GATE_SANDBOX_RECORD = prior;
+  }
+});
+
 test("the admitted hook credits its caller's completed admission instead of the supervisor's new ledger", () => {
   const budget = cpuWaitBudget({ NODE_ENV: "test" });
   const directory = JSON.parse(budget.env.LLV_CPU_WAIT_ROOTS!).at(-1);
@@ -370,38 +389,52 @@ test("a deadline-killed gate removes the exact sandbox recorded by its creator",
   expect(existsSync(created)).toBeFalse();
 }, 20_000);
 
-test.skipIf(process.platform !== "linux")("the real unadmitted hook owns its sandbox before a deadline", async () => {
-  const f = createHookFixture(root, roots);
-  writeFileSync(path.join(f.dir, "example.ts"), "export const value = 2;\n"); f.git("add", "example.ts");
-  const env = isolatedEnvironment(path.join(f.dir, "isolated"), f.env);
-  delete env.LLV_GATE_SANDBOX_RECORD;
-  env.LLV_OWNED_RUN_TIMEOUT_MS = "10000";
-  const marker = path.join(f.dir, "phase.pid"), allocation = path.join(f.dir, "allocation.json"), recorder = path.join(f.dir, "record.ts");
-  const preload = path.join(f.dir, "observe-allocation.ts");
-  writeFileSync(preload, `import fs from "node:fs"; import path from "node:path"; import {mock} from "bun:test";
-    const allocate=fs.mkdtempSync;
-    mock.module("node:fs",()=>({...fs,default:fs,mkdtempSync:(prefix,options)=>{const directory=allocate(prefix,options);
-      if(path.basename(String(prefix))==="delegatus-local-gate-") fs.writeFileSync(${JSON.stringify(allocation)},JSON.stringify(directory));
-      return directory;}}));`);
-  writeFileSync(recorder, readFileSync(recorder, "utf8") + `\n(await import("node:fs")).writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000); await new Promise(() => {});`);
-  const child = Bun.spawn([process.execPath, "--preload", preload, path.join(root, "scripts/local-gate.ts"), "pre-commit"],
-    { cwd: f.dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  owned.push(captureProcessIdentity(child.pid));
-  const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const [phase] = await recordFixtureIdentities([marker], 8000);
-    const created = JSON.parse(readFileSync(allocation, "utf8"));
-    expect(path.basename(created)).toStartWith("delegatus-local-gate-"); roots.push(created);
-    const code = await Promise.race([child.exited, new Promise<number>(resolve => {
-      timer = setTimeout(() => { child.kill("SIGTERM"); resolve(143); }, 18000);
-    })]);
-    await stopFixtureIdentity(phase!);
-    const [out, error] = await output;
-    expect(code, out + error).not.toBe(0);
-    expect(existsSync(created)).toBeFalse();
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (child.exitCode === null) child.kill("SIGTERM");
-  }
-}, 35_000);
+test.skipIf(process.platform !== "linux").each(["deadline", "SIGHUP", "SIGKILL"] as const)(
+  "the real unadmitted hook settles its sandbox after %s", async stop => {
+    const f = createHookFixture(root, roots);
+    writeFileSync(path.join(f.dir, "example.ts"), "export const value = 2;\n"); f.git("add", "example.ts");
+    const env = isolatedEnvironment(path.join(f.dir, "isolated"), f.env);
+    delete env.LLV_GATE_SANDBOX_RECORD;
+    env.LLV_OWNED_RUN_TIMEOUT_MS = stop === "deadline" ? "10000" : "30000";
+    const marker = path.join(f.dir, "phase.pid"), allocation = path.join(f.dir, "allocation.json"), recorder = path.join(f.dir, "record.ts");
+    const preload = path.join(f.dir, "observe-allocation.ts");
+    writeFileSync(preload, `import fs from "node:fs"; import path from "node:path"; import {mock} from "bun:test";
+      const allocate=fs.mkdtempSync;
+      mock.module("node:fs",()=>({...fs,default:fs,mkdtempSync:(prefix,options)=>{const directory=allocate(prefix,options);
+        if(path.basename(String(prefix))==="delegatus-local-gate-") fs.writeFileSync(${JSON.stringify(allocation)},JSON.stringify({ directory, pid: process.pid }));
+        return directory;}}));`);
+    writeFileSync(recorder, readFileSync(recorder, "utf8") + `\n(await import("node:fs")).writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000); await new Promise(() => {});`);
+    const child = Bun.spawn([process.execPath, "--preload", preload, path.join(root, "scripts/local-gate.ts"), "pre-commit"],
+      { cwd: f.dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const client = captureProcessIdentity(child.pid);
+    owned.push(client);
+    const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [phase] = await recordFixtureIdentities([marker], 8000);
+      const { directory: created, pid } = JSON.parse(readFileSync(allocation, "utf8"));
+      expect(path.basename(created)).toStartWith("delegatus-local-gate-"); roots.push(created);
+      if (stop === "SIGHUP") expect(signalFixtureIdentity(client, "SIGHUP")).toBeTrue();
+      if (stop === "SIGKILL") {
+        expect(pid).not.toBe(child.pid);
+        expect(signalFixtureIdentity(captureProcessIdentity(pid), "SIGKILL")).toBeTrue();
+      }
+      const code = await Promise.race([child.exited, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("hook did not settle after cancellation")), 18000);
+      })]);
+      if (!existsSync(created)) expect(processIdentityMayRun(phase!)).toBeFalse();
+      await stopFixtureIdentity(phase!);
+      const [out, error] = await output;
+      expect(code, out + error).not.toBe(0);
+      expect(child.signalCode).toBeNull();
+      if (stop === "deadline") expect(existsSync(created)).toBeFalse();
+      if (existsSync(created)) {
+        expect(JSON.parse(readFileSync(path.join(created, GATE_ALLOCATION_FILE), "utf8")))
+          .toMatchObject({ directory: created, journal: expect.any(String) });
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (child.exitCode === null) child.kill("SIGTERM");
+    }
+  }, 35_000,
+);

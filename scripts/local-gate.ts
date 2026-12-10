@@ -1,4 +1,5 @@
 import { recordGateSandbox, releaseGateSandbox, retainGateSandbox } from "./gateSandboxRecords";
+import { LOCAL_GATE_SANDBOX_PREFIX } from "../src/lib/gateSandboxProof";
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { AppServerCloudTransport, cloudCheckInputs, cloudRefusalLine, runCloudChecks } from "./cloud-checks";
 import { cloudCheckConfig } from "./cloud-check-config";
@@ -47,12 +48,21 @@ export function createGateSandbox(
   create: (prefix: string) => string = mkdtempSync,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  let directory: string;
   try {
-    return recordGateSandbox(create(path.join(gateTemporaryRoot(platform, env), "delegatus-local-gate-")));
+    directory = create(path.join(gateTemporaryRoot(platform, env), LOCAL_GATE_SANDBOX_PREFIX));
   } catch (error) {
     if (env.NODE_ENV === "test" && env.TMPDIR) throw error;
     if (platform === "win32" || !["EROFS", "EACCES", "ENOENT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw error;
-    return recordGateSandbox(create(path.join("/tmp", "delegatus-local-gate-")));
+    directory = create(path.join("/tmp", LOCAL_GATE_SANDBOX_PREFIX));
+  }
+  try {
+    return recordGateSandbox(directory);
+  } catch (error) {
+    // Nobody has received this directory yet, and the outer runner may
+    // never have received its registration.
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
   }
 }
 
@@ -991,19 +1001,25 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "owned-runner.ts"),
       ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, ...process.execArgv, entry, ...process.argv.slice(2)],
       { cwd: root, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
-    const code = await child.exited;
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+    const forward = (signal: NodeJS.Signals) => child.kill(signal);
+    for (const signal of signals) process.on(signal, forward);
+    let code: number;
+    try { code = await child.exited; }
+    finally { for (const signal of signals) process.off(signal, forward); }
     if (code !== 0) throw new AdmittedGateFailed(code);
     return;
   }
   const sandbox = createGateSandbox();
-  if (mode === "pre-push" && !admitted && !transport) {
-    console.error(`pre-push: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
-  }
   const imagePreparation = publicationPrepare && process.platform === "linux" && process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
-  const peakRss = imagePreparation ? samplePublicationRss() : undefined;
+  let peakRss: ReturnType<typeof samplePublicationRss> | undefined;
   let sandboxRetained = false;
   const cloudIncompleteTestFiles = new Set<string>();
   try {
+    if (mode === "pre-push" && !admitted && !transport) {
+      console.error(`pre-push: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
+    }
+    peakRss = imagePreparation ? samplePublicationRss() : undefined;
     // Pre-push checks see one canonical environment, so a producer's pass and
     // the publication of the same tree share a key (scripts/gate-cache.ts).
     const isolated = isolatedEnvironment(sandbox, mode === "pre-push" ? checkEnvironment(workerEnv) : process.env);
@@ -1247,15 +1263,14 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       writePublicationCheckReceipt(receiptFile!, binding!, fingerprint([publicationInputs!.key, steps, publicationObservationInputs(process.env)]), checkComponents, checksMs, peakRss?.sample(), warningFiles);
     }
   } catch (error) {
-    if (error instanceof UnconfirmedStepExit) {
-      retainGateSandbox(sandbox);
+    if (error instanceof UnconfirmedStepExit || error instanceof ContainmentFailed) {
       sandboxRetained = true;
-      throw error;
+      retainGateSandbox(sandbox);
     }
     throw error;
   } finally {
-    peakRss?.close();
-    if (!sandboxRetained) releaseGateSandbox(sandbox);
+    try { peakRss?.close(); }
+    finally { if (!sandboxRetained) releaseGateSandbox(sandbox); }
   }
 }
 

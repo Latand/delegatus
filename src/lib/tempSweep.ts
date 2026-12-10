@@ -16,7 +16,8 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { OWNED_TEMP_PREFIX } from "@/lib/tempDirs";
 import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
-import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
+import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, gateSandboxOwnerMayRun, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
+import type { CleanerJournal } from "@/lib/cleaner/diskJournal";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 
@@ -191,16 +192,19 @@ function isStrayRoot(root: TempSweepRoot, strayRoots?: readonly string[]): boole
 
 /** The staleness threshold, or null when the operator turned the sweep off
     with `LLV_TEMP_SWEEP_MAX_AGE_HOURS=0`. */
-export function tempSweepMaxAgeMs(env: Readonly<Record<string, string | undefined>> = process.env): number | null {
-  const raw = env.LLV_TEMP_SWEEP_MAX_AGE_HOURS;
-  if (raw === undefined || raw.trim() === "") return DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS * HOUR_MS;
+export function tempSweepMaxAgeMs(env: Readonly<Record<string, string | undefined>> = process.env, zone?: "local-gate"): number | null {
+  const key = zone === "local-gate" ? "LLV_LOCAL_GATE_MAX_AGE_HOURS" : "LLV_TEMP_SWEEP_MAX_AGE_HOURS";
+  const defaultHours = zone === "local-gate" ? 6 : DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS;
+  const minimumHours = zone === "local-gate" ? 0 : 24;
+  const raw = env[key];
+  if (raw === undefined || raw.trim() === "") return defaultHours * HOUR_MS;
   const hours = Number(raw);
-  if (!Number.isFinite(hours) || hours < 0) {
-    console.warn(`[temp sweep] LLV_TEMP_SWEEP_MAX_AGE_HOURS is not a duration; using ${DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS}h`);
-    return DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS * HOUR_MS;
+  if (!Number.isFinite(hours * HOUR_MS) || hours < 0) {
+    console.warn(`[temp sweep] ${key} is not a duration; using ${defaultHours}h`);
+    return defaultHours * HOUR_MS;
   }
-  if (hours > 0 && hours < 24) console.warn("[temp sweep] minimum age is 24h; using 24h");
-  return hours === 0 ? null : Math.max(24, hours) * HOUR_MS;
+  if (hours > 0 && hours < minimumHours) console.warn(`[temp sweep] minimum age is ${minimumHours}h; using ${minimumHours}h`);
+  return hours === 0 ? null : Math.max(minimumHours, hours) * HOUR_MS;
 }
 
 /** One live process, as far as the sweep needs it. */
@@ -759,6 +763,8 @@ export type TempSweepOptions = {
       proof. `provenance` is the durable agent ledger; a row whose inode
       matches orders that tree first and names it in the removal journal. */
   stray?: StrayTempPolicy & { maxRemovals?: number; provenance?: readonly TempProvenanceRow[] };
+  /** The disk cleaner's gate zone. Legacy allocations may lack a journal. */
+  gateSandboxes?: { journal: CleanerJournal };
 };
 
 export type TreeHold = "git-checkout" | "unreadable-tree" | "entry-limit" | "mount-boundary" | "changed-during-inspection" | "evidence" | "socket";
@@ -1161,6 +1167,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   const readScan = () => options.currentScan?.() ?? options.scan ?? scanProcesses(procRoot, extraRoots);
   const scan = readScan();
   const roots = options.roots ?? sweepRoots(scan, ownTempRoots(), procRoot);
+  const gateZone = options.gateSandboxes;
   const inUse = [...new Set(scan.processes.flatMap(process => process.paths.map(entry => path.resolve(entry))))];
   const readWorktrees = () => (options.currentWorktrees?.() ?? options.worktrees ?? []).map(entry => path.resolve(entry));
   const worktrees = readWorktrees();
@@ -1205,7 +1212,8 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     // media files (a dependency's icons, a scratch screenshot) are not that.
     try { inspection = (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
       mounts: (options.mountPoints ?? mountPointsUnder)(candidate, root.via), ignoreRootCtime: afterQuarantine,
-      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}),
+      preserveEvidence: !options.disposable && !stray && !gateZone,
+      ...(stray || gateZone ? { sockets: true } : {}), ...(gateZone ? { git: "linked" as const } : {}),
       // A quarantined tree is mid-removal: its inspection runs to the end.
       ...(afterQuarantine || !options.checkpoint ? {} : { checkpoint: options.checkpoint }) }); }
     catch (error) {
@@ -1287,6 +1295,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     observed.processes.some(proc => options.onlyDirectories ? proc.paths.some(holds) : processUsesTemp(proc, holds));
   const detachedHold = (kind: "agent" | "gate", root: TempSweepRoot, original: string, reachable: string, observed: ProcessScan,
     removalBegan = false): ReferenceHold | null => {
+    if (kind === "gate" && gateZone) {
+      if (gateSandboxOwnerMayRun(reachable, original, root.via)) return "gate-owner-unverified";
+      return strayHold(root, original, reachable, observed);
+    }
     const current = root.via ? reachable.slice(root.via.length) : reachable;
     const holds = pathHolds(root, original, current);
     const processHolds = (match: (file: string) => boolean) => observed.processes.some(proc => processUsesTemp(proc, match));
@@ -1335,7 +1347,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     if (reached) return reached;
     // Both temp roots count, whether or not this pass has them to read.
     const strayRoots = [...new Set([...options.stray?.roots ?? SYSTEM_TEMP_ROOTS,
-      ...roots.filter(other => isStrayRoot(other, options.stray?.roots)).map(other => other.path)])];
+      ...roots.filter(other => gateZone || isStrayRoot(other, options.stray?.roots)).map(other => other.path)])];
     const underStrayRoot = pathHolds(root, ...strayRoots);
     return observed.processes.some(proc => proc.uninspectable !== undefined && (!UNINSPECTABLE_DAEMONS.has(proc.uninspectable)
       || processUsesTemp(proc, file => !strayRoots.includes(path.resolve(file)) && underStrayRoot(file))))
@@ -1406,6 +1418,26 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     : path.join(root.via + root.path, `.delegatus-sweep-${randomUUID()}.json`);
   const seenCandidates = new Set<string>();
   const seenAllocations = new Set<string>();
+  const remover = (root: TempSweepRoot, candidate: string, original: string, bytes: number) => {
+    if (!gateZone) return options.remove;
+    return async (trash: string, mutationStarted: () => void) => {
+      const { dev, ino } = fs.lstatSync(trash);
+      const proof = `private local gate workspace idle for ${options.maxAgeMs / HOUR_MS} h with no process references`;
+      gateZone.journal("intent", original, bytes, proof);
+      let started = false;
+      const start = () => { started = true; mutationStarted(); };
+      try {
+        if (trashHolds(root, trash, candidate, bytes) || options.dispatchGuard && !options.dispatchGuard(trash))
+          throw new Error("gate workspace acquired a holder or lost cleanup authority before removal");
+        if (options.remove) await options.remove(trash, start);
+        else await removeTreeWithinAttemptBudget(trash, start, undefined, `${dev}:${ino}`);
+      } catch (error) {
+        if (!started) gateZone.journal("refused", original, bytes, proof);
+        throw error;
+      }
+      gateZone.journal("removed", original, bytes, proof);
+    };
+  };
   const measure: typeof measureBytes = async (directory, seen, includeRoot, excluded, linkedFiles) => {
     try { return await rawMeasure(directory, seen, includeRoot, excluded, linkedFiles, options.checkpoint); }
     catch (error) {
@@ -1445,6 +1477,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         const journal = path.join(root.via + root.path, name);
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
+        if (gateZone && !LOCAL_GATE_SANDBOX_NAME.test(path.basename(row.directory))) continue;
         if (options.onlyDirectories && !options.onlyDirectories.includes(row.directory)) continue;
         if (path.dirname(row.directory) !== root.via + root.path
           || !(isOwnedTempName(path.basename(row.directory)) || detachedOwner(root, path.basename(row.directory))
@@ -1462,11 +1495,12 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         // Attempt retirement accounts for its own replays in its ledger. Only a
         // directory beside the original is walked: a journal can name any path.
         const bytes = left && !options.onlyDirectories && path.dirname(quarantine) === path.dirname(row.directory)
-          && fs.lstatSync(quarantine).isDirectory() ? await measure(quarantine, new Set()) : 0;
+          && fs.lstatSync(quarantine).isDirectory() ? await measure(quarantine, new Set(), !!gateZone) : 0;
         const finished = await finishTreeTrash(journal,
           async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate)
             || (!owner && trashHolds(root, trash, candidate)),
-          options.remove, trash => !trashPolicyHolds(root, trash, owner ? candidate : original) && (!options.dispatchGuard || options.dispatchGuard(trash)),
+          remover(root, candidate, original, bytes),
+          trash => !trashPolicyHolds(root, trash, owner ? candidate : original) && (!options.dispatchGuard || options.dispatchGuard(trash)),
           options.disposable, owner ? trash => !trashHolds(root, trash, candidate, 0, removalBegan) : undefined, options.keepRefusedTrash);
         if (finished) report.trashFinished!++;
         // A removal that emptied its trash and was lost before it dropped the
@@ -1485,6 +1519,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       }
     }
     for (const name of names.sort()) {
+      if (gateZone && !LOCAL_GATE_SANDBOX_NAME.test(name)) continue;
       const stray = !isOwnedTempName(name) && !detachedOwner(root, name) && strayCandidate(root, name);
       if (!isOwnedTempName(name) && !detachedOwner(root, name) && !stray) continue;
       if (options.onlyDirectories && !options.onlyDirectories.includes(path.join(root.path, name))) continue;
@@ -1541,7 +1576,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       if (seenCandidates.has(identity)) continue;
       seenCandidates.add(identity);
       const excluded = accounted.flatMap(checkout => root.via ? [checkout, root.via + checkout] : [checkout]);
-      const includeRoot = candidates.some(other => other.candidate !== candidate && inside(candidate, other.candidate));
+      const includeRoot = !!gateZone || candidates.some(other => other.candidate !== candidate && inside(candidate, other.candidate));
       const keep = async (reason: keyof TempSweepReport["kept"], measured?: number): Promise<boolean> => {
         const bytes = measured ?? await measure(reachable, seenAllocations, includeRoot, excluded);
         if (!namespaceStill(root.anchor, procRoot)) {
@@ -1591,7 +1626,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         continue;
       }
       if (now - newest < maxAgeMs) {
-        await keep("young");
+        await keep("young", gateZone ? 0 : undefined);
         continue;
       }
       const processHolds = (entry: string) => inside(entry, candidate)
@@ -1688,7 +1723,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         // The last boundary: a removal that begins runs to its end.
         pauseHere();
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
-          journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
+          journal: trashJournal(root, candidate), remove: remover(root, candidate, reachable, bytes), disposable: options.disposable,
           ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
           ...(stray ? { stray: true } : {}),
           held: async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate, bytes)

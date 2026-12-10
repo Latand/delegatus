@@ -100,7 +100,7 @@ cache?.close();
 async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" | "memory" }> & { deadline: number }, pause: () => boolean) {
   if (request.kind === "disk-cleaner") {
     const { runCleanerSweep } = await import("./cleaner/diskSweep");
-    return runCleanerSweep(request.sweep);
+    return runCleanerSweep(request.sweep, { checkpoint: pause });
   }
   if (request.kind === "maintenance") {
     // Maintenance consumers use calendar deadlines; only this boundary converts.

@@ -20,6 +20,101 @@ import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
 import { Database } from "bun:sqlite";
 
+test.skipIf(process.platform !== "linux")("the gate zone reclaims only stale, unreferenced private workspaces and journals the bytes", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-gate-")));
+  const names = ["LLV_STATE_DIR", "PORT", "LLV_CLEANER", "LLV_LOCAL_GATE_MAX_AGE_HOURS"] as const;
+  const saved = names.map(name => [name, process.env[name]] as const);
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  delete process.env.PORT;
+  delete process.env.LLV_LOCAL_GATE_MAX_AGE_HOURS;
+  const id = createHash("sha256").update("local gate workspace sweep").digest("hex").slice(0, 36);
+  const now = Date.UTC(2031, 10, 23);
+  const hour = 3600_000;
+  const temp = path.join(root, "temp");
+  let held: number | undefined, late: number | undefined;
+  try {
+    const workspace = (name: string, age = 10, mode = 0o700) => {
+      const directory = path.join(temp, name);
+      fs.mkdirSync(directory, { recursive: true, mode });
+      fs.chmodSync(directory, mode);
+      const payload = path.join(directory, "payload");
+      fs.writeFileSync(payload, Buffer.alloc(8192, 1));
+      fs.utimesSync(payload, (now - age * hour) / 1000, (now - age * hour) / 1000);
+      fs.utimesSync(directory, (now - age * hour) / 1000, (now - age * hour) / 1000);
+      return { directory, payload };
+    };
+    const old = workspace("delegatus-local-gate-aa0001");
+    const active = workspace("delegatus-local-gate-aa0002");
+    const young = workspace("delegatus-local-gate-aa0003", 5);
+    const unrelated = workspace("unrelated-workspace");
+    const shared = workspace("delegatus-local-gate-aa0004", 10, 0o755);
+    const acquired = workspace("delegatus-local-gate-aa0005");
+    const configured = workspace("delegatus-local-gate-aa0006", 7);
+    const symlink = path.join(temp, "delegatus-local-gate-aa0007");
+    fs.symlinkSync(unrelated.directory, symlink);
+    held = fs.openSync(active.payload, "r");
+    const request = { id, class: "local-gate" } as const;
+    const pass = (mode: "on" | "dry-run") => {
+      process.env.LLV_CLEANER = mode;
+      writeJsonDurably(diskCleanerStateFile(), { id, startedAt: now, project: "fixture", mode, episode: null, before: [] });
+    };
+    createCleanerJournal(id);
+    const ports = {
+      gateRoots: [{ path: temp, via: "" }],
+      now: () => now,
+      scan: () => ({
+        ownNamespace: "fixture",
+        processes: [{ pid: process.pid, stamped: false, namespace: "fixture", paths: [held, late]
+          .flatMap(fd => fd === undefined ? [] : [fs.readlinkSync(`/proc/self/fd/${fd}`)]) }],
+      }),
+      gateContainerMounts: async () => {
+        // Acquire a descriptor only after the tree has been quarantined.
+        if (process.env.LLV_CLEANER === "on" && late === undefined && !fs.existsSync(acquired.directory)) {
+          const trash = fs.readdirSync(temp).find(name => name.startsWith(".delegatus-trash-delegatus-local-gate-aa0005-"))!;
+          late = fs.openSync(path.join(temp, trash, "payload"), "r");
+        }
+        return [];
+      },
+    };
+    const journal = () => fs.readFileSync(cleanerJournalFile(id), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    pass("dry-run");
+    expect((await runCleanerSweep(request, ports)).errors).toBe(0);
+    expect(fs.existsSync(old.payload)).toBeTrue();
+    expect(journal()).toEqual([]);
+
+    pass("on");
+    process.env.LLV_LOCAL_GATE_MAX_AGE_HOURS = "8";
+    const unreadable = { pid: 42, namespace: null, stamped: false, paths: [], uninspectable: "fixture-holder" };
+    const denied = await runCleanerSweep(request, { ...ports, scan: () => ({ ownNamespace: "fixture", processes: [unreadable] }) });
+    expect(denied.kept).toContainEqual({ path: old.directory, bytes: 0, reason: "process-scan-unverified" });
+    expect(journal()).toEqual([]);
+    const oldBytes = (fs.statSync(old.directory).blocks + fs.statSync(old.payload).blocks) * 512;
+    const result = await runCleanerSweep(request, ports);
+    expect(result).toMatchObject({ errors: 0, more: false, kept: expect.arrayContaining([
+      expect.objectContaining({ path: active.directory, reason: "process_reference" }),
+      expect.objectContaining({ path: acquired.directory, reason: "process_reference" }),
+    ]) });
+    expect(oldBytes).toBeGreaterThan(0);
+    expect(journal()).toMatchObject([
+      { class: "local-gate", phase: "intent", path: old.directory, bytes: oldBytes },
+      { class: "local-gate", phase: "removed", path: old.directory, bytes: oldBytes },
+    ]);
+    expect(fs.existsSync(old.directory)).toBeFalse();
+    for (const entry of [active, young, unrelated, acquired, configured, shared]) expect(fs.existsSync(entry.payload)).toBeTrue();
+    expect(fs.lstatSync(symlink).isSymbolicLink()).toBeTrue();
+
+    delete process.env.LLV_LOCAL_GATE_MAX_AGE_HOURS;
+    expect((await runCleanerSweep(request, ports)).errors).toBe(0);
+    expect(fs.existsSync(configured.directory)).toBeFalse();
+    expect(fs.existsSync(young.directory)).toBeTrue();
+    expect(journal().at(-1)).toMatchObject({ class: "local-gate", phase: "removed", path: configured.directory });
+  } finally {
+    for (const fd of [held, late]) if (fd !== undefined) fs.closeSync(fd);
+    for (const [name, value] of saved) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("a deferred Cleaner pass loses authority when the configured mode changes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-mode-change-"));
   const saved = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, PORT: process.env.PORT, LLV_CLEANER: process.env.LLV_CLEANER,

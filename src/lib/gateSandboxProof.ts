@@ -13,7 +13,8 @@ import { cpuOwnerStatus } from "./runtime/signalSandboxContext";
 export type SandboxIdentity = { directory: string; dev: number; ino: number; generation?: string };
 export type SandboxRow = SandboxIdentity & { released?: true; retained?: true };
 const GATE_RECORD_DIRECTORY = /^delegatus-gate-record-[A-Za-z0-9]{6}$/;
-export const LOCAL_GATE_SANDBOX_NAME = /^delegatus-local-gate-[A-Za-z0-9]{6}$/;
+export const LOCAL_GATE_SANDBOX_PREFIX = "delegatus-local-gate-";
+export const LOCAL_GATE_SANDBOX_NAME = new RegExp(`^${LOCAL_GATE_SANDBOX_PREFIX}[A-Za-z0-9]{6}$`);
 export const GATE_ALLOCATION_FILE = ".delegatus-gate-allocation.json";
 export const GATE_OWNER_FILE = "owner.json";
 
@@ -43,11 +44,30 @@ export function isSandboxJournal(file: string): boolean {
     && GATE_RECORD_DIRECTORY.test(path.basename(path.dirname(file)));
 }
 
-function ownerEnded(owner: ProcessIdentity | undefined): boolean {
+function validOwner(owner: ProcessIdentity | undefined): owner is ProcessIdentity {
   return !!owner && Number.isSafeInteger(owner.pid) && owner.pid > 0
     && typeof owner.startIdentity === "string" && !!owner.startIdentity
-    && typeof owner.bootEpoch === "string" && !!owner.bootEpoch
-    && cpuOwnerStatus(owner) === "dead";
+    && typeof owner.bootEpoch === "string" && !!owner.bootEpoch;
+}
+
+function ownerEnded(owner: ProcessIdentity | undefined): boolean {
+  return validOwner(owner) && cpuOwnerStatus(owner) === "dead";
+}
+
+/** Older allocations can lack a journal. A current allocation's marker
+ * still protects its creator and the runner that owns its exit cleanup. */
+export function gateSandboxOwnerMayRun(directory: string, original: string, via: string): boolean {
+  try {
+    const stat = fs.lstatSync(directory);
+    const proof = JSON.parse(readPrivateRecord(path.join(directory, GATE_ALLOCATION_FILE), stat.uid, 4096)) as
+      SandboxIdentity & { journal?: string; owner?: ProcessIdentity };
+    if (proof.directory !== original || proof.dev !== stat.dev || proof.ino !== stat.ino) return false;
+    if (validOwner(proof.owner) && !ownerEnded(proof.owner)) return true;
+    if (!proof.journal || !isSandboxJournal(proof.journal)) return false;
+    const ownerFile = path.join(via + path.dirname(proof.journal), GATE_OWNER_FILE);
+    const { owner } = JSON.parse(readPrivateRecord(ownerFile, stat.uid, 4096));
+    return validOwner(owner) && !ownerEnded(owner);
+  } catch { return false; }
 }
 
 /** Authenticate an orphaned allocation against its supervisor's journal.

@@ -5,7 +5,7 @@ import { statePath } from "@/lib/configDir";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { scratchRootAdmitted, scratchRootUseCheck, scratchSelectionRefusal } from "@/lib/runtime/attemptScratchLanes";
-import { retentionUnderTest } from "@/lib/retentionTestSafety";
+import { assertRetentionTestPath, retentionUnderTest } from "@/lib/retentionTestSafety";
 import { AttemptTempStore, sweepAttemptTemps, type AttemptTempOwner, type AttemptTempSweepOptions } from "@/lib/runtime/attemptTempRetention";
 import { attemptTempAuthority } from "@/lib/runtime/attemptTempProduction";
 import { attemptProcessReferencesClear, attemptReferencesClear } from "@/lib/runtime/attemptTempFilesystem";
@@ -14,7 +14,10 @@ import { attemptTempRemaining } from "@/lib/runtime/attemptTempDeadline";
 import { runTemporaryDataSweep } from "@/lib/runtime/temporaryDataProduction";
 import { retentionProcessScan } from "@/lib/selfUpdate/retentionInspection";
 // eslint-disable-next-line no-restricted-imports -- Runs in the leased sweep helper, never on the Viewer loop.
-import { scanProcesses } from "@/lib/tempSweep";
+import { discoverSweepRoots, ownTempRoots, scanProcesses, sweepStaleTempDirs, tempSweepMaxAgeMs, writableRoots,
+  type TempSweepOptions } from "@/lib/tempSweep";
+import { openHostTempRoots } from "@/lib/state/hostTempViews";
+import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { diskCleanerAllowed, readDiskCleanerPass } from "./diskState";
 import { cleanerJournal, diskCleanerStateFile, type CleanerHold, type CleanerSlice } from "./diskJournal";
 
@@ -23,6 +26,7 @@ export type CleanerSweepRequest =
   /** Reads the process inventory alone, before any phase walks. */
   | { id: string; class: "owners" }
   | { id: string; class: "attempt-temp"; after: string }
+  | { id: string; class: "local-gate" }
   | { id: string; class: "evidence" };
 export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boolean;
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
@@ -70,6 +74,9 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   scan?: AttemptTempSweepOptions["scan"];
   containerReferences?: (roots: readonly string[]) => Promise<boolean>;
   now?: () => number;
+  checkpoint?: () => boolean;
+  gateRoots?: TempSweepOptions["roots"];
+  gateContainerMounts?: TempSweepOptions["containerMounts"];
 } = {}): Promise<CleanerSweepResult> {
   const empty = { kept: [], errors: 0, next: null, more: false };
   const pass = readDiskCleanerPass();
@@ -99,6 +106,31 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   }
   if (request.class === "owners") return empty;
   const journal = cleanerJournal(request.id, request.class);
+  if (request.class === "local-gate") {
+    const maxAgeMs = tempSweepMaxAgeMs(process.env, "local-gate");
+    if (maxAgeMs === null) return empty;
+    if (retentionUnderTest() && (!ports.gateRoots || !ports.scan || !ports.gateContainerMounts))
+      throw new Error("disk cleaner gate tests must supply private roots and inventories");
+    for (const root of ports.gateRoots ?? []) assertRetentionTestPath(root.via + root.path);
+    const view = ports.gateRoots
+      ? { roots: ports.gateRoots, close: async () => {} }
+      : await openHostTempRoots(discoverSweepRoots(ownTempRoots()));
+    try {
+      const writable = new Set(writableRoots(view.roots.map(root => root.via + root.path)));
+      const roots = view.roots.filter(root => writable.has(root.via + root.path));
+      const paths = roots.map(root => root.path);
+      const report = await sweepStaleTempDirs({
+        roots, mode, maxAgeMs, now: ports.now, checkpoint: ports.checkpoint,
+        currentScan: () => ports.scan ? scan(paths) : scanProcesses("/proc", paths),
+        containerMounts: ports.gateContainerMounts, dispatchGuard: allowed,
+        gateSandboxes: { journal },
+      });
+      const kept = (report.held ?? []).map(row => ({ path: row.path, bytes: row.bytes, reason: row.reason }));
+      if (unreadable) return stopped(kept, report.errors.length);
+      if (report.paused) throw new SweepWalkDeferred("memory");
+      return { ...empty, kept, errors: report.errors.length, more: report.kept.deferred > 0 };
+    } finally { await view.close(); }
+  }
   if (request.class === "evidence") {
     const report = await runTemporaryDataSweep({ scan, now: ports.now, containerReferences: ports.containerReferences,
       cleaner: { id: request.id, allowed, journal, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },

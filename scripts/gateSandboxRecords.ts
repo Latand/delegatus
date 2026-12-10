@@ -126,7 +126,7 @@ export function retainGateSandbox(directory: string) {
   allocations.delete(key);
 }
 
-export function ownGateSandboxes() {
+export function ownGateSandboxes(canClean: () => boolean = () => true) {
   if (process.env.LLV_GATE_SANDBOX_RECORD) return;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegatus-gate-record-"));
   const record = path.join(root, "sandboxes.ndjson");
@@ -134,6 +134,9 @@ export function ownGateSandboxes() {
   writeRecoveryRecord(path.join(root, GATE_OWNER_FILE), {});
   process.env.LLV_GATE_SANDBOX_RECORD = record;
   process.once("exit", () => {
+    // Leave the allocation and journal available to retention if the
+    // supervisor could not finish draining its command.
+    if (!canClean()) return;
     try {
       const rows = fs.readFileSync(record, "utf8").split("\n").filter(Boolean)
         .map(line => JSON.parse(line) as SandboxIdentity & { released?: true; retained?: true });

@@ -109,7 +109,7 @@ export function measureCleanerSpace(pressure?: DiskPressure, preserveTrigger = f
 }
 
 async function readJournal(id: string) {
-  const removed: Record<DiskCleanerClass, number> = { "attempt-temp": 0, release: 0, evidence: 0 };
+  const removed: Record<DiskCleanerClass, number> = { "attempt-temp": 0, release: 0, evidence: 0, "local-gate": 0 };
   const pending = new Set<string>();
   let errors = 0, removedCount = 0;
   const lines = createInterface({ input: fs.createReadStream(cleanerJournalFile(id)), crlfDelay: Infinity });
@@ -281,7 +281,15 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       }
       if (run.phase === "releases" && mayContinue()) {
         const slice = await attempt(() => ports.releases(run.id));
-        if (slice) { run.phase = "evidence"; writeJsonDurably(file, run); }
+        if (slice) { run.phase = "local-gate"; writeJsonDurably(file, run); }
+      }
+      if (run.phase === "local-gate" && mayContinue()) {
+        const slice = await attempt(() => ports.sweep({ id: run.id, class: "local-gate" }));
+        if (!deferred && !ownersUnreadable) {
+          incomplete ||= !!slice?.more;
+          run.phase = "evidence";
+          writeJsonDurably(file, run);
+        }
       }
       let evidenceMore = run.phase === "evidence";
       for (let page = run.evidenceSlices ?? 0; page < EVIDENCE_SLICES && evidenceMore && mayContinue(); page++) {

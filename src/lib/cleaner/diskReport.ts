@@ -106,7 +106,7 @@ export async function reconcileDiskCleanerReport(passId: string): Promise<boolea
     const pending = readPending();
     const reports = readReports(), index = reports.findIndex(pass => pass.id === passId && pass.finished);
     if (index < 0) return false;
-    const removed: NonNullable<DiskCleanerPass["finished"]>["removed"] = { "attempt-temp": 0, release: 0, evidence: 0 };
+    const removed = { "attempt-temp": 0, release: 0, evidence: 0, "local-gate": 0 };
     const outstanding = new Set<string>();
     let errors = 0;
     const lines = createInterface({ input: fs.createReadStream(cleanerJournalFile(passId)), crlfDelay: Infinity });
@@ -140,7 +140,7 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const kept = result.kept.map(row => `${redactBounded(path.basename(row.path), 120)} (${space(row.bytes)}, ${redactBounded(row.reason, 140)})`);
   return [
     `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${readings.join(", ")}.`,
-    `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
+    `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}, локальні перевірки ${space(result.removed["local-gate"] ?? 0)}.`,
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",
