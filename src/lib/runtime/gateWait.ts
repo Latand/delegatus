@@ -23,7 +23,7 @@ export function logTail(log: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-function readGateMarker(file: string, limit: number): string | null {
+function readGateMarker(file: string, limit: number): { text: string; identity: string } | null {
   let fd: number;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
   catch (error) {
@@ -31,21 +31,24 @@ function readGateMarker(file: string, limit: number): string | null {
     throw error;
   }
   try {
-    const stat = fs.fstatSync(fd);
+    const stat = fs.fstatSync(fd, { bigint: true });
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || process.getuid && stat.uid !== process.getuid())
       throw new Error("invalid gate marker");
     const buffer = Buffer.alloc(limit + 1);
     const size = fs.readSync(fd, buffer);
     if (size > limit) throw new Error("oversized gate marker");
-    return buffer.subarray(0, size).toString("utf8");
+    const current = fs.lstatSync(file, { bigint: true });
+    const identity = (value: typeof stat) => `${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
+    if (identity(stat) !== identity(current)) throw new Error("gate marker changed during read");
+    return { text: buffer.subarray(0, size).toString("utf8"), identity: identity(stat) };
   } finally { fs.closeSync(fd); }
 }
 
-export function readGateExit(log: string): number | null {
+export function readGateExit(log: string): { code: number; identity: string } | null {
   const result = readGateMarker(path.join(directory(log), "exit"), 4);
   if (result === null) return null;
-  if (!/^\d+\n$/.test(result) || Number(result) > 255) throw new Error("invalid gate exit record");
-  return Number(result);
+  if (!/^\d+\n$/.test(result.text) || Number(result.text) > 255) throw new Error("invalid gate exit record");
+  return { code: Number(result.text), identity: result.identity };
 }
 
 export function gateSnapshot(log: string): { state: string; code: number; tail: string } {
@@ -53,14 +56,14 @@ export function gateSnapshot(log: string): { state: string; code: number; tail: 
   const owner = identitySchema.parse(readEnvelope(path.join(dir, "owner.json")));
   const ownerAlive = cpuOwnerStatus(owner) === "alive" && !cpuOwnerExited(owner);
   const tail = logTail(log);
-  const code = readGateExit(log);
-  if (code !== null) return { state: `finished exit=${code}`, code, tail };
+  const exit = readGateExit(log);
+  if (exit) return { state: `finished exit=${exit.code}`, code: exit.code, tail };
   if (!ownerAlive) {
     throw new Error("gate recorder ownership unavailable; no exit result recorded");
   }
   if (fs.existsSync(path.join(dir, "running"))) return { state: "running", code: 124, tail };
   const queued = path.join(dir, "queued");
-  const reason = readGateMarker(queued, TAIL_BYTES) ?? tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
+  const reason = readGateMarker(queued, TAIL_BYTES)?.text ?? tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
   // A slot-only wait is eligible at the head of the CPU queue; the admission
   // helper prints an ordinal when pressure or another ticket holds it back.
   const position = reason?.match(/\b(\d+)(?:st|nd|rd|th)\b/)?.[1]

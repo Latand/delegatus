@@ -3,8 +3,9 @@ import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type Brie
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
-import { closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRuns,
-  recordedBackgroundWait, recordedCheckState } from "./stageRecordedChecks";
+import { closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRun, readStageCheckRuns,
+  recordedBackgroundWait, recordedCheckState, type StageCheckRun, type StageCheckWait } from "./stageRecordedChecks";
+import { logTail } from "@/lib/runtime/gateWait";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -3986,7 +3987,7 @@ async function settleOnRecordedReport(
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
   if (attempt.report.verdict.status !== "needs_decision" && active !== false
-    && await holdForRecordedChecks(pipeline, attempt, ports, persist)) return true;
+    && await holdForRecordedChecks(pipeline, stage, attempt, durable ?? null, ports, persist)) return true;
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
@@ -8711,43 +8712,183 @@ async function requestStageVerdictOnce(
   return "asked";
 }
 
+const STAGE_CHECK_DELIVERY_WAIT_MS = 3 * 60_000;
+
+function harnessOwesCheckTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null, now: number): boolean {
+  return attempt.effectiveRole.engine === "claude" && Boolean(durable
+    && (liveBackgroundTasks(durable.backgroundTasks ?? [], now).length
+      || durable.backgroundReportedAt && durable.backgroundReportedAt >= (durable.lastAgentEventAt ?? 0)));
+}
+
+function stageCheckExit(run: StageCheckRun | null): string | null {
+  if (run?.kind === "finished") return `finished exit=${run.code}`;
+  if (run?.kind === "interrupted") return "recorder ended with no exit; result unknown";
+  return null;
+}
+
+function stageCheckTurnAt(durable: StageTurnEvidence | null): number {
+  return Math.max(durable?.message?.ts ?? 0, durable?.lastAgentOutputAt ?? 0);
+}
+
+async function deliverStageCheck(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, row: StageCheckWait,
+  run: StageCheckRun, exit: string, durable: StageTurnEvidence | null, ports: PipelinePorts, persist: () => void | Promise<void>,
+): Promise<void> {
+  const { conversationId, agentPath, launchId } = attempt;
+  if (!conversationId || !agentPath || !launchId || !ports.resumeSeveredTurn) return;
+  const now = ports.now();
+  const runtimeFence = stageCompletionRuntimeFence(attempt);
+  const control = pipeline.controlGeneration;
+  const reserved = row.delivery;
+  const exitIdentity = run.kind === "finished" ? run.exitIdentity : null;
+  const delivery = row.delivery ??= {
+    key: `stage-check-${pipeline.id}-${stage.id}-${attempt.n}-${row.runId}`,
+    exit, exitIdentity, text: stageCheckMessage(run, exit), turnAt: stageCheckTurnAt(durable),
+    requestedAt: now, refusals: 0, nextAt: now,
+  };
+  const current = () => {
+    const live = findPipelineRecord(pipeline.id);
+    const owner = live && currentAttempt(live, stage.id);
+    return pipeline.state === "running" && !pipeline.closedAt && !pipeline.hiddenAt && !attempt.report && !attempt.verdict
+      && !openRuntimeSwitch(attempt) && !row.settledAt
+      && live?.state === "running" && !live.closedAt && !live.hiddenAt && live.remoteAction?.state !== "pending"
+      && live.controlGeneration === control && live.cursor?.stageId === stage.id && owner?.n === attempt.n
+      && !owner.report && !owner.verdict && !openRuntimeSwitch(owner)
+      && stageCompletionRuntimeFence(owner) === runtimeFence
+      && owner.stageCheckWaits?.some(item => item.runId === row.runId && !item.settledAt && item.delivery?.key === delivery.key);
+  };
+  const accept = () => {
+    row.settledAt = delivery.acceptedAt = ports.now();
+    delivery.awaitingTurn = true;
+    row.outcome = run.kind === "interrupted" ? "interrupted" : "resumed";
+  };
+  if (!reserved) await persist();
+  if (!current()) return;
+  if (await ports.conversationDeliveryCompleted?.(conversationId, delivery.key)) {
+    if (current()) { accept(); await persist(); }
+    return;
+  }
+  // A reserved key always carries its original terminal evidence.
+  if (!current() || delivery.exit !== exit || delivery.exitIdentity !== exitIdentity
+    || ports.conversationDeliveryOutstanding?.(conversationId) || unixMs(now) < unixMs(delivery.nextAt)) return;
+  if (delivery.refusals >= 3) {
+    closeStageCheckRows(attempt, now, "parked");
+    await park(pipeline, `recorded check ${row.runId} continuation was refused three times: ${delivery.lastRefusal}`, attempt);
+    await persist();
+    return;
+  }
+  const continuationAllowed = async () => {
+    if (!current() || unixMs(ports.now()) >= unixMs(row.until)) return false;
+    const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined, attemptEvidenceFloor(attempt));
+    if (!current() || !latest || latest.turn === "busy" || harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()))
+      || stageCheckTurnAt(latest) > delivery.turnAt
+      || latest.snapshot && stageTurnEvidenceCurrent(latest) !== true) return false;
+    const observed = readStageCheckRun(pipeline.id, launchId, row.runId);
+    return observed?.identity === row.identity && stageCheckExit(observed) === delivery.exit
+      && (observed.kind === "finished" ? observed.exitIdentity : null) === delivery.exitIdentity
+      && !stageAccountBlocked(pipeline, attempt, ports);
+  };
+  let refusal = "continuation was refused";
+  let uncertain = false;
+  try {
+    const accepted = await ports.resumeSeveredTurn({
+      conversationId, transcriptPath: agentPath, clientMessageId: delivery.key, text: delivery.text,
+      policy: "queue", continuationAllowed, onRefused: reason => { refusal = reason; }, onUncertain: () => { uncertain = true; },
+      project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir, cohortAt: attempt.startedAt ?? undefined,
+    });
+    if (!current()) return;
+    if (accepted) { accept(); await persist(); return; }
+  } catch (error) {
+    if (!current()) return;
+    refusal = String(error);
+    uncertain = true;
+  }
+  delivery.lastRefusal = redactBounded(refusal, 300);
+  delivery.refusals += uncertain ? 0 : 1;
+  delivery.nextAt = new Date(unixMs(now) + STAGE_CHECK_DELIVERY_WAIT_MS).toISOString();
+  if (delivery.refusals >= 3) {
+    closeStageCheckRows(attempt, ports.now(), "parked");
+    await park(pipeline, `recorded check ${row.runId} continuation was refused three times: ${delivery.lastRefusal}`, attempt);
+  }
+  await persist();
+}
+
+function stageCheckMessage(run: StageCheckRun, exit: string): string {
+  let tail = "";
+  try { tail = redactBounded(logTail(run.log), 4_000); } catch { /* The exit is independent of the log. */ }
+  return `Recorded check ${run.runId}: ${exit}. Log relative to TMPDIR: ${run.relativeLog}.\n`
+    + (tail ? `Log tail:\n${tail}\n\n` : "")
+    + "Continue this stage from the recorded result and use stage_report when complete.";
+}
+
 async function holdForRecordedChecks(
-  pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts, persist: () => void | Promise<void>,
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, durable: StageTurnEvidence | null,
+  ports: PipelinePorts, persist: () => void | Promise<void>,
 ): Promise<boolean> {
   const runs = await readStageCheckRuns(pipeline.id, attempt);
   const now = ports.now();
   const previous = attempt.backgroundWait;
   openNewStageCheckRows(attempt, runs, now);
   const open = openStageCheckRows(attempt);
-  if (!open.length) return false;
+  if (!open.length) {
+    const resumed = attempt.stageCheckWaits?.filter(row => row.delivery?.awaitingTurn) ?? [];
+    const unanswered = resumed.find(row => stageCheckTurnAt(durable) <= row.delivery!.turnAt);
+    if (!attempt.report && unanswered) {
+      if (unixMs(now) >= unixMs(unanswered.until)) {
+        closeStageCheckRows(attempt, now, "parked");
+        await park(pipeline, `recorded check ${unanswered.runId} continuation was accepted; no subsequent stage turn was observed before the bound`, attempt);
+        await persist();
+      }
+      return true;
+    }
+    for (const row of resumed) delete row.delivery!.awaitingTurn;
+    if (previous?.tasks.some(task => task.kind === "recorded")) {
+      delete attempt.backgroundWait;
+      if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
+      await persist();
+    } else if (resumed.length) await persist();
+    return false;
+  }
   const byId = new Map(runs.map(run => [run.runId, run]));
   for (const row of open) {
     const observed = byId.get(row.runId);
     const run = observed?.identity === row.identity ? observed : undefined;
     if (run?.kind === "expired" || unixMs(now) >= unixMs(row.until)) {
+      const refusal = row.delivery?.lastRefusal;
       closeStageCheckRows(attempt, now, "parked");
-      await park(pipeline, `recorded check ${row.runId} exceeded its deadline and cleanup bound; inspect its original receipt and log`, attempt);
+      await park(pipeline, `recorded check ${row.runId} exceeded its wait bound; `
+        + (refusal ? `continuation delivery: ${refusal}` : "inspect its original receipt and log"), attempt);
       await persist();
       return true;
     }
-    if (run?.kind === "finished" || run?.kind === "interrupted") {
-      row.settledAt = now;
-      row.outcome = run.kind === "interrupted" ? "interrupted" : "reported";
-    }
   }
-  const wait = recordedBackgroundWait(openStageCheckRows(attempt));
-  if (!wait) {
-    if (previous?.tasks.some(task => task.kind === "recorded")) delete attempt.backgroundWait;
-    if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
-    await persist();
-    return false;
-  }
+  const wait = recordedBackgroundWait(open)!;
   const first = wait.tasks[0]!;
   const detail = `waiting: recorded check ${first.id} ${recordedCheckState(byId.get(first.id))}; parks at ${wait.until}`;
   attempt.backgroundWait = wait;
   if (pipeline.stateDetail !== detail || JSON.stringify(previous) !== JSON.stringify(wait)) {
     pipeline.stateDetail = detail;
     await persist();
+  }
+  for (const row of open) {
+    const run = byId.get(row.runId);
+    if (!run || run.identity !== row.identity) continue;
+    const exit = stageCheckExit(run);
+    if (!exit || attempt.paneId) continue;
+    const harnessReportedDuringWait = attempt.effectiveRole.engine === "claude"
+      && (durable?.backgroundReportedAt ?? 0) >= unixMs(row.openedAt);
+    if (attempt.report || harnessReportedDuringWait || harnessOwesCheckTurn(attempt, durable, unixMs(now))) {
+      row.settledAt = now;
+      row.outcome = run.kind === "interrupted" ? "interrupted" : attempt.report ? "reported" : "resumed";
+      await persist();
+      // The next pass either sees the harness turn or keeps the other rows held.
+      if (!attempt.report || openStageCheckRows(attempt).length) return true;
+      delete attempt.backgroundWait;
+      return false;
+    }
+    if (durable && durable.turn !== "busy" && await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
+    if (durable && durable.turn !== "busy") await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
+    break;
   }
   return true;
 }
@@ -12035,7 +12176,7 @@ async function tickRunStage(
     && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt
     && structuredActive !== true && paneActive !== true;
   if (!hostGone && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
-    && await holdForRecordedChecks(pipeline, attempt, ports, persist)) return;
+    && await holdForRecordedChecks(pipeline, stage, attempt, durable, ports, persist)) return;
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));

@@ -34,24 +34,62 @@ export type StageCheckWait = {
   identity: string;
   settledAt?: string;
   outcome?: StageCheckOutcome;
+  delivery?: {
+    key: string;
+    text: string;
+    exit: string;
+    exitIdentity: string | null;
+    turnAt: number;
+    requestedAt: string;
+    refusals: number;
+    nextAt: string;
+    lastRefusal?: string;
+    acceptedAt?: string;
+    awaitingTurn?: true;
+  };
 };
 
 type GateState =
   | { kind: "pending" }
   | { kind: "expired" }
-  | { kind: "finished"; code: number }
+  | { kind: "finished"; code: number; exitIdentity: string }
   | { kind: "interrupted" };
 
 export type StageCheckRun = GateState & {
   runId: string; log: string; relativeLog: string; identity: string; remainingMs: number;
 };
 
+function observeRun(root: string, runId: string): StageCheckRun {
+  const record = resolveGateRun(root, runId);
+  const run = { runId, log: record.log, relativeLog: path.relative(root, record.log), identity: digest(record),
+    remainingMs: record.deadlineUptimeMs + CUSTODY_CLEANUP_MS - custodyClock() };
+  const exit = readGateExit(record.log);
+  if (exit) return { ...run, kind: "finished", code: exit.code, exitIdentity: exit.identity };
+  if (run.remainingMs <= 0) return { ...run, kind: "expired" };
+  if (cpuOwnerStatus(record.recorder) === "dead" || cpuOwnerExited(record.recorder)) {
+    // A recorder can finish between the first exit read and the PID check.
+    const lastExit = readGateExit(record.log);
+    return lastExit === null ? { ...run, kind: "interrupted" }
+      : { ...run, kind: "finished", code: lastExit.code, exitIdentity: lastExit.identity };
+  }
+  return { ...run, kind: "pending" };
+}
+
+export function readStageCheckRun(pipelineId: string, launchId: string, runId: string): StageCheckRun | null {
+  try {
+    const owner = attemptScratch(pipelineId, launchId);
+    return owner && physical(owner.directory) === owner.identity ? observeRun(path.join(owner.directory, "tmp"), runId) : null;
+  } catch { return null; }
+}
+
 export function openStageCheckRows(attempt: PipelineStageAttempt): StageCheckWait[] {
   return attempt.stageCheckWaits?.filter(row => !row.settledAt) ?? [];
 }
 
 export function closeStageCheckRows(attempt: PipelineStageAttempt, now: string, outcome: StageCheckOutcome): void {
-  for (const row of openStageCheckRows(attempt)) {
+  for (const row of attempt.stageCheckWaits ?? []) {
+    if (row.delivery) delete row.delivery.awaitingTurn;
+    if (row.settledAt) continue;
     row.settledAt = now;
     row.outcome = outcome;
   }
@@ -80,19 +118,8 @@ export async function readStageCheckRuns(pipelineId: string, attempt: PipelineSt
     if (physical(owner.directory) !== owner.identity) return [];
     const runs: StageCheckRun[] = [];
     for (const runId of ids) {
-      try {
-        const record = resolveGateRun(root, runId);
-        const run = { runId, log: record.log, relativeLog: path.relative(root, record.log), identity: digest(record),
-          remainingMs: record.deadlineUptimeMs + CUSTODY_CLEANUP_MS - custodyClock() };
-        const code = readGateExit(record.log);
-        if (code !== null) runs.push({ ...run, kind: "finished", code });
-        else if (run.remainingMs <= 0) runs.push({ ...run, kind: "expired" });
-        else if (cpuOwnerStatus(record.recorder) === "dead" || cpuOwnerExited(record.recorder)) {
-          // A recorder can finish between the first exit read and the PID check.
-          const lastCode = readGateExit(record.log);
-          runs.push(lastCode === null ? { ...run, kind: "interrupted" } : { ...run, kind: "finished", code: lastCode });
-        } else runs.push({ ...run, kind: "pending" });
-      } catch { /* An unverifiable record cannot open a wait. */ }
+      try { runs.push(observeRun(root, runId)); }
+      catch { /* An unverifiable record cannot open a wait. */ }
     }
     return runs;
   } catch { return []; }
