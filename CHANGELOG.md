@@ -131,9 +131,9 @@ compatibility raises the major version.
   dependency folders stay out of commits; an ended attempt can no longer commit
   ([#4676], [#4708], [#4711], [#4715], [#4732], [#4781], [#4820], [#4859],
   [#4863]).
-- **Delivery and issues.** A private repository on the GitHub Free plan merges
-  on observed checks instead of failing as authentication, and an issue stays
-  open when a successor lane delivers only part of it ([#4662], [#4886]).
+- **Delivery and issues.** Auto-merge now works in a private repository on the
+  GitHub Free plan, using the checks reported on the pull request, and an issue
+  stays open when a successor lane delivers only part of it ([#4662], [#4886]).
 - **Board and seat tools.** Archived lanes answer to their id without false
   unmerged-work reminders, `list_pipelines` and `list_tasks` return the asking
   project's rows with working pages, a long `update_task` append is stored once,
