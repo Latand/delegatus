@@ -6,7 +6,8 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 
 export const NATIVE_RELAY_HEADER = "x-delegatus-native-relay";
 type Caller = () => string;
-type Grant = { envelope: string; caller: Caller; expiresAt: number };
+type Purpose = "relay" | "form-read";
+type Grant = { purpose: Purpose; envelope: string; caller: Caller; expiresAt: number };
 const KEY = Symbol.for("delegatus.nativeRelayHandoff");
 function state() {
   const holder = globalThis as typeof globalThis & { [KEY]?: { grants: Map<string, Grant>; requests: WeakMap<object, Caller> } };
@@ -19,7 +20,7 @@ const envelope = (body: Record<string, unknown>) => crypto.createHash("sha256").
  * opaque reference bound to its exact original envelope, never an identity.
  * Losing the process or completing dispatch removes the grant. */
 export async function withNativeRelayHandoff<T>(body: Record<string, unknown>, caller: Caller | null,
-  dispatch: (headers: Record<string, string>) => Promise<T>): Promise<T> {
+  dispatch: (headers: Record<string, string>) => Promise<T>, purpose: Purpose = "relay"): Promise<T> {
   if (!caller) return dispatch({});
   caller();
   const { grants } = state();
@@ -36,20 +37,20 @@ export async function withNativeRelayHandoff<T>(body: Record<string, unknown>, c
     if (!active || Date.now() >= expiresAt) throw new Error("native relay handoff ended");
     return run(caller);
   };
-  grants.set(key, { envelope: envelope(body), caller: currentCaller, expiresAt });
+  grants.set(key, { purpose, envelope: envelope(body), caller: currentCaller, expiresAt });
   try { return await dispatch({ [NATIVE_RELAY_HEADER]: key }); }
   finally { active = false; grants.delete(key); }
 }
 
-/** Only the relay endpoint consumes a grant, before transforming the body. */
-export function acceptNativeRelayHandoff(request: Pick<Request, "headers">, body: Record<string, unknown>): boolean {
+/** Only the intended endpoint consumes a grant, before transforming the body. */
+export function acceptNativeRelayHandoff(request: Pick<Request, "headers">, body: Record<string, unknown>, purpose: Purpose = "relay"): boolean {
   const key = request.headers.get(NATIVE_RELAY_HEADER);
   if (key === null) return true;
   const { grants, requests } = state();
   const grant = grants.get(key);
   grants.delete(key);
   const service = internalServiceClaim(request, { readOnly: true });
-  if (!grant || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || service.claim !== "valid" || service.service !== "mcp"
+  if (!grant || grant.purpose !== purpose || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || service.claim !== "valid" || service.service !== "mcp"
     || grant.expiresAt <= Date.now() || grant.envelope !== envelope(body)) return false;
   try { grant.caller(); } catch { return false; }
   requests.set(request, grant.caller);

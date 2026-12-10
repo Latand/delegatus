@@ -47,6 +47,17 @@ test("task speech keeps partial counts and the continuation from the board", asy
   });
 });
 
+test("task speech preserves an exhausted page with an unknown board total", async () => {
+  const reads = new CompanionBoardReads({ call: async () => ({ count: 0, tasks: [], remainingCount: 0, hasMore: false,
+    nextCursor: null, omissions: ["total", "omittedCount"] }),
+    projectFor: async () => "fixture", resolveProject: () => "fixture", recipient: () => null,
+    review: () => { throw new Error("unused"); }, frame: async () => { throw new Error("unused"); } });
+  expect(await reads.call("fixture", "list_tasks", {})).toEqual({
+    shown: 0, more: 0, nextCursor: null, omissions: ["total", "omittedCount"], rows: [],
+    speech: "Showing 0 tasks. Total deferred.", truncated: false,
+  });
+});
+
 test("every speech read tool stays on its board, bounds output, and refuses the rest of MCP", async () => {
   const title = "A".repeat(20_000);
   const reads = fixtureBoardReads({

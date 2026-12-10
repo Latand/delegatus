@@ -48,6 +48,9 @@ test("every operation checks the caller before reading or creating a private pro
           ...await Promise.all(["clean", "drop", "publish", "stop"].map(action =>
             publication(request(headers, "POST", { action, review: "b".repeat(32), hash: "a".repeat(64) }, "/publication")))),
           await POST(request(headers, "POST", { action: "record" })),
+          await POST(request(headers, "POST", { action: "bind", url: "https://tiles.invalid/tray" })),
+          await POST(request(headers, "POST", { action: "sync" })),
+          await POST(request(headers, "POST", { action: "unbind" })),
           await POST(request(headers, "POST", { action: "acknowledge", id: "r_" + "1".repeat(16), review: "a".repeat(64) })),
           await POST(request(headers, "POST", { action: "exclude", id: "r_" + "1".repeat(16), excluded: true })),
         ]) {

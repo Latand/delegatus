@@ -1,7 +1,7 @@
 "use client";
 
 import { GLOBAL_RUNTIME_GATES, WITH_RUNTIME_ACTIVITY } from "@/hooks/runtimeSubscriptions";
-import { ChevronDown, ChevronLeft, Ellipsis, Filter, Search, TriangleAlert } from "lucide-react";
+import { Bell, ChevronDown, ChevronLeft, Ellipsis, Filter, Search, TriangleAlert } from "lucide-react";
 import { memo, createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import type { ConnectionState } from "@/components/runtime/runtimeModel";
@@ -83,10 +83,13 @@ export function bannerKind(enabled: boolean, connection: ConnectionState, hasArr
     it owns (the project switcher, the attention queue). */
 export interface MobileShellHost {
   attentionCount: number;
-  /** An agent's request_attention the operator has not seen yet: the ⚠ badge
-      carries an accent dot, and shows the dot alone when nothing else needs
-      the operator (docs/design/needs-attention.md §6). Nothing moves. */
+  /** An agent's request_attention the operator has not seen yet: an accent
+      dot on the notices button (docs/design/needs-attention.md §6). Nothing
+      moves, and «Needs you» is not lit by it: that badge counts forms only. */
   noticeDot?: boolean;
+  /** The agents' notices this phone has not cleared: the bar's notices button
+      stands while any does, and opens their own sheet. */
+  noticeCount?: number;
   /** The "Needs you" filter is on: the board dims every card that does not wait
       on the operator. The ⚠ badge shows it with the pressed tone and a funnel
       in place of the triangle, so a closed sheet still says why cards are
@@ -267,11 +270,15 @@ export function MobileShell({
   const effectiveHost = host ?? outer?.host ?? null;
   const close = () => nav.closeSheet();
   const attentionCount = effectiveHost?.attentionCount ?? 0;
-  const noticeDot = effectiveHost?.noticeDot === true;
-  const attention = attentionCount > 0 || noticeDot;
+  const noticeCount = effectiveHost?.noticeCount ?? 0;
+  /* «Needs you» lights for forms alone (operator, 2026-12-04); an agent's
+     notice has its own button and sheet beside it. */
+  const notices = noticeCount > 0;
+  const noticeDot = notices && effectiveHost?.noticeDot === true;
+  const attention = attentionCount > 0;
   const filterActive = effectiveHost?.filterActive === true && attentionCount > 0;
   const barWidth = useSyncExternalStore(subscribeWidth, viewportWidth, serverWidth);
-  const foldAttention = screen === "chat" && !!barAction && attention && titleCellWidth(barWidth, { back, attention: true, search: !!onOpenSearch, menu, actions: 1 }) < TITLE_MIN_PX;
+  const foldAttention = screen === "chat" && !!barAction && attention && titleCellWidth(barWidth, { back, attention: true, search: !!onOpenSearch, menu, actions: notices ? 2 : 1 }) < TITLE_MIN_PX;
   /* The interface walk's third stop points at the badge, which is hidden at
      zero: while it shows, the slot is drawn empty-outlined (#2166 §3.8). */
   const walkSlot = useWalkStop() === 3 && !attention && screen === "board";
@@ -334,28 +341,37 @@ export function MobileShell({
               data-mobile2-open="attention"
               data-mobile2-attention-count={attentionCount}
               data-walk-anchor="needs"
-              data-mobile2-notice={noticeDot ? "" : undefined}
               data-mobile2-filter={filterActive ? "" : undefined}
-              aria-label={[attentionCount ? t("mobile2.bar.attention", { count: attentionCount }) : null, filterActive ? t("mobile2.bar.filterOn") : null, noticeDot ? t("notices.dot") : null].filter(Boolean).join(", ")}
+              aria-label={[t("mobile2.bar.attention", { count: attentionCount }), filterActive ? t("mobile2.bar.filterOn") : null].filter(Boolean).join(", ")}
               aria-haspopup="dialog"
               aria-expanded={state.sheet === "attention"}
               className="flex h-11 w-[52px] shrink-0 items-center justify-center px-[3px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
               onClick={() => nav.openSheet("attention")}
             >
-              {attentionCount ? (
-                <span className={`relative inline-flex h-7 max-w-full items-center gap-1 rounded-full border ${filterActive ? BAR_PRESSED : "border-warning/45 bg-warning-soft text-warning"} ${attentionCount > 99 ? "px-0.5" : attentionCount > 9 ? "px-1.5" : "px-2.5"} text-ui font-bold tabular-nums`}>
-                  {filterActive ? <Filter className="h-[13px] w-[13px]" aria-hidden /> : <TriangleAlert className="h-[13px] w-[13px]" aria-hidden />}
-                  {attentionCount > 99 ? "99+" : attentionCount}
-                  {noticeDot ? <span data-mobile2-notice-dot aria-hidden className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-accent ring-2 ring-canvas" /> : null}
-                </span>
-              ) : (
-                <span data-mobile2-notice-dot aria-hidden className="h-2.5 w-2.5 rounded-full bg-accent" />
-              )}
+              <span className={`relative inline-flex h-7 max-w-full items-center gap-1 rounded-full border ${filterActive ? BAR_PRESSED : "border-warning/45 bg-warning-soft text-warning"} ${attentionCount > 99 ? "px-0.5" : attentionCount > 9 ? "px-1.5" : "px-2.5"} text-ui font-bold tabular-nums`}>
+                {filterActive ? <Filter className="h-[13px] w-[13px]" aria-hidden /> : <TriangleAlert className="h-[13px] w-[13px]" aria-hidden />}
+                {attentionCount > 99 ? "99+" : attentionCount}
+              </span>
             </button>
           ) : walkSlot ? (
             <span data-walk-anchor="needs" className="flex h-11 w-[52px] shrink-0 items-center justify-center px-[3px]">
               <span className="inline-flex h-7 min-w-7 items-center justify-center rounded-full border border-dashed border-strong px-2 text-ui font-bold tabular-nums text-muted">0</span>
             </span>
+          ) : null}
+          {notices ? (
+            <button
+              type="button"
+              data-mobile2-open="notices"
+              data-mobile2-notice={noticeDot ? "" : undefined}
+              aria-label={[t("notices.title"), noticeDot ? t("notices.dot") : null].filter(Boolean).join(", ")}
+              aria-haspopup="dialog"
+              aria-expanded={state.sheet === "notices"}
+              className={`${ICON_BUTTON} relative`}
+              onClick={() => nav.openSheet("notices")}
+            >
+              <Bell className="h-5 w-5" aria-hidden />
+              {noticeDot ? <span data-mobile2-notice-dot aria-hidden className="absolute right-2 top-2 h-2.5 w-2.5 rounded-full bg-accent ring-2 ring-canvas" /> : null}
+            </button>
           ) : null}
           {barAction}
           {showSearch ? (

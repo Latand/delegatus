@@ -273,6 +273,37 @@ test("expectedRevision without overrides is refused as a misuse, not silently re
   await expect(tools(SEAT).role_presets({ clientRequestId: "misuse", expectedRevision: "roles-1-x" })).rejects.toThrow("expectedRevision applies to a write");
 });
 
+const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
+
+test("no write moves a row onto Antigravity unless the operator's confirmation names that row, and the refusal says which rows", async () => {
+  const before = await read();
+  const overrides = { builder: { config: AGY, variants: { frontend: AGY } } };
+  const refused = await refusal(tools(SEAT).role_presets({ clientRequestId: "agy-1", overrides }));
+  expect(refused.details.code).toBe("role_presets_antigravity_unconfirmed");
+  expect(refused.message).toContain("builder, builder:frontend");
+  expect(refused.message).toContain("Antigravity (Gemini)");
+  expect(refused.details.rows).toEqual([expect.objectContaining({ row: "builder" }), expect.objectContaining({ row: "builder:frontend" })]);
+  /* A gateway (the operator's own session) is held to the same rule, and one row named is not both. */
+  await refusal(tools(GATEWAY).role_presets({ clientRequestId: "agy-2", overrides }));
+  await refusal(tools(SEAT).role_presets({ clientRequestId: "agy-3", overrides, confirmAntigravity: ["builder"] }));
+  await expect(tools(SEAT).role_presets({ clientRequestId: "agy-4", overrides, confirmAntigravity: "builder" })).rejects.toThrow("confirmAntigravity must be a list");
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await read()).revision).toBe(before.revision);
+  expect(auditLines()).toEqual([]);
+
+  const written = await tools(SEAT).role_presets({ clientRequestId: "agy-5", overrides, confirmAntigravity: ["builder", "builder:frontend"] }) as { changed: boolean; rows: { row: string }[] };
+  expect(written.changed).toBe(true);
+  expect(written.rows.map((row) => row.row)).toEqual(["builder", "builder:frontend"]);
+  expect(auditLines()).toMatchObject([{ clientRequestId: "agy-5", antigravityMoves: ["builder", "builder:frontend"] }]);
+});
+
+test("moves between Claude and Codex are written without a confirmation", async () => {
+  await tools(SEAT).role_presets({ clientRequestId: "plain-1", overrides: { builder: { config: SONNET }, reviewer: { config: SOL } } });
+  /* Audit rows follow the registry's role order, whatever order the request named them in. */
+  expect(auditLines()).toMatchObject([{ clientRequestId: "plain-1", rows: [{ row: "reviewer" }, { row: "builder" }] }]);
+  expect(auditLines()[0].antigravityMoves).toBeUndefined();
+});
+
 test("a write whose audit record cannot be stored is refused and leaves the registry as it was", async () => {
   const before = await read();
   fs.mkdirSync(stateFile("role-presets-audit.jsonl"));
@@ -290,7 +321,7 @@ test("a write whose audit record cannot be stored is refused and leaves the regi
   expect(JSON.stringify(loadRoleOverrides())).toBe(file);
 });
 
-test("a second process that writes between the read and the write makes the stale write refuse and leaves its row and no audit entry", async () => {
+test("a second process that writes between the read and the write makes the stale write refuse and leaves its row and only its own audit entry", async () => {
   const before = await read();
   const child = Bun.spawn(["bun", path.join(import.meta.dir, "../roles/registryLock.fixture.ts")], { stdout: "pipe", stderr: "inherit", env: { ...process.env } });
   const reader = child.stdout.getReader();
@@ -306,7 +337,8 @@ test("a second process that writes between the read and the write makes the stal
   await child.exited;
   expect(refused.details.code).toBe("role_presets_stale_revision");
   expect((await read()).roles.find((role) => role.id === "builder")!.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
-  expect(auditLines()).toEqual([]);
+  /* The other process's write is recorded by that process; the refused write adds nothing. */
+  expect(auditLines()).toMatchObject([{ actor: { kind: "lock-fixture" }, rows: [{ row: "builder" }] }]);
 });
 
 test("role_presets validates catalog-backed Codex tiers and persists a reviewer default", async () => {

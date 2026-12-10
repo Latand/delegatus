@@ -6,7 +6,7 @@ import { TeamError } from "@/lib/team/members";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { reportHeaderName } from "@/lib/projects/settings";
 import { notifySeatChannel } from "./seatChannelSignal";
-import { captureSeatAuthCredentialBaseline, seatAuthCredentialStamp, type SeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
+import { captureSeatAuthCredentialBaseline, seatAuthCredentialStamp, seatAuthCredentialStampAsync, type SeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
 
 import { withAccountMutationLock } from "@/lib/accounts/accountMutation";
 import { canonicalProject, projectAliasResolver } from "@/lib/projects/aliases";
@@ -591,6 +591,7 @@ export type BeginSeatIntentResult =
 export type NotReplayedSeatIntent = { kind: "not_replayed" };
 
 export interface BeginSeatIntentInput {
+  assertOwner?: () => void;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   /** See `OrchestratorSeat.workspaceFromMessage`. */
   workspaceFromMessage?: boolean;
@@ -643,6 +644,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
     if (input.workspace && !memberLegatusDesignation && !workspacePrincipalAllows(input.workspace, input.project))
       throw new TeamError("workspace_forbidden", "workspace access denied", 403);
     return mutateSeats<BeginSeatIntentResult | NotReplayedSeatIntent>((file) => {
+    input.assertOwner?.();
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
     if (active && active.intent.clientRequestId === input.clientRequestId) {
@@ -713,23 +715,31 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
 }
 
 /** Discover credentials before spawn admission; return only its short commit. */
-export function prepareOrchestratorSeatAuthCredentialBaseline(projectInput: string, clientRequestId: string, seatEpoch: number, engine: string, accountId: string): () => void {
+export async function prepareOrchestratorSeatAuthCredentialBaseline(project: string, clientRequestId: string, seatEpoch: number, engine: string, accountId: string): Promise<() => void> {
   if (engine !== "claude" && engine !== "codex") return () => {};
-  const scope = `seat-auth-baseline:${canonicalOrchestratorProject(projectInput)}:${seatEpoch}`;
-  const stamp = seatAuthCredentialStamp(engine, accountId, scope);
-  return () => withAccountMutationLock(() => mutateSeats((file) => {
+  const scope = `seat-auth-baseline:${canonicalOrchestratorProject(project)}:${seatEpoch}`;
+  const stamp = await seatAuthCredentialStampAsync(engine, accountId, scope);
+  return () => commitOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, seatEpoch, { engine, accountId, scope }, stamp);
+}
+
+function commitOrchestratorSeatAuthCredentialBaseline(projectInput: string, clientRequestId: string, seatEpoch: number,
+  baseline: Omit<SeatAuthCredentialBaseline, "stamp">, stamp: string | null): void {
+  withAccountMutationLock(() => mutateSeats((file) => {
     const project = canonicalOrchestratorProject(projectInput);
     const pending = file.pending[project];
     if (!pending || pending.intent.clientRequestId !== clientRequestId || pending.seatEpoch !== seatEpoch) throw new Error("seat intent changed before credential admission");
     if (!stamp) return { write: false, result: undefined };
-    pending.authCredentialBaseline = { engine, accountId, stamp, scope };
+    pending.authCredentialBaseline = { ...baseline, stamp };
     return { write: true, result: undefined };
   }));
 }
 
 /** Freeze the actual account's contents before a new seat launch is admitted. */
-export function recordOrchestratorSeatAuthCredentialBaseline(projectInput: string, clientRequestId: string, seatEpoch: number, engine: string, accountId: string): void {
-  prepareOrchestratorSeatAuthCredentialBaseline(projectInput, clientRequestId, seatEpoch, engine, accountId)();
+export function recordOrchestratorSeatAuthCredentialBaseline(project: string, clientRequestId: string, seatEpoch: number, engine: string, accountId: string): void {
+  if (engine !== "claude" && engine !== "codex") return;
+  const scope = `seat-auth-baseline:${canonicalOrchestratorProject(project)}:${seatEpoch}`;
+  const stamp = seatAuthCredentialStamp(engine, accountId, scope);
+  commitOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, seatEpoch, { engine, accountId, scope }, stamp);
 }
 
 export type CompleteSeatIntentResult =
@@ -864,12 +874,14 @@ export function failOrchestratorSeatIntent(
   clientRequestId: string,
   error: string,
   now?: string,
+  launchId?: string,
 ): OrchestratorSeatTerminalization | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeatTerminalization | null>((file) => {
     const canonical = canonicalOrchestratorProject(project);
     const pending = file.pending[canonical];
     if (!pending || pending.intent.clientRequestId !== clientRequestId) return { write: false, result: null };
     pending.intent.error = error.slice(0, 500);
+    if (launchId) pending.intent.launchId = launchId;
     const terminalized = recordTerminalization(file, {
       seat: pending,
       reason: "terminal_error",
@@ -1013,10 +1025,13 @@ export function confirmOrchestratorSeatMaterialization(input: {
   clientRequestId: string;
   conversationId: string;
   path: string;
+  preparedAuthCredentialBaseline?: SeatAuthCredentialBaseline | null;
 }): OrchestratorSeat | null {
   const observed = orchestratorSeatFor(input.project).active;
   const baseline = observed && !observed.authCredentialBaseline
-    ? captureSeatAuthCredentialBaseline(observed.engine, input.path, `seat-auth-baseline:${canonicalOrchestratorProject(input.project)}:${observed.seatEpoch}`) : undefined;
+    ? input.preparedAuthCredentialBaseline !== undefined ? input.preparedAuthCredentialBaseline ?? undefined
+      : captureSeatAuthCredentialBaseline(observed.engine, input.path, `seat-auth-baseline:${canonicalOrchestratorProject(input.project)}:${observed.seatEpoch}`)
+    : undefined;
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeat | null>((file) => {
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];

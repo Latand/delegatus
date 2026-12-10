@@ -198,19 +198,34 @@ one container it will stop. It also states what it never stops: Viewer release
 containers, the structured and engine hosts inside them, and every live agent
 session, pipeline, and orchestrator they own.
 
-Read the plan, then choose how far to go:
+The plan lists changed environment keys and keeps their values private. It
+compares the predecessor with the current service file and the candidate
+image's defaults. If the image needs building, the plan marks that comparison
+as pending and prints the final list before staging.
+
+Bootstrap uses the env file recorded by the install. A recorded relative path
+resolves against the original Compose project directory, including when the
+bootstrap runs from another checkout. Set `DELEGATUS_ENV_FILE` or
+`LLV_ENV_FILE` to select another file for the successor. An explicit selection
+must exist. The default `service.env` remains optional on a fresh install.
+
+The successor keeps the install's telemetry overrides, transcription backend,
+and deployment settings. Removing a file setting restores the candidate image
+default when one exists. Bootstrap checks that the effective socket and fence
+still match the serving host before staging.
 
 ```bash
-bun scripts/bootstrap-runtime-host.ts --stage      # build and stage; stop nothing
-bun scripts/bootstrap-runtime-host.ts --hand-over  # also stop the predecessor
+bun scripts/bootstrap-runtime-host.ts <sha> --stage
+bun scripts/bootstrap-runtime-host.ts <sha> --hand-over
 ```
 
-`--stage` builds the image from a clean canonical worktree and creates the
-successor container. The successor is *parked* on the singleton fence — it
-waits there with no deadline, so it neither times out nor restart-loops — while
-the predecessor keeps serving and the durable release record is repointed.
-Nothing is stopped and there is no window to beat: the hand-over can follow
-minutes or hours later and resumes that same container.
+`--stage` builds the image from a clean canonical worktree and parks the
+successor on the singleton fence. The predecessor continues serving until
+hand-over. If the service file changes after staging, hand-over reports the
+differing keys. Run `--stage` again with the same revision to replace the
+parked successor, then run `--hand-over`. Staging verifies the container's
+generation, predecessor label and fence ownership before replacing it. An
+interrupted replacement can be retried with the same command.
 
 A successor staged by a *deployment* keeps the bounded #518 wait instead. There
 the predecessor has already been asked to exit, so a bound on the wait is what
@@ -222,11 +237,35 @@ the length of that exit; the run waits for the fence and names what it saw if
 it never arrives. A managed predecessor remains stopped as the bounded rollback
 target after the successor proves its startup and framed serving evidence.
 
-After a host-only bootstrap the runtime host runs a newer revision than the
-published Viewer release, so its boot-time MCP reconcile logs
-`runtime-host MCP revision differs from the active Viewer release` and leaves
-the published runtime unchanged. That is expected; the next successful
-`scripts/rebuild.sh` brings the Viewer release up to the same revision.
+A controller ahead of the active Viewer logs
+`runtime-host MCP revision differs from the active Viewer release` during
+boot-time MCP reconciliation. The published MCP runtime stays with the Viewer.
+
+When a controller fix must promote an exact Viewer revision, use this sequence
+from the authorized installation host:
+
+1. Plan the reviewed controller SHA with `bun scripts/bootstrap-runtime-host.ts <fixed-sha>`.
+   Run the same command with `--hand-over`. Record the serving generation,
+   image, container and framed listener proof for the fixed controller.
+2. Submit the exact Viewer SHA through the approved deployment entry point.
+   Wait for terminal `succeeded` on that deployment. Its host succession
+   installs the controller from the candidate image. Verify that generation's
+   serving proof and record the active Viewer target, image ID and managed MCP
+   release ID, revision and artifact digest from the promoted health evidence.
+3. Render `bun scripts/rollback-runtime-host.ts`. Verify that no deployment
+   or host handover is active, the plan's active generation is the exact
+   candidate's controller and the stopped retained generation matches the
+   fixed controller recorded in step 1. With those identities still current,
+   run `bun scripts/rollback-runtime-host.ts --execute`.
+4. Verify the fixed generation owns the singleton fence and answers its framed
+   socket probe. Check the stable Viewer endpoint against the exact candidate
+   container and image and repeat the MCP probe against the recorded managed
+   runtime identity. Completion requires all three serving observations.
+
+Both host-only commands require the installation host's state and Docker
+authority. The Delegatus deploy grant exposes `deploy_exact_sha` and
+`deployment_status` for step 2. It has no host-only bootstrap or rollback
+operation. The installation's authorized host operator owns steps 1 and 3.
 
 The Compose `viewer` service exists only for the one-time listener migration. Its
 `legacy-viewer-migration` profile and `LLV_ALLOW_LEGACY_VIEWER=1` launch grant

@@ -20,7 +20,7 @@ mock.module("./useAgentCapabilities", () => ({
   }),
 }));
 
-const { ProcessStatusControls } = await import("./TaskHeader");
+const { ProcessStatusChip, ProcessStatusControls } = await import("./TaskHeader");
 
 const dom = new Window();
 Object.assign(globalThis, {
@@ -148,4 +148,31 @@ test("an accepted kill collapses the armed row", async () => {
   } finally {
     globalThis.fetch = original;
   }
+});
+
+/* A host that went away after its turn settled is how a finished agent ends:
+   the chip names it finished, in the neutral tone. Only a host lost over an
+   open turn, or a stopped background command, reads as interrupted. */
+function chipFor(overrides: Partial<FileEntry>): HTMLElement {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  flushSync(() => { root.render(<ProcessStatusChip file={{ ...runningFile("chip"), pid: null, activity: "idle", ...overrides } as FileEntry} />); });
+  return host as unknown as HTMLElement;
+}
+
+test("a finished agent whose host is gone reads finished, never interrupted", () => {
+  const host = chipFor({ proc: "killed", lastTurn: { startedAt: 1_000, endedAt: 2_000 } });
+  expect(host.textContent).toBe(en["task.finishedBadge"]);
+  expect(host.innerHTML).not.toContain("danger");
+});
+
+test("a host lost over an open turn still reads interrupted", () => {
+  expect(chipFor({ proc: "killed", lastTurn: { startedAt: 1_000, endedAt: null } }).textContent).toBe(en["task.interruptedBadge"]);
+  expect(chipFor({ proc: "killed", activity: "stalled", lastTurn: { startedAt: 1_000, endedAt: 2_000 } }).textContent).toBe(en["task.interruptedBadge"]);
+});
+
+test("a stopped background command still reads interrupted", () => {
+  const host = chipFor({ proc: "killed", engine: "shell", root: "claude-tasks", lastTurn: null });
+  expect(host.textContent).toBe(en["task.interruptedBadge"]);
 });

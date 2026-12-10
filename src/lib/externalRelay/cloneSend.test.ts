@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { startTestRelay } from "./testRelay";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
-import { classifyCloneFailure, cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput } from "./cloneSend";
+import { classifyCloneFailure, cloneClientKey, clonePayloadSupported, sendAsClone, type CloneMethodInput, type CloneSendInput } from "./cloneSend";
 import { publishedRelayReference } from "./publishedReferences";
 import { ExternalRelayError } from "./client";
 
@@ -96,6 +96,105 @@ test("pre-ledger unused multipart refusal after a dropped request remains uncert
   expect(await sendAsClone(relay, "fixture-clone", input(), { payload: { input: input(), files: [], method: "sendDocument" } as never,
     now: () => now, deadline: now + 500, sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
   expect(attempts).toBe(2);
+});
+test("a lost marked request keeps its key and payload even after unused malformed", async () => {
+  let now = 1000;
+  const attempts: unknown[] = [];
+  const relay = await server((_req, body) => {
+    attempts.push(body);
+    return attempts.length === 1 ? { drop: true } : { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+  });
+  const marked = input({ chat_id: Number(relay.owner.id), publication_kind: "report" });
+  expect(await sendAsClone(relay, "fixture-clone", marked, { now: () => now, sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
+  expect(attempts).toEqual([marked, marked]);
+});
+test("an unmarked rate-limited plan is persisted before dispatch and leads cooldown recovery", async () => {
+  const attempts: CloneSendInput[] = [];
+  let persisted: CloneMethodInput | undefined;
+  const relay = await server((_req, body) => {
+    const request = body as CloneSendInput;
+    attempts.push(request);
+    if (attempts.length === 1) return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+    if (attempts.length === 2) {
+      expect(persisted).toBeDefined();
+      expect(persisted!).toEqual(request);
+      return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    }
+    return { body: cloneReceipt(101) };
+  });
+  const marked = input({ chat_id: Number(relay.owner.id), publication_kind: "report" });
+  const first = await sendAsClone(relay, "fixture-clone", marked, {
+    onPublicationRefused: request => { persisted = request; },
+  });
+  expect(first).toMatchObject({ kind: "refused", code: "rate_limited" });
+  const saved = persisted;
+  if (!saved || typeof saved.text !== "string" || (saved.parse_mode !== "HTML" && saved.parse_mode !== null))
+    throw new Error("the unmarked clone request was not persisted");
+  const replay: CloneSendInput = { ...saved, text: saved.text, parse_mode: saved.parse_mode };
+  expect(replay).toEqual({ ...input({ chat_id: Number(relay.owner.id) }),
+    client_key: cloneClientKey(relay.id, "clone-publication-fallback", marked.client_key, 0) });
+  expect(attempts[0]).toEqual(marked);
+  expect(attempts[1]).toEqual(replay);
+
+  expect(await sendAsClone(relay, "fixture-clone", replay)).toMatchObject({ kind: "sent", messageId: 101 });
+  expect(attempts[2]).toEqual(attempts[1]);
+});
+test.each(["unused", "pending", "absent"] as const)("marked malformed with key state %s only downgrades on proof", async state => {
+  const attempts: unknown[] = [];
+  const relay = await server((_req, body) => {
+    attempts.push(body);
+    return { status: 400, body: { error: { code: "malformed", ...(state === "absent" ? {} : { key_state: state }) } } };
+  });
+  const plain = input({ chat_id: Number(relay.owner.id) });
+  const marked = { ...plain, publication_kind: "report" as const };
+  let checks = 0;
+  const result = await sendAsClone(relay, "fixture-clone", marked, { beforeSend: () => { checks++; } });
+  if (state === "unused") {
+    expect(result).toMatchObject({ kind: "refused", code: "bad_request" });
+    expect(attempts).toEqual([marked, { ...plain, client_key: expect.any(String) }]);
+    expect((attempts[1] as CloneSendInput).client_key).not.toBe(plain.client_key);
+    expect(checks).toBe(2);
+  } else {
+    expect(result).toEqual({ kind: "uncertain" });
+    expect(attempts).toEqual([marked]);
+    expect(checks).toBe(1);
+  }
+});
+test.each([
+  ["normal budget", undefined, true, false],
+  ["caller budget", 30_000, true, false],
+  ["short caller budget", 25_000, false, false],
+  ["lost fallback receipt", undefined, true, true],
+] as const)("a late marker refusal preserves unmarked delivery with %s", async (_label, callerBudget, retried, dropReceipt) => {
+  let now = 1000;
+  const attempts: Buffer[] = [];
+  const delivered = new Map<string, Buffer>();
+  const relay = await server((req, body, raw) => {
+    expect(req.url).toBe("/api/relay/v1/targets/fixture-clone/send");
+    if (!raw) throw new Error("Missing captured request bytes");
+    const request = body as CloneSendInput;
+    attempts.push(raw);
+    if (request.publication_kind) {
+      now += 24_950;
+      return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+    }
+    if (attempts.length === 2 && !dropReceipt) return { status: 500, body: { error: { code: "server_error" } } };
+    const previous = delivered.get(request.client_key);
+    if (previous) expect(raw).toEqual(previous);
+    else delivered.set(request.client_key, raw);
+    if (attempts.length === 2 && dropReceipt) return { drop: true };
+    return { body: cloneReceipt(101, previous !== undefined) };
+  });
+  const plain = input({ chat_id: Number(relay.owner.id) });
+  const marked = { ...plain, publication_kind: "report" as const };
+  const result = await sendAsClone(relay, "fixture-clone", marked, { now: () => now, sleep: async ms => { now += ms; },
+    ...(callerBudget ? { deadline: now + callerBudget } : {}) });
+  const fallback = { ...plain, client_key: cloneClientKey(relay.id, "clone-publication-fallback", plain.client_key, 0) };
+  expect(result).toMatchObject(retried ? { kind: "sent", messageId: 101, replayed: dropReceipt } : { kind: "uncertain" });
+  const fallbackBytes = Buffer.from(JSON.stringify(fallback));
+  expect(attempts[0]).toEqual(Buffer.from(JSON.stringify(marked)));
+  expect(attempts.slice(1)).toEqual(Array(retried ? 2 : 1).fill(fallbackBytes));
+  expect([...delivered]).toEqual(retried ? [[fallback.client_key, fallbackBytes]] : []);
 });
 test.each(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])("local %s failure never authorizes Bot API fallback", code => {
   expect(classifyCloneFailure(Object.assign(new Error("local connectivity"), { code }))).toMatchObject({ kind: "uncertain" });

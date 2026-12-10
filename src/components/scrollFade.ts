@@ -1,0 +1,2 @@
+/** The last 28 px of a scroller fade out over 28 px of padding, so the last row is whole at the end and a row cut by the edge reads as continuing. The same 28 px is the scroller's bottom scroll padding, so a row brought into view lands above the fade. */
+export const SCROLL_FADE = "pb-7 scroll-pb-7 [-webkit-mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)] [mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)]";

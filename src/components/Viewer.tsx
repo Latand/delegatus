@@ -46,11 +46,14 @@ import { SoundCaptions } from "./SoundCaptions";
 import type { CaptionTarget } from "@/lib/audio/captions";
 import { openCaptionTarget as openCaptionTargetIn } from "@/lib/audio/captionNavigation";
 import { attentionEntryProject, buildNeedsYouQueue, laneFocusId, laneFocusPath, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
-import { LegatusNeedsSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
+import { LegatusNeedsSheet, MobileNoticesSheet, type MobileNoticeRow } from "./legatus/LegatusNeedsSheet";
 import { LegatusScreen } from "./legatus/LegatusScreen";
 import { orchestratorCardState } from "./legatus/OrchestratorGrid";
 import { requestNewAgent } from "./legatus/newAgentRequest";
 import type { RailSystemRows } from "./legatus/railSystem";
+import { SeatRecoveryAlarm } from "./orchestrator/SeatRecoveryAlarm";
+import { requestSeatReplace } from "./orchestrator/seatReplaceRequest";
+import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { LEGATUS_IDLE_POLL_MS, LEGATUS_POLL_MS, useLegatusScreen } from "./legatus/useLegatusScreen";
 import { requestLegatusNeeds } from "./decisions/decisionSurface";
 import { seatTickReading } from "./orchestrator/seatTickView";
@@ -1090,11 +1093,6 @@ function ViewerApp() {
      close is answered (#1671), so the badge stops counting it on the same tap
      that took the row away. */
   const closingPipelines = useClosingPipelines();
-  /* The lanes parked on the operator ride in the same list as the
-     conversations (#2129): the header's «Waiting N», the needs-you panel's
-     rows and the phone's ⚠ badge all read `needsYou`, so the header counts the
-     lanes the cards and the columns already mark, and a lane dismissed on its
-     card leaves every count at once. */
   const updateFeed = useSelfUpdateFeed(true, false);
   /* A «Keep waiting» on its way has already left every list and count. */
   const drainLeaving = useDrainDecisionsLeaving();
@@ -1133,10 +1131,10 @@ function ViewerApp() {
     () => buildNeedsYouQueue(files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices),
     [files, pipelines, clock, closingPipelines, updateDecision, tasks, seatDecisions, secretRequestNotices],
   );
-  /* «Needs you» (docs/design/legatus/build-plan.md, slice 1): the forms that
-     wait for the operator, and the waits no seat answers yet. The header, the
-     panel, the tab title, the rail's ⏸, the phone's badge and its sheet all
-     read this one list. */
+  /* «Needs you» (operator, 2026-12-04): only the forms that wait for the
+     operator's answer (`needsYouHolds`). A stopped lane or agent wakes its
+     project's seat instead. The header, the column, the tab title, the rail's
+     ⏸, the phone's badge and its sheet all read this one list. */
   const needsYou = useMemo(() => boardWaits.filter(needsYouHolds), [boardWaits]);
   /* «Готово» (docs/design/done-section.md) no longer counts anywhere: the feed
      still projects for the cards, the report log and the deploy and limit
@@ -1183,6 +1181,28 @@ function ViewerApp() {
     selectProject(target);
   }, [project, railOrder, selectProject]);
   const legatusShown = legatusOpen && project === OVERVIEW;
+  /* Legatus's own recovery alarm, on every project board (desktop and phone):
+     its silence must be seen from wherever the operator works, not only from
+     its screen. Replace takes the operator to Legatus's seat with its draft
+     open; Review lists the unconfirmed messages here. The read is the owner's
+     alone, as is the seat. */
+  const legatusAlarm = legatus.read?.owner ? parseSeatRecoveryAlarmView(legatus.read.recoveryAlarm) : undefined;
+  const legatusKey = legatus.read?.project ?? null;
+  const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
+  const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
+  const boardLegatusAlarm = useMemo(() => {
+    if (!legatusAlarmIdentity || !legatusKey) return null;
+    const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
+    return (
+      <SeatRecoveryAlarm
+        alarm={alarm}
+        project={legatusKey}
+        touch={isMobile}
+        onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
+        onOpenConversation={() => openLegatus()}
+      />
+    );
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,
@@ -1413,27 +1433,31 @@ function ViewerApp() {
 
   /* N never leaves the current project (D4): the same items and order the
      global list holds, conversations and lanes, taken off its memo. */
+  /* What a board lights: a parked lane lights no card, since its stop is its
+     seat's (operator, 2026-12-04), so N and F walk and narrow to the rest. */
+  const boardLit = useMemo(() => boardWaits.filter((entry) => entry.kind !== "pipeline"), [boardWaits]);
   const projectEntries = useMemo(
-    () => (project === OVERVIEW ? [] : boardWaits.filter((entry) => attentionEntryProject(entry) === project)),
-    [boardWaits, project],
+    () => (project === OVERVIEW ? [] : boardLit.filter((entry) => attentionEntryProject(entry) === project)),
+    [boardLit, project],
   );
 
   /* The phone's ⚠ counts the same list as the header's «Needs you», every
      project's waiting forms, and opens the Legatus column as a sheet
      (docs/design/legatus/build-plan.md, slice 4). */
-  /* The filter is offered while anything on the board on screen waits, a
-     parked lane (#2129) included: that card is what stays lit. Scoped to the
-     board, so it never offers to dim a board where nothing would stay lit.
-     The boards read it from one attribute on <main> (globals.css), so
+  /* The filter is offered while anything on the board on screen waits on
+     the operator; a parked lane lights no card, so it offers nothing. Scoped
+     to the board, so it never offers to dim a board where nothing would stay
+     lit. The boards read it from one attribute on <main> (globals.css), so
      flipping it re-renders none of them. */
-  const needsOnlyAvailable = (project === OVERVIEW ? boardWaits : projectEntries).length > 0;
+  const needsOnlyAvailable = (project === OVERVIEW ? boardLit : projectEntries).length > 0;
   /* eslint-disable-next-line react-hooks/set-state-in-effect */
   useEffect(() => {
     if (!needsOnlyAvailable) setNeedsOnly(false);
   }, [needsOnlyAvailable]);
   /* An agent's request_attention on the phone (docs/design/needs-attention.md
-     §6): a dot on the ⚠ badge and a row in its sheet, never a move. Each row
-     names where it points, in the words the board uses for it. */
+     §6): the bar's notices button with a dot and a row in its own sheet, never
+     a move and never «Needs you». Each row names where it points, in the words
+     the board uses for it. */
   const phoneNotices = usePhoneNotices();
   const noticeRows = useMemo<MobileNoticeRow[]>(() => phoneNotices.notices.map((notice) => {
     const target = notice.target;
@@ -1566,21 +1590,6 @@ function ViewerApp() {
     [jumpToItem, openAttentionEntry],
   );
 
-  /* A wait in the Legatus column that is not a form opens its card: on the
-     desktop as a panel row did, on the phone as a screen over the one the
-     operator is on, as the ⚠ sheet's rows did. */
-  const legatusWaits = useMemo(() => ({
-    entries: needsYou,
-    onOpen: (entry: MobileAttentionEntry) => {
-      if (!isMobile) { jumpToEntry(entry); return; }
-      if (entry.kind === "update") openSelfUpdate();
-      else if (entry.kind === "pipeline") mobileNav.push({ kind: "pipeline", id: entry.row.id });
-      else if (entry.kind === "conversation") {
-        if (project === OVERVIEW) { cycleRef.current = entry.id; openOverOverview(entry.item.file); }
-        else jumpToItem(entry.item);
-      }
-    },
-  }), [needsYou, isMobile, jumpToEntry, mobileNav, project, openOverOverview, jumpToItem]);
 
 
   useEffect(() => {
@@ -1693,26 +1702,33 @@ function ViewerApp() {
     }
     if (name === "attention") {
       /* The ⚠ opens the Legatus column as a sheet (docs/design/legatus/build-plan.md,
-         slice 4): every project's forms in one list, with the agents' notices on top. */
+         slice 4): every project's forms in one list, and nothing else. */
       return (
         <LegatusNeedsSheet
           legatusProject={legatus.read?.project ?? null}
           count={waitingCount}
           projectDisplayNames={projectDisplayNames}
+          onClose={close}
+          filterActive={needsOnly}
+          onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
+        />
+      );
+    }
+    if (name === "notices") {
+      /* The agents' notices: their own sheet, never «Needs you». */
+      return (
+        <MobileNoticesSheet
           now={clock}
           onClose={close}
           notices={noticeRows}
           onOpenNotice={openNotice}
           onClearNotice={clearNotice}
           onNoticesSeen={markNoticesSeen}
-          filterActive={needsOnly}
-          onToggleFilter={needsOnlyAvailable ? () => setNeedsOnly((value) => !value) : undefined}
-          waits={{ entries: legatusWaits.entries, onOpen: (entry) => { close(); legatusWaits.onOpen(entry); } }}
         />
       );
     }
     return null;
-  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount, legatusWaits]);
+  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
 
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
@@ -1723,9 +1739,9 @@ function ViewerApp() {
   ) : null, [isMobile, toastFile, project, openOverOverview, openFile]);
   const filterActive = needsOnly && needsOnlyAvailable;
   const mobileShell = useMemo<MobileShellHost | null>(() => isMobile ? {
-    attentionCount: waitingCount, noticeDot: phoneNotices.unseen, filterActive, arrival: mobileArrival, workspaceEyebrow,
+    attentionCount: waitingCount, noticeDot: phoneNotices.unseen, noticeCount: phoneNotices.notices.length, filterActive, arrival: mobileArrival, workspaceEyebrow,
     renderSheet: renderViewerSheet,
-  } : null, [isMobile, waitingCount, phoneNotices.unseen, filterActive, mobileArrival, workspaceEyebrow]);
+  } : null, [isMobile, waitingCount, phoneNotices.unseen, phoneNotices.notices.length, filterActive, mobileArrival, workspaceEyebrow]);
 
   const shell = (
     <div className="flex h-full">
@@ -1844,7 +1860,6 @@ function ViewerApp() {
             mobileShell={mobileShell}
             onOpenProject={(target) => { selectProject(target); expandKanbanSeat(target); }}
             onOpenConversation={openOverOverview}
-            waits={legatusWaits}
           />
         ) : project === OVERVIEW && !liftedProject ? (
           <OverviewBoard
@@ -1871,6 +1886,7 @@ function ViewerApp() {
             mobileShell={mobileShell}
             onOpenConversation={openOverOverview}
             workspace={workspaceState}
+            boardAlarm={boardLegatusAlarm}
           />
         ) : (
           <ProjectDashboard
@@ -1898,6 +1914,7 @@ function ViewerApp() {
             onUnarchive={unarchiveProject}
             onOpenSearch={openSearch}
             mobileShell={mobileShell}
+            boardAlarm={boardLegatusAlarm}
             orchestratorPanelOpen={orchestratorOpen}
             onToggleOrchestratorPanel={isMobile ? undefined : toggleOrchestrator}
             onKanbanFace={setKanbanFace}

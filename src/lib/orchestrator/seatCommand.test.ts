@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,8 +10,8 @@ import { foreignAccountHolder } from "@/lib/accounts/accountMutation.fixture";
 import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
-import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { resolveSpawnRole } from "@/lib/roles/registry";
+import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
@@ -53,6 +53,12 @@ import {
   SEAT_STORE_BUSY_REASON,
   type SeatCommandDependencies,
 } from "./seatCommand";
+import { NextRequest } from "next/server";
+import { POST as startLegatus } from "@/app/api/legatus/route";
+import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { teamStore } from "@/lib/team/store";
+import { setOrchestratorSeatWriteHookForTests } from "./seatStore";
+import * as seatCommand from "./seatCommand";
 import { localLegatusProject } from "./legatusSeat";
 import { readSelf } from "@/lib/links/self";
 import { boardFor, mutateBoard } from "@/lib/board/store";
@@ -84,13 +90,13 @@ test("Legatus uses a local service key and replays the designation without launc
   expect(localLegatusProject()).toBeNull();
   expect(activeOrchestratorSeats()).toEqual([]);
   const request = { cwd: sandbox, clientRequestId: "legatus-designation" };
-  const first = await executeLegatusSeatRequest(request, deps);
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
   const project = `legatus:${readSelf()?.installId}`;
   expect(first.status, JSON.stringify(first.body)).toBe(200);
   expect(first.body).toMatchObject({ project, seat: { project, path: "/tmp/new.jsonl" } });
   expect(recorded.spawns).toHaveLength(1);
   expect(recorded.spawns[0]).toMatchObject({ project, role: "legatus", engine: "codex" });
-  expect((await executeLegatusSeatRequest(request, deps)).body).toMatchObject({ project, replayed: true });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project, replayed: true });
   expect(recorded.spawns).toHaveLength(1);
   expect(persistProjectAliases([{ source: project, target: "other-project", displayName: "Other project" }])).toBe(false);
   expect(persistProjectAliases([{ source: "other-project", target: project, displayName: "Legatus" }])).toBe(false);
@@ -100,18 +106,75 @@ test("Legatus uses a local service key and replays the designation without launc
   expect(boardFor(project).revision).toBe(0);
 });
 
+test("Legatus start and rotation deliver the seat mandate without worker completion", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  const start = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-start-prompt" }, () => true, deps);
+  expect(start.status, JSON.stringify(start.body)).toBe(200);
+  const rotation = await executeOrchestratorRotation({
+    project: start.body.project, cwd: sandbox, clientRequestId: "legatus-rotate-prompt",
+  }, { ...deps, spawn: async (body) => {
+    recorded.spawns.push(body);
+    return { status: 200, body: { ok: true, conversationId: OLD_ID } };
+  } });
+  expect(rotation.status, JSON.stringify(rotation.body)).toBe(200);
+  expect(recorded.spawns).toHaveLength(2);
+  expect(recorded.spawns[1]!.prompt).toContain(HANDOFF_HEADING);
+  for (const body of recorded.spawns) {
+    const role = resolveSpawnRole(body);
+    if (!role.ok || role.value?.role !== "legatus") throw new Error("Legatus spawn did not resolve");
+    if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
+    const prompt = roleSpawnPrompt(role.value, body.prompt);
+    expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
+    expect(body.prompt).toContain("one final fix, merge after the project's required hosted checks are green");
+    expect(body.prompt).toContain("then file any remaining findings as board tasks");
+    expect(body.prompt).toContain("Never propose or approve another review round through a decision form, a question or a successor lane");
+    expect(role.value.scaffold).toContain("accept-head for a legacy failed terminal re-check");
+    expect(prompt).not.toContain("Verdict:");
+    expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
+  }
+});
+
+test("Legatus start checks the owner inside intent admission and accepts a live session", async () => {
+  const store = teamStore();
+  const ownerId = "m_owner_start";
+  store.insertMember({ id: ownerId, name: "Owner", role: "owner", status: "active", color: "teal",
+    telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null });
+  const session = () => mintSession(store, ownerId, "claim", { surface: "desktop", browser: "chrome" });
+  const first = session();
+  const start = (value: string) => startLegatus(new NextRequest("http://localhost/api/legatus", {
+    method: "POST", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${value}` },
+    body: JSON.stringify({ clientRequestId: "start-with-owner" }),
+  }));
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  setOrchestratorSeatWriteHookForTests(() => {
+    setOrchestratorSeatWriteHookForTests(null);
+    expect(store.revokeSession(first.session.id, AT)).toBe(true);
+  });
+  const execute = seatCommand.executeLegatusSeatRequest;
+  const command = spyOn(seatCommand, "executeLegatusSeatRequest").mockImplementation((body, current) => execute(body, current, deps));
+  try {
+    expect((await start(first.value)).status).toBe(403);
+    expect(recorded.spawns).toHaveLength(0);
+    expect(orchestratorSeatFor(localLegatusProject()!)).toMatchObject({ active: null, pending: null });
+    expect(readOrchestratorSeatFile().history).toHaveLength(0);
+    expect((await start(session().value)).status).toBe(200);
+    expect(recorded.spawns).toHaveLength(1);
+    expect(orchestratorSeatFor(localLegatusProject()!).active?.intent.clientRequestId).toBe("start-with-owner");
+  } finally { command.mockRestore(); setOrchestratorSeatWriteHookForTests(null); }
+});
+
 test("Legatus designation and same-key replay leave a connected Telegram grant with the orchestrator seat", async () => {
   const session = saveTelegramSession(randomBytes(32).toString("hex"));
   writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef,
     identity: null, lastHealthCheckAt: AT, errorCode: null, identityIdUpgradedAt: null });
   const { deps, recorded } = dependencies({ resolveProject: undefined });
   const request = { cwd: sandbox, clientRequestId: "legatus-designation-telegram" };
-  const first = await executeLegatusSeatRequest(request, deps);
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
   expect(first.status, JSON.stringify(first.body)).toBe(200);
   expect(recorded.spawns).toHaveLength(1);
   expect(recorded.spawns[0]).not.toHaveProperty("mcpServers");
   expect(orchestratorSeatFor(first.body.project as string).active?.telegramGrant).toBe(false);
-  expect((await executeLegatusSeatRequest(request, deps)).body).toMatchObject({ project: first.body.project, replayed: true });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project: first.body.project, replayed: true });
   expect(recorded.spawns).toHaveLength(1);
 });
 
@@ -2927,6 +2990,56 @@ test("lost response, then the launch settles: the read seats the orchestrator wi
   expect(recorded.spawns).toEqual([]);
 });
 
+test("a reserved quota successor survives a lost response and a busy incumbent without admitting another key", async () => {
+  const file = path.join(sandbox, "quota-reservations.json");
+  let registry = new AgentRegistry(file);
+  const old = registry.ensureConversation("codex", path.join(sandbox, "incumbent.jsonl"), "account-a");
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "quota-incumbent",
+    mode: "existing", engine: "codex", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "quota-incumbent",
+    conversationId: old.id, path: old.generations[0]!.path, now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const automaticReplacement = { conversationId: old.id, seatEpoch: activated.seat.seatEpoch };
+  const clientRequestId = "quota-reserved-successor";
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId,
+    mode: "spawn", engine: "codex", model: "gpt-5.6-sol", automaticReplacement, now: AT });
+  try {
+    const { receipt } = await registry.beginSpawnRequestAsync({ engine: "codex", cwd: sandbox,
+      clientAttemptId: clientRequestId, transport: "structured", accountId: "account-b",
+      explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Quota successor", model: "gpt-5.6-sol" } });
+    expect(receipt.membershipAdmitted).toBe(true);
+    registry.recordQuotaObservations([{
+      engine: "codex", accountId: "account-b", authenticated: true, observedAt: AT, authCheckedAt: AT,
+      limits: { session: { usedPercent: 95, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },
+      provenance: { source: "live", reason: null, staleSince: null }, bootId: "fixture",
+    }]);
+    registry.close();
+    registry = new AgentRegistry(file);
+    setAgentRegistryForTests(registry);
+    let busy = true;
+    const { deps, recorded } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      automaticReplacementHold: () => busy ? { status: 409, body: { code: "rotation_turn_unsettled" } } : null,
+      resolvedConversation: () => null,
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: old.id }, pending: { intent: { clientRequestId } }, history: [],
+    });
+    const retry = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "codex", model: "gpt-5.6-sol", accountId: "account-c",
+      clientRequestId: "quota-competing-successor", expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
+    expect(retry).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress" } });
+    expect(recorded.spawns).toEqual([]);
+    expect(registry.spawnReceiptForClientAttempt("quota-competing-successor")).toBeNull();
+    busy = false;
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: receipt.conversationId, intent: { launchId: receipt.launchId } }, pending: null, history: [],
+    });
+    expect(registry.spawnReceiptForClientAttempt(clientRequestId)?.launchId).toBe(receipt.launchId);
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
 test("lost response, then the launch fails: the read records the failure and frees the project", async () => {
   seedPendingLaunchIntent({ clientRequestId: "req_lost_0002", launchId: null });
   const { deps } = dependencies({
@@ -2957,6 +3070,27 @@ test("a failed launch under an intent that only just began is left for the reque
   await reconcileOrchestratorSeatLaunch("proj-a", dependencies({ launchSettlement: () => failed, now: () => "2026-07-29T00:00:20.000Z" }).deps);
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
   expect(orchestratorSeatFor("proj-a").history.at(-1)?.seat.intent.error).toBe("launch exited before a transcript materialized");
+});
+
+test("an unreserved pending spawn retires only after grace and frees a fresh rotation key", async () => {
+  seedPendingLaunchIntent({ clientRequestId: "quota-pending-without-receipt", launchId: null });
+  const retired: string[] = [];
+  const { deps } = dependencies({
+    launchSettlement: () => ({ kind: "unreserved" }),
+    retireUnconsumedLaunch: async key => { retired.push(key); },
+    now: () => "2026-07-29T00:00:05.000Z",
+  });
+  await reconcileOrchestratorSeatLaunch("proj-a", deps);
+  expect(orchestratorSeatFor("proj-a").pending?.intent.clientRequestId).toBe("quota-pending-without-receipt");
+  const aged = { ...deps, now: () => "2026-07-29T00:00:20.000Z" };
+  await reconcileOrchestratorSeatLaunch("proj-a", aged);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+  expect(retired).toEqual(["quota-pending-without-receipt"]);
+  expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({
+    reason: "terminal_error", seat: { intent: { clientRequestId: "quota-pending-without-receipt", error: expect.stringContaining("never admitted") } },
+  });
+  expect(beginOrchestratorSeatIntent({ project: "proj-a", mandate: "replacement", clientRequestId: "quota-new-target",
+    mode: "spawn", engine: "claude" }).kind).toBe("begun");
 });
 
 test("launch timeout after activation: the read rolls the stillborn seat back instead of leaving it seated", async () => {

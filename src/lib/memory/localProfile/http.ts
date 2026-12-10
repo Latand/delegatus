@@ -51,7 +51,7 @@ export const getRules = (req: NextRequest) => owner(req, async ({ listedRules })
   return keysJson(await listedRules(kind, req.nextUrl.searchParams.get("cursor")));
 });
 export const download = (req: NextRequest) => owner(req, ({ exportProfile }) => exportProfile());
-export const postAction = (req: NextRequest) => owner(req, async ({ acknowledgeRule, createProfile, recordChanges, setExclusion }) => {
+export const postAction = (req: NextRequest) => owner(req, async ({ acknowledgeRule, createProfile, recordChanges, setExclusion, bindRemote, syncProfile, unbindRemote }) => {
   const body = await readBoundedJson(req, 256 * 1024);
   const only = (...keys: string[]) => body && Object.keys(body).every(key => key === "action" || keys.includes(key));
   if (body?.action === "create" && only("name", "language", "excluded") && profileName(body.name)
@@ -59,6 +59,11 @@ export const postAction = (req: NextRequest) => owner(req, async ({ acknowledgeR
       || (Array.isArray(body.excluded) && body.excluded.every(id => typeof id === "string" && ruleId.test(id))))) {
     return keysJson(await createProfile(body.name, body.language, body.excluded ?? []), 201);
   }
+  if (body?.action === "bind" && only("url", "confirmAccess") && typeof body.url === "string"
+    && (body.confirmAccess === undefined || typeof body.confirmAccess === "boolean"))
+    return keysJson(await bindRemote(body.url, body.confirmAccess === true));
+  if (body?.action === "sync" && only()) return keysJson(await syncProfile());
+  if (body?.action === "unbind" && only()) return keysJson(await unbindRemote());
   if (body?.action === "record" && only()) return keysJson(await recordChanges());
   if (body?.action === "acknowledge" && only("id", "review") && typeof body.id === "string" && ruleId.test(body.id)
     && typeof body.review === "string" && /^[a-f0-9]{64}$/u.test(body.review)) return keysJson(await acknowledgeRule(body.id, body.review));

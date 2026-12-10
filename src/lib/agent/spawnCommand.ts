@@ -47,7 +47,7 @@ import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunc
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadiness, type EngineReadiness } from "@/lib/accounts/engineConnection";
+import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadinessAsync, type EngineReadiness } from "@/lib/accounts/engineConnection";
 import { assertDarwinStructuredRuntime } from "@/lib/proc/darwinIdentity";
 import { spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
 import { resolveSpawnLineageOffLoop, SpawnParentError } from "@/lib/agent/spawnParent";
@@ -102,12 +102,13 @@ import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import { conversationRuntime } from "./conversationRuntime";
 import { AGENT_SPAWN_LINEAGE_ERROR, agentSpawnLineageError, authenticatedAgentSpawnCaller, isAgentInitiatedSpawn, mandatoryReviewsError, spawnLineageSelectorForCaller, type AuthenticatedSpawnCaller } from "@/app/api/spawn/admission";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
+import { CONTROL_REQUEST_HEADER, requestTime } from "@/lib/mcp/controlRequest";
 import { spawnAccountErrorResponse } from "@/app/api/spawn/accountError";
 import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
 import { machinePassAuthority } from "@/lib/memory/curation/store";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { attestDeployerGrant } from "@/lib/orchestrator/deployerGrant";
+import { attestDeployerGrant, attestUpdatePanelGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 
 const SUGGEST_SCAN_LIMIT = 80;
 const SUGGEST_MAX = 10;
@@ -212,12 +213,15 @@ export interface SpawnCommandDependencies {
    */
   internalGrant?(): { sessionClass: McpSessionClass; mcpServers: readonly string[] } | null;
 
+  /** One verified SHA authorized by the server for an Update panel launch. */
+  deployerGrant?(): DeployerGrantApproval | null;
+
   /** The activity dashboard's request ledger; never throws. */
   recordOperatorRequest?: typeof recordOperatorRequest;
   /** Whether an engine's command resolves and it has a signed-in account
       (#1876). A role-shaped launch onto an engine that is not ready is refused
       before any receipt exists; absent means no check. */
-  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness;
+  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness | Promise<EngineReadiness>;
   /** Why a Copilot launch cannot start here (the CLI is missing), or null.
       Injected by tests; production probes the binary. */
   copilotBinaryGap?(): string | null;
@@ -235,6 +239,7 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
+  assertLaunchReservation?(): void;
   prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
 }
 
@@ -264,7 +269,7 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
     .flatMap(pipeline => pipeline.taskIds))],
 
   recordOperatorRequest,
-  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadiness(engine, project) : "connected",
+  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadinessAsync(engine, project) : "connected",
 };
 
 /** Record a request-bound pre-reservation refusal. The shared durable fence is
@@ -501,9 +506,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (diskCleaner && body.allowSubagents === true) return refuse("disk cleaner cannot enable subagents");
   /* #1876: a role's launch onto an engine nobody is signed in to is refused in
      words, before a receipt exists, and never moved onto the other engine. */
-  const readiness = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
+  const readinessCheck = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
     ? dependencies.engineReadiness?.(engine, typeof body.project === "string" ? body.project : null) ?? "connected"
     : "connected";
+  const readiness = readinessCheck instanceof Promise ? await readinessCheck : readinessCheck;
   if (role.value && (engine === "claude" || engine === "codex" || engine === "antigravity") && readiness !== "connected") {
     const refusal = { role: role.value.role, engine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -573,6 +579,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
+  const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
+  // Only the MCP service can attest which durable claim dispatched this launch.
+  const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
+    ? internalServiceClaim(req, { readOnly: true }) : null;
+  const mcpDispatchId = requesterService?.claim === "valid" && requesterService.service === "mcp" ? controlRequest : null;
   if (!explicitTitle && !derivedTitle && !existingAttempt) {
     return NextResponse.json({ error: SPAWN_TITLE_REQUIRED_ERROR }, { status: 400 });
   }
@@ -920,6 +931,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        the same durable launch identity. Keep the request assembled at this
        seam so the terminal receipt retains the lineage, origin, grants and
        pipeline evidence a runnable receipt would carry. */
+    const deployerTarget = [role.value?.role, role.value?.params, cwd, explicitProject] as const;
+    const updatePanelGrant = dependencies.deployerGrant
+      ? attestUpdatePanelGrant(dependencies.deployerGrant(), ...deployerTarget) : null;
+    if (dependencies.deployerGrant && !updatePanelGrant) {
+      return NextResponse.json({ error: "The Update panel deploy grant does not match this launch" }, { status: 409 });
+    }
     const canonicalSpawnRequest = (
       accountId: string,
       launchProfile: ReturnType<typeof emptyLaunchProfile>,
@@ -934,9 +951,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       parentSource,
       telegramSeatGrant,
-      deployGrant: deployerService?.claim === "valid" && deployerService.service === "mcp"
-        ? attestDeployerGrant(registry, body.deployerLauncher, role.value?.role, role.value?.params, cwd, explicitProject)
-        : null,
+      deployGrant: updatePanelGrant ?? (deployerService?.claim === "valid" && deployerService.service === "mcp"
+        ? attestDeployerGrant(registry, body.deployerLauncher, ...deployerTarget) : null),
       parentSessionKey,
       parentArtifactPath,
       role: role.value?.role ?? null,
@@ -954,6 +970,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       launcher: launcher.value,
       launchProfile,
       clientAttemptId,
+      ...(mcpDispatchId ? { mcpDispatchId } : {}),
       scheduledCleanerRunId: scheduledCleanerRunProvenance(clientAttemptId, body),
       requestDigest,
       ...(taskIds?.length ? { taskIds } : {}),
@@ -995,7 +1012,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ...(explicitProject ? { project: explicitProject } : {}),
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
-      try { return await registry.beginSpawnRequestAsync(request, guard); }
+      try { return await registry.beginSpawnRequestAsync(request, () => {
+        dependencies.assertLaunchReservation?.();
+        guard?.();
+      }); }
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.

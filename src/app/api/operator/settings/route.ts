@@ -4,7 +4,8 @@ import {
   isOperatorLocale,
   isTimeZone,
   readOperatorSettings,
-  updateOperatorSettings,
+  updateOperatorSettingsFromRequest,
+  type OperatorSettingsUpdate,
   type OperatorSettings,
 } from "@/lib/operator/settings";
 import { forgeCommitAccountStatus, resolveForgeCommitAccount, type CommitAccountStatus } from "@/lib/git/forgeCommitAccount";
@@ -12,7 +13,8 @@ import { diskCleanerEnvironment, diskCleanerMode, type DiskCleanerOverride } fro
 import { clearBackoff } from "@/lib/maintenance/passLedger";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { keysOwnerRequest } from "@/lib/keys/access";
-import { teamActor } from "@/lib/team";
+import { TeamError } from "@/lib/team/members";
+import { isHumanActor, teamActor } from "@/lib/team";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 
 export const runtime = "nodejs";
@@ -74,25 +76,33 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   if (!shapeOk) {
     return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, a boolean commitAttribution, a boolean legatusEnabled or a boolean diskCleaner is required" }, { status: 400, headers });
   }
-  let legatus: Parameters<typeof updateOperatorSettings>[0]["legatus"];
-  if (typeof legatusEnabled === "boolean") {
-    if (!keysOwnerRequest(request)) return NextResponse.json({ error: "operator_only", message: "only the operator may change Legatus decisions" }, { status: 403, headers });
-    const actor = teamActor(request);
-    if (actor.kind !== "member" && actor.kind !== "operator") return NextResponse.json({ error: "operator_only" }, { status: 403, headers });
-    legatus = { enabled: legatusEnabled, changedBy: actor };
-  }
-  const updated = updateOperatorSettings({
+  const ownerRequired = () => NextResponse.json({ error: "operator_only", message: "only the operator may change Legatus decisions" }, { status: 403, headers });
+  if (typeof legatusEnabled === "boolean" && !keysOwnerRequest(request)) return ownerRequired();
+  const update: OperatorSettingsUpdate = {
     ...(isOperatorLocale(locale) ? { locale } : {}),
     ...(source === "chosen" || source === "detected" ? { source } : {}),
     ...(typeof timeZone === "string" ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
-    ...(legatus ? { legatus } : {}),
     ...(typeof diskCleaner === "boolean" ? { diskCleaner } : {}),
-  });
+  };
+  let updated: OperatorSettings | null;
+  try {
+    updated = await updateOperatorSettingsFromRequest(() => {
+      if (typeof legatusEnabled !== "boolean") return update;
+      const actor = teamActor(request);
+      if (!isHumanActor(actor) || !keysOwnerRequest(request)) {
+        throw new TeamError("operator_only", "only the operator may change Legatus decisions", 403);
+      }
+      return { ...update, legatus: { enabled: legatusEnabled, changedBy: actor } };
+    });
+  } catch (error) {
+    if (error instanceof TeamError && error.code === "operator_only") return ownerRequired();
+    throw error;
+  }
   if (!updated) {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
   }
-  if (legatus?.enabled) {
+  if (legatusEnabled === true) {
     try { notifyLegatus(); }
     catch { console.error("[seat tick] Legatus settings wake deferred"); }
   }

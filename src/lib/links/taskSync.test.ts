@@ -17,6 +17,9 @@ import { countBoardTasks, DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/board
 import { type BoardTask } from "@/lib/tasks/types";
 import { initializeStateCollections, readStateCollectionRevision, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, hotStateSqliteWriterReady, publishHotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } from "@/lib/state/diskFull";
+import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
+import { buildPipeline, findPipelineRecord, savePipelines, withPipelineMutation } from "@/lib/pipelines/store";
 
 import { updateRemoteProjects } from "./boardLinks";
 import { linkedContext, runsElsewhere } from "./linked";
@@ -418,6 +421,87 @@ test("deleting a linked task writes its tombstone and the project floor in the s
   // A later row of the deleted id is dropped whatever its stamp.
   expect(applyTaskRows([peerRow({ id: task.id }, Date.now())], peerLink, { filePath: file }).changed).toBe(0);
   expect(find(file, task.id)).toBeUndefined();
+});
+
+test("linked tasks, pipelines and seat ticks resume after ENOSPC leaves their leases held", async () => {
+  const firstCheck = "2026-10-01T14:45:00.000Z";
+  const nextCheck = "2026-10-01T14:46:00.000Z";
+  setSystemTime(new Date(firstCheck));
+  const { state, file, db } = linkedInstall();
+  const firstTask = "linked-task-before-recovery";
+  const nextTask = "linked-task-after-recovery";
+  for (const id of [firstTask, nextTask]) {
+    mutateTasks(tasks => {
+      const created = createTask(tasks, { project: key, text: "Linked task", placement: "unplaced" }, [], { id: () => id, explicit: true });
+      if (!created.ok) throw new Error(created.error);
+      return { tasks: created.tasks, result: undefined };
+    }, file);
+  }
+  const remove = (id: string) => mutateTasks(tasks => {
+    const removed = deleteTask(tasks, id);
+    if (!removed.ok) throw new Error(removed.error);
+    return { tasks: removed.tasks, result: id };
+  }, file);
+  const lane = buildPipeline({ id: "disk-recovery", task: "Recover state writes", project: key, repoDir: path.join(state, "repo"),
+    stages: [], srcPath: null, srcConversationId: null, now: firstCheck, state: "draft" });
+  savePipelines([lane]);
+  const updateLane = (detail: string) => withPipelineMutation(async (lanes, persist) => {
+    const current = lanes.find(row => row.id === lane.id)!;
+    current.stateDetail = detail;
+    await persist();
+    return current.id;
+  });
+  const tombstones = tombstoneCollection(db, true)!;
+  const database = new Database(db);
+  const previousTickFile = process.env.LLV_SEAT_TICK_STATE_FILE;
+  const tickFile = path.join(state, "seat-tick.json");
+  process.env.LLV_SEAT_TICK_STATE_FILE = tickFile;
+  try {
+    readSeatTickState(key, tickFile);
+    const updateTick = (lastCheckAt: string, eventsThrough: number) =>
+      writeSeatTickState(key, { ...readSeatTickState(key, tickFile), lastCheckAt, eventsThrough }, tickFile);
+    const leases = database.query<{ collection: string; owner_pid: number }, []>(
+      "SELECT collection, owner_pid FROM state_leases ORDER BY collection");
+    // Fail the real release DELETEs while allowing the three data commits.
+    database.exec(`CREATE TRIGGER fail_release BEFORE DELETE ON state_leases
+      WHEN OLD.collection IN ('task_tombstones', 'pipelines', 'seat-tick-v3')
+      BEGIN SELECT RAISE(FAIL, 'ENOSPC: no space left on device'); END`);
+    setStateFreeBytesProbeForTests(() => 0);
+    expect(remove(firstTask)).toBe(firstTask);
+    expect(await updateLane("Before recovery")).toBe(lane.id);
+    updateTick(firstCheck, 1);
+    expect(leases.all()).toEqual(["pipelines", "seat-tick-v3", "task_tombstones"]
+      .map(collection => ({ collection, owner_pid: process.pid })));
+    expect(find(file, firstTask)).toBeUndefined();
+    expect(find(file, nextTask)?.text).toBe("Linked task");
+    const firstTombstone = tombstones.get(`g:${firstTask}`);
+    expect(firstTombstone).toMatchObject({ id: firstTask, project: key });
+    expect(findPipelineRecord(lane.id)?.stateDetail).toBe("Before recovery");
+    expect(readSeatTickState(key, tickFile)).toMatchObject({ lastCheckAt: firstCheck, eventsThrough: 1 });
+    expect(stateWriteHealth(state)).toEqual({ state: "disk-full", freeBytes: 0, since: firstCheck });
+
+    database.exec("DROP TRIGGER fail_release");
+    setStateFreeBytesProbeForTests(() => 1024 ** 3);
+    setSystemTime(new Date(nextCheck));
+    expect(stateWriteHealth(state).state).toBe("disk-full");
+    expect(remove(nextTask)).toBe(nextTask);
+    expect(await updateLane("After recovery")).toBe(lane.id);
+    updateTick(nextCheck, 2);
+
+    expect(leases.all()).toEqual([]);
+    expect(find(file, nextTask)).toBeUndefined();
+    expect(tombstones.get(`g:${firstTask}`)).toEqual(firstTombstone);
+    expect(tombstones.get(`g:${nextTask}`)).toMatchObject({ id: nextTask, project: key });
+    expect(findPipelineRecord(lane.id)).toMatchObject({ stateDetail: "After recovery", createdAt: firstCheck });
+    expect(readSeatTickState(key, tickFile)).toMatchObject({ lastCheckAt: nextCheck, eventsThrough: 2 });
+    expect(stateWriteHealth(state).state).toBe("ok");
+  } finally {
+    if (previousTickFile === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previousTickFile;
+    database.close();
+    setStateFreeBytesProbeForTests(null);
+    noteStateCommit();
+  }
 });
 
 test("apply: the larger stamp wins per group, an equal stamp keeps the local value, and a replay or an echo raises no revision", () => {

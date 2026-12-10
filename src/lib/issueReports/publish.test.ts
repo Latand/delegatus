@@ -30,7 +30,7 @@ test("publication sends the stored title and body as one issue and answers its U
     },
   });
   expect(await publish(REPORT, REPOSITORY)).toBe(issueUrl(REPOSITORY, 4242));
-  expect(calls).toEqual([{ repository: REPOSITORY, args: ["issue", "create", "--repo", REPOSITORY, "--title", REPORT.title, "--body", REPORT.body] }]);
+  expect(calls).toEqual([{ repository: REPOSITORY, args: ["issue", "create", "--repo", `github.com/${REPOSITORY}`, "--title", REPORT.title, "--body", REPORT.body] }]);
 });
 
 test("in a declared App repository the issue goes out as the App, and a refused credential files nothing as a person", async () => {
@@ -70,9 +70,20 @@ test("the finder answers an issue only when its title and body are the report's"
   const mine = { url: issueUrl(REPOSITORY, 9), title: REPORT.title, body: REPORT.body.replace(/\n/g, "\r\n") };
 
   expect(await rows([{ url: issueUrl(REPOSITORY, 8), title: REPORT.title, body: "Another body." }, mine])(REPORT, REPOSITORY)).toBe(mine.url);
-  expect(calls[0]).toEqual(["issue", "list", "--repo", REPOSITORY, "--state", "all", "--limit", "30", "--search", `"${REPORT.title}" in:title`, "--json", "url,title,body"]);
+  expect(calls[0]).toEqual(["issue", "list", "--repo", `github.com/${REPOSITORY}`, "--state", "all", "--limit", "30", "--search", `"${REPORT.title}" in:title`, "--json", "url,title,body"]);
   /* A similar issue is another report, and an empty answer proves nothing. */
   expect(await rows([{ url: issueUrl(REPOSITORY, 8), title: `${REPORT.title} again`, body: REPORT.body }])(REPORT, REPOSITORY)).toBeNull();
+  expect(await rows([mine])(REPORT, REPOSITORY, true)).toBeNull();
+  expect(await rows([{ ...mine, ...REPORT }])(REPORT, REPOSITORY, true)).toBe(mine.url);
   expect(await rows([])(REPORT, REPOSITORY)).toBeNull();
   expect(await rows({ message: "not a list" })(REPORT, REPOSITORY)).toBeNull();
+});
+
+test("publication and recovery require the approved GitHub destination", async () => {
+  for (const url of [issueUrl("example/other", 7), issueUrl(REPOSITORY, 7).replace("github.com", "enterprise.invalid")]) {
+    const publish = issueReportPublisher({ writer: async () => url });
+    await expect(publish(REPORT, REPOSITORY)).rejects.toThrow("no issue URL");
+    const find = issueReportFinder({ run: async () => JSON.stringify([{ ...REPORT, url }]) });
+    expect(await find(REPORT, REPOSITORY, true)).toBeNull();
+  }
 });

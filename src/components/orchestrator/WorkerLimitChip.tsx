@@ -38,7 +38,7 @@ function LimitField({ project, value, machine = false, placeholder, disabled = f
     if (next !== null && (!Number.isInteger(next) || next < 1 || next > 64)) {
       setDraft(value === null ? "" : String(value)); setError("bounds"); return;
     }
-    if (next === value) { if (close) onEnter?.(); return; }
+    if (next === value && (!close || next === null)) { if (close) onEnter?.(); return; }
     saving.current = true; onBusy?.(true); setError(null);
     const undo = onPredict?.(next);
     try {

@@ -1,5 +1,5 @@
 import { translate } from "@/lib/i18n/core";
-import { reasonLine } from "./decision";
+import { decisionLine, reasonLine } from "./decision";
 import { needsYouRowText } from "./needsYouPanel";
 import { conversationOperatorAsk } from "./operatorAsk";
 import { expect, test } from "bun:test";
@@ -111,6 +111,38 @@ test("each row's role: the spawn role, the orchestrator for a question in the re
   expect(roles[`/beta:waiting:${NOW - 1_000}`]).toBe("neutral");
 });
 
+test("a question from Legatus's own seat wears Legatus, and a project seat's keeps the orchestrator", () => {
+  const legatusSeat = file("/legatus-seat", "legatus:install-a", {
+    bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }],
+    bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" },
+  } as Partial<FileEntry>);
+  const queue = buildNeedsYouQueue([...FILES, legatusSeat], PIPELINES, NOW, []);
+  const roleOf = (id: string) => needsYouEntryRole(queue.find((entry) => entry.id === id)!, PIPELINES);
+  expect(roleOf("ask-legatus")).toBe("legatus");
+  expect(roleOf("ask-1")).toBe("orchestrator");
+  /* An update a seat wrote: its project names the seat. */
+  const update = (project: string) => ({ kind: "update", id: `auto-update:${project}`, decision: { project } }) as unknown as Parameters<typeof needsYouEntryRole>[0];
+  expect(needsYouEntryRole(update("legatus:install-a"), PIPELINES)).toBe("legatus");
+  expect(needsYouEntryRole(update("alpha"), PIPELINES)).toBe("orchestrator");
+});
+
+for (const locale of ["en", "uk"] as const) {
+  test(`the words of Legatus's wait name Legatus on the row and the toast, a project seat's name its orchestrator (${locale})`, () => {
+    const t = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(locale, key, params);
+    const asks = { bridgeAsks: [{ id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" }], bridgeAsk: { id: "ask-legatus", at: iso(300), seq: 3, body: "Hold the deploy?" } };
+    const seated = { durableLineage: { kind: "spawn", role: "orchestrator", parentConversationId: null, reviewsConversationId: null, memberships: [] } };
+    const legatus = file("/legatus-seat", "legatus:install-a", { ...asks, ...seated } as unknown as Partial<FileEntry>);
+    const queue = buildNeedsYouQueue([...FILES, legatus], PIPELINES, NOW, []);
+    const row = (id: string) => needsYouRowText(t, queue.find((entry) => entry.id === id)!);
+    expect(row("ask-legatus").line).toBe(translate(locale, "legatus.form.needs.ask.decision"));
+    expect(row("ask-1").line).toBe(translate(locale, "needs.ask.decision"));
+    const toast = decisionLine(t, legatus, NOW)!;
+    expect(toast).toBe(`${translate(locale, "legatus.form.status.awaitingDecision")} · ${translate(locale, "legatus.title")}`);
+    const project = decisionLine(t, file("/atlas-seat", "atlas", { ...asks, ...seated } as unknown as Partial<FileEntry>), NOW)!;
+    expect(project).toBe(`${translate(locale, "status.awaitingDecision")} · ${translate(locale, "roleCopy.orchestrator.name")}`);
+  });
+}
+
 test("«Dismiss» names exactly what the row drew: a report by seq, a conversation by its reason, a lane by its movement", () => {
   const byId = new Map(QUEUE.map((entry) => [entry.id, entry] as const));
   expect(needsYouSubject(byId.get("ask-2")!)).toEqual({ kind: "report", seq: 22 });
@@ -131,16 +163,18 @@ test("the rail's ⏸ reads the panel's grouping: one number per project, a dismi
   expect(legacy).not.toEqual(summaries);
 });
 
-test("over «Needs you» the rail's ⏸ counts the forms and the waits no seat answers: the operator's own prompts and the seat's report questions count nowhere", () => {
-  /* docs/design/legatus/build-plan.md, slice 1: the three screen prompts sit
-     in the operator's own sessions, the builder was launched by the operator
-     (no delegation), and alpha's seat asks in its report log. A worker a lane
-     started in beta, with no seat routing it, still counts. */
+test("over «Needs you» the rail's ⏸ counts the forms alone: a stopped lane, a worker's question, the operator's own prompts and the seat's report questions count nowhere", () => {
+  /* The operator answers forms (2026-12-04): the three screen prompts sit in
+     the operator's own sessions, the builder was launched by the operator (no
+     delegation), alpha's seat asks in its report log, and a worker a lane
+     started in beta, with no seat routing it, stays on its card. */
   const worker = file("/beta-stage", "beta", { ...waiting(800), durableLineage: { kind: "spawn", role: "builder", depth: 1, parentConversationId: null, reviewsConversationId: null, memberships: [] } } as unknown as Partial<FileEntry>);
-  const counts = needsYouCounts(buildNeedsYouQueue([...FILES, worker], PIPELINES, NOW, []).filter(needsYouHolds));
-  expect(Object.fromEntries(counts)).toEqual({ alpha: 1, beta: 1 });
+  const whole = buildNeedsYouQueue([...FILES, worker], PIPELINES, NOW, []);
+  expect(whole.length).toBeGreaterThan(0);
+  const counts = needsYouCounts(whole.filter(needsYouHolds));
+  expect(Object.fromEntries(counts)).toEqual({});
   const summaries = Object.fromEntries(buildProjectSummaries([...FILES, worker], NOW, [], [], PIPELINES, {}, counts).map((summary) => [summary.project, summary.attentionCount]));
-  expect(summaries).toEqual({ gamma: 0, alpha: 1, beta: 1 });
+  expect(summaries).toEqual({ gamma: 0, alpha: 0, beta: 0 });
 });
 
 test("an agent that asked the operator in prose («Asks you») is a row of its project: its spawn role, its reason, counted once", () => {

@@ -21,7 +21,11 @@ type Entry = z.infer<typeof entrySchema>;
 export interface CloneRoutePreference { relayId: string; targetId: string }
 export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
 export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
-  preferred?: CloneRoutePreference; privateChat?: boolean; methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+  preferred?: CloneRoutePreference; privateChat?: boolean;
+  methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+export function isCloneOwnerChat({ relay, chatId, privateChat }: CloneRoute): boolean {
+  return privateChat === true && relay.owner.namespace === "telegram" && relay.owner.id === chatId;
+}
 export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay" | "targetId">): string {
   return `clone:${targetId}:${clonePairingIdentity(relay)}`;
 }
@@ -66,6 +70,14 @@ export class CloneDirectory {
     return this.#authorityRelays.filter(relay => !relay.paused);
   }
   async refreshAuthoritySnapshot(): Promise<void> { await this.refreshAuthority(); }
+  async recordPublicationDescriptor(relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }): Promise<void> {
+    if (relay.origin !== this.ports.origin || relay.owner.namespace !== "telegram" || relay.paused) return;
+    await this.refreshAuthority();
+    await this.#capabilities.recordPublicationDescriptor(relay, startedAt, descriptor);
+  }
+  supportsPublicationKind(route: CloneRoute): boolean {
+    return isCloneOwnerChat(route) && this.#capabilities.supportsPublicationKind(route.relay);
+  }
   private persist() {
     const relays = this.relays();
     for (const [id, entry] of this.#entries) if (!relays.some(r => same(entry, r))) this.#entries.delete(id);
@@ -199,22 +211,6 @@ export class CloneDirectory {
       ...(privateChat ? { privateChat } : {}), ...(send ? { methodsFeature: true, send } : {}),
       ...(preferred ? { preferred: { ...preferred } } : {}),
       ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
-  }
-  confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
-    const covered = this.coveredTarget(chatId, false, preferred);
-    if (covered) return cloneSenderIdentity({ relay: covered.relay, targetId: covered.target.target_id });
-    if (!chatId.startsWith("-")) return null;
-    // A cold group lookup can bind an approval to the only configured sender.
-    // The live route must still prove that sender covers the chat before dispatch.
-    let sender: string | null = null;
-    for (const relay of this.relays()) {
-      for (const target of relay.targets) {
-        if (!target.enabled) continue;
-        if (sender) return null;
-        sender = cloneSenderIdentity({ relay, targetId: target.id });
-      }
-    }
-    return sender;
   }
   async route(chatId: string, options: CloneRouteOptions = {}): Promise<CloneRoute | null> {
     // A cold lookup has one five-second budget across pairings, not per pairing.

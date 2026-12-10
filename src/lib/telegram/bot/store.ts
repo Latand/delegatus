@@ -105,6 +105,7 @@ export type SendRow = {
   sentAt: string | null;
   errorCode: string | null;
   cloneDispatchStarted: boolean;
+  cloneKeys: Record<string, string>;
 };
 
 /** Private durable inbound obligation. Completed rows remain as dedup tombstones. */
@@ -607,6 +608,10 @@ export class TelegramBotStore {
     return this.db.query<SqlChat, []>(`${CHAT_SELECT} ORDER BY COALESCE(c.last_message_at, c.last_post_at, c.first_seen_at) DESC, c.chat_id`).all().map(chatFromSql);
   }
 
+  assignedBot(chatId: string): string | null {
+    return this.db.query<{ assigned_bot: string | null }, [string]>("SELECT assigned_bot FROM chats WHERE chat_id=?").get(chatId)?.assigned_bot ?? null;
+  }
+
   chat(chatId: string): ChatRow | null {
     const row = this.db.query<SqlChat, [string]>(`${CHAT_SELECT} WHERE c.chat_id = ?1`).get(chatId);
     return row ? chatFromSql(row) : null;
@@ -683,11 +688,35 @@ export class TelegramBotStore {
 
   /* ---- sends ------------------------------------------------------------ */
 
+  /** Retired approvals recorded the original key but dispatched under a separate one.
+      Only the current caller and destination may recover the confirmed receipt. */
+  retiredDocumentReceipt(conversationId: string | null, clientRequestId: string, chatId: string): SendRow | "uncertain" | null {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_send_confirmations'").get()) return null;
+    const approvals = this.db.query<{ id: string; chat_id: string }, [string | null, string]>(`
+      SELECT id, json_extract(value_json, '$.chatId') AS chat_id FROM file_send_confirmations
+      WHERE json_extract(value_json, '$.kind') = 'document'
+        AND json_extract(value_json, '$.options.conversationId') IS ?1
+        AND json_extract(value_json, '$.options.clientRequestId') = ?2
+        AND json_extract(value_json, '$.state') IN ('approved', 'sent', 'uncertain')
+      LIMIT 2
+    `).all(conversationId, clientRequestId);
+    if (approvals.length === 0) return null;
+    const caller = conversationId ?? "unidentified";
+    const original = this.sendRow(`document:${caller}`, clientRequestId);
+    if (original?.state === "sent" && original.chatId === chatId) return original;
+    const [approval] = approvals;
+    if (!approval || approvals.length !== 1 || approval.chat_id !== chatId) return "uncertain";
+    const receipt = this.sendRow(`confirmed-document:${caller}`, `file-confirmation:${approval.id}`);
+    if (receipt?.state !== "sent" || receipt.chatId !== chatId || !receipt.sentAt
+      || receipt.parts !== 1 || receipt.messageIds.length !== 1 || (receipt.messageIds[0] ?? 0) <= 0) return "uncertain";
+    return receipt;
+  }
+
   /** Claims a send key. A new key, or one whose earlier attempt failed with
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
   claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string,
-    options: { retryUnsentPending?: boolean; retainForever?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
+    options: { retryUnsentPending?: boolean; retainForever?: boolean; preservePlan?: boolean } = {}): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
       const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
@@ -698,6 +727,11 @@ export class TelegramBotStore {
         && (resumePlan === undefined || existing.resumePlan === resumePlan);
       const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
         && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
+      // Another writer may have picked a plan and recorded a refusal while
+      // this caller was rendering. A retry of that key keeps the first plan.
+      if (options.preservePlan && existing?.state === "failed" && existing.resumePlan !== null
+        && (existing.chatId !== chatId || existing.resumePlan !== resumePlan))
+        return { claimed: false as const, row: existing };
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
       if (existing && !resume && !resumeUnsent && !restartUnselected && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
@@ -751,8 +785,8 @@ export class TelegramBotStore {
   }
 
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
-    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number }, [string, string]>(
-      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
+    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string; clone_dispatch_started: number; clone_keys: string }, [string, string]>(
+      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts, clone_dispatch_started, clone_keys FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
     ).get(callerKey, clientRequestId);
     if (!row) return null;
     let messageIds: number[] = [];
@@ -760,7 +794,7 @@ export class TelegramBotStore {
     return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null,
       cloneSenderId: row.clone_sender_id, resumePlan: row.resume_plan, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"],
       state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code,
-      cloneDispatchStarted: row.clone_dispatch_started !== 0 };
+      cloneDispatchStarted: row.clone_dispatch_started !== 0, cloneKeys: parseSqliteJson(row.clone_keys, this.db) as Record<string, string> };
   }
 
   retainSendForever(callerKey: string, clientRequestId: string): void {
