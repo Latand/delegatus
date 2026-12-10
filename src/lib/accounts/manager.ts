@@ -280,9 +280,14 @@ export async function resolveHealthySpawnAccount(
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
   const selectionTime = Date.now();
+  const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
+    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
+  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
   const accounts = named === null ? claudeAccounts.filter(account => {
-    const capacity = accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity;
-    return ranking ? capacity === "available" : capacity !== "exhausted";
+    const capacity = claudeCapacity.get(account.id);
+    return ranking
+      ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
+      : capacity !== "exhausted";
   }) : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not

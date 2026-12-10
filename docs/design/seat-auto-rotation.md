@@ -13,16 +13,16 @@ can replace a spent or unknown primary. Automatic seat replacements use
 subscription capacity. Stage launches can also use explicitly approved paid
 credits.
 
-Quota evidence is fresh for five minutes. A retained Claude spent window with
-a known future reset remains a hold until that reset. Older partial readings
-and expired Claude holds leave quota unknown. Auth and context rotation can
-consider an unknown account when the pool has no confirmed headroom. Quota
+Quota evidence is fresh for five minutes. A Claude spent window with a known
+reset remains a hold when the reading was captured at or after that reset;
+evidence captured before an elapsed reset expires. Older partial readings leave
+quota unknown. Auth and context rotation can consider an unknown account only
+when the allowed pool has no confirmed headroom. Quota
 rotation requires fresh readings for both general windows and usage below 95%.
 Auth and context rotation use the stage selector's `seat-recovery` policy at
 selection, health continuation and activation: fresh usage below 100% is
 eligible, including 97%, and an unknown primary yields to an allowed fallback
-with verified headroom. Unknown usage may be considered only when the allowed
-pool has no confirmed headroom. Quota-triggered rotation keeps its stricter
+with verified headroom. Quota-triggered rotation keeps its stricter
 95% cutoff at all three points. Durable auth, context and host-recovery request
 keys identify pending automatic rotations written before these capacity fields
 existed; reconciliation checks their admitted receipt before transferring the
@@ -417,15 +417,17 @@ primary cannot displace a live fallback.
 
 | Answer | Attempt state | Effect |
 |---|---|---|
-| 2xx, `ok !== false`, and `seatFor(project).active.intent.clientRequestId` is our key at a new epoch (same proof as `seatAuthRecovery.ts:339-340`) | `rotated` | tell (§6.3); a 202 provisional successor counts, and the next checks confirm it |
+| 2xx, `ok !== false`, and `seatFor(project).active.intent.clientRequestId` is our key at a new epoch (same proof as `seatAuthRecovery.ts:339-340`) | `rotated` | tell (§6.3); activation follows durable receipt settlement and capacity recheck |
+| accepted 202 with an unsettled receipt | stays `pending` | the owning key replays as `rotation_launch_pending`; the next checks reconcile the receipt before reporting an outcome |
 | 409 `incumbent_changed`, or the epoch moved | `superseded` | someone else rotated; nothing is told |
 | `launch_held_for_update` / `AUTO_UPDATE_DRAIN` | stays `pending` | retried at the next check under the same key, outside the cooldown |
 | anything else (413 handoff too large, a spawn refusal, a throw) | `failed`, `error` = the answer's `error` | old seat stays in charge (the seat store only switches on a successful activation); tell once (§6.3) |
 
 A lost state write after the call is harmless. The next check finds the attempt
-still `pending`, sees its key on the active seat and marks it `rotated`, or
-replays the call with the same key. `guardedSeatTransition` replays an accepted
-key (`seatCommand.ts:1421-1425`).
+still `pending`, sees its key on the active seat after receipt settlement and
+marks it `rotated`, or replays the call with the same key while settlement is
+pending. `guardedSeatTransition` replays an accepted key
+(`seatCommand.ts:1421-1425`).
 
 A successor whose launch dies after acceptance is rolled back to the
 predecessor by the ordinary reconcile (`reconcileProvisionalSeat`,

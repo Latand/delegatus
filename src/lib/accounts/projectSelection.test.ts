@@ -110,6 +110,15 @@ test.each([1000, 600_000])("a Claude spent window is eligible after its reset, o
     bindings: [], now: NOW })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
+test("a fresh Claude 100% reading taken after its reset remains exhausted", () => {
+  const reset = Math.floor(NOW / 1000) - 60;
+  const sample = observation(RESERVED, 100, reset);
+  sample.observedAt = sample.authCheckedAt = new Date(NOW).toISOString();
+  sample.limits!.capturedAt = Math.floor(NOW / 1000);
+  expect(selectProjectAccount({ project: ATLAS, engine: "claude", accounts: [ACCOUNTS[0]!], observations: [sample], bindings: [], now: NOW }))
+    .toMatchObject({ kind: "exhausted", resetsAt: null });
+});
+
 test.each(["cache", "transcript"] as const)("a carried Claude spent window remains bounded by its reset, source %s", source => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const sample = observation(RESERVED, 100, reset);
@@ -424,6 +433,8 @@ test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback
   const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
   const input = { project: ATLAS, engine, accounts: ACCOUNTS, bindings, now: NOW, ranking: "seat-recovery" as const };
   expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...input, ranking: "seat", observations: [primary, fallback] }))
+    .toMatchObject({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE] });
 
   const stalePrimary = { ...primary, observedAt: new Date(NOW - 10 * 60_000).toISOString(), authCheckedAt: new Date(NOW - 10 * 60_000).toISOString() };
   expect(selectProjectAccount({ ...input, observations: [stalePrimary, fallback] })).toEqual({ kind: "available", accountId: SPARE });

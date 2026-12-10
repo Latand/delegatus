@@ -101,12 +101,21 @@ async function setup(directory: string, registry: InstanceType<typeof AgentRegis
 // without starting an engine, contacting a runtime host or rotating a live seat.
 test.each(["accepted", "refused", "throws"] as const)("tick auto-rotation outside a request: %s", outcome => fixture(async f => {
   let launches = 0;
-  const spawn = spyOn(spawnCommand, "executeSpawnRequest").mockImplementation(async (_request, dependencies) => {
+  const spawn = spyOn(spawnCommand, "executeSpawnRequest").mockImplementation(async (request, dependencies) => {
     if (outcome === "throws") throw new Error("fixture admission unavailable");
     if (outcome === "refused") return NextResponse.json({ error: "fixture account unavailable" }, { status: 409 });
     dependencies!.defer(async () => { launches++; });
     expect(dependencies!.defer).toBe(startDeferredSpawnWork);
-    return NextResponse.json<SpawnResponse>({ ok: true, state: "settled", conversationId: SUCCESSOR, path: path.join(f.directory, "successor.jsonl"), launchId: "fixture-launch",
+    const cwd = f.directory;
+    const { receipt } = await f.registry.beginSpawnRequestAsync({ engine: "claude", cwd,
+      clientAttemptId: String(request.clientAttemptId), transport: "structured", accountId: f.account.id,
+      explicitProject: PROJECT, role: "orchestrator", launchProfile: emptyLaunchProfile({ cwd, model: "opus" }) });
+    const successorPath = path.join(f.directory, "successor.jsonl");
+    fs.writeFileSync(successorPath, "");
+    f.registry.settleSpawn(receipt.launchId, { key: { engine: "claude", sessionId: "auto-rotation-successor" }, artifactPath: successorPath,
+      cwd, accountId: f.account.id, launchProfile: receipt.launchProfile, status: "live", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    return NextResponse.json<SpawnResponse>({ ok: true, state: "settled", conversationId: receipt.conversationId, path: successorPath, launchId: receipt.launchId,
       target: null, launched: true, retrySafe: false, initialMessage: "delivered" });
   });
   try {
@@ -116,7 +125,7 @@ test.each(["accepted", "refused", "throws"] as const)("tick auto-rotation outsid
     expect(spawn).toHaveBeenCalledTimes(1);
     const attempt = readSeatTickState(PROJECT).autoRotation!.lastAttempt!;
     if (outcome === "accepted") {
-      expect(attempt).toMatchObject({ state: "rotated", successorConversationId: SUCCESSOR });
+      expect(attempt).toMatchObject({ state: "rotated", successorConversationId: orchestratorSeatFor(PROJECT).active?.conversationId });
       expect(detail).toContain("auto-rotation: rotated");
       expect(launches).toBe(1);
       expect(orchestratorSeatFor(PROJECT).active?.predecessorConversationId).toBe(f.incumbent.id);

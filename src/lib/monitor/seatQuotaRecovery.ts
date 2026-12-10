@@ -237,7 +237,10 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
   const initialReceipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
   const target = reservedAccount ?? initialReceipt?.accountId;
   const revision = accountsCollectionRevision();
-  const accounts = !target ? [] : engine === "claude" ? await listClaudeAccountsAsync(new Set([target]))
+  // Re-run the same project selection across its full current pool. Restricting
+  // this to the receipt account would let stale/unknown target evidence pass
+  // while an allowed fallback now has verified headroom.
+  const accounts = !target ? [] : engine === "claude" ? await listClaudeAccountsAsync()
     : engine === "codex" ? listCodexAccounts() : [];
   return (now: number) => {
     const receipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
@@ -245,11 +248,12 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
       && receipt.engine === engine && receipt.accountId === target && receipt.membershipAdmitted !== false
       && (!launch.launchId || receipt.launchId === launch.launchId));
     const terminal = !!receipt && sameReceipt && receipt.state === "completed";
-    const eligible = !!target && (engine === "claude" || engine === "codex") && sameReceipt
+    const selection = !!target && (engine === "claude" || engine === "codex") && sameReceipt
       && (!receipt || !receipt.rejection && receipt.state !== "failed" && receipt.state !== "conflicted")
       && revision === accountsCollectionRevision()
-      && selectProjectAccount({ project, engine, model, now, ranking, requestedId: target, requireCapacity: true,
-        accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }).kind === "available";
+      ? selectProjectAccount({ project, engine, model, now, ranking,
+        accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }) : null;
+    const eligible = selection?.kind === "available" && selection.accountId === target;
     return { eligible, launchId: receipt?.launchId, terminal };
   };
 }

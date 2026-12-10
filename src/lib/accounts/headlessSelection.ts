@@ -106,9 +106,11 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
       if (codex) return recent ? [window] : [];
-      // Claude carries a spent window until its own reset, even after its
-      // observation or auth clock ages out. A passed reset releases that hold.
-      if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds) return [];
+      // A passed reset expires evidence captured before the reset. A fresh
+      // provider reading taken after it can still report the window as spent.
+      const sampleAt = quotaWindowTime(value, observedAt);
+      if (window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds
+        && sampleAt < window.resetsAt * 1_000) return [];
       const carried = observation.authenticated === true && age >= 0 && window.resetsAt !== null
         && window.resetsAt > nowSeconds && (source === "live" || source === "cache" || source === "transcript");
       return recent || carried ? [window] : [];
@@ -146,7 +148,8 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (observation.engine === "claude" && !reached && windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
     return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)
-      || (window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > 0 && window.resetsAt <= nowSeconds);
+      || (window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > 0
+        && window.resetsAt <= nowSeconds && quotaWindowTime(window, observedAt) < window.resetsAt * 1_000);
   })) return { kind: "unknown" };
   const remaining = Math.min(...windows.map((window) => 100 - window.usedPercent));
   const exhaustedWindows = windows.filter((window) => window.usedPercent >= 100);

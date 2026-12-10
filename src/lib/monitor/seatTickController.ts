@@ -2047,6 +2047,30 @@ async function check(
         await persistRecovery({ ...record, told: true });
     } catch { /* The durable notice is retried by the next ordinary check. */ }
   };
+  const reconcilePendingHostRotation = async (): Promise<void> => {
+    const stored = readState(canonical).hostRecovery;
+    if (!stored || stored.state !== "pending") return;
+    const slots = sources.seatFor(canonical);
+    const key = stored.id;
+    if (slots.pending?.intent.clientRequestId === key) return;
+    const terminal = slots.history?.find(row => row.seat.intent.clientRequestId === key && row.reason === "terminal_error");
+    const active = slots.active;
+    let settled: SeatHostRecovery | null = null;
+    if (active?.intent.clientRequestId === key && active.seatEpoch > stored.seatEpoch) {
+      settled = { ...stored, state: "rotated", at: new Date(sources.now()).toISOString(), told: false,
+        detail: "host-loss replacement settled and the successor took the seat" };
+    } else if (terminal) {
+      settled = { ...stored, state: "failed", at: new Date(sources.now()).toISOString(), told: false,
+        detail: terminal.seat.intent.error ?? "host-loss replacement ended without activating a successor" };
+    } else if (!active || active.seatEpoch !== stored.seatEpoch || active.conversationId !== stored.conversationId) {
+      settled = { ...stored, state: "superseded", at: new Date(sources.now()).toISOString(), told: false,
+        detail: "the incumbent changed before host-loss replacement settled" };
+    }
+    if (!settled) return;
+    await persistRecovery(settled);
+    await tellRecovery(settled);
+    recoveryDetail = `seat host recovery: ${settled.state}; ${settled.detail}`;
+  };
   const owedNotice = readState(canonical).hostRecovery;
   if (owedNotice) await tellRecovery(owedNotice);
   const rotateLostSeat = async (seat: Parameters<typeof admissionFor>[0], clientMessageId: string | null | undefined,
@@ -2620,6 +2644,7 @@ async function check(
     await seatTickMutation("writeState", () => writeState(canonical, opened));
   }
   if (openingSeat?.conversationId) {
+    await reconcilePendingHostRotation();
     const reachability = await hostReachabilityFor({ ...openingSeat, conversationId: openingSeat.conversationId });
     openingReachability = { conversationId: openingSeat.conversationId, seatEpoch: openingSeat.seatEpoch, observation: reachability };
     if (!opened.unreachableSince && reachability.deadHost && reachability.current()) {

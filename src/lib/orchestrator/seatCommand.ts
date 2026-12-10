@@ -1265,9 +1265,12 @@ async function runOrchestratorSeatRequest(
   }
 
   const pendingLaunch = orchestratorSeatFor(project).pending;
-  if (pendingLaunch?.intent.automaticReplacement && pendingLaunch.intent.clientRequestId === clientRequestId
-    && dependencies.launchSettlement({ launchId: pendingLaunch.intent.launchId, clientRequestId }).kind === "settled") {
-    return inProgressSeatResponse(pendingLaunch);
+  if (pendingLaunch?.intent.automaticReplacement && pendingLaunch.intent.clientRequestId === clientRequestId) {
+    const settlement = dependencies.launchSettlement({ launchId: pendingLaunch.intent.launchId, clientRequestId });
+    if (settlement.kind === "unknown" || settlement.kind === "settled" && !settlement.path) {
+      return { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
+        error: "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
+    }
   }
 
   const replacementCheck = admission?.replacementHold?.();

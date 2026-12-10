@@ -44,7 +44,7 @@ describe("seat auto-rotation through production seams", () => {
     const registryPath = path.join(dir, "registry.json");
     const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "sqlite" });
     registry.setEngineRouting("claude", account.id);
-    const now = Date.now();
+    const now = TS;
     registry.recordQuotaObservation({ engine: "claude", accountId: account.id, authenticated: true, authCheckedAt: new Date(now).toISOString(), observedAt: new Date(now).toISOString(), bootId: "rotation-fixture",
       limits: { session: { usedPercent: 5, resetsAt: Math.floor(now / 1000) + 3600 }, weekly: null, plan: "max", capturedAt: Math.floor(now / 1000) }, provenance: { source: "live", reason: null, staleSince: null } });
     const conversation = registry.ensureConversation("claude", transcript, null);
@@ -72,11 +72,14 @@ describe("seat auto-rotation through production seams", () => {
         spawns.push(body);
         if (spawnStatus !== 200) return { status: spawnStatus, body: { ok: false, error: "fixture spawn refused" } };
         const successorPath = path.join(account.projectsDir, "fixture", `${crypto.randomUUID()}.jsonl`);
+        const { receipt } = await registry.beginSpawnRequestAsync({ engine: "claude", cwd: account.home,
+          clientAttemptId: String(body.clientAttemptId), transport: "structured", accountId: account.id,
+          explicitProject: PROJECT, role: "orchestrator", launchProfile: profile });
         fs.writeFileSync(successorPath, "");
-        const successor = registry.ensureConversation("claude", successorPath, null);
-        registry.reconcileConversations([{ engine: "claude", path: successorPath, accountId: account.id, launchProfile: profile,
-          turn: { state: "idle", source: "assistant", terminalAt: new Date(clock).toISOString() }, observedAt: new Date(clock).toISOString() }]);
-        return { status: 200, body: { ok: true, conversationId: successor.id, path: successorPath } };
+        registry.settleSpawn(receipt.launchId, { key: { engine: "claude", sessionId: `rotation-${spawns.length}` }, artifactPath: successorPath,
+          cwd: account.home, accountId: account.id, launchProfile: receipt.launchProfile, status: "live", host: null,
+          claimEpoch: 0, claimOwner: null, pendingAction: null });
+        return { status: 200, body: { ok: true, conversationId: receipt.conversationId, path: successorPath, launchId: receipt.launchId } };
       },
       now: () => new Date(clock).toISOString(),
     };
@@ -318,6 +321,9 @@ describe("seat auto-rotation through production seams", () => {
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
     expect(f.active().conversationId).toBe(f.original.conversationId);
     expect(f.cards()).toHaveLength(0); expect(f.reports()).toHaveLength(0);
+    const replay = await f.rotate({ project: PROJECT, clientRequestId: String(f.spawns.at(-1)?.clientAttemptId) });
+    expect(replay).toMatchObject({ status: 202, body: { accepted: true, code: "rotation_launch_pending" } });
+    expect(f.active().conversationId).toBe(f.original.conversationId);
 
     const successorPath = path.join(cwd, `rotation-${outcome}.jsonl`);
     fs.writeFileSync(successorPath, "");
