@@ -93,7 +93,7 @@ async function until(check: () => boolean, maxMs = 3_000): Promise<void> {
     await act(async () => { await Bun.sleep(10); });
   }
 }
-const rowOf = (host: HTMLElement, n: number) => host.querySelector(`[data-answered-row="${id(n)}"]`)!;
+const rowOf = (host: HTMLElement, n: number) => host.querySelector<HTMLLIElement>(`[data-answered-row="${id(n)}"]`)!;
 const text = (element: Element | null | undefined) => element?.textContent ?? "";
 
 test("the row's moment is the time today and the date with the time on another day", () => {
