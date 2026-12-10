@@ -718,7 +718,7 @@ async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | n
     const merge = live.merge;
     if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
       || merge.state !== "blocked" || merge.reason !== MERGE_REASONS.draft
-      || (live.publishedCommit ?? live.lastPassedCommit) !== expected || !merge.chain.includes(expected)) return false;
+      || live.publishedCommit !== expected || !merge.chain.includes(expected)) return false;
     merge.state = "queued";
     merge.reason = null;
     merge.nextReadAt = null;
@@ -729,31 +729,47 @@ async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | n
   });
 }
 
+function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>): boolean {
+  const delivery = pipeline.delivery;
+  return Boolean(delivery?.target.pr && delivery.disposition === "owner"
+    && (delivery.active && delivery.publish === "enabled" || pipeline.state === "completed" && pipeline.publishedCommit)
+    && !mergeWithdrawalReason(pipeline, owners));
+}
+
 /** Draft status is reconciled independently of auto-merge admission. A PR can
  * outlive the controller that created it, so each pass proves the current
  * published head and complete required-check rollup before marking it ready. */
-async function reconcileDraftReadiness(pipelines: readonly Pipeline[], ports: AutoMergePorts): Promise<void> {
+async function reconcileDraftReadiness(
+  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
+): Promise<void> {
   for (const observed of pipelines) {
-    const delivery = observed.delivery;
-    const number = delivery?.target.pr;
-    if (!delivery || delivery.disposition !== "owner" || delivery.ownerId !== observed.id
-      || (!delivery.active && delivery.publish !== "enabled") || !number) continue;
+    if (!canReconcileDraft(observed, owners)) continue;
     const linked = ports.pullRequestOf(observed);
-    const repository = linked?.repository;
-    const expected = observed.publishedCommit ?? observed.lastPassedCommit;
-    if (!repository || !linked || linked.number !== number) continue;
+    if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
+    const { number, repository } = linked;
+    const expected = observed.publishedCommit;
+    const currentOwner = () => {
+      const rows = ports.loadPipelines();
+      const live = rows.find(pipeline => pipeline.id === observed.id);
+      if (!live || live.delivery?.epoch !== observed.delivery?.epoch
+        || live.delivery?.target.pr !== number || live.baseBranch !== observed.baseBranch
+        || live.publishedCommit !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
+      const livePr = ports.pullRequestOf(live);
+      return livePr?.number === number && livePr.repository === repository ? live : null;
+    };
+    const setDraft = (draft: boolean) => ports.write(
+      ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
+      repository, () => {
+        if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
+      },
+    );
     try {
       let currentPolicy: RequiredPolicy | null = null;
       try { currentPolicy = await requiredPolicy(repository, observed.baseBranch, ports); }
       catch { ports.log?.(`[auto merge] PR #${number} required checks could not be verified; keeping it draft`); }
       const readiness = await readMergeReadiness(repository, number, ports.run);
-      const live = ports.loadPipelines().find(pipeline => pipeline.id === observed.id);
-      const livePr = live ? ports.pullRequestOf(live) : null;
-      if (!live || live.delivery?.ownerId !== observed.id || live.delivery.disposition !== "owner"
-        || live.delivery.target.pr !== number
-        || livePr?.number !== number || livePr.repository !== repository
-        || (!live.delivery.active && live.delivery.publish !== "enabled")
-        || (live.publishedCommit ?? live.lastPassedCommit) !== expected) continue;
+      const live = currentOwner();
+      if (!live) continue;
       if (readiness.view.state !== "OPEN") continue;
       const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
         && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
@@ -764,21 +780,16 @@ async function reconcileDraftReadiness(pipelines: readonly Pipeline[], ports: Au
         continue;
       }
 
-      await ports.write(["pr", "ready", String(number), "--repo", repository, ...(makeDraft ? ["--undo"] : [])], repository);
+      await setDraft(makeDraft);
       const after = await readMergeReadiness(repository, number, ports.run);
-      const latest = ports.loadPipelines().find(pipeline => pipeline.id === observed.id);
-      const latestPr = latest ? ports.pullRequestOf(latest) : null;
-      if (!latest || latest.delivery?.ownerId !== observed.id || latest.delivery.disposition !== "owner"
-        || latest.delivery.target.pr !== number
-        || latestPr?.number !== number || latestPr.repository !== repository
-        || (!latest.delivery.active && latest.delivery.publish !== "enabled")
-        || (latest.publishedCommit ?? latest.lastPassedCommit) !== expected) continue;
+      const latest = currentOwner();
+      if (!latest) continue;
       const stillReady = after.view.state === "OPEN" && after.view.headRefOid === expected
         && after.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === after.baseTip)
         && requiredChecksGreen(after.view, currentPolicy?.contexts ?? null);
       if (!after.view.isDraft && !stillReady) {
-        await ports.write(["pr", "ready", String(number), "--repo", repository, "--undo"], repository);
+        await setDraft(true);
         const fenced = await readMergeReadiness(repository, number, ports.run);
         if (fenced.view.state === "OPEN" && !fenced.view.isDraft) {
           ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
@@ -2076,9 +2087,9 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   await ports.prepareRead?.();
   const now = ports.now();
   const pipelines = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
-  await reconcileDraftReadiness(pipelines, ports);
-  await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
+  await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
+  await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const pending = new Set<string>();
   const retained = new Set<string>();
   // Keep at most eight due receipts. Persisted due times rotate older work to

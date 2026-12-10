@@ -1961,7 +1961,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test("a published lane PR stays draft until every required check on its exact head is green", async () => {
     const record = lane("draft-readiness");
-    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
     record.publishedCommit = HEAD_A;
     const pr = openPr(11, { isDraft: true, checks: [green("ci")] });
     const h = harness({ required: ["ci", "privacy"], lanes: [record], prs: [pr] });
@@ -1979,6 +1980,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test("draft readiness runs with auto-merge disabled", async () => {
     const record = lane("draft-no-auto-merge");
+    record.baseBranch = "main";
+    record.state = "running";
     record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
     record.publishedCommit = HEAD_A;
     const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
@@ -1990,6 +1993,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {
     const record = lane("stale-ready-head");
+    record.baseBranch = "main";
     record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
     record.publishedCommit = HEAD_A;
     const h = harness({ required: ["ci"], lanes: [record], prs: [openPr(11, { isDraft: false, head: HEAD_X })] });
