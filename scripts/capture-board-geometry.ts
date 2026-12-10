@@ -6330,8 +6330,10 @@ function readLimitsChart() {
     hit window (status first, inside the dialog, uncovered, clear of the readout, 4.5:1), the arrow
     keys and the Escape order. Frames `limits-chart-{tag}.png` (taken by the caller) and `…-hover.png`. */
 async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", variant: number, grid: ReturnType<typeof readLimitsGrid>,
-  must: (ok: boolean, message: string) => void): Promise<void> {
-  if (!isLimitsGridAccount(accountId)) return;
+  must: (ok: boolean, message: string) => void): Promise<Record<string, unknown>> {
+  /* What the report keeps under the variant's tag: each measured hover beside its frame. */
+  const evidence: Record<string, unknown> = {};
+  if (!isLimitsGridAccount(accountId)) return evidence;
   const expected = LIMITS_GRID_EXPECT[accountId];
   must(grid.variant === String(variant), `${tag}: the chart draws variant ${grid.variant}`);
   must(grid.windows === expected.windows, `${tag}: ${grid.windows} window marks, expected ${expected.windows}`);
@@ -6345,13 +6347,14 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
   /* Hover the centre of the hit window's column. */
   const mark = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]').nth(expected.hitWindow.index);
   const box = await mark.boundingBox();
-  if (!box || !grid.plot) { must(false, `${tag}: the hit window has no box`); return; }
+  if (!box || !grid.plot) { must(false, `${tag}: the hit window has no box`); return evidence; }
   await page.mouse.move(box.x + box.width / 2, grid.plot.y + grid.plot.h / 2);
   await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
   await page.waitForTimeout(120);
   const hover = await page.evaluate(readLimitsGrid);
+  evidence.hover = { frame: `limits-chart-${tag}-hover.png`, ...hover };
   const pop = hover.popover as { state: string; lines: string[]; rects: { x: number; y: number; w: number; h: number }[]; covered: boolean; overReadout: boolean; contrast: (number | null)[] } | null;
-  if (!pop) { must(false, `${tag}: hovering the hit window opened no popover`); return; }
+  if (!pop) { must(false, `${tag}: hovering the hit window opened no popover`); return evidence; }
   const stem = (key: Parameters<typeof translate>[1], params: Record<string, string>) =>
     translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
   must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
@@ -6373,6 +6376,29 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
   must(!pop.overReadout, `${tag}: the popover overlaps the readout`);
   must(pop.contrast.every((c) => c !== null && c >= 4.5), `${tag}: popover line contrast ${JSON.stringify(pop.contrast)}`);
   await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-hover.png`) });
+  /* Variant 1's reset lines: the line a window ends on opens that window, where the next stretch
+     starts at the same moment (the hit window's end) and past the running window's end. */
+  if (variant === 1) {
+    const lineHovers: Record<string, unknown>[] = [];
+    for (const probe of [{ name: "hit-end", index: expected.hitWindow.index, state: "hit" }, { name: "running-end", index: expected.windows - 1, state: "running" }]) {
+      const line = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]').nth(probe.index).locator('[data-burndown-line="end"]');
+      const lineBox = await line.boundingBox();
+      if (!lineBox) { must(false, `${tag}: window ${probe.index} draws no end line`); continue; }
+      await page.mouse.move(1, 1);
+      await page.waitForSelector("[data-burndown-window-popover]", { state: "detached", timeout: 2_000 }).catch(() => {});
+      await page.mouse.move(lineBox.x + lineBox.width / 2, grid.plot.y + grid.plot.h / 2);
+      await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
+      await page.waitForTimeout(120);
+      const onLine = await page.evaluate(readLimitsGrid);
+      const linePop = onLine.popover as { state?: string; lines?: string[] } | null;
+      must(linePop?.state === probe.state, `${tag}: hovering the ${probe.name} line opens «${linePop?.state ?? "nothing"}», not the ending «${probe.state}» window`);
+      if (probe.name === "hit-end" && expected.earlyEnd) must((linePop?.lines?.[1] ?? "").includes(stem("burndown.grid.endedEarly", { span: "\u0001" })), `${tag}: the reset line's popover «${linePop?.lines?.[1]}» does not say the window ended early`);
+      const frame = `limits-chart-${tag}-line-${probe.name}.png`;
+      await page.screenshot({ path: path.join(OUT_DIR, frame) });
+      lineHovers.push({ probe: probe.name, frame, line: lineBox, ...onLine });
+    }
+    evidence.lineHovers = lineHovers;
+  }
   /* Keys: focus selects the running window, ArrowLeft moves to the stretch before it, Escape closes only the popover. */
   await page.mouse.move(1, 1);
   await page.waitForSelector("[data-burndown-window-popover]", { state: "detached", timeout: 2_000 }).catch(() => must(false, `${tag}: leaving the plot did not close the popover`));
@@ -6388,6 +6414,8 @@ async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang:
   await page.waitForTimeout(80);
   const escaped = await page.evaluate(readLimitsGrid);
   must(escaped.popover === null && escaped.dialog !== null, `${tag}: the first Escape left popover=${escaped.popover !== null} dialog=${escaped.dialog !== null}`);
+  evidence.keys = { focused: focused.popover, moved: moved.popover, movedColumn: moved.column, escaped: escaped.popover === null };
+  return evidence;
 }
 
 async function limitsChartMain(): Promise<void> {
@@ -6492,6 +6520,15 @@ async function limitsChartMain(): Promise<void> {
         const stem = translate(shot.lang, key, { pct: "\u0001", at: "\u0001" }).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
         must(Boolean(open.readout?.includes(stem)), `${tag}: the readout «${open.readout}» lacks «${stem}»`);
         await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}.png`) });
+        /* The grid is read on the weekly tab, where its note lives, before any tab switch below. */
+        const grid = await page.evaluate(readLimitsGrid);
+        let gridEvidence: Record<string, unknown> = {};
+        if (variant === null) {
+          must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
+          if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
+        } else {
+          gridEvidence = await checkLimitsGrid(page, tag, account.id, shot.lang, variant, grid, must);
+        }
         /* The tab a state names: the fresh 5h window draws, a plan with no 5h window says so. */
         if (account.state === "fresh-5h" || account.state === "no-5h") {
           await page.locator('[role="dialog"] [role="tab"]').nth(1).click();
@@ -6499,16 +6536,12 @@ async function limitsChartMain(): Promise<void> {
           const session = await page.evaluate(readLimitsChart);
           if (account.state === "fresh-5h") must(session.known === 1 && session.estimated === 0, `${tag}: the 5h tab draws ${session.known} solid and ${session.estimated} dashed spans`);
           else must(!session.hasChart && /5h|5 год/.test(session.text), `${tag}: the 5h tab does not name the missing window`);
+          /* The session tab draws no grid and carries no weekly note. */
+          const sessionGrid = await page.evaluate(readLimitsGrid);
+          must(sessionGrid.plot === null && sessionGrid.windows === 0 && sessionGrid.note === null, `${tag}: the 5h tab draws a grid or the weekly note (${JSON.stringify({ plot: sessionGrid.plot, windows: sessionGrid.windows, note: sessionGrid.note })})`);
           await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-5h.png`) });
         }
-        const grid = await page.evaluate(readLimitsGrid);
-        if (variant === null) {
-          must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
-          if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
-        } else {
-          await checkLimitsGrid(page, tag, account.id, shot.lang, variant, grid, must);
-        }
-        report[tag] = { ...open, grid };
+        report[tag] = { ...open, grid, ...gridEvidence };
         await page.keyboard.press("Escape");
         await page.waitForSelector('[role="dialog"] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
       }

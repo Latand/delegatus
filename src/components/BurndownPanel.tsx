@@ -148,14 +148,29 @@ const STRIP_Y = 137;
 const STRIP_H = 7;
 /** Where a 5-hour hit sits: on the plot's top edge, or on the strip. */
 const HIT_Y = PAD.t + 5;
+/** How near a pointer must be, in CSS px, for a drawn mark to take it: a 1-px
+    window line, and a hit dot of radius 3 with room for a finger's error. */
+const LINE_SLOP_PX = 1.5;
+const DOT_SLOP_PX = 6;
+
+/** One selectable stretch or mark of the weekly chart: a stretch of the
+    5-hour grid, or, on a week with no 5-hour window, a weekly limit hit. */
+export type PlotPart = GridSegment | { kind: "weekly-hit"; from: number; to: number; hit: LimitHit };
 
 interface GridDrawing {
   variant: GridVariant;
-  fiveHour: FiveHourGrid;
+  /** Null when the account reported no 5-hour window this week: only the weekly hits are drawn. */
+  fiveHour: FiveHourGrid | null;
   hits: LimitHit[];
-  segments: GridSegment[];
-  selected: GridSegment | null;
+  segments: PlotPart[];
+  selected: PlotPart | null;
   hatchId: string;
+}
+
+/** Whether variant 1 draws window `i`'s own start line: only where no window ended just before it. */
+function drawsStartLine(windows: readonly { from: number; to: number }[], i: number): boolean {
+  const previous = i > 0 ? windows[i - 1]! : null;
+  return !previous || windows[i]!.from - previous.to > 60;
 }
 
 function hitSource(hit: LimitHit): string {
@@ -166,6 +181,7 @@ function hitSource(hit: LimitHit): string {
 function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) => number }) {
   const { variant, fiveHour, segments, selected, hatchId } = grid;
   const windows = segments.flatMap((segment) => (segment.kind === "window" ? [segment] : []));
+  const noData = fiveHour?.noData ?? [];
   const column = (from: number, to: number) => ({ x: xScale(from), width: Math.max(0, xScale(to) - xScale(from)) });
   return (
     <g data-burndown-grid="">
@@ -174,24 +190,21 @@ function GridUnder({ grid, xScale }: { grid: GridDrawing; xScale: (t: number) =>
           <line x1={0} y1={0} x2={0} y2={4} className="stroke-muted" strokeWidth={1} />
         </pattern>
       </defs>
-      {variant !== 2 ? fiveHour.noData.map((span) => (
+      {variant !== 2 ? noData.map((span) => (
         <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...column(span.from, span.to)} y={PAD.t} height={PH} fill={`url(#${hatchId})`} />
       )) : null}
-      {variant !== 2 && selected ? (
+      {variant !== 2 && selected && selected.to > selected.from ? (
         <rect data-burndown-selected="" {...column(selected.from, selected.to)} y={PAD.t} height={PH} className="fill-accent" opacity={0.1} />
       ) : null}
       {variant === 1 ? windows.map((segment, i) => {
         const on = selected === segment;
-        const previous = i > 0 ? windows[i - 1]! : null;
-        // The start gets its own line only where no window ended just before it.
-        const ownStart = !previous || segment.from - previous.to > 60;
-        const line = (t: number) => (
-          <line x1={xScale(t)} y1={PAD.t} x2={xScale(t)} y2={PAD.t + PH} className={on ? "stroke-accent" : "stroke-border"} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+        const line = (t: number, edge: "start" | "end") => (
+          <line data-burndown-line={edge} x1={xScale(t)} y1={PAD.t} x2={xScale(t)} y2={PAD.t + PH} className={on ? "stroke-accent" : "stroke-border"} strokeWidth={1} vectorEffect="non-scaling-stroke" />
         );
         return (
           <g key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={on ? "" : undefined}>
-            {ownStart || on ? line(segment.from) : null}
-            {line(segment.to)}
+            {drawsStartLine(windows, i) || on ? line(segment.from, "start") : null}
+            {line(segment.to, "end")}
           </g>
         );
       }) : null}
@@ -225,24 +238,28 @@ function GridOver({ grid, xScale, yZero, tint }: { grid: GridDrawing; xScale: (t
     <g data-burndown-grid-over="">
       {variant === 2 ? (
         <>
-          {fiveHour.noData.map((span) => (
+          {(fiveHour?.noData ?? []).map((span) => (
             <rect key={`n${span.from}`} data-burndown-nodata="" data-reason={span.reason} {...strip(span.from, span.to)} fill={`url(#${hatchId})`} />
           ))}
           {segments.map((segment) => segment.kind === "window" ? (
             <rect key={`w${segment.window.end}`} data-burndown-window="" data-from={segment.from} data-to={segment.to} data-selected={selected === segment ? "" : undefined}
               {...strip(segment.from, segment.to)} fill={tint} fillOpacity={0.25 + 0.6 * segment.window.usedPercent / 100} />
           ) : null)}
-          {selected ? (
+          {selected && selected.to > selected.from ? (
             <rect data-burndown-selected="" {...strip(selected.from, selected.to)} fill="none" className="stroke-accent" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
           ) : null}
         </>
       ) : null}
-      {fiveHour.windows.flatMap((window) => window.hit ? [window.hit] : []).map((hit) => (
+      {(fiveHour?.windows ?? []).flatMap((window) => window.hit ? [window.hit] : []).map((hit) => (
         <circle key={`h${hit.at}`} data-burndown-hit="" data-hit-kind="5h" data-source={hitSource(hit)} cx={xScale(hit.at)} cy={hitY} r={3} className="fill-danger" stroke="var(--surface-card)" strokeWidth={1} />
       ))}
-      {hits.map((hit) => (
-        <circle key={`wh${hit.at}`} data-burndown-hit="" data-hit-kind="weekly" data-source={hitSource(hit)} cx={xScale(hit.at)} cy={yZero} r={3} className="fill-danger" stroke="var(--surface-card)" strokeWidth={1} />
-      ))}
+      {hits.map((hit) => {
+        const on = selected?.kind === "weekly-hit" && selected.hit === hit;
+        return (
+          <circle key={`wh${hit.at}`} data-burndown-hit="" data-hit-kind="weekly" data-source={hitSource(hit)} data-selected={on ? "" : undefined} cx={xScale(hit.at)} cy={yZero} r={3}
+            className="fill-danger" stroke={on ? "var(--color-accent)" : "var(--surface-card)"} strokeWidth={on ? 1.5 : 1} />
+        );
+      })}
     </g>
   );
 }
@@ -259,11 +276,15 @@ function fmtSpan(from: number, to: number, now: number): string {
 }
 
 export type GridPopoverTone = "danger" | "warning" | "accent" | "muted" | "hollow";
-export type GridPopoverState = "running" | "ended" | "hit" | "no-readings" | "no-reset-moment" | "idle";
+export type GridPopoverState = "running" | "ended" | "hit" | "weekly-hit" | "no-readings" | "no-reset-moment" | "idle";
 
 /** The popover of a selected stretch: status first, at most three lines, no identifiers. */
-export function gridPopover(t: TFunction, segment: GridSegment, weeklyHits: readonly LimitHit[], now: number): { state: GridPopoverState; tone: GridPopoverTone; lines: string[] } {
+export function gridPopover(t: TFunction, segment: PlotPart, weeklyHits: readonly LimitHit[], now: number): { state: GridPopoverState; tone: GridPopoverTone; lines: string[] } {
   const source = (hit: LimitHit) => hit.sources.map((item) => t(item === "reading" ? "burndown.grid.sourceReading" : "burndown.grid.sourceProvider")).join(", ");
+  // A weekly hit on a week with no 5-hour window: the mark itself is what is selected.
+  if (segment.kind === "weekly-hit") {
+    return { state: "weekly-hit", tone: "danger", lines: [t("burndown.grid.weeklyHit", { at: fmtReadingMoment(segment.hit.at, now), source: source(segment.hit) })] };
+  }
   const weeklyHit = weeklyHits.find((hit) => hit.at >= segment.from && hit.at < segment.to) ?? null;
   const weeklyLine = weeklyHit ? t("burndown.grid.weeklyHit", { at: fmtReadingMoment(weeklyHit.at, now), source: source(weeklyHit) }) : null;
   if (segment.kind === "window") {
@@ -494,15 +515,21 @@ export function BurndownPanel({
     if (segments.kind === "stale") return t("burndown.leftEstimated", { pct: Math.round(segments.level ?? 0), at: atText });
     return t("burndown.left", { pct: Math.round(segments.level ?? 0) });
   })();
-  /* The 5-hour grid: the weekly tab of a panel read that carries one. */
-  const fiveHour = window === "weekly" && series && !series.windowUnreported ? series.fiveHour : undefined;
+  /* The 5-hour grid and the weekly hits: the weekly tab of a panel read. A
+     week with no 5-hour window (`fiveHour === null`) still draws its hits, each
+     a selectable mark, and creates no window. */
+  const panelSeries = window === "weekly" && series && !series.windowUnreported && series.fiveHour !== undefined && series.windowStart !== null && series.resetsAt !== null ? series : null;
+  const panelRead = panelSeries !== null;
+  const fiveHour = panelSeries?.fiveHour ?? null;
   const { x0: gridFrom, x1: gridTo } = series ? chartXRange(series, now) : { x0: now, x1: now };
   const gridHorizon = Math.min(now, gridTo);
-  const gridParts = fiveHour && series?.windowStart != null && series.resetsAt != null ? gridSegments(fiveHour, gridFrom, gridHorizon) : [];
-  const gridHits = fiveHour ? series?.hits ?? [] : [];
+  const gridHits = panelSeries?.hits ?? [];
+  const gridParts: PlotPart[] = !panelRead ? []
+    : fiveHour ? gridSegments(fiveHour, gridFrom, gridHorizon)
+    : gridHits.map((hit) => ({ kind: "weekly-hit" as const, from: hit.at, to: hit.at, hit }));
   const picked5h = gridPick !== null && gridPick < gridParts.length ? gridPick : null;
   const selectedPart = picked5h !== null ? gridParts[picked5h]! : null;
-  const gridDrawing: GridDrawing | null = fiveHour && gridParts.length > 0
+  const gridDrawing: GridDrawing | null = panelRead && gridParts.length > 0
     ? { variant: gridVariant, fiveHour, hits: gridHits, segments: gridParts, selected: selectedPart, hatchId }
     : null;
   /** The segment the week is in now: the running window, else the last one. */
@@ -513,8 +540,27 @@ export function BurndownPanel({
   const partAt = (clientX: number): number | null => {
     const rect = plotRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return null;
-    const x = (clientX - rect.left) / rect.width * VB_W;
-    const at = gridFrom + (x - PAD.l) / PW * (gridTo > gridFrom ? gridTo - gridFrom : 1);
+    const span = gridTo > gridFrom ? gridTo - gridFrom : 1;
+    const clientXOf = (t: number) => rect.left + (PAD.l + (Math.max(gridFrom, Math.min(gridTo, t)) - gridFrom) / span * PW) / VB_W * rect.width;
+    /* A drawn mark selects what it marks, nearest first: a weekly hit dot its
+       hit, and in variant 1 a window's lines that window. An end line belongs
+       to the window that ends there, which the half-open rule below would
+       give to the stretch after it, or to nothing past a running window's end. */
+    const windowsDrawn = gridParts.flatMap((part, index) => (part.kind === "window" ? [{ from: part.from, to: part.to, index }] : []));
+    const marks: { at: number; slop: number; index: number }[] = gridParts.flatMap((part, index) => (part.kind === "weekly-hit" ? [{ at: part.from, slop: DOT_SLOP_PX, index }] : []));
+    if (gridVariant === 1) {
+      windowsDrawn.forEach((drawn, i) => {
+        marks.push({ at: drawn.to, slop: LINE_SLOP_PX, index: drawn.index });
+        if (drawsStartLine(windowsDrawn, i)) marks.push({ at: drawn.from, slop: LINE_SLOP_PX, index: drawn.index });
+      });
+    }
+    let marked: { index: number; distance: number } | null = null;
+    for (const mark of marks) {
+      const distance = Math.abs(clientX - clientXOf(mark.at));
+      if (distance <= mark.slop && (!marked || distance < marked.distance)) marked = { index: mark.index, distance };
+    }
+    if (marked) return marked.index;
+    const at = gridFrom + ((clientX - rect.left) / rect.width * VB_W - PAD.l) / PW * span;
     const index = gridParts.findIndex((part) => at >= part.from && at < part.to);
     return index >= 0 ? index : null;
   };
@@ -626,7 +672,7 @@ export function BurndownPanel({
                 data-burndown-plot=""
                 role="group"
                 tabIndex={0}
-                aria-label={t("burndown.grid.aria")}
+                aria-label={t(fiveHour ? "burndown.grid.aria" : "burndown.grid.hitsAria")}
                 aria-describedby={selectedPart ? popoverId : undefined}
                 className="relative touch-pan-y rounded-[4px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                 onFocus={() => setGridPick((current) => current ?? currentPart)}
@@ -676,19 +722,19 @@ export function BurndownPanel({
                     {t("burndown.actual")}
                   </span>
                 ) : null}
-                {gridDrawing ? (
+                {gridDrawing?.fiveHour ? (
                   <span className="flex items-center gap-1">
                     <GridKey kind="window" variant={gridVariant} tint={tint} hatchId={hatchId} />
                     {t("burndown.grid.keyWindow")}
                   </span>
                 ) : null}
-                {gridDrawing && gridDrawing.fiveHour.noData.length > 0 ? (
+                {gridDrawing?.fiveHour && gridDrawing.fiveHour.noData.length > 0 ? (
                   <span className="flex items-center gap-1">
                     <GridKey kind="nodata" variant={gridVariant} tint={tint} hatchId={hatchId} />
                     {t("burndown.grid.keyNoData")}
                   </span>
                 ) : null}
-                {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour.windows.some((item) => item.hit)) ? (
+                {gridDrawing && (gridHits.length > 0 || gridDrawing.fiveHour?.windows.some((item) => item.hit)) ? (
                   <span className="flex items-center gap-1">
                     <GridKey kind="hit" variant={gridVariant} tint={tint} hatchId={hatchId} />
                     {t("burndown.grid.keyHit")}

@@ -285,8 +285,12 @@ export function fiveHourGrid(input: FiveHourGridInput): { fiveHour: FiveHourGrid
     if (sample.t >= best.endFrom) { best.end = resetsAt; best.endFrom = sample.t; }
   }
   drafts.sort((a, b) => a.end - b.end);
-  const windows: FiveHourWindow[] = drafts.map((draft) => {
-    const readings = draft.readings.slice().sort((a, b) => a.t - b.t);
+  /* Each window's own readings, as clustering assigned them: a refusal is
+     weighed against these, never against a reading the clustering left out
+     (one read after its own reset moment, which no window holds). */
+  const clustered = drafts.map((draft) => draft.readings.slice().sort((a, b) => a.t - b.t));
+  const windows: FiveHourWindow[] = drafts.map((draft, i) => {
+    const readings = clustered[i]!;
     const usedPercent = Math.max(...readings.map((sample) => clampPercent(100 - sample.remaining)));
     const empty = readings.find((sample) => sample.remaining <= 0);
     return {
@@ -315,7 +319,7 @@ export function fiveHourGrid(input: FiveHourGridInput): { fiveHour: FiveHourGrid
     if (at < from || at > horizon) continue;
     const index = windows.findIndex((window, i) => at >= drawnStart(windows, i) && at < window.endedAt);
     const window = index >= 0 ? windows[index]! : null;
-    const fiveHourReading = window ? lastAtOrBefore(session.filter((sample) => sample.resetsAt !== undefined && Math.abs(sample.resetsAt - window.end) <= RESET_JITTER_S), at) : null;
+    const fiveHourReading = index >= 0 ? lastAtOrBefore(clustered[index]!, at) : null;
     const weeklyReading = lastAtOrBefore(weekly, at);
     const fiveHourUsed = fiveHourReading ? 100 - fiveHourReading.remaining : null;
     const weeklyUsed = weeklyReading ? 100 - weeklyReading.remaining : null;
@@ -336,7 +340,9 @@ export function fiveHourGrid(input: FiveHourGridInput): { fiveHour: FiveHourGrid
     5-hour window, which is observed. A pause in it longer than {@link GAP_S},
     including the lead and the tail, is a span with no readings. A run of
     session reads with no reset moment (history written before reset moments
-    were stored) is a span of its own, ending at the read after its last one. */
+    were stored) is a span of its own, ending at the read after its last one;
+    when no read follows, it holds through `horizon` unless a no-readings tail
+    takes over, so even one such reading leaves its reason on the chart. */
 function noDataSpans(session: readonly StoredLimitSample[], weekly: readonly LimitSample[], from: number, horizon: number): FiveHourNoData[] {
   if (horizon <= from) return [];
   const sessionAt = new Map<number, StoredLimitSample>();
@@ -348,9 +354,9 @@ function noDataSpans(session: readonly StoredLimitSample[], weekly: readonly Lim
     return spans;
   }
   let run: { start: number; last: number; after: number | null } | null = null;
-  const closeRun = () => {
+  const closeRun = (until: number | null = null) => {
     if (run) {
-      const to = run.after ?? run.last;
+      const to = run.after ?? until ?? run.last;
       if (to > run.start) spans.push({ from: run.start, to, reason: "no-reset-moment" });
     }
     run = null;
@@ -372,8 +378,10 @@ function noDataSpans(session: readonly StoredLimitSample[], weekly: readonly Lim
     }
     previous = read;
   }
-  closeRun();
-  if (horizon - previous > GAP_S) spans.push({ from: previous, to: horizon, reason: "no-readings" });
+  // With no read after the legacy run, its reason holds to the horizon unless the tail is unread.
+  const unreadTail = horizon - previous > GAP_S;
+  closeRun(unreadTail ? null : horizon);
+  if (unreadTail) spans.push({ from: previous, to: horizon, reason: "no-readings" });
   return spans.sort((a, b) => a.from - b.from);
 }
 
@@ -431,15 +439,16 @@ export type GridSegment =
  * drawn to where it ended (the running one reaches past `horizon`), then the
  * rest of `[from, horizon]` split into no-data spans and idle time. A window
  * wins over a no-data span it lies in, because its reset moment fixes its
- * bounds. Idle slivers shorter than {@link GAP_S} are left out: readings five
- * minutes apart cannot tell them from the window beside them.
+ * bounds. Idle is kept however short it is, down to {@link RESET_JITTER_S}:
+ * below that the stretch lies inside the uncertainty of the window bounds
+ * beside it, which are known only to the provider's reset jitter.
  */
 export function gridSegments(grid: FiveHourGrid, from: number, horizon: number): GridSegment[] {
   const windows: GridSegment[] = grid.windows
     .map((window, i) => ({ kind: "window" as const, from: Math.max(from, drawnStart(grid.windows, i)), to: window.endedAt, window }))
     .filter((segment) => segment.to > segment.from);
   const rest: GridSegment[] = [];
-  const idle = (a: number, b: number) => { if (b - a >= GAP_S) rest.push({ kind: "idle", from: a, to: b }); };
+  const idle = (a: number, b: number) => { if (b - a > RESET_JITTER_S) rest.push({ kind: "idle", from: a, to: b }); };
   const noData = [...grid.noData].sort((a, b) => a.from - b.from);
   const fill = (a: number, b: number) => {
     let at = a;

@@ -4247,6 +4247,7 @@ export const en = {
   "burndown.even": "on even pace",
   "burndown.emptyBy": "at this rate, 0% by {at}",
   "burndown.grid.aria": "5-hour windows, arrow keys move",
+  "burndown.grid.hitsAria": "Weekly limit hits, arrow keys move",
   "burndown.grid.running": "{used}% used · running",
   "burndown.grid.used": "{used}% used",
   "burndown.grid.endsIn": "{span} · ends {eta}",

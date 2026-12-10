@@ -21,7 +21,7 @@ const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
 const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { recordLimitSample } = await import("./limitsHistoryStore");
-const { readAccountBurndown, resetCodexSeriesCacheForTests } = await import("./limits");
+const { buildEngineBurndown, readAccountBurndown, resetCodexSeriesCacheForTests } = await import("./limits");
 const historyRoute = await import("@/app/api/limits/history/route");
 const { attributeQuotaFixture } = await import("./limitsQuota.fixture");
 
@@ -136,6 +136,41 @@ test("a full read of an inactive account carries the 5-hour windows its stored h
   expect("fiveHour" in stored!.claude!.weekly).toBe(false);
   expect("hits" in stored!.claude!.weekly).toBe(false);
   expect(fetchCalls).toEqual([]);
+});
+
+test("a refusal projected onto the reading is no 100% reading on the grid: the refusal alone names the hit, and the curve keeps the projection", () => {
+  const t0 = NOW - 3_600, refused = NOW - 600, reset5h = NOW + 3_600, resetWeek = NOW + 4 * 86_400;
+  // The owned transcript: 40% of the 5-hour window and 20% of the week, then a refusal before the reset.
+  const backfill = {
+    session: [{ t: t0, remaining: 60, resetsAt: reset5h }],
+    weekly: [{ t: t0, remaining: 80, resetsAt: resetWeek }],
+    limitEvents: [refused],
+    sessionWindowSeconds: 5 * 3_600, weeklyWindowSeconds: WEEK, sessionResetsAt: reset5h, weeklyResetsAt: resetWeek,
+  };
+  const read = (session: number, weekly: number, source: "transcript" | "live" = "transcript") => ({
+    session: { usedPercent: session, resetsAt: reset5h, windowMinutes: 300, observedAt: t0, source },
+    weekly: { usedPercent: weekly, resetsAt: resetWeek, windowMinutes: 10_080, observedAt: t0, source },
+    plan: "pro", capturedAt: t0,
+  });
+  // The failed probe's fallback serves the projection: the governing 5-hour window at 100% at the refusal.
+  const projected = { ...read(40, 20), session: { ...read(40, 20).session, usedPercent: 100, observedAt: refused } };
+  // Served alone, or beside the read the cache kept from before the projection.
+  for (const gridEvidence of [undefined, read(40, 20, "live")]) {
+    const burndown = buildEngineBurndown("codex", "codex-projected", projected, NOW, backfill, { fiveHourGrid: true, ...(gridEvidence ? { gridEvidence } : {}) });
+    const [window] = burndown.weekly.fiveHour!.windows;
+    expect(window!.usedPercent).toBe(40);
+    expect(window!.hit).toEqual({ at: refused, sources: ["provider-event"] });
+    expect(burndown.weekly.hits).toEqual([]);
+    // The curve still draws what the footer shows.
+    expect(burndown.session.samples.at(-1)).toEqual({ t: refused, remaining: 0 });
+  }
+  // A projection onto the week: the refusal is the week's hit, with no reading at 0% behind it.
+  const weeklyProjected = { ...read(10, 60), weekly: { ...read(10, 60).weekly, usedPercent: 100, observedAt: refused } };
+  const weekBackfill = { ...backfill, session: [{ t: t0, remaining: 90, resetsAt: reset5h }], weekly: [{ t: t0, remaining: 40, resetsAt: resetWeek }] };
+  const week = buildEngineBurndown("codex", "codex-projected", weeklyProjected, NOW, weekBackfill, { fiveHourGrid: true });
+  expect(week.weekly.hits).toEqual([{ at: refused, sources: ["provider-event"] }]);
+  expect(week.weekly.fiveHour!.windows[0]!.hit).toBeNull();
+  expect(week.weekly.samples.at(-1)).toEqual({ t: refused, remaining: 0 });
 });
 
 test("opening the full Codex history twice reuses its transcript scan", async () => {

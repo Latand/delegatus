@@ -1452,10 +1452,20 @@ export function buildEngineBurndown(
   limits: EngineLimits | null,
   now: number,
   backfill: CodexTranscriptSeries | null,
-  options: { fiveHourGrid?: boolean } = {},
+  options: {
+    fiveHourGrid?: boolean;
+    /** The reading the 5-hour grid and its hits may use, when it differs from
+        `limits`: the read before a provider refusal was projected onto it. */
+    gridEvidence?: EngineLimits | null;
+  } = {},
 ): EngineBurndown {
   const liveAt = limits?.capturedAt ?? null;
-  const forward = (window: WindowKey) => historySamples(engine, accountId, window, now);
+  const forwardRead = new Map<WindowKey, StoredLimitSample[]>();
+  const forward = (window: WindowKey) => {
+    let samples = forwardRead.get(window);
+    if (!samples) { samples = historySamples(engine, accountId, window, now); forwardRead.set(window, samples); }
+    return samples;
+  };
   // Only a snapshot that reports some window is evidence about horizons: it
   // shows what the plan has, so a horizon missing from it is one the plan does
   // not report. A snapshot with no windows at all (a failed read, or a
@@ -1483,25 +1493,46 @@ export function buildEngineBurndown(
   const weekly = seriesFor("weekly", backfill?.weekly ?? [], backfill?.weeklyWindowSeconds ?? null, backfill?.weeklyResetsAt ?? null);
   // The 5-hour grid is for the chart panel only: a sparkline read never pays for it.
   if (!options.fiveHourGrid || weekly.windowUnreported || weekly.windowStart === null || weekly.resetsAt === null) return { session, weekly };
-  const liveSession = limits?.session ?? null;
-  const liveSessionSample: StoredLimitSample[] = liveSession && typeof liveSession.usedPercent === "number"
-    ? [{
-      t: Math.min(Math.round(liveSession.observedAt ?? liveAt ?? now), now),
-      remaining: clampPercent(100 - liveSession.usedPercent),
-      ...(typeof liveSession.resetsAt === "number" && Number.isFinite(liveSession.resetsAt) ? { resetsAt: Math.round(liveSession.resetsAt) } : {}),
-    }]
-    : [];
+  /* The grid and its hits stand on observations only. A provider refusal
+     projected onto the reading (a governing window set to 100% at the refusal)
+     is no reading: it would add a «reading 100%» source to the refusal the
+     backfill already names. The curve above keeps drawing what the footer
+     shows; the grid takes the read from before the projection and, for Codex,
+     no window the transcript supplied, because the backfill holds every
+     transcript reading at its own moment and a projection carries that source. */
+  const evidence = options.gridEvidence !== undefined ? options.gridEvidence : limits;
+  const evidenceAt = evidence?.capturedAt ?? liveAt;
+  const observedPoint = (key: WindowKey): StoredLimitSample[] => {
+    const window = evidence?.[key] ?? null;
+    if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) return [];
+    if (engine === "codex" && window.source === "transcript") return [];
+    return [{
+      t: Math.min(Math.round(window.observedAt ?? evidenceAt ?? now), now),
+      remaining: clampPercent(100 - window.usedPercent),
+      ...(typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? { resetsAt: Math.round(window.resetsAt) } : {}),
+    }];
+  };
+  const liveSessionSample = observedPoint("session");
   const grid = fiveHourGrid({
     session: [...forward("session"), ...(backfill?.session ?? []), ...liveSessionSample],
-    weekly: weekly.samples,
+    weekly: mergeSamples(forward("weekly"), backfill?.weekly ?? [], observedPoint("weekly")),
     limitEvents: backfill?.limitEvents ?? [],
     from: weekly.windowStart,
     to: weekly.resetsAt,
     windowSeconds: session.windowSeconds,
     now,
-    sessionReported: liveSessionSample.length > 0,
+    sessionReported: liveSessionSample.length > 0 || Boolean(limits?.session),
   });
   return { session, weekly: { ...weekly, fiveHour: grid.fiveHour, hits: grid.hits } };
+}
+
+/** The read the cache keeps beside `served` when `served` is the cached read:
+    for a reading a provider refusal was projected onto, the reading from
+    before the projection. Undefined when the cache holds another read. */
+function unprojectedRead(engine: EngineName, accountId: string, served: EngineLimits | null): EngineLimits | null | undefined {
+  const entry = lastCache(engine, accountId);
+  if (!served || !entry || entry.data !== served || entry.baseData === undefined) return undefined;
+  return entry.baseData;
 }
 
 /** Burndown history for both engines. Reads the current live snapshot (which
@@ -1512,13 +1543,16 @@ export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsR
   const now = Math.round(Date.now() / 1000);
   const since = now - RETENTION_S;
   const claude = payload.claudeAccountId
-    ? buildEngineBurndown("claude", payload.claudeAccountId, payload.claude, now, null, { fiveHourGrid: options.fiveHourGrid })
+    ? buildEngineBurndown("claude", payload.claudeAccountId, payload.claude, now, null, { fiveHourGrid: options.fiveHourGrid, gridEvidence: unprojectedRead("claude", payload.claudeAccountId, payload.claude) })
     : null;
   let codex: EngineBurndown | null = null;
   const codexAccount = payload.codexAccountId ? listedAccount(() => accountForSpawn(payload.codexAccountId)) : null;
   if (payload.codexAccountId && codexAccount) {
     const backfill = options.transcriptBackfill === false ? null : cachedCodexRateLimitSeries(codexAccount.sessionsDir, since, codexAccount.id, options.cacheNow);
-    codex = buildEngineBurndown("codex", payload.codexAccountId, payload.codex, now, backfill, { fiveHourGrid: options.fiveHourGrid && backfill !== null });
+    codex = buildEngineBurndown("codex", payload.codexAccountId, payload.codex, now, backfill, {
+      fiveHourGrid: options.fiveHourGrid && backfill !== null,
+      gridEvidence: unprojectedRead("codex", payload.codexAccountId, payload.codex),
+    });
   }
   return {
     claude,

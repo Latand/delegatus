@@ -449,3 +449,56 @@ test("fiveHourGrid keeps the reading that names its window when two share a seco
   expect(fiveHour!.windows.map((w) => w.end)).toEqual([reset]);
   expect(fiveHour!.noData).toEqual([]);
 });
+
+test("fiveHourGrid weighs a refusal against its window's own readings, never an expired reading near its reset", () => {
+  const at = (h: number, m: number, s = 0) => W0 + h * 3600 + m * 60 + s;
+  // 40% used at 10:55 opens the window ending 11:01. At 11:00:30 a reading names the reset 11:00, already past:
+  // it is idle, so no window holds it, though its reset lies within the jitter of this window's.
+  const session: StoredLimitSample[] = [
+    { t: at(10, 55), remaining: 60, resetsAt: at(11, 1) },
+    { t: at(11, 0, 30), remaining: 10, resetsAt: at(11, 0) },
+  ];
+  const refused = at(11, 0, 45), now = at(11, 2);
+  const weekly = weeklyAt(every(at(10, 40), now, 60), () => 50);
+  const { fiveHour, hits } = gridOf({ now, session, weekly, limitEvents: [refused] });
+  expect(fiveHour!.windows.map((w) => [w.end, w.readings, w.usedPercent])).toEqual([[at(11, 1), 1, 40]]);
+  // 40% of the 5-hour window against 50% of the week: the week governs.
+  expect(fiveHour!.windows[0]!.hit).toBeNull();
+  expect(hits).toEqual([{ at: refused, sources: ["provider-event"] }]);
+});
+
+test("fiveHourGrid keeps one legacy reading's reason through the horizon, and up to an unread tail", () => {
+  // One session reading with no reset moment and one weekly reading at the week's start, opened five minutes later.
+  const single = gridOf({ now: W0 + 300, weekly: [{ t: W0, remaining: 80 }], session: [{ t: W0, remaining: 90 }] });
+  expect(single.fiveHour!.windows).toEqual([]);
+  expect(single.fiveHour!.noData).toEqual([{ from: W0, to: W0 + 300, reason: "no-reset-moment" }]);
+  expect(gridSegments(single.fiveHour!, W0, W0 + 300)).toEqual([{ kind: "no-data", from: W0, to: W0 + 300, reason: "no-reset-moment" }]);
+  // Past the gap threshold the tail is unread, and the legacy run ends at its last reading.
+  const last = W0 + 600, now = last + GAP_S + 1;
+  const tail = gridOf({ now, weekly: weeklyAt(every(W0, last)), session: sessionAt(every(W0, last), undefined, () => 10) });
+  expect(tail.fiveHour!.noData).toEqual([
+    { from: W0, to: last, reason: "no-reset-moment" },
+    { from: last, to: now, reason: "no-readings" },
+  ]);
+});
+
+test("gridSegments keeps a short observed idle stretch between windows and leaves out a sliver inside the reset jitter", () => {
+  const at = (h: number, m: number) => W0 + h * 3600 + m * 60;
+  // A window ends at 11:00; a weekly-only read at 11:05 sees none open; the next window opens at 11:10.
+  const session = [...sessionAt(every(at(10, 0), at(10, 55)), at(11, 0), () => 30), ...sessionAt(every(at(11, 10), at(11, 30)), at(16, 10), () => 5)];
+  const now = at(11, 30);
+  const weekly = weeklyAt([...every(at(9, 55), at(10, 55)), at(11, 5), ...every(at(11, 10), now)]);
+  const { fiveHour } = gridOf({ now, weekly, session });
+  const parts = gridSegments(fiveHour!, at(9, 55), now);
+  expect(parts.map((part) => [part.kind, part.from, part.to])).toEqual([
+    ["window", at(9, 55), at(11, 0)],
+    ["idle", at(11, 0), at(11, 10)],
+    ["window", at(11, 10), at(16, 10)],
+  ]);
+  // Sixty seconds between two windows is within the uncertainty of their bounds.
+  const sliver = gridSegments({ windowSeconds: H5, noData: [], windows: [
+    { start: at(6, 0), end: at(11, 0), endedAt: at(11, 0), usedPercent: 30, firstReadingAt: at(10, 0), lastReadingAt: at(10, 55), readings: 12, hit: null },
+    { start: at(11, 1), end: at(16, 1), endedAt: at(16, 1), usedPercent: 5, firstReadingAt: at(11, 1), lastReadingAt: at(11, 30), readings: 6, hit: null },
+  ] }, at(10, 0), now);
+  expect(sliver.map((part) => part.kind)).toEqual(["window", "window"]);
+});

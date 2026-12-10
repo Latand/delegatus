@@ -4222,6 +4222,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "burndown.even": "рівний темп",
   "burndown.emptyBy": "за таким темпом 0% до {at}",
   "burndown.grid.aria": "5-годинні вікна, стрілки перемикають",
+  "burndown.grid.hitsAria": "Вичерпання тижневого ліміту, стрілки перемикають",
   "burndown.grid.running": "використано {used}% · триває",
   "burndown.grid.used": "використано {used}%",
   "burndown.grid.endsIn": "{span} · закінчиться {eta}",
