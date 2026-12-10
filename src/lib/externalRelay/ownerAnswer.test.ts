@@ -109,6 +109,16 @@ test("an owner answer staged as plain but written with Markdown links reaches th
   // An image by address posts as its words and address, never as ![alt](src).
   const image = "Графік: ![chart](https://example.com/a.png)";
   expect(ownerAnswer(image, request, owner, [], false, parts(image))).toMatchObject({ format: "plain", text: "Графік: chart https://example.com/a.png" });
+  // Underscore, escaped and nested emphasis and equivalent addresses in brackets are formatting too.
+  for (const text of ["Please read _this warning_.", "Please read __this warning__.", "**price\\_per\\_hour**", "**see __init__**", "*a _b_ c*",
+    "[https://example.com/a\\_b](https://example.com/a_b)"])
+    expect(ownerAnswer(text, request, owner, [], false, parts(text))).toMatchObject({ format: "rich_markdown", text });
+  const reference = "See [https://example.com/][ref]\n\n[ref]: https://example.com/";
+  expect(ownerAnswer(reference, request, owner, [], false, parts(reference))).toMatchObject({ format: "plain", text: "See https://example.com/" });
+  // Identifiers, bare addresses, autolinks, arithmetic and list markers stay as written.
+  for (const text of ["edit __init__ in the package", "rename _private_ helpers", "snake_case_name", "see https://example.com/a",
+    "see <https://example.com/a>", "2 * 3 * 4", "- one\n- two"])
+    expect(ownerAnswer(text, request, owner, [], false, parts(text))).toMatchObject({ format: "plain", text });
 });
 
 test("relay_answer refuses text, captions and button labels whose credential value cannot be proven gone", async () => {

@@ -217,6 +217,13 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
   } else if (/!\[[^\]]*\]\(attachment:/.test(raw.text)) throw new ExternalRelayError("invalid_format", 422);
   let format: "plain" | "rich_markdown" = raw.format === "rich_markdown" ? "rich_markdown" : "plain";
   let text = raw.text;
+  // The service escapes plain text, so Markdown would post literally and its
+  // links would not be links. Send it formatted when the rich subset admits
+  // it, through the same rich checks; otherwise as readable text.
+  if (format === "plain" && relayMarkdownFormatting(text)) {
+    if (!mentions.length && !richTextRefusal(text, caps)) format = "rich_markdown";
+    else text = relayPlainText(text, options.scrubPlain);
+  }
   if (format === "rich_markdown") {
     const normalized = relayMentionLabels(text, mentions);
     if (normalized.text !== text && [...text].length <= caps.richMax) {
@@ -232,14 +239,6 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
       format = "plain";
       text = relayPlainText(text, options.scrubPlain);
       if ([...text].length > caps.plainMax) return null;
-    }
-  } else if (relayMarkdownFormatting(text)) {
-    // The service escapes plain text, so Markdown would post literally and its
-    // links would not be links. Send it formatted when the rich subset admits it.
-    if (!mentions.length && !richTextRefusal(text, caps)) format = "rich_markdown";
-    else {
-      text = relayPlainText(text, options.scrubPlain);
-      if ([...text].length > caps.plainMax) { drops.push({part:"text",reason:"plain_length"}); return null; }
     }
   } else if ([...text].length > caps.plainMax) { drops.push({part:"text",reason:"plain_length"}); return null; }
   const files: LocalAttachment[] = [];

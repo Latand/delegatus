@@ -119,6 +119,16 @@ test("a plain reply carrying Markdown is sent formatted so its links stay clicka
     .toMatchObject({ format: "plain", text: "Chart: chart https://example.com/a.png" });
   expect(checkedAnswerV2(reply("Chart: ![](https://example.com/a.png)", "plain"), request, caps))
     .toMatchObject({ format: "plain", text: "Chart: https://example.com/a.png" });
+  // Underscore emphasis over words, emphasis around escaped or nested content,
+  // and links whose label is the address written another way are formatting.
+  for (const text of ["Please read _this warning_.", "Please read __this warning__.", "**price\\_per\\_hour**", "**see __init__**", "*a _b_ c*",
+    "[https://example.com/a\\_b](https://example.com/a_b)"])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "rich_markdown", text });
+  // The rich subset refuses reference links; the plain fallback keeps the address without the syntax.
+  expect(checkedAnswerV2(reply("See [https://example.com/][ref]\n\n[ref]: https://example.com/", "plain"), request, caps))
+    .toMatchObject({ format: "plain", text: "See https://example.com/" });
+  for (const text of ["see <https://example.com/a> for details", "www.example.com is up"])
+    expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
 });
 
 test("rich replies keep formatting around mention labels and still refuse unsafe targets", () => {

@@ -96,6 +96,8 @@ test(`continuation ${mode} settles under its original deadline without another a
       expect(f.saved().ownerTurn?.cancel).toBeUndefined();
     } else expect(f.saved().ownerTurn).toMatchObject({ confirmed: true });
     expect(result.diagnostic?.deliveryFailure).toBe(true);
+    // Only a send that may have reached the agent is reported as unverified.
+    expect(result.diagnostic?.deliveryUnverified).toBe(mode === "unverified" || mode === "reply-unverified" ? true : undefined);
   }
   expect(f.counts().stops).toBe(mode === "unverified" || mode === "reply-unverified" ? 1 : 0);
   if (["recovered", "lost"].includes(mode)) expect(f.saved().ownerTurn?.continuation).toMatchObject({ operationId: `${f.operationId}-retry`, retryOfOperationId: f.operationId, deadlineAt: new Date(epoch + 50_000).toISOString(), failureReason: expect.stringContaining(f.primary) });
@@ -211,6 +213,29 @@ test(`production continuation retry rechecks custody at ${fence} after an await`
 });
 
 
+for (const mode of ["unverified", "reply-unverified", "lost", "reply-lost"] as const)
+test(`continuation ${mode}: the chat claims non-execution and asks for a resend only when the send provably never ran`, async () => {
+  const f = fixture(mode);
+  const result = await f.start().done;
+  expect(result.status).toBe("failed");
+  const unknown = mode === "unverified" || mode === "reply-unverified";
+  const wide = requestSchema.parse({ ...f.request, answer: { ...f.request.answer, max_chars: 4000 } });
+  const owner = (text: string) => ({ messageId: f.request.input.respond_to!, text, requestText: null });
+  const full = { en: ownerFailureAnswer(wide, owner("Inspect fixture"), result.diagnostic!)?.text, uk: ownerFailureAnswer(wide, owner("Перевір фікстуру"), result.diagnostic!)?.text };
+  // The fixture request admits 20 characters, so the compact form answers.
+  const compact = { en: ownerFailureAnswer(f.request, owner("Inspect fixture"), result.diagnostic!)?.text, uk: ownerFailureAnswer(f.request, owner("Перевір фікстуру"), result.diagnostic!)?.text };
+  if (unknown) {
+    expect(full).toEqual({
+      en: "It is unknown whether this request reached the agent: its delivery could not be confirmed. Check whether it was already carried out before sending it again.",
+      uk: "Невідомо, чи дійшов цей запит до агента: доставку не вдалося підтвердити. Перш ніж надсилати його ще раз, перевірте, чи його вже виконано." });
+    expect(compact).toEqual({ en: "Unknown; check first", uk: "Невідомо; перевірте." });
+  } else {
+    expect(full.en).toStartWith("This request was not carried out: ");
+    expect(full.uk).toStartWith("Цей запит не виконано: ");
+    expect(compact).toEqual({ en: "Not done. Resend.", uk: "Не виконано. Ще раз." });
+  }
+}, 10_000);
+
 test("a delivery failure answer says in plain words what happened and what happens next, in both languages", () => {
   const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 } });
   const cases = [
@@ -314,8 +339,9 @@ test("deadline expiry during retry registry preparation retains the proven no-ex
 });
 
 
-test("orphan recovery in a fresh process spends the persisted continuation retry without starting another agent", async () => {
-  const f = fixture("lost");
+for (const mode of ["lost", "reply-unverified"] as const)
+test(`orphan recovery in a fresh process spends the persisted continuation retry without starting another agent (${mode})`, async () => {
+  const f = fixture(mode);
   expect((await f.start().done).status).toBe("failed");
   const issued = f.saved().ownerTurn!;
   expect(issued.restartRetries).toBe(1);
@@ -363,8 +389,12 @@ test("orphan recovery in a fresh process spends the persisted continuation retry
   clearTimeout(timer);
   expect(code, error).toBe(0);
   const result = JSON.parse(output.trim().split("\n").at(-1)!);
-  expect(result).toMatchObject({ starts: 0, stops: 0, diagnostic: { deliveryFailure: true, message: expect.stringContaining(f.primary), primaryFailure: { status: "rejected", reason: f.primary } },
+  // A retry the journal proves lost releases on no-execution proof; an
+  // unverified retry needs a host stop and keeps its unknown fate in the reply.
+  if (mode === "lost") expect(result).toMatchObject({ starts: 0, stops: 0, diagnostic: { deliveryFailure: true, message: expect.stringContaining(f.primary), primaryFailure: { status: "rejected", reason: f.primary } },
     lateAnswer: { body: { outcome: "answered", answer: { text: "Not done. Resend." } } } });
+  else expect(result).toMatchObject({ starts: 0, stops: 1, diagnostic: { deliveryFailure: true, deliveryUnverified: true },
+    lateAnswer: { body: { outcome: "answered", answer: { text: "Unknown; check first" } } } });
 }, 20_000);
 
 
