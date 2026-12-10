@@ -266,6 +266,9 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
   const registry = agentRegistry();
   const initialReceipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
   const target = reservedAccount ?? initialReceipt?.accountId;
+  /* A provisional replacement whose launch names no account yet has nothing
+     to recheck here; its launch's settlement confirms or rolls it back. */
+  if (!target && intent.automaticReplacement?.provisional === true) return null;
   const revision = accountsCollectionRevision();
   // Re-run the same project selection across its full current pool. Restricting
   // this to the receipt account would let stale/unknown target evidence pass

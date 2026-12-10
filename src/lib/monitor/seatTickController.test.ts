@@ -1452,7 +1452,7 @@ describe("seat authentication recovery through production seams", () => {
     const registry = new AgentRegistry(path.join(dir, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     registry.setEngineRouting(engine, a.id);
     const capacity = (accountId: string, usedPercent: number) => {
-      const now = AUTH_TS;
+      const now = Date.now();
       registry.recordQuotaObservation({ engine, accountId, authenticated: true,
         authCheckedAt: new Date(now).toISOString(), observedAt: new Date(now).toISOString(), bootId: "auth-fixture",
         limits: engine === "claude"

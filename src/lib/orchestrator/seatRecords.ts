@@ -58,7 +58,10 @@ export interface OrchestratorSeatIntent {
   /** Terminal error of the last completion attempt; null while none failed. */
   error: string | null;
   /** Trusted automatic-rotation fence, retained when the launching request dies. */
-  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string; recheckCapacity?: true; capacityPolicy?: "headroom" | "quota" };
+  /** `provisional`: an accepted launch may hold the seat before its transcript
+      exists, as authentication recovery always did; activation still rechecks
+      capacity, and the launch's settlement confirms or rolls it back. */
+  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string; recheckCapacity?: true; capacityPolicy?: "headroom" | "quota"; provisional?: true };
   /** Set only on a terminal intent whose launch provably never reached a host:
       `unadmitted` when no reservation was admitted (none existed, or the
       guarded retirement of an unconsumed one succeeded), `stranded` when the
@@ -296,6 +299,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
           ...(typeof intent.automaticReplacement.quotaAccountId === "string" && intent.automaticReplacement.quotaAccountId
             ? { quotaAccountId: intent.automaticReplacement.quotaAccountId } : {}),
           ...(intent.automaticReplacement.recheckCapacity === true ? { recheckCapacity: true as const } : {}),
+          ...(intent.automaticReplacement.provisional === true ? { provisional: true as const } : {}),
           ...(intent.automaticReplacement.capacityPolicy === "headroom" || intent.automaticReplacement.capacityPolicy === "quota"
             ? { capacityPolicy: intent.automaticReplacement.capacityPolicy } : {}) } } : {}),
       ...(intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded" ? { launchRetired: intent.launchRetired } : {}),

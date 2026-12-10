@@ -698,7 +698,7 @@ async function activate(
         refused = { status: 409, body: { code: "quota_rotation_held", error } };
         return { kind: "missing" } as const;
       }
-      if (!input.path) {
+      if (!input.path && fence?.provisional !== true) {
         refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
           error: "The automatic replacement launch was accepted and is still settling." } };
         return { kind: "missing" } as const;
