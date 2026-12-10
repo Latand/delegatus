@@ -607,6 +607,21 @@ export const compactCompletionSchema = z.union([
 export const ownerHistoryGroupsSchema = z.object({ groups: z.array(z.object({
   chat_id: z.number().int(), title: z.string(),
 }).strict()) }).strict();
+const ownerHistoryFilterId = z.number().int().min(1).max(2147483647);
+export const ownerHistoryFiltersSchema = z.object({
+  since: time.max(32).regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/)
+    .refine(value => {
+      const utcYear = new Date(value).getUTCFullYear();
+      return !value.startsWith("0000-") && utcYear >= 1 && utcYear <= 9999;
+    }).optional().describe("Inclusive RFC 3339 send time with seconds, a UTC offset or Z, and up to six fractional digits. Excludes sinceMessageId."),
+  sinceMessageId: ownerHistoryFilterId.optional().describe("Exclusive lower bound by message ID. Excludes since."),
+  order: z.enum(["oldest-first", "newest-first"]).optional().describe("Traversal by message ID. Defaults to oldest-first."),
+  topicId: ownerHistoryFilterId.optional().describe("Exact forum topic ID."),
+}).refine(({ since, sinceMessageId }) => since === undefined || sinceMessageId === undefined);
+export const ownerHistoryFilterKeys = Object.keys(ownerHistoryFiltersSchema.shape) as Array<keyof z.infer<typeof ownerHistoryFiltersSchema>>;
+export const ownerHistoryDecimalCursor = z.string().regex(/^[1-9][0-9]{0,9}$/);
+// The relay emits a 59-character base64url body within the 62-character wire cap.
+export const ownerHistoryScopedCursor = z.string().regex(/^h1\.[A-Za-z0-9_-]{1,59}$/);
 export const ownerHistoryPageSchema = z.object({
   chat_id: z.number().int(), title: z.string(), timezone: z.string(), start: time, end: time,
   oldest_stored_at: z.iso.datetime().nullable(),
@@ -622,7 +637,7 @@ export const ownerHistoryPageSchema = z.object({
     }).strict().nullable(),
     truncated: z.boolean(),
   }).strict()).max(100),
-  next_cursor: z.string().regex(/^[1-9][0-9]{0,9}$/).nullable(),
+  next_cursor: z.union([ownerHistoryDecimalCursor, ownerHistoryScopedCursor]).nullable(),
 }).strict();
 export type OwnerHistoryGroups = z.infer<typeof ownerHistoryGroupsSchema>;
 export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
