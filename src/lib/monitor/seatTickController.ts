@@ -2041,7 +2041,9 @@ async function check(
     await seatTickMutation("writeState", () => writeState(canonical, { ...fresh, hostRecovery: record }));
   };
   const tellRecovery = async (record: SeatHostRecovery) => {
-    if (record.told) return;
+    // An accepted launch still settling has no outcome to tell yet; its
+    // reconciliation tells the settled record once.
+    if (record.told || record.launchPending) return;
     try {
       if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), record.at))
         await persistRecovery({ ...record, told: true });
@@ -2049,14 +2051,14 @@ async function check(
   };
   const reconcilePendingHostRotation = async (): Promise<void> => {
     const stored = readState(canonical).hostRecovery;
-    if (!stored || stored.state !== "pending") return;
+    if (!stored || stored.state !== "pending" || stored.launchPending !== true) return;
     const slots = sources.seatFor(canonical);
     const key = stored.id;
-    if (slots.pending?.intent.clientRequestId === key) return;
-    const terminal = slots.history?.find(row => row.seat.intent.clientRequestId === key && row.reason === "terminal_error");
+    if (slots.pending?.intent?.clientRequestId === key) return;
+    const terminal = slots.history?.find(row => row.seat.intent?.clientRequestId === key && row.reason === "terminal_error");
     const active = slots.active;
     let settled: SeatHostRecovery | null = null;
-    if (active?.intent.clientRequestId === key && active.seatEpoch > stored.seatEpoch) {
+    if (active?.intent?.clientRequestId === key && active.seatEpoch > stored.seatEpoch) {
       settled = { ...stored, state: "rotated", at: new Date(sources.now()).toISOString(), told: false,
         detail: "host-loss replacement settled and the successor took the seat" };
     } else if (terminal) {
@@ -2067,6 +2069,7 @@ async function check(
         detail: "the incumbent changed before host-loss replacement settled" };
     }
     if (!settled) return;
+    delete settled.launchPending;
     await persistRecovery(settled);
     await tellRecovery(settled);
     recoveryDetail = `seat host recovery: ${settled.state}; ${settled.detail}`;
@@ -2111,6 +2114,7 @@ async function check(
           recheckCapacity: true, capacityPolicy: "headroom" }, replacementHold });
       if (result.body.code === "rotation_launch_pending") {
         record.state = "pending";
+        record.launchPending = true;
         record.detail = "successor launch accepted; waiting for its receipt to settle";
         await persistRecovery(record);
         return;

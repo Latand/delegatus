@@ -787,7 +787,7 @@ test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbou
         automaticReplacement: { conversationId: incumbent.id, seatEpoch: activated.seat.seatEpoch, quotaAccountId: target!,
           recheckCapacity: true, capacityPolicy: "quota" } });
       const reservation = registry.beginSpawnRequest({ engine: "claude", cwd: directory, accountId: target!, clientAttemptId: key,
-        transport: "structured", explicitProject: project, launchProfile: emptyLaunchProfile({ cwd: directory, project, model: "opus" }) });
+        transport: "structured", explicitProject: project, launchProfile: emptyLaunchProfile({ cwd: directory, project, model: "opus", title: "Seat successor" }) });
       if (reservation.kind !== "created") throw new Error("fixture launch was not reserved");
       const successorPath = path.join(directory, "successor.jsonl");
       fs.writeFileSync(successorPath, "");

@@ -68,6 +68,8 @@ describe("seat auto-rotation through production seams", () => {
     const spawns: Record<string, unknown>[] = [];
     const command: import("@/lib/orchestrator/seatCommand").SeatCommandDependencies = {
       ...productionSeatCommandDependencies,
+      // The fixture project has no scanned catalog row; name it directly.
+      resolveProject: named => ({ project: named, displayName: named }),
       spawn: async body => {
         spawns.push(body);
         if (spawnStatus !== 200) return { status: spawnStatus, body: { ok: false, error: "fixture spawn refused" } };
@@ -199,12 +201,18 @@ describe("seat auto-rotation through production seams", () => {
         expect(f.active().conversationId).toBe(f.original.conversationId);
         expect(deferredWork).toBeUndefined();
         expect(f.cards()).toHaveLength(1);
-        expect(f.cards()[0]?.details).toContain("no allowed claude account has capacity");
+        expect(f.cards()[0]?.details).toContain(reason);
         return;
       }
-      expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "rotated" });
+      // The production spawn answers 202 and launches in the background; the
+      // replacement seats once its transcript exists, at the next check.
+      expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "pending" });
       await finished;
       await deferredWork;
+      const { reconcileOrchestratorSeatLaunch } = await import("@/lib/orchestrator/seatCommand");
+      await reconcileOrchestratorSeatLaunch(PROJECT, f.command);
+      await f.check();
+      expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "rotated" });
       expect(launched).toBe(true);
       expect(f.active().predecessorConversationId).toBe(f.original.conversationId);
       expect(f.active().intent.launchId).toBeTruthy();
@@ -321,7 +329,8 @@ describe("seat auto-rotation through production seams", () => {
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
     expect(f.active().conversationId).toBe(f.original.conversationId);
     expect(f.cards()).toHaveLength(0); expect(f.reports()).toHaveLength(0);
-    const replay = await f.rotate({ project: PROJECT, clientRequestId: String(f.spawns.at(-1)?.clientAttemptId) });
+    // A same-key replay of the pending rotation, through the same command seams.
+    const replay = await f.rotate({ project: PROJECT, clientRequestId: orchestratorSeatFor(PROJECT).pending!.intent.clientRequestId }, f.command);
     expect(replay).toMatchObject({ status: 202, body: { accepted: true, code: "rotation_launch_pending" } });
     expect(f.active().conversationId).toBe(f.original.conversationId);
 

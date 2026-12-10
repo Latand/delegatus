@@ -272,6 +272,28 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
   // while an allowed fallback now has verified headroom.
   const accounts = !target ? [] : engine === "claude" ? await listClaudeAccountsAsync()
     : engine === "codex" ? listCodexAccounts() : [];
+  /* An automatic replacement chose its target with the incumbent's account
+     (spent, or failing authentication) and every account an earlier launch of
+     this replacement already tried set aside; the check at activation sets the
+     same accounts aside, or one of them that still shows capacity would
+     outrank the target it fell back to forever. */
+  const fence = intent.automaticReplacement;
+  const quotaKeyPrefix = /^quota-(?:rotation|reserve)-.+-[0-9a-f]{24}$/.test(intent.clientRequestId) ? intent.clientRequestId.slice(0, -24) : null;
+  const unavailableIds = !fence ? [] : [
+    registry.conversation(fence.conversationId as Parameters<typeof registry.conversation>[0])?.generations.at(-1)?.accountId ?? null,
+    ...orchestratorSeatFor(project).history.flatMap(entry => {
+      const earlier = entry.seat.intent;
+      // Keys of one obligation share their prefix; a rolled-back activation
+      // can carry its intent without the replacement fence.
+      const sameObligation = quotaKeyPrefix !== null && earlier.clientRequestId !== intent.clientRequestId
+        && earlier.clientRequestId.startsWith(quotaKeyPrefix);
+      const sameFence = earlier.automaticReplacement?.conversationId === fence.conversationId
+        && earlier.automaticReplacement.seatEpoch === fence.seatEpoch;
+      if (!(sameObligation || sameFence) || seatLaunchNeverDispatched(earlier)) return [];
+      const account = earlier.automaticReplacement?.quotaAccountId ?? registry.spawnReceiptForClientAttempt(earlier.clientRequestId)?.accountId;
+      return account ? [account] : [];
+    }),
+  ].filter((id): id is string => !!id && id !== target);
   return (now: number) => {
     const receipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
     const sameReceipt = receipt?.launchId === initialReceipt?.launchId && (!receipt || receipt.conversationId === launch.conversationId
@@ -281,7 +303,7 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
     const selection = !!target && (engine === "claude" || engine === "codex") && sameReceipt
       && (!receipt || !receipt.rejection && receipt.state !== "failed" && receipt.state !== "conflicted")
       && revision === accountsCollectionRevision()
-      ? selectProjectAccount({ project, engine, model, now, ranking,
+      ? selectProjectAccount({ project, engine, model, now, ranking, unavailableIds,
         accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }) : null;
     const eligible = selection?.kind === "available" && selection.accountId === target;
     // Only affirmative evidence ends a launch that already started: another

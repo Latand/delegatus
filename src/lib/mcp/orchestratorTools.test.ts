@@ -631,6 +631,18 @@ for (const tool of ["create_orchestrator", "rotate_orchestrator", "ask_orchestra
       expect(original).toMatchObject(uncertain ? { ok: false, details: { outcome: "unknown", nextAction: "original-key-lookup" } } : { ok: true });
       if (changedName === "renamed") projects[0]!.displayName = "Renamed project";
       else projects.push({ project: "project-b", displayName: "Example project" });
+      if (tool === "rotate_orchestrator" && uncertain) {
+        // An unsettled rotation asks the Viewer again, under the canonical
+        // project and key of the first call, whatever the name means now.
+        expect(await service.callTool(tool, args)).toEqual(original);
+        expect(posts.map(post => post.body)).toEqual([
+          { project: "project-a", clientRequestId: args.clientRequestId },
+          { project: "project-a", clientRequestId: args.clientRequestId },
+        ]);
+        expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+        expect(posts).toHaveLength(2);
+        return;
+      }
       expect(await service.callTool(tool, args)).toEqual({ ...original, replayed: true });
       expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
       expect(posts).toHaveLength(1);

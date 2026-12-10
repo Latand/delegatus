@@ -1478,7 +1478,8 @@ test.each(["idle", "busy", "exclusive", "unknown", "uncertain", "unproven-nudge"
     rig.deps.seatRecovery = { rotate: async (body, _ports, _proof, admission) => {
       expect(body.expectedIncumbentSeatEpoch).toBe(7);
       expect(body.handoffNotes).toContain(response.operationId);
-      expect(admission!.automaticReplacement).toEqual({ conversationId: CONVERSATION, seatEpoch: 7 });
+      // A lost-seat replacement rechecks its account's headroom at activation.
+      expect(admission!.automaticReplacement).toEqual({ conversationId: CONVERSATION, seatEpoch: 7, recheckCapacity: true, capacityPolicy: "headroom" });
       expect(await admission!.replacementHold!()).toBeNull();
       if (condition === "new-turn") {
         const registry = rig.deps.sources!.registry();

@@ -1478,7 +1478,7 @@ describe("seat authentication recovery through production seams", () => {
         expect(body.accountId).toBe(b.id);
         const begun = registry.beginSpawnRequest({ engine, cwd: dir, transport: "structured", accountId: b.id,
           explicitProject: PROJECT, role: "orchestrator", clientAttemptId: String(body.clientAttemptId),
-          conversationId: successor.id, launchProfile: emptyLaunchProfile({ cwd: dir, model: engine === "claude" ? "opus" : "gpt-6-astra" }) });
+          conversationId: successor.id, launchProfile: emptyLaunchProfile({ cwd: dir, model: engine === "claude" ? "opus" : "gpt-6-astra", title: "Authentication successor" }) });
         if (begun.kind !== "created") throw new Error("expected an admitted auth-rotation receipt");
         const launchId = begun.receipt.launchId;
         registry.settleSpawn(launchId, { key: { engine, sessionId: `auth-successor-${spawns.length}` }, artifactPath: successorPath,

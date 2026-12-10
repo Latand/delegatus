@@ -2995,6 +2995,12 @@ test("lost response, then the launch settles: the read seats the orchestrator wi
 });
 
 test("a reserved headroom successor at 97% survives a lost response and busy incumbent without admitting another key", async () => {
+  const previousCodexHome = process.env.LLV_CODEX_HOME;
+  process.env.LLV_CODEX_HOME = path.join(sandbox, "legacy-codex");
+  // The reserved account is a real catalog account, so activation reads its own capacity.
+  const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
+  const reserved = createManagedCodexAccount("account-b", { id: "account-b" });
+  fs.writeFileSync(path.join(reserved.home, "auth.json"), "{}", { mode: 0o600 });
   const file = path.join(sandbox, "quota-reservations.json");
   let registry = new AgentRegistry(file);
   const old = registry.ensureConversation("codex", path.join(sandbox, "incumbent.jsonl"), "account-a");
@@ -3037,12 +3043,25 @@ test("a reserved headroom successor at 97% survives a lost response and busy inc
     expect(recorded.spawns).toEqual([]);
     expect(registry.spawnReceiptForClientAttempt("quota-competing-successor")).toBeNull();
     busy = false;
+    // Without a transcript the accepted replacement keeps waiting; once its
+    // launch materializes, the same reservation seats.
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ active: { conversationId: old.id }, pending: { intent: { clientRequestId } } });
+    const successorPath = path.join(sandbox, "quota-reserved-successor.jsonl");
+    fs.writeFileSync(successorPath, "");
+    registry.settleSpawn(receipt.launchId, { key: { engine: "codex", sessionId: "quota-reserved-successor" }, artifactPath: successorPath,
+      cwd: sandbox, accountId: "account-b", launchProfile: receipt.launchProfile, status: "idle", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
     await reconcileOrchestratorSeatLaunch("proj-a", deps);
     expect(orchestratorSeatFor("proj-a")).toMatchObject({
       active: { conversationId: receipt.conversationId, intent: { launchId: receipt.launchId } }, pending: null, history: [],
     });
     expect(registry.spawnReceiptForClientAttempt(clientRequestId)?.launchId).toBe(receipt.launchId);
-  } finally { setAgentRegistryForTests(null); registry.close(); }
+    expect(recorded.spawns).toEqual([]);
+  } finally {
+    setAgentRegistryForTests(null); registry.close();
+    if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME; else process.env.LLV_CODEX_HOME = previousCodexHome;
+  }
 });
 
 test("lost response, then the launch fails: the read records the failure and frees the project", async () => {
@@ -3498,8 +3517,9 @@ test("an automatic replacement replayed under its own key dispatches its strande
   const { registry, strand, automaticReplacement } = strandedSeatFixture();
   try {
     const key = "rotation-stranded-replay";
+    // The intent as the automatic rotation writes it: a frozen runtime and a Telegram selection.
     beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
-      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+      mode: "spawn", engine: "claude", model: "opus", telegramGrant: false, automaticReplacement, now: AT });
     const stranded = strand(key);
     const spawns: Record<string, unknown>[] = [];
     const { deps } = dependencies({
@@ -3592,7 +3612,7 @@ test("a started replacement waits on unverified capacity for as long as it lasts
       engine: "claude", model: "opus", now: AT, automaticReplacement: { conversationId: old.id, seatEpoch: activated.seat.seatEpoch,
         recheckCapacity: true, capacityPolicy: "quota" } });
     const begun = registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId: key, transport: "structured",
-      accountId: target!, explicitProject: "proj-a", role: "orchestrator", launchProfile: emptyLaunchProfile({ cwd: sandbox, project: "proj-a", model: "opus" }) });
+      accountId: target!, explicitProject: "proj-a", role: "orchestrator", launchProfile: emptyLaunchProfile({ cwd: sandbox, project: "proj-a", model: "opus", title: "Seat successor" }) });
     if (begun.kind !== "created") throw new Error("expected a seat reservation");
     const successorPath = path.join(sandbox, "unverified-successor.jsonl");
     fs.writeFileSync(successorPath, "");
