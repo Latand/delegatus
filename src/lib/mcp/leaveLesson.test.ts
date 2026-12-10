@@ -19,6 +19,7 @@ const { learnedRulesBlock, lessonRequest, stageLessons, projectView } = await im
 const { parseLessons } = await import("@/lib/memory/roleStage");
 const { lessonRequestLines } = await import("@/lib/memory/roleRender");
 const { memoryProblemSignals } = await import("@/lib/memory/roleProblems");
+const { REFUSED_LESSONS } = await import("@/lib/memory/lessonCases.fixture");
 type Pipeline = import("@/lib/pipelines/types").Pipeline;
 type McpToolResult = import("./server").McpToolResult;
 
@@ -251,7 +252,7 @@ test("a concrete problem answer is retained for the seat and never stored as a r
 
 test("path-specific and defective rules are steered to problem without consuming the request", async () => {
   await call("conversation_fix", "stage_report", { verdict: "pass" });
-  for (const rule of ["Size translation work from config/supported-locales.js before editing translations.", "The locale list is mismatched with the instructions.", "The persistence endpoint accepts requests without their required field."]) {
+  for (const rule of ["config/supported-locales.js sets the size of every translation task.", "The locale list is mismatched with the instructions.", "The persistence endpoint accepts requests without their required field."]) {
     const result = await call("conversation_fix", "leave_lesson", { lesson: { scope: "project", rule, why: "The locale gate rejected a missing language." } });
     expect(result).toMatchObject({ ok: false, details: { code: "LESSON_IS_PROBLEM" } });
   }
@@ -426,4 +427,13 @@ test("a registered role outside a pipeline can leave an operator correction with
   const rows = projectView(PROJECT).scopes.flatMap(scope => [...scope.active, ...scope.left]);
   expect(rows.find(row => row.id === (result.left as { id: string }[])[0].id)).toMatchObject({ operatorCorrection: true, stageId: "conversation" });
   expect(await serviceAs("conversation_scheduled", false, pipeline(), "curator").callTool("leave_lesson", { clientRequestId: "scheduled-ordinary", lesson: args.lesson })).toMatchObject({ ok: false, details: { code: "LESSON_NOT_AN_ATTEMPT" } });
+});
+
+test("a stage's refused statements leave the request open for the way that works", async () => {
+  await call("conversation_fix", "stage_report", { verdict: "pass" });
+  for (const [, rule, scope, code] of REFUSED_LESSONS) {
+    expect(await call("conversation_fix", "leave_lesson", { lesson: { scope, rule, why: "The first attempt failed." } })).toMatchObject({ ok: false, details: { code } });
+  }
+  const works = "Run heavy checks through scripts/gate-slot.sh so they get their own memory scope.";
+  expect(await call("conversation_fix", "leave_lesson", { lesson: { scope: "project", rule: works, why: "A plain test run hit the agent memory cap and was killed." } })).toMatchObject({ ok: true, left: [{ state: "active" }] });
 });

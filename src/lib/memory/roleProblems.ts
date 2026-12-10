@@ -9,22 +9,33 @@ import { roleMemoryCollection, RoleMemoryRefusal } from "./roleStore";
 import { roleProblemRowKeys } from "./roleViewSource";
 import { lessonText, lessonTextLength, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS, type ProblemInput, type ScopeKind, type RoleMemoryRow, type LessonRequestRow, type RoleMemoryRule } from "./roleTypes";
 
-/** Structural hints catch concrete paths and defect statements. The agent and
-    curator still judge whether the remaining imperative holds on other tasks. */
+/** The other way out of a LESSON_IS_PROBLEM refusal, so a working way is kept. */
+export const WORKING_WAY_STEER = "If an attempt failed and another way then worked, put the way that works in rule as an instruction, which may name the script or file it uses, and put what failed in why.";
+
+/** Structural hints catch statements about a file, home paths and defect
+    statements; a file named as the instrument of an instruction passes. The agent
+    and curator still judge whether the remaining imperative holds on other tasks. */
 export function assertGenericRule(rule: string, scope: ScopeKind): void {
   const normalized = rule.normalize("NFKC");
   const file = /(?:^|[\s`"'(])((?:[A-Z]:)?[\\/]*(?:[\w.@~-]+[\\/])*[\w.@~-]+\.(?:[cm]?[jt]sx?|json|ya?ml|toml|mdx?|ftl|py|sh|sql|go|rs|css|html|xml))(?=[:\s`"'),;.!?]|$)/gu;
-  // Keep known runtime names generic without exempting arbitrary component files.
-  const concreteFile = [...normalized.matchAll(file)].some(([, reference]) =>
-    /[\\/]/u.test(reference!) || !/^(?:Node|Next)\.js$/u.test(reference!),
-  );
+  // A closed class of determiners and pronouns opens a statement about a subject.
+  const statement = /^(?:the|this|that|these|those|our|its|their|it|they|we|a|an|цей|ця|це|ці|наш[аеіи]?|этот|эта|это|эти)\s/iu.test(normalized);
+  const aboutFile = [...normalized.matchAll(file)].some(match => {
+    const reference = match[1]!;
+    // Keep known runtime names generic without exempting arbitrary component files.
+    if (!/[\\/]/u.test(reference) && /^(?:Node|Next)\.js$/u.test(reference)) return false;
+    return statement
+      || normalized.replace(/^[\s`"'(]+/u, "").startsWith(reference)
+      // A line number points into one revision of the file.
+      || /^:\d/u.test(normalized.slice(match.index! + match[0].length));
+  });
   const home = /(?:\/(?:home|Users)\/|[A-Z]:\\Users\\)/iu;
   const conditional = /^(?:when|whenever|if|unless|before|after|коли|якщо|когда|если)(?=\s|$)/iu.test(normalized)
     || /^(?:check|verify|validate|test|measure|keep|retain|use|run|read|write|preserve|require|ensure|confirm|always|never)\s.+\b(?:when|whenever|if|unless|while|before|after)\s/iu.test(normalized);
   const defect = !conditional && (/\b(?:is|are|was|were)\s+(?:broken|mismatched|missing|incorrect|inconsistent|failing|wrong)\b/iu.test(normalized)
     || /^(?:the|this|our)\s.+\b(?:fails?|omits?|accepts?|rejects?|disagrees?|requires?|uses?|supports?|lists?)\b/iu.test(normalized)
     || /(?:зламан|не\s+збіга|несумісн|сломан|не\s+совпада)/iu.test(normalized));
-  if (concreteFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact");
+  if (aboutFile || home.test(normalized) || defect) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", `this names a concrete file or defect; answer problem {statement, evidence} for the project seat, or express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
   if (scope === "machine" && /\b(?:in|for|on|within)\s+(?:this|our|the current)\s+(?:project|repository|repo)\b|\b(?:this|our)\s+(?:project|repository|repo)(?:['’]s)?\s+(?:uses|requires|has|runs|supports|is)\b|(?:у|в)\s+(?:цьому|этом)\s+(?:проєкті|проекте)/iu.test(normalized)) {
     throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "a machine rule must hold across projects; use the narrowest role/project level for a generic check, or problem {statement, evidence} for a concrete inconsistency");
   }
