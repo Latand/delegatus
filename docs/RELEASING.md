@@ -204,7 +204,15 @@ retakes the README pictures. Asking before publication is on until the operator
 chooses «Випустити й більше не питати» or turns the checkbox off.
 
 1. Start the release branch at the verified cut. Keep it there; do not merge
-   or rebase newer product changes into it. Run `bun scripts/bootstrap-release-tools.ts`.
+   or rebase newer product changes into it. Refresh the bootstrap itself before running it, so older cuts also receive a
+   compatible capture driver, verifier and publication hook.
+
+   ```sh
+   git fetch --no-tags origin main
+   git restore --source=FETCH_HEAD -- scripts/bootstrap-release-tools.ts
+   bun scripts/bootstrap-release-tools.ts
+   ```
+
    Limit the release PR's own changes to `CHANGELOG.md`, `package.json`,
    `bun.lock`, `patches/**`, `README.md`, `docs/media/readme/**` and `scripts/**`.
 2. Write the changelog from `git log --first-parent <last-release-cut>..<cut>`, including
@@ -215,11 +223,15 @@ chooses «Випустити й більше не питати» or turns the ch
    `package.json` and open the release PR with a `Release-Cut: <full-cut-sha>`
    line in its body.
 3. Build and run `scripts/capture-readme-media.ts` under isolated state through
-   `scripts/gate-slot.sh`. Commit the eight vectors and their provenance. Have
-   the pictures checked visually, then have the complete release reviewed.
+   `scripts/gate-slot.sh`. Set `LLV_README_EVIDENCE_DIR="$LLV_EVIDENCE_DIR/readme"`
+   in the preparation lane to retain the original run record. Commit the eight vectors together with the generated
+   `capture-run.json` and `provenance.json`. Regenerate the full set to correct
+   any capture metadata. Have the pictures checked visually, then have the
+   complete release reviewed.
 4. The ordinary merge queue refreshes and merges the reviewed PR. The review
    and publish stages in the successor lane use the clean checkout at that
-   exact integrated commit. Both run
+   exact integrated commit. Both set `LLV_README_EVIDENCE_DIR` to the preparation
+   lane’s retained `readme` directory and run
    `bun scripts/release-verify.ts --preflight --cut <full-cut-sha> --tag vX.Y.Z --pr <number>`
    with the version from that commit's `package.json`. Preflight verifies the
    merged PR, current `origin/main`, ancestry from the cut and README provenance.

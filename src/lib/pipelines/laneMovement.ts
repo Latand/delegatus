@@ -79,6 +79,15 @@ export function laneMovedSince(pipeline: Pipeline, drawn: number | null | undefi
   return drawn !== undefined && laneMovedAt(pipeline) > (drawn ?? Number.NEGATIVE_INFINITY);
 }
 
+/** A finished head can inherit a dismissal from an earlier decision. The
+ * dismissal only covers the finished work once that round has settled. */
+export function finishedLaneWorkDismissed(pipeline: Pipeline): boolean {
+  if (!pipeline.dismissedAt) return false;
+  const dismissed = Date.parse(pipeline.dismissedAt);
+  const finished = Date.parse(pipeline.closedAt ?? "");
+  return laneMovedAt(pipeline) <= dismissed && (!Number.isFinite(finished) || finished <= dismissed);
+}
+
 /** Whether Hide still covers the decision the lane currently waits on.
  * A later round makes the old dismissal historical. Shared by UI and MCP. */
 export function pipelineHiddenFromBoard(pipeline: Pipeline): boolean {

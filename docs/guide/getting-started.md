@@ -167,7 +167,13 @@ On native Windows it checks `wsl --list --verbose` for a WSL 2 distribution and,
 when there is none, installs one with `wsl --install` from an elevated Windows
 PowerShell (you approve the Windows prompt). It tells you if a reboot is needed,
 continues after it as the regular Linux user, and runs the steps inside WSL 2
-itself once the Linux shell launches. On macOS the Claude desktop app needs the separate Claude Code CLI,
+itself once the Linux shell launches. It checks for `unzip` before installing
+Bun and verifies the CLI versions inside WSL. Sign in to your agent inside WSL.
+Without the Windows keepalive task, WSL shuts down the distribution when its
+last client exits and stops Delegatus. The [Windows setup steps](../../README.md#windows-setup-with-wsl-2)
+include the commands and what to do if interop is unavailable.
+
+On macOS the Claude desktop app needs the separate Claude Code CLI,
 and the Codex app may carry a CLI of its own;
 [docs/macos-newcomer.md](../macos-newcomer.md) explains what the prompt
 checks there.
@@ -346,15 +352,17 @@ orchestrator.
    unfolds the rest: the variants of a role, such as the builder for small
    changes, and the rarely used roles. Nothing is saved until you press
    **Continue**; the table under ⋯ → **Settings** → **Roles and workers** →
-   **Roles: engine and model** then shows what was moved, with **Undo**.
+   **Agent mapping** then shows what was moved, with **Undo**.
 3. **Project** asks for the folder the orchestrator will work on. Pick it from
    **Already on this computer**, which lists the projects Delegatus already
    found here with how many conversations each has, or **Open another
    folder**.
 4. **Telegram (optional)** sends the orchestrator's reports to one Telegram
    chat as well as to its report log. Skip it if you do not use Telegram.
-5. **Orchestrator** shows the draft it will create: the engine, model, effort
-   and account it will run on, each of which you can change. **Read its
+5. **Orchestrator** explains in a short show how the orchestrator works, with
+   a second one, **How Legatus works**, under the Legatus switch. It shows the
+   draft it will create: the engine, model, effort and account it will run on,
+   each of which you can change. **Read its
    instructions first** shows its prewritten standing instructions, which you
    can edit. **Create the orchestrator** starts it.
 
@@ -438,11 +446,13 @@ is saved on an engine that has one. On an install that skipped that step, or
 after an account is signed out, do one of these before the first pipeline:
 
 - connect the other engine in the setup guide's **Accounts** step;
-- open the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Roles: engine and model**
+- open the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Agent mapping**
   and move every role you will use to the engine you have. When roles sit on
   an engine that is not connected, the table says so above its rows and
-  offers a button that moves them to the connected one. A change applies to
-  pipelines created after it;
+  offers a button that moves them to the connected one. While the accounts
+  are still being read, or when the read failed, the table names no engine as
+  not connected and offers no move; a failed read says so with **Try again**.
+  A change applies to pipelines created after it;
 - or ask the orchestrator to set the engine on each stage of that one
   pipeline.
 

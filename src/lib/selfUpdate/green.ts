@@ -1,6 +1,7 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 /* An exact-tree, merged-PR check for unattended checkout updates. */
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { readBranchRequiredChecks, type RequiredCheck } from "@/lib/forge/requiredChecks";
 import { rollupLatestChecksByName } from "@/lib/forge/checkRollup";
 import {
   CANDIDATE_ARTIFACT_WORKFLOW, expectedCandidateArtifactRepository, readCandidateArtifactEvidence,
@@ -30,7 +31,6 @@ const defaultPorts: GreenPorts = {
 };
 const TIMEOUT_MS = 15_000;
 const WAIT_MS = 90 * 60_000;
-type RequiredCheck = { name: string; appId: number | null };
 class GitHubReadError extends Error {
   constructor(message: string, readonly nextAt?: string) { super(message); }
 }
@@ -41,15 +41,15 @@ export class GreenReader {
   private readonly required = new Map<string, { at: number; checks: RequiredCheck[] }>();
   constructor(private readonly ports: GreenPorts = defaultPorts) {}
 
-  async readArtifact(remote: string, target: string, checkout: string): Promise<GreenVerdict> {
+  async readArtifact(remote: string, target: string, checkout: string, options?: { required?: boolean }): Promise<GreenVerdict> {
     if (!/^[a-f0-9]{40}$/.test(target)) return { state: "unknown", detail: "artifact revision is not an exact commit" };
     try {
       const contains = this.ports.containsArtifactWorkflow ?? defaultPorts.containsArtifactWorkflow!;
       const repository = await expectedCandidateArtifactRepository(remote, () => contains(checkout, target));
-      if (!repository) return { state: "green" };
+      if (!repository) return options?.required ? { state: "red", detail: "This revision has no supported artifact workflow" } : { state: "green" };
       const verdict = await readCandidateArtifactEvidence(repository, {
         revision: target, tree: await this.ports.treeOf(checkout, target),
-      }, this.ports.fetch, { pendingLookup: false });
+      }, this.ports.fetch, { pendingLookup: options?.required === true });
       return verdict.state === "pass" ? { state: "green" } : {
         state: verdict.state === "refused" ? "red" : verdict.state === "unavailable" ? "unknown" : "pending",
         detail: verdict.detail, ...(verdict.retryAfter ? { nextAt: verdict.retryAfter } : {}),
@@ -62,9 +62,14 @@ export class GreenReader {
   private async page(url: string): Promise<{ body: unknown; next: string | null }> {
     const response = await this.ports.fetch(url, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!response.ok) {
-      const reset = response.headers.get("x-ratelimit-reset");
-      const nextAt = reset && /^\d+$/.test(reset) ? new Date(Number(reset) * 1000).toISOString() : "";
-      throw new GitHubReadError(`GitHub HTTP ${response.status}${nextAt ? `; retry after ${nextAt}` : ""}`, nextAt || undefined);
+      const reset = Number(response.headers.get("x-ratelimit-reset"));
+      const retryAfter = response.headers.get("retry-after");
+      const rateLimited = response.status === 429 || response.status === 403
+        && (response.headers.get("x-ratelimit-remaining") === "0" || retryAfter !== null);
+      const nextAt = rateLimited && retryAfter && /^\d{1,6}$/.test(retryAfter)
+        ? new Date(this.ports.now() + Number(retryAfter) * 1_000).toISOString()
+        : reset > 0 && reset < 8.64e12 ? new Date(reset * 1_000).toISOString() : undefined;
+      throw new GitHubReadError(`GitHub HTTP ${response.status}${nextAt ? `; retry after ${nextAt}` : ""}`, nextAt);
     }
     const match = /<([^>]+)>;\s*rel="next"/.exec(response.headers.get("link") ?? "");
     return { body: await response.json(), next: match?.[1] ?? null };
@@ -114,113 +119,55 @@ export class GreenReader {
     const key = `${repository}:${branch}`;
     const cached = this.required.get(key);
     if (!fresh && cached && this.ports.now() - cached.at < 30 * 60_000) return cached.checks;
-    // A branch confirms its required checks in two places: classic protection
-    // and the active rules that apply to it (rulesets, including inherited
-    // ones). Both are read and validated before either is believed, so a
-    // branch whose only requirement lives in a ruleset is not mistaken for one
-    // that requires nothing.
-    const api = `https://api.github.com/repos/${repository}`;
-    const [branchPage, rules] = await Promise.all([
-      this.page(`${api}/branches/${encodeURIComponent(branch)}`),
-      this.list(`${api}/rules/branches/${encodeURIComponent(branch)}?per_page=100`),
-    ]);
-    const branchView = branchPage.body as { protected?: unknown; protection?: unknown } | null;
-    if (!branchView || typeof branchView !== "object" || typeof branchView.protected !== "boolean") {
-      throw new Error("GitHub returned an invalid branch protection response");
-    }
-    const protection = branchView.protection;
-    // GitHub omits the member for an unprotected branch; an explicit null is
-    // not a confirmed answer and must not stand in for an empty required set.
-    if (protection === undefined) {
-      if (branchView.protected) throw new Error("GitHub returned an invalid branch protection response");
-    } else if (protection === null || typeof protection !== "object" || Array.isArray(protection)) {
-      throw new Error("GitHub returned an invalid branch protection response");
-    }
-    // An absent object is an empty required set. A present one that is not an
-    // object is unreadable, and its members must never be defaulted past it.
-    // A present object must also state the set itself (contexts or checks);
-    // one that states neither is unreadable, not an empty requirement.
-    const status = (protection as { required_status_checks?: unknown } | undefined | null)?.required_status_checks;
-    if (status !== undefined && (!status || typeof status !== "object" || Array.isArray(status))) {
-      throw new Error("GitHub returned an invalid required status checks response");
-    }
-    const { contexts, checks: configured } = (status ?? {}) as { contexts?: unknown; checks?: unknown };
-    if (status !== undefined && contexts === undefined && configured === undefined) {
-      throw new Error("GitHub returned required status checks without a required set");
-    }
-    if (contexts !== undefined && (!Array.isArray(contexts) || !contexts.every((name) => typeof name === "string"))) {
-      throw new Error("GitHub returned invalid required checks");
-    }
-    if (configured !== undefined && (!Array.isArray(configured) || !configured.every((check) =>
-      check && typeof check === "object" && typeof check.context === "string"
-      && (check.app_id === null || Number.isInteger(check.app_id))))) {
-      throw new Error("GitHub returned invalid required check sources");
-    }
-    const checks = ((configured as { context: string; app_id: number | null }[] | undefined) ?? [])
-      .map(({ context, app_id }) => ({ name: context, appId: app_id === -1 ? null : app_id }));
-    for (const name of (contexts as string[] | undefined) ?? []) {
-      if (!checks.some((check) => check.name === name)) checks.push({ name, appId: null });
-    }
-    // Every rule is read, so a malformed one anywhere refuses the whole read
-    // instead of hiding the requirement it may carry.
-    for (const rule of rules) {
-      if (!rule || typeof rule !== "object" || typeof (rule as { type?: unknown }).type !== "string") {
-        throw new Error("GitHub returned an invalid branch rule");
-      }
-      if ((rule as { type: string }).type !== "required_status_checks") continue;
-      const configuredByRule = (rule as { parameters?: { required_status_checks?: unknown } }).parameters?.required_status_checks;
-      if (!Array.isArray(configuredByRule) || !configuredByRule.every((check) =>
-        check && typeof check === "object" && typeof check.context === "string" && check.context
-        && (check.integration_id === undefined || check.integration_id === null || Number.isInteger(check.integration_id)))) {
-        throw new Error("GitHub returned invalid ruleset required checks");
-      }
-      for (const { context, integration_id } of configuredByRule as { context: string; integration_id?: number | null }[]) {
-        // The rule's integration binds the check to its GitHub App, as classic
-        // protection does; an absent one accepts the check from any source.
-        const appId = integration_id === undefined || integration_id === -1 ? null : integration_id;
-        if (!checks.some((check) => check.name === context && check.appId === appId)) checks.push({ name: context, appId });
-      }
-    }
+    const checks = await readBranchRequiredChecks(repository, branch,
+      async path => (await this.page(`https://api.github.com/${path}`)).body,
+      path => this.list(`https://api.github.com/${path}`));
     this.required.set(key, { at: this.ports.now(), checks });
     return checks;
   }
   async read(remote: string, branch: string, target: string, checkout: string, firstReadAt?: string, fresh = false,
-    policy: "automatic" | "manual-update" | "exact-deploy" = "automatic"): Promise<GreenVerdict> {
+    policy: "automatic" | "manual-update" | "exact-deploy" | "managed-update" = "automatic"): Promise<GreenVerdict> {
     const repository = githubRepositoryOfRemote(remote);
     if (!repository) return { state: "unavailable" };
     const exactDeploy = policy === "exact-deploy";
-    const manualUpdate = policy === "manual-update";
+    const managedUpdate = policy === "managed-update";
+    const manualUpdate = policy === "manual-update" || managedUpdate;
     const requiredPolicy = exactDeploy || manualUpdate;
     const cacheKey = requiredPolicy ? `${target}:${policy}` : target;
     const cached = this.final.get(cacheKey);
     if (cached && !fresh) return cached;
+    if (cached && managedUpdate) this.final.delete(cacheKey);
     const finish = (verdict: GreenVerdict) => {
       // A failed run can be rerun. The next deployment must read its result,
       // including when this fresh failure replaced a previously cached green.
-      if (verdict.state === "red") this.final.delete(cacheKey);
+      if (verdict.state === "red" || (managedUpdate && verdict.state !== "green")) this.final.delete(cacheKey);
       else if (!["pending", "unknown"].includes(verdict.state)) {
         this.final.set(cacheKey, verdict);
-        if (this.final.size > 8) this.final.delete(this.final.keys().next().value!);
+        if (this.final.size > 32) this.final.delete(this.final.keys().next().value!);
       }
       return verdict;
     };
     try {
       const api = `https://api.github.com/repos/${repository}`;
-      const pulls = await this.list(`${api}/commits/${target}/pulls?per_page=100`);
-      const pull = pulls.find((item) => {
-        const value = item as { merged_at?: string | null; merge_commit_sha?: string; base?: { ref?: string } };
-        return value.merged_at && value.merge_commit_sha === target && value.base?.ref === branch;
-      }) as { head?: { sha?: string } } | undefined;
-      const head = pull?.head?.sha;
-      if (!head || !/^[a-f0-9]{40}$/.test(head)) return finish({ state: "no-pull-request" });
-      const commit = (await this.page(`${api}/commits/${head}`)).body as { commit?: { tree?: { sha?: string } } };
-      const headTree = commit?.commit?.tree?.sha;
-      if (!headTree) throw new Error("GitHub returned no head tree");
-      const exactTarget = headTree !== await this.ports.treeOf(checkout, target);
-      // Delegatus runs its runtime gate on main as well as PRs. Only that
-      // app-bound required gate can certify a different, post-merge tree.
-      if (exactTarget && !["latand/delegatus", "latand/live-log-viewer-next"].includes(repository.toLowerCase())) return { state: "untested-tree" };
-      const evidence = exactDeploy || exactTarget ? target : head;
+      let evidence = target;
+      let exactTarget = false;
+      if (!managedUpdate) {
+        const pulls = await this.list(`${api}/commits/${target}/pulls?per_page=100`);
+        const pull = pulls.find((item) => {
+          const value = item as { merged_at?: string | null; merge_commit_sha?: string; base?: { ref?: string } };
+          return value.merged_at && value.merge_commit_sha === target && value.base?.ref === branch;
+        }) as { head?: { sha?: string } } | undefined;
+        const head = pull?.head?.sha;
+        if (!head || !/^[a-f0-9]{40}$/.test(head)) return finish({ state: "no-pull-request" });
+        const commit = (await this.page(`${api}/commits/${head}`)).body as { commit?: { tree?: { sha?: string } } };
+        const headTree = commit?.commit?.tree?.sha;
+        if (!headTree) throw new Error("GitHub returned no head tree");
+        exactTarget = headTree !== await this.ports.treeOf(checkout, target);
+        // Delegatus runs its runtime gate on main as well as PRs. Only that
+        // app-bound required gate can certify a different, post-merge tree.
+        if (exactTarget && !["latand/delegatus", "latand/live-log-viewer-next"].includes(repository.toLowerCase())) return { state: "untested-tree" };
+        evidence = exactDeploy || exactTarget ? target : head;
+      }
       const [runs, statuses, required] = await Promise.all([
         this.checkRuns(`${api}/commits/${evidence}/check-runs?per_page=100`),
         this.list(`${api}/commits/${evidence}/statuses?per_page=100`),
@@ -328,7 +275,8 @@ export class GreenReader {
       if (this.ports.now() - first >= WAIT_MS) return finish({ state: "checks-timeout", detail: missing?.name, checks: notGreen });
       return { state: "pending", done, total, detail: missing?.name, checks: notGreen, firstReadAt: new Date(first).toISOString() };
     } catch (error) {
-      return { state: "unknown", detail: error instanceof Error ? error.message : String(error), ...(error instanceof GitHubReadError && error.nextAt ? { nextAt: error.nextAt } : {}) };
+      return { state: "unknown", detail: error instanceof Error ? error.message : String(error),
+        ...(error instanceof GitHubReadError && error.nextAt ? { nextAt: error.nextAt } : {}) };
     }
   }
 }

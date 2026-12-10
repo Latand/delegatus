@@ -20,6 +20,7 @@ import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnv
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
@@ -1716,6 +1717,8 @@ export async function terminalizeStaleStructuredSpawns(
   const timeoutMs = options.timeoutMs ?? STALE_STRUCTURED_SPAWN_TIMEOUT_MS;
   const actuationCap = options.actuationCap ?? STALE_STRUCTURED_SPAWN_ACTUATION_CAP;
   const reconcile = options.reconcile ?? reconcileStructuredSpawnReplay;
+  const deferred = await registry.reconcileDeferredSetupFailures(actuationCap, assertActive);
+  assertActive();
   if (options.repairFailures !== false) {
     options.assertActive?.();
     await registry.deliveryWrite({ label: "spawn.failure-backfill" }, () => {
@@ -1787,9 +1790,9 @@ export async function terminalizeStaleStructuredSpawns(
   });
   const openReceipts = registry.openSpawnReceipts();
   const snapshot = registry.spawnRecoverySnapshot(openReceipts.map(receipt => receipt.launchId));
-  const terminalized: string[] = [];
+  const terminalized = deferred.terminalized;
   const recovered: string[] = [];
-  let examined = 0;
+  let examined = deferred.examined;
   for (const receipt of openReceipts) {
     options.assertActive?.();
     if (examined >= actuationCap) break;
@@ -2080,7 +2083,7 @@ async function releaseAdoptionClaim(
 }
 
 export interface StructuredSpawnDependencies {
-  startHost?(input: StructuredSpawnInput, capability: string): Promise<SpawnedStructuredHost>;
+  startHost?(input: StructuredSpawnInput, capability: string, mcpInitializeDeadline: number): Promise<SpawnedStructuredHost>;
   bindHost?(
     registry: AgentRegistry,
     key: SessionKey,
@@ -2776,6 +2779,7 @@ export async function defaultStartHost(
     antigravity?: Partial<Pick<AntigravityAcpHostOptions, "spawnProcess">>;
   } = {},
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
+  mcpInitializeDeadline?: number,
 ): Promise<SpawnedStructuredHost> {
   input = admittedStructuredLaunchInput(input);
   const memoryCell = structuredHostCell(input.registry, input.engine, input.receipt.launchId, input.receipt.conversationId, input.receipt);
@@ -2803,6 +2807,7 @@ export async function defaultStartHost(
   }
   const access = await materializeAttemptAccess(input, capability);
   const env = access.env;
+  if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
     const options: CodexAppServerHostOptions = {
@@ -3050,8 +3055,8 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
     captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
 }
 
-/** A refused terminal write leaves the original receipt starting. Replay that
- * exact fenced mutation while its owner still holds the captured cleanup proof. */
+/** Replay the original owner's failure write within the foreground budget.
+ * A later reaper pass can use the same evidence after writer admission returns. */
 export async function settleFreshLaunchFailure(
   registry: AgentRegistry,
   launchId: string,
@@ -3059,6 +3064,7 @@ export async function settleFreshLaunchFailure(
   owner: ProcessIdentity,
   evidence: StructuredSetupCleanupEvidence,
 ): Promise<boolean> {
+  const original = registry.spawnReceipt(launchId);
   const deadline = Date.now() + 30_000;
   let backoff = 100;
   while (Date.now() < deadline) {
@@ -3071,9 +3077,18 @@ export async function settleFreshLaunchFailure(
     if (result.claimed) return true;
     const current = registry.spawnReceipt(launchId);
     if (!current || current.state !== "starting" || !current.admissionOwner
-      || !sameRecordedProcessIdentity(owner, current.admissionOwner)) return false;
+      || !sameRecordedProcessIdentity(owner, current.admissionOwner)) break;
     await new Promise<void>(resolve => setTimeout(resolve, Math.min(backoff, Math.max(1, deadline - Date.now()))));
     backoff = Math.min(500, backoff * 2);
+  }
+  if (original) {
+    try { await registry.retainDeferredSetupFailure(original, owner, reason, evidence); }
+    catch (error) {
+      spawnDiagnosticErrorFor(original.clientAttemptId, "[spawn] deferred setup cleanup evidence could not be saved", {
+        launchId,
+        code: (error as NodeJS.ErrnoException).code ?? "unknown",
+      });
+    }
   }
   return false;
 }
@@ -3887,9 +3902,10 @@ export async function spawnStructuredConversation(
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const mcpInitializeDeadline = Math.min(durableSetupDeadline, admissionDeadline ?? Infinity);
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
-      ? dependencies.startHost(input, capability)
-      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }));
+      ? dependencies.startHost(input, capability, mcpInitializeDeadline)
+      : defaultStartHost(input, capability, {}, receipt => { memoryDelivery = receipt; }, mcpInitializeDeadline));
     void startingHost.then(async (lateHost) => {
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {

@@ -16,7 +16,7 @@ export function releasePreflight(input: ReleasePreflight): string[] {
     || input.remoteTag === "matching" && input.localTag !== "matching") errors.push("release tag conflicts with the reviewed local or remote object");
   if (input.npmVersion && input.remoteTag !== "matching") errors.push("npm version already exists");
   if (!input.clean) errors.push("release head is dirty");
-  if (!input.provenance) errors.push("README provenance does not match");
+  if (!input.provenance) errors.push("README provenance does not match the retained capture record or release files; check LLV_README_EVIDENCE_DIR");
   if (input.files.some(f => !/^(CHANGELOG\.md|package\.json|bun\.lock|README\.md)$/.test(f) && !/^(patches|scripts|docs\/media\/readme)\//.test(f))) errors.push("diff includes product paths");
   return errors;
 }
@@ -48,15 +48,26 @@ export function releaseCutFromTag(content: string): string | null {
   const match = /^Delegatus \d+\.\d+\.\d+\n\nRelease-Cut: ([a-f0-9]{40})$/.exec(message);
   return match?.[1] ?? null;
 }
-export function readmeProvenance(root: string, captureInputs?: { generatorSha256: string; seedSha256: string }): boolean {
+export function readmeProvenance(root: string, captureInputs?: { generatorSha256: string; seedSha256: string },
+  evidenceDir = process.env.LLV_README_EVIDENCE_DIR): boolean {
   try {
     const base = path.join(root, "docs/media/readme");
-    const p = JSON.parse(fs.readFileSync(path.join(base, "provenance.json"), "utf8"));
+    const record = fs.readFileSync(path.join(base, "capture-run.json"));
+    if (!record.equals(fs.readFileSync(path.join(base, "provenance.json")))) return false;
+    const p = JSON.parse(record.toString("utf8"));
     const hash = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-    if (p.schemaVersion !== 1 || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
+    if (p.schemaVersion !== 2 || typeof p.runId !== "string" || !/^llv-readme-[a-zA-Z0-9_-]+$/.test(p.runId)
+      || typeof p.capturedAt !== "string" || new Date(p.capturedAt).toISOString() !== p.capturedAt
+      || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
       || (captureInputs
         ? p.generatorSha256 !== captureInputs.generatorSha256 || p.seedSha256 !== captureInputs.seedSha256
         : hash(path.join(root, p.generator)) !== p.generatorSha256 || hash(path.join(root, p.seed)) !== p.seedSha256)) return false;
+    if (!evidenceDir || !path.isAbsolute(evidenceDir)) return false;
+    const retained = path.join(fs.realpathSync(evidenceDir), `${p.runId}.json`);
+    const checkout = fs.realpathSync(root);
+    const stat = fs.lstatSync(retained);
+    if (retained.startsWith(checkout + path.sep) || !stat.isFile() || stat.nlink !== 1
+      || !record.equals(fs.readFileSync(retained))) return false;
     const files = fs.readdirSync(base).filter(f => f.endsWith(".svg")).sort();
     if (!Array.isArray(p.assets) || files.length !== 8 || p.assets.length !== 8 || new Set(p.assets.map((a: { path: string }) => a.path)).size !== 8) return false;
     return p.assets.every((a: { path: string; sha256: string }) => files.includes(a.path) && hash(path.join(base, a.path)) === a.sha256);

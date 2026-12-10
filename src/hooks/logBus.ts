@@ -25,10 +25,15 @@ export interface LogSubscriber {
   path: string;
   /** Read at send time, so transport changes continue from the live offset. */
   getOffset(): number;
+  getRevision?(): string | undefined;
   onChunk(result: LogBusResult): void;
 }
 
 const subs = new Set<LogSubscriber>();
+
+function logRequest(sub: LogSubscriber, i: number) {
+  return { id: String(i), path: sub.path, offset: sub.getOffset(), revision: sub.getRevision?.() };
+}
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -85,7 +90,7 @@ async function pollTick(): Promise<void> {
     const batch = [...subs];
     for (let base = 0; base < batch.length; base += MAX_REQS) {
       const slice = batch.slice(base, base + MAX_REQS);
-      const reqs = slice.map((sub, i) => ({ id: String(i), path: sub.path, offset: sub.getOffset() }));
+      const reqs = slice.map(logRequest);
       let chunks: Record<string, LogBusResult> = {};
       let transportError = false;
       try {
@@ -174,7 +179,7 @@ function startSse(): void {
   streamStartedAt = Date.now();
   const generation = sseGeneration;
   const active = [...subs];
-  const reqs = active.map((sub, i) => ({ id: String(i), path: sub.path, offset: sub.getOffset() }));
+  const reqs = active.map(logRequest);
   connectedSubs = new Map(reqs.map((req, i) => [req.id, active[i]]));
   const url = `/api/logs/stream?subs=${encodeURIComponent(JSON.stringify(reqs))}`;
   const nextSource = openEventStream(url);

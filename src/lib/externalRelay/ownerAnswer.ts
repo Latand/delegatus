@@ -8,7 +8,7 @@ import { liveOwnerRelayRequest } from "./ownerAuthority";
 import { answerCapabilities, checkedButtons, type AnswerDrop } from "./answerV2";
 import { stageOwnerAttachments, removeStaged, type StagedAttachment } from "./attachments";
 import type { ExternalRelayRequest, RelayUrlButton, RelayMention } from "./protocol";
-import { scrubOwnerOutput } from "./ownerOutput";
+import { OwnerAnswerWithheld, scrubOwnerAnswerText } from "./ownerOutput";
 export type OwnerAnswerParts = { text?:string; format:"plain"|"rich_markdown"; buttons:RelayUrlButton[][]; mentions?:RelayMention[]; attachments:StagedAttachment[] };
 type Entry = {relayId:string;request:ExternalRelayRequest;runDir:string;credentials:readonly string[];authorize:()=>boolean;signal?:AbortSignal;media?:ReturnType<typeof createToolResultMedia>;open:boolean;sequence:number;parts:OwnerAnswerParts;drops:AnswerDrop[]};
 const shared=globalThis as typeof globalThis & {__llvRelayOwnerAnswers?:Map<string,Entry>};
@@ -46,7 +46,15 @@ export async function relayAnswerOp(conversationId:string,args:unknown) {
   if (value.mentions?.length && (!caps.mentions || format !== "rich_markdown")) throw new ExternalRelayError("malformed", 400);
   const sequence=++entry.sequence;
   const drops:AnswerDrop[]=[];
-  const scrub=(text:string)=>scrubOwnerOutput(text,entry.credentials);
+  // Captions and button labels are posted with the answer, so they refuse the
+  // call when a credential value cannot be proven gone.
+  const scrub=(text:string)=>{
+    try { return scrubOwnerAnswerText(text,entry.credentials); }
+    catch(error) { if(error instanceof OwnerAnswerWithheld) throw new ExternalRelayError("answer_withheld"); throw error; }
+  };
+  // The text is checked again with the whole answer; refusing it here lets
+  // the agent replace it during its turn.
+  if(value.text!==undefined) scrub(value.text);
   const buttons=checkedButtons(value.buttons??[],caps,drops);
   if(drops.length) throw new ExternalRelayError("button_invalid");
   for(const row of buttons) for(const button of row) {

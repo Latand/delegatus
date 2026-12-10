@@ -5,7 +5,7 @@ import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "../claudeStrea
 import { FileRuntimeEventStore } from "../eventStore";
 const nativeUuid = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
 
-export async function admissionFixture(directory: string, sessionId: string) {
+export async function admissionFixture(directory: string, sessionId: string, now?: () => number) {
   const ledgerDirectory = path.join(directory, "ledger");
   const store = new FileRuntimeEventStore(path.join(directory, "events"));
   const wire: Array<Record<string, unknown>> = [];
@@ -25,6 +25,8 @@ export async function admissionFixture(directory: string, sessionId: string) {
     change?.(ledger);
     const options: import("../claudeStreamBrokerHost").ClaudeStreamBrokerHostOptions = { cwd: directory, sessionId, nativeQueuedSend: true,
       deliveryLedger: ledger, eventStore: store, readTranscript: () => [],
+      claudeProjectsDir: path.join(directory, "transcripts"),
+      ...(now ? { turnSilence: { now } } : {}),
       env: { ...process.env, NODE_ENV: "test" },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
       spawnProcess: (_command: string, _args: string[], options: import("node:child_process").SpawnOptionsWithoutStdio) => {
