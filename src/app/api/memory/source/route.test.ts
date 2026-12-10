@@ -1,5 +1,5 @@
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +21,7 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-source-route-")); process.env.LLV_STATE_DIR = root;
   registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   setAgentRegistryForTests(registry);
-  schedule = spyOn(importController, "scheduleMemoryImport").mockResolvedValue(undefined);
+  schedule = spyOn(importController, "scheduleProjectMemoryImport").mockResolvedValue(undefined);
 });
 afterEach(() => {
   schedule.mockRestore();
@@ -55,6 +55,7 @@ test("a switch, flip and manual undo affect one project and keep both stores", a
   expect(await response.json()).toMatchObject({ project: "atlas", choice: "engines", orchestrator: true });
   const put = await PUT(request({ project: "atlas", source: "delegatus", phase: "active", roots: { claudeHomes: [root] } }));
   expect(put.status).toBe(200);
+  expect(schedule).toHaveBeenCalledWith("atlas");
   const started = await put.json();
   expect(started).toMatchObject({ project: "atlas", choice: "delegatus", phase: "importing", trial: { previousChoice: "engines" } });
   const id = started.trial.id as string;
@@ -149,6 +150,51 @@ test("the legacy installation reversal restores engines with imported, learned a
   expect(roleMemoryCollection()?.get(`r:${rule.id}`)).toEqual(rule);
   expect(fs.readFileSync(manifest, "utf8")).toBe("fixture manifest");
   expect(fs.readFileSync(native, "utf8")).toBe("fixture native note");
+});
+
+test("the project switch starts its own import and leaves due sync and other trials for the scanner", async () => {
+  const importJob = await import("@/lib/memory/importJob");
+  const { runMemoryImportWork } = await import("@/lib/memory/importWork");
+  const { advanceMemoryImportWork } = await import("@/lib/memory/importLifecycle");
+  const { memorySyncDue } = await import("@/lib/memory/importSync");
+  const { selectMemorySource } = await import("@/lib/memory/source");
+  const at = "2026-10-22T00:00:00.000Z";
+  const roots = { claudeHomes: [], codexHomes: [] };
+  chooseSource("importing");
+  const installationId = readMemorySourceFile()!.importId!;
+  await runMemoryImportWork({ importId: installationId, previous: null, roots, at });
+  expect(await selectMemorySource("engines", at)).toBeNull();
+  const installation = readImportRecord(installationId);
+  expect(memorySyncDue(installation, Date.parse(at))).toBe(true);
+  expect(await selectProjectMemorySource("boreal", null, () => true, at)).toBeNull();
+  const otherSource = readMemorySourceFile("boreal")!;
+  const other = readImportRecord(otherSource.importId!);
+  expect(other?.state).toBe("copying");
+  seedSeat();
+
+  schedule.mockRestore();
+  const kickoff = spyOn(importController, "scheduleProjectMemoryImport");
+  schedule = kickoff;
+  // Keep the worker's input on the fixture stores and its clock fixed.
+  const job = spyOn(importJob, "runMemoryImport").mockImplementation(input => input.advance
+    ? advanceMemoryImportWork({ ...input, roots, at }, { legacy: async () => [] })
+    : runMemoryImportWork({ ...input, roots, at }));
+  setSystemTime(new Date(at));
+  try {
+    const response = await PUT(request({ project: "atlas", source: "delegatus" }));
+    expect(response.status).toBe(200);
+    const { trial } = await response.json();
+    expect(kickoff).toHaveBeenCalledWith("atlas");
+    await kickoff.mock.results[0]?.value;
+    expect(job).toHaveBeenCalledTimes(1);
+    expect(readImportRecord(trial.id)).toMatchObject({ state: "ready", project: "atlas" });
+    expect(readImportRecord(installationId)).toEqual(installation);
+    expect(readImportRecord(otherSource.importId!)).toEqual(other);
+    expect(readMemorySourceFile("boreal")).toEqual(otherSource);
+    await importController.scheduleMemoryImport(() => Date.parse(at));
+    expect(readImportRecord(installationId)?.sync).toMatchObject({ result: "ok", lastAt: at });
+    expect(readImportRecord(otherSource.importId!)).toMatchObject({ state: "ready", project: "boreal" });
+  } finally { setSystemTime(); job.mockRestore(); }
 });
 
 test("an unreadable seat cannot authorize a project import", async () => {

@@ -17,7 +17,7 @@ import { initializeStateCollections, SqliteStateCollection, stateCollectionsInit
 import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
-import { engineMemoryOff } from "./source";
+import { engineMemoryOff, projectMemoryTrialOpen } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passForConversationAuthority, passIsLive, projectOnlyCuration } from "./curation/store";
 import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleScopeRowKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
@@ -490,24 +490,28 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     : roleScope(project, lesson.role ?? input.source.roleId!);
   const curatorCorrection = input.correction && input.source.roleId === "curator";
   const restrictedProject = () => {
-    if (!curatorCorrection) return null;
-    const pass = passForConversationAuthority(input.source.conversationId) ?? { project };
-    return projectOnlyCuration(pass) ? canonicalProject(pass.project) : null;
+    const pass = curatorCorrection ? passForConversationAuthority(input.source.conversationId) : null;
+    if (pass && projectOnlyCuration(pass)) return canonicalProject(pass.project);
+    return projectMemoryTrialOpen(project) ? project : null;
   };
-  const checkLessonScopes = () => {
+  const checkLessonScopes = (rewriteTarget: RoleMemoryRow | null) => {
     const owner = restrictedProject();
-    if (owner && (owner !== project || input.lessons.some(lesson => scopeProject(lessonScope(lesson)) !== owner))) {
-      throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "this curator can write only this project's rules");
+    if (owner && (owner !== project || input.lessons.some(lesson => scopeProject(lessonScope(lesson)) !== owner)
+      || (rewriteTarget?.kind === "rule" && scopeProject(canonicalScope(rewriteTarget.scope)) !== owner))) {
+      throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", curatorCorrection ? "this curator can write only this project's rules" : "this trial allows writes only to this project's rules");
     }
+    return owner;
   };
-  checkLessonScopes();
-  joinMovedScopes(now, curatorCorrection ? () => movedScopeKeysForProject(project) : undefined);
+  const rewriteKey = input.rewrite ? `r:${input.rewrite.id}` : null;
+  const owner = checkLessonScopes(rewriteKey ? roleMemoryCollection()?.get(rewriteKey) ?? null : null);
+  joinMovedScopes(now, owner || curatorCorrection ? () => movedScopeKeysForProject(project) : undefined);
   const rewriteScopes = readableScopes(project, input.source.roleId);
   const legatusScope = crossProjectRoleScope("legatus");
   const policyScopes = input.source.origin === "operator" ? [...rewriteScopes, legatusScope] : rewriteScopes;
-  const basePolicy = retentionPolicy(project, input.rewrite ? policyScopes : input.lessons.map(lessonScope));
+  const basePolicy = retentionPolicy(project, input.rewrite
+    ? policyScopes.filter(scope => !owner || scopeProject(scope) === owner) : input.lessons.map(lessonScope));
   const result = roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
-    checkLessonScopes();
+    checkLessonScopes(rewriteKey ? tx.get(rewriteKey) : null);
     const requested = input.request ? tx.get(requestKey(input.request.pipelineId, input.request.stageId, input.request.attempt)) : null;
     const request = requested?.kind === "request" ? requested : null;
     if (input.request && !request) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "this stage attempt was not asked for a lesson");
@@ -533,8 +537,6 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     if (input.rewrite) {
       const target = readRuleForWrite(tx, input.rewrite.id);
       const scope = target?.kind === "rule" ? canonicalScope(target.scope) : "";
-      const owner = restrictedProject();
-      if (owner && scopeProject(scope) !== owner) throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "this curator can write only this project's rules");
       const held = tx.get(`s:${scope}`);
       const operatorForm = input.source.origin === "operator" && scope === legatusScope
         && target?.state === "active" && (formFromProject(target, project) || holdsMergedProjectForm(target, projectAliasKeys(project)));

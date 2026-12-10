@@ -1732,13 +1732,17 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         : null;
       const seatProject = seatMembership?.containerId ?? null;
       const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? input.launchProfile.project;
-      const profile = roleMemoryProfileForIdentity(
+      const identityProfile = roleMemoryProfileForIdentity(
         input.launchProfile,
         memoryRole,
         memoryProject,
         Boolean(seatMembership && seatMembership.containerId === memoryProject),
         storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
       ) ?? input.launchProfile;
+      const marker = identityProfile.learnedRules;
+      const profile = marker && memoryProject && marker.project !== memoryProject
+        ? { ...identityProfile, learnedRules: { ...marker, project: memoryProject } }
+        : identityProfile;
       const publicationInput = {
         receipt,
         target,

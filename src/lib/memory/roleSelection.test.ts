@@ -56,6 +56,16 @@ test.each(["curator move", "budget archive", "curator merge"])("a %s leaves the 
   expect(memoryDeliveries()[1].delivery.reason).toBe("frozen");
 });
 
+test("replaying a frozen selection under a different owner omits the former project's scopes and text", async () => {
+  expect(await learnedRulesForLaunchProfile(profile, input())).toContain(firstText);
+  const project = "different-owner";
+  const resumed = await learnedRulesForLaunchProfile({ learnedRules: { project, roleId: "builder" } }, { ...input(), project });
+  expect(resumed ?? "").not.toContain(firstText);
+  const delivery = memoryDeliveries()[1].delivery;
+  expect(delivery).toMatchObject({ project, reason: "frozen", rules: [] });
+  expect(delivery.scopes.map(scope => scope.scope)).not.toContain(scope);
+});
+
 test("an operator deletion removes its line and records the withdrawal once", async () => {
   const first = await learnedRulesForLaunchProfile(profile, input());
   deleteRule(id, NOW);

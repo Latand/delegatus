@@ -23,6 +23,11 @@ export interface MetricsAttempt {
   completedAt?: string | null;
   sessionId?: string | null;
   conversationId?: string | null;
+  launchId?: string | null;
+  agentPath?: string | null;
+  paneId?: string | null;
+  retiredLaunches?: readonly unknown[];
+  preLaunchAdmissionRefused?: true;
   effectiveRole?: { roleId?: string | null; engine?: string | null; model?: string | null; effort?: string | null; promptScaffold?: string | null } | null;
   activatedBy?: { edge?: string } | null;
   verdict?: Verdict;
@@ -231,12 +236,18 @@ function observedReview(stage: MetricsPipeline["stages"][number] | undefined, at
   return verdict?.at && ms(verdict.at) <= cutoff ? verdict : null;
 }
 
+function refusedBeforeLaunch(attempt: MetricsAttempt): boolean {
+  return attempt.preLaunchAdmissionRefused === true && !attempt.launchId && !attempt.conversationId
+    && !attempt.sessionId && !attempt.agentPath && !attempt.paneId && !attempt.retiredLaunches?.length;
+}
+
 /** A lane is a pipeline whose first builder attempt that no fail edge activated started in the window.
     Every observation of it (review rounds, their findings, fix rounds) ends at the grace cutoff, so a
     closed window's numbers never change with later work. */
-export function laneMetrics(pipeline: MetricsPipeline, window: MetricsWindow): LaneMetrics | null {
+export function laneMetrics(pipeline: MetricsPipeline, window: MetricsWindow, projectScoped = false): LaneMetrics | null {
   const stages = new Map(pipeline.stages.map(stage => [stage.id, stage]));
-  const attempts = pipeline.runs.flatMap(run => run.attempts.filter(attempt => !attempt.historical).map(attempt => ({ stage: stages.get(run.stageId), attempt })));
+  const attempts = pipeline.runs.flatMap(run => run.attempts.filter(attempt => !attempt.historical && !(projectScoped && refusedBeforeLaunch(attempt)))
+    .map(attempt => ({ stage: stages.get(run.stageId), attempt })));
   const start = attempts.filter(({ stage, attempt }) => attempt.effectiveRole?.roleId === "builder" && !reviewGate(stage, attempt)
     && attempt.activatedBy?.edge !== "fail" && attempt.startedAt).map(({ attempt }) => attempt.startedAt!).sort()[0];
   if (!start || !inside(start, window)) return null;
@@ -422,7 +433,7 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   const lanes: LaneMetrics[] = [];
   let excludedLegacy = 0;
   for (const pipeline of input.pipelines) {
-    const lane = laneMetrics(pipeline, window);
+    const lane = laneMetrics(pipeline, window, Boolean(project));
     if (!lane) continue;
     if (pipeline.runs.some(run => run.attempts.some(attempt => attempt.sessionId && legacy.has(attempt.sessionId)))) { excludedLegacy += 1; continue; }
     lanes.push(lane);
@@ -509,6 +520,7 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   const presets = { builder: new Map<string, Set<string>>(), reviewer: new Map<string, Set<string>>() };
   let incompleteConditions = false;
   const sample = [...new Set([...started, ...graceStarts, ...countedReviews])];
+  const launchSample: MetricsLaunch[] = [];
   for (const launch of sample) {
     const { pipeline, stage, attempt } = launch;
     const role = attempt.effectiveRole;
@@ -519,6 +531,10 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
       count(load.byModel, role?.model ?? "unknown");
       count(load.byProject, pipeline.project);
       if (role?.roleId === "builder" || role?.roleId === "reviewer") count(load.presets[role.roleId], `${role.engine ?? "unknown"}/${role.model ?? "unknown"}`);
+    }
+    if (project) {
+      if (refusedBeforeLaunch(attempt)) continue;
+      launchSample.push(launch);
     }
     // The scoped comparison covers the review gates whose verdicts entered
     // the sample, including verifiers, and retains their actual role variant.
@@ -542,7 +558,7 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   let engineMemoryStarts: number | null = null;
   if (!ledger) unverified.push(`delivery-ledger-${(input.deliveries as { unavailable: string }).unavailable}`);
   else if (project) {
-    const evidence = projectDeliveryCoverage(ledger, sample, window);
+    const evidence = projectDeliveryCoverage(ledger, launchSample, window);
     if (!evidence.complete) unverified.push("delivery-ledger-incomplete");
     if (evidence.complete || evidence.exposed) engineMemoryStarts = evidence.exposed;
   } else {

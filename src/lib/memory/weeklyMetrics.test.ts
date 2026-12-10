@@ -92,6 +92,28 @@ test("foreign receipts and prepared starts cannot fill gaps in the selected proj
   expect(weeklyReport({ ...data, deliveries: [...receipts([foreign]), ...ownTrial] }, BASE, [TRIAL], LATE, scope).decision.reason).toContain("project baseline is unverified");
 });
 
+test("a proved pre-launch refusal counts toward project load without owing a delivery receipt", () => {
+  const base = lane("base-covered", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3), { verdict: { status: "pass" } })]);
+  const trial = lane("trial-covered", [builder(1, at(TRIAL, 1))], [reviewer(1, at(TRIAL, 3), { verdict: { status: "pass" } })]);
+  const refused = builder(1, at(TRIAL, 5), { sessionId: null, verdict: null, state: "needs_decision",
+    effectiveRole: { roleId: "builder", engine: "codex", model: "refused-model", promptScaffold: "refused scaffold" },
+    preLaunchAdmissionRefused: true });
+  const refusedLane = lane("refused-before-reservation", [refused], []);
+  const data = input([base, trial, refusedLane], { deliveries: receipts([base, trial]) });
+  const report = () => weeklyReport(data, BASE, [TRIAL], LATE, { key: "A" });
+  expect(report().windows[0]).toMatchObject({ valid: true, lanes: { counted: 1 }, guards: { engineMemoryStarts: 0 },
+    load: { attemptsStarted: 3, byModel: { "refused-model": 1 } }, unverified: [] });
+  expect(report().decision.outcome).toBe("delegatus");
+
+  // An old attempt lacking positive refusal proof still owes coverage.
+  delete refused.preLaunchAdmissionRefused;
+  expect(report().decision).toMatchObject({ outcome: "pending", heldWindows: [{ index: 0, because: ["delivery-ledger-incomplete"] }] });
+  // A later native launch supersedes a stale refusal marker.
+  refused.preLaunchAdmissionRefused = true;
+  refused.launchId = "fixture-reserved-launch";
+  expect(report().decision).toMatchObject({ outcome: "pending", heldWindows: [{ index: 0, because: ["delivery-ledger-incomplete"] }] });
+});
+
 test("the project week holds the same scaffold and preset across the comparison", () => {
   const baseline = lane("base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3))]);
   const attempt = builder(1, at(TRIAL, 1), { effectiveRole: { roleId: "builder", engine: "codex", model: "m3", promptScaffold: "changed scaffold" } });

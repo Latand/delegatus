@@ -960,6 +960,8 @@ test.each([true, false])("Claude migration uses the durable memory project with 
   const { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } = await import("@/lib/memory/source");
   const { applyClaudeSpawnPolicy } = await import("@/lib/agent/spawnPolicy");
   const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
+  const { keepRuleForOperator, leaveLessons, recordLessonRequest } = await import("@/lib/memory/roleStore");
+  const { scopeProject } = await import("@/lib/memory/roleScopes");
   const startedAt = "2026-10-07T09:00:00.000Z";
   const cwd = path.join(base, "working-tree");
   const ownerDir = path.join(base, "owned-tree");
@@ -998,6 +1000,8 @@ test.each([true, false])("Claude migration uses the durable memory project with 
   }).__llvStructuredDeliveryController!;
   const originalRegister = controller.registerActiveHost;
   controller.registerActiveHost = async () => async () => {};
+  const ownerRule = "Verify the recorded owner before delivering the resumed conversation's context.";
+  const staleRule = "Resolve worktree paths before comparing the imported document inventory.";
   const settingsWritten: { autoMemoryEnabled?: boolean; env?: { CLAUDE_CODE_DISABLE_AUTO_MEMORY?: string } }[] = [];
   const adopt = spyOn(ClaudeStreamBrokerHost, "adopt").mockImplementation(async (sessionId, options) => {
     const settings = applyClaudeSpawnPolicy(options.claudeConfigDir!, {
@@ -1006,6 +1010,9 @@ test.each([true, false])("Claude migration uses the durable memory project with 
     });
     settingsWritten.push(JSON.parse(fs.readFileSync(settings.settingsPath, "utf8")));
     expect(options.project).toBe(ownerProject);
+    expect(options.appendSystemPrompt ?? "").not.toContain(staleRule);
+    if (trialOwnsConversation) expect(options.appendSystemPrompt).toContain(ownerRule);
+    else expect(options.appendSystemPrompt).toBeUndefined();
     // The test double handles publication after the real settings writer has run.
     return {
       identity: { sessionId }, setWriterFence() {}, onStateChange: () => () => {}, release: async () => {},
@@ -1014,13 +1021,24 @@ test.each([true, false])("Claude migration uses the durable memory project with 
     } as unknown as ClaudeStreamBrokerHost;
   });
   try {
+    const seedRule = (project: string, pipelineId: string, rule: string) => {
+      const writer = { project, pipelineId, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: `conversation_${pipelineId}` };
+      recordLessonRequest({ ...writer, at: startedAt });
+      const { id } = leaveLessons({ request: writer, source: writer, none: null, now: startedAt,
+        lessons: [{ scope: "project", rule, why: "The earlier launch used a stale project selector." }] }).left[0]!;
+      expect(keepRuleForOperator(id, startedAt)?.id).toBe(id);
+      return id;
+    };
+    const own = seedRule(ownerProject, "owner-rules", ownerRule);
+    seedRule(cwdProject, "stale-rules", staleRule);
     chooseSource("engines");
     const trial = trialOwnsConversation ? ownerProject : cwdProject;
     expect(await selectProjectMemorySource(trial, null, () => true, startedAt)).toBeNull();
     const importId = readMemorySourceFile(trial)!.importId!;
     expect(await advanceMemorySource(importId, "draining", "2026-10-07T09:01:00.000Z", undefined, trial)).toBe(true);
     expect(await advanceMemorySource(importId, "active", "2026-10-07T09:02:00.000Z", undefined, trial)).toBe(true);
-    const profile = emptyLaunchProfile({ cwd, project: cwdProject, title: "Migrate a project conversation" });
+    const profile = emptyLaunchProfile({ cwd, project: cwdProject, title: "Migrate a project conversation",
+      learnedRules: { project: cwdProject, roleId: "builder" } });
     const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd, explicitProject: ownerProject, launchProfile: profile, role: "builder" });
     if (begun.kind !== "created") throw Error("conversation reservation failed");
     const sourceId = ["53535353", "5353", "4353", "8353", "535353535353"].join("-");
@@ -1038,6 +1056,8 @@ test.each([true, false])("Claude migration uses the durable memory project with 
     expect(delivery).toMatchObject({ project: ownerProject, engine: "claude", confirmed: true, engineMemory: trialOwnsConversation ? [] : [
       { kind: "claude-index", hash: crypto.createHash("sha256").update(nativeMemory).digest("hex") },
     ] });
+    expect([...new Set(delivery?.scopes.flatMap(({ scope }) => scopeProject(scope) ?? []) ?? [])]).toEqual(trialOwnsConversation ? [ownerProject] : []);
+    expect(delivery?.rules.map(rule => rule.id)).toEqual(trialOwnsConversation ? [own] : []);
   } finally {
     try { await provider.cleanup(receipt); }
     finally {

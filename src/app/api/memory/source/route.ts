@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
-import { scheduleMemoryImport } from "@/lib/memory/importController";
+import { scheduleProjectMemoryImport } from "@/lib/memory/importController";
 import { memorySource, projectMemoryTrial, selectMemorySource, selectProjectMemorySource, validMemoryProject } from "@/lib/memory/source";
 import { memoryImportFailure, memoryImportStatus, memorySyncState } from "@/lib/memory/importStatus";
 import { memoryImportAdmissionHold, memoryImportUndo } from "@/lib/memory/importState";
@@ -75,7 +75,7 @@ export async function PUT(request: NextRequest) {
     if (!validMemoryProject(project)) return Response.json({}, { status: 400 });
     const key = canonicalProject(project);
     const error = await selectProjectMemorySource(key, revert ? undo : null, () => hasSeat(key));
-    if (!error && start) void scheduleMemoryImport();
+    if (!error && start) void scheduleProjectMemoryImport(key);
     return error ? Response.json({ error }, { status: 409 }) : sourceView(key);
   } catch { return Response.json({ error: "write_failed" }, { status: 500 }); }
 }

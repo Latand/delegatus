@@ -15,12 +15,14 @@ Projects inheriting engine memory can read the installation's periodic sync
 schedule, off state and latest failure in Settings.
 
 The import offers the project's Claude notes and project-attributed entries
-from the shared Codex summary to that project's curator. It writes imported
-rules to project and project-role scopes. Later curator passes during the
-trial keep the same scope boundary, including operator correction lessons,
-and leave the installation decision cursor in place. The Codex store's original
-bytes stay in the private backup and history stays searchable. The drain follows
-only earlier Claude generations of the pilot project.
+from the shared Codex summary to that project's curator. Settings starts
+the chosen project's import. The scanner still advances the other trials and
+the installation's periodic sync on its normal cadence. Imports, curator
+passes and lessons written during the trial use project and project-role
+scopes. Curator passes leave the installation decision cursor in place. The
+Codex store's original bytes stay in the private backup and history stays
+searchable. The drain follows only earlier Claude generations of the pilot
+project.
 
 Run `bun scripts/memory-weekly-metrics.ts --state-dir <state-directory> --project <project-key>`
 after the review grace. The report uses the seven days before the switch press
@@ -29,7 +31,9 @@ project's workload and launch conditions beside the installation deploy and
 worker-limit context. Supply `--held-change` for changes to the lesson request,
 curator brief or budgets. A recommendation requires delivery receipts for
 the project's sampled starts in both windows and comparable recorded launch
-conditions for builders and the gates whose review verdicts count. An early
+conditions for builders and the gates whose review verdicts count. Account
+refusals with durable proof that no launch was reserved count toward attempt
+load. Receipt coverage and launch conditions use the actual starts. An early
 undo also withholds the recommendation. The report
 reuses the decision rule in §6.6 as advice for the operator. A change to the
 installation default requires the operator's decision after reading the

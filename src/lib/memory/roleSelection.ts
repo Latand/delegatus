@@ -7,7 +7,8 @@ import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
 import metadata from "../../../package.json";
 import { frozenSwarmRule } from "./swarmPack";
-import { scopeKind } from "./roleScopes";
+import { scopeKind, scopeProject } from "./roleScopes";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { swarmRulesEnabled } from "./settings";
 import { engineMemoryOff } from "./source";
 import { isSelectionEvidence, type SelectionEvidence } from "./roleSelectionProvider";
@@ -132,7 +133,12 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
     if (!existing || row !== existing) tx.put(row);
     // Consent also applies to resumed attempts. Retain the first durable
     // selection; the ledger records only the scopes delivered this time.
-    const visible = scopes.filter(scope => scopeKind(scope.scope) !== "swarm" || swarmRulesEnabled(project));
+    const owner = project ? canonicalProject(project) : null;
+    const visible = scopes.filter(({ scope }) => {
+      const scopeOwner = scopeProject(scope);
+      if (owner && scopeOwner && canonicalProject(scopeOwner) !== owner) return false;
+      return scopeKind(scope) !== "swarm" || swarmRulesEnabled(project);
+    });
     const entries: RoleMemorySelection["entries"] = row.entries.flatMap(([index, id, digest]) => {
       const next = visible.indexOf(scopes[index]);
       return next < 0 ? [] : [[next, id, digest] as [number, string, string]];
