@@ -19,11 +19,18 @@ function attemptScratch(pipelineId: string, launchId: string): ScratchOwner | nu
   if (!sqlite || !fs.existsSync(filename)) return null;
   const db = new sqlite.Database(filename, { readonly: true });
   try {
+    db.exec("PRAGMA busy_timeout=0");
     const roots = db.query<ScratchOwner, [string, string]>(`SELECT directory, identity FROM roots
       WHERE launchId=? AND pipelineId=?`).all(launchId, pipelineId)
       .filter(root => /^llv-(?:read-only-stage|stage)-(?!config-)/.test(path.basename(root.directory)));
     return roots.length === 1 ? roots[0]! : null;
   } finally { db.close(); }
+}
+
+function recorderRoot(owner: ScratchOwner): string | null {
+  if (fs.lstatSync(owner.directory).isSymbolicLink()) return null;
+  const scratch = fs.realpathSync(owner.directory);
+  return physical(scratch) === owner.identity ? path.join(scratch, "tmp") : null;
 }
 
 export type StageCheckOutcome = "resumed" | "reported" | "parked" | "interrupted" | "superseded";
@@ -43,6 +50,8 @@ export type StageCheckWait = {
     exit: string;
     exitIdentity: string | null;
     turnAt: number;
+    promptBoundary?: number;
+    externalPromptAt?: number;
     requestedAt: string;
     refusals: number;
     nextAt: string;
@@ -82,7 +91,8 @@ function observeRun(root: string, runId: string): StageCheckRun {
 export function readStageCheckRun(pipelineId: string, launchId: string, runId: string): StageCheckRun | null {
   try {
     const owner = attemptScratch(pipelineId, launchId);
-    return owner && physical(owner.directory) === owner.identity ? observeRun(path.join(owner.directory, "tmp"), runId) : null;
+    const root = owner && recorderRoot(owner);
+    return root ? observeRun(root, runId) : null;
   } catch { return null; }
 }
 
@@ -97,7 +107,14 @@ export function closeStageCheckRows(attempt: PipelineStageAttempt, now: string, 
     row.settledAt = now;
     row.outcome = outcome;
   }
-  if (attempt.backgroundWait?.tasks.some(task => task.kind === "recorded")) delete attempt.backgroundWait;
+  clearRecordedBackgroundWait(attempt);
+}
+
+export function clearRecordedBackgroundWait(attempt: PipelineStageAttempt): void {
+  const wait = attempt.backgroundWait;
+  if (!wait?.tasks.some(task => task.kind === "recorded")) return;
+  if (wait.harnessWait) attempt.backgroundWait = wait.harnessWait;
+  else delete attempt.backgroundWait;
 }
 
 /** Observe the newest records and retain visibility of already-held records
@@ -106,24 +123,30 @@ export async function readStageCheckRuns(pipelineId: string, attempt: PipelineSt
   if (!attempt.launchId) return [];
   try {
     const owner = attemptScratch(pipelineId, attempt.launchId);
-    if (!owner || physical(owner.directory) !== owner.identity) return [];
-    const root = path.join(owner.directory, "tmp");
+    const root = owner && recorderRoot(owner);
+    if (!root || !owner) return [];
     const index = path.join(root, ".gate-runs");
     physical(index);
     const files: { id: string; modified: number }[] = [];
+    const newestFirst = (a: typeof files[number], b: typeof files[number]) => b.modified - a.modified || a.id.localeCompare(b.id);
     const directory = await fs.promises.opendir(index);
     for await (const entry of directory) {
       if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
       const stat = await fs.promises.lstat(path.join(index, entry.name)).catch(() => null);
-      if (stat?.isFile()) files.push({ id: entry.name.slice(0, -5), modified: stat.mtimeMs });
+      if (!stat?.isFile()) continue;
+      const file = { id: entry.name.slice(0, -5), modified: stat.mtimeMs };
+      const last = files[MAX_DISCOVERED_RUNS - 1];
+      if (last && newestFirst(file, last) >= 0) continue;
+      files.push(file);
+      files.sort(newestFirst);
+      if (files.length > MAX_DISCOVERED_RUNS) files.pop();
     }
-    files.sort((a, b) => b.modified - a.modified || a.id.localeCompare(b.id));
     const ids = new Set(openStageCheckRows(attempt).map(row => row.runId));
     for (const file of files) {
       if (ids.size >= MAX_DISCOVERED_RUNS) break;
       ids.add(file.id);
     }
-    if (physical(owner.directory) !== owner.identity) return [];
+    if (recorderRoot(owner) !== root) return [];
     const runs: StageCheckRun[] = [];
     for (const runId of ids) {
       try { runs.push(observeRun(root, runId)); }
@@ -141,11 +164,13 @@ export function openNewStageCheckRows(attempt: PipelineStageAttempt, runs: Stage
   }
 }
 
-export function recordedBackgroundWait(rows: StageCheckWait[]): BackgroundWait | undefined {
+export function recordedBackgroundWait(rows: StageCheckWait[], previous?: BackgroundWait): BackgroundWait | undefined {
   if (!rows.length) return undefined;
   const openedAt = rows.reduce((first, row) => row.openedAt < first ? row.openedAt : first, rows[0]!.openedAt);
   const until = rows.reduce((first, row) => row.until < first ? row.until : first, rows[0]!.until);
-  return { openedAt, since: openedAt, silentSince: null, until, tasks: rows.map(row => ({ id: row.runId, kind: "recorded" })) };
+  const harnessWait = previous?.tasks.some(task => task.kind === "recorded") ? previous.harnessWait : previous;
+  return { openedAt, since: openedAt, silentSince: null, until, tasks: rows.map(row => ({ id: row.runId, kind: "recorded" })),
+    ...(harnessWait ? { harnessWait } : {}) };
 }
 
 export function recordedCheckState(run: StageCheckRun | undefined): string {

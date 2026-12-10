@@ -303,6 +303,8 @@ export type BackgroundWait = {
   until: string;
   silentSince: number | null;
   tasks: Array<{ id: string; kind: RunningBackgroundTask["kind"] | "recorded" }>;
+  /** A harness wait already open when a recorded check took precedence. */
+  harnessWait?: BackgroundWait;
 };
 
 /**

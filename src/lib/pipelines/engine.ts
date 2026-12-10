@@ -3,7 +3,7 @@ import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type Brie
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
-import { closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRun, readStageCheckRuns,
+import { clearRecordedBackgroundWait, closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRun, readStageCheckRuns,
   recordedBackgroundWait, recordedCheckState, type StageCheckDeliveryAttempt, type StageCheckRun, type StageCheckWait } from "./stageRecordedChecks";
 import { logTail } from "@/lib/runtime/gateWait";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -8340,6 +8340,7 @@ async function continueRestoredClaudeStage(
   const conversationId = attempt.conversationId;
   const transcriptPath = attempt.agentPath;
   const controlGeneration = pipeline.controlGeneration;
+  const runtimeFence = stageCompletionRuntimeFence(attempt);
   const liveOwner = () => {
     const live = findPipelineRecord(pipeline.id);
     const owner = live && currentAttempt(live, stage.id);
@@ -8349,7 +8350,8 @@ async function continueRestoredClaudeStage(
       && !attempt.report && !attempt.verdict
       && live?.state === "running" && !live.closedAt && !live.hiddenAt && live.controlGeneration === controlGeneration
       && live.cursor?.stageId === stage.id && owner?.n === attempt.n && owner.state === "running"
-      && owner.conversationId === conversationId && owner.agentPath === transcriptPath && !owner.report && !owner.verdict;
+      && owner.conversationId === conversationId && owner.agentPath === transcriptPath && !owner.report && !owner.verdict
+      && (!waitUntil || stageCompletionRuntimeFence(owner) === runtimeFence);
     return matches ? owner : null;
   };
   const read = () => ports.durableTurnEvidence("claude", transcriptPath, undefined, attempt.startedAt, undefined, 0);
@@ -8814,6 +8816,7 @@ async function deliverStageCheck(
   const delivery = row.delivery ??= {
     key: `stage-check-${pipeline.id}-${stage.id}-${attempt.n}-${row.runId}`,
     exit, exitIdentity, text: stageCheckMessage(run, exit, row.restartAt), turnAt: stageCheckTurnAt(durable),
+    promptBoundary: durable?.promptCount, externalPromptAt: durable?.newestExternalPromptAt ?? undefined,
     requestedAt: now, refusals: 0, nextAt: now,
   };
   const current = () => {
@@ -8861,8 +8864,8 @@ async function deliverStageCheck(
       || ports.conversationDeliveryOutstanding?.(conversationId)
       || !row.restartAt && harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()))
       || latest.hasUndatedExternalPrompt || stageCheckTurnAt(latest) > delivery.turnAt
-      || (latest.lastExternalPromptIndex ?? -1) >= (durable?.promptCount ?? Infinity)
-      || (latest.newestExternalPromptAt ?? 0) > (durable?.newestExternalPromptAt ?? 0)
+      || (latest.lastExternalPromptIndex ?? -1) >= (delivery.promptBoundary ?? Infinity)
+      || (latest.newestExternalPromptAt ?? 0) > (delivery.externalPromptAt ?? 0)
       || latest.snapshot && stageTurnEvidenceCurrent(latest) !== true) return false;
     const observed = readStageCheckRun(pipeline.id, launchId, row.runId);
     return observed?.identity === row.identity && stageCheckExit(observed) === delivery.exit
@@ -8873,7 +8876,13 @@ async function deliverStageCheck(
   let uncertain = false;
   // Avoid reserving a delivery while the transcript or runtime still owns
   // the turn. The same check is run again by the delivery port at actuation.
-  if (!await continuationAllowed().catch(() => false)) return;
+  if (!await continuationAllowed().catch(() => false)) {
+    if (current() && !delivery.attempts?.length) {
+      delete row.delivery;
+      await persist();
+    }
+    return;
+  }
   const sent = stageDeliveryAttempt(ports);
   delivery.attempts = [...(delivery.attempts ?? []), sent].slice(-512);
   await persist();
@@ -8924,7 +8933,8 @@ async function holdForRecordedChecks(
     const resumed = attempt.stageCheckWaits?.filter(row => row.delivery?.awaitingTurn) ?? [];
     const unanswered = resumed.find(row => stageCheckTurnAt(durable) <= row.delivery!.turnAt);
     if (!attempt.report && unanswered) {
-      if (unixMs(now) >= unixMs(unanswered.until)) {
+      const acceptedAt = unixMs(unanswered.delivery!.acceptedAt!);
+      if (unixMs(now) >= Math.max(unixMs(unanswered.until), acceptedAt + STAGE_CHECK_DELIVERY_WAIT_MS)) {
         closeStageCheckRows(attempt, now, "parked");
         await park(pipeline, `recorded check ${unanswered.runId} continuation was accepted; no subsequent stage turn was observed before the bound`, attempt);
         await persist();
@@ -8933,7 +8943,7 @@ async function holdForRecordedChecks(
     }
     for (const row of resumed) delete row.delivery!.awaitingTurn;
     if (previous?.tasks.some(task => task.kind === "recorded")) {
-      delete attempt.backgroundWait;
+      clearRecordedBackgroundWait(attempt);
       if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
       await persist();
     } else if (resumed.length) await persist();
@@ -8944,7 +8954,7 @@ async function holdForRecordedChecks(
   for (const row of open) {
     const restartAt = cutAt ?? (row.bootId !== bootId ? new Date(ports.restartRecoveryBootStartedAt?.()
       ?? PIPELINE_RECOVERY_BOOT_STARTED_AT).toISOString() : undefined);
-    if (restartAt && row.restartAt !== restartAt && !row.delivery) {
+    if (restartAt && row.restartAt !== restartAt) {
       row.restartAt = restartAt;
       restarted = true;
     }
@@ -8959,7 +8969,7 @@ async function holdForRecordedChecks(
       return true;
     }
   }
-  const wait = recordedBackgroundWait(open)!;
+  const wait = recordedBackgroundWait(open, previous)!;
   const first = wait.tasks[0]!;
   const detail = `waiting: recorded check ${first.id} ${recordedCheckState(byId.get(first.id))}; parks at ${wait.until}`;
   attempt.backgroundWait = wait;
@@ -8975,15 +8985,16 @@ async function holdForRecordedChecks(
     const harnessReportedDuringWait = attempt.effectiveRole.engine === "claude"
       && (durable?.backgroundReportedAt ?? 0) >= unixMs(row.openedAt)
       && (!row.restartAt || (durable?.lastAgentOutputAt ?? 0) > unixMs(row.restartAt));
-    if (attempt.report || harnessReportedDuringWait || !row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))) {
+    if (attempt.report || harnessReportedDuringWait) {
       row.settledAt = now;
       row.outcome = run.kind === "interrupted" ? "interrupted" : attempt.report ? "reported" : "resumed";
       await persist();
       // The next pass either sees the harness turn or keeps the other rows held.
       if (!attempt.report || openStageCheckRows(attempt).length) return true;
-      delete attempt.backgroundWait;
+      clearRecordedBackgroundWait(attempt);
       return false;
     }
+    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))) continue;
     if (stageCheckTurnReady(durable, row)) await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
     break;
   }
@@ -20282,6 +20293,7 @@ async function applyPipelinePatch(
           ...(inPlace ? { inPlace: true as const, cut: req.applyNowCut ?? "boundary" } : {}),
           ...(typeof req.turbo === "string" && req.turbo ? { turbo: req.turbo.slice(0, 80) } : {}),
           from: { ...(nativeGeneration ?? currentRuntimeSeat(live)), conversationId: live.conversationId, launchId: live.launchId, sessionId: nativeGeneration?.sessionId ?? live.sessionId, agentPath: nativeGeneration?.agentPath ?? live.agentPath }, to };
+        if (!runtimeSwitch.inPlace) closeStageCheckRows(live, runtimeSwitch.requestedAt, "superseded");
         live.runtimeSwitches = [...(live.runtimeSwitches ?? []).slice(-7), runtimeSwitch];
       }
       // All target validation and switch replay/conflict checks precede the
