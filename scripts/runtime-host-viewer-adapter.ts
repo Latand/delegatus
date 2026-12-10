@@ -2310,7 +2310,7 @@ async function main(): Promise<unknown> {
     const verifyRollback = async (assertBoundary: () => void) => {
       reportAdapterPhase(action, "verifying the rollback Viewer release");
       const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
-      const evidence = await verifyViewer(previous, previous.endpoint, undefined, undefined,
+      const evidence = await verifyViewer(previous, previous.endpoint, previous.endpoint, undefined,
         Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertBoundary);
       assertBoundary();
       if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");

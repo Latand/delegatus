@@ -3413,6 +3413,7 @@ exec '${process.execPath}' '${adapter}' "$1"
 /* Rollback readiness against a previous release that is restarting. */
 async function rollbackAgainst(options: {
   healthyAfterRounds: number;
+  releaseReady?: boolean;
   dockerScript?: string;
   environment?: Record<string, string>;
 }) {
@@ -3435,7 +3436,8 @@ async function rollbackAgainst(options: {
       if (capability) rounds += 1;
       const headers = { connection: "close" };
       if (rounds <= options.healthyAfterRounds) return new Response("Internal Server Error", { status: 500, headers });
-      if (capability) return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" }, { headers });
+      if (capability) return Response.json({ capability: "viewer-deployments", version: 1,
+        registryBackendMode: "sqlite", releaseReady: options.releaseReady ?? true }, { headers });
       if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true", { headers });
       return new Response('<script src="/_next/static/app.js"></script>', { headers: { ...headers, "content-type": "text/html" } });
     },
@@ -3500,6 +3502,20 @@ test("rollback of an unhealthy standby preserves traffic, MCP and writer authori
   expect(result.rounds).toBeGreaterThan(0);
   expect(result.changedDuringProbe).toBe(false);
   // The target carries both stable traffic and the managed MCP publication.
+  expect(result.target).toEqual(result.candidate);
+  expect(result.authority).toEqual(result.startingAuthority);
+  expect(result.releaseSwitchIntentExists).toBe(false);
+}, 30_000);
+
+test("rollback refuses a standby whose serving activation is incomplete", async () => {
+  const result = await rollbackAgainst({
+    healthyAfterRounds: 0,
+    releaseReady: false,
+    environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("release startup is incomplete");
+  expect(result.changedDuringProbe).toBe(false);
   expect(result.target).toEqual(result.candidate);
   expect(result.authority).toEqual(result.startingAuthority);
   expect(result.releaseSwitchIntentExists).toBe(false);
