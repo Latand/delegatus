@@ -60,6 +60,28 @@ test("runtime event store durably replays realtime delivery progress and acknowl
   ]);
 });
 
+test("a full native read retains voice receipt bodies and detects a missing prefix before the latest turn", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "native-boundaries-"));
+  try {
+    const store = new FileRuntimeEventStore(directory);
+    const key = "voice-fixture";
+    store.append(key, { seq: 1, kind: "turn-started", turnId: "first" });
+    store.append(key, { seq: 2, kind: "realtime-delivery-acknowledged", deliveryId: "spoken", digest: "first-body" });
+    store.append(key, { seq: 3, kind: "turn-started", turnId: "next" });
+    store.append(key, { seq: 4, kind: "realtime-delivery-progress", deliveryId: "spoken", digest: "edited-body", responseIndex: 0, offset: 1 });
+    const seen: string[] = [];
+    const read = () => readHostTurnRecord(key, { directory, frames: false, visitNewestFirst(event) {
+      if (event.kind === "realtime-delivery-acknowledged" || event.kind === "realtime-delivery-progress") seen.push(event.digest);
+    } });
+    expect(read()).toMatchObject({ state: "read", lastSeq: 4, complete: true, turn: { turnId: "next", closed: null } });
+    expect(seen).toEqual(["edited-body", "first-body"]);
+    const filename = path.join(directory, key + ".jsonl");
+    const records = fs.readFileSync(filename, "utf8").split("\n");
+    fs.writeFileSync(filename, records.slice(1).join("\n"));
+    expect(read()).toMatchObject({ state: "read", lastSeq: 4, complete: false });
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("runtime event store durably replays a bounded streaming voice chunk", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-voice-chunk-"));
   const store = new FileRuntimeEventStore(directory);

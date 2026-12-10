@@ -12,10 +12,12 @@ import { localWhisperReady } from "@/lib/transcribe/local";
 import { readCodexAuth } from "@/lib/codexAuth";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 
-export const SERVICE_FEATURES = ["asks", "memory", "rules", "dictation", "read", "voice"] as const;
+export const SERVICE_FEATURES = ["memory", "rules", "dictation", "read", "voice"] as const;
+/** Features that are gone («Asks you», 2026-12-04): a saved choice for one is dropped on read, never an invalid file. */
+const RETIRED_FEATURES: readonly string[] = ["asks"];
 export type ServiceFeature = typeof SERVICE_FEATURES[number];
 export type ClassifierProvider = "openrouter" | "openai";
-type Providers = { asks: ClassifierProvider; memory: ClassifierProvider; rules: ClassifierProvider; dictation: TranscribeBackend; read: TtsBackend; voice: CompanionBackend };
+type Providers = { memory: ClassifierProvider; rules: ClassifierProvider; dictation: TranscribeBackend; read: TtsBackend; voice: CompanionBackend };
 export interface ServiceResolution<P extends string = string> {
   feature: ServiceFeature;
   requested: P;
@@ -33,6 +35,7 @@ function readChoices(): Choices {
     const file = configFilePath("openai-services.json");
     if (fs.statSync(file).size > 16 * 1024) throw Error("oversized");
     const body = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (body?.openai && typeof body.openai === "object" && !Array.isArray(body.openai)) for (const feature of RETIRED_FEATURES) delete body.openai[feature];
     if (body?.version !== 1 || !body.openai || typeof body.openai !== "object" || Array.isArray(body.openai)
       || (body.rulesProvider !== undefined && !["openai", "openrouter"].includes(body.rulesProvider))
       || Object.entries(body.openai).some(([feature, row]) => !isServiceFeature(feature) || !row || typeof row !== "object"

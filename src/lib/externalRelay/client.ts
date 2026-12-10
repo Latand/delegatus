@@ -6,6 +6,7 @@ import net from "node:net";
 import { Readable } from "node:stream";
 import {
   descriptorSchema,
+  ownerMediaPreparingSchema,
   targetsSchema,
   type ExternalRelayDescriptor,
   type ExternalRelayTarget,
@@ -187,20 +188,17 @@ export async function relayCall<T = unknown>(
           if (status >= 400) {
             reportRefusal(parsed);
             const error = parsed as {
-              error?: { code?: string; retry_after_s?: number } | { code?: string; retry_after?: number }[];
+              error?: { code?: unknown; retry_after_s?: number } | { code?: unknown; retry_after?: number }[];
             } | null;
             const wireError = Array.isArray(error?.error) ? error.error[0] : error?.error;
+            const code = wireError?.code;
             const retry =
               (Array.isArray(error?.error) ? error.error[0]?.retry_after : error?.error?.retry_after_s) ??
               Number(response.headers["retry-after"]);
+            const fallbackCode = status === 401 ? "unauthorized" : status === 426 ? "unsupported_version" : "unreachable";
             reject(
               new ExternalRelayError(
-                wireError?.code ??
-                  (status === 401
-                    ? "unauthorized"
-                    : status === 426
-                      ? "unsupported_version"
-                      : "unreachable"),
+                typeof code === "string" ? code : fallbackCode,
                 status,
                 Number.isFinite(retry) ? retry : null,
                 parsed,
@@ -236,7 +234,7 @@ export async function relayCall<T = unknown>(
  * as a stream; redirects and arbitrary ref paths never reach a second host. */
 export async function relayDownloadMedia<T>(apiBase: string, requestId: string, leaseId: string, mediaRef: string,
   credential: string, consume: (response: http.IncomingMessage) => Promise<T>,
-  options: { signal: AbortSignal; beforeSend: () => void }) {
+  options: { signal: AbortSignal; beforeSend: () => void; preparing?: boolean }) {
   if (![requestId, mediaRef].every(id => /^[A-Za-z0-9_-]{1,64}$/.test(id)) || !credential || !/^[A-Za-z0-9_-]{22,64}$/.test(leaseId))
     throw new ExternalRelayError("malformed", 400);
   const { url, address } = await targetWithSignal(apiBase, options.signal);
@@ -262,6 +260,13 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
           }
           let body: { error?: { code?: unknown; retry_after_s?: unknown } };
           try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new ExternalRelayError("malformed", status); }
+          // Large media: the service is still preparing the file (TDLib). Only a
+          // caller that negotiated it may wait; the shape is the owner media fetch's.
+          if (status === 202) {
+            const preparing = options.preparing ? ownerMediaPreparingSchema.safeParse(body) : null;
+            if (preparing?.success) throw new ExternalRelayError("preparing", 202, preparing.data.retry_after_s);
+            throw new ExternalRelayError("malformed", status);
+          }
           const code = body.error?.code;
           const retry = body.error?.retry_after_s;
           throw new ExternalRelayError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : "malformed", status,

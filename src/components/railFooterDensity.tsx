@@ -17,9 +17,9 @@ export type SidebarFooterDensity = Exclude<RailFooterDensity, "full">;
 export const LINE_EDGE = "pl-[19px] pr-3";
 
 /**
- * The share of a resource still left: a shorter bar is worse in every block.
- * It always stands beside a reading that names the same share ("9.0 GiB free",
- * "left 12%"), so the number and the bar say one thing.
+ * The share a footer line draws. A limit or account line draws what is left,
+ * so a shorter bar is worse; the memory and disk lines draw what is used, so a
+ * longer bar is worse. The disk reading still names what is free ("9.0 GiB free").
  */
 export function ReserveBar({ percent, color, className = "w-10" }: { percent: number | null; color: string; className?: string }) {
   const share = percent === null ? null : Math.max(0, Math.min(100, percent));

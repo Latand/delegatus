@@ -45,38 +45,67 @@ afterEach(() => {
   f.dispose();
 });
 
-test("the plan is off with no issued client ID and cannot be used on staging", async () => {
+const signIn = async (headers: Record<string, string> = {}) => {
+  const start = await POST(raw("POST", { action: "sign-in" }, headers));
+  expect(start.status).toBe(200);
+  const authorize = new URL((await start.json()).authorizeUrl).searchParams;
+  nonce = authorize.get("nonce")!;
+  return authorize;
+};
+/** The address a browser shows after OpenAI redirects it to the attempt's loopback callback. */
+const pageAddress = (authorize: URLSearchParams, overrides: Record<string, string | null> = {}) => {
+  const target = new URL(authorize.get("redirect_uri")!);
+  target.search = new URLSearchParams({ code: synth("code"), state: authorize.get("state")!, client_id: "issued-fixture" }).toString();
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === null) target.searchParams.delete(key); else target.searchParams.set(key, value);
+  }
+  return target.href;
+};
+const paste = (address: unknown, headers: Record<string, string> = {}, cookie?: string) =>
+  POST(raw("POST", { action: "paste", address }, headers, cookie));
+const exchanges = () => f.requests.filter(entry => entry.url === discovery.token_endpoint);
+const status = async (headers: Record<string, string> = {}) => (await GET(raw("GET", undefined, headers))).json();
+
+test("with no setting the row offers sign-in with OpenAI's open-source registration entry point", async () => {
   delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
   const read = await GET(raw("GET"));
   expect(read.headers.get("cache-control")).toBe("no-store");
-  expect(await read.json()).toMatchObject({ state: "off_unconfigured" });
-  process.env.LLV_STAGING = "1";
-  expect(await (await GET(raw("GET"))).json()).toEqual({ state: "off_staging" });
-  expect((await POST(raw("POST", { action: "sign-in" }))).status).toBe(409);
-  expect((await DELETE(raw("DELETE"))).status).toBe(409);
-  delete process.env.LLV_STAGING;
-  expect((await POST(raw("POST", { action: "replace-registration", clientId: "forged-client" }))).status).toBe(409);
-  expect(await f.store.credentials()).toBeUndefined();
-  expect(await f.store.read("host")).toBeUndefined();
-  expect(f.requests).toHaveLength(0);
+  expect(await read.json()).toMatchObject({ state: "not_connected" });
+  const authorize = await signIn();
+  expect(authorize.get("client_id")).toBe("dynamic_agent_client");
+  expect(authorize.get("agent_name_hint")).toBe("Delegatus");
+  expect(authorize.get("redirect_uri")).toMatch(/^http:\/\/127\.0\.0\.1:[1-9]\d*\/auth\/callback$/);
+  expect(await status()).toMatchObject({ state: "connecting", awaitingCallback: true });
 });
 
-test("unconfigured writes refuse before storage work with fresh and saved credentials", async () => {
-  delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
-  const beforeRequests = f.requests.length;
-  for (const action of ["acknowledge", "replace-registration"] as const) {
+test("an issued client ID in the setting overrides the entry point", async () => {
+  process.env.LLV_CHATGPT_PLAN_CLIENT_ID = "issued-fixture";
+  const authorize = await signIn();
+  expect(authorize.get("client_id")).toBe("issued-fixture");
+  expect(authorize.has("agent_name_hint")).toBe(false);
+});
+
+test("off turns the feature off and staging stays closed", async () => {
+  process.env.LLV_CHATGPT_PLAN_CLIENT_ID = "off";
+  expect(await status()).toEqual({ state: "off" });
+  for (const action of ["sign-in", "acknowledge", "replace-registration"] as const) {
     expect((await POST(raw("POST", { action }))).status).toBe(409);
   }
+  expect((await paste("http://127.0.0.1:1/auth/callback?state=x&code=y")).status).toBe(409);
   expect((await DELETE(raw("DELETE"))).status).toBe(409);
-  expect(await f.store.credentials()).toBeUndefined();
   f.seed();
   const saved = await f.store.credentials();
-  for (const action of ["acknowledge", "replace-registration"] as const) {
-    expect((await POST(raw("POST", { action }))).status).toBe(409);
-  }
   expect((await DELETE(raw("DELETE"))).status).toBe(409);
   expect(await f.store.credentials()).toEqual(saved);
-  expect(f.requests).toHaveLength(beforeRequests);
+  expect(await f.store.read("host")).toBeUndefined();
+  expect(f.requests).toHaveLength(0);
+
+  delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
+  process.env.LLV_STAGING = "1";
+  expect(await status()).toEqual({ state: "off_staging" });
+  expect((await POST(raw("POST", { action: "sign-in" }))).status).toBe(409);
+  expect((await DELETE(raw("DELETE"))).status).toBe(409);
+  expect(f.requests).toHaveLength(0);
 });
 
 test("cancel reports an unconfirmed OAuth exchange outcome", async () => {
@@ -87,19 +116,146 @@ test("cancel reports an unconfirmed OAuth exchange outcome", async () => {
   cancel.mockRestore();
 });
 
-test("an allowed remote browser can read the reason and cannot open a loopback listener", async () => {
+test("a browser on another computer signs in and finishes from the pasted address", async () => {
   const saved = process.env.LLV_TS_HOST;
   const host = "viewer.example";
   process.env.LLV_TS_HOST = host;
+  const logs = spyOn(console, "info").mockImplementation(() => {});
   try {
     const remote = { host, origin: `https://${host}` };
-    expect(await (await GET(raw("GET", undefined, remote))).json()).toEqual({ state: "remote_browser" });
-    expect((await POST(raw("POST", { action: "sign-in" }, remote))).status).toBe(409);
-    expect((await POST(raw("POST", { action: "sign-in" }, { origin: "https://another.example" }))).status).toBe(403);
-    expect(f.requests).toHaveLength(0);
+    expect(await status(remote)).toMatchObject({ state: "not_connected" });
+    const authorize = await signIn(remote);
+    expect(await status(remote)).toMatchObject({ state: "connecting", awaitingCallback: true });
+    const address = pageAddress(authorize);
+    const answer = await paste(address, remote);
+    expect(answer.status).toBe(200);
+    const text = await answer.text();
+    expect(JSON.parse(text)).toEqual({ ok: true });
+    expect(await status(remote)).toMatchObject({ state: "connected", account: { email: label } });
+    expect(exchanges()).toHaveLength(1);
+    const form = exchanges()[0].init?.body as URLSearchParams;
+    expect(form.get("redirect_uri")).toBe(authorize.get("redirect_uri"));
+    expect(form.get("code")).toBe(synth("code"));
+    expect(form.get("client_id")).toBe("issued-fixture");
+    // The page reached on the other computer cannot be used twice.
+    expect(await (await paste(address, remote)).json()).toEqual({ reason: "paste_no_attempt" });
+    expect(exchanges()).toHaveLength(1);
+    const output = JSON.stringify([text, logs.mock.calls]);
+    for (const secret of [address, synth("code"), authorize.get("state")!, synth("access"), synth("refresh")]) expect(output).not.toContain(secret);
+    expect(JSON.stringify(await f.store.credentials())).not.toContain(synth("code"));
   } finally {
+    logs.mockRestore();
     if (saved === undefined) delete process.env.LLV_TS_HOST; else process.env.LLV_TS_HOST = saved;
   }
+});
+
+test("a Host rewritten to 127.0.0.1 still gets the paste field, and the loopback callback still works", async () => {
+  // A reverse proxy can send a remote browser's request with a loopback Host.
+  const authorize = await signIn({ host: "127.0.0.1:8898" });
+  expect(await status({ host: "127.0.0.1:8898" })).toMatchObject({ state: "connecting", awaitingCallback: true });
+  expect((await fetch(pageAddress(authorize))).status).toBe(200);
+  await until(() => globals.__delegatusChatGPTPlan?.oauth.pending === false);
+  expect(await status()).toMatchObject({ state: "connected" });
+  expect(await status()).not.toHaveProperty("awaitingCallback");
+});
+
+test("wrong, foreign and cut addresses are refused in words and leave the attempt pending", async () => {
+  const authorize = await signIn();
+  const redirect = new URL(authorize.get("redirect_uri")!);
+  const otherPort = new URL(pageAddress(authorize));
+  otherPort.port = String(Number(redirect.port) === 65_535 ? 1 : Number(redirect.port) + 1);
+  const wrongPath = new URL(pageAddress(authorize));
+  wrongPath.pathname = "/callback";
+  const doubled = new URL(pageAddress(authorize));
+  doubled.searchParams.append("state", authorize.get("state")!);
+  const cases: Array<[unknown, string]> = [
+    ["not an address", "paste_invalid"],
+    [42, "paste_invalid"],
+    ["x".repeat(5_000), "paste_invalid"],
+    [pageAddress(authorize).replace("http://127.0.0.1", "http://localhost"), "paste_invalid"],
+    [pageAddress(authorize).replace("http://", "https://"), "paste_invalid"],
+    [pageAddress(authorize).replace("http://", "http://user@"), "paste_invalid"],
+    [pageAddress(authorize).replace("/auth/callback", "/auth/x/../callback"), "paste_invalid"],
+    [wrongPath.href, "paste_invalid"],
+    [otherPort.href, "paste_other_attempt"],
+    [pageAddress(authorize, { state: "another-attempt" }), "paste_other_attempt"],
+    [doubled.href, "paste_other_attempt"],
+    [pageAddress(authorize, { state: null }), "paste_incomplete"],
+    [pageAddress(authorize, { code: null }), "paste_incomplete"],
+    [pageAddress(authorize, { client_id: null }), "paste_incomplete"],
+  ];
+  for (const [address, reason] of cases) {
+    const answer = await paste(address);
+    expect([address, answer.status, await answer.json()]).toEqual([address, 400, { reason }]);
+  }
+  expect((await POST(raw("POST", { action: "paste" }))).status).toBe(400);
+  expect((await POST(raw("POST", { action: "cancel", address: pageAddress(authorize) }))).status).toBe(400);
+  expect(exchanges()).toHaveLength(0);
+  expect(await status()).toMatchObject({ state: "connecting", awaitingCallback: true });
+  // Copied without its scheme, the right address still finishes the same attempt.
+  expect((await paste(pageAddress(authorize).replace("http://", ""))).status).toBe(200);
+  expect(await status()).toMatchObject({ state: "connected" });
+  expect(exchanges()).toHaveLength(1);
+});
+
+test("a declined sign-in pasted back ends the attempt without an exchange", async () => {
+  const authorize = await signIn();
+  expect((await paste(pageAddress(authorize, { error: "access_denied", code: null, client_id: null }))).status).toBe(200);
+  expect(await status()).toMatchObject({ state: "not_connected", reason: "declined" });
+  expect(exchanges()).toHaveLength(0);
+});
+
+test("an address pasted after the attempt expired is refused and sends nothing", async () => {
+  let clock = now;
+  globals.__delegatusChatGPTPlan = new PlanSession(f.store, f.oidc, () => clock);
+  const authorize = await signIn();
+  clock += 10 * 60_000;
+  expect(await (await paste(pageAddress(authorize))).json()).toEqual({ reason: "paste_no_attempt" });
+  expect(await status()).toMatchObject({ state: "not_connected", reason: "expired" });
+  expect(exchanges()).toHaveLength(0);
+  await expect(fetch(pageAddress(authorize))).rejects.toThrow();
+});
+
+test("a member and an agent cannot paste an address, and the owner's attempt keeps waiting", async () => {
+  const store = teamStore();
+  const owner = claimInstall(store, "Owner fixture", { surface: "desktop", browser: "chrome" });
+  const member = redeemJoin(store, createInvite(store, owner.member, null).code, "Member fixture", { surface: "phone", browser: "safari" });
+  const start = await POST(raw("POST", { action: "sign-in" }, {}, `${MEMBER_COOKIE}=${owner.cookie}`));
+  expect(start.status).toBe(200);
+  const authorize = new URL((await start.json()).authorizeUrl).searchParams;
+  nonce = authorize.get("nonce")!;
+  const address = pageAddress(authorize);
+  const agent = { "x-llv-spawn-capability": "a".repeat(43) };
+  expect((await paste(address, agent, `${MEMBER_COOKIE}=${owner.cookie}`)).status).toBe(403);
+  expect((await paste(address, {}, `${MEMBER_COOKIE}=${member.cookie}`)).status).toBe(403);
+  expect(exchanges()).toHaveLength(0);
+  expect(globals.__delegatusChatGPTPlan!.oauth.awaitingCallback).toBe(true);
+  expect((await paste(address, {}, `${MEMBER_COOKIE}=${owner.cookie}`)).status).toBe(200);
+  expect(exchanges()).toHaveLength(1);
+});
+
+test("after succession the new generation refuses the old attempt's address and finishes its own", async () => {
+  const before = globals.__delegatusChatGPTPlan!;
+  const old = await signIn();
+  // The demoted generation's attempt lives only in its memory.
+  globals.__delegatusChatGPTPlan = new PlanSession(f.store, f.oidc, () => now);
+  try {
+    expect(await status()).toMatchObject({ state: "not_connected" });
+    expect(await (await paste(pageAddress(old))).json()).toEqual({ reason: "paste_no_attempt" });
+    const fresh = await signIn();
+    expect(await (await paste(pageAddress(old))).json()).toEqual({ reason: "paste_other_attempt" });
+    expect(exchanges()).toHaveLength(0);
+    expect((await paste(pageAddress(fresh))).status).toBe(200);
+    expect(await status()).toMatchObject({ state: "connected" });
+    expect(exchanges()).toHaveLength(1);
+    const connected = await f.store.credentials();
+    // The old generation's own listener can no longer replace the connection.
+    nonce = old.get("nonce")!;
+    expect((await fetch(pageAddress(old))).status).toBe(200);
+    await until(() => !before.oauth.pending);
+    expect(before.oauth.reason).toBe("busy");
+    expect(await f.store.credentials()).toEqual(connected);
+  } finally { await before.oauth.cancel(); }
 });
 
 test("agent and member controls are refused and a member sees only a state", async () => {

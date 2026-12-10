@@ -94,6 +94,13 @@ make_nsenter_shim() {
   host_path=$2
   cat > "/usr/local/bin/$name" <<WRAPPER
 #!/bin/sh
+# Managed engines already inherit priority from the launch adapter.
+case "$name:\${LLV_MANAGED_AGENT_LAUNCH:-}" in
+  *:1) priority="" ;;
+  claude:*|codex:*|copilot:*|agy:*) priority="/usr/bin/nice -n 10 /usr/bin/ionice -c 2 -n 7" ;;
+  *) priority="" ;;
+esac
+unset LLV_MANAGED_AGENT_LAUNCH
 wd=\$PWD
 case "\$wd" in
   "\$HOME"|"\$HOME"/*) ;;
@@ -110,7 +117,7 @@ groups=\$(id -G | tr ' ' ',')
 # TMPDIR from its environment. A stage's TMPDIR names its on-disk attempt
 # scratch; carry it across under another name and restore it on the host.
 if [ -n "\${TMPDIR+x}" ]; then export LLV_SHIM_TMPDIR="\$TMPDIR"; else unset LLV_SHIM_TMPDIR; fi
-exec nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="\$uid" --regid="\$gid" --groups="\$groups" -- /bin/sh -c 'cd "\$1" || exit; shift
+exec \$priority nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="\$uid" --regid="\$gid" --groups="\$groups" -- /bin/sh -c 'cd "\$1" || exit; shift
 if [ -n "\${LLV_SHIM_TMPDIR+x}" ]; then TMPDIR=\$LLV_SHIM_TMPDIR; export TMPDIR; unset LLV_SHIM_TMPDIR; fi
 if [ -n "\${LLV_SIGNAL_LAUNCHER:-}" ]; then
   launcher=\$LLV_SIGNAL_LAUNCHER; receipt=\$LLV_SIGNAL_RECEIPT; unset LLV_SIGNAL_LAUNCHER LLV_SIGNAL_RECEIPT LLV_DOCKER_NSENTER_SHIMS

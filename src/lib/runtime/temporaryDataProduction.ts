@@ -349,7 +349,17 @@ export async function runTemporaryDataSweep(ports: { scan: (directories: string[
       at: new Date().toISOString(), discovered, legacyCopiesQueued: queue?.queued ?? 0,
       legacyCopyQueueError: !!queue?.errors.length, legacyCopyQueueErrors: queue?.errors ?? [], ...report,
     });
-    return { ...report, more: !!ports.cleaner && (store.namespaces(now(), 1, true).length > 0 || store.dueEvidence(now()).length > 0) };
+    const at = now();
+    const namespaces = ports.cleaner ? store.namespaces(at, 4, true) : [];
+    const due = ports.cleaner ? store.dueEvidence(at) : [];
+    const more = namespaces.length > 0 || due.length > 0;
+    // Time and retry counters change even when the backlog does not. Compare
+    // the next bounded set of paths and cursors instead.
+    const progress = more ? createHash("sha256").update(JSON.stringify([
+      namespaces.map(row => [row.directory, row.cursor]),
+      due.map(row => [row.directory, row.identity]),
+    ])).digest("hex") : undefined;
+    return { ...report, more, progress };
   } finally {
     while (checkoutReads.size > 128) checkoutReads.delete(checkoutReads.keys().next().value!);
     roots.close(); store.close();

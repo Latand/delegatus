@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import { createHash } from "node:crypto";
 import sharp from "sharp";
 import path from "node:path";
+import { TelegramBotError } from "./errors";
 import { inspectOfficePackage } from "./officeDocuments";
 
 import { knownProviderSecretOffset } from "@/lib/accounts/providerSecretRedaction";
@@ -20,12 +20,10 @@ import {
  * host before Telegram is contacted.
  *
  * A document can be any file, so the path an agent names is never trusted.
- * Strict callers require a configured root and refuse dot-directories. The
- * bot can collect path/secret warnings for one owner confirmation. The state
- * directory, type, size and descriptor checks remain hard refusals. The file
- * actually opened is checked again,
- * so a directory swapped for a link between the check and the open cannot
- * carry it out. Its type and size are bounded, the name it is shown under
+ * The bot requires a configured root and refuses dot-directories and the
+ * state directory. The opened descriptor is checked again to catch a
+ * directory swapped for a link between path resolution and open.
+ * The type and size are bounded, the name it is shown under
  * keeps its type, and a text file is scanned, in UTF-8 and UTF-16, with the
  * redactor's own secret patterns. A refusal names the class of what it found
  * and never the value. `telegram_bot_send_media` opens its photos through the
@@ -37,6 +35,8 @@ export class DocumentRefusal extends Error {
     readonly code: TelegramBotErrorCode,
     message: string,
     readonly secretClass?: string,
+    readonly line?: number,
+    readonly location?: string,
   ) {
     super(message);
     this.name = "DocumentRefusal";
@@ -45,14 +45,7 @@ export class DocumentRefusal extends Error {
 
 export type DocumentEnvironment = { home: string; stateDir: string };
 
-export type LoadedDocument = { real: string; file: File; filename: string; caption: string | null; bytes: number; sha256: string };
-export type DocumentWarning = { code: "document_forbidden_path" | "document_outside_roots" | "document_secret"; reason: string; path?: string; segment?: string; roots?: string[]; secretClass?: string; line?: number };
-
-/** A collector is used only by the bot's confirmation path. Strict callers omit it. */
-function detected(warnings: DocumentWarning[] | undefined, warning: DocumentWarning): void {
-  if (!warnings) throw new DocumentRefusal(warning.code, warning.reason, warning.secretClass);
-  if (!warnings.some(previous => JSON.stringify(previous) === JSON.stringify(warning))) warnings.push(warning);
-}
+export type LoadedDocument = { file: File; filename: string; caption: string | null };
 
 const MIME: Record<(typeof DOCUMENT_EXTENSIONS)[number], string> = {
   ".md": "text/markdown",
@@ -221,6 +214,17 @@ export function documentSecret(text: string): { secretClass: string; line: numbe
   return null;
 }
 
+/** Metadata can appear in refusal text and Telegram messages. */
+export function assertSafeDocumentMetadataAt(entries: readonly { location: string; value: unknown }[]): void {
+  for (const { location, value } of entries) {
+    if (typeof value !== "string") continue;
+    const hit = documentSecret(value);
+    if (hit) throw new TelegramBotError("document_secret",
+      `Document metadata contains a detected secret (${hit.secretClass}) at ${location}, line ${hit.line}. Remove it before sending.`,
+      { ...hit, location });
+  }
+}
+
 /* Passwords a connection string in a README or a compose file stands in with. */
 const URL_PLACEHOLDERS = new Set(["password", "pass", "passwd", "pwd", "secret", "changeme"]);
 
@@ -368,16 +372,16 @@ function displayDocumentPath(filename: string, environment: DocumentEnvironment)
   const relative = path.relative(environment.home, filename).split(path.sep).join("/");
   return relative ? `$HOME/${relative}` : "$HOME";
 }
-function dotDirectoryWarning(filename: string, segment: string, environment: DocumentEnvironment): DocumentWarning {
+function refuseDotDirectory(filename: string, segment: string, environment: DocumentEnvironment): never {
   const location = displayDocumentPath(filename, environment);
-  return { code: "document_forbidden_path", path: location, segment, reason: `${location} passes through dot-directory ${segment}.` };
+  throw new DocumentRefusal("document_forbidden_path", `${location} passes through dot-directory ${segment}.`);
 }
 
 /** Where a checked path may not be: a dot-directory, the state directory, or
     anywhere but strictly under a root. */
-function refusePlace(real: string, requested: string, realRoots: readonly string[], roots: readonly string[], environment: DocumentEnvironment, warnings?: DocumentWarning[]): void {
+function refusePlace(real: string, requested: string, realRoots: readonly string[], roots: readonly string[], environment: DocumentEnvironment): void {
   const realDot = dotSegment(real);
-  if (realDot !== null) detected(warnings, dotDirectoryWarning(real, realDot, environment));
+  if (realDot !== null) refuseDotDirectory(real, realDot, environment);
   if (forbiddenDirectories(environment).some((forbidden) => within(real, forbidden))) {
     throw new DocumentRefusal("document_forbidden_path", `${requested} is inside the Delegatus state directory, which is never sent`);
   }
@@ -385,7 +389,7 @@ function refusePlace(real: string, requested: string, realRoots: readonly string
   if (!realRoots.some((root) => within(real, root) && real !== root)) {
     const location = displayDocumentPath(real, environment);
     const allowed = roots.map(root => displayDocumentPath(root, environment));
-    detected(warnings, { code: "document_outside_roots", path: location, roots: allowed, reason: `${location} is outside the allowed document roots (${allowed.join(", ")}); write the file under one of them` });
+    throw new DocumentRefusal("document_outside_roots", `${location} is outside the allowed document roots (${allowed.join(", ")}); write the file under one of them`);
   }
 }
 
@@ -414,11 +418,12 @@ export function readUnderRoots<Admitted = void>(
   maxBytes: number,
   /** Refuses by the resolved path, after the place checks and before the open. */
   admit: (real: string) => Admitted = () => undefined as Admitted,
-  warnings?: DocumentWarning[],
+  /** Screens resolved aliases before a path refusal can include their text. */
+  inspectPath?: (filename: string) => void,
 ): { real: string; bytes: Buffer; admitted: Admitted } {
   /* `..` starts with a dot too, so traversal is refused by the same rule. */
   const requestedDot = dotSegment(requested);
-  if (requestedDot !== null) detected(warnings, dotDirectoryWarning(requested, requestedDot, environment));
+  if (requestedDot !== null) refuseDotDirectory(requested, requestedDot, environment);
 
   let real: string;
   try {
@@ -426,11 +431,15 @@ export function readUnderRoots<Admitted = void>(
   } catch {
     throw new DocumentRefusal("document_invalid", `${requested} does not exist or cannot be read on the Viewer host`);
   }
+  if (real !== requested) inspectPath?.(real);
   const realRoots = roots.map((root) => realOrSelf(root));
-  refusePlace(real, requested, realRoots, roots, environment, warnings);
+  refusePlace(real, requested, realRoots, roots, environment);
   const admitted = admit(real);
 
-  return { ...readOpenedFile(requested, real, maxBytes, opened => refusePlace(opened, requested, realRoots, roots, environment, opened === real ? warnings : undefined)), admitted };
+  return { ...readOpenedFile(requested, real, maxBytes, opened => {
+    if (opened !== real) inspectPath?.(opened);
+    refusePlace(opened, requested, realRoots, roots, environment);
+  }), admitted };
 }
 
 /** Private generated output has no document root. Its exact path, including
@@ -504,7 +513,7 @@ function readOpenedFile(requested: string, real: string, maxBytes: number, reche
     if (total === 0) throw new DocumentRefusal("document_invalid", `${requested} is empty`);
     return { real, bytes: Buffer.concat(chunks, total) };
   } catch (error) {
-    if (error instanceof DocumentRefusal) throw error;
+    if (error instanceof DocumentRefusal || error instanceof TelegramBotError) throw error;
     throw new DocumentRefusal("document_invalid", `${requested} cannot be read on the Viewer host`);
   } finally {
     if (descriptor !== null) try { fs.closeSync(descriptor); } catch { /* already closed */ }
@@ -512,10 +521,9 @@ function readOpenedFile(requested: string, real: string, maxBytes: number, reche
 }
 
 /**
- * Checks and loads one document. Throws a {@link DocumentRefusal} for every
- * reason not to send it; nothing here contacts Telegram.
+ * Checks and loads one document before the caller can contact Telegram.
  */
-export function loadDocument(input: unknown, roots: readonly string[], environment: DocumentEnvironment, warnings?: DocumentWarning[]): LoadedDocument {
+export function loadDocument(input: unknown, roots: readonly string[], environment: DocumentEnvironment): LoadedDocument {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new DocumentRefusal("document_invalid", "document needs {path, filename?, caption?}");
   }
@@ -527,14 +535,16 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (typeof caption === "string" && caption.length > DOCUMENT_CAPTION_MAX_CHARS) {
     throw new DocumentRefusal("text_too_long", `document caption exceeds ${DOCUMENT_CAPTION_MAX_CHARS} characters`);
   }
-  const requestedDot = dotSegment(requested);
-  if (requestedDot !== null) detected(warnings, dotDirectoryWarning(requested, requestedDot, environment));
   const filename = shown === undefined || shown === null ? path.basename(requested) : shown;
+  assertSafeDocumentMetadataAt([
+    { location: "document.path", value: requested }, { location: "document.filename", value: filename },
+    { location: "document.caption", value: caption }, ...roots.map((value, index) => ({ location: `configured root ${index + 1}`, value })),
+  ]);
   if (typeof filename !== "string" || filename.trim() === "" || filename.length > 255 || /[\\/\u0000-\u001f\u007f]/.test(filename) || filename.startsWith(".")) {
     throw new DocumentRefusal("document_invalid", "document.filename must be a plain file name without slashes or a leading dot");
   }
 
-  const { real, bytes, admitted: { extension, kind } } = readUnderRoots(requested, roots, environment, DOCUMENT_MAX_BYTES, (real) => {
+  const { bytes, admitted: { extension, kind } } = readUnderRoots(requested, roots, environment, DOCUMENT_MAX_BYTES, (real) => {
     /* The resolved name decides the type, so a link cannot lend another. */
     const extension = extensionOf(real);
     const realKind = typeClass(extension);
@@ -549,7 +559,7 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
       throw new DocumentRefusal("document_type", `the shown filename must keep the file's type: ${extension} is ${realKind} and ${extensionOf(filename)} is ${shownKind}`);
     }
     return { extension, kind: realKind };
-  }, warnings);
+  }, resolved => assertSafeDocumentMetadataAt([{ location: "document.resolved path", value: resolved }]));
 
   const signature = extension === ".pdf" ? bytes.subarray(0, 5).toString("latin1") === "%PDF-"
     : extension === ".png" ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
@@ -558,33 +568,67 @@ export function loadDocument(input: unknown, roots: readonly string[], environme
   if (!signature) throw new DocumentRefusal("document_type", `${requested} does not hold what its ${extension} extension says`);
 
   // Use the resolved file's type so a shown filename cannot skip inspection.
-  let hit = kind === "text" ? documentBytesSecret(bytes) : null;
+  type LocatedMatch = NonNullable<ReturnType<typeof documentSecret>> & { location: string };
+  const textHit = kind === "text" ? documentBytesSecret(bytes) : null;
+  let hit: LocatedMatch | null = textHit && { ...textHit, location: "raw document bytes" };
   if (kind === "xlsx" || kind === "docx" || kind === "pptx") {
     try {
-      hit = documentBytesSecret(bytes);
-      const names = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, requiresConsent) => {
-        if (requiresConsent) hit ??= { secretClass: "computed_text", line: 1 };
-        hit ??= documentSecret(name) ?? documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
+      const matches: { comment?: LocatedMatch; member?: LocatedMatch; embedded?: LocatedMatch } = {};
+      // The decoded path can contain a header anchored at the start of a component.
+      const memberNameMatch = (name: string) => {
+        const whole = documentSecret(name);
+        if (whole) return whole;
+        for (const part of name.split(/[\\/]/)) {
+          if (part === name) break;
+          const match = documentSecret(part);
+          if (match) return match;
+        }
+        return null;
+      };
+      const { names, hasArchiveComment } = inspectOfficePackage(bytes, DOCUMENT_MAX_BYTES, (name, content, text, isPackage) => {
+        if (matches.member) return;
+        const nameHit = memberNameMatch(name);
+        if (nameHit) {
+          matches.member = { ...nameHit, location: "Office package member name" };
+          return;
+        }
+        const contentHit = documentBytesSecret(content) ?? (text === null ? null : documentSecret(text));
+        if (!contentHit) return;
+        const located = { ...contentHit, location: `Office package member ${name}` };
+        // Stored members can also match in their containing ZIP's raw bytes.
+        // Keep a container match in case none of its inspected parts matches.
+        if (isPackage) matches.embedded ??= located;
+        else matches.member = located;
+      }, (kind, name, comment) => {
+        const commentHit = documentBytesSecret(comment);
+        if (!commentHit || matches.comment) return;
+        const location = name && !memberNameMatch(name)
+          ? `Office ZIP ${kind} comment in ${name}` : `Office ZIP ${kind} comment`;
+        matches.comment = { ...commentHit, location };
       });
       if (!names.has("[Content_Types].xml") || !names.has("_rels/.rels") || !names.has(OFFICE_MAIN_PART[kind])) {
         throw new Error("Missing Office package parts");
+      }
+      if (hasArchiveComment && !matches.comment) throw new Error("Office ZIP archive comments are unsupported");
+      hit = matches.comment ?? matches.member ?? matches.embedded ?? null;
+      if (!hit) {
+        const rawHit = documentBytesSecret(bytes);
+        if (rawHit) hit = { ...rawHit, location: "raw Office package bytes" };
       }
     } catch {
       throw new DocumentRefusal("document_invalid", "The Office package could not be fully inspected. Its ZIP or XML is damaged, unsupported, encrypted or exceeds inspection limits, or it embeds an object that cannot be inspected.");
     }
   }
   if (hit) {
-    detected(warnings, { code: "document_secret", reason: `The file contains what looks like a secret (${hit.secretClass}, line ${hit.line}).`, secretClass: hit.secretClass, line: hit.line });
+    throw new DocumentRefusal("document_secret",
+      `The file contains what looks like a secret (${hit.secretClass}) in ${hit.location}, line ${hit.line}. Remove it before sending.`, hit.secretClass, hit.line, hit.location);
   }
 
   const type = MIME[extension as keyof typeof MIME];
   return {
-    real,
     file: new File([Uint8Array.from(bytes)], filename, { type }),
     filename,
     caption: typeof caption === "string" && caption !== "" ? caption : null,
-    bytes: bytes.length,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
   };
 }
 

@@ -6,7 +6,7 @@ import type { NextRequest } from "next/server";
 
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
+import { jsonRpcMessages, TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
 import { mcpHttpRefusal as refusal, MCP_REFUSAL_HEADER, MCP_CHECK_HEADER, MCP_CHECK_PATTERN } from "./httpResponse";
 import { MCP_MAX_REQUEST_BODY_BYTES } from "./inputLimits";
 import { logCallerIdentificationError } from "./callerIdentification";
@@ -121,11 +121,6 @@ function inflightCalls(): Map<string, AbortController> {
 
 function inflightKey(capability: string, connectionId: string, requestId: unknown): string {
   return JSON.stringify([capability, connectionId, requestId]);
-}
-
-function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
 }
 
 let testDependencies: McpHttpDependencies | null = null;

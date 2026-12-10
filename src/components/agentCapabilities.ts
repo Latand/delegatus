@@ -40,7 +40,7 @@ export type StripSurface =
   | "structured-subagent" // running child of a live *structured* root — Stop relays to the root's structured interrupt
   | "structured"     // pane-less structured host (codex-app-server / claude-broker)
   | "resume"         // finished, resumable root conversation
-  | "dead"           // host died / went unhosted — banner owns recovery (§5)
+  | "dead"           // host died / went unhosted — a message brings the agent back
   | "superseded"     // terminally retired round (issue #383) — banner links the live successor
   | "shell"          // background shell task — only Kill applies
   | "unresolved"     // runtime plane is authoritative but no host evidence yet
@@ -187,9 +187,9 @@ function isStructuredHost(rv: RuntimeSessionView | null): boolean {
   return kind === "codex-app-server" || kind === "claude-broker" || kind === "copilot-acp" || kind === "antigravity-acp";
 }
 
-/** The host died or fell unhosted after a crash — recovery moves to the banner.
-    Also gated by the rollback flag: with structured controls off the dead-host
-    banner (a structured-plane concept) never claims a session — it resolves
+/** The host died or fell unhosted after a crash; the next message raises it.
+    Also gated by the rollback flag: with structured controls off the dead
+    surface (a structured-plane concept) never claims a session — it resolves
     through legacy capabilities like every other flag-off host. */
 function isDeadHost(rv: RuntimeSessionView | null): boolean {
   if (!rv || !rv.structuredControlsEnabled) return false;
@@ -241,6 +241,7 @@ function deadSendAlternative(file: FileEntry): Capability {
     never mark a live card because the registry refuses edges over actively
     hosted chain ends. */
 export function surfaceFor(file: FileEntry, rv: RuntimeSessionView | null, opts: HostOptions = {}): StripSurface {
+  if (file.engine === "opencode") return "inert";
   if (file.engine === "shell") return "shell";
   if (file.supersededBy) return "superseded";
   const host = resolveHost(rv, opts);

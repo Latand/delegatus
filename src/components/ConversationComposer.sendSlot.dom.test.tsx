@@ -10,7 +10,7 @@
  *
  *   working + nothing typed  → Stop (and the first keystroke flips it to send)
  *   runtime offline          → Queue
- *   killed                   → Respawn (a send is impossible; this is the way back)
+ *   host gone (any turn)     → the ordinary send: the message brings it back
  *
  * The kind is read off `chatState`, the same projection the conversation bar's
  * meta line renders, so the slot and the bar can never disagree about what the
@@ -248,39 +248,45 @@ test("offline, the slot is Queue and says the text is delivered on reconnect", a
   flushSync(() => root.unmount());
 });
 
-test("a killed conversation offers Respawn, and the tap resumes its host", async () => {
-  /* Killed: the host died with its turn open (#1487). */
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } }));
-  expect(slotKind(host)).toBe("respawn");
-  const field = host.querySelector("textarea") as HTMLTextAreaElement;
-  expect(field.getAttribute("placeholder")).toContain("queues until a respawn");
-  await act(async () => {
-    slot(host)!.click();
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const resume = calls.find((call) => call.url === "/api/conversation-host" && (call.body as { action?: string } | null)?.action === "resume");
-  expect(resume).toBeTruthy();
-  expect((resume!.body as { path: string }).path).toBe("/slot-1439.jsonl");
-  flushSync(() => root.unmount());
+/* A host that has gone — lost over an open turn or stopped after its turn
+   settled — offers no restart on the phone (operator, 2026-12-01): the bar
+   says «stopped» or «done», and the slot and the placeholder are the ones an
+   idle conversation shows, because the next message brings the agent back. */
+const HOST_GONE: { name: string; entry: Partial<FileEntry> }[] = [
+  { name: "lost mid-turn", entry: { proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } } as Partial<FileEntry> },
+  { name: "stopped after its turn settled", entry: { proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } } as Partial<FileEntry> },
+];
+
+test.each(HOST_GONE)("a host $name keeps the ordinary send and placeholder, and the slot never resumes by itself", async ({ entry }) => {
+  const idle = await render(conversation({ proc: null, pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 900_000, endedAt: Date.now() - 800_000 } }));
+  const idlePlaceholder = (idle.host.querySelector("textarea") as HTMLTextAreaElement).getAttribute("placeholder");
+  flushSync(() => idle.root.unmount());
+
+  const { host, root } = await render(conversation(entry));
+  try {
+    expect(slotKind(host)).toBe("send");
+    expect(slot(host)!.getAttribute("type")).toBe("submit");
+    const field = host.querySelector("textarea") as HTMLTextAreaElement;
+    expect(field.getAttribute("placeholder")).toBe(idlePlaceholder);
+    expect(host.textContent ?? "").not.toMatch(/respawn|stopped/i);
+    expect(slot(host)!.getAttribute("aria-label") ?? "").not.toMatch(/respawn/i);
+    await act(async () => {
+      slot(host)!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(calls.some((call) => call.url === "/api/conversation-host" && (call.body as { action?: string } | null)?.action === "resume")).toBe(false);
+    /* Typing keeps it a send. */
+    type(host, "carry on with the review");
+    expect(slotKind(host)).toBe("send");
+  } finally {
+    flushSync(() => root.unmount());
+  }
 });
 
-test("killed outranks offline: the way back beats a queue that cannot drain", async () => {
+test("offline over a host that has gone: the slot is the queue", async () => {
   connection = "offline";
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } }));
-  expect(slotKind(host)).toBe("respawn");
-  flushSync(() => root.unmount());
-});
-
-test("a host stopped after its turn settled still offers Respawn: the way back answers to the host, not the turn (#1487)", async () => {
-  /* The bar reads «done» over this conversation — it finished — but there is
-     nobody to send to, so the slot is the same resume, and the placeholder
-     says what happened without the alarming word. */
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } }));
-  expect(slotKind(host)).toBe("respawn");
-  const field = host.querySelector("textarea") as HTMLTextAreaElement;
-  expect(field.getAttribute("placeholder")).toContain("the host stopped");
-  expect(field.getAttribute("placeholder")).toContain("queues until a respawn");
-  expect(field.getAttribute("placeholder")).not.toContain("killed");
+  const { host, root } = await render(conversation(HOST_GONE[0]!.entry));
+  expect(slotKind(host)).toBe("queue");
   flushSync(() => root.unmount());
 });
 

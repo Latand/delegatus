@@ -334,6 +334,11 @@ function recordIncident(stateDirectory: string, incident: StorageIncident): void
   console.error(`[state durability] ${incident.kind} ${incident.database}: ${incident.message}`);
 }
 
+/** Recovery consumers need the retained restore even after its health notice expires. */
+export function lastDatabaseRestore(stateDirectory: string, database: string): StorageIncident | undefined {
+  return readIncidentRecord(stateDirectory).findLast(item => item.database === database && item.kind === "database-restored");
+}
+
 /** The incidents of the last week, oldest first: `systemHealth.storage`. */
 export function readStorageIncidents(stateDirectory: string, options: { now?: Date } = {}): StorageIncident[] {
   const now = (options.now ?? new Date()).getTime();

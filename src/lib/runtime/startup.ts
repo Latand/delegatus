@@ -2937,6 +2937,7 @@ export async function pipelineStartupTargetDeferred(registry: AgentRegistry, id:
 }
 
 export interface StructuredStartupDependencies {
+  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
   signal?: AbortSignal;
   /** Release retirement stops at awaited phase boundaries. */
   assertActive?: () => void;
@@ -3300,6 +3301,7 @@ function startStructuredHostPass(
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
         adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
     }));
+    if (!isolatedRowRetry && !deferredStartup) dependencies.deploymentHandoff?.close(true);
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
@@ -3438,9 +3440,14 @@ async function adoptStructuredHostsPass(
   // Let the startup retry handle contention so the serving loop stays available.
   const scopeRows = (rows: InterruptionObligation[]) => rowRetry
     ? rows.filter(item => startupHostInScope(registry, item.hostKey)) : rows;
-  const scopedStore = (store: InterruptionObligationStore): InterruptionObligationStore => !rowRetry ? store : new Proxy(store, {
+  const scopedStore = (store: InterruptionObligationStore): InterruptionObligationStore => !rowRetry && !dependencies.deploymentHandoff ? store : new Proxy(store, {
     get(target, property) {
       if (property === "list") return () => scopeRows(target.list());
+      if (property === "record" && dependencies.deploymentHandoff) return (...args: Parameters<typeof store.record>) => {
+        const result = target.record(...args);
+        dependencies.deploymentHandoff!.onCut(result.obligation);
+        return result;
+      };
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -3473,6 +3480,7 @@ async function adoptStructuredHostsPass(
     if (conversation && generation) work.add(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }));
   };
   for (const obligation of await readInterruptions()) {
+    dependencies.deploymentHandoff?.onCut(obligation);
     if (interruptionObligationUnresolved(obligation)) work.add(obligation.hostKey);
   }
   for (const seat of orchestratorSeats()) {

@@ -8,15 +8,13 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { isCrossProjectRoleScope } from "@/lib/memory/roleScopes";
 import type { RoleMemoryProjectView, ScopeKind } from "@/lib/memory/roleTypes";
 import type { MemoryProfileView, ProfilePartView } from "@/lib/memory/profileTypes";
+import { SCROLL_FADE } from "@/components/scrollFade";
 import { RoleMark } from "./RoleMark";
 import type { useMemoryProfile } from "./useMemoryProfile";
 
 const BUTTON = "min-h-8 rounded-lg px-3 text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11";
 const SOLID = "bg-accent text-white disabled:opacity-60";
 const OUTLINE = "border border-border text-accent hover:bg-sunken disabled:opacity-60";
-
-/** The last 28 px of a scroller fade out over 28 px of padding, so the last row is whole at the end and a row cut by the edge reads as continuing. The same 28 px is the scroller's bottom scroll padding, so a row brought into view lands above the fade. */
-export const SCROLL_FADE = "pb-7 scroll-pb-7 [-webkit-mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)] [mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)]";
 
 /** The profile hook's answer, as the window hands it to the left column. */
 export type ProfileState = ReturnType<typeof useMemoryProfile>;

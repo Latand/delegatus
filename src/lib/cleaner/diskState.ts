@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
+import { diskCleanerMode } from "./mode";
 import { diskCleanerStateFile, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
 
 export type CleanerSpace = { volume: string; roles: string[]; freeBytes: number | null };
@@ -11,14 +12,31 @@ export type DiskCleanerPass = {
   startedAt: number;
   before: CleanerSpace[];
   scratchCursor?: string;
+  deferredAt?: number;
+  evidenceSlices?: number;
+  pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
+  /** `owners` checks the process inventory before anything is walked. */
+  phase?: "owners" | "releases" | "evidence" | "scratch";
+  /** Walking time spent across deferred and resumed invocations. */
+  activeMs?: number;
+  kept?: CleanerHold[];
+  errors?: number;
+  incomplete?: boolean;
+  retainedFingerprint?: string;
   finished?: {
     at: number;
     after: CleanerSpace[];
     removed: Record<DiskCleanerClass, number>;
+    /** Removals the journal confirms; passes before this field recorded bytes only. */
+    removedCount?: number;
     uncertain: number;
     kept: CleanerHold[];
     errors: number;
     incomplete: boolean;
+    retained?: { fingerprint: string; stamp: string; retryAt: number };
+    /** The pass stopped early because running processes could not be read. */
+    ownersUnreadable?: true;
+    pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   };
   card?: boolean;
 };
@@ -36,7 +54,10 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
 }
 
 export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
+  const currentMode = diskCleanerMode(process.env);
+  if (!currentMode || !viewerReleaseOwnsTraffic()) return false;
   const pass = readDiskCleanerPass();
-  return viewerReleaseOwnsTraffic() && process.env.LLV_CLEANER !== "off" && pass?.id === id && !pass.finished
+  return pass?.id === id && !pass.finished
+    && pass.mode === currentMode
     && (!expected || pass.project === expected.project && pass.mode === expected.mode);
 }

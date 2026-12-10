@@ -1496,7 +1496,7 @@ describe("seat authentication recovery through production seams", () => {
       now: () => clock, origin: clone.pairing.origin });
     const telegram = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => transport,
       clones: { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat),
-        valid: (route, chat) => directory.valid(route, chat), confirmationSender: chat => directory.confirmationSender(chat),
+        valid: (route, chat) => directory.valid(route, chat),
         invalidate: (route, kind) => directory.invalidate(route, kind), hasPairing: () => directory.hasPairing(),
         refreshAuthority: async () => { beforeCloneAuthorityRefresh?.(); await directory.refreshAuthoritySnapshot(); },
         send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
@@ -2968,7 +2968,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.cards()[0]?.status).toBe("inbox");
       expect((await f.restartAuthentication()).authIncident?.conversationId).toBe(f.original.conversationId!);
       f.command.launchSettlement = () => ({ kind: "failed", error: "fixture asynchronous launch failure" });
-      expect(reconcileActiveOrchestratorSeat(PROJECT, f.command)?.restored?.conversationId).toBe(f.original.conversationId);
+      expect((await reconcileActiveOrchestratorSeat(PROJECT, f.command))?.restored?.conversationId).toBe(f.original.conversationId);
       expect(f.seat().seatEpoch).not.toBe(f.original.seatEpoch);
       await f.check(); await f.check();
       expect(f.rig.sent).toHaveLength(0);
@@ -3000,7 +3000,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(lost).toBe(true); expect(f.row().authIncident?.rotation.state).toBe("pending");
       f.command.launchSettlement = () => ({ kind: "failed", error: "fixture asynchronous launch failure" });
-      expect(reconcileActiveOrchestratorSeat(PROJECT, f.command)?.restored?.conversationId).toBe(f.original.conversationId);
+      expect((await reconcileActiveOrchestratorSeat(PROJECT, f.command))?.restored?.conversationId).toBe(f.original.conversationId);
       if (trimHistory) {
         const { beginOrchestratorSeatIntent, failOrchestratorSeatIntent, ORCHESTRATOR_SEAT_HISTORY_CAP } = await import("@/lib/orchestrator/seats");
         for (let index = 0; index < ORCHESTRATOR_SEAT_HISTORY_CAP; index++) {
@@ -3027,7 +3027,7 @@ describe("seat authentication recovery through production seams", () => {
       await f.check();
       expect(f.row().authIncident?.rotation.state).toBe("rotated"); expect(f.cards()[0]?.status).toBe("inbox");
       f.command.resolvedConversation = resolved;
-      reconcileActiveOrchestratorSeat(PROJECT, f.command);
+      await reconcileActiveOrchestratorSeat(PROJECT, f.command);
       await f.check();
       expect(f.row().authIncident).toBeUndefined(); expect(f.cards()[0]?.status).toBe("done");
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);

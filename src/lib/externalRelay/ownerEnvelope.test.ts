@@ -9,7 +9,7 @@ import { requestSchema, type ExternalRelayCompletion } from "./protocol";
 import { ownerTierFor } from "./profile";
 import { ownerContinuationPrompt, ownerFailureAnswer, ownerRunPrompt, runOwnerAgent } from "./ownerRun";
 import { json } from "./prompt";
-import { RelayMandatoryPromptTooLargeError } from "./promptBudget";
+import { RelayMandatoryPromptTooLargeError, type RelayPromptCuts } from "./promptBudget";
 import * as promptBudget from "./promptBudget";
 import { richRequest } from "./rich.fixture";
 import { prepareOwnerPrompt } from "./ownerRun";
@@ -21,6 +21,7 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { resetProjectDirectoryCacheForTests } from "@/lib/scanner/projectDirectories";
 import { checkEnvironment } from "../../../scripts/gate-cache";
 import { ownerRunRoot } from "./runDirectory";
+import { relayClock, relayClockSection, relayLocalTime } from "./relayClock";
 
 function measuredCore(compose: () => ReturnType<typeof prepareOwnerPrompt>) {
   const realBudget = promptBudget.boundedRelayPrompt;
@@ -144,23 +145,76 @@ test("owner context keeps all 40 rows when shortening tool summaries suffices", 
   expect(section(prepared.prompt, "relay_context_budget")).toEqual({ tool_summaries_shortened: 80 });
 });
 
-test("tool-table reduction is compared against history trimming", () => {
+test("tool-table reduction is compared against history trimming, and history the clock would displace travels in the context file", () => {
   const r = incidentClaim(false, true, true);
   for (const row of r.input.conversation.slice(0, -1)) row.text = "The group agreed Friday.";
   r.input.instructions = "s".repeat(8000);
   r.input.owner_instructions = "o".repeat(11640);
   const owner = ownerTierFor(target, r)!;
-  const prepared = prepareOwnerPrompt(r, owner, 1);
-  const rows = section(prepared.prompt, "conversation") as typeof r.input.conversation;
-  console.info("Tool table history comparison", { bytes: Buffer.byteLength(prepared.prompt), rows: rows.length,
-    cuts: section(prepared.prompt, "relay_context_budget") });
+  const realBudget = promptBudget.boundedRelayPrompt;
+  const budgets: Array<{ prompt: string; cuts?: RelayPromptCuts }> = [];
+  const observed = spyOn(promptBudget, "boundedRelayPrompt").mockImplementation(((...args: Parameters<typeof realBudget>) => {
+    const result = realBudget(...args);
+    budgets.push(result as { prompt: string; cuts?: RelayPromptCuts });
+    return result;
+  }) as typeof realBudget);
+  let prepared: ReturnType<typeof prepareOwnerPrompt>;
+  try { prepared = prepareOwnerPrompt(r, owner, 1, { clock: relayClock(Date.parse(at), "Europe/Kyiv") }); }
+  finally { observed.mockRestore(); }
+  // The inline budget with the clock, then the same budget without it.
+  expect(budgets).toHaveLength(2);
+  const [withClock, withoutClock] = budgets.map(budget => ({ rows: section(budget.prompt, "conversation") as typeof r.input.conversation,
+    cuts: section(budget.prompt, "relay_context_budget") as RelayPromptCuts, bytes: Buffer.byteLength(budget.prompt) }));
+  console.info("Tool table history comparison", { withClock: { bytes: withClock!.bytes, rows: withClock!.rows.length, cuts: withClock!.cuts },
+    withoutClock: { bytes: withoutClock!.bytes, rows: withoutClock!.rows.length, cuts: withoutClock!.cuts } });
+  for (const { rows, cuts } of [withClock!, withoutClock!]) {
+    // Both budgets omit the discoverable tool table before trimming older rows, and keep the trigger and memory.
+    expect(cuts).toMatchObject({ tool_entries_omitted: 80 });
+    expect(rows.map(row => row.id)).toEqual(r.input.conversation.slice(-rows.length).map(row => row.id));
+    expect(rows.at(-1)!.id).toBe(r.input.conversation.at(-1)!.id);
+  }
+  expect(withClock!.rows.length).toBeLessThan(withoutClock!.rows.length);
+  // The clock costs rows the clockless prompt keeps, so the request is delivered through the context file with every row.
   assertStructuredTextEnvelope(prepared.prompt);
-  expect(rows.map(row => row.id)).toEqual(r.input.conversation.slice(-32).map(row => row.id));
-  expect(rows.at(-1)!.id).toBe(r.input.conversation.at(-1)!.id);
-  expect(section(prepared.prompt, "short_term_memory")).toBe(r.input.short_term_memory!);
-  expect(section(prepared.prompt, "relay_context_budget")).toMatchObject({
-    older_message_texts_omitted: 8, tool_entries_omitted: 80,
-  });
+  expect(prepared.digest).toBe("external-context");
+  expect(prepared.prompt).not.toMatch(/^<conversation>$/m);
+  expect(section(prepared.prompt, "owner_request")).toEqual({ message_id: owner.messageId, text: owner.text, request_text: null });
+  expect(section(prepared.prompt, "owner_clock")).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2" });
+  const delivered = section(prepared.context!, "conversation") as Array<{ id: string; sent_at: string; sent_at_local?: string }>;
+  expect(delivered.map(row => row.id)).toEqual(r.input.conversation.map(row => row.id));
+  expect(delivered.length).toBeGreaterThan(withoutClock!.rows.length);
+  expect(delivered[0]).toMatchObject({ sent_at: "2026-11-05T11:59:21.000Z", sent_at_local: "2026-11-05T13:59:21.000+02:00" });
+  expect(section(prepared.context!, "short_term_memory")).toBe(r.input.short_term_memory!);
+});
+
+test("a receiver that cannot read a context file keeps the clockless history inline under the most of the clock that fits", () => {
+  const r = incidentClaim(false, true, true);
+  for (const row of r.input.conversation.slice(0, -1)) row.text = "The group agreed Friday.";
+  r.input.instructions = "s".repeat(8000);
+  r.input.owner_instructions = "o".repeat(11640);
+  const realBudget = promptBudget.boundedRelayPrompt;
+  const budgets: string[] = [];
+  const observed = spyOn(promptBudget, "boundedRelayPrompt").mockImplementation(((...args: Parameters<typeof realBudget>) => {
+    const result = realBudget(...args);
+    budgets.push(result.prompt);
+    return result;
+  }) as typeof realBudget);
+  let prepared: ReturnType<typeof prepareOwnerPrompt>;
+  try { prepared = prepareOwnerPrompt(r, ownerTierFor(target, r)!, 1, { clock: relayClock(Date.parse(at), "Europe/Kyiv"), inlineOnly: true }); }
+  finally { observed.mockRestore(); }
+  // Full clock, then no clock, then the clock section without row times.
+  expect(budgets).toHaveLength(3);
+  const ids = (prompt: string) => (section(prompt, "conversation") as Array<{ id: string }>).map(row => row.id);
+  const [full, clockless, sectionOnly] = budgets;
+  expect(ids(full!).length).toBeLessThan(ids(clockless!).length);
+  expect(section(sectionOnly!, "owner_clock")).toMatchObject({ time_zone: "Europe/Kyiv" });
+  expect((section(sectionOnly!, "conversation") as Array<{ sent_at_local?: string }>).some(row => row.sent_at_local)).toBe(false);
+  assertStructuredTextEnvelope(prepared.prompt);
+  expect(prepared.context).toBeUndefined();
+  // The delivered prompt keeps every row the clockless prompt keeps, in order, ending with the trigger.
+  expect(ids(prepared.prompt)).toEqual(ids(clockless!));
+  expect(ids(prepared.prompt)).toEqual(r.input.conversation.slice(-ids(clockless!).length).map(row => row.id));
+  expect(prepared.prompt).toBe(ids(sectionOnly!).length === ids(clockless!).length ? sectionOnly! : clockless!);
 });
 
 test("owner context discloses omitted documents and retains the explicit reply's attachment", () => {
@@ -192,8 +246,9 @@ test("oversized continuation delivers the complete incident window and memory th
         assertStructuredTextEnvelope(prompt);
         const file = section(prompt, "relay_context_file") as string;
         const context = fs.readFileSync(file, "utf8");
+        const local = (row: (typeof r.input.conversation)[number]) => ({ ...row, sent_at_local: relayLocalTime(row.sent_at, relayClock()) });
         expect(section(context, "conversation")).toEqual([
-          ...r.input.conversation.slice(0, -1), { ...r.input.conversation.at(-1), text: undefined, text_reference: "owner_request.text" },
+          ...r.input.conversation.slice(0, -1).map(local), { ...local(r.input.conversation.at(-1)!), text: undefined, text_reference: "owner_request.text" },
         ]);
         expect(section(context, "owner_reply_context")).toMatchObject({ message_id: "history-4" });
         expect(section(context, "short_term_memory")).toBe(r.input.short_term_memory!);
@@ -539,6 +594,49 @@ test(`${mode} context fallback budgets the actual escaped run-directory path`, a
   const preparedContext = prepared.context;
   if (typeof preparedContext !== "string") throw new Error("context fallback did not prepare its full file contents");
   expect(fs.readFileSync(deliveredFile, "utf8")).toBe(preparedContext);
+  // The path leaves no room for the owner's clock beside the request, so the clock and its rule travel in the file.
+  expect(dispatchedPrompt).not.toContain("<owner_clock>");
+  expect(preparedContext).toContain("<owner_clock>");
+  expect(preparedContext).toContain("Times for people are stated and computed in");
+});
+
+for (const mode of ["fresh", "resumed"] as const)
+test(`${mode} near-limit owner request fits the context fallback with its clock`, async () => {
+  // A trigger just under the envelope forces the context file; the owner's clock must not push it over.
+  const r = request();
+  r.input.conversation.at(-1)!.text = "я".repeat(15400);
+  r.input.instructions = "s".repeat(4000);
+  const owner = ownerTierFor(target, r)!;
+  expect(owner.requestText).toBeNull();
+  const clock = relayClock(Date.parse("2026-01-20T13:45:10.000Z"), "Europe/Kyiv");
+  const prepared = prepareOwnerPrompt(r, owner, 1, { clock });
+  expect(prepared.context).toBeDefined();
+  const directory = path.join(root, "d".repeat(80), `near-limit-${mode}`);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // With the full framing and the real file path the envelope is over the limit, so the compact framing carries it.
+  const filePath = path.join(directory, `owner-context-${"0".repeat(36)}.txt`);
+  expect(Buffer.byteLength(prepared.prompt.replace("<relay_context_file>\n\"\"\n</relay_context_file>",
+    `<relay_context_file>\n${json(filePath)}\n</relay_context_file>`))).toBeGreaterThan(MAX_STRUCTURED_TEXT_BYTES);
+  let dispatchedPrompt = "";
+  const done = await runOwnerAgent({ request: r, owner, target: { ...target }, accountId: null, hardCapMs: 2000,
+    preparedPrompt: prepared, contextDirectory: directory,
+    ...(mode === "resumed" ? { continuation: { conversationId: `near_limit_${mode}`, prompt: prepared.prompt } } : {}),
+    onConversation: () => {}, ports: {
+      launch: async body => { dispatchedPrompt = String(body.prompt);
+        return { status: 202, body: { conversationId: `conversation_near_limit_${mode}`, initialMessage: "delivered" } }; },
+      continue: async (turn, prompt, _target, authorize) => { authorize(); dispatchedPrompt = prompt;
+        return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId: turn.clientAttemptId,
+          receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
+            kind: "send", status: "delivered", at, revision: 1 } }; },
+      observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
+    } }).done;
+  expect(done.status).toBe("done");
+  expect(Buffer.byteLength(dispatchedPrompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  assertStructuredTextEnvelope(dispatchedPrompt);
+  expect(section(dispatchedPrompt, "owner_request")).toEqual({ message_id: owner.messageId, text: owner.text, request_text: null });
+  expect(dispatchedPrompt).toContain(relayClockSection(clock));
+  expect(section(dispatchedPrompt, "owner_clock")).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-01-20T15:45:10+02:00" });
+  expect(fs.readFileSync(section(dispatchedPrompt, "relay_context_file") as string, "utf8")).toBe(prepared.context!);
 });
 
 for (const mode of ["fresh", "resumed"] as const)

@@ -55,6 +55,7 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
   const kinds = new Map<string, string>();
   const input: CloneMethodInput = { client_key: common.client_key, chat_id: common.chat_id,
     silent: common.silent, ...(common.reply_to_message_id ? { reply_to_message_id: common.reply_to_message_id } : {}),
+    ...(common.publication_kind ? { publication_kind: common.publication_kind } : {}),
     ...(common.message_thread_id ? { message_thread_id: common.message_thread_id } : {}), method };
   const attach = (value: unknown, kind: string): string => {
     const name = value instanceof Blob ? kind : typeof value === "string" && /^attach:\/\/[A-Za-z0-9_]{1,32}$/.test(value) ? value.slice(9) : "";
@@ -139,6 +140,10 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
 export function cloneMethodPayload(...args: Parameters<typeof cloneMethodAdmission>): CloneMethodPayload | null {
   const admission = cloneMethodAdmission(...args);
   return "reason" in admission ? null : admission;
+}
+
+export function cloneMultipartFits(payload: CloneMethodPayload, limits: CloneSendLimits): boolean {
+  return !payload.files.length || cloneMultipart(payload).byteLength <= limits.max_body_bytes;
 }
 
 /** Framing is deterministic per key; retries open fresh streams over the same

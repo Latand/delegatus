@@ -41,6 +41,8 @@ services:
   # lifecycle after the listener migration.
   runtime-host:
     <<: *viewer-common
+    cgroup_parent: user.slice
+    cgroup: private
     cpu_shares: 51200
     blkio_config:
       weight: 1000
@@ -118,6 +120,8 @@ services:
 
   viewer-test:
     <<: *viewer-common
+    cgroup_parent: user.slice
+    cgroup: private
     cpu_shares: 1024
     blkio_config:
       weight: 20

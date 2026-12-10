@@ -5,9 +5,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
-import { useLocale, type MessageKey } from "@/lib/i18n";
+import type { MessageKey } from "@/lib/i18n";
 import type { McpCallLink } from "@/lib/mcp/presentation";
 import { parseSeatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { useFeedSeatLocale } from "@/hooks/useSeatLocale";
 
 import { ChevronDown, ChevronRight } from "../icons";
 import { EngineMark } from "../EngineMark";
@@ -141,7 +142,7 @@ function clock(iso: string): string {
 }
 
 export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnly = false }: { deputy: SeatDeputyView; engine?: string; readOnly?: boolean }) {
-  const { t } = useLocale();
+  const { t } = useFeedSeatLocale();
   const [retried, setRetried] = useState<SeatDeputyView | null>(null);
   const deputy = retried?.askId === receivedDeputy.askId && (retried.attempt ?? 0) > (receivedDeputy.attempt ?? 0) ? retried : receivedDeputy;
   const [retrying, setRetrying] = useState(false);
@@ -378,7 +379,7 @@ function DeputyCaption({ engine, phone, started, stateWord, live, warn, open, to
   toggleLabel: string;
   onToggle: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useFeedSeatLocale();
   return (
     <div data-deputy-caption className={`flex min-w-0 items-center gap-2 text-label text-muted ${phone ? "min-h-11" : "min-h-7"}`}>
       <span className={`flex shrink-0 items-center ${phone ? "" : "w-6.5 justify-center"}`}><DeputyMark engine={engine} /></span>
@@ -417,7 +418,7 @@ function DeputyCaption({ engine, phone, started, stateWord, live, warn, open, to
  * the live turn is called what its settled row will be.
  */
 export function SeatSpeakerLine({ resumes, engine = "claude" }: { resumes?: { ask: string | null }; engine?: string }) {
-  const { t } = useLocale();
+  const { t } = useFeedSeatLocale();
   const phone = useIsMobile();
   const ask = resumes?.ask ? quoteHead(resumes.ask) : null;
   return (

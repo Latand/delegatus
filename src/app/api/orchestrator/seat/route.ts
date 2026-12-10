@@ -27,6 +27,9 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
+import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
+import { peekSeatTickState } from "@/lib/monitor/seatTickState";
+import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 
 import { productionIncumbentDependencies } from "./status/incumbent";
 
@@ -47,6 +50,8 @@ interface SeatStatus {
   lastFailure: SeatFailure | null;
   settledFailureRequestId: string | null;
   hostObservation: SeatHostObservation | null;
+  /** The standing block on the active seat's recovery, as the operator reads it. Owners only. */
+  recoveryAlarm: SeatRecoveryAlarmView | null;
   /** Whether the active seat's transcript is still on disk; false invites a
       resume or a replacement from the same draft surface. */
   exists: boolean;
@@ -170,6 +175,14 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     return { ...seat, title: task?.title ?? null, taskId: task?.taskId ?? null, hasNotes: task?.hasNotes ?? false };
   });
   const tick = active && requestWorkspaceScope(req)?.owner !== false ? seatTickSeed(project) : null;
+  /* Only an owner is offered the replacement, and the alarm's counts are read
+     only when a block is recorded for this very seat. */
+  let recoveryAlarm: SeatRecoveryAlarmView | null = null;
+  if (active?.conversationId && requestWorkspaceScope(req)?.owner !== false) {
+    try {
+      recoveryAlarm = seatRecoveryAlarmView({ project, state: peekSeatTickState(project), seat: active, registry: agentRegistry(), projectName: displayName, now: Date.now() });
+    } catch { /* An unreadable alarm shows nothing here; the board card still stands. */ }
+  }
   const status: SeatStatus = {
     project, displayName,
     seat: active,
@@ -177,6 +190,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     lastFailure: currentSeatFailure(failure, active, hostObservation) ? failure : null,
     settledFailureRequestId: failure?.clientRequestId ?? null,
     hostObservation,
+    recoveryAlarm,
     exists: active !== null && (active.path === null || fs.existsSync(active.path)),
     viewerMcpRegistered: viewerMcpRegistered(home, cwd),
     previous,

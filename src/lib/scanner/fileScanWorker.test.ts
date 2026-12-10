@@ -270,6 +270,31 @@ test.each([undefined, "resource", "complete"])("a non-bootstrap worker failure i
   expect(fs.readFileSync(path.join(directory, "attempts"), "utf8")).toBe("attempt\n");
 });
 
+test.skipIf(process.platform !== "linux")("a scan whose process passes its memory cap is ended and recorded", async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-scan-cap-state-"));
+  const previousState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  const { directory, workerPath } = fixtureWorker(`
+    import fs from "node:fs";
+    fs.writeFileSync("pid", String(process.pid));
+    const held = Array.from({ length: 24 }, () => Buffer.alloc(16 * 1024 ** 2, 7));
+    setInterval(() => held.length, 1000);
+  `);
+  try {
+    await expect(collectFileScanInWorker({ persist: false }, undefined, {
+      launch: { executable: process.execPath, workerPath }, cwd: directory, transcriptIndexScheduler: () => {},
+      memory: { capBytes: 250 * 1024 ** 2, intervalMs: 25 },
+    })).rejects.toThrow("memory cap");
+    const pid = Number(fs.readFileSync(path.join(directory, "pid"), "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    const { passState } = await import("@/lib/maintenance/passLedger");
+    expect(passState("file-scan").last).toMatchObject({ outcome: "memory-cap", errors: 1 });
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("production file scans use the worker boundary and test scans stay direct", () => {
   expect(fileScanWorkerEnabled({ NODE_ENV: "production" })).toBe(true);
   expect(fileScanWorkerEnabled({ NODE_ENV: "test" })).toBe(false);

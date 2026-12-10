@@ -3,6 +3,8 @@
 import { Loader2, Plus, RefreshCw } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
+import type { EngineStatus } from "@/components/onboarding/AgentMappingTable";
+
 import { accountSessionLeft, accountSignInAvailable, accountSignInPhase, AccountSignInBlock, AddAccountForm, useAccountSignIn } from "@/components/AccountsPanel";
 import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotFooterRow";
 import { antigravityCardState, AntigravitySignIn, type AntigravityAccount, type AntigravityCliPresence } from "@/components/onboarding/AntigravityAccount";
@@ -50,6 +52,48 @@ export function engineConnected(state: Pick<EngineAccountsState, "accounts">): b
     credential, since the engine cannot start either way. */
 export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: CliPresence): boolean {
   return cli !== "missing" && engineConnected(state);
+}
+
+/**
+ * What the agent mapping (the Settings page, the guide's Roles step) knows of
+ * Claude Code or Codex: the one place the three states are decided.
+ *
+ * - connected: a completed read shows an account with its credential present
+ *   (`authPresent`, or `authHealth` "authenticated"), and the command is not
+ *   missing. Limits play no part: a stale reading, `loginState` "idle" or a
+ *   window used up to 100 % leaves a signed-in account connected. A stale
+ *   reading is carried as `stale`, which only withholds the banner's move.
+ * - not connected: a completed read shows no such account, or the command is
+ *   missing.
+ * - not known yet: the first read is out, or the read failed or never answered.
+ *   The store keeps its status `ready` while a later read is out, so a state
+ *   already known stays during a refresh.
+ */
+export function engineStatus(state: Pick<EngineAccountsState, "accounts" | "active" | "status">, cli: CliPresence): EngineStatus {
+  if (cli === "missing") return { connected: false, missing: true, account: null };
+  if (state.status !== "ready") return { connected: false, unknown: state.status === "loading" ? "loading" : "failed", account: null };
+  const connected = engineConnected(state);
+  const account = engineAccount(state);
+  /* The reading that backs the status is stale when the account that speaks for the engine carries a quota reading the server
+     marked stale; an engine with no signed-in account is read through its accounts that do not confirm a sign-out. The
+     status still says what the read found. The mapping's banner offers no move on it (`AgentMappingTable`). */
+  const stale = connected
+    ? account?.limits?.freshness === "stale"
+    : state.accounts.some((candidate) => candidate.limits?.freshness === "stale" && candidate.authHealth !== "signed_out");
+  return { connected, account, ...(stale ? { stale: true } : {}) };
+}
+
+/** Antigravity's three states, from its recorded sign-in: connected once a check or a launch recorded the sign-in of an
+    installed `agy`; not connected when `agy` is missing or a check recorded it signed out; not known otherwise. A record
+    with no sign-in means no check has answered, and a launch counts it as signed in (`engineConnectedFrom`). A read
+    that is out or a running check reads `loading`; a read that failed, which leaves the command's presence unanswered,
+    reads `failed`. */
+export function antigravityEngineStatus(agy: { auth: "signed_in" | "signed_out" | "unknown"; loaded: boolean; probing?: boolean; cli?: CliPresence }, cli: CliPresence): EngineStatus {
+  if (cli === "missing") return { connected: false, missing: true, account: null };
+  if (cli === "found" && agy.auth === "signed_in") return { connected: true, account: null };
+  if (cli === "found" && agy.auth === "signed_out") return { connected: false, account: null };
+  const unknown = !agy.loaded || agy.probing ? "loading" : cli === null || agy.cli === null ? "failed" : "unrecorded";
+  return { connected: false, unknown, account: null };
 }
 
 /** The account whose windows the cost hints read: the active one when it is
@@ -189,7 +233,7 @@ function ProgramRow({ program, kind, words, action, wrap = false, children }: {
   children?: ReactNode;
 }) {
   return (
-    <li data-onboarding-engine={program} data-engine-state={kind} className="flex min-w-0 flex-col gap-2 px-4 py-3">
+    <li data-onboarding-engine={program} data-engine-state={kind} data-settings-unit="" className="flex min-w-0 flex-col gap-2 px-4 py-3">
       <div className={`flex min-w-0 items-center gap-x-3 ${wrap ? "flex-wrap gap-y-2" : ""}`}>
         <ProgramHead program={program} state={words} />
         {action ? <span data-settings-row-value="" className="flex shrink-0 items-center">{action}</span> : null}
@@ -314,7 +358,7 @@ function AccountLine({ state, account, now, signIn }: { state: EngineAccountsSta
   const loginBusy = engine === "claude" && state.accounts.some((candidate) => candidate.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(candidate.login.phase));
   const canSignIn = !connected && phase === null && accountSignInAvailable(engine, account);
   return (
-    <li data-onboarding-account={account.id} data-account-state={connected ? (low ? "low" : "ready") : phase === "running" ? "signing-in" : "needs-sign-in"} className="flex min-w-0 flex-col gap-1.5 py-1">
+    <li data-onboarding-account={account.id} data-account-state={connected ? (low ? "low" : "ready") : phase === "running" ? "signing-in" : "needs-sign-in"} data-settings-unit="" className="flex min-w-0 flex-col gap-1.5 py-1">
       <div data-program-dot-row="" className="flex min-h-8 min-w-0 items-center gap-3 max-sm:min-h-11">
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-center">
@@ -482,7 +526,7 @@ export function anyAgentSignedIn(claude: Pick<EngineAccountsState, "accounts">, 
   return engineReady(claude, cli.claude) || engineReady(codex, cli.codex) || antigravityCardState(antigravity, cli.antigravity ?? antigravity.cli) === "connected";
 }
 
-export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", onRecheck }: {
+export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", wsl = false, onRecheck, heading = true, framed = true }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   /** Antigravity's recorded sign-in and its check; the dialog owns it because the mapping rows read it too. */
@@ -495,7 +539,13 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
   now: number;
   /** The system Delegatus runs on: on Windows a row shows the PowerShell line, and Codex asks for WSL 2. */
   platform?: HostPlatform;
+  wsl?: boolean;
   onRecheck: () => unknown;
+  /** The step's own heading. A Settings page names the step in its back row and draws none. */
+  heading?: boolean;
+  /** The rows in their bordered list. A Settings page draws no box inside its surface, only the dividers, and its rows'
+      words stand in line with the page's own. */
+  framed?: boolean;
 }) {
   const { t } = useLocale();
   const stacked = useNarrowRows();
@@ -547,14 +597,17 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
   return (
     <div data-onboarding-accounts-step="" className="flex flex-col gap-3">
       <div>
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3">
-          <h2 className="text-title font-bold text-primary">{t("onboarding.engines.heading")}</h2>
-          {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
-        </div>
-        <p data-onboarding-accounts-lead="" className="mt-2 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
-        {pasteHint ? <p data-onboarding-recheck-hint="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
+        {heading ? (
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3">
+            <h2 className="text-title font-bold text-primary">{t("onboarding.engines.heading")}</h2>
+            {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
+          </div>
+        ) : offersRecheck ? <div data-settings-unit="" className="flex min-w-0 justify-end"><RecheckAll onClick={recheckAll} /></div> : null}
+        <p data-onboarding-accounts-lead="" data-settings-unit="" className={`${heading || offersRecheck ? "mt-2" : ""} text-pretty text-body leading-[1.45] text-secondary`}>{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
+        {wsl ? <p data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.wsl")}</p> : null}
+        {pasteHint ? <p data-onboarding-recheck-hint="" data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
-      <ul data-onboarding-programs="" className="flex flex-col divide-y divide-border rounded-[12px] border border-border bg-card">
+      <ul data-onboarding-programs="" className={`flex flex-col divide-y divide-border ${framed ? "rounded-[12px] border border-border bg-card" : "-mx-4"}`}>
         <AccountsRow state={claude} cli={cli.claude} install={installs.claude} installer={installer.claude} now={now} platform={platform} primary={next === "claude"} lead={lead && !installing} stacked={stacked} />
         <AccountsRow state={codex} cli={cli.codex} install={installs.codex} installer={installer.codex} now={now} platform={platform} primary={next === "codex"} lead={lead && !installing} stacked={stacked} />
         <AntigravityRow agy={antigravity} cli={agyCli} install={installs.antigravity} installer={installer.antigravity} platform={platform} onHost={here} primary={next === "antigravity"} stacked={stacked} />

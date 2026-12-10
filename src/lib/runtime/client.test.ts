@@ -394,7 +394,8 @@ test("guarded recovery wire admits its fences on the current runtime and cancels
     const client = new UnixRuntimeHostClient(socketPath);
     const session = journal.readSession({ conversationId })!;
     const fence = { revision: session.revision, writerClaim: session.writerClaim! };
-    const recovery = { pipelineId: "fixture-pipeline", stageId: "build", attempt: 1, turnTs: 1000.25, controlGeneration: null };
+    const recovery = { pipelineId: "fixture-pipeline", stageId: "build", attempt: 1, turnTs: 1000.25, controlGeneration: null,
+      launchId: "wire-launch" };
     const killed = await client.command({ kind: "kill", operationId: "guarded-kill-wire", idempotencyKey: "guarded-kill-wire", conversationId,
       sessionKey: session.sessionKey, onlyIfIdle: fence, providerRecovery: recovery });
     expect(killed.receipt.status).toBe("queued");

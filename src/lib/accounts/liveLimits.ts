@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
-import { creditGuardUsedPercent, retainCreditGuardEvidence } from "./creditGuard";
+import { creditGuardUsedPercent } from "./creditGuard";
 import { accountCreditGuardBlock } from "./creditPolicy";
 
 import type { ClaudeAccount } from "@/lib/accounts/claude";
 import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
-import { gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
+import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileClaudeQuota, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
+import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
 import { forgetCachedLimits } from "@/lib/limits";
@@ -59,13 +59,12 @@ export function recordLiveObservation(
   deps: LiveLimitsDeps = {},
 ): DurableQuotaObservation {
   const registry = deps.registry ?? agentRegistry();
-  if (observation.engine === "codex") {
-    const previous = registry.quotaObservations?.("codex").find(item => item.accountId === observation.accountId);
-    if (previous && observation.observedAt < Date.parse(previous.observedAt)) return previous;
-    observation = { ...observation, limits: retainCreditGuardEvidence(previous?.limits, observation.limits,
-      observation.authenticated && observation.provenance.source === "live") };
-  }
-  const durable = durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
+  const previous = registry.quotaObservations?.(observation.engine).find(item => item.accountId === observation.accountId);
+  const durable = observation.engine === "codex"
+    ? reconcileCodexQuota(observation, previous, LIVE_READ_BOOT_ID)
+    : observation.engine === "claude" ? reconcileClaudeQuota(observation, previous, LIVE_READ_BOOT_ID)
+      : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
+  if (durable === previous) return durable;
   registry.recordQuotaObservation(durable);
   if (observation.engine === "codex") void Promise.resolve(kickStructuredDeliveryQueue()).catch(error => {
     console.error("[account limits] paid-credit guard reconciliation deferred", error);
@@ -141,14 +140,16 @@ export function exhaustionNeedsLiveRead(
   now: number,
   model?: string | null,
 ): boolean {
-  if (!observation?.authenticated || !observation.limits) return false;
+  if (!observation || !observation.limits || observation.authenticated === false && codexSignOutConfirmed(observation)) return false;
   const threshold = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits) ? creditGuardUsedPercent() : 100;
   const exhausted = gatingWindows(observation.engine, observation.limits, model)
     .flatMap((entry) => entry.value && entry.value.usedPercent >= threshold ? [entry.value] : []);
   if (!exhausted.length) return false;
-  if (observation.provenance.source !== "live") return true;
   const nowSeconds = Math.floor(now / 1_000);
-  return exhausted.some((window) => window.resetsAt === null || window.resetsAt <= nowSeconds);
+  return exhausted.some(window => {
+    const source = observation.engine === "codex" ? window.source ?? observation.provenance.source : observation.provenance.source;
+    return source !== "live" || window.resetsAt === null || window.resetsAt <= nowSeconds;
+  });
 }
 
 type AdmissionRead = { at: number; read: Promise<void> };

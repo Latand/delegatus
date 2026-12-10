@@ -22,7 +22,7 @@ import { shortId } from "@/lib/shortIds";
 import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, writePublicationCheckReceipt } from "../git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
 import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
 import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
 
@@ -2465,14 +2465,23 @@ test.each(["pure", "assertion", "privacy", "started", "cleanup"] as const)("admi
 test.each([1, 3] as const)("capability %i uses its own publication path and lands one push", async capability => {
   const box = await publishSandbox();
   const execPath = process.execPath;
+  const { CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS } = process.env;
+  const ledger = path.join(box.root, "privacy-wait");
+  const acquireSlot = capability === 3 ? installedPrivacyAdmission() : undefined;
+  let owner: PublicationPrivacySlot | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  let observedWait = false;
   const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const inheritedBun = process.env.LLV_GATE_BUN;
   const containerRuntime = "/usr/local/bin/bun-container";
   try {
+    delete process.env.CI;
+    process.env.LLV_GATE_LOCK_DIR = path.join(box.root, "locks");
+    fs.mkdirSync(ledger);
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0 }));
     fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
     fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
     const head = await box.commit("change.txt", "accepted work\n");
@@ -2496,10 +2505,22 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
           expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
           expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
         }
+        if (acquireSlot) {
+          owner = await acquireSlot();
+          process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify([ledger]);
+          watcher = fs.watch(ledger, () => {
+            if (!owner || !fs.readdirSync(ledger).some(file => file.endsWith(".json"))) return;
+            observedWait = true;
+            owner.release();
+            owner = undefined;
+          });
+        }
         writePublicationCheckReceipt(env!.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(env!), "a".repeat(64), {}, 1, 123_456);
         return { code: 0, stdout: "", stderr: "" };
       }
       if (command === "git" && args[0] === "push") {
+        expect(observedWait).toBe(Boolean(acquireSlot));
+        expect(env?.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED).toBe(acquireSlot ? "1" : undefined);
         pushes.push(options?.timeoutMs ?? 0);
       }
       return realExec(command, args, cwd, env, options);
@@ -2514,6 +2535,12 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     expect(pushes).toEqual([(capability === 3 ? PUBLICATION_TRANSPORT_HOOK_MS : PUBLICATION_TRANSPORT_MS) + PUBLICATION_PACK_MARGIN_MS]);
     expect(await box.originHead()).toBe(head);
   } finally {
+    watcher?.close();
+    owner?.release();
+    for (const [name, value] of Object.entries({ CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     if (inheritedReceipt === undefined) delete process.env.LLV_GATE_PUBLICATION_RECEIPT;
     else process.env.LLV_GATE_PUBLICATION_RECEIPT = inheritedReceipt;
     if (inheritedBun === undefined) delete process.env.LLV_GATE_BUN;
@@ -2758,13 +2785,17 @@ for (const scenario of [
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 }, 60_000);
 
-test.each([false, true])("a historical candidate gate uses the current checkpoint comparator and preserves refusal=%s", async refused => {
+test.each([
+  { refused: false, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: true, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueResume: 1 } },
+])("a historical candidate uses canonical preparation ($capabilities, refusal=$refused)", async ({ refused, capabilities }) => {
   const box = await publishSandbox();
   try {
     const scripts = path.join(box.subject.worktreeDir, "scripts"); fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// historical publication gate\n");
     fs.writeFileSync(path.join(scripts, "local-gate-tests.ts"), "// historical deferred-write comparator\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), '{"publicationPrepare":0,"publicationCheckpoints":0}\n');
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify(capabilities));
     const head = await box.commit("change.txt", "accepted work\n");
     let prepared = 0, pushed = 0, observed: Partial<NodeJS.ProcessEnv> | undefined;
     const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);

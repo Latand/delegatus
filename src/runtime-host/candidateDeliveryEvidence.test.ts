@@ -71,20 +71,8 @@ function editedRow(id: string, edit: (row: Record<string, unknown>) => void, col
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-delivery-evidence-"));
   dataset = buildRegistryPerformanceDataset(path.join(root, "state"), scaledRegistryPerformanceShape(0.02),
-    { sessionsRoot: path.join(root, "sessions") });
+    { sessionsRoot: path.join(root, "sessions"), openDeliveriesToWorker: true });
   openIds = [...dataset.pendingDeliveryIds, ...dataset.uncertainDeliveryIds];
-  /* The dataset addresses every open delivery to an old, dead conversation.
-     Two pending and two uncertain ones are addressed to a live worker's
-     conversation instead, written as the store updates an existing hot row,
-     before any registry opens. */
-  const seed = new Database(dataset.filename);
-  const living = (seed.query<{ id: string }, [string]>("SELECT row_key AS id FROM registry_records WHERE collection='conversations' AND json_extract(value_json,'$.generations[#-1].id')=?").get(dataset.workers[0]!.sessionId))!.id;
-  for (const id of [...dataset.pendingDeliveryIds.slice(0, 2), ...dataset.uncertainDeliveryIds.slice(0, 2)]) {
-    seed.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.conversationId',?) WHERE collection='heldDeliveries' AND row_key=?").run(living, id);
-    const stored = seed.query<{ id: string }, [string]>("SELECT json_extract(value_json,'$.conversationId') AS id FROM registry_records WHERE collection='heldDeliveries' AND row_key=?").get(id);
-    if (stored?.id !== living) throw new Error(`open delivery ${id} is not a hot row`);
-  }
-  seed.close();
   const census = new Database(dataset.filename, { readonly: true });
   retainedIds = census.query<{ row_key: string }, []>("SELECT row_key FROM registry_records WHERE collection='heldDeliveries'").all().map(row => row.row_key);
   launchIds = census.query<{ row_key: string }, []>("SELECT row_key FROM registry_records WHERE collection='receipts' AND json_extract(value_json,'$.state')='path-pending'").all().map(row => row.row_key);
@@ -123,6 +111,7 @@ afterAll(() => {
 test("the seeded registry holds open deliveries to dead and to living recipients", () => {
   expect(openIds.length).toBe(24);
   expect(deadIds.size).toBe(20);
+  expect(openIds.filter(id => !deadIds.has(id))).toEqual(dataset.livingRecipientDeliveryIds);
   expect(launchIds.length).toBeGreaterThan(0);
 });
 

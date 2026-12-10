@@ -125,6 +125,9 @@ export function admitOrchestratorRelay(
     return relayRefused(seat ? "sender_seat_without_project" : "sender_not_authorized",
       "only a designated orchestrator seat, the voice gateway, a verified owner relay or the operator may send to an orchestrator");
   }
+  const forward = owner ? handoff?.forward : undefined;
+  if (forward && (canonicalOrchestratorProject(forward.project) !== canonicalOrchestratorProject(project) || !forward.messages.length))
+    return refused("owner_forward_unresolved", "The forward needs message text and the project named by the owner.", 409);
   // A seat relays words, not delivery metadata or a gateway's correlation claim.
   // Refuse rather than silently changing the instruction being forwarded.
   if (seat && /<!--\s*llv:|\[bridge\b/i.test(text)) {

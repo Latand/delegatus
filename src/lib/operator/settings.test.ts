@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
+import { operatorDiskCleanerEnabled, operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
 
 /* docs/design/orchestrator-reports.md §4.2: one server-side operator setting
    the client writes, and every agent-facing surface reads. */
@@ -26,7 +26,7 @@ afterEach(() => {
 test("nothing is known until a client reports it", () => {
   expect(operatorLocale()).toBeNull();
   expect(operatorTimeZone()).toBeNull();
-  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null });
+  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
 });
 
 test("a chosen language and a time zone are stored and read back", () => {
@@ -64,7 +64,7 @@ test("an older settings file can carry unknown keys", () => {
     locale,
     legacyExtension: { enabled: true },
   }));
-  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null });
+  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
 });
 
 test("reads copy the outer settings while retaining the cached nested values", () => {
@@ -99,4 +99,15 @@ test("a saved opt-out survives independent language and time zone writes", () =>
   updateOperatorSettings({ locale: "uk", timeZone: "Europe/Kyiv" });
   updateOperatorSettings({ commitAttribution: false }, "2026-11-26T16:20:00Z");
   expect(readOperatorSettings().commitAttribution).toEqual({ value: false, changedAt });
+});
+
+test("the disk cleaner switch is on until the operator turns it off, and is read live", () => {
+  expect(operatorDiskCleanerEnabled()).toBeTrue();
+  updateOperatorSettings({ diskCleaner: false }, "2026-11-30T14:00:00.000Z");
+  expect(operatorDiskCleanerEnabled()).toBeFalse();
+  expect(readOperatorSettings().diskCleaner).toEqual({ value: false, changedAt: "2026-11-30T14:00:00.000Z" });
+  /* Another process, such as the sweep helper, reads the file it was written to. */
+  fs.writeFileSync(path.join(sandbox, "operator-settings.json"),
+    JSON.stringify({ schemaVersion: 1, diskCleaner: { value: true, changedAt: "2026-11-30T14:05:00.000Z" } }));
+  expect(operatorDiskCleanerEnabled()).toBeTrue();
 });

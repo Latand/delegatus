@@ -1,7 +1,12 @@
+import fs from "node:fs";
+import { writeJsonDurably } from "@/lib/state/durableJson";
 import { procBackend } from "@/lib/proc";
 import {
+  assertApprovedRevision,
+  DeploymentRevisionRefused,
   isCanonicalBranchRef,
   isExactRevision,
+  isRevisionPrefix,
   REQUESTED_REVISION_REFUSAL,
 } from "@/lib/runtime/canonicalRevision";
 import type {
@@ -18,6 +23,8 @@ import type {
 } from "@/lib/runtime/contracts";
 import { CandidateBuildRefusal, RuntimeIdempotencyConflictError } from "@/lib/runtime/contracts";
 
+import { stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { RuntimeJournal } from "./journal";
 
 /** The generation identity the running runtime-host process booted from.
@@ -35,6 +42,14 @@ export interface RuntimeHostHandoffContext {
   previous: RuntimeHostGeneration;
 }
 
+export type PromotedHealth = ViewerHealthEvidence & {
+  handoffCommit?: {
+    guard: NonNullable<Parameters<RuntimeJournal["updateViewerDeployment"]>[2]>;
+    deadline: number;
+    release(): void;
+  };
+};
+
 export interface ViewerDeploymentAdapter {
   servingProgress?(): string | null;
   /** Durably stages the candidate image as the successor runtime-host
@@ -49,7 +64,7 @@ export interface ViewerDeploymentAdapter {
       durable startup phases plus a matching framed-protocol response. */
   verifyRuntimeHostSuccessor(candidate: ViewerReleaseIdentity): Promise<ViewerRuntimeHostHandoffEvidence>;
   reconcile(): Promise<void>;
-  resolveRevision(revision: string): Promise<string>;
+  resolveRevision(revision: string, trackedBranch?: boolean): Promise<string>;
   buildCandidate(deploymentId: string, revision: string): Promise<ViewerReleaseIdentity>;
   startCandidate(candidate: ViewerReleaseIdentity): Promise<void>;
   currentRelease(): Promise<ViewerReleaseIdentity | null>;
@@ -57,7 +72,7 @@ export interface ViewerDeploymentAdapter {
   reconcileMcpRuntime(revision: string): Promise<ViewerMcpRuntimeReconciliation | null>;
   verifyCandidate(candidate: ViewerReleaseIdentity): Promise<ViewerHealthEvidence>;
   promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence>;
-  verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<ViewerHealthEvidence>;
+  verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<PromotedHealth>;
   candidateLog(candidate: ViewerReleaseIdentity): Promise<string[]>;
   rollback(
     previous: ViewerReleaseIdentity,
@@ -90,12 +105,35 @@ export interface ViewerDeploymentCoordinatorOptions {
 }
 
 function validRequestedRevision(revision: string): boolean {
-  return revision === "origin/main" || isExactRevision(revision) || isCanonicalBranchRef(revision);
+  return revision === "origin/main" || isExactRevision(revision) || isRevisionPrefix(revision) || isCanonicalBranchRef(revision);
 }
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "viewer deployment failed";
-  return message.replace(/[\r\n]+/g, " ").slice(0, 500);
+  const redacted = redactMonitorText(message
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\/(?:home\/[^/\s]+|Users\/[^/\s]+|root|tmp|var\/folders|private\/var|opt)\/[^\r\n"'<>|,;]*/g, "[redacted-path]")
+    .replace(/\b(?:getaddrinfo\s+)?(?:ENOTFOUND|EAI_AGAIN)\s+[^\s,;]+/gi, match => `${match.slice(0, match.lastIndexOf(" "))} [redacted-host]`)
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!js\b)[a-z]{2,}\b/gi, "[redacted-host]"));
+  return redacted.slice(0, 500);
+}
+
+class RefusalTransitionWriteError extends Error {
+  constructor(readonly writeError: unknown) {
+    super("candidate refusal journal transition could not be committed");
+  }
+}
+
+async function writeRefusalTransition<T>(write: () => T): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try { return write(); }
+    catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise<void>(resolve => setTimeout(resolve, 20));
+    }
+  }
+  throw new RefusalTransitionWriteError(lastError);
 }
 
 /** Journal rows written before a field existed replay through here, so every
@@ -126,6 +164,13 @@ function mcpRuntimeStatusWithHealth(status: ViewerDeploymentStatus, evidence: Vi
 
 const SERVING_CANCELLED = "serving verification cancelled by operator";
 
+interface HandoffRecovery {
+  deploymentId: string;
+  revision: string;
+  reason: string;
+  restored?: ViewerMcpRuntimePublicationEvidence;
+}
+
 export class ViewerDeploymentCoordinator {
   private readonly servingWaits = new Map<string, AbortController>();
   private readonly tasks = new Map<string, Promise<void>>();
@@ -153,11 +198,22 @@ export class ViewerDeploymentCoordinator {
 
   async requestViewerDeployment(request: ViewerDeploymentRequest): Promise<ViewerDeploymentReceipt> {
     if (request.reconcileOnly !== undefined && typeof request.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
-    const requested = request.ref?.trim() || request.revision?.trim() || this.defaultRevision;
+    const requested = request.trackedRevision?.toLowerCase() ?? (request.ref?.trim() || request.revision?.trim() || this.defaultRevision);
     if (!request.idempotencyKey || request.idempotencyKey.length > 200 || /[\r\n]/.test(request.idempotencyKey)) throw new Error("deployment idempotencyKey is invalid");
+    if (request.trackedRevision !== undefined && (request.ref !== undefined || request.revision !== undefined
+      || !/^[0-9a-f]{7,40}$/.test(requested))) throw new Error(REQUESTED_REVISION_REFUSAL);
+    if (request.approvedRevision !== undefined && (request.trackedRevision === undefined || !isExactRevision(request.approvedRevision))) {
+      throw new Error("a grant requires a tracked target and a full approved SHA");
+    }
     if (!validRequestedRevision(requested)) throw new Error(REQUESTED_REVISION_REFUSAL);
     if (request.reconcileOnly) return this.journal.reconcileViewerDeployment(request.idempotencyKey, requested);
-    return this.runAdmissionExclusive(() => this.admit(request));
+    return this.runAdmissionExclusive(async () => {
+      try { return await this.admit(request, requested); }
+      catch (error) {
+        if (!(error instanceof DeploymentRevisionRefused)) throw error;
+        return this.journal.reconcileViewerDeployment(request.idempotencyKey, requested, error);
+      }
+    });
   }
 
   async findViewerDeploymentByIdempotencyKey(idempotencyKey: string): Promise<ViewerDeploymentStatus | null> {
@@ -181,21 +237,14 @@ export class ViewerDeploymentCoordinator {
     return cancelled;
   }
 
-  private async admit(request: ViewerDeploymentRequest): Promise<ViewerDeploymentReceipt> {
-    if (!request.idempotencyKey || request.idempotencyKey.length > 200 || /[\r\n]/.test(request.idempotencyKey)) {
-      throw new Error("deployment idempotencyKey is invalid");
-    }
-    /* #1033: a caller may name a canonical branch instead of carrying a SHA.
-       Either way the adapter resolves it, and the journal below records the
-       exact commit that was resolved. */
-    const requestedRevision = request.ref?.trim() || request.revision?.trim() || this.defaultRevision;
-    if (!validRequestedRevision(requestedRevision)) throw new Error(REQUESTED_REVISION_REFUSAL);
+  private async admit(request: ViewerDeploymentRequest, requestedRevision: string): Promise<ViewerDeploymentReceipt> {
     /* Replay first: a retry after a lost response presents the same idempotency
        key, and the original receipt is the record that this key was admitted
        once. */
     const existing = this.journal.viewerDeploymentByIdempotencyKey(request.idempotencyKey);
     if (existing) {
       if (existing.requestedRevision !== requestedRevision) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another deployment");
+      if (request.approvedRevision !== undefined && request.approvedRevision !== existing.revision) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another deployment");
       if (!existing.terminal
         && existing.owner.pid === this.owner.pid
         && existing.owner.startIdentity === this.owner.startIdentity) {
@@ -204,10 +253,15 @@ export class ViewerDeploymentCoordinator {
       return { state: "accepted", deploymentId: existing.deploymentId, revision: existing.revision, replayed: true };
     }
     this.journal.assertViewerDeploymentOpen(request.idempotencyKey, requestedRevision);
+    const tracked = request.trackedRevision !== undefined || isRevisionPrefix(requestedRevision);
+    const prefixTarget = tracked ? await this.adapter.resolveRevision(requestedRevision, true) : null;
+    if (prefixTarget !== null && (!isExactRevision(prefixTarget) || !prefixTarget.startsWith(requestedRevision.toLowerCase()))) {
+      throw new Error("canonical repository did not resolve the requested commit prefix");
+    }
+    if (prefixTarget !== null) assertApprovedRevision(request.approvedRevision, prefixTarget);
     const active = this.journal.activeViewerDeployment();
     if (active) {
-      const requested = requestedRevision.toLowerCase();
-      if (/^[0-9a-f]{7,40}$/.test(requested) && active.revision.toLowerCase().startsWith(requested)) {
+      if (active.revision === (prefixTarget ?? requestedRevision)) {
         const joined = await this.journal.joinActiveViewerDeployment({
           idempotencyKey: request.idempotencyKey,
           requestedRevision,
@@ -217,7 +271,7 @@ export class ViewerDeploymentCoordinator {
       }
       return { state: "busy", deploymentId: active.deploymentId, revision: active.revision };
     }
-    const revision = await this.adapter.resolveRevision(requestedRevision);
+    const revision = prefixTarget ?? await this.adapter.resolveRevision(requestedRevision);
     if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error("canonical repository did not resolve an immutable commit SHA");
 
     const receipt = this.journal.admitViewerDeployment({ idempotencyKey: request.idempotencyKey, requestedRevision, revision }, this.owner);
@@ -281,11 +335,33 @@ export class ViewerDeploymentCoordinator {
     await this.adapter.reconcile();
     const active = this.journal.activeViewerDeployment();
     if (!active) return null;
+    if ((active.phase as string) === "waiting-for-artifact") {
+      // Explicit-SHA artifact waits were retired. Keep their recorded reason
+      // and close the journal row without ever entering the deployment runner.
+      const legacy = active as unknown as { artifactWait?: { detail?: unknown; since?: unknown } };
+      const reason = typeof legacy.artifactWait?.detail === "string" ? legacy.artifactWait.detail
+        : active.error && !active.error.startsWith("unsupported deployment phase:") ? active.error
+        : "This explicit update was waiting for artifact verification";
+      return this.recoveryUpdate(active, {
+        phase: "failed", terminal: true,
+        error: reason,
+      });
+    }
     const sameOwner = active.owner.pid === this.owner.pid && active.owner.startIdentity === this.owner.startIdentity;
     if (!sameOwner && this.ownerAlive(active.owner)) return active;
-    const claimed = sameOwner ? active : this.journal.updateViewerDeployment(active.deploymentId, { owner: this.owner });
-    this.start(claimed);
-    return claimed;
+    if (!sameOwner) {
+      // A busy recovery must leave the host listener free to start. The old
+      // owner was proved gone and the compare-and-swap rechecks its row.
+      if (!this.tasks.has(active.deploymentId)) {
+        const task = this.recoveryUpdate(active, { owner: this.owner }).then(async row => { if (this.owns(row)) await this.run(row); })
+          .catch(error => this.log(`[viewer deployment] ${safeError(error)}`))
+          .finally(() => this.tasks.delete(active.deploymentId));
+        this.tasks.set(active.deploymentId, task);
+      }
+      return this.journal.viewerDeployment(active.deploymentId);
+    }
+    this.start(active);
+    return active;
   }
 
   async waitForDeployment(deploymentId: string): Promise<ViewerDeploymentStatus | null> {
@@ -333,19 +409,94 @@ export class ViewerDeploymentCoordinator {
     this.tasks.set(status.deploymentId, task);
   }
 
+  // One operation can own promotion. Its fallback must survive a locked
+  // runtime journal and a controller restart. Only the matching active row
+  // reads this slot. The next operation replaces it.
+  private memoryRecovery?: HandoffRecovery;
+
+  private handoffRecovery(status: ViewerDeploymentStatus): HandoffRecovery | undefined {
+    let record = this.memoryRecovery;
+    if (this.journal.filename !== ":memory:") {
+      try { record = JSON.parse(fs.readFileSync(this.journal.filename + ".handoff-recovery", "utf8")); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return;
+      }
+    }
+    if (record?.deploymentId === status.deploymentId && record.revision === status.revision) return record;
+  }
+
+  private saveRecovery(status: ViewerDeploymentStatus, reason: string, restored?: ViewerMcpRuntimePublicationEvidence) {
+    const record = { deploymentId: status.deploymentId, revision: status.revision, reason, restored };
+    if (this.journal.filename === ":memory:") this.memoryRecovery = record;
+    else writeJsonDurably(this.journal.filename + ".handoff-recovery", record);
+  }
+
+  /** A pending rollback has no commit budget left. Keep one retry at a time,
+   * with a capped delay and no held transaction. Re-read after an uncertain
+   * reply before retrying the same journal transition. */
+  private async recoveryUpdate(status: ViewerDeploymentStatus, change: Parameters<RuntimeJournal["updateViewerDeployment"]>[1]) {
+    let delay = 25;
+    for (;;) {
+      try {
+        return this.journal.updateViewerDeployment(status.deploymentId, change, commit => commit(), status.revisionNumber);
+      } catch (error) {
+        const latest = this.journal.viewerDeployment(status.deploymentId);
+        if (latest && latest.revisionNumber !== status.revisionNumber) return latest;
+        if (!stateLockDeferral(error)) throw error;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 1000);
+      }
+    }
+  }
+
+  private owns(status: ViewerDeploymentStatus) {
+    return status.owner.pid === this.owner.pid && status.owner.startIdentity === this.owner.startIdentity;
+  }
+
+  private async restore(status: ViewerDeploymentStatus, cause: string) {
+    if (!status.previous || !status.candidate) throw new Error("rollback release identity is missing");
+    const recorded = await this.recordCandidateLog(status);
+    if (recorded.terminal || recorded.phase !== "rolling-back" || !this.owns(recorded)) return recorded;
+    const runtime = mcpRuntimeStatus(recorded);
+    if (!runtime.previous) throw new Error("rollback MCP runtime identity is missing");
+    let publication = this.handoffRecovery(recorded)?.restored;
+    if (publication) {
+      const serving = await this.adapter.currentRelease();
+      const mcp = await this.adapter.currentMcpRuntime();
+      if (publication.action !== "restore" || publication.durable !== true
+        || publication.revision !== runtime.previous.revision || publication.artifactDigest !== runtime.previous.artifactDigest
+        || publication.source !== runtime.previous.source || publication.releaseId !== runtime.previous.releaseId
+        || serving?.revision !== status.previous.revision || serving.container !== status.previous.container
+        || serving.image !== status.previous.image || serving.endpoint !== status.previous.endpoint
+        || mcp.revision !== runtime.previous.revision || mcp.source !== runtime.previous.source
+        || mcp.artifactDigest !== runtime.previous.artifactDigest || mcp.releaseId !== runtime.previous.releaseId) {
+        throw new Error("serving identity changed after rollback");
+      }
+    } else {
+      publication = await this.adapter.rollback(status.previous, status.candidate, runtime.previous);
+      this.saveRecovery(recorded, cause, publication);
+    }
+    await this.adapter.retire(status.candidate);
+    return this.recoveryUpdate(recorded, {
+      phase: "rolled-back", terminal: true, error: cause,
+      mcpRuntime: { ...runtime, publications: [...runtime.publications, publication] },
+    });
+  }
+
   private async recordCandidateLog(status: ViewerDeploymentStatus): Promise<ViewerDeploymentStatus> {
     if (!status.candidate || status.candidateLog !== undefined || status.candidateLogError !== undefined) return status;
     let update: Pick<ViewerDeploymentStatus, "candidateLog"> | Pick<ViewerDeploymentStatus, "candidateLogError">;
     try { update = { candidateLog: await this.adapter.candidateLog(status.candidate) }; }
     catch (error) { update = { candidateLogError: safeError(error) }; }
-    try { return this.journal.updateViewerDeployment(status.deploymentId, update); }
-    catch { return status; } // A diagnostic write must never prevent rollback.
+    try { return this.journal.updateViewerDeployment(status.deploymentId, update, commit => commit(), status.revisionNumber); }
+    catch { return this.journal.viewerDeployment(status.deploymentId) ?? status; } // A diagnostic write must never prevent rollback.
   }
 
   private async run(initial: ViewerDeploymentStatus): Promise<void> {
     let status = initial;
     try {
-      while (!status.terminal) {
+      while (!status.terminal && this.owns(status)) {
         if (status.phase === "admitted") {
           status = this.journal.updateViewerDeployment(status.deploymentId, { phase: "building" });
           continue;
@@ -372,17 +523,32 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "candidate-health") {
           if (!status.candidate) throw new Error("candidate identity is missing");
-          const evidence = await this.adapter.verifyCandidate(status.candidate);
-          const health = [...status.health, evidence];
+          // A crash after persisting a refusal and before retirement must
+          // resume cleanup from that durable decision, never verify again.
+          const priorRefusal = status.error && status.health.at(-1)?.ok === false
+            ? status.health.at(-1) : undefined;
+          const evidence = priorRefusal ?? await this.adapter.verifyCandidate(status.candidate);
+          const health = priorRefusal ? status.health : [...status.health, evidence];
           if (!evidence.ok) {
-            await this.adapter.retire(status.candidate);
-            status = this.journal.updateViewerDeployment(status.deploymentId, {
+            const refusal = priorRefusal
+              ? status.error!
+              : evidence.detail ?? "candidate health gate failed";
+            /* Keep the diagnosis and its evidence durable before retirement:
+               image cleanup can fail, and must never replace the reason the
+               candidate was refused. */
+            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
               health,
+              error: refusal,
+              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
+            }));
+            let error = refusal;
+            try { await this.adapter.retire(status.candidate!); }
+            catch (cleanupError) { error += `; candidate cleanup failed: ${safeError(cleanupError)}`; }
+            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
               phase: "failed",
               terminal: true,
-              error: evidence.detail ?? "candidate health gate failed",
-              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
-            });
+              error,
+            }));
             continue;
           }
           const previous = await this.adapter.currentRelease();
@@ -415,34 +581,46 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "post-promotion-health") {
           if (!status.candidate) throw new Error("candidate identity is missing");
+          const interrupted = this.handoffRecovery(status);
+          if (interrupted) throw new Error(interrupted.reason);
           if (status.error === SERVING_CANCELLED) throw new Error(SERVING_CANCELLED);
           const wait = new AbortController();
           this.servingWaits.set(status.deploymentId, wait);
-          let evidence: ViewerHealthEvidence;
+          let handoffCommit: PromotedHealth["handoffCommit"];
           try {
-            evidence = await this.adapter.verifyPromoted(status.candidate, wait.signal);
+            const { handoffCommit: acceptance, ...evidence } = await this.adapter.verifyPromoted(status.candidate, wait.signal);
+            handoffCommit = acceptance;
             wait.signal.throwIfAborted();
-          } finally {
-            this.servingWaits.delete(status.deploymentId);
-          }
-          const health = [...status.health, evidence];
-          if (evidence.ok) {
+            const health = [...status.health, evidence];
+            if (!evidence.ok) {
+              status = this.journal.updateViewerDeployment(status.deploymentId, {
+                health, phase: "rolling-back", error: evidence.detail ?? "post-promotion health gate failed",
+              });
+              continue;
+            }
             if (!status.previous) throw new Error("previous release identity is missing");
             await this.adapter.retainOnly([status.candidate, status.previous]);
-            status = this.journal.updateViewerDeployment(status.deploymentId, {
-              error: null,
-              health,
-              phase: "host-handoff",
-              terminal: false,
-              mcpRuntime: mcpRuntimeStatusWithHealth(status, evidence),
-            });
-            continue;
+            wait.signal.throwIfAborted();
+            const update = { error: null, health, phase: "host-handoff" as const, terminal: false,
+              mcpRuntime: mcpRuntimeStatusWithHealth(status, evidence) };
+            if (acceptance) {
+              this.saveRecovery(status, "historical handoff commit interrupted");
+              const checkDeadline = () => {
+                if (performance.now() >= acceptance.deadline) throw new Error("historical handoff commit deadline expired");
+              };
+              // Retry only admission. The journal and every partial reservation
+              // have unwound before the asynchronous backoff. Recheck custody
+              // on every attempt under the original promoted-health deadline.
+              status = await waitForStateLock("runtime.handoff.commit", () => {
+                checkDeadline();
+                return this.journal.updateViewerDeployment(status.deploymentId, update, (commit, db) =>
+                  acceptance.guard(() => { checkDeadline(); commit(); }, db), status.revisionNumber);
+              }, { signal: wait.signal, waitMs: acceptance.deadline - performance.now() });
+            } else status = this.journal.updateViewerDeployment(status.deploymentId, update);
+          } finally {
+            this.servingWaits.delete(status.deploymentId);
+            handoffCommit?.release();
           }
-          status = this.journal.updateViewerDeployment(status.deploymentId, {
-            health,
-            phase: "rolling-back",
-            error: evidence.detail ?? "post-promotion health gate failed",
-          });
           continue;
         }
         if (status.phase === "host-handoff") {
@@ -472,24 +650,27 @@ export class ViewerDeploymentCoordinator {
           continue;
         }
         if (status.phase === "rolling-back") {
-          if (!status.previous || !status.candidate) throw new Error("rollback release identity is missing");
-          status = await this.recordCandidateLog(status);
-          const runtime = mcpRuntimeStatus(status);
-          if (!runtime.previous) throw new Error("rollback MCP runtime identity is missing");
-          const publication = await this.adapter.rollback(status.previous!, status.candidate!, runtime.previous);
-          await this.adapter.retire(status.candidate!);
-          status = this.journal.updateViewerDeployment(status.deploymentId, {
-            phase: "rolled-back",
-            terminal: true,
-            mcpRuntime: { ...runtime, publications: [...runtime.publications, publication] },
-          });
+          status = await this.restore(status, status.error ?? "post-promotion health gate failed");
           continue;
         }
         throw new Error(`unsupported deployment phase: ${status.phase}`);
       }
     } catch (error) {
+      if (error instanceof RefusalTransitionWriteError) {
+        /* Keep the refusal path active for recovery. In particular, never let
+           generic failure cleanup retire a candidate before its diagnosis is
+           durable, or replace a saved refusal after terminal-write contention. */
+        this.log(`[viewer deployment] ${status.deploymentId} refusal transition deferred: ${safeError(error.writeError)}`);
+        return;
+      }
       const message = safeError(error);
       const latest = this.journal.viewerDeployment(status.deploymentId) ?? status;
+      if (latest.terminal || !this.owns(latest)) return;
+      if (latest.phase === "host-handoff" && status.phase === "post-promotion-health") {
+        // The guarded journal commit landed before its reply was lost.
+        await this.run(latest);
+        return;
+      }
       if (latest.phase === "host-handoff") {
         /* The Viewer has already published, so this failure records the split
            loudly and releases deployment admission. Retaining an active row
@@ -513,26 +694,18 @@ export class ViewerDeploymentCoordinator {
           ? `${latest.error}; first rollback attempt failed: ${message}`
           : message;
         try {
-          const rolling = latest.phase === "rolling-back"
-            ? latest
-            : this.journal.updateViewerDeployment(latest.deploymentId, { phase: "rolling-back", error: message });
-          const recorded = await this.recordCandidateLog(rolling);
-          const runtime = mcpRuntimeStatus(recorded);
-          if (!runtime.previous) throw new Error("rollback MCP runtime identity is missing");
-          const publication = await this.adapter.rollback(recorded.previous!, recorded.candidate!, runtime.previous);
-          await this.adapter.retire(recorded.candidate!);
-          this.journal.updateViewerDeployment(recorded.deploymentId, {
-            phase: "rolled-back",
-            terminal: true,
-            error: cause,
-            mcpRuntime: { ...runtime, publications: [...runtime.publications, publication] },
-          });
+          if (latest.phase !== "rolling-back") this.saveRecovery(latest, message);
+          const rolling = latest.phase === "rolling-back" ? latest
+            : await this.recoveryUpdate(latest, { phase: "rolling-back", error: message });
+          if (rolling.phase === "rolling-back" && this.owns(rolling)) {
+            const end = await this.restore(rolling, cause);
+            if (!end.terminal && this.owns(end)) await this.run(end);
+          } else if (!rolling.terminal && this.owns(rolling)) await this.run(rolling);
           return;
         } catch (rollbackError) {
-          this.journal.updateViewerDeployment(latest.deploymentId, {
-            phase: "failed",
-            terminal: true,
-            error: `${cause}; rollback failed: ${safeError(rollbackError)}`,
+          const current = this.journal.viewerDeployment(latest.deploymentId);
+          if (current && !current.terminal && this.owns(current)) await this.recoveryUpdate(current, {
+            phase: "failed", terminal: true, error: `${cause}; rollback failed: ${safeError(rollbackError)}`,
           });
           return;
         }

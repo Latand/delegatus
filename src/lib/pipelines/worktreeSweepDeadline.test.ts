@@ -140,6 +140,13 @@ for (const { mode, releaseAt, round } of cases) test.skipIf(process.platform !==
       const ipcPublisher = ${JSON.stringify(ipcPublisher)};
       const root = ${JSON.stringify(root)};
       fs.appendFileSync(root + "/starts", process.pid + "\\n");
+      // Walk admission reads host memory; the operator's current pressure never decides this test.
+      const realRead = fs.readFileSync;
+      fs.readFileSync = function(file, ...args) {
+        if (file === "/proc/meminfo") return "MemTotal: 32768000 kB\\nMemAvailable: 16384000 kB\\n";
+        if (file === "/proc/pressure/memory") return "some avg10=0.00\\nfull avg10=0.00\\n";
+        return realRead.call(this, file, ...args);
+      };
       spyOn(Date, "now").mockImplementation(() => ${epoch} + Number(fs.readFileSync(root + "/clock", "utf8")));
       spyOn(process.hrtime, "bigint").mockImplementation(() => BigInt(fs.readFileSync(root + "/clock", "utf8")) * 1000000n);
       spyOn(performance, "now").mockImplementation(() => Number(fs.readFileSync(root + "/clock", "utf8")));

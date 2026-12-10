@@ -1,5 +1,5 @@
 import type { TFunction } from "@/lib/i18n";
-import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewContinuationAvailable } from "@/lib/pipelines/failEdgeBudget";
+import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 import { LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, type MergeReasonKey } from "@/lib/forge/mergeReasons";
 import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/types";
 
@@ -188,16 +188,17 @@ export interface PipelineAnswer {
 }
 
 /**
- * Why a lane stopped on a review (#2187 §3.4), one of the table's four rows:
+ * Why a lane stopped on a review (#2187 §3.4):
  * - `stop-after-fix`: needs_review, the last fix landed and the pipeline asked
  *   to wait before anyone reviews it;
  * - `park`: a read-only reviewer's spent fail edge that stops before the fix;
  * - `once`: a reviewer that already handed its last findings on and failed
  *   again after another edge looped back through it;
- * - `legacy`: an older `review-loop` flow that ended at its round limit.
+ * - `legacy`: an older `review-loop` flow that ended at its round limit;
+ * - `legacy-terminal`: a failed terminal re-check that can accept its head.
  * Any other stop is no review stop, and keeps Skip and Retry on the stage.
  */
-export type ReviewStopKind = "stop-after-fix" | "park" | "once" | "legacy";
+export type ReviewStopKind = "stop-after-fix" | "park" | "once" | "legacy" | "legacy-terminal";
 
 export interface ReviewStop {
   kind: ReviewStopKind;
@@ -224,7 +225,7 @@ export function reviewStop(pipeline: Pipeline): ReviewStop | null {
   if (pipeline.state !== "needs_decision") return null;
   const stage = parkedStage(pipeline);
   if (!stage) return null;
-  if (terminalReviewContinuationAvailable(pipeline)) return { kind: "once", stage, rounds: 0, hiddenFinding: null };
+  if (terminalReviewPark(pipeline)) return { kind: "legacy-terminal", stage, rounds: 0, hiddenFinding: null };
   const attempt = latestAttempt(pipeline, stage.id);
   const detail = [pipeline.stateDetail, attempt?.error].filter((text): text is string => Boolean(text));
   if (stage.kind === "review-loop") {
@@ -263,7 +264,7 @@ export interface PipelineAnswers {
  * What a lane that needs the operator can be answered with, from the same
  * options the board's ⋯ menu reads: a decision is skipped or retried on the
  * stage the pipeline waits on, and a lane that stopped after its last fix
- * (#1938, #2187) is accepted as is or reviewed again. Close stays in the ⋯.
+ * (#1938, #2187) or a legacy re-check can be accepted as is. Close stays in the ⋯.
  */
 export function pipelineAnswers(pipeline: Pipeline, nameOf: (stage: PipelineStage) => string): PipelineAnswers | null {
   if (mergeNeedsYou(pipeline)) {
@@ -272,8 +273,10 @@ export function pipelineAnswers(pipeline: Pipeline, nameOf: (stage: PipelineStag
   }
   if (pipeline.state === "needs_decision") {
     const options = pipelineActionOptions(pipeline);
-    if (terminalReviewContinuationAvailable(pipeline)) {
-      return null;
+    if (terminalReviewPark(pipeline)) {
+      const stop = reviewStop(pipeline);
+      const none = { stageId: null, stageName: null, expectedAttempt: null };
+      return { kind: "review", stage: stop?.stage ?? null, choices: [{ action: "accept-head", ...none }], stop };
     }
     const retry = options.find((option) => option.action === "retry-stage");
     if (!retry || retry.refusal || !retry.stageId) return null;
@@ -312,6 +315,7 @@ export function answerLabel(t: TFunction, answers: PipelineAnswers, answer: Pipe
 export function reviewStopReason(t: TFunction, stop: ReviewStop, nameOf: (stage: PipelineStage) => string): string {
   if (stop.kind === "stop-after-fix") return t("pipelineBlock.stop.afterFix");
   if (stop.kind === "park") return t("pipelineBlock.stop.park", { count: stop.rounds });
+  if (stop.kind === "legacy-terminal") return t("pipelineBlock.stop.legacyTerminal", { stage: nameOf(stop.stage) });
   if (stop.kind === "once") return t("pipelineBlock.stop.once", { stage: nameOf(stop.stage) });
   return t("pipelineBlock.stop.legacy");
 }

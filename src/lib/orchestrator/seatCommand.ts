@@ -13,7 +13,7 @@ import {
   ENGINE_NOT_CONNECTED,
   engineNotConnectedDetails,
   engineNotConnectedMessage,
-  engineReadiness,
+  engineReadinessAsync,
   type EngineName,
   type EngineReadiness,
 } from "@/lib/accounts/engineConnection";
@@ -43,11 +43,12 @@ import { telegramSetUp } from "@/lib/telegram/launchReadiness";
 import { readOnboardingMarker } from "@/lib/onboarding/marker";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
-import { captureSeatAuthCredentialBaseline } from "@/lib/accounts/seatAuthCredentials";
+import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthCredentials";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
+import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatQuotaTargetCheck } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
   boundHistoryBody,
@@ -155,18 +156,22 @@ function seatWorkspaceInput(reach: WorkspaceReach): { workspace?: WorkspacePrinc
   return reach.principal ? { workspace: reach.principal, ...(reach.fromMessage ? { workspaceFromMessage: true } : {}) } : {};
 }
 
+class SeatOwnerRequired extends Error {}
+
 export interface SeatLaunchAdmission {
+  assertOwner?: () => void;
   workspaceMemberId?: string;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
-  automaticReplacement?: { conversationId: string; seatEpoch: number };
+  automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
+  assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
       commit runs inside its revalidated account admission guard. */
   prepareAccount?(accountId: string): (() => void) | Promise<() => void>;
   /** Automatic rotation's fresh turn fence. Checked before handoff work and
    * after reconciliation, immediately before admitting a replacement. */
-  replacementHold?(): SeatCommandResult | null | Promise<SeatCommandResult | null>;
+  replacementHold?(phase?: "activation"): SeatCommandResult | null | Promise<SeatCommandResult | null>;
 }
 
 export interface SeatCommandDependencies {
@@ -226,7 +231,7 @@ export interface SeatCommandDependencies {
   /** Whether the seat's engine can launch here (#1876): its command resolves
       and an account is signed in. Absent answers "connected", which leaves the
       launch's own refusal as the only check. */
-  engineReadiness?(engine: EngineName, project: string): EngineReadiness;
+  engineReadiness?(engine: EngineName, project: string): EngineReadiness | Promise<EngineReadiness>;
   /** The folder this project was recorded at — the root "Create project"
       stored, else one the local state knows — when it exists on disk. */
   projectRoot?(project: string): string | null;
@@ -256,6 +261,8 @@ export type LaunchSettlement =
     }
   /** The launch terminally failed; the intent can record the error. */
   | { kind: "failed"; error: string }
+  /** No reservation was admitted for this attempt; safe to retire after its grace. */
+  | { kind: "unreserved" }
   /** No settled receipt to reconcile against — leave the intent alone. */
   | { kind: "unknown" };
 
@@ -342,6 +349,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
     autonomousAdmissionHeld: () => autonomous && !!activeDrain(),
     assertAccountAdmission: admission?.assertAccount,
+    assertLaunchReservation: admission?.assertReservation,
     prepareAccountAdmission: admission?.prepareAccount });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
@@ -424,8 +432,9 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
        the intent never recorded a launchId before its request died. */
     const registry = agentRegistry();
     const receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
-    if (!receipt || (launchId && receipt.launchId !== launchId)) return { kind: "unknown" };
-    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) return { kind: "unknown" };
+    if (!receipt) return { kind: "unreserved" };
+    if (launchId && receipt.launchId !== launchId) return { kind: "unknown" };
+    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) return { kind: "unreserved" };
     if (receipt.rejection || receipt.state === "failed" || receipt.state === "conflicted") {
       return { kind: "failed", error: receipt.error ?? receipt.rejection?.guidance ?? `spawn receipt is terminally ${receipt.state}` };
     }
@@ -475,7 +484,7 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
   stampRegistryIdentity: (seat) => {
     agentRegistry().stampOrchestratorSeatIdentity(seat);
   },
-  engineReadiness: (engine, project) => engineReadiness(engine, project),
+  engineReadiness: (engine, project) => engineReadinessAsync(engine, project),
   projectRoot: recordedProjectRoot,
   now: () => new Date().toISOString(),
 };
@@ -588,13 +597,22 @@ async function activate(
   const observed = orchestratorSeatFor(input.project);
   const observedPending = observed.pending?.intent.clientRequestId === input.clientRequestId ? observed.pending : null;
   const observedFence = observedPending?.intent.automaticReplacement;
+  const quotaTarget = observedFence && observedPending ? await prepareSeatQuotaTargetCheck(observedPending, input) : null;
+  const quotaPorts = quotaTarget && !admission?.replacementHold ? defaultSeatQuotaRecoveryPorts() : null;
+  const incumbent = observed.active;
+  const quotaTurn = quotaPorts && incumbent?.conversationId
+    ? await quotaPorts.observe(input.project, { ...incumbent, conversationId: incumbent.conversationId }) : null;
   const turnEvidence = observedFence ? JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId })) : null;
   const preparedAuthCredentialBaseline = observedPending && !observedPending.authCredentialBaseline
-    ? captureSeatAuthCredentialBaseline(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
+    ? await captureSeatAuthCredentialBaselineAsync(observedPending.engine ?? input.engine, input.path, `seat-auth-baseline:${input.project}:${observedPending.seatEpoch}`) ?? null : null;
   const hold = observedPending
-    ? await (admission?.replacementHold ? admission.replacementHold()
+    ? await (admission?.replacementHold ? admission.replacementHold("activation")
       : observedFence ? (dependencies.automaticReplacementHold ?? productionSeatCommandDependencies.automaticReplacementHold!)(observedFence.conversationId) : null)
     : null;
+  if (!hold && observedPending && observed.active?.conversationId && observed.active.path
+    && observed.active.conversationId !== input.conversationId) {
+    await captureSeatQuotaBeforeReplacement(input.project, { ...observed.active, conversationId: observed.active.conversationId });
+  }
   const completed = await withAccountMutationLockAsync(() => {
     const snapshot = orchestratorSeatFor(input.project);
     if (JSON.stringify(snapshot) !== JSON.stringify(observed)) return { kind: "missing" } as const;
@@ -602,15 +620,28 @@ async function activate(
     const fence = pending?.intent.automaticReplacement;
     if (fence && (snapshot.active?.seatEpoch !== fence.seatEpoch || snapshot.active?.conversationId !== fence.conversationId)) {
       const error = "automatic replacement refused because the incumbent changed after successor launch";
-      failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now());
       refused = { status: 409, body: { code: "incumbent_changed", error } };
       return { kind: "missing" } as const;
     }
-    if (hold || observedFence && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId }))) {
-      // The launch has already been admitted. Terminalize its seat intent so
-      // reconciliation cannot revoke a predecessor that started another turn.
-      const error = "automatic replacement refused because the incumbent turn became busy or unknown after successor launch";
-      failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now());
+    if (quotaTarget) {
+      const { eligible, launchId, terminal } = quotaTarget(Date.parse(dependencies.now()));
+      if (!eligible || !input.path) {
+        const error = eligible ? "Waiting for the quota replacement to materialize."
+          : "The reserved replacement account no longer has verified, allowed quota capacity.";
+        if (!eligible && terminal && launchId) {
+          failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), launchId);
+        }
+        refused = { status: 409, body: { code: "quota_rotation_held", error } };
+        return { kind: "missing" } as const;
+      }
+    }
+    if (hold || quotaPorts && (!quotaTurn || quotaTurn.transcriptVerified === false || quotaTurn.evidence.turn === "busy"
+      || !quotaPorts.current(quotaTurn) || quotaTurn.structuredTurn?.() === "busy")
+      || observedFence && turnEvidence !== JSON.stringify(agentRegistry().conversationDeliverySnapshot({ conversationId: observedFence.conversationId }))) {
+      // A receipt already owns this launch, including deferred actuation.
+      // Keep the intent pending until activation at a safe boundary or a
+      // terminal launch verdict from its owner.
+      const error = "automatic replacement is waiting for the incumbent turn after successor launch";
       refused = { status: 409, body: { code: "rotation_turn_changed_after_launch", error } };
       return { kind: "missing" } as const;
     }
@@ -719,7 +750,7 @@ async function reconcileCompletedSeatReplay(
 function reconcileActiveSeatLaunch(
   project: string,
   dependencies: SeatCommandDependencies,
-): StillbornSeatRollback | null {
+): StillbornSeatRollback | null | Promise<null> {
   const active = orchestratorSeatFor(project).active;
   if (!active?.conversationId || active.intent.mode !== "spawn" || active.path !== null) return null;
   /* READABLE OUTRANKS EVERY RECEIPT. An admitted receipt names a conversation
@@ -733,12 +764,17 @@ function reconcileActiveSeatLaunch(
      end. */
   const resolved = dependencies.resolvedConversation(active.conversationId);
   if (resolved) {
-    confirmOrchestratorSeatMaterialization({
-      project,
-      clientRequestId: active.intent.clientRequestId,
-      conversationId: active.conversationId,
-      path: resolved.path,
-    });
+    const confirmation = { project, clientRequestId: active.intent.clientRequestId, conversationId: active.conversationId, path: resolved.path };
+    if (active.engine === "claude" && !active.authCredentialBaseline) {
+      return captureSeatAuthCredentialBaselineAsync(active.engine, resolved.path, `seat-auth-baseline:${project}:${active.seatEpoch}`)
+        .then(baseline => {
+          if (orchestratorSeatFor(project).active?.seatEpoch === active.seatEpoch) {
+            confirmOrchestratorSeatMaterialization({ ...confirmation, preparedAuthCredentialBaseline: baseline ?? null });
+          }
+          return null;
+        });
+    }
+    confirmOrchestratorSeatMaterialization(confirmation);
     return null;
   }
   const settlement = dependencies.launchSettlement({
@@ -831,7 +867,7 @@ function restorableSeatFromLineage(
 export function reconcileActiveOrchestratorSeat(
   project: string,
   dependencies: SeatCommandDependencies = activeSeatCommandDependencies(),
-): StillbornSeatRollback | null {
+): StillbornSeatRollback | null | Promise<null> {
   return reconcileActiveSeatLaunch(canonicalOrchestratorProject(project), dependencies);
 }
 
@@ -864,7 +900,8 @@ export async function reconcileOrchestratorSeatLaunch(
   dependencies: SeatCommandDependencies = activeSeatCommandDependencies(),
 ): Promise<void> {
   const canonical = canonicalOrchestratorProject(project);
-  reconcileActiveSeatLaunch(canonical, dependencies);
+  const activeReconciliation = reconcileActiveSeatLaunch(canonical, dependencies);
+  if (activeReconciliation instanceof Promise) await activeReconciliation;
   const reconciliation = reconcilePendingSeatIntent(canonical, dependencies, READ_FAILURE_GRACE_MS);
   if (reconciliation) await reconciliation;
 }
@@ -915,6 +952,19 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (failureGraceMs > 0 && Number.isFinite(age) && age < failureGraceMs) return null;
     failOrchestratorSeatIntent(project, pending.intent.clientRequestId, settlement.error, dependencies.now());
+    return null;
+  }
+  if (settlement.kind === "unreserved") {
+    const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
+    if (!Number.isFinite(age) || age < READ_FAILURE_GRACE_MS) return null;
+    if (!dependencies.retireUnconsumedLaunch) return null;
+    return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId,
+      "pending seat launch had no admitted reservation after its grace period").then(() => {
+      if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
+        clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return;
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId,
+        "spawn attempt was never admitted; pending intent retired after launch grace", dependencies.now());
+    });
   }
   return null;
 }
@@ -1012,6 +1062,7 @@ async function guardedSeatTransition(
     try {
       return await run(retryingSqliteRequestId);
     } catch (thrown) {
+      if (thrown instanceof SeatOwnerRequired) return { status: 403, body: { error: thrown.message, admission: "refused" } };
       const sqliteBusy = isSqliteBusy(thrown);
       const storeBusy = sqliteBusy || isAccountAdmissionRetryable(thrown);
       if (storeBusy && busy.replay && attempt <= SEAT_STORE_BUSY_REPLAYS) {
@@ -1037,7 +1088,7 @@ async function guardedSeatTransition(
       if (named && CLIENT_REQUEST_ID.test(clientRequestId)) {
         const project = canonicalOrchestratorProject(named);
         try {
-          launchAccepted = storeBusy && busy.launchAccepted?.(clientRequestId) === true;
+          launchAccepted = busy.launchAccepted?.(clientRequestId) === true;
           if (!launchAccepted) terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason);
         } catch {
           /* The store itself is what failed. Nothing to record, and the answer
@@ -1090,6 +1141,7 @@ export function executeOrchestratorSeatRequest(
   const body = { ...rawBody };
   let identity: { project: string; displayName: string } | null = null;
   return guardedSeatTransition(body, "seat_transition_failed", async (retryingSqliteRequestId) => {
+    admission?.assertOwner?.();
     const named = typeof rawBody.project === "string" ? rawBody.project.trim() : "";
     if (!named) return { status: 400, body: { error: "project is required", admission: "refused" } };
     if (!identity) {
@@ -1116,9 +1168,11 @@ function legatusMandate(): string {
 }
 
 /** Explicit start uses the local service identity and the regular durable intent. */
-export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
+export function executeLegatusSeatRequest(rawBody: Record<string, unknown>, ownerCurrent: () => boolean,
+  dependencies: SeatCommandDependencies = productionSeatCommandDependencies): Promise<SeatCommandResult> {
+  const assertOwner = () => { if (!ownerCurrent()) throw new SeatOwnerRequired("only the owner starts Legatus"); };
   return executeOrchestratorSeatRequest({ ...rawBody, project: ensureLegatusProject(),
-    mandate: text(rawBody.mandate) || legatusMandate() }, dependencies);
+    mandate: text(rawBody.mandate) || legatusMandate() }, dependencies, null, { assertOwner });
 }
 
 /** An install that predates the guide has run Delegatus before: it is never on a first run. A marker that cannot be read grants nothing. */
@@ -1186,12 +1240,22 @@ async function runOrchestratorSeatRequest(
   /* Before anything reads the incumbent: a seat still standing on a launch that
      died is not an incumbent, and rolling it back here is what puts the
      predecessor back in front of this request (#1757). */
-  reconcileActiveSeatLaunch(project, dependencies);
+  const activeReconciliation = reconcileActiveSeatLaunch(project, dependencies);
+  if (activeReconciliation instanceof Promise) await activeReconciliation;
   const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId);
   if (reconciliation) await reconciliation;
 
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
-  if (completedReplay) return replayedSeatResponse(completedReplay);
+  if (completedReplay) {
+    admission?.assertOwner?.();
+    return replayedSeatResponse(completedReplay);
+  }
+
+  const pendingLaunch = orchestratorSeatFor(project).pending;
+  if (pendingLaunch?.intent.automaticReplacement && pendingLaunch.intent.clientRequestId === clientRequestId
+    && dependencies.launchSettlement({ launchId: pendingLaunch.intent.launchId, clientRequestId }).kind === "settled") {
+    return inProgressSeatResponse(pendingLaunch);
+  }
 
   const replacementCheck = admission?.replacementHold?.();
   const replacementHold = replacementCheck instanceof Promise ? await replacementCheck : replacementCheck;
@@ -1241,6 +1305,7 @@ async function runOrchestratorSeatRequest(
     const adopted = adoptedBinding && !adoptedBinding.fromMessage ? { ...inherited, fromMessage: false } : inherited;
     if (adopted.principal && adopted.fromMessage) existingTeamStore()?.admitConversationMember(target.conversationId, adopted.principal.memberId);
     const begun = beginOrchestratorSeatIntent({
+      assertOwner: admission?.assertOwner,
       project,
       mandate,
       ...seatWorkspaceInput(adopted),
@@ -1370,6 +1435,7 @@ async function runOrchestratorSeatRequest(
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
   const begun = beginOrchestratorSeatIntent({
+    assertOwner: admission?.assertOwner,
     project,
     mandate,
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
@@ -1434,7 +1500,7 @@ async function runOrchestratorSeatRequest(
      question about folders (#2167). */
   const launchEngine: string = spawnRuntime.engine ?? resolvedRuntime.value.config.engine;
   const checkedEngine: EngineName | null = launchEngine === "claude" || launchEngine === "codex" ? launchEngine : null;
-  const readiness = checkedEngine ? dependencies.engineReadiness?.(checkedEngine, project) ?? "connected" : "connected";
+  const readiness = checkedEngine ? await (dependencies.engineReadiness?.(checkedEngine, project) ?? "connected") : "connected";
   if (checkedEngine && readiness !== "connected") {
     const refusal = { role, engine: checkedEngine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1474,9 +1540,15 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    assertReservation: () => {
+      const current = orchestratorSeatFor(project);
+      const owns = [current.pending, current.active].some(seat => seat?.seatEpoch === begun.seat.seatEpoch
+        && seat.intent.clientRequestId === clientRequestId && seat.intent.error === null);
+      if (!owns) throw new AccountAdmissionChangedError();
+    },
     workspace: begun.seat.workspace && { ...begun.seat.workspace, ...(seatWorkspaceFromMessage(begun.seat) ? { fromMessage: true as const } : {}) }, prepareAccount: async (accountId) => {
     const commitCaller = await admission?.prepareAccount?.(accountId);
-    const commitBaseline = prepareOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, begun.seat.seatEpoch, launchEngine, accountId);
+    const commitBaseline = await prepareOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, begun.seat.seatEpoch, launchEngine, accountId);
     return () => { commitCaller?.(); commitBaseline(); };
   } };
   const spawned = await dependencies.spawn(spawnBody, admission?.autonomous || begun.seat.triggeredBy?.kind === "agent", spawnAdmission);
@@ -1515,7 +1587,9 @@ async function runOrchestratorSeatRequest(
       const fence = await fenceSpawnAdmissionRejection(spawnBody, spawned.status, error, { registry: agentRegistry });
       refused = fence?.kind === "fenced";
     }
-    const terminalized = failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());
+    const settlement = dependencies.launchSettlement({ launchId: launchId || null, clientRequestId });
+    const terminalized = settlement.kind === "settled" || !refused && settlement.kind === "unknown" && !!begun.seat.intent.automaticReplacement
+      ? null : failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());
     return { status: spawned.status, body: { ...spawned.body, ...(refused ? { admission: "refused" } : {}), seat: terminalized?.seat ?? null } };
   }
   const activated = await activate({
@@ -1714,7 +1788,8 @@ async function runOrchestratorRotation(
   /* An accepted launch whose request died may hold the seat this rotation must
      replace, and one that DIED may still be holding it; converge both so the
      rotation sees its real incumbent (#1757). */
-  const rolledBack = reconcileActiveSeatLaunch(project, dependencies);
+  const activeReconciliation = reconcileActiveSeatLaunch(project, dependencies);
+  const rolledBack = activeReconciliation instanceof Promise ? await activeReconciliation : activeReconciliation;
   /* What the caller is owed when the seat it asked about turns out to have been
      stillborn: WHICH designation died and why, on the same answer as whatever
      this rotation goes on to do. Without it the incumbent silently changes

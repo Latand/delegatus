@@ -146,8 +146,10 @@ Permission failures keep a reason in the ledger; partial native removals keep th
 quarantine journal, and later roots continue. Scheduling and allocation records
 grant no deletion authority.
 
-Attempt retention has its own leased helper and coalesced request queue, so a
-long worktree pass cannot consume its 60-second admission window. A busy state
+Attempt retention runs in the Viewer's one sweep helper, one request at a time
+([background maintenance](background-maintenance.md)). A tick queued behind
+another walk keeps its whole 60-second window for its own turn, and readings
+asked for during a walk answer from the last one. A busy state
 database on one root defers that root and preserves the already-checkpointed
 cursor. Busy diagnostic or final bookkeeping writes cannot abort later visits.
 An unavailable shared ledger at connection setup defers the tick safely.
@@ -178,8 +180,10 @@ Outside pressure, a scheduled tick admits up to 32 roots by recorded expiry
 and directory. The helper has a 60-second request deadline, including
 admission and reply. Root work has a 40-second soft budget inside that
 deadline. Each root gets a size-based window of 5–30 seconds, bounded by what
-remains of the tick. A saved traversal can use up to 30 seconds on the next
-visit. The Viewer awaits the helper asynchronously and schedules the next
+remains of the tick. A saved traversal or a previous checkout, root or permission
+timeout can use up to 30 seconds on the next visit. The ledger keeps the timeout
+across helper restarts. A small root may need that time to inspect a large
+consumer checkout. The Viewer awaits the helper asynchronously and schedules the next
 request one minute after the attempt and maintenance requests settle.
 
 Every reported root decision has `outcomes[].reasonCode` and a human-readable
@@ -190,7 +194,7 @@ milliseconds.
 | --- | --- |
 | Deadline or contention | `tick_budget`, `root_budget`, `checkout_budget`, `protection_budget`, `allocation_budget`, `mutation_fence_budget`, `permission_budget`, `namespace_budget`, `ledger_busy`, `admission_busy` |
 | Proof or recovery deferred | `protection_checkpoint`, `protection_marker_limit`, `protection_changed`, `checkout_changed`, `proof_unavailable`, `proof_changed`, `recovery_binding_scan` |
-| Live reference or unavailable inventory | `process_reference`, `unix_socket_reference`, `checkout_link_reference`, `checkout_unknown`, `checkout_unreadable`, `container_mount_reference`, `container_inventory_unknown` |
+| Live reference or unavailable inventory | `process_reference`, `process_scan_unverified`, `unix_socket_reference`, `checkout_link_reference`, `checkout_unknown`, `checkout_unreadable`, `container_mount_reference`, `container_inventory_unknown` |
 | Retained data | `mount_boundary`, `git_boundary`, `keep_marker`, `namespace_tree_hold`, `recorded_evidence_hold`, `recorded_evidence_lifetime`, `linked_evidence_hold`, `declared_evidence_hold`, `operator_permissions` |
 | A selection's own guard | `open_lane`, `scratch_ancestry`, `selection_binding_changed`, `owner_project` (Cleaner), `approved_binding_changed` (approved manifest) |
 | Idle rule of a pressure selection | `recently_touched`, `idle_tree_*` (what the idle walk could not pass, such as a Git checkout or its entry limit), `cleaner_ownership`, `ordinary_sweep_recovery` |

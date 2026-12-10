@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
@@ -14,6 +15,8 @@ import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
 import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
+import { ViewerDeploymentCoordinator } from "../src/runtime-host/deployment";
+import { writeCollidingCommits } from "../src/lib/testing/collidingCommits.fixture";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -45,6 +48,7 @@ import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
 import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
+import { RUNTIME_HOST_REHEARSAL_REPORT_PREFIX } from "../src/runtime-host/hostRehearsal";
 import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
 import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
@@ -55,7 +59,7 @@ afterEach(() => {
   for (const sandbox of mirrorSandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function canonicalAdapterFixture() {
+function canonicalAdapterFixture(trackedBranch = "main") {
   const sandbox = createGateSandbox();
   mirrorSandboxes.push(sandbox);
   const env = isolatedEnvironment(sandbox, checkEnvironment(process.env));
@@ -96,7 +100,7 @@ if [ "$1" = compose ]; then
 fi
 exit 0
 `, { mode: 0o700 });
-  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false) => {
+  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false, tracked = false) => {
     fs.writeFileSync(log, "");
     fs.rmSync(checkout, { force: true });
     const child = Bun.spawn([process.execPath, adapter, action], {
@@ -105,11 +109,12 @@ exit 0
         ...env, PATH: `${bin}:${env.PATH}`, GIT_ALLOW_PROTOCOL: allowTransport ? "file" : "",
         MIRROR_GIT_LOG: log, MIRROR_CHECKOUT: checkout,
         LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_CANONICAL_REMOTE: source,
+        LLV_SELF_UPDATE_BRANCH: trackedBranch,
         LLV_VIEWER_PORT: "1", LLV_MCP_RUNTIME_ROOT: path.join(sandbox, "mcp-runtime"),
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
-    child.stdin.write(`${JSON.stringify({ revision: requested, deploymentId: "mirror-fixture" })}\n`);
+    child.stdin.write(`${JSON.stringify({ [tracked ? "trackedRevision" : "revision"]: requested, deploymentId: "mirror-fixture" })}\n`);
     child.stdin.end();
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr, calls: fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
@@ -158,11 +163,83 @@ test("canonical mirror candidate fetches an absent commit before exact checkout"
   expect(result.calls.some(call => call.includes(" fetch "))).toBe(true);
 });
 
+test("tracked admission covers a full SHA while canonical rollback can still resolve the side branch", async () => {
+  const fixture = canonicalAdapterFixture();
+  fixture.git(fixture.source, "checkout", "-b", "side");
+  fixture.commit("side only");
+  const side = fixture.git(fixture.source, "rev-parse", "HEAD");
+  for (const length of [39, 40]) {
+    const refused = await fixture.invoke("resolve-revision", side.slice(0, length), true, true);
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found on the tracked branch") });
+  }
+  const tracked = await fixture.invoke("resolve-revision", fixture.revision, true, true);
+  expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
+  const rollback = await fixture.invoke("resolve-revision", side);
+  expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
+});
+
+test("adapter resolves prefixes only on the configured literal branch", async () => {
+  const branch = "release/canary+1";
+  const fixture = canonicalAdapterFixture(branch);
+  fixture.git(fixture.source, "branch", branch);
+  fixture.commit("main only");
+  const main = fixture.git(fixture.source, "rev-parse", "HEAD");
+  const onBranch = await fixture.invoke("resolve-revision", fixture.revision.slice(0, 9), true, true);
+  expect(onBranch.code, onBranch.stderr).toBe(0);
+  expect(JSON.parse(onBranch.stdout)).toEqual({ revision: fixture.revision });
+  const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
+  expect(offBranch.code, offBranch.stderr).toBe(0);
+  expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
+});
+
+test("managed admission resolves the hidden parent and refuses its collision in a depth-one mirror", async () => {
+  const { git, source, sandbox, mirror, invoke } = canonicalAdapterFixture();
+  const { parent, tip } = await writeCollidingCommits(path.join(sandbox, "objects"), (...args) => git(source, ...args));
+  const resetMirror = () => {
+    fs.rmSync(mirror, { recursive: true });
+    git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+    expect(git(mirror, "rev-list", "HEAD")).toBe(tip);
+  };
+  const commands = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+    if (action !== "resolve-revision" || typeof input.trackedRevision !== "string") throw new Error(`unexpected action ${action}`);
+    const result = await invoke(action, input.trackedRevision, true, true);
+    if (result.code !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout);
+  });
+  resetMirror();
+  const journal = new RuntimeJournal(path.join(sandbox, "runtime.sqlite"));
+  try {
+    const coordinator = new ViewerDeploymentCoordinator(journal, commands, { pid: 10, startIdentity: "10:1" });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: parent.slice(0, 7), idempotencyKey: "mirror-collision" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("several commits") });
+    expect(journal.listViewerDeployments().deployments).toEqual([]);
+    resetMirror();
+    expect(await commands.resolveRevision(parent.slice(0, 9), true)).toBe(parent);
+  } finally { journal.close(); }
+});
+
+test("an incomplete canonical upstream causes an operational prefix lookup failure", async () => {
+  const { git, source, sandbox, mirror, revision, invoke, commit } = canonicalAdapterFixture();
+  commit("next release");
+  const complete = path.join(sandbox, "complete");
+  fs.renameSync(source, complete);
+  git(sandbox, "clone", "--depth=1", pathToFileURL(complete).href, source);
+  fs.rmSync(mirror, { recursive: true });
+  git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+  const result = await invoke("resolve-revision", revision.slice(0, 9), true, true);
+  expect(result.code).toBe(1);
+  expect(result.calls.some(call => call.includes(" fetch ") && call.includes("--unshallow"))).toBe(true);
+  expect(result.stderr.trim()).not.toBe("");
+  expect(result.stdout.trim()).toBe("");
+  expect(result.calls.some(call => call.includes(" rev-list "))).toBe(false);
+});
+
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {
   const fixture = canonicalAdapterFixture();
   fixture.commit("next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
-  for (const requested of [next, "origin/main", "refs/heads/main"]) {
+  for (const requested of [next, next.slice(0, 9), "origin/main", "refs/heads/main"]) {
     fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "update-ref", "refs/heads/main", fixture.revision);
     const result = await fixture.invoke("resolve-revision", requested, true);
     expect(result.code, result.stderr).toBe(0);
@@ -172,6 +249,9 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "fetch", "origin", "refs/tags/release:refs/tags/release");
   const tag = fixture.git(fixture.source, "rev-parse", "refs/tags/release");
+  const unknown = await fixture.invoke("resolve-revision", "d".repeat(9), true);
+  expect(unknown.code, unknown.stderr).toBe(0);
+  expect(JSON.parse(unknown.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
   const peeled = await fixture.invoke("resolve-revision", tag, true);
   expect(peeled.code, peeled.stderr).toBe(0);
   expect(JSON.parse(peeled.stdout)).toEqual({ revision: next });
@@ -181,7 +261,10 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   for (const action of ["resolve-revision", "build-candidate"] as const) {
     for (const requested of [fixture.tree, blob, absent, ...(action === "resolve-revision" ? ["HEAD", "--upload-pack=touch"] : [])]) {
       const result = await fixture.invoke(action, requested, true);
-      expect(result.code).toBe(1);
+      if (action === "resolve-revision" && [fixture.tree, blob, absent].includes(requested)) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found in the canonical repository") });
+      } else expect(result.code).toBe(1);
       expect(result.checkedOut).toBeNull();
       if (action === "resolve-revision" && (requested === "HEAD" || requested.startsWith("--"))) expect(result.calls).toEqual([]);
     }
@@ -1001,6 +1084,130 @@ exit 1
   expect(result.stderr).toContain(fault === "missing-envelope" ? "ENOENT" : "candidate container image does not match");
   expect(result.target).toBeNull();
   expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
+});
+
+test("promotion recovers a legacy census and reopens its fixed obligations after publication", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), hotStateBackend: undefined, artifactEvidence: true };
+  const incumbent = { ...release, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+exit 1
+`;
+  const promote = () => runAction({ action: "promote", input: { candidate }, sandbox, preserveSandbox: true,
+    snapshots: [incumbent.container], dockerScript });
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { legacy: 4 }, fenced: false }));
+    fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(incumbent));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)").run("old", JSON.stringify({
+        claimEpoch: 8, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const first = await promote();
+    expect(first.code, first.stderr).toBe(0);
+    const saved = fs.readFileSync(`${evidence}.handoff.json`, "utf8");
+    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: { old: 8 } } });
+    const recovered = await promote();
+    expect(recovered.code, recovered.stderr).toBe(0);
+    expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({
+      ...JSON.parse(saved), predecessor: { ...incumbent, hotStateBackend: HOT_STATE_BACKEND }, fenceEpoch: 17,
+    }));
+    const superseded = await promote();
+    expect(superseded.code).toBe(1);
+    expect(superseded.stderr).toContain("another promotion fence");
+    expect(superseded.authority).toEqual(recovered.authority);
+    expect(superseded.target).toEqual(recovered.target);
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ ...JSON.parse(saved), census: { hosts: {} } }));
+    const refused = await promote();
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("saved host census is unreadable");
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
+});
+
+test.each(["recover", "supersede"] as const)("artifact promotion resumes only its restored SQLite checkpoint (%s)", async scenario => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "promote-census-"));
+  const artifact = passingArtifact();
+  const candidate = { ...sqliteCandidate(artifact.artifact.revision, "fixture-release"), artifactEvidence: true };
+  const incumbent = { ...sqliteIncumbent, revision: "c".repeat(40) };
+  const image = `sha256:${"f".repeat(64)}`;
+  const containerId = "d".repeat(64);
+  const state = path.join(sandbox, "state");
+  const evidence = path.join(state, "deployments", "artifact-evidence", artifactKey(candidate.container));
+  const dockerScript = `#!/bin/sh
+if [ "$1 $2" = "image inspect" ]; then echo '${image} ${candidate.revision} ${artifact.artifact.tree}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then echo '{"Id":"${containerId}","Image":"${image}"}'; exit 0; fi
+if [ "$1" = inspect ]; then echo running; exit 0; fi
+exit 1
+`;
+  try {
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.mkdirSync(path.join(sandbox, "bin"));
+    fs.writeFileSync(path.join(sandbox, "bin", "git"), `#!/bin/sh\n[ "$3" = rev-parse ] || exit 1\necho '${artifact.artifact.tree}'\n`, { mode: 0o700 });
+    fs.writeFileSync(`${evidence}.json`, JSON.stringify({ candidateImage: image, containerId, evidence: artifact }));
+    const targetFile = path.join(state, "viewer-release.json");
+    fs.writeFileSync(targetFile, JSON.stringify(incumbent));
+    const checkpoint = { acknowledgedAt: "2026-01-01T00:00:00Z", revisions: { flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 } };
+    const fence = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+    const census = { hosts: { incumbent: 7 }, pendingMarkers: { older: 3 } };
+    fs.writeFileSync(`${evidence}.handoff.json`, JSON.stringify({ revision: candidate.revision, census: { incumbent: 7 }, fenced: false }));
+    const db = new Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
+      db.query("INSERT INTO registry_hot_rows VALUES ('entries', 'older', ?)").run(JSON.stringify({
+        claimEpoch: 3, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+      }));
+    } finally { db.close(); }
+    const promote = (options: Partial<Parameters<typeof runAction>[0]>) => runAction({
+      action: "promote", input: { candidate }, sandbox, preserveSandbox: true, snapshots: [incumbent.container], dockerScript, ...options,
+    });
+    const interrupted = await promote({ environment: { NODE_ENV: "test", LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY: "1" } });
+    expect(interrupted.code, interrupted.stderr).toBe(86);
+    expect(interrupted.releaseSwitchIntentExists).toBe(true);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch,
+    });
+    expect(interrupted.target).toEqual(incumbent);
+    expect(interrupted.authority?.epoch).toBe(fence.epoch + 1);
+    if (scenario === "supersede") {
+      // Identical predecessor, checkpoint and E+2, without a restoration by this intent.
+      const superseding = publishHotStateAuthority(state, "fencing", incumbent.revision, { checkpoint });
+      const refused = await promote({});
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("unexpected hot-state authority");
+      expect(refused.authority).toEqual(superseding);
+      expect(refused.target).toEqual(incumbent);
+      expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).fenceEpoch).toBe(fence.epoch);
+      return;
+    }
+    const resumed = await promote({ observe: async (_, child) => {
+      const exited = child.exited.then(() => true);
+      while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
+        if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;
+      }
+      markHotStateActivationReady(state, readHotStateAuthority(state)!);
+    } });
+    expectAdapterSuccess(resumed);
+    expect(resumed.releaseSwitchIntentExists).toBe(false);
+    expect(resumed.target).toEqual(candidate);
+    expect(resumed.authority?.epoch).toBe(fence.epoch + 3);
+    expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8"))).toMatchObject({
+      census, fenced: true, fenceEpoch: fence.epoch + 2,
+    });
+  } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
 });
 
 test("SQLite promotion waits for completed runtime activation", async () => {
@@ -2049,6 +2256,183 @@ exit 1
   const evidence = JSON.parse(result.stdout) as Record<string, unknown>;
   expect(evidence.detail).toBe("candidate container exited before readiness");
   expect(evidence).not.toHaveProperty("containerLog");
+});
+
+const provisioningReceipt = {
+  workerEntry: ".next/server/provision-toolchain-worker.js",
+  runtime: "bun-container",
+  readyFrame: true,
+  graph: "a".repeat(64),
+};
+const provisioningLine = (fields = {}) => `provisioning-release ${JSON.stringify({ ...provisioningReceipt, ...fields })}`;
+const provisioningCases = [
+  { name: "nonzero exit", code: 23,
+    stdout: ["discarded stdout", ...Array(10).fill("earlier line"), provisioningLine(), `long stdout ${"x".repeat(2000)}`, "last stdout"].join("\n"),
+    stderr: ["discarded stderr", ...Array(10).fill("earlier line"), `long stderr ${"y".repeat(2000)}`,
+      `last stderr ${["registry-fixture", "invalid"].join(".")} ENOTFOUND cachebox getaddrinfo EAI_AGAIN privatehost /home/fixture owner/private cache /root/fixture owner/private cache`].join("\n"),
+    expected: ["exited with code 23", "stdout:", "stderr:", "long stdout", "last stdout", "long stderr", "last stderr", "ENOTFOUND [redacted-host]", "EAI_AGAIN [redacted-host]", "[redacted-path]"] },
+  { name: "timeout", stdout: "started receiving receipt", stderr: "still waiting",
+    expected: ["timed out after 100s", "stdout:", "started receiving receipt", "stderr:", "still waiting"] },
+  { name: "timeout exit zero without receipt", stdout: "descendant holds the output pipe", code: 0,
+    expected: ["timed out after 100s", "missing the provisioning-release report line"] },
+  { name: "timeout exit zero with valid receipt", stdout: provisioningLine(), code: 0, expected: [] },
+  { name: "missing report", stdout: "stdout without a receipt", stderr: provisioningLine(),
+    expected: ["missing the provisioning-release report line", "stdout without a receipt"] },
+  { name: "workerEntry mismatch", stdout: provisioningLine({ workerEntry: "wrong-worker.js" }),
+    expected: ['workerEntry expected ".next/server/provision-toolchain-worker.js", got "wrong-worker.js"'] },
+  { name: "runtime mismatch", stdout: `${provisioningLine()}\n${provisioningLine({ runtime: "bun-container " })}`,
+    expected: ['runtime expected "bun-container", got "bun-container "'] },
+  { name: "runtime mismatch preserves significant spaces", stdout: provisioningLine({ runtime: "bun  container" }),
+    expected: ['runtime expected "bun-container", got "bun  container"'] },
+  { name: "readyFrame mismatch", stdout: provisioningLine({ readyFrame: false }),
+    expected: ["readyFrame expected true, got false"] },
+  { name: "graph mismatch", stdout: provisioningLine({ graph: `bad digest ${"z".repeat(2000)}` }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got "bad digest'] },
+  { name: "structured graph mismatch", stdout: provisioningLine({ graph: { actual: "bad digest", nested: [1, true] } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"actual":"bad digest","nested":[1,true]}'] },
+  { name: "structured graph mismatch redacts path and preserves JSON", stdout: provisioningLine({ graph: { path: '/home/fixture owner/cache/quoted\\"name', extra: "  keep spaces  " } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"path":"[redacted-path]","extra":"  keep spaces  "}'] },
+  { name: "structured mismatch redacts DNS strings before JSON serialization", stdout: provisioningLine({ graph: { error: "getaddrinfo EAI_AGAIN privatehost" } }),
+    expected: ['graph expected 64 lowercase hexadecimal characters, got {"error":"getaddrinfo EAI_AGAIN [redacted-host]"}'] },
+  { name: "invalid JSON", stdout: 'provisioning-release {"workerEntry":',
+    expected: ["invalid provisioning-release report", "JSON"] },
+  { name: "null report", stdout: "provisioning-release null",
+    expected: ["invalid provisioning-release report", "null"] },
+  { name: "command exception", expected: ["could not run", "fixture could not launch the command"] },
+  { name: "valid last report", stdout: `provisioning-release null\n${provisioningLine()}\nfinished`, expected: [] },
+] satisfies Array<{ name: string; stdout?: string; stderr?: string; code?: number; expected: string[] }>;
+
+test.each(provisioningCases)("candidate provisioning reports $name", async ({ name, stdout = "", stderr = "", code = 0, expected }) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provisioning-adapter-"));
+  mirrorSandboxes.push(sandbox);
+  const mcp = path.join(sandbox, "mcp");
+  fs.mkdirSync(path.join(mcp, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(mcp, "bin", "mcp-server.mjs"), `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+        : method === "tools/list"
+          ? { tools: ["deployment_status", "board_snapshot"].map(name => ({ name, inputSchema: { type: "object" } })) }
+          : { content: [], structuredContent: { ok: true } };
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }
+  `);
+  const ready = path.join(sandbox, "timeout-ready");
+  const timeoutFired = path.join(sandbox, "timeout-fired");
+  const preload = path.join(sandbox, "provisioning-preload.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      const fault = ${JSON.stringify(name)};
+      if (fault === "command exception") {
+        const spawn = Bun.spawn;
+        Bun.spawn = (argv, options) => {
+          if (Array.isArray(argv) && argv.at(-1) === "scripts/verify-provisioning-release.mjs") {
+            throw new Error("fixture could not launch the command");
+          }
+          return spawn(argv, options);
+        };
+      }
+      if (fault.startsWith("timeout")) {
+        const schedule = setTimeout;
+        globalThis.setTimeout = (expire, delay) => {
+          if (delay !== 100_000) return schedule(expire, delay);
+          const timer = setInterval(() => {
+            if (!fs.existsSync(${JSON.stringify(ready)})) return;
+            clearInterval(timer);
+            fs.writeFileSync(${JSON.stringify(timeoutFired)}, "fired");
+            expire();
+          }, 5);
+          return timer;
+        };
+      }
+    }
+  `);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1")
+      return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+    return new Response('<script src="/_next/static/app.js"></script>');
+  } });
+  const candidate = { ...release, endpoint: server.url.origin, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "provisioning-fixture",
+    artifactDigest: "b".repeat(64), stagedAt: "2026-01-01T00:00:00Z",
+  } };
+  const count = { windowMs: 15_000, polls: 30, answered: 30, abandoned: 15 };
+  const hostReport = RUNTIME_HOST_REHEARSAL_REPORT_PREFIX + JSON.stringify({
+    checkedAt: "2026-01-01T00:00:00Z", runtime: "bun-container", ok: true,
+    succession: { predecessorReadyMs: 100, successorTookOverMs: 200, completed: true },
+    listener: count, socket: count,
+  });
+  const verifyCandidate = async (input: Record<string, unknown>) => {
+    const result = await runAction({
+      action: "verify-candidate", input, sandbox, preserveSandbox: true, snapshots: [candidate.container],
+      environment: { BUN_OPTIONS: `--preload=${preload}`, LLV_MCP_RUNTIME_ROOT: mcp,
+        FIXTURE_STDOUT: stdout, FIXTURE_STDERR: stderr, FIXTURE_READY: ready },
+      dockerScript: `#!/bin/sh
+set -eu
+if [ "$1 $2" = "container inspect" ]; then exit 0; fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+case "$*" in
+  *hostRehearsalRun.ts) printf '%s\\n' '${hostReport}' ;;
+  *verify-provisioning-release.mjs)
+    printf '%s\\n' "$FIXTURE_STDOUT"
+    printf '%s\\n' "$FIXTURE_STDERR" >&2
+    ${name === "timeout exit zero without receipt" || name === "timeout exit zero with valid receipt"
+    ? 'sleep 10 & : > "$FIXTURE_READY"; exit 0' : name === "timeout" ? ': > "$FIXTURE_READY"; exec sleep 10' : `exit ${code}`} ;;
+  *) exit 1 ;;
+esac
+`,
+    });
+    expectAdapterSuccess(result);
+    expect(result.stdout).not.toContain("cachebox");
+    expect(result.stdout).not.toContain("/home/fixture owner/private cache");
+    if (name.startsWith("timeout exit zero")) expect(fs.existsSync(timeoutFired)).toBe(true);
+    return JSON.parse(result.stdout);
+  };
+  try {
+    if (expected.length === 0) {
+      const evidence = await verifyCandidate({ candidate });
+      expect(evidence).toMatchObject({
+        provisioning: { ok: true, workerEntry: provisioningReceipt.workerEntry, runtime: "bun-container", readyFrame: true },
+        detail: expect.stringContaining("the saved envelope is missing"),
+      });
+      return;
+    }
+    const adapter = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+      if (action === "resolve-revision") return { revision: candidate.revision };
+      if (action === "build-candidate") return candidate;
+      if (action === "start-candidate" || action === "retire") return null;
+      if (action === "verify-candidate") return verifyCandidate(input);
+      throw new Error(`unexpected action ${action}`);
+    });
+    const journalFile = path.join(sandbox, "runtime.sqlite");
+    const journal = new RuntimeJournal(journalFile);
+    let deploymentId: string;
+    try {
+      const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 10, startIdentity: "10:1" }, { log: () => {} });
+      const receipt = await coordinator.requestViewerDeployment({ revision: candidate.revision, idempotencyKey: "provisioning-fixture" });
+      deploymentId = receipt.deploymentId;
+      await coordinator.waitForDeployment(deploymentId);
+    } finally { journal.close(); }
+    const reader = new RuntimeJournal(journalFile);
+    try {
+      const record = reader.viewerDeployment(deploymentId);
+      const detail = record?.error ?? "";
+      expect(record).toMatchObject({ phase: "failed", terminal: true, error: detail,
+        health: [{ ok: false, detail, localChecks: { readiness: { ok: false, detail } } }] });
+      if (name === "timeout exit zero without receipt")
+        expect(detail).toStartWith("candidate provisioning rehearsal: timed out after 100s |");
+      for (const fragment of expected) expect(detail).toContain(fragment);
+      expect(detail.length).toBeLessThan(1000);
+      for (const privateText of ["discarded stdout", "discarded stderr", "registry-fixture.invalid", "fixture owner", "cachebox", "privatehost", "/home/fixture owner", "/root/fixture owner"])
+        expect(detail).not.toContain(privateText);
+    } finally { reader.close(); }
+  } finally {
+    await server.stop(true);
+  }
 });
 
 test("rollback forensics reads the candidate's last 200 lines before retirement", async () => {

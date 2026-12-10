@@ -1,11 +1,9 @@
 "use client";
 
-import { TelegramFileConfirmation } from "@/components/telegram/TelegramFileConfirmation";
 import { StagePlaceholderPane } from "@/components/pipelines/StagePlaceholderPane";
 import { MobilePipelineScreen } from "@/components/mobile/MobilePipelineScreen";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { StageSlot } from "@/components/scheme/layout";
-import type { FileConfirmationView } from "@/lib/telegram/bot/fileConfirmationContract";
 
 
 import { DeputyBlock } from "./DeputyBlock";
@@ -43,6 +41,8 @@ import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
 import { ComposerBar, composerSlotKind, type ComposerSlotKind } from "@/components/ComposerBar";
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
+import { ChatBarTitle } from "@/components/mobile/MobileFocusView";
+import { conversationFrameRole } from "@/lib/roleFrames";
 import { OrchestratorConversation } from "@/components/orchestrator/OrchestratorConversation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { capabilitiesFor } from "@/components/agentCapabilities";
@@ -126,7 +126,6 @@ export type ConversationWindowCase =
   | "document-links"
   | "project-setup"
   | "retired-orchestrator"
-  | "file-confirmation"
   | "seat-inbox"
   | "parallel-failure"
   | "attention-answer"
@@ -145,6 +144,7 @@ export type ConversationWindowCase =
   | "auth-terminal"
   | "clean-terminal"
   | "dead-host-composer"
+  | "finished-agent"
   | "dead-host-not-resumable"
   | "dead-host-queued"
   | "dead-host-resuming"
@@ -329,8 +329,8 @@ const ORPHANED_FILE = {
  * skip. On a phone the one control under the field IS the send, and a stopped
  * host used to turn it into «Respawn» — the restore-first button this work
  * removes. A frame that mounted the bar without a slot could never show that,
- * so it is wired from the same inputs the pane uses: killed, offline, working,
- * and whether a draft is in the field.
+ * so it is wired from the same inputs the pane uses: offline, working, and
+ * whether a draft is in the field.
  */
 function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWindowCase }) {
   const { t } = useLocale();
@@ -352,10 +352,9 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     staged.current = true;
     addFiles([pngFile()]);
   }, [addFiles]);
-  /* The pane's own inputs: the host is killed, the bus is up, no turn is
-     running, and the operator has written something. */
+  /* The pane's own inputs: the bus is up, no turn is running, and the
+     operator has written something. */
   const slotKind: ComposerSlotKind = composerSlotKind({
-    killed: true,
     offline: false,
     working: false,
     hasDraft: composer.hasText || composer.attachments.images.length > 0,
@@ -364,7 +363,6 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     send: { label: t("composer.sendToAgent") },
     stop: { label: t("mobile2.composer.stop") },
     queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-    respawn: { label: t("mobile2.composer.respawnAria"), text: t("mobile2.composer.respawn") },
   };
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
@@ -559,6 +557,9 @@ interface FakeHost {
   lines: string[];
   /** Resolves the durable-preparation gate, when the driver has closed it. */
   release: (() => void) | null;
+  /** The PNG bytes (base64) a Claude record carries inline for each picture;
+      empty is the fixture's own tile. */
+  inlineImage: string;
 }
 
 const fakeHost: FakeHost = {
@@ -572,6 +573,7 @@ const fakeHost: FakeHost = {
   receipts: [],
   lines: [],
   release: null,
+  inlineImage: "",
 };
 
 const hostListeners = new Set<() => void>();
@@ -680,6 +682,11 @@ const lifeOpening = () => (fakeHost.engine === "claude" ? LIFE_CLAUDE_OPENING : 
    bubble a caption rather than a second copy of the picture. Repo-neutral by
    construction: nothing here names anyone's home. */
 const LIFE_INBOX_IMAGE = "/var/tmp/llv-evidence-home/.claude/viewer-inbox/stack-trace.png";
+
+/* One inbox path per staged picture, as the route folds them in: the first is
+   the path above, so a single-picture send journals exactly what it did. */
+const lifeInboxImages = (count: number) => Array.from({ length: count },
+  (_, index) => (index === 0 ? LIFE_INBOX_IMAGE : LIFE_INBOX_IMAGE.replace(/\.png$/, `-${index + 1}.png`)));
 
 /* Where a NON-image attachment lands, and the shape the route folds into the
    delivered text: `inbox/files/<batch>/<name>`, one path per line after the
@@ -870,6 +877,9 @@ interface LifecycleControls {
   /** Point the view at a card, so the next submission captures a reference to
       it exactly as the operator's own selection would (#844). */
   select(label: string): void;
+  /** The picture a Claude record carries inline, so a sent screenshot is drawn
+      at the size the operator's own would be. */
+  inlineImage(base64: string): void;
   reset(): void;
   /** The durable queue behind the rows, so a frame that reads oddly can be
       traced to the state the store was really in. */
@@ -954,6 +964,7 @@ function lifecycleControls(): LifecycleControls {
       announceHost();
     },
     axes: (host, turn) => { fakeHost.host = host; fakeHost.turn = turn; announceHost(); },
+    inlineImage: (base64) => { fakeHost.inlineImage = base64; },
     hold: () => { fakeHost.release = () => undefined; },
     release: () => { const release = fakeHost.release; fakeHost.release = null; release?.(); announceHost(); },
     settle: (status) => {
@@ -990,9 +1001,8 @@ function lifecycleControls(): LifecycleControls {
             role: "user",
             content: [
               { type: "text", text: entry?.text || LIFE_TEXT },
-              ...((entry?.images ?? 0) > 0
-                ? [{ type: "image", source: { type: "base64", media_type: "image/png", data: LIFE_TILE_PNG } }]
-                : []),
+              ...Array.from({ length: entry?.images ?? 0 }, () => (
+                { type: "image", source: { type: "base64", media_type: "image/png", data: fakeHost.inlineImage || LIFE_TILE_PNG } })),
             ],
           },
         })];
@@ -1033,7 +1043,7 @@ function lifecycleControls(): LifecycleControls {
         return;
       }
       const carried = [
-        ...((entry?.images ?? 0) > 0 ? [LIFE_INBOX_IMAGE] : []),
+        ...lifeInboxImages(entry?.images ?? 0),
         ...((entry?.files ?? 0) > 0 ? [LIFE_INBOX_FILE] : []),
       ];
       const delivered = entry?.textAttachment ? entry.textAttachment.text
@@ -1064,6 +1074,7 @@ function lifecycleControls(): LifecycleControls {
       fakeHost.host = "hosted";
       fakeHost.turn = "idle";
       fakeHost.release = null;
+      fakeHost.inlineImage = "";
       sessionStorage.clear();
       announceHost();
     },
@@ -1073,9 +1084,14 @@ function lifecycleControls(): LifecycleControls {
 function LifecycleFixture() {
   /* Re-renders whenever the fake host publishes anything. */
   useFakeHost();
+  /* `frame=bounded` lays the window out the way a conversation screen does:
+     one viewport-tall column whose transcript yields to the composer
+     (`data-composer-yields`), so the composer's box is measured and capped
+     exactly as it is on the phone. */
+  const bounded = params.get("frame") === "bounded";
   return (
-    <div data-evidence-case="lifecycle" className="flex min-h-dvh flex-col bg-canvas text-primary">
-      <div className="flex min-h-0 flex-1 flex-col">
+    <div data-evidence-case="lifecycle" className={`flex ${bounded ? "h-dvh" : "min-h-dvh"} flex-col bg-canvas text-primary`}>
+      <div className="flex min-h-0 flex-1 flex-col" data-composer-yields={bounded ? "" : undefined}>
         <LogFeed file={lifeFile()} showSvc={false} lineFilter="" onStatus={() => undefined}
           paused={false} follow setFollow={() => undefined} />
       </div>
@@ -2259,6 +2275,99 @@ function ParallelFailureFixture() {
    request (`?kind=permission|question`). The driver answers `/api/runtime/answer`
    itself, so the frame shows the answered line while the answer is out and the
    buttons with the reason once it is refused. */
+/* A finished agent (operator, 2026-12-01): its host is gone after the turn
+   settled, sixteen minutes ago. The production pane reads it from a dead
+   runtime projection, says «done · 16 min ago» where its header already
+   tells the age, and keeps the composer, since a message brings the agent
+   back. `turn=open` is the host lost over an open turn instead. */
+function mountFinishedAgent(root: HTMLElement): void {
+  const conversationId = "conversation_finished_agent";
+  const turnOpen = params.get("turn") === "open";
+  const now = Date.now();
+  const lines = [LIFE_OPENING];
+  setLogFeedDependenciesForTests({ useLogTail: () => ({
+    lines, linesStart: 0, size: lines.length, loading: false, error: null,
+    tickTime: null, paused: false, setPaused() {}, clear() {}, hasMore: false, loadingOlder: false,
+    loadOlder: async () => 0, prependGen: 0,
+  }) });
+  const file = {
+    ...(LIFE_CODEX_FILE as unknown as Record<string, unknown>),
+    path: "/codex-finished-agent.jsonl", name: "codex-finished-agent.jsonl", conversationId,
+    title: "Check the release branch and report which lane owns the blocker",
+    model: "gpt-6.1-terra", effort: "high", fast: false,
+    proc: "killed", pid: null, activity: "idle", activityReason: "turn_evidence_idle",
+    mtime: now / 1000 - 16 * 60,
+    lastTurn: { startedAt: now - 22 * 60_000, endedAt: turnOpen ? null : now - 16 * 60_000 },
+    pendingQuestion: null, waitingInput: null,
+  } as unknown as FileEntry;
+  const store = emptyStore();
+  store.sessions[conversationId] = {
+    conversationId, sessionKey: { engine: "codex", sessionId: "codex-session-finished" }, hostKind: "codex-app-server",
+    host: "dead", turn: turnOpen ? "unknown" : "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [],
+    accountId: null, parentConversationId: null, flowId: null, workflowId: null, cwd: "viewer", artifactPath: file.path,
+    capabilities: { steer: true, structuredAttention: true, imageInput: { supported: true }, runtimeSettings: { perTurnEffort: true, perTurnModel: false } },
+    activeTurnId: null,
+  } as unknown as RuntimeSession;
+  const state: RuntimeBusState = { store, connection: "live", resyncedAt: null, lastEventAt: null, enabled: true, structuredHostsEnabled: true };
+  setRuntimeBusForTests({
+    getState: () => state, subscribe: () => () => undefined, subscribeFilesRevision: () => () => undefined,
+    start: () => undefined, stop: () => undefined, refresh: async () => true,
+  });
+  const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
+  createRoot(root).render(<FinishedAgentView file={file} surface={surface} />);
+}
+
+/* The finished agent as each surface composes it. The desktop pane is the
+   `BranchPane`, the desktop seat the `OrchestratorConversation` in its dock.
+   On the phone both are what `MobileFocusView` mounts: the shell's bar with
+   `ChatBarTitle` over a `BranchPane` with its chrome in the menu, the seat
+   with its own placeholder. */
+function FinishedAgentView({ file, surface }: { file: FileEntry; surface: "pane" | "orchestrator" }) {
+  const { t } = useLocale();
+  const phone = useIsMobile();
+  const seat = surface === "orchestrator";
+  if (phone) {
+    return (
+      <div data-evidence-case="finished-agent" data-testid="mobile-chat-shell" className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden overflow-x-clip bg-canvas text-primary">
+        <MobileShell
+          screen="chat"
+          screenId={file.conversationId ?? file.path}
+          title={<ChatBarTitle file={file} offline={false} stage={null} bump={null} seat={seat} />}
+          back
+          renderSheet={() => null}
+        >
+          <div data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <ConversationRoleScope value={conversationFrameRole({ seat, stage: null, file })}>
+              <BranchPane
+                file={file}
+                tasks={[]}
+                isRoot
+                showFavorite
+                chromeInMenu
+                {...(seat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: "delegatus" }) } : {})}
+                onClose={noop}
+              />
+            </ConversationRoleScope>
+          </div>
+        </MobileShell>
+      </div>
+    );
+  }
+  return (
+    <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
+      <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1">
+        {seat ? (
+          <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
+            <OrchestratorConversation file={file} projectName="delegatus" />
+          </div>
+        ) : (
+          <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+        )}
+      </div>
+    </main>
+  );
+}
+
 function mountAttentionAnswer(root: HTMLElement): void {
   const uk = params.get("lang") === "uk";
   const kind = params.get("kind") === "question" ? "question" : "permission";
@@ -2339,7 +2448,6 @@ if (root && requested === "memory-cap") {
   </main>);
 }
 else if (root && requested === "dictation-status") createRoot(root).render(<DictationStatusFixture />);
-else if (root && requested === "file-confirmation") mountFileConfirmation(root);
 else if (root && requested === "member-accounts") mountMemberAccounts(root);
 else if (root && requested === "project-setup") {
   /* The running setup started 42 s before this clock. */
@@ -2394,6 +2502,7 @@ else if (root && requested === "document-links") {
 }
 else if (root && requested === "seat-inbox") createRoot(root).render(<InboxFixture />);
 else if (root && requested === "attention-answer") mountAttentionAnswer(root);
+else if (root && requested === "finished-agent") mountFinishedAgent(root);
 else if (root && requested === "parallel-failure") createRoot(root).render(<ParallelFailureFixture />);
 else if (root && requested === "retired-orchestrator") mountRetiredOrchestrator(root);
 else if (root && requested === "lifecycle") mountLifecycle(root);
@@ -2464,7 +2573,7 @@ function InboxFixture() {
   const parsed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([
     JSON.stringify({ type: "user", uuid: "inbox-render-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: data.text } }),
   ], 0, false);
-  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]?.parts);
+  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
     <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><FeedItem item={e.item} /></div>)}</MessageProvenanceProvider>
@@ -2528,81 +2637,6 @@ function mountMemberAccounts(root: HTMLElement) {
     </main>,
   );
 }
-
-function mountFileConfirmation(root: HTMLElement) {
-  Date.now = () => Date.parse("2026-10-22T12:00:00Z");
-  const state = params.get("state") ?? "pending";
-  /* `gap-<step>`: the browser is refused for that missing step, as the confirmation route says it. */
-  const gap = state.startsWith("gap-") ? state.slice(4) : null;
-  /* `step=<stage>` (with a telegram gap): the Telegram step the page offers is driven to that stage, and the bot's answers are the fixture's. */
-  const step = params.get("step");
-  /* The step opens a bot link in another tab and polls every few seconds; here it opens nothing and polls at once. */
-  if (step) {
-    (window as unknown as { open: unknown }).open = () => null;
-    const realSetTimeout = window.setTimeout.bind(window);
-    window.setTimeout = ((callback: TimerHandler, delay?: number, ...rest: unknown[]) => realSetTimeout(callback, delay !== undefined && delay >= 1_000 && delay <= 5_000 ? 40 : delay, ...rest)) as typeof window.setTimeout;
-  }
-  /* `data=media` sends two images from outside the roots; `data=long` gives the file and the chat 70-character names. */
-  const data = params.get("data");
-  const long = data === "long";
-  const filename = long ? `quarterly-${"revenue-".repeat(5)}export-final-v2.json` : "weekly-report.json";
-  const chatTitle = long ? "Fixture reports for the regional and international operations office" : "Fixture reports";
-  const decided = state === "sent" || state === "rejected" || state === "failed" || state === "uncertain" ? { decidedAt: "2026-10-22T12:03:00.000Z", decidedBy: "owner" as const } : {};
-  const images = [{ path: "/sandbox/shots/board-before.png", caption: "Before / До" }, { path: "/sandbox/shots/board-after.png", caption: "After / Після" }];
-  const view: FileConfirmationView = data === "media" ? {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "media", chatId: "-1000000000101", chatTitle, topicId: null,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: null, replyToMessageId: null, format: "plain", silent: false, images },
-    files: images.map((image, index) => ({ path: image.path, resolvedPath: image.path, filename: image.path.split("/").pop()!, sha256: String(index + 1).repeat(64), bytes: 48_213 + index })),
-    reasons: images.map(image => ({ code: "document_outside_roots" as const, path: image.path, roots: ["/sandbox/handoff"], reason: `${image.path} is outside the allowed document roots (/sandbox/handoff).` })),
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" || gap ? "pending" : state as FileConfirmationView["state"], ...decided,
-  } : {
-    id: "fixture-confirmation", digest: "a".repeat(64), kind: "document", chatId: "-1000000000101", chatTitle, topicId: 7,
-    options: { conversationId: "conversation_fixture", clientRequestId: "fixture", chat: "-1000000000101", topicId: 7, replyToMessageId: 42, format: "html", silent: true,
-      document: { path: `/sandbox/handoff/${filename}`, filename, caption: "Requested file / Запитаний файл" } },
-    files: [{ path: `/sandbox/handoff/${filename}`, resolvedPath: "/sandbox/.codex/auth.json", filename, sha256: "b".repeat(64), bytes: 2458 }],
-    reasons: [{ code: "document_forbidden_path", path: "/sandbox/.codex/auth.json", segment: ".codex", reason: "/sandbox/.codex/auth.json passes through dot-directory .codex." }, { code: "document_outside_roots", path: "/sandbox/.codex/auth.json", roots: ["/sandbox/handoff"], reason: "/sandbox/.codex/auth.json is outside the allowed document roots (/sandbox/handoff)." }, { code: "document_secret", reason: "The file contains what looks like a secret (private_key, line 1).", secretClass: "private_key", line: 1 }],
-    createdAt: "2026-10-22T12:00:00.000Z", expiresAt: "2026-10-22T12:10:00.000Z", state: state === "owner" || gap ? "pending" : state as FileConfirmationView["state"], ...decided,
-  };
-  let sends = 0;
-  const posts: unknown[] = [];
-  /* `post=hold` keeps every decision unanswered until the driver releases it, so the sending state can be framed. */
-  let release: () => void = () => {};
-  const held = params.get("post") === "hold" ? new Promise<void>(resolve => { release = resolve; }) : null;
-  Object.assign(window, { fileConfirmationSends: () => sends, fileConfirmationPosts: () => structuredClone(posts), releaseFileConfirmation: () => release() });
-  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input), location.origin);
-    if (url.pathname === "/api/team/session/telegram" && init?.method === "POST") {
-      return step === "unavailable" ? Response.json({ error: "no Telegram bot is connected", code: "telegram_unavailable" }, { status: 409 })
-        : Response.json({ id: "tg-1", proof: "proof-1", url: "https://t.me/fixture_bot?start=one-time", expiresAt: "2026-10-22T12:10:00.000Z" });
-    }
-    if (url.pathname === "/api/team/session/telegram/tg-1" && init?.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      /* The beat after the name shows never ends, so the confirmed stage stays on screen to be framed. */
-      if (body.action === "complete") return new Promise<Response>(() => {});
-      if (body.action === "not-me") return Response.json({ state: "denied" });
-      if (body.action === "confirm") {
-        return Response.json(step === "notLinked" ? { state: "needs_approval", firstName: "Stranger", ownerName: "Owner" }
-          : step === "taken" ? { state: "taken" } : step === "expired" ? { state: "expired" }
-            : step === "confirmed" ? { state: "confirmed", name: "Owner" } : { state: "linked", name: "Owner" });
-      }
-      /* A poll hears nothing until the stage asks for the code. */
-      return Response.json({ state: step === "waiting" ? "waiting" : "code_sent" });
-    }
-    if (url.pathname !== "/api/telegram/bot/confirmation") return Response.json({});
-    if (state === "owner") return Response.json({ code: "OPERATOR_REQUIRED" }, { status: 401 });
-    if (gap) return Response.json({ code: "OPERATOR_REQUIRED", missing: gap }, { status: 401 });
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      posts.push(body);
-      if (held) await held;
-      if (body.approve) sends++;
-      return Response.json(body.approve ? { messageIds: [100] } : { rejected: true });
-    }
-    return Response.json(view);
-  }) as typeof window.fetch;
-  createRoot(root).render(<TelegramFileConfirmation />);
-}
-
 
 /** Existing composer error surface with the preserved draft, in both failure outcomes. */
 function DictationStatusFixture() {

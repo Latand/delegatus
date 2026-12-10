@@ -579,15 +579,31 @@ const checkOwner = () => {
   if (cpuOwnerStatus(owner) === "dead" || cpuOwnerExited(owner)) cancel();
 };
 process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
+class PublicationAdmissionExpired extends Error {}
 const parentGuard = setInterval(checkOwner, 100);
 async function serveQueue(queue: CpuAdmissionQueue) {
   if (mode === "--release-slot") {
     await lockWait(() => queue.releaseGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, JSON.stringify(owner)));
     return;
   }
+  const admitBy = Number(process.env.LLV_GATE_PUBLICATION_ADMIT_BY ?? Infinity);
+  if (process.env.LLV_GATE_PUBLICATION_ADMIT_BY !== undefined && (!Number.isSafeInteger(admitBy) || admitBy <= 0)) {
+    throw new Error("publication CPU admission deadline must be a positive Unix timestamp in milliseconds");
+  }
+  const lane = process.env.LLV_GATE_LANE_ID, head = process.env.LLV_GATE_PUSH_HEAD;
+  const publication = Number.isFinite(admitBy) && lane && head && /^[a-f0-9]{40}$/i.test(head)
+    ? JSON.stringify([lane, head.toLowerCase()]) : undefined;
+  const checkDeadline = () => {
+    if (Date.now() >= admitBy) {
+      queue.cancelWaitingCommand(key!, owner);
+      throw new PublicationAdmissionExpired();
+    }
+  };
   const check = async () => {
+    checkDeadline();
     checkOwner();
     const reason = await pressure.check();
+    checkDeadline();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
     if (mode === "--claim" && !claimSlot) {
@@ -604,10 +620,11 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     if (mode === "--claim" && (full || legacyBlocks())) return { reason, wait: null, slotBlocked: true };
     checkOwner();
     const gate = {
-      lastBeforeProbe, cap: configuredSlots, occupiedSlots: full ? undefined : capacity.busy,
+      lastBeforeProbe, cap: configuredSlots, publication, occupiedSlots: full ? undefined : capacity.busy,
       firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
       slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
     };
+    checkDeadline();
     const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
@@ -655,7 +672,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
         if (cap === undefined) break;
         const { waitedMs, stalledMs } = queue.slotWait(key!);
         if (cap === "legacy-drain" && waitedMs > CPU_QUEUE_MAX_WAIT_MS + CPU_QUEUE_STALE_GRACE_MS) {
-          await lockWait(() => queue.cancel(key!));
+          await lockWait(() => queue.cancelWaitingCommand(key!, owner));
           console.error("gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.");
           process.exitCode = 75;
           return;
@@ -677,6 +694,11 @@ try {
   });
   await serveQueue(queue);
 } catch (error) {
-  console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
-  process.exitCode = 1;
+  if (error instanceof PublicationAdmissionExpired) {
+    console.error("gate-slot: publication CPU admission expired before checks started");
+    process.exitCode = 76;
+  } else {
+    console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
+    process.exitCode = 1;
+  }
 } finally { clearInterval(parentGuard); endWait(); queue?.close(); }

@@ -23,6 +23,207 @@ test("a pressure reading through a host-only view is retained before and becomes
   expect(measureCleanerSpace(pressure, false)).toContainEqual({ volume: "host-only-volume", roles: ["temp"], freeBytes: null });
 });
 
+test("unchanged zero-byte passes back off across restarts and wake on a retained root change or audit", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-backoff-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state");
+  delete env.PORT;
+  const kept = path.join(env.LLV_STATE_DIR, "scratch", "fixture");
+  fs.mkdirSync(kept, { recursive: true });
+  const run = async (beat: number) => {
+    const command = `
+      import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+      import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+      const [at, kept] = process.argv.slice(1);
+      const pressure = { at: new Date(+at).toISOString(), episode: "fixture",
+        volumes: [{ volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }],
+        consumers: [], warningBytes: 10, criticalBytes: 1 };
+      let walks = 0;
+      await reconcileAutomaticDiskCleaner(pressure, {
+        now: () => +at, active: () => true, project: async () => "fixture", card: async () => true,
+        env: { LLV_CLEANER: "dry-run" },
+        measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+        releases: async () => ({ kept: [], errors: 0 }),
+        sweep: async request => ({ kept: request.class === "attempt-temp"
+          ? (++walks, [{ path: kept, reason: "fixture hold", bytes: 4096 }]) : [], errors: 0, next: null, more: false }),
+      });
+      console.log(JSON.stringify({ walks, retry: readDiskCleanerPass()?.finished?.retained?.retryAt }));
+    `;
+    const child = Bun.spawn([process.execPath, "-e", command, String(NOW + beat * DISK_CLEANER_COOLDOWN_MS), kept], {
+      env, stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    return JSON.parse(out.trim().split("\n").at(-1)!);
+  };
+  try {
+    expect((await run(0)).walks).toBe(1);
+    expect(await run(1)).toEqual({ walks: 1, retry: NOW + 5 * DISK_CLEANER_COOLDOWN_MS });
+    expect((await run(2)).walks).toBe(0);
+    fs.writeFileSync(path.join(kept, "changed"), "data");
+    expect((await run(3)).walks).toBe(1);
+    expect((await run(6)).walks).toBe(0);
+    expect((await run(7)).walks).toBe(1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a contended slice resumes the same cleaner pass and selection on the short retry", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-resume-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+    import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+    import { SweepWalkDeferred } from "./src/lib/pipelines/sweepWalkAdmission";
+    let at = 100000, evidence = 0, scratch = 0;
+    const pressure = { at: new Date(at).toISOString(), episode: "fixture", volumes: [
+      { volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+    const ports = { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+      env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+      releases: async () => ({ kept: [], errors: 0 }), sweep: async request => {
+        if (request.class === "evidence" && evidence++ === 0) throw new SweepWalkDeferred("busy");
+        if (request.class === "attempt-temp") scratch++;
+        return { kept: [], errors: 0, next: null, more: false };
+      } };
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    const interrupted = readDiskCleanerPass();
+    at += 30001; pressure.at = new Date(at).toISOString();
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    console.log(JSON.stringify({ interrupted, final: readDiskCleanerPass(), evidence, scratch }));
+  `], { env, stdout: "pipe", stderr: "pipe" });
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    const result = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(result.interrupted).toMatchObject({ id: expect.any(String), deferredAt: expect.any(Number), evidenceSlices: 0 });
+    expect(result.final).toMatchObject({ id: result.interrupted.id, finished: { incomplete: false } });
+    expect(result).toMatchObject({ evidence: 2, scratch: 1 });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a late deferral resumes only the outstanding phase and keeps its accumulated result", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-late-resume-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+    import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+    import { SweepWalkDeferred } from "./src/lib/pipelines/sweepWalkAdmission";
+    let at = 100000, releases = 0, evidence = 0, scratch = 0;
+    const pressure = { at: new Date(at).toISOString(), episode: "fixture", volumes: [
+      { volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+    const ports = { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+      env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+      releases: async () => { releases++; return { kept: [{ path: "/held", reason: "release hold", bytes: 4 }], errors: 2 }; },
+      sweep: async request => {
+        if (request.class === "owners") return { kept: [], errors: 0, next: null, more: false };
+        if (request.class === "evidence") { evidence++; return { kept: [{ path: "/evidence", reason: "evidence hold", bytes: 5 }], errors: 3, next: null, more: false }; }
+        scratch++;
+        if (scratch === 1) throw new SweepWalkDeferred("busy");
+        return { kept: [{ path: "/scratch", reason: "scratch hold", bytes: 6 }], errors: 4, next: null, more: false };
+      } };
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    const held = readDiskCleanerPass(); at += 30001; pressure.at = new Date(at).toISOString();
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    console.log(JSON.stringify({ held, final: readDiskCleanerPass(), releases, evidence, scratch }));
+  `], { env, stdout: "pipe", stderr: "pipe" });
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    const result = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(result.held).toMatchObject({ phase: "scratch", errors: 5 });
+    expect(result.held.kept.map((row: { path: string }) => row.path)).toEqual(expect.arrayContaining(["/evidence", "/held"]));
+    expect(result).toMatchObject({ releases: 1, evidence: 1, scratch: 2, final: { finished: { errors: 9 } } });
+    expect(result.final.finished.kept.map((row: { path: string }) => row.path)).toEqual(expect.arrayContaining(["/held", "/evidence", "/scratch"]));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+for (const [from, to] of [["on", "dry-run"], ["dry-run", "on"]] as const) test(`a switch from ${from} to ${to} interrupts the deferred pass and removes under ${to} only`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-current-mode-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); env.LLV_CLEANER = from; delete env.PORT;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+    import { diskCleanerAllowed, readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+    import { SweepWalkDeferred } from "./src/lib/pipelines/sweepWalkAdmission";
+    let at = 100000, attempts = 0;
+    const pressure = { at: new Date(at).toISOString(), episode: "fixture", volumes: [
+      { volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+    const settings = { LLV_CLEANER: ${JSON.stringify(from)} };
+    process.env.LLV_CLEANER = settings.LLV_CLEANER;
+    const guard = [];
+    const ports = { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+      env: settings, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+      releases: async () => ({ kept: [], errors: 0 }), sweep: async request => {
+        // The guard every removal asks, for the slice the helper was just sent.
+        guard.push([readDiskCleanerPass().mode, diskCleanerAllowed(request.id)]);
+        if (request.class === "owners") return { kept: [], errors: 0, next: null, more: false };
+        if (++attempts === 1) throw new SweepWalkDeferred("busy");
+        return { kept: [], errors: 0, next: null, more: false };
+      } };
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    const interrupted = readDiskCleanerPass(); at += 30001; pressure.at = new Date(at).toISOString();
+    process.env.LLV_CLEANER = settings.LLV_CLEANER = ${JSON.stringify(to)};
+    // A slice of the deferred pass that is still on its way may remove nothing.
+    const stale = diskCleanerAllowed(interrupted.id);
+    const first = guard.length;
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    console.log(JSON.stringify({ interrupted, final: readDiskCleanerPass(), attempts, stale, before: guard.slice(0, first), after: guard.slice(first) }));
+  `], { env, stdout: "pipe", stderr: "pipe" });
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    const result = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(result.interrupted).toMatchObject({ mode: from, deferredAt: expect.any(Number) });
+    expect(result.stale).toBe(false);
+    expect(result.before).toEqual([[from, true], [from, true]]);
+    expect(result.after.length).toBeGreaterThan(0);
+    expect((result.after as [string, boolean][]).every(([mode, allowed]) => mode === to && allowed)).toBe(true);
+    expect(result.final).toMatchObject({ mode: to, finished: { incomplete: false } });
+    expect(result.final.id).not.toBe(result.interrupted.id);
+    expect(result.attempts).toBe(3);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("critical pressure wakes the cleaner during unchanged warning backoff", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-critical-wake-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT;
+  const run = async (minutes: number, free: number, level: "warning" | "critical" | "unknown", volume = "fixture") => {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+      import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+      const at = ${NOW} + ${minutes} * 60000, free = ${free}, level = ${JSON.stringify(level)}, volume = ${JSON.stringify(volume)};
+      const pressure = { at: new Date(at).toISOString(), episode: "same-episode",
+        volumes: [{ volume, roles: ["temp"], freeBytes: free, level }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+      let releases = 0;
+      await reconcileAutomaticDiskCleaner(pressure, { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+        env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume, roles: ["temp"], freeBytes: free }],
+        releases: async () => { releases++; return { kept: [], errors: 0 }; },
+        sweep: async () => ({ kept: [], errors: 0, next: null, more: false }) });
+      const pass = readDiskCleanerPass();
+      console.log(JSON.stringify({ releases, pass: pass?.id, pressureLevels: pass?.finished?.pressureLevels }));
+    `], { env, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    return JSON.parse(out.trim().split("\n").at(-1)!);
+  };
+  try {
+    const first = await run(0, 2.25 * 1024 ** 3, "warning");
+    const second = await run(15, 2.25 * 1024 ** 3, "warning");
+    expect(first.releases).toBe(1);
+    expect(second.releases).toBe(1);
+    expect((await run(20, 2.25 * 1024 ** 3, "warning")).pass).toBe(second.pass);
+    expect((await run(20, 1.75 * 1024 ** 3, "critical")).releases).toBe(1);
+    expect((await run(21, 1.75 * 1024 ** 3, "warning")).releases).toBe(0);
+    expect((await run(22, 1.75 * 1024 ** 3, "critical", "new-critical-volume")).releases).toBe(1);
+    const unreadable = await run(30, 1.75 * 1024 ** 3, "unknown", "unknown-volume");
+    expect(unreadable.releases).toBe(1);
+    expect(unreadable.pressureLevels).toEqual({ "unknown-volume": "unknown" });
+    expect((await run(45, 1.75 * 1024 ** 3, "critical", "unknown-volume")).releases).toBe(1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
 test("pressure admission, cooldown, journal and seat report survive Viewer restarts", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-controller-"));
   const env = isolatedEnvironment(root, process.env);
@@ -30,7 +231,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
   delete env.LLV_CLEANER;
   delete env.LLV_CLEANER_FREE_GB;
   delete env.PORT;
-  const run = async (at: number, free: number, level: string) => {
+  const run = async (at: number, free: number, level: string, volume = "pressure-mount") => {
     const child = Bun.spawn([process.execPath, "-e", `
       import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
       import { cleanerJournal } from "./src/lib/cleaner/diskJournal";
@@ -40,7 +241,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
       import { loadTasksForList } from "./src/lib/tasks/store";
       const at = ${at}, free = ${free}, project = ${JSON.stringify(PROJECT)};
       const pressure = { at: new Date(at).toISOString(), episode: null,
-        volumes: [{ volume: "pressure-mount", roles: ["worktrees"], freeBytes: free, level: ${JSON.stringify(level)} }],
+        volumes: [{ volume: ${JSON.stringify(volume)}, roles: ["worktrees"], freeBytes: free, level: ${JSON.stringify(level)} }],
         consumers: [], warningBytes: 0, criticalBytes: 0 };
       let releases = 0, cards = 0;
       const ports = {
@@ -89,11 +290,15 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     expect(first.signals[0].label).toContain("worktrees 139.70 GiB → 139.70 GiB");
     expect(first.tasks[0].text).toContain("Прибирання диска завершено");
     const duringCooldown = await run(NOW + DISK_CLEANER_COOLDOWN_MS, 1e9, "critical");
-    expect(duringCooldown).toMatchObject({ releases: 0, cards: 0, pass: { id: first.pass.id } });
-    const later = await run(NOW + 1 + DISK_CLEANER_COOLDOWN_MS, 170e9, "warning");
-    expect(later.releases).toBe(1);
-    expect(later.pass.id).not.toBe(first.pass.id);
-    expect(later.signals).toHaveLength(2);
+    expect(duringCooldown.releases).toBe(1);
+    expect(duringCooldown.pass.id).not.toBe(first.pass.id);
+    const newlyCritical = await run(NOW + DISK_CLEANER_COOLDOWN_MS + 1, 1e9, "critical", "new-critical-volume");
+    expect(newlyCritical.releases).toBe(1);
+    expect(newlyCritical.pass.id).not.toBe(duringCooldown.pass.id);
+    const later = await run(NOW + 1 + DISK_CLEANER_COOLDOWN_MS, 170e9, "warning", "new-critical-volume");
+    expect(later.releases).toBe(0);
+    expect(later.pass.id).toBe(newlyCritical.pass.id);
+    expect(later.signals).toHaveLength(3);
     const rows = fs.readFileSync(path.join(env.LLV_STATE_DIR!, "disk-cleaner", `${first.pass.id}.ndjson`), "utf8").trim().split("\n").map(line => JSON.parse(line));
     expect(rows).toEqual(["intent", "removed"].map(phase => expect.objectContaining({
       phase, class: "release", path: "/fixture/release", bytes: 4096, proof: "verified release",
@@ -110,5 +315,374 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     expect(interrupted).toMatchObject({ releases: 0, cards: 1, pass: {
       id: interruptedId, finished: { incomplete: true, uncertain: 1, removed: { "attempt-temp": 0 } },
     } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+/** One Viewer process per call: the cleaner state, its ledger and the operator's
+ * switch must survive each restart. */
+function restartedViewer(prefix: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT; delete env.LLV_CLEANER;
+  const run = async (script: string, at: number) => {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+      import { diskCleanerAllowed, readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+      import { cleanerJournal } from "./src/lib/cleaner/diskJournal";
+      import { clearBackoff, passState } from "./src/lib/maintenance/passLedger";
+      import { updateOperatorSettings } from "./src/lib/operator/settings";
+      let at = ${at};
+      const calls = [];
+      const empty = { kept: [], errors: 0, next: null, more: false };
+      const pressure = (level = "warning", episode = "fixture") => ({ at: new Date(at).toISOString(), episode,
+        volumes: [{ volume: "fixture", roles: ["temp"], freeBytes: 1, level }], consumers: [], warningBytes: 10, criticalBytes: 1 });
+      const ports = overrides => ({ now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+        measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+        releases: async () => { calls.push("releases"); return { kept: [], errors: 0 }; },
+        sweep: async request => { calls.push(request.class); return empty; }, ...overrides });
+      const output = value => console.log(JSON.stringify({ ...value, calls, pass: readDiskCleanerPass(), ledger: passState("disk-cleaner") }));
+      ${script}
+    `], { env, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    return JSON.parse(out.trim().split("\n").at(-1)!);
+  };
+  return { root, run };
+}
+
+const HOUR = 60 * 60_000;
+const unreadableOwners = `await reconcileAutomaticDiskCleaner(pressure(LEVEL, EPISODE), ports({ sweep: async request => {
+  calls.push(request.class); return { ...empty, errors: 1, ownersUnreadable: true }; } }));
+  output({});`;
+const failingBeat = (level = "warning", episode = "fixture") =>
+  unreadableOwners.replace("LEVEL", JSON.stringify(level)).replace("EPISODE", JSON.stringify(episode));
+
+test("a pass that cannot read owners walks nothing and waits 1 h, then 4 h, across restarts", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-owners-");
+  try {
+    const first = await run(failingBeat(), NOW);
+    expect(first.calls).toEqual(["owners"]);
+    expect(first.pass.finished).toMatchObject({ ownersUnreadable: true, incomplete: true, errors: 1 });
+    expect(first.ledger).toMatchObject({ failures: 1, notBefore: NOW + HOUR, last: { outcome: "owners-unreadable", removed: 0, errors: 1 } });
+    // The ordinary 15-minute cooldown and unchanged pressure wait.
+    for (const at of [NOW + 16 * 60_000, NOW + HOUR - 1]) expect((await run(failingBeat(), at)).calls).toEqual([]);
+    const second = await run(failingBeat(), NOW + HOUR);
+    expect(second.calls).toEqual(["owners"]);
+    expect(second.ledger).toMatchObject({ failures: 2, notBefore: NOW + HOUR + 4 * HOUR });
+    expect((await run(failingBeat(), NOW + 5 * HOUR - 1)).calls).toEqual([]);
+    // A volume that turned critical since the failed pass wakes it once.
+    const critical = await run(failingBeat("critical"), NOW + 2 * HOUR);
+    expect(critical.calls).toEqual(["owners"]);
+    expect(critical.ledger).toMatchObject({ failures: 3, notBefore: NOW + 2 * HOUR + 16 * HOUR });
+    expect((await run(failingBeat("critical"), NOW + 3 * HOUR)).calls).toEqual([]);
+    expect((await run(failingBeat("warning"), NOW + 4 * HOUR)).calls).toEqual([]);
+    expect((await run(failingBeat("critical"), NOW + 5 * HOUR)).calls).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+/** A failing owners check on one volume of `free` bytes, in `episode`. */
+const pressuredBeat = (free: number, level: "warning" | "critical", episode = "fixture") => `
+  const volume = { volume: "fixture", roles: ["temp"], freeBytes: ${free}, totalBytes: 100 * 1024 ** 3, level: "${level}" };
+  await reconcileAutomaticDiskCleaner({ ...pressure(), episode: "${episode}", volumes: [volume], criticalBytes: 2 * 1024 ** 3 },
+    ports({ measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: ${free} }],
+      sweep: async request => { calls.push(request.class); return { ...empty, errors: 1, ownersUnreadable: true }; } }));
+  output({});`;
+const GiB = 1024 ** 3, MINUTE = 60_000;
+
+test("a critical volume that keeps losing space ends the wait using a fresh baseline each time", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-deteriorating-");
+  const calls = async (free: number, at: number) => (await run(pressuredBeat(free, "critical"), at)).calls.length;
+  try {
+    expect(await calls(1.75 * GiB, NOW)).toBe(1);
+    // Stable and slowly falling space wait out the hour, restart after restart.
+    expect(await calls(1.75 * GiB, NOW + 20 * MINUTE)).toBe(0);
+    expect(await calls(1.3 * GiB, NOW + 25 * MINUTE)).toBe(0);
+    // A material loss past the spacing permits one more pass.
+    expect(await calls(0.8 * GiB, NOW + 30 * MINUTE)).toBe(1);
+    // The new baseline is 0.8 GiB: a further loss waits for the spacing.
+    expect(await calls(0.1 * GiB, NOW + 31 * MINUTE)).toBe(0);
+    expect(await calls(0.5 * GiB, NOW + 50 * MINUTE)).toBe(0);
+    const again = await run(pressuredBeat(0.1 * GiB, "critical"), NOW + 51 * MINUTE);
+    expect(again.calls).toEqual(["owners"]);
+    expect(again.ledger).toMatchObject({ failures: 3, disk: { volumes: [{ volume: "fixture", critical: true, freeBytes: 0.1 * GiB }] } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a recovery followed by a fresh pressure episode ends the wait once", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-fresh-episode-");
+  const calls = async (episode: string, at: number) => (await run(pressuredBeat(60 * GiB, "warning", episode), at)).calls.length;
+  try {
+    expect(await calls("first", NOW)).toBe(1);
+    expect(await calls("first", NOW + 30 * MINUTE)).toBe(0);
+    // The disk recovered and ran low again: a new episode, after the spacing.
+    expect(await calls("second", NOW + 40 * MINUTE)).toBe(1);
+    expect(await calls("second", NOW + 90 * MINUTE)).toBe(0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("critical pressure admits the 1.80 to 0.95 GiB retry after three refusals", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-critical-retry-");
+  try {
+    for (const hour of [0, 1, 5]) {
+      const denied = await run(pressuredBeat(1.80 * GiB, "critical"), NOW + hour * HOUR);
+      expect(denied.calls).toEqual(["owners"]);
+    }
+    const healthyOwners = (free: number) => pressuredBeat(free, "critical").replace(
+      "return { ...empty, errors: 1, ownersUnreadable: true };", "return empty;");
+    expect((await run(healthyOwners(1.8 * GiB), NOW + 5.25 * HOUR)).calls).toEqual([]);
+    const admitted = await run(healthyOwners(0.95 * GiB), NOW + 5.5 * HOUR);
+    expect(admitted.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(admitted.ledger.failures).toBe(0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a failed pass cools down only its own project and mode", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-project-change-");
+  try {
+    await run(failingBeat(), NOW);
+    const beat = (project: string) => `await reconcileAutomaticDiskCleaner(pressure(),
+      ports({ project: async () => "${project}" })); output({});`;
+    expect((await run(beat("fixture"), NOW + 16 * MINUTE)).calls).toEqual([]);
+    const next = await run(beat("replacement"), NOW + 17 * MINUTE);
+    expect(next.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(next.pass.project).toBe("replacement");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a repeated capped page waits across restarts and a critical reading wakes it", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-unchanged-backlog-");
+  const beat = (level = "warning") => `await reconcileAutomaticDiskCleaner(pressure("${level}"), ports({ sweep: async request => {
+    calls.push(request.class);
+    return { ...empty, more: request.class === "evidence", kept: [{ path: "/fixture/held", bytes: 1, reason: "held" }] };
+  } })); output({});`;
+  try {
+    for (const minutes of [0, 15]) {
+      const pass = await run(beat(), NOW + minutes * MINUTE);
+      expect(pass.calls.filter((name: string) => name === "evidence")).toHaveLength(16);
+      expect(pass.pass.finished).toMatchObject({ incomplete: true, retained: { retryAt: expect.any(Number) } });
+    }
+    for (const minutes of [30, 45]) expect((await run(beat(), NOW + minutes * MINUTE)).calls).toEqual([]);
+    expect((await run(beat("critical"), NOW + 46 * MINUTE)).calls).toContain("attempt-temp");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("advancing evidence without removals keeps its ordinary cadence across restarts", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-advancing-evidence-");
+  try {
+    let fingerprint: string | undefined;
+    for (const offset of [0, 15, 30, 45]) {
+      const result = await run(`let page = 0;
+        await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+          calls.push(request.class);
+          if (request.class !== "evidence") return empty;
+          return { ...empty, more: true, progress: "page-" + (${offset} * 16 + ++page),
+            kept: [{ path: "/fixture/held", bytes: 1, reason: "held" }] };
+        } })); output({});`, NOW + offset * MINUTE);
+      expect(result.calls.filter((name: string) => name === "evidence")).toHaveLength(16);
+      expect(result.pass.finished.retained.fingerprint).not.toBe(fingerprint);
+      expect(result.pass.finished.retained.retryAt).toBe(NOW + (offset + 15) * MINUTE);
+      fingerprint = result.pass.finished.retained.fingerprint;
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("evidence that stays backlogged or fails still leaves scratch its turn", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-evidence-backlog-");
+  try {
+    for (const [index, evidence] of [`return { ...empty, more: true };`, `throw new Error("evidence store busy");`].entries()) {
+      const pass = await run(`await reconcileAutomaticDiskCleaner(pressure("warning", "episode-${index}"), ports({ sweep: async request => {
+        calls.push(request.class);
+        if (request.class === "evidence") { ${evidence} }
+        return empty;
+      } })); output({});`, NOW + index * 24 * HOUR);
+      expect(pass.calls.filter((name: string) => name === "evidence")).toHaveLength(index ? 1 : 16);
+      expect(pass.calls.at(-1)).toBe("attempt-temp");
+      expect(pass.pass.finished).toMatchObject({ incomplete: true });
+    }
+    // Unreadable owners still stop the pass before any further walk.
+    const stopped = await run(`await reconcileAutomaticDiskCleaner(pressure("critical", "stopped"), ports({ sweep: async request => {
+      calls.push(request.class);
+      return request.class === "evidence" ? { ...empty, errors: 1, more: true, ownersUnreadable: true } : empty;
+    } })); output({});`, NOW + 72 * HOUR);
+    expect(stopped.calls).toEqual(["owners", "releases", "evidence"]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test.each(["busy", "memory"])("a release phase deferred as %s resumes at releases, with no error and nothing walked past it", async reason => {
+  const { root, run } = restartedViewer("disk-cleaner-release-deferral-");
+  const beat = (releases: string) => `const { SweepWalkDeferred } = await import("./src/lib/pipelines/sweepWalkAdmission");
+    await reconcileAutomaticDiskCleaner(pressure(), ports({ releases: async () => { calls.push("releases"); ${releases} } })); output({});`;
+  try {
+    const held = await run(beat(`throw new SweepWalkDeferred("${reason}");`), NOW);
+    expect(held.calls).toEqual(["owners", "releases"]);
+    expect(held.pass).toMatchObject({ phase: "releases", errors: 0, deferredAt: NOW });
+    expect(held.pass.finished).toBeUndefined();
+    expect(held.ledger).toMatchObject({ failures: 0, notBefore: null });
+    const resumed = await run(beat("return { kept: [], errors: 0 };"), NOW + 30_001);
+    expect(resumed.calls).toEqual(["releases", "evidence", "attempt-temp"]);
+    expect(resumed.pass).toMatchObject({ id: held.pass.id, finished: { errors: 0, incomplete: false } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a capped pass hands its scratch page on, so a later page is evaluated", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-cursor-");
+  // Three pages of retained rows spend the time cap; the fourth holds an eligible root.
+  const beat = `await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+    if (request.class !== "attempt-temp") return empty;
+    calls.push(request.after);
+    const page = { "": 1, "page-1": 2, "page-2": 3, "page-3": 4 }[request.after];
+    if (page === 4) return { ...empty, walkMs: 1000 };
+    return { kept: [{ path: "/fixture/retained-" + page, bytes: 1, reason: "retained" }], errors: 1, next: "page-" + page, more: true, walkMs: 7 * 60_000 };
+  } })); output({});`;
+  const pages = (calls: string[]) => calls.filter(name => name !== "releases");
+  try {
+    const first = await run(beat, NOW);
+    expect(pages(first.calls)).toEqual(["", "page-1", "page-2"]);
+    expect(first.pass.finished).toMatchObject({ incomplete: true });
+    expect(first.ledger.last).toMatchObject({ outcome: "time-cap", removed: 0 });
+    // The next pass, after its back-off, starts where the capped one stopped.
+    const second = await run(beat, NOW + HOUR);
+    expect(pages(second.calls)).toEqual(["page-3"]);
+    expect(second.pass.finished).toMatchObject({ incomplete: false });
+    // A finished walk starts the following pass from the top.
+    expect(pages((await run(beat, NOW + 25 * HOUR)).calls)[0]).toBe("");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a pass that removed something keeps the ordinary cadence despite errors", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-progress-");
+  const beat = `await reconcileAutomaticDiskCleaner(pressure(), ports({ releases: async id => {
+      calls.push("releases");
+      const journal = cleanerJournal(id, "release");
+      journal("intent", "/fixture/release", 4096, "verified"); journal("removed", "/fixture/release", 4096, "verified");
+      return { kept: [], errors: 3 }; } }));
+    output({});`;
+  try {
+    const first = await run(beat, NOW);
+    expect(first.ledger).toMatchObject({ failures: 0, notBefore: null, last: { removed: 1, errors: 3 } });
+    expect((await run(beat, NOW + DISK_CLEANER_COOLDOWN_MS)).calls).toContain("releases");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("the operator's switch stops removal mid-pass, holds later passes and resumes them without a restart", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-switch-");
+  try {
+    const stopped = await run(`
+      const allowed = [];
+      await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+        calls.push(request.class);
+        if (request.class === "evidence") {
+          allowed.push(diskCleanerAllowed(request.id));
+          updateOperatorSettings({ diskCleaner: false });
+          allowed.push(diskCleanerAllowed(request.id));
+          return { ...empty, errors: 1 };
+        }
+        return empty;
+      } }));
+      await reconcileAutomaticDiskCleaner(pressure(), ports({}));
+      output({ allowed });`, NOW);
+    expect(stopped.allowed).toEqual([true, false]);
+    expect(stopped.calls).toEqual(["owners", "releases", "evidence"]);
+    expect(stopped.pass.finished).toMatchObject({ incomplete: true });
+    // A pass the operator interrupted starts no back-off.
+    expect(stopped.ledger.last).toBeNull();
+    expect((await run(`await reconcileAutomaticDiskCleaner(pressure(), ports({})); output({});`, NOW + 2 * HOUR)).calls).toEqual([]);
+    const resumed = await run(`updateOperatorSettings({ diskCleaner: true }); clearBackoff("disk-cleaner");
+      await reconcileAutomaticDiskCleaner(pressure(), ports({})); output({});`, NOW + 2 * HOUR + 1);
+    expect(resumed.calls).toContain("owners");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("switching the cleaner back on ends a running back-off", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-reenable-");
+  try {
+    await run(failingBeat(), NOW);
+    const after = await run(`clearBackoff("disk-cleaner");
+      await reconcileAutomaticDiskCleaner(pressure(), ports({})); output({});`, NOW + DISK_CLEANER_COOLDOWN_MS);
+    expect(after.calls).toContain("owners");
+    expect(after.ledger).toMatchObject({ failures: 0, notBefore: null });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("the live deletion gate refuses an unreadable or malformed operator switch", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-switch-error-");
+  try {
+    const result = await run(`
+      const fs = (await import("node:fs")).default;
+      const { statePath } = await import("./src/lib/configDir");
+      const { resetOperatorSettingsForTests } = await import("./src/lib/operator/settings");
+      const file = statePath("operator-settings.json"), victim = statePath("fixture-victim");
+      const read = fs.readFileSync;
+      const observations = [];
+      fs.mkdirSync(statePath(), { recursive: true });
+      fs.writeFileSync(victim, "held");
+      await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+        calls.push(request.class);
+        if (request.class !== "evidence") return empty;
+        updateOperatorSettings({ diskCleaner: false });
+        const dispatch = () => {
+          const allowed = diskCleanerAllowed(request.id);
+          observations.push(allowed);
+          if (allowed) fs.rmSync(victim, { force: true });
+        };
+        dispatch();
+        resetOperatorSettingsForTests();
+        fs.readFileSync = (name, ...args) => {
+          if (name === file) throw Object.assign(new Error("fixture read failure"), { code: "EIO" });
+          return read(name, ...args);
+        };
+        try {
+          dispatch();
+          if (updateOperatorSettings({ locale: "uk" }) !== null) throw new Error("an unrelated write replaced unreadable settings");
+        } finally { fs.readFileSync = read; }
+        fs.writeFileSync(file, "{"); dispatch();
+        fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, diskCleaner: null })); dispatch();
+        return empty;
+      } }));
+      await reconcileAutomaticDiskCleaner(pressure(), ports({}));
+      output({ observations, survives: fs.existsSync(victim) });`, NOW);
+    expect(result.observations).toEqual([false, false, false, false]);
+    expect(result.survives).toBeTrue();
+    expect(result.calls).toEqual(["owners", "releases", "evidence"]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("waiting for the shared sweep worker spends none of a pass's time cap", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-queue-wait-");
+  try {
+    // Every slice waits 30 minutes for its turn and then walks for a second.
+    const waited = await run(`
+      const realNow = performance.now.bind(performance);
+      let offset = 0; performance.now = () => realNow() + offset;
+      await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+        calls.push(request.class); offset += 30 * 60_000;
+        return { ...empty, walkMs: 1000 };
+      } }));
+      output({});`, NOW);
+    expect(waited.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(waited.pass.activeMs).toBeLessThan(60_000);
+    expect(waited.pass.finished).toMatchObject({ incomplete: false });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a pass spends one time cap across its deferred resumptions", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-time-cap-");
+  try {
+    const deferred = await run(`
+      const { SweepWalkDeferred } = await import("./src/lib/pipelines/sweepWalkAdmission");
+      const realNow = performance.now.bind(performance);
+      let offset = 0; performance.now = () => realNow() + offset;
+      await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+        calls.push(request.class);
+        if (request.class === "owners") return empty;
+        offset += 21 * 60_000;
+        throw new SweepWalkDeferred("memory");
+      } }));
+      output({});`, NOW);
+    expect(deferred.pass.activeMs).toBeGreaterThanOrEqual(20 * 60_000);
+    const resumed = await run(`await reconcileAutomaticDiskCleaner(pressure(), ports({})); output({});`, NOW + 30_001);
+    expect(resumed.calls).toEqual([]);
+    expect(resumed.pass).toMatchObject({ id: deferred.pass.id, finished: { incomplete: true } });
+    expect(resumed.ledger).toMatchObject({ failures: 1, last: { outcome: "time-cap", removed: 0 } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);

@@ -458,3 +458,24 @@ test("candidate revocation requires HTTP 200 and preserves the active grant and 
   expect(await session.eligible(model)).toBe(true);
   expect(fixture.requests.filter(row => row.url === discovery.revocation_endpoint)).toHaveLength(1);
 });
+
+test("a pasted address and the loopback callback for one attempt send one exchange", async () => {
+  let nonce = "";
+  const fixture = create(async url => {
+    if (url === discovery.jwks_uri) return jwks();
+    if (url === modelsUrl) return Response.json({ models: [] });
+    return Response.json(grant(nonce));
+  });
+  const authorize = params(await fixture.oauth.start(false, allowed));
+  nonce = authorize.get("nonce")!;
+  const target = callback(authorize);
+  await expect(fixture.oauth.paste(target.href, () => false)).rejects.toThrow("declined");
+  expect(fixture.oauth.awaitingCallback).toBe(true);
+  const [pasted, delivered] = await Promise.allSettled([fixture.oauth.paste(target.href, allowed), http(target)]);
+  expect(pasted.status).toBe("fulfilled");
+  if (delivered.status === "fulfilled") expect(delivered.value.status).not.toBe(200);
+  await until(() => !fixture.oauth.pending);
+  await expect(fixture.oauth.paste(target.href, allowed)).rejects.toThrow("paste_no_attempt");
+  expect(fixture.requests.filter(row => row.url === discovery.token_endpoint)).toHaveLength(1);
+  expect(await fixture.store.credentials()).toMatchObject({ clientId, tokens: expect.any(Object) });
+});

@@ -332,7 +332,7 @@ export type HostTurnRecord =
     /** Newest activity other than status, limits or attention cleanup. */
     lastActivitySeq?: number;
     complete?: boolean;
-    latestStatus?: { status: string; seq: number } | null;
+    latestStatus?: { status: string; seq: number; activeFlags?: string[] } | null;
     turn: {
       turnId: string;
       closed: { by: "turn-ended" | "session-status"; status: "completed" | "interrupted" | "error" | null; seq?: number } | null;
@@ -476,6 +476,8 @@ export function readHostTurnRecord(
     /** False for an engine whose ledger holds no transcript frames (Codex):
         the read then stops at the newest turn's start. */
     frames?: boolean;
+    /** Visit every validated event, newest first. Check the returned completeness and identity before using the observations. */
+    visitNewestFirst?: (event: RuntimeEvent) => void;
     /** Runs between the read and the closing stats. */
     afterRead?: () => void;
   } = {},
@@ -505,8 +507,9 @@ export function readHostTurnRecord(
     let expectedSeq: number | null = null;
     let lastSeq = 0;
     let lastActivitySeq = 0;
-    let latestStatus: { status: string; seq: number } | null = null;
+    let latestStatus: { status: string; seq: number; activeFlags?: string[] } | null = null;
     let complete = true;
+    const finished = () => !options.visitNewestFirst && started !== null && olderFrames.length >= framesBefore;
     const sequenced = (seq: unknown): boolean => {
       if (!Number.isSafeInteger(seq) || (seq as number) <= 0 || (expectedSeq !== null && seq !== expectedSeq)) {
         malformed = expectedSeq === null
@@ -536,11 +539,13 @@ export function readHostTurnRecord(
       if (lastActivitySeq === 0 && event.kind !== "session-status" && event.kind !== "limits" && event.kind !== "attention-resolved") {
         lastActivitySeq = event.seq as number;
       }
+      options.visitNewestFirst?.(event);
       if (event.kind === "delta") return;
       if (event.kind === "session-status" && latestStatus === null) {
-        latestStatus = { status: event.status as string, seq: event.seq as number };
+        latestStatus = { status: event.status, seq: event.seq, ...(event.activeFlags && { activeFlags: event.activeFlags }) };
       }
       if (event.kind === "item") {
+        if (options.visitNewestFirst && options.frames === false) return;
         const item = event.item as Record<string, unknown> | null;
         if (!item || typeof item !== "object" || typeof item.uuid !== "string") return;
         if (item.type !== "user" && item.type !== "assistant") return;
@@ -567,7 +572,7 @@ export function readHostTurnRecord(
     let position = before.size;
     let carry: Buffer = Buffer.alloc(0);
     let newest = true;
-    while (position > 0 && malformed === null && !(started !== null && olderFrames.length >= framesBefore)) {
+    while (position > 0 && malformed === null && !finished()) {
       const length = Math.min(HOST_TURN_RECORD_STEP_BYTES, position);
       const start = position - length;
       const chunk = Buffer.allocUnsafe(length);
@@ -594,7 +599,7 @@ export function readHostTurnRecord(
       for (let index = lines.length - 1; index >= 0 && malformed === null; index -= 1) {
         if (!lines[index]) malformed = "the host ledger holds an empty record";
         else visit(lines[index]!);
-        if (started !== null && olderFrames.length >= framesBefore) break;
+        if (finished()) break;
       }
     }
     options.afterRead?.();
@@ -609,6 +614,7 @@ export function readHostTurnRecord(
       return { state: "unreadable", reason: "the host ledger moved under the read" };
     }
     if (malformed !== null) return { state: "unreadable", reason: malformed };
+    if (options.visitNewestFirst && lastSeq > 0 && expectedSeq !== 0) complete = false;
     const identity = ledgerIdentityStamp(before);
     newer.reverse();
     olderFrames.reverse();
