@@ -56,7 +56,7 @@ export class PlanSession {
         ...(row?.models && !row.signedOut ? { planModels: { voiceBackend: row.models.includes(model) } } : {}),
         revocationConfirmed: row?.revocationConfirmed,
         authorizeUrl: this.oauth.retryUrl,
-        ...(state === "connecting" && this.oauth.awaitingCallback ? { awaitingCallback: true, callbackPort: this.oauth.callbackPort } : {}) };
+        ...(state === "connecting" && this.oauth.awaitingCallback ? { awaitingCallback: true, callbackPort: this.oauth.callbackPort, pendingAuthorizeUrl: this.oauth.pendingPage } : {}) };
     } catch (error) {
       return owner ? { state: "error", reason: error instanceof PlanError ? error.reason : "credential_file" } : { state: "error" };
     }

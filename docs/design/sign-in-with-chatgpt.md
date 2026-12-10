@@ -709,17 +709,20 @@ the button, and sends it with
   first and the field goes away on the next poll.
 - **A page opened at a public address explains first.** When the page's own
   host is not loopback (`src/hooks/useLoopbackPage.ts`), **Continue with
-  ChatGPT** starts the attempt and opens no tab. The row then shows, together:
-  what the tab will look like after sign-in and that this is expected, the
-  link **Open the sign-in page**, the address field with **Paste from
-  clipboard**, and the tunnel command below. The clipboard button calls
+  ChatGPT** starts the attempt and opens no tab. The row then shows, together
+  and in this order: what the tab will look like after sign-in and that this is
+  expected, the tunnel command of the next point, the link **Open the sign-in
+  page**, and the address field with **Paste from clipboard**. The clipboard
+  button calls
   `navigator.clipboard.readText()` from the click and only fills the field;
   the person still presses **Finish sign-in**, and the address goes through
   the same `paste` action. A clipboard that is refused, missing (plain HTTP)
-  or empty is explained, and the field takes a manual paste. The link is
-  offered only while the status names the port its own `redirect_uri` carries,
-  so an attempt replaced in another tab loses it. This choice picks words and
-  steps and grants nothing. A loopback page opens the tab from the click.
+  or empty is explained, and the field takes a manual paste. The link is the
+  owner status's `pendingAuthorizeUrl`, the provider page of the attempt that
+  waits, so it is still there after Settings was closed or the page reloaded,
+  and it follows an attempt replaced in another tab. A member's answer carries
+  the state alone. This choice picks words and steps and grants nothing. A
+  loopback page opens the tab from the click.
 - **An SSH tunnel finishes without pasting.** `callbackPort`, in the answer
   that starts the attempt and in the owner's status while the callback is
   awaited, is the port this attempt's listener holds. The row turns it into
@@ -1121,6 +1124,8 @@ runs by path through `scripts/gate-slot.sh`.
     staging gives `off_staging`;
   - a remote Host and a Host rewritten to 127.0.0.1 both get
     `awaitingCallback` while pending;
+  - the owner's status names the waiting attempt's page and drops it when the
+    attempt ends, and a member's answer never carries it;
   - a TCP forwarder standing in for `ssh -L` finishes the current attempt
     through its `callbackPort`, while the port of a cancelled attempt refuses
     connections and its address is refused at the current port;

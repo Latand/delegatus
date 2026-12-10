@@ -322,6 +322,32 @@ test("a member and an agent cannot paste an address, and the owner's attempt kee
   expect(exchanges()).toHaveLength(1);
 });
 
+test("the owner's status names the page of the attempt that waits, and no one else's answer does", async () => {
+  const store = teamStore();
+  const owner = claimInstall(store, "Owner fixture", { surface: "desktop", browser: "chrome" });
+  const member = redeemJoin(store, createInvite(store, owner.member, null).code, "Member fixture", { surface: "phone", browser: "safari" });
+  const asOwner = `${MEMBER_COOKIE}=${owner.cookie}`;
+  const asMember = `${MEMBER_COOKIE}=${member.cookie}`;
+  const read = async (cookie: string) => (await GET(raw("GET", undefined, {}, cookie))).json();
+  const start = async () => (await (await POST(raw("POST", { action: "sign-in" }, {}, asOwner))).json()) as { authorizeUrl: string; callbackPort: number };
+
+  const first = await start();
+  expect(await read(asOwner)).toMatchObject({ awaitingCallback: true, callbackPort: first.callbackPort, pendingAuthorizeUrl: first.authorizeUrl });
+  expect(await read(asMember)).toEqual({ state: "connecting" });
+  expect((await POST(raw("POST", { action: "cancel" }, {}, asOwner))).status).toBe(200);
+  expect(await read(asOwner)).not.toHaveProperty("pendingAuthorizeUrl");
+
+  const second = await start();
+  expect(second.authorizeUrl).not.toBe(first.authorizeUrl);
+  expect(await read(asOwner)).toMatchObject({ pendingAuthorizeUrl: second.authorizeUrl });
+  const authorize = new URL(second.authorizeUrl).searchParams;
+  nonce = authorize.get("nonce")!;
+  expect((await paste(pageAddress(authorize), {}, asOwner)).status).toBe(200);
+  const finished = await read(asOwner);
+  expect(finished).toMatchObject({ state: "connected" });
+  expect(finished).not.toHaveProperty("pendingAuthorizeUrl");
+});
+
 test("after succession the new generation refuses the old attempt's address and finishes its own", async () => {
   const before = globals.__delegatusChatGPTPlan!;
   const old = await signIn();

@@ -3101,6 +3101,8 @@ const PLAN_FRAMES = [
     if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
     for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
   }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
   planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
     await row.locator("[data-chatgpt-plan-start]").click();
     await row.locator("[data-chatgpt-plan-clipboard]").click();

@@ -21,6 +21,8 @@ type Listener = {
   host: string;
   consent: boolean;
   mayRetry: boolean;
+  /** The provider page that starts this request; unset until the redirect URI is known. */
+  page?: string;
   /** Set by the first accepted callback, from the loopback listener or a pasted address. */
   accepted: boolean;
 };
@@ -55,6 +57,8 @@ export class PlanOAuth {
   reason?: PlanReason;
   get pending() { return !!this.attempt || !!this.settling; }
   get retryUrl() { return this.attempt?.retryUrl; }
+  /** The provider page of the request that still waits, so its owner can open it again after the page that started it is gone. */
+  get pendingPage(): string | undefined { return this.awaitingCallback ? this.attempt?.listener?.page : undefined; }
   /** True while a pending attempt can still take a callback, from its listener or pasted by the person. */
   get awaitingCallback() { return !!this.attempt?.listener && !this.attempt.listener.accepted; }
   /**
@@ -222,6 +226,7 @@ export class PlanOAuth {
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       ...(consent ? { prompt: "consent" } : {}),
     }).toString();
+    listener.page = url.href;
     return url.href;
   }
 

@@ -35,6 +35,12 @@ export type PlanStatus = {
   awaitingCallback?: boolean;
   /** The current attempt's loopback callback port, for an SSH tunnel from the browser's computer. */
   callbackPort?: number;
+  /**
+   * The provider page of the attempt that waits, owner only. A remote page
+   * opens no tab itself, so it offers this link, also after a reload.
+   * `authorizeUrl` stays the retry page that every browser is offered.
+   */
+  pendingAuthorizeUrl?: string;
 };
 
 export type PlanBilling = { source: "plan" } | { source: "key"; reason: PlanFallback }

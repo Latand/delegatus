@@ -826,7 +826,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a remote page explains 
     if (action === "paste") { plan = { state: "connected", acknowledged: true }; return Response.json({ ok: true }); }
     /* A second attempt listens on another port. */
     const port = calls.filter(made => (made.body as { action?: string } | null)?.action === "sign-in").length === 1 ? 40111 : 41234;
-    plan = { state: "connecting", awaitingCallback: true, callbackPort: port };
+    plan = { state: "connecting", awaitingCallback: true, callbackPort: port, pendingAuthorizeUrl: authorizeAt(port) };
     return Response.json({ authorizeUrl: authorizeAt(port), callbackPort: port });
   });
   await atAddress("https://delegatus.example.net/", async () => ` ${address}\n`, async opened => {
@@ -841,6 +841,8 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a remote page explains 
     expect(plan().querySelector("[data-chatgpt-plan-tunnel] code")!.textContent).toBe("ssh -N -L 40111:127.0.0.1:40111 <server>");
     expect(plan().querySelector("[data-chatgpt-plan-open]")!.getAttribute("href")).toBe(authorizeAt(40111));
     expect(plan().querySelector("[data-chatgpt-plan-open]")!.getAttribute("target")).toBe("_blank");
+    /* The tunnel has to run first, so it reads before the link that opens the page. */
+    expect(plan().querySelector("[data-chatgpt-plan-tunnel]")!.compareDocumentPosition(plan().querySelector("[data-chatgpt-plan-open]")!) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     await click([...plan().querySelectorAll("button")].find(button => button.textContent === translate(lang, "keys.cancel"))!);
     await settle(); await settle();
@@ -892,24 +894,95 @@ for (const [name, readText, state] of [
   });
 });
 
-test("a sign-in page of an attempt that another tab replaced is no longer offered", async () => {
+/** Holds the row's 2 s status poll so a test runs the next read itself, with no wall-clock wait. */
+async function holdingPoll(body: (poll: () => Promise<void>) => Promise<void>) {
+  const real = dom.setTimeout;
+  let due: (() => void) | undefined;
+  dom.setTimeout = ((run: () => void, delay?: number) => delay === 2_000 ? (due = run, 0) : real.call(dom, run, delay)) as unknown as typeof dom.setTimeout;
+  try {
+    await body(async () => {
+      const run = due;
+      expect(run).toBeDefined();
+      due = undefined;
+      await act(async () => { run!(); });
+      await settle(); await settle();
+    });
+  } finally { dom.setTimeout = real; }
+}
+
+const waitingAt = (port: number, page = authorizeAt(port)) => ({ state: "connecting", awaitingCallback: true, callbackPort: port, pendingAuthorizeUrl: page });
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: a remote page closed or reloaded while an attempt waits offers that attempt's sign-in page again`, async () => {
+  setLocale(lang);
   let plan: Record<string, unknown> = { state: "not_connected" };
   serve(answer(), call => {
     if (call.url !== "/api/chatgpt-plan") return undefined;
     if (call.method === "GET") return Response.json(plan);
-    /* The next status read already describes the attempt another tab started. */
-    plan = { state: "connecting", awaitingCallback: true, callbackPort: 41234 };
+    plan = waitingAt(40111);
     return Response.json({ authorizeUrl: authorizeAt(40111), callbackPort: 40111 });
   });
-  await atAddress("https://delegatus.example.net/", undefined, async () => {
-    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+  await atAddress("https://delegatus.example.net/", undefined, async opened => {
+    let host = await mount(<KeysMenuPage onImport={() => {}} />);
     await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
-    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")).not.toBeNull();
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 2_100)); });
-    await settle();
-    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-tunnel]")!.getAttribute("data-chatgpt-plan-tunnel")).toBe("41234");
-    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")).toBeNull();
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    host = await mount(<KeysMenuPage onImport={() => {}} />);
+    const open = row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")!;
+    expect(open.textContent).toBe(translate(lang, "chatgptPlan.remote.open"));
+    expect(open.getAttribute("href")).toBe(authorizeAt(40111));
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-tunnel]")!.getAttribute("data-chatgpt-plan-tunnel")).toBe("40111");
+    expect(calls.filter(call => call.method === "POST")).toHaveLength(1);
+    expect(opened).toEqual([]);
   });
+});
+
+test("a remote page follows an attempt another tab started: its link and tunnel name the new port", async () => {
+  let plan: Record<string, unknown> = { state: "not_connected" };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    plan = waitingAt(40111);
+    return Response.json({ authorizeUrl: authorizeAt(40111), callbackPort: 40111 });
+  });
+  await atAddress("https://delegatus.example.net/", undefined, async () => holdingPoll(async poll => {
+    const host = await mount(<KeysMenuPage onImport={() => {}} />);
+    const link = () => row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]");
+    await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
+    expect(link()!.getAttribute("href")).toBe(authorizeAt(40111));
+    plan = waitingAt(41234);
+    await poll();
+    expect(link()!.getAttribute("href")).toBe(authorizeAt(41234));
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-tunnel]")!.getAttribute("data-chatgpt-plan-tunnel")).toBe("41234");
+    /* Anything but the provider's own page is not offered, and the old link does not come back. */
+    plan = waitingAt(41235, "https://example.invalid/authorize");
+    await poll();
+    expect(link()).toBeNull();
+    plan = { state: "connecting" };
+    await poll();
+    expect(link()).toBeNull();
+  }));
+});
+
+test("a local page whose browser blocked the tab keeps its own link, and a local page that reloads adds none", async () => {
+  let plan: Record<string, unknown> = { state: "not_connected" };
+  serve(answer(), call => {
+    if (call.url !== "/api/chatgpt-plan") return undefined;
+    if (call.method === "GET") return Response.json(plan);
+    plan = waitingAt(40111);
+    return Response.json({ authorizeUrl: authorizeAt(40111), callbackPort: 40111 });
+  });
+  await atAddress("http://localhost/", undefined, async () => holdingPoll(async poll => {
+    window.open = (() => null) as typeof window.open;
+    let host = await mount(<KeysMenuPage onImport={() => {}} />);
+    await click(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-start]"));
+    await poll();
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")!.getAttribute("href")).toBe(authorizeAt(40111));
+    act(() => root?.unmount());
+    document.body.innerHTML = "";
+    host = await mount(<KeysMenuPage onImport={() => {}} />);
+    expect(row(host, "chatgpt-plan").getAttribute("data-chatgpt-plan-state")).toBe("connecting");
+    expect(row(host, "chatgpt-plan").querySelector("[data-chatgpt-plan-open]")).toBeNull();
+  }));
 });
 
 for (const address of ["http://localhost/", "http://127.0.0.1:8898/"]) test(`a page at ${address} opens the sign-in tab from the click and keeps its own words`, async () => {

@@ -591,11 +591,6 @@ const authorizeLink = (value: string | undefined) => {
   } catch { return undefined; }
 };
 
-/** The loopback port an authorization page returns to, so a link is only offered for the attempt that still listens there. */
-const returnPort = (authorizeUrl: string) => {
-  try { return Number(new URL(new URL(authorizeUrl).searchParams.get("redirect_uri") ?? "").port); } catch { return undefined; }
-};
-
 function useChatGPTPlan(open: boolean) {
   const [status, setStatus] = useState<PlanStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -680,8 +675,8 @@ function useChatGPTPlan(open: boolean) {
         const started = await response.json() as { authorizeUrl?: string; callbackPort?: number };
         const url = authorizeLink(started.authorizeUrl);
         if (!url) throw new Error("authorization unavailable");
-        if (tab && !tab.closed) tab.location.replace(url); else setManualUrl(url);
-        setStatus({ state: "connecting", awaitingCallback: true, callbackPort: started.callbackPort });
+        if (tab && !tab.closed) tab.location.replace(url); else if (!remote) setManualUrl(url);
+        setStatus({ state: "connecting", awaitingCallback: true, callbackPort: started.callbackPort, pendingAuthorizeUrl: url });
       } else if (action === "acknowledge") {
         setStatus(previous => previous && { ...previous, acknowledged: true });
       } else setStatus(null);
@@ -824,8 +819,10 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
   const modelMissing = connected && status.planModels?.voiceBackend === false;
   const waiting = state === "connecting" && status.awaitingCallback === true;
   const remoteWaiting = remote && waiting;
-  const startedUrl = manualUrl && (!remote || (waiting && (!status.callbackPort || returnPort(manualUrl) === status.callbackPort))) ? manualUrl : undefined;
-  const authenticationUrl = state === "connecting" ? authorizeLink(status.authorizeUrl) ?? startedUrl : undefined;
+  // A local page opened its tab from the click and keeps a link only when the browser blocked it. A remote page opens
+  // the waiting attempt's page from the status, so the link survives a reload and follows an attempt another tab started.
+  const ownPage = remote ? (waiting ? authorizeLink(status.pendingAuthorizeUrl) : undefined) : manualUrl;
+  const authenticationUrl = state === "connecting" ? authorizeLink(status.authorizeUrl) ?? ownPage : undefined;
   const canStart = state === "not_connected" || state === "reconnect_required" || state === "plan_disabled";
   const canSignOut = connected || state === "plan_disabled" || state === "reconnect_required" || state === "plan_limit" || state === "retry_later";
   const button = `${coarse ? "min-h-11 text-label" : "min-h-7 text-ui"} self-start rounded-control px-2 py-1 font-semibold disabled:opacity-60 ${FOCUS}`;
@@ -861,6 +858,8 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         {t(state === "plan_disabled" ? "chatgptPlan.enable" : rejected ? "chatgptPlan.signInAgain" : "chatgptPlan.continue")}
       </button> : null}
       {owner && remoteWaiting ? <p data-chatgpt-plan-remote="" className="text-ui text-primary">{t("chatgptPlan.remote.hint")}</p> : null}
+      {/* The tunnel has to run before the sign-in page opens, so it reads before that link. */}
+      {owner && remoteWaiting && status.callbackPort ? <PlanTunnel port={status.callbackPort} /> : null}
       {owner && state === "connecting" ? (
         <div className="flex flex-wrap gap-1">
           {authenticationUrl ? <a data-chatgpt-plan-open="" className={`${button} ${remoteWaiting ? "inline-flex items-center bg-brand text-on-brand" : "underline"}`} href={authenticationUrl} target="_blank" rel="noopener noreferrer">
@@ -869,7 +868,6 @@ function ChatGPTPlanRow({ size, owner, plan }: { size: Size; owner: boolean; pla
         </div>
       ) : null}
       {owner && waiting ? <PlanAddressPaste size={size} remote={remote} plan={plan} /> : null}
-      {owner && remoteWaiting && status.callbackPort ? <PlanTunnel port={status.callbackPort} /> : null}
       {owner && connected && !modelMissing && !status.acknowledged ? (
         <div className="flex flex-col gap-1">
           <p className="text-ui text-secondary">{t("chatgptPlan.firstUse")}</p>
