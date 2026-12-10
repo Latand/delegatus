@@ -526,7 +526,7 @@ export function anyAgentSignedIn(claude: Pick<EngineAccountsState, "accounts">, 
   return engineReady(claude, cli.claude) || engineReady(codex, cli.codex) || antigravityCardState(antigravity, cli.antigravity ?? antigravity.cli) === "connected";
 }
 
-export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", onRecheck, heading = true, framed = true }: {
+export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", wsl = false, onRecheck, heading = true, framed = true }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   /** Antigravity's recorded sign-in and its check; the dialog owns it because the mapping rows read it too. */
@@ -539,6 +539,7 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
   now: number;
   /** The system Delegatus runs on: on Windows a row shows the PowerShell line, and Codex asks for WSL 2. */
   platform?: HostPlatform;
+  wsl?: boolean;
   onRecheck: () => unknown;
   /** The step's own heading. A Settings page names the step in its back row and draws none. */
   heading?: boolean;
@@ -603,6 +604,7 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
           </div>
         ) : offersRecheck ? <div data-settings-unit="" className="flex min-w-0 justify-end"><RecheckAll onClick={recheckAll} /></div> : null}
         <p data-onboarding-accounts-lead="" data-settings-unit="" className={`${heading || offersRecheck ? "mt-2" : ""} text-pretty text-body leading-[1.45] text-secondary`}>{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
+        {wsl ? <p data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.wsl")}</p> : null}
         {pasteHint ? <p data-onboarding-recheck-hint="" data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className={`flex flex-col divide-y divide-border ${framed ? "rounded-[12px] border border-border bg-card" : "-mx-4"}`}>

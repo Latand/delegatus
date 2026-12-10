@@ -1,7 +1,12 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 export const SERVICE_NAME = "delegatus.service";
 export const AGENT_NAME = "org.delegatus.server";
+
+export function serviceContainer(env = process.env) {
+  return env.LLV_DOCKER_NSENTER_SHIMS === "1" || existsSync("/.dockerenv") || existsSync("/run/.containerenv");
+}
 
 /** systemctl show-environment uses shell quoting. Decode the config path
  * without evaluating the user's environment as code.
@@ -43,7 +48,7 @@ export function launchdDisabled(text) {
 
 /** A bounded subprocess with no shell. Abort waits for the owned child to close.
  * @param {string} command @param {string[]} args
- * @param {{env?: NodeJS.ProcessEnv, signal?: AbortSignal, timeoutMs?: number}} [options]
+ * @param {{env?: Readonly<Record<string, string | undefined>>, signal?: AbortSignal, timeoutMs?: number}} [options]
  * @returns {Promise<{code: number, stdout: string, stderr: string}>}
  */
 export function serviceCommand(command, args, { env = process.env, signal, timeoutMs = 5000 } = {}) {
