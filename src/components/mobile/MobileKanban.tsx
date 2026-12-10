@@ -1223,7 +1223,7 @@ export function MobileKanban(props: MobileKanbanProps) {
     if (item.kind !== "task") {
       const target: MobileRowActionTarget | null = item.kind === "conversation" && item.firstAgent
         ? { kind: "conversation", row: { path: item.firstAgent.path, title: item.card.title } }
-        : item.kind === "pipeline" && item.shown && item.need?.kind === "pipeline"
+        : item.kind === "pipeline" && item.shown
           ? { kind: "pipeline", row: { pipeline: item.shown.pipeline, task: item.card.title } }
           : null;
       /* A row's own Dismiss would clear one subject; the card's clears what

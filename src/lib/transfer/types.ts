@@ -184,7 +184,7 @@ export interface RedoItem {
   code:
     | "account_sign_in" | "api_keys" | "telegram_bot" | "relay_pairing" | "forge_app_credential"
     | "access_and_team" | "voice_tools" | "subscription_consent" | "environment" | "unmapped_project"
-    | "manual_project_folder" | "memory_source" | "machine_worker_limit" | "browser_preferences";
+    | "manual_project_folder" | "memory_source" | "machine_worker_limit" | "role_antigravity_confirmation" | "browser_preferences";
   detail?: string;
   count?: number;
 }

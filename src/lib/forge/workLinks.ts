@@ -22,8 +22,8 @@ export type StoredWorkLink = {
   kind: WorkLinkKind | null;
   addedAt: string;
   addedBy: "operator" | "agent";
-  /** Lane-only: this PR delivers a part of the issue. */
-  part?: true;
+  /** Lane-only delivery intent. True is partial, false explicitly authorizes closure. */
+  part?: boolean;
 };
 
 /** Manual links a single record can carry. */
@@ -423,10 +423,9 @@ export function editStoredWorkLinks(
     const existing = links.findIndex((link) => same(link, target));
     if (existing >= 0) {
       const prior = links[existing]!;
-      if ((target.kind && prior.kind !== target.kind) || (target.part !== undefined && !!prior.part !== target.part)) {
+      if ((target.kind && prior.kind !== target.kind) || (target.part !== undefined && prior.part !== target.part)) {
         const updated = { ...prior, kind: target.kind ?? prior.kind };
-        if (target.part === true) updated.part = true;
-        if (target.part === false) delete updated.part;
+        if (target.part !== undefined) updated.part = target.part;
         links[existing] = updated;
         changed = true;
       }
@@ -440,7 +439,7 @@ export function editStoredWorkLinks(
         error: `a record carries at most ${MAX_WORK_LINKS} attached links; detach one first. Attached: ${links.map((link) => `${link.repository}#${link.number}`).join(", ")}`,
       };
     }
-    links.push({ repository: target.repository, number: target.number, kind: target.kind, addedAt: meta.now, addedBy: meta.addedBy, ...(target.part ? { part: true as const } : {}) });
+    links.push({ repository: target.repository, number: target.number, kind: target.kind, addedAt: meta.now, addedBy: meta.addedBy, ...(target.part !== undefined ? { part: target.part } : {}) });
     changed = true;
   }
   return { ok: true, links, changed };

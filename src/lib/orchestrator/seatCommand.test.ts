@@ -125,6 +125,10 @@ test("Legatus start and rotation deliver the seat mandate without worker complet
     if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
     const prompt = roleSpawnPrompt(role.value, body.prompt);
     expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
+    expect(body.prompt).toContain("one final fix, merge after the project's required hosted checks are green");
+    expect(body.prompt).toContain("then file any remaining findings as board tasks");
+    expect(body.prompt).toContain("Never propose or approve another review round through a decision form, a question or a successor lane");
+    expect(role.value.scaffold).toContain("accept-head for a legacy failed terminal re-check");
     expect(prompt).not.toContain("Verdict:");
     expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
   }
@@ -2986,6 +2990,56 @@ test("lost response, then the launch settles: the read seats the orchestrator wi
   expect(recorded.spawns).toEqual([]);
 });
 
+test("a reserved quota successor survives a lost response and a busy incumbent without admitting another key", async () => {
+  const file = path.join(sandbox, "quota-reservations.json");
+  let registry = new AgentRegistry(file);
+  const old = registry.ensureConversation("codex", path.join(sandbox, "incumbent.jsonl"), "account-a");
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "quota-incumbent",
+    mode: "existing", engine: "codex", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "quota-incumbent",
+    conversationId: old.id, path: old.generations[0]!.path, now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const automaticReplacement = { conversationId: old.id, seatEpoch: activated.seat.seatEpoch };
+  const clientRequestId = "quota-reserved-successor";
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId,
+    mode: "spawn", engine: "codex", model: "gpt-5.6-sol", automaticReplacement, now: AT });
+  try {
+    const { receipt } = await registry.beginSpawnRequestAsync({ engine: "codex", cwd: sandbox,
+      clientAttemptId: clientRequestId, transport: "structured", accountId: "account-b",
+      explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Quota successor", model: "gpt-5.6-sol" } });
+    expect(receipt.membershipAdmitted).toBe(true);
+    registry.recordQuotaObservations([{
+      engine: "codex", accountId: "account-b", authenticated: true, observedAt: AT, authCheckedAt: AT,
+      limits: { session: { usedPercent: 95, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },
+      provenance: { source: "live", reason: null, staleSince: null }, bootId: "fixture",
+    }]);
+    registry.close();
+    registry = new AgentRegistry(file);
+    setAgentRegistryForTests(registry);
+    let busy = true;
+    const { deps, recorded } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      automaticReplacementHold: () => busy ? { status: 409, body: { code: "rotation_turn_unsettled" } } : null,
+      resolvedConversation: () => null,
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: old.id }, pending: { intent: { clientRequestId } }, history: [],
+    });
+    const retry = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "codex", model: "gpt-5.6-sol", accountId: "account-c",
+      clientRequestId: "quota-competing-successor", expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
+    expect(retry).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress" } });
+    expect(recorded.spawns).toEqual([]);
+    expect(registry.spawnReceiptForClientAttempt("quota-competing-successor")).toBeNull();
+    busy = false;
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: receipt.conversationId, intent: { launchId: receipt.launchId } }, pending: null, history: [],
+    });
+    expect(registry.spawnReceiptForClientAttempt(clientRequestId)?.launchId).toBe(receipt.launchId);
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
 test("lost response, then the launch fails: the read records the failure and frees the project", async () => {
   seedPendingLaunchIntent({ clientRequestId: "req_lost_0002", launchId: null });
   const { deps } = dependencies({
@@ -3016,6 +3070,27 @@ test("a failed launch under an intent that only just began is left for the reque
   await reconcileOrchestratorSeatLaunch("proj-a", dependencies({ launchSettlement: () => failed, now: () => "2026-07-29T00:00:20.000Z" }).deps);
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
   expect(orchestratorSeatFor("proj-a").history.at(-1)?.seat.intent.error).toBe("launch exited before a transcript materialized");
+});
+
+test("an unreserved pending spawn retires only after grace and frees a fresh rotation key", async () => {
+  seedPendingLaunchIntent({ clientRequestId: "quota-pending-without-receipt", launchId: null });
+  const retired: string[] = [];
+  const { deps } = dependencies({
+    launchSettlement: () => ({ kind: "unreserved" }),
+    retireUnconsumedLaunch: async key => { retired.push(key); },
+    now: () => "2026-07-29T00:00:05.000Z",
+  });
+  await reconcileOrchestratorSeatLaunch("proj-a", deps);
+  expect(orchestratorSeatFor("proj-a").pending?.intent.clientRequestId).toBe("quota-pending-without-receipt");
+  const aged = { ...deps, now: () => "2026-07-29T00:00:20.000Z" };
+  await reconcileOrchestratorSeatLaunch("proj-a", aged);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+  expect(retired).toEqual(["quota-pending-without-receipt"]);
+  expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({
+    reason: "terminal_error", seat: { intent: { clientRequestId: "quota-pending-without-receipt", error: expect.stringContaining("never admitted") } },
+  });
+  expect(beginOrchestratorSeatIntent({ project: "proj-a", mandate: "replacement", clientRequestId: "quota-new-target",
+    mode: "spawn", engine: "claude" }).kind).toBe("begun");
 });
 
 test("launch timeout after activation: the read rolls the stillborn seat back instead of leaving it seated", async () => {

@@ -134,8 +134,10 @@ export type RuntimeEvent =
     /** Canonical readback invalidated earlier retained items for this exact client. */
     evidenceRejectedFor?: string; seq: number }
   | { kind: "turn-started"; turnId: string; seq: number; accountingAt?: string }
-  | { kind: "delta"; turnId: string; text: string; seq: number }
+  | { kind: "delta"; turnId: string; text: string; seq: number; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
   | { kind: "item"; accountingAt?: string; viewerMcp?: ViewerMcpObservation; turnId: string | null; item: unknown; phase: "started" | "completed"; voiceResponse?: RuntimeVoiceResponse | null;
+    /** Native receipt, including buffered notifications excluded from accounting. */
+    codexSilence?: import("./turnSilence").CodexSilenceReceipt;
     /** Explicit identity from a Codex user-message or Viewer MCP notification; projection fallbacks supply none. */
     codexItemIdentity?: { threadId: string; turnId: string };
     /** Raw live user-echo observation, retained through event replay. */
@@ -252,6 +254,8 @@ export interface EngineHost {
   /** The broker persists per-input native identity even with admission off.
       Queue attempts must keep observed turn fences out of payload identity. */
   readonly usesNativeInputIdentity?: boolean;
+  /** The host's resume is held by unresolved native arrival or turn recovery. */
+  readonly resumeDeliveryUnresolved?: boolean;
   /** How a host without steer takes a message meant for its running turn.
       `interrupt`: the delivery queue interrupts that turn and sends the
       message as the next one (Copilot's ACP has no steer). Absent keeps the
@@ -280,7 +284,7 @@ export interface EngineHost {
   /** Applies an in-place model/effort change while the host is idle, without restarting the child. */
   reconfigure?(settings: { model?: string | null; effort?: string | null }): Promise<void>;
   reconcileAgentStateTerminal?(turnRef: string, nativeId: string | null, at: number, outcome?: "completed" | "interrupted" | "error"): boolean;
-  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; attentionUnverified?: boolean };
+  agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; lastActivityAt?: number; attentionUnverified?: boolean; terminalPending?: boolean };
   agentControlState?(): import("@/lib/agentState/control").HostControlFacts;
   /** In-memory request identity, including replacements that reuse a ref. */
   agentAttentionRequest?(id: string): object | undefined;
