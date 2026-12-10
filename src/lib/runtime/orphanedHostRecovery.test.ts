@@ -16,7 +16,7 @@ import { recordedScopeProcess } from "./agentScope";
 import type { RuntimeHostClient } from "./client";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
-import { stopOrphanedStructuredHost } from "./registry";
+import { stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
 import { surfaceOrphanedHosts } from "./orphanedHostAlarm";
 import { startupRowRetries } from "./startupRowRetries";
 import { StructuredDeliveryQueue, type StructuredDeliveryEffect } from "./structuredDeliveryQueue";
@@ -121,8 +121,9 @@ test("the first message after handover waits for the open turn, resumes once and
   } finally { row.registry.close(); await stopFixtureTree(engine); }
 });
 
-test.skipIf(process.platform === "win32")("the published orphan's shutdown child keeps a successor claim fenced", async () => {
-  const marker = path.join(sandbox, "orphan-shutdown-child.json");
+test.skipIf(process.platform === "win32").each(["delivery", "terminal"] as const)(
+  "the published orphan's shutdown child keeps a successor claim fenced during %s recovery", async mode => {
+  const marker = path.join(sandbox, `orphan-shutdown-child-${mode}.json`);
   const identityModule = path.resolve("src/lib/processIdentity.ts");
   const engine = ownFixtureTree(spawn(process.execPath, ["-e", `
     import fs from "node:fs";
@@ -140,13 +141,18 @@ test.skipIf(process.platform === "win32")("the published orphan's shutdown child
   const row = orphanRow("shutdown-child", identity, await ended());
   try {
     await fixtureReport(engine, "shutdown-child engine", []);
-    const outcome = await stopOrphanedStructuredHost(row.registry, row.key, {
-      admittedAt: null, now: Date.now, graceMs: 0, refusedHoldMs: 1_000,
-    }, { graceMs: 1_000, deadlineMs: 3_000 });
+    const timing = { graceMs: 1_000, deadlineMs: 3_000 };
+    if (mode === "delivery") {
+      expect(await stopOrphanedStructuredHost(row.registry, row.key, {
+        admittedAt: null, now: Date.now, graceMs: 0, refusedHoldMs: 1_000,
+      }, timing)).toMatchObject({ state: "refused", detail: expect.stringContaining("uncontained") });
+    } else {
+      row.registry.upsert({ ...row.registry.hostEntry(row.key)!, status: "dead" });
+      expect(await stopTerminalStructuredOrphan(row.registry, row.key, timing)).toBeFalse();
+    }
     const descendant: ProcessIdentity = JSON.parse(fs.readFileSync(marker, "utf8"));
     expect(processIdentityStatus(identity)).toBe("dead");
     expect(processIdentityStatus(descendant)).toBe("alive");
-    expect(outcome).toMatchObject({ state: "refused", detail: expect.stringContaining("uncontained") });
     const decision: import("@/lib/agent/registry").StructuredHostClaimDecision = { refusal: null };
     expect(row.registry.claimStructuredHost(row.key, captureProcessIdentity(process.pid), { allowUnhosted: true, decision })).toBeNull();
     expect(decision.refusal).toBe("termination-unverified");

@@ -10950,7 +10950,9 @@ export class AgentRegistry {
       const previousUpdatedAt = entry.updatedAt;
       const previousCaptureId = typeof entry.structuredTerminationCaptureId === "string" ? entry.structuredTerminationCaptureId : null;
       const captureId = crypto.randomUUID();
-      const addedUncontained = source === ORPHANED_HOST_REAP && !entry.structuredTerminationUncontained
+      // Automatic Claude retirement can be reached from startup or from a send.
+      const needsWholeTreeProof = source === ORPHANED_HOST_REAP || (source === "structured-orphan-stop" && key.engine === "claude");
+      const addedUncontained = needsWholeTreeProof && !entry.structuredTerminationUncontained
         && !recordedAgentScope(entry.structuredHost) && !entry.structuredHost?.signalDomain;
       if (addedUncontained) entry.structuredTerminationUncontained = clone(current);
       entry.structuredTerminationSurvivors = [...identities.values()];
