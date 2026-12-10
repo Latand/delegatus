@@ -17,7 +17,7 @@ import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } from "./seat
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { criticLane } from "./criticGate.fixture";
 import { telegramRound, telegramTask } from "./telegram.fixture";
-import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary } from "./telegramPost";
+import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary, prototypeTelegramLink } from "./telegramPost";
 import { telegramPostSignals } from "./telegramPostSignals";
 import { readPrototypeReviews } from "./read";
 import { setProjectPresentation } from "@/lib/projects/presentation";
@@ -224,6 +224,56 @@ describe("pipeline and seat Telegram destinations", () => {
     expect(transport.callsOf("sendRichMessage")).toHaveLength(2);
     expect(telegramPostSignals("project-a", [], loadSeatRounds("project-a"))).toEqual([]);
   });
+  test("fresh-key recovery settles confirmed receipts and fences pending receipts before pairing checks", async () => {
+    const { service, transport, store } = await sender();
+    const confirmed = telegramRound("confirmed-before-pairing");
+    saveTasks([telegramTask([confirmed])]);
+    const oldKey = `${confirmed.id}:previous`;
+    transport.handlers.sendRichMessage = () => ok({ message_id: 31, date: 6 });
+    await service.sendOwnerReview({ clientRequestId: oldKey, message: renderPrototypeTelegram(confirmed, []) });
+    await mutatePrototypeRound(confirmed.taskId, confirmed.id, held => {
+      held.telegramPost = { key: oldKey, state: "failed", at: "2026-10-20T11:00:00.000Z", reason: "rate_limited" };
+    });
+    updateRelayStore(s => ({ ...s, relays: [{ ...destinationRelay(), pairedAt: "2026-10-12T13:00:00Z" }] }));
+    const sentResponse = await resendTelegramPOST(request({ reviewId: confirmed.id, clientRequestId: "fresh-confirmed" }), seat);
+    expect((await sentResponse.json()).telegramPost).toMatchObject({ state: "sent", key: oldKey });
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+
+    const pending = telegramRound("pending-before-pairing");
+    saveTasks([telegramTask([pending])]);
+    const pendingKey = `${pending.id}:previous`;
+    store.claimSend("prototype-review", pendingKey, "41", new Date("2026-10-20T11:00:00.000Z"), "saved-plan");
+    await mutatePrototypeRound(pending.taskId, pending.id, held => {
+      held.telegramPost = { key: pendingKey, state: "failed", at: "2026-10-20T11:00:00.000Z", reason: "rate_limited" };
+    });
+    const pendingResponse = await resendTelegramPOST(request({ reviewId: pending.id, clientRequestId: "fresh-pending" }), seat);
+    expect((await pendingResponse.json()).telegramPost).toMatchObject({ state: "uncertain", reason: "send_uncertain", key: pendingKey });
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
+  });
+  test("a pending resend retains its predecessor receipt key across worker recovery", async () => {
+    const { service, transport, store } = await sender();
+    const round = telegramRound("pending-resend-predecessor");
+    saveTasks([telegramTask([round])]);
+    const oldKey = `${round.id}:legacy`;
+    store.claimSend("prototype-review", oldKey, "41", new Date("2026-10-20T11:00:00.000Z"), "saved-plan");
+    await mutatePrototypeRound(round.taskId, round.id, held => {
+      held.telegramPost = { key: oldKey, state: "failed", at: "2026-10-20T11:00:00.000Z", reason: "unavailable" };
+    });
+    const sendOwnerReview = spyOn(service, "sendOwnerReview").mockRejectedValue(new Error("simulated stop after pending commit"));
+    await postPrototypeReviewToTelegram(round, `${round.id}:resend`);
+    sendOwnerReview.mockRestore();
+    expect(findPrototypeRound(round.taskId, round.id)?.telegramPost).toMatchObject({
+      key: `${round.id}:resend`, reconcileClientRequestId: oldKey, state: "failed", reason: "unavailable",
+    });
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+
+    await mutatePrototypeRound(round.taskId, round.id, held => { held.telegramPost!.state = "pending"; });
+    await postPrototypeReviewToTelegram(findPrototypeRound(round.taskId, round.id)!, `${round.id}:resend`);
+    expect(findPrototypeRound(round.taskId, round.id)?.telegramPost).toMatchObject({
+      key: `${round.id}:resend`, reconcileClientRequestId: oldKey, state: "uncertain", reason: "send_uncertain",
+    });
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+  });
   test("a changed destination refusal updates the stored diagnostic without a wake", async () => {
     const { transport } = await sender();
     updateRelayStore(s => ({ ...s, relays: [destinationRelay([])] }));
@@ -294,6 +344,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
   const pairing = destinationRelay();
   const requests: Array<{ client_key: string; chat_id: number; publication_kind?: unknown;
     rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  const requestBodies: Buffer[] = [];
   const accepted = new Map<string, { bytes: Buffer; id: number }>();
   const rollback = mode === "rollback" || mode === "rollback-with-replay" || mode === "rollback-without-refresh";
   const bodyLimit = mode === "marked-body-limit" || mode === "legacy-body-limit" || mode === "body-limit-cooldown";
@@ -320,6 +371,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
       return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
     const decoded = await decodeCloneMultipart(req.headers, body as Buffer);
     requests.push(decoded.input as typeof requests[number]);
+    requestBodies.push(body as Buffer);
     expect([...decoded.files.keys()]).toEqual(requests.at(-1)!.rich_message.media.map(item => item.id));
     if (mode === "uncertain" && requests.length > 1) return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
     if (cooldown && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
@@ -367,6 +419,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
       posted = await postPrototypeReviewToTelegram(round);
       expect(posted?.state).toBe("sent");
       expect(requests[1]!.client_key).toBe(requests[2]!.client_key);
+      expect(requestBodies[1]).toEqual(requestBodies[2]);
     }
     if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toMatchObject({
       key: posted?.key, state: posted?.state,
@@ -426,9 +479,11 @@ test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)
   saveTasks([telegramTask([round])]);
   const pairing = destinationRelay();
   // The unmarked continuation with the original PNG is 5987 bytes.
-  const limits = { ...cloneMethodLimits(), max_files: 1, max_body_bytes: mode === "impossible limit" ? 300 : 5987 };
+  const limits = { ...cloneMethodLimits(), max_files: 1, max_body_bytes: mode === "impossible limit" ? 1200 : 5987,
+    ...(mode === "impossible limit" ? { max_total_file_bytes: 1 } : {}) };
   if (mode === "PNG-only relay") limits.files.photo!.mime_types = ["image/png"];
   const received = new Map<string, { bytes: Buffer; kind: unknown; frameIds: string[]; messageId: number }>();
+  const textRequests: Array<Record<string, unknown>> = [];
   let sendAttempts = 0;
   const server = await startTestRelay(async (req, body) => {
     if (req.url === "/.well-known/delegatus-relay.json") {
@@ -438,7 +493,13 @@ test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)
     if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
     expect(req.url).toBe("/api/relay/v1/targets/first/send");
     sendAttempts++;
-    if (!Buffer.isBuffer(body)) return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
+    if (!Buffer.isBuffer(body)) {
+      if (mode === "impossible limit" && typeof body === "object" && body !== null && typeof (body as Record<string, unknown>).text === "string") {
+        textRequests.push(body as Record<string, unknown>);
+        return { body: cloneReceipt(101) };
+      }
+      return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
+    }
     const bytes = body;
     if (bytes.length > limits.max_body_bytes) return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
     const { input, files } = await decodeCloneMultipart(req.headers, bytes);
@@ -462,8 +523,12 @@ test.each(["exact legacy limit", "PNG-only relay", "impossible limit"] as const)
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) });
     const result = await postPrototypeReviewToTelegram(round);
     if (mode === "impossible limit") {
-      expect(result).toMatchObject({ state: "failed", reason: "document_too_large" });
-      expect(sendAttempts).toBe(0);
+      expect(result).toMatchObject({ state: "sent" });
+      expect(sendAttempts).toBe(1);
+      expect(textRequests).toHaveLength(1);
+      expect(textRequests[0]!.text).toContain(prototypeTelegramLink(round));
+      expect(textRequests[0]!.text).toContain("Повне рев’ю у Delegatus");
+      expect(received).toHaveLength(0);
     } else {
       expect(result?.state).toBe("sent");
       expect(sendAttempts).toBe(2);
@@ -508,6 +573,148 @@ test("clone carousel batches preserve variant frame order across ten image bound
     expect(requests.flatMap(request => request.rich_message.media.map(media => media.id)))
       .toEqual([...Array.from({ length: 26 }, (_, i) => `v1f${i + 1}`), ...Array.from({ length: 24 }, (_, i) => `v2f${i + 1}`)]);
   } finally { await server.close(); }
+});
+
+test.each(["unavailable", "text-only", "text-only-malformed-cooldown", "uncertain"] as const)("owner review uses clone text when the descriptor is %s", async mode => {
+  const round = telegramRound(`clone-text-${mode}`);
+  const directory = await fs.mkdtemp(path.join(process.env.TMPDIR!, "review-clone-text-")); roots.push(directory);
+  if (mode === "text-only") {
+    const bytes = await sharp({ create: { width: 40, height: 40, channels: 3, background: "white" } }).png().toBuffer();
+    const image = { id: createHash("sha256").update(bytes).digest("hex"), mime: "image/png" as const, bytes: bytes.length };
+    const media = roundDirectory(round.id);
+    await fs.mkdir(media, { recursive: true }); roots.push(media);
+    await fs.writeFile(storedMediaPath(await fs.realpath(prototypeRoot()), round.id, image), bytes);
+    round.variants[0]!.frames = [{ image, caption: "Preview" }];
+  } else {
+    round.variants = [];
+  }
+  round.questions![0]!.text = "Review ✓ ".repeat(600);
+  saveTasks([telegramTask([round])]);
+
+  const pairing = destinationRelay();
+  const requests: Array<{ text?: string; method?: string; publication_kind?: "form"; chat_id: number; rich_message?: unknown }> = [];
+  const wire: Buffer[] = [];
+  let now = cloneMethodsNow;
+  let recovered = false;
+  let store!: TelegramBotStore;
+  const server = await startTestRelay((req, body, raw) => {
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      if (!recovered && mode === "unavailable") return { status: 503 };
+      const limits = cloneMethodLimits();
+      if (!recovered) limits.methods = ["sendMessage"];
+      const descriptor = cloneMethodDescriptor(server.origin, limits);
+      return { body: { ...descriptor, features: recovered ? descriptor.features : [...descriptor.features, "relay_publication_kind"] } };
+    }
+    if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
+    expect(req.url).toBe("/api/relay/v1/targets/first/send");
+    const request = body as typeof requests[number];
+    requests.push(request);
+    wire.push(raw!);
+    if (request.text) expect(JSON.parse(store.sendRow("prototype-review", round.id)!.resumePlan!))
+      .toMatchObject({ method: "sendMessage", text: request.text, marked: request.publication_kind === "form" });
+    if (mode === "uncertain") return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
+    if (mode === "text-only-malformed-cooldown" && requests.length === 1)
+      return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+    if (mode === "text-only-malformed-cooldown" && requests.length === 2
+      || mode !== "text-only-malformed-cooldown" && requests.length === 1)
+      return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    return { body: cloneReceipt(mode === "text-only-malformed-cooldown"
+      ? requests.length === 3 ? 102 : 103 : requests.length === 2 ? 101 : 102) };
+  });
+  try {
+    const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1` };
+    updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
+    const clones = new CloneDirectory({ file: path.join(directory, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
+    const fixture = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      supportsPublicationKind: route => clones.supportsPublicationKind(route),
+      valid: (route, chat) => clones.valid(route, chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now }) });
+    store = fixture.store;
+    expect(await postPrototypeReviewToTelegram(round)).toMatchObject(mode === "uncertain"
+      ? { state: "uncertain", reason: "send_uncertain" } : { state: "failed", reason: "rate_limited" });
+    const first = requests[0]!;
+    expect(first.chat_id).toBe(Number(pairing.owner.id));
+    expect(first.text).toContain(prototypeTelegramLink(round));
+    expect(first.text).toContain(prototypeReference(round));
+    expect(first.text!.length).toBeLessThanOrEqual(4096);
+    expect(first.method).toBeUndefined();
+    expect(first.rich_message).toBeUndefined();
+    expect(first.publication_kind).toBe(mode === "unavailable" ? undefined : "form");
+
+    recovered = true;
+    now += 60_001;
+    await mutatePrototypeRound(round.taskId, round.id, current => { current.title = "Updated during cooldown"; });
+    if (mode === "uncertain") {
+      expect(await postPrototypeReviewToTelegram(round, "another-key")).toMatchObject({ state: "uncertain", key: round.id });
+      expect(requests).toHaveLength(1);
+    } else {
+      expect(await postPrototypeReviewToTelegram(round, "another-key")).toMatchObject({ state: "sent", key: round.id });
+      expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "sent" });
+      if (mode === "text-only-malformed-cooldown") {
+        expect(requests[1]).not.toHaveProperty("publication_kind");
+        expect(requests[2]).toEqual(requests[1]);
+        expect(wire[2]).toEqual(wire[1]);
+      } else expect(wire).toEqual([wire[0]!, wire[0]!]);
+      expect(store.sendRow("prototype-review", round.id)?.messageIds).toEqual([mode === "text-only-malformed-cooldown" ? 102 : 101]);
+      expect(await fixture.service.sendOwnerReview({ clientRequestId: "new-rich-review", message: { markdown: "Review", images: [] } }))
+        .toMatchObject({ messageIds: [mode === "text-only-malformed-cooldown" ? 103 : 102] });
+      expect(requests[mode === "text-only-malformed-cooldown" ? 3 : 2]).toMatchObject({ method: "sendRichMessage", rich_message: { markdown: "Review" } });
+    }
+    expect(fixture.transport.callsOf("sendMessage")).toHaveLength(0);
+    expect(fixture.transport.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { await server.close(); }
+});
+
+test("a rich-advertising clone without photo admission sends the bounded review link as text", async () => {
+  const round = telegramRound("rich-advertised-without-photo");
+  const directory = roundDirectory(round.id); await fs.mkdir(directory, { recursive: true }); roots.push(directory);
+  const bytes = await sharp({ create: { width: 40, height: 40, channels: 3, background: "white" } }).png().toBuffer();
+  const image = { id: createHash("sha256").update(bytes).digest("hex"), mime: "image/png" as const, bytes: bytes.length };
+  await fs.writeFile(storedMediaPath(await fs.realpath(prototypeRoot()), round.id, image), bytes);
+  round.variants[0]!.frames = [{ image, caption: "Preview frame" }];
+  saveTasks([telegramTask([round])]);
+  const pairing = destinationRelay(); const now = cloneMethodsNow;
+  const requests: Array<Record<string, unknown>> = [];
+  const server = await startTestRelay(async (req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      const limits = cloneMethodLimits(); delete limits.files.photo;
+      return { body: cloneMethodDescriptor(server.origin, limits) };
+    }
+    if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
+    requests.push(body as Record<string, unknown>);
+    return { body: cloneReceipt(101) };
+  });
+  try {
+    const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1`, features: ["clone_send_methods"] };
+    updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
+    const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => now, origin: server.origin });
+    const fixture = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      supportsPublicationKind: route => clones.supportsPublicationKind(route), valid: (route, chat) => clones.valid(route, chat),
+      invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now }) });
+    expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "sent" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ chat_id: Number(pairing.owner.id) });
+    expect(requests[0]!.text).toContain(prototypeTelegramLink(round));
+    expect(requests[0]!.text).toContain(prototypeReference(round));
+    expect(String(requests[0]!.text).length).toBeLessThanOrEqual(4096);
+    expect(requests[0]).not.toHaveProperty("rich_message");
+    expect(requests[0]).not.toHaveProperty("publication_kind");
+    expect(fixture.transport.callsOf("sendMessage")).toHaveLength(0);
+    expect(fixture.transport.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { await server.close(); }
+});
+
+test.each(["clone_files_unsupported", "toString"] as const)("review records a validated cross-bundle refusal code (%s)", async code => {
+  const round = telegramRound(`foreign-refusal-${code}`);
+  saveTasks([telegramTask([round])]);
+  const { service } = await connected();
+  const foreign = Object.assign(new Error("Fixture refusal"), { name: "TelegramBotError", code, retryable: false, extra: {} });
+  const send = spyOn(service, "sendOwnerReview").mockRejectedValue(foreign);
+  try {
+    expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "failed",
+      reason: code === "toString" ? "unavailable" : code });
+  } finally { send.mockRestore(); }
 });
 
 test("rich rendering labels slides, recommendations and bounded copy buttons and escapes input", () => {
@@ -1057,7 +1264,8 @@ test.each(["available", "refused"] as const)("a pending post after a lost comple
   expect(store.sendRow("prototype-review", round.id)).toEqual(receipt);
   expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
   updateRelayStore(s => ({ ...s, relays: [{ ...destinationRelay(), paused: true }] }));
-  expect(await service.sendOwnerReview({ clientRequestId: round.id, message: renderPrototypeTelegram(round, []) })).toBeNull();
+  expect(await service.sendOwnerReview({ clientRequestId: round.id, message: renderPrototypeTelegram(round, []) }))
+    .toMatchObject({ alreadySent: true, messageIds: [21] });
   updateRelayStore(s => ({ ...s, relays: [destinationRelay()] }));
   unavailable = false;
   const uncertain = telegramRound("uncertain-post"); saveTasks([telegramTask([uncertain])]);

@@ -151,6 +151,8 @@ export interface PrototypeTelegramPoll {
 export interface PrototypeTelegramPost {
   state: "pending" | "sent" | "failed" | "uncertain";
   key: string;
+  /** Previous bot receipt to reconcile after a resend changes the round key. */
+  reconcileClientRequestId?: string;
   at: string;
   reason?: string;
   /** The selection's privacy-safe subreason when reason is no_target. */
