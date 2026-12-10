@@ -630,7 +630,7 @@ export type OwnerHistoryPage = z.infer<typeof ownerHistoryPageSchema>;
 /** H4 never accepts arbitrary provider text as a refusal or filename path. */
 export const ownerMediaPreparingSchema = z.object({ status: z.literal("preparing"), retry_after_s: z.number().int().min(1).max(30) }).strict();
 export const ownerMediaRefusalSchema = z.object({ error: z.object({
-  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited"]),
+  code: z.enum(["no_media", "unsupported_kind", "protected", "too_large", "media_unavailable", "rate_limited", "not_in_owner_chat"]),
   message: z.string().optional(), retry_after_s: z.number().int().positive().optional(),
   limit_bytes: z.number().int().nonnegative().safe().optional(), size_bytes: z.number().int().nonnegative().safe().optional(),
 }).strict() }).strict();
