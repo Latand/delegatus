@@ -41,6 +41,7 @@ let directory: string;
 let state: string;
 let previous: string | undefined;
 let previousOperator: string | undefined;
+let previousGateLockDir: string | undefined;
 let registry: AgentRegistry;
 let pipeline: Pipeline;
 let persistedPipeline: boolean;
@@ -64,8 +65,11 @@ beforeEach(() => {
   state = path.join(directory, "state");
   previous = process.env.LLV_STATE_DIR;
   previousOperator = process.env.DELEGATUS_OPERATOR_TOKEN;
+  previousGateLockDir = process.env.LLV_GATE_LOCK_DIR;
   process.env.LLV_STATE_DIR = state;
   process.env.DELEGATUS_OPERATOR_TOKEN = operator;
+  // The publication comparator supplies one lock directory per file.
+  process.env.LLV_GATE_LOCK_DIR = path.join(state, "cpu-gate");
   fs.mkdirSync(path.join(state, "links"), { recursive: true });
   fs.writeFileSync(path.join(state, "links", "self.json"), JSON.stringify({ v: 1, installId: install, label: "Fixture", publicUrl: null }));
   resetTeamStoreForTests();
@@ -128,6 +132,7 @@ afterEach(() => {
   resetTeamStoreForTests();
   if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
   if (previousOperator === undefined) delete process.env.DELEGATUS_OPERATOR_TOKEN; else process.env.DELEGATUS_OPERATOR_TOKEN = previousOperator;
+  if (previousGateLockDir === undefined) delete process.env.LLV_GATE_LOCK_DIR; else process.env.LLV_GATE_LOCK_DIR = previousGateLockDir;
   conversations.clear(); launches.clear(); source.clear();
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -452,7 +457,9 @@ test("operator settings compare revisions and an agent cannot borrow operator cr
 test("cold refusals leave the installation identity, queue and evidence absent", async () => {
   const identity = path.join(state, "links", "self.json");
   fs.unlinkSync(identity);
-  const stamps = [identity, queue.instanceWorkQueueFile(), path.join(state, "evidence")];
+  const filename = path.join(state, "cpu-gate", "work-queue.sqlite");
+  expect(queue.instanceWorkQueueFile()).toBe(filename);
+  const stamps = [identity, filename, path.join(state, "evidence")];
   const unchanged = () => expect(stamps.map(file => fs.existsSync(file))).toEqual([false, false, false]);
   const settings = { action: "settings", expectedRevision: 0, clientRequestId: "cold-settings", mode: "auto" };
   await expectStatus(post("legatus", "work_queue_decide", settings), 403);

@@ -20,6 +20,7 @@ const allowed = () => true;
 let directory: string;
 let filename: string;
 let store: WorkQueueStore;
+let previousGateLockDir: string | undefined;
 
 function request(n: number, patch: Partial<WorkRequest> = {}): WorkRequest {
   return { id: id(n), install: "install", project: "alpha", taskIds: ["task_alpha"], kind: "stage",
@@ -31,15 +32,23 @@ function request(n: number, patch: Partial<WorkRequest> = {}): WorkRequest {
 
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "work-queue-store-"));
+  previousGateLockDir = process.env.LLV_GATE_LOCK_DIR;
+  // The publication comparator supplies one lock directory per file.
+  process.env.LLV_GATE_LOCK_DIR = path.join(directory, "cpu-gate");
   filename = workQueueFile(directory);
   store = new WorkQueueStore(filename);
 });
 afterEach(() => {
-  store.close();
-  fs.rmSync(directory, { recursive: true, force: true });
+  try { store.close(); }
+  finally {
+    if (previousGateLockDir === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = previousGateLockDir;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("lives beside machine admission, reopens with WAL, binding, events and a receipt", () => {
+  expect(filename).toBe(path.join(directory, "cpu-gate", "work-queue.sqlite"));
   expect(path.dirname(filename)).toBe(path.dirname(cpuAdmissionFile(directory)));
   expect(path.basename(filename)).toBe("work-queue.sqlite");
   expect(store.settings()).toMatchObject({ mode: "manual", enforcement: "off", unmanaged: "allow", concurrency: 1, revision: 0 });
