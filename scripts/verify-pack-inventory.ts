@@ -19,26 +19,47 @@ function packageFiles(inventory: string, label: string): Set<string> {
 }
 
 // CI and prepare can use different webpack chunk IDs, content hashes and
-// Next build IDs. Only these generated JavaScript paths may differ.
-const allowedBuildPaths = [
-  /^server\/chunks\/\d+\.js$/,
-  /^static\/chunks\/(?:[\w.()[\]@%-]+\/)*[\w.-]+[.-][a-f0-9]{16}\.js$/,
-  /^static\/[\w-]{21}\/_(?:build|ssg)Manifest\.js$/,
-];
+// Next build IDs. Each exception must consume one unmatched prepared path.
 const nextOutput = "dist/standalone/.next/";
 const repositoryPath = /(?:^|\/)(?:workflow-source|\.git)(?:\/|$)/;
+
+function normalizedBuildPath(path: string): string | null {
+  if (/^server\/chunks\/\d+\.js$/.test(path)) {
+    return path.replace(/\d+(?=\.js$)/, "<chunk-id>");
+  }
+  const clientChunk = path.match(/^(static\/chunks\/(?:[\w.()[\]@%-]+\/)*[\w.-]+?)([-.])([a-f0-9]{16})(\.js)$/);
+  if (clientChunk) return `${clientChunk[1]}${clientChunk[2]}<content-hash>${clientChunk[4]}`;
+  const manifest = path.match(/^static\/[\w-]{21}\/(_(?:build|ssg)Manifest\.js)$/);
+  if (manifest) return `static/<build-id>/${manifest[1]}`;
+  return null;
+}
 
 export function verifyPackInventory(prepareInventory: string, packedInventory: string): void {
   const prepared = packageFiles(prepareInventory, "prepare archive");
   const packed = packageFiles(packedInventory, "packed archive");
   const failures: string[] = [];
+  const unmatchedPrepared = new Set(prepared);
+  for (const path of packed) unmatchedPrepared.delete(path);
+  const preparedBuildPaths = new Map<string, string[]>();
+  for (const path of unmatchedPrepared) {
+    if (!path.startsWith(nextOutput)) continue;
+    const normalized = normalizedBuildPath(path.slice(nextOutput.length));
+    if (!normalized) continue;
+    const matches = preparedBuildPaths.get(normalized) ?? [];
+    matches.push(path);
+    preparedBuildPaths.set(normalized, matches);
+  }
 
   for (const path of [...packed].sort()) {
     if (repositoryPath.test(path)) {
       failures.push(`Nested repository checkout path: ${JSON.stringify(path)}`);
-    } else if (!prepared.has(path) && !(path.startsWith(nextOutput) &&
-      allowedBuildPaths.some(pattern => pattern.test(path.slice(nextOutput.length))))) {
-      failures.push(`Path absent from the prepare archive: ${JSON.stringify(path)}`);
+    } else if (!prepared.has(path)) {
+      const normalized = path.startsWith(nextOutput)
+        ? normalizedBuildPath(path.slice(nextOutput.length))
+        : null;
+      const counterpart = normalized ? preparedBuildPaths.get(normalized)?.shift() : undefined;
+      if (counterpart) unmatchedPrepared.delete(counterpart);
+      else failures.push(`Path absent from the prepare archive: ${JSON.stringify(path)}`);
     }
   }
 

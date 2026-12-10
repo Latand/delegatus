@@ -9,6 +9,8 @@ const prepare = [
   `${standalone}/server.js`,
   `${nextOutput}/server/chunks/123.js`,
   `${nextOutput}/static/chunks/app/(team)/page-0123456789abcdef.js`,
+  `${nextOutput}/static/abcdefghijklmnopqrstu/_buildManifest.js`,
+  `${nextOutput}/static/abcdefghijklmnopqrstu/_ssgManifest.js`,
 ].join("\n");
 
 test("allows a subset of the prepare inventory and generated Next JavaScript paths", () => {
@@ -49,6 +51,36 @@ test("reports additions outside prepare and near misses in the generated paths",
     'Path absent from the prepare archive: "dist/standalone/.next/static/abcdefghijklmnopqrstu/extra.js"',
     'Path absent from the prepare archive: "dist/standalone/.next/static/chunks/app/src.ts"',
   ].join("\n"));
+});
+
+test("generated Next filenames need a one-for-one prepared counterpart", () => {
+  const packed = [
+    "package/package.json",
+    "package/bin/cli.mjs",
+    `${standalone}/server.js`,
+    `${nextOutput}/server/chunks/456.js`,
+    `${nextOutput}/server/chunks/789.js`,
+    `${nextOutput}/static/chunks/app/(team)/page-fedcba9876543210.js`,
+    `${nextOutput}/static/chunks/app/(team)/unreviewed-fedcba9876543210.js`,
+    `${nextOutput}/static/zyxwvutsrqponmlkjihgf/_buildManifest.js`,
+    `${nextOutput}/static/zyxwvutsrqponmlkjihgf/_ssgManifest.js`,
+  ].join("\n");
+  expect(() => verifyPackInventory(prepare, packed)).toThrow([
+    `Path absent from the prepare archive: ${JSON.stringify("dist/standalone/.next/server/chunks/789.js")}`,
+    `Path absent from the prepare archive: ${JSON.stringify("dist/standalone/.next/static/chunks/app/(team)/unreviewed-fedcba9876543210.js")}`,
+  ].join("\n"));
+});
+
+test("a matching generated Next path cannot be reused for a second packed file", () => {
+  const packed = [
+    "package/package.json",
+    "package/bin/cli.mjs",
+    `${standalone}/server.js`,
+    `${nextOutput}/server/chunks/456.js`,
+    `${nextOutput}/static/chunks/app/(team)/page-fedcba9876543210.js`,
+    `${nextOutput}/static/chunks/app/(team)/page-aaaaaaaaaaaaaaaa.js`,
+  ].join("\n");
+  expect(() => verifyPackInventory(prepare, packed)).toThrow("Path absent from the prepare archive:");
 });
 
 test("refuses a missing prepare inventory and paths that escape the package root", () => {

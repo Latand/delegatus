@@ -18,6 +18,10 @@ const workflow = readFileSync(
   join(import.meta.dir, "..", ".github", "workflows", "publish.yml"),
   "utf8",
 );
+const inventoryWorkflow = readFileSync(
+  join(import.meta.dir, "..", ".github", "workflows", "prepare-npm-inventory.yml"),
+  "utf8",
+);
 
 const temporaryDirectories: string[] = [];
 
@@ -450,6 +454,10 @@ test("registry preflight makes trusted publication idempotent and verifies the r
   expect(workflow).toContain('bun ../workflow-source/scripts/release-verify.ts --registry-view "${package_name}@${package_version}" version --json');
   expect(workflow).toContain("ref: ${{ github.workflow_sha }}");
   expect(workflow).toContain("path: workflow-source");
+  expect(workflow).toContain("bun-version-file: release-source/package.json");
+  expect(workflow).toContain("name: Locate the exact-SHA prepare run");
+  expect(workflow).toContain("name: Attach the integrated commit inventory");
+  expect(workflow).toContain('gh release upload "$RELEASE_TAG" "$inventory" --clobber');
   expect(workflow).toContain("grep -q 'E404'");
   expect(workflow).toContain("if: steps.registry.outputs.exists == 'false'");
   expect(publish).toBeGreaterThan(packageStep);
@@ -670,13 +678,17 @@ test("npm and GitHub Release independently depend only on immutable tag verifica
   expect(parsed.on.workflow_dispatch.inputs.tag.required).toBe(true);
   expect(parsed.jobs.publish.needs).toBe("verify-tag");
   expect(parsed.jobs.publish.steps[0].with?.ref).toBe("${{ needs.verify-tag.outputs.revision }}");
+  expect(parsed.jobs.publish.steps.find(step => step.uses === "oven-sh/setup-bun@v2")?.with?.["bun-version-file"])
+    .toBe("release-source/package.json");
+  expect(parsed.jobs["verify-tag"].steps[0].with?.ref).toBe("refs/tags/${{ env.RELEASE_TAG }}");
+  expect(workflow).toContain("RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}");
   expect(parsed.jobs["github-release"].needs).toBe("verify-tag");
   expect(parsed.jobs["verify-tag"].needs).toBeUndefined();
   expect(parsed.jobs["verify-tag"].steps.some(step => step.name === "Verify immutable release tag")).toBe(true);
   expect(parsed.jobs["verify-tag"].permissions).toEqual({ contents: "read" });
   expect(parsed.jobs.publish.permissions).toEqual({ contents: "read", "id-token": "write" });
   const release = parsed.jobs["github-release"];
-  expect(release.permissions).toEqual({ contents: "write" });
+  expect(release.permissions).toEqual({ contents: "write", actions: "read" });
   expect(release.steps[0].with).toEqual({
     ref: "${{ needs.verify-tag.outputs.revision }}",
     "persist-credentials": false,
@@ -686,6 +698,21 @@ test("npm and GitHub Release independently depend only on immutable tag verifica
     GH_REPO: "${{ github.repository }}",
   });
   expect(release.steps.some(step => /npm|bun install/.test(step.run ?? ""))).toBe(false);
+});
+
+test("the pre-tag inventory workflow packs and uploads the requested integrated SHA", () => {
+  const parsed = Bun.YAML.parse(inventoryWorkflow) as {
+    on: { workflow_dispatch: { inputs: { revision: { required: boolean } } } };
+    jobs: { prepare: { steps: { uses?: string; run?: string; with?: Record<string, unknown> }[] } };
+  };
+  expect(parsed.on.workflow_dispatch.inputs.revision.required).toBe(true);
+  expect(inventoryWorkflow).toContain("ref: ${{ inputs.revision }}");
+  expect(inventoryWorkflow).toContain('npm pack --pack-destination "$package_dir"');
+  expect(inventoryWorkflow).toContain('node scripts/package-revision.mjs --verify');
+  expect(inventoryWorkflow).toContain("bun-version-file: release-source/package.json");
+  expect(parsed.jobs.prepare.steps.some(step =>
+    step.uses === "actions/upload-artifact@v4" && step.with?.name === "npm-prepare-${{ inputs.revision }}",
+  )).toBe(true);
 });
 
 function githubReleaseFixture(changelog: string, tag = "v1.2.3", refusal = false) {
