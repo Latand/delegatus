@@ -97,6 +97,32 @@ jobs:
           done
           flock /var/tmp/llv-heavy-gate.lock bun scripts/verify-runtime-host.ts
 
+      - name: Verify pipeline provisioning across Viewer release switches
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=$(mktemp -d "$RUNNER_TEMP/provision-switch.XXXXXX")
+          trap 'rm -rf "$fixture"' EXIT
+          legacy=3027b5bfc739eb3fcb996dba66ffa5f018815c65
+          git fetch --no-tags --depth=1 origin "$legacy"
+          mkdir -p "$fixture/legacy"
+          git archive "$legacy" | tar -x -C "$fixture/legacy"
+          controller=src/lib/pipelines/fixtures/provisionControllerProcess.ts
+          cp "$controller" "$fixture/legacy/$controller"
+          (cd "$fixture/legacy" && bun install --frozen-lockfile)
+          run() {
+            local isolated
+            isolated=$(mktemp -d "$fixture/check.XXXXXX")
+            mkdir -p "$isolated"/{home,config,cache,tmp,state}
+            HOME="$isolated/home" XDG_CONFIG_HOME="$isolated/config" XDG_CACHE_HOME="$isolated/cache" \
+              TMPDIR="$isolated/tmp" LLV_STATE_DIR="$isolated/state" LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 \
+              flock /var/tmp/llv-heavy-gate.lock bun scripts/ci-test.ts "$1" -- --test-name-pattern "$2"
+          }
+          LLV_PROVISION_LEGACY_TREE="$fixture/legacy" run src/lib/pipelines/provisioningJob.recovery.integration.test.ts \
+            'adapter past rollback deferral|adapter promotion retires pre-v1'
+          run scripts/runtime-host-viewer-adapter.test.ts \
+            'rollback starts and health-checks the standby|rollback of an unhealthy standby'
+
 
   # macOS runs the SQLite Apple ships (3.39.5 on macOS 13, the oldest macOS Bun
   # supports), while Bun on this runner links a much newer one. Every state store
