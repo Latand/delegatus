@@ -38,6 +38,7 @@ import {
   aliasedReferenceHold,
   isStrayTempName,
   observeTempProvenance,
+  matchesSnapshot,
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
@@ -396,6 +397,48 @@ test.skipIf(process.platform !== "linux")("a restart credits a completed gate re
   } finally {
     if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState;
   }
+});
+
+test.skipIf(process.platform !== "linux")("replay of a Cleaner quarantine credits only the pass bound by its audit", async () => {
+  const root = tempRoot(), previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const passA = "917c2e4d31ab4c8f9a276df0143b7e52abcd", passB = "6b28a0f1cd474e838f52a7193c6e0d24ef01";
+  const directory = path.join(root, "delegatus-local-gate-L4m5N6");
+  fs.mkdirSync(directory, { mode: 0o700 }); fs.writeFileSync(path.join(directory, "payload"), Buffer.alloc(2048));
+  const now = Date.now() + 8 * HOUR;
+  fs.utimesSync(path.join(directory, "payload"), (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  fs.utimesSync(directory, (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  createCleanerJournal(passA); createCleanerJournal(passB);
+  const firstJournal = cleanerJournal(passA, "local-gate"), secondJournal = cleanerJournal(passB, "local-gate");
+  const base = { roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] }, maxAgeMs: 6 * HOUR,
+    now: () => now, containerMounts: async () => [] };
+  try {
+    const lost = await sweepStaleTempDirs({ ...base, gateSandboxes: { journal: firstJournal, passId: passA },
+      remove: async (trash, mutationStarted) => { mutationStarted(); fs.rmSync(trash, { recursive: true, force: true }); throw new Error("interrupted after delete"); } });
+    expect(lost.errors).toHaveLength(1);
+    const resumed = await sweepStaleTempDirs({ ...base, gateSandboxes: { journal: secondJournal, passId: passB } });
+    expect(resumed.removedBytes).toBe(0);
+    const rowsA = fs.readFileSync(cleanerJournalFile(passA), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const rowsB = fs.readFileSync(cleanerJournalFile(passB), "utf8").trim();
+    expect(rowsA.map(row => row.phase)).toEqual(["intent", "removed"]);
+    expect(rowsB).toBe("");
+  } finally { if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous; }
+});
+
+test("an interrupted authorized permission repair matches its snapshot and rejects a second mode change", () => {
+  const root = tempRoot(), directory = path.join(root, "quarantine"), nested = path.join(directory, "node_modules");
+  fs.mkdirSync(nested, { recursive: true, mode: 0o555 }); fs.chmodSync(nested, 0o555); fs.chmodSync(directory, 0o700);
+  const base = fs.lstatSync(directory), before = fs.lstatSync(nested), identity = `${base.dev}:${base.ino}`;
+  const snapshot = { count: 2, entries: {
+    ".": { kind: "directory" as const, dev: base.dev, ino: base.ino, size: 0, mtimeMs: 0, ctimeMs: 0, mode: base.mode },
+    "node_modules": { kind: "directory" as const, dev: before.dev, ino: before.ino, size: 0, mtimeMs: 0, ctimeMs: 0, mode: before.mode },
+  } };
+  fs.writeFileSync(path.join(root, ".quarantine.delegatus-repair.json"), JSON.stringify({ root: identity,
+    entries: { node_modules: { dev: before.dev, ino: before.ino, mode: before.mode & 0o777 } } }), { mode: 0o600 });
+  fs.chmodSync(nested, (before.mode & 0o777) | 0o700);
+  expect(matchesSnapshot(directory, snapshot)).toBeTrue();
+  fs.chmodSync(nested, 0o711);
+  expect(matchesSnapshot(directory, snapshot)).toBeFalse();
 });
 
 const userNamespaceMounts = process.platform === "linux" && spawnSync("unshare", ["-Urm", "true"], { stdio: "ignore", timeout: 5_000 }).status === 0;

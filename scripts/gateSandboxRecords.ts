@@ -7,6 +7,7 @@ import { GATE_ALLOCATION_FILE, GATE_OWNER_FILE, isSandboxJournal, LOCAL_GATE_SAN
 import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { retentionProcessScan } from "../src/lib/selfUpdate/retentionInspection";
+import { scanProcesses } from "../src/lib/tempSweep";
 
 const allocations = new Map<string, { identity: SandboxIdentity; journal: string }>();
 const identityKey = (row: SandboxIdentity) => JSON.stringify([row.directory, row.dev, row.ino, row.generation]);
@@ -22,11 +23,29 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
         || fs.realpathSync(directory) !== expected.directory))) throw new Error("recorded gate sandbox changed identity");
   };
   checkRoot(stat);
-  const strict = process.platform === "linux" ? retentionProcessScan(currentPath(directory)) : null;
-  if (strict?.uncertain?.length)
-    throw new Error("gate sandbox process inventory is incomplete");
   const current = fs.realpathSync(directory);
-  const named = (strict?.processes ?? []).some(proc => proc.paths.some(file => {
+  const strict = process.platform === "linux" ? retentionProcessScan(current) : null;
+  if (strict?.uncertain?.length) throw new Error("gate sandbox process inventory is incomplete");
+  const inventory = scanProcesses("/proc", [current]);
+  if (inventory.unverified) throw new Error("gate sandbox process inventory is incomplete");
+  const processes = new Map<number, { paths: string[] }>();
+  for (const proc of [...(strict?.processes ?? []), ...inventory.processes]) {
+    const prior = processes.get(proc.pid);
+    if (prior) prior.paths.push(...proc.paths);
+    else processes.set(proc.pid, { paths: [...proc.paths] });
+  }
+  // A live UNIX socket can survive without a workspace file descriptor or
+  // cwd. Its pathname remains in this kernel table while a process holds it.
+  // An unreadable table fails closed.
+  if (process.platform === "linux") {
+    let activeSocket = false;
+    for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
+      const socketPath = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/.exec(line.trim())?.[1];
+      if (socketPath?.startsWith("/") && (socketPath === current || socketPath.startsWith(current + path.sep))) activeSocket = true;
+    }
+    if (activeSocket) throw new Error("a live process still references the gate sandbox socket");
+  }
+  const named = [...processes.values()].some(proc => proc.paths.some(file => {
     const clean = path.resolve(file.replace(/ \(deleted\)$/, ""));
     return clean === current || clean.startsWith(current + path.sep);
   }));

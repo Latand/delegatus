@@ -39,6 +39,30 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
 /** Without a complete inventory of who holds what, the pass removes nothing. */
 export class ProcessOwnersUnreadable extends Error {}
 
+/** Combine wide and root-filtered observations without discarding the
+ * descriptor identity evidence from either view. */
+export function mergeProcessInventories<T extends { pid: number; paths: string[]; references?: string[]; mapped?: string[];
+  procDirectory?: string; cwd?: string; namespace: string | null; uninspectable?: string; stamped: boolean }>(
+  inventories: readonly (readonly T[])[],
+): T[] {
+  const processes = new Map<number, T>();
+  for (const rows of inventories) for (const proc of rows) {
+    const prior = processes.get(proc.pid);
+    if (!prior) processes.set(proc.pid, { ...proc, paths: [...proc.paths], references: proc.references && [...proc.references], mapped: proc.mapped && [...proc.mapped] });
+    else {
+      prior.paths = [...new Set([...prior.paths, ...proc.paths])];
+      prior.references = [...new Set([...(prior.references ?? []), ...(proc.references ?? [])])];
+      prior.mapped = [...new Set([...(prior.mapped ?? []), ...(proc.mapped ?? [])])];
+      prior.procDirectory ??= proc.procDirectory;
+      prior.cwd ??= proc.cwd;
+      prior.namespace ??= proc.namespace;
+      prior.uninspectable ??= proc.uninspectable;
+      prior.stamped ||= proc.stamped;
+    }
+  }
+  return [...processes.values()];
+}
+
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
   const roots = [...new Set(directories.map(directory => directory === "/tmp" || directory === "/var/tmp"
@@ -48,9 +72,9 @@ function productionScan(directories: readonly string[]) {
   // Preserve the full cwd inventory for checkout links as well as the
   // stricter observer's cross-mount references.
   const full = scanProcesses("/proc", directories);
-  if (!full.ownNamespace) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
-  const processes = new Map([...full.processes, ...views.flatMap(view => view.processes)].map(proc => [proc.pid, proc]));
-  return { ...full, processes: [...processes.values()] };
+  if (!full.ownNamespace || full.unverified) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
+  const processes = mergeProcessInventories([full.processes, ...views.map(view => view.processes)]);
+  return { ...full, processes };
 }
 
 function scratchOwnerMatches(owner: AttemptTempOwner, project: string): boolean {

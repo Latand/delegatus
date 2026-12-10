@@ -11,7 +11,7 @@ import { AttemptTempStore } from "@/lib/runtime/attemptTempRetention";
 import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { createCleanerJournal, cleanerJournalFile, diskCleanerStateFile } from "./diskJournal";
-import { ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
+import { mergeProcessInventories, ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
 import * as attemptTempFilesystem from "@/lib/runtime/attemptTempFilesystem";
 import { diskCleanerAllowed } from "./diskState";
 import { createTask } from "@/lib/tasks/commands";
@@ -19,6 +19,15 @@ import { saveTasks } from "@/lib/tasks/store";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
 import { Database } from "bun:sqlite";
+
+test("merging process views keeps mapped identities and aliases from both observations", () => {
+  const merged = mergeProcessInventories([
+    [{ pid: 42, namespace: "mnt:[1]", stamped: false, paths: ["/tmp/workspace/nearby"], procDirectory: "/proc/42", mapped: ["11:101"], references: ["first"] }],
+    [{ pid: 42, namespace: "mnt:[1]", stamped: false, paths: ["/other/bind-alias/open-file"], mapped: ["11:202"], references: ["second"] }],
+  ]);
+  expect(merged).toEqual([expect.objectContaining({ pid: 42, procDirectory: "/proc/42",
+    paths: ["/tmp/workspace/nearby", "/other/bind-alias/open-file"], mapped: ["11:101", "11:202"], references: ["first", "second"] })]);
+});
 
 test.skipIf(process.platform !== "linux")("the gate zone reclaims only stale, unreferenced private workspaces and journals the bytes", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-gate-")));

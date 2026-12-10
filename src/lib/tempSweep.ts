@@ -3,7 +3,7 @@ import { isPreservedMedia } from "@/lib/artifact/evidenceFormats";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
-import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
+import { readPermissionRepair, removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
 import { createHash, randomUUID } from "node:crypto";
 import { openHostTempRoots } from "@/lib/state/hostTempViews";
 import os from "node:os";
@@ -311,7 +311,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
     try {
       for (const fd of fs.readdirSync(path.join(base, "fd"))) {
         const target = link(path.join("fd", fd));
-        if (target?.startsWith("/")) paths.add(target);
+        if (target?.startsWith("/") || /^socket:\[\d+\]$/.test(target ?? "")) paths.add(target!);
       }
     } catch {
       incomplete = true;
@@ -1022,10 +1022,17 @@ function snapshotTree(directory: string): TreeSnapshot {
 export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): boolean {
   try {
     const current = snapshotTree(directory);
+    const root = fs.lstatSync(directory), repair = readPermissionRepair(directory);
+    const repairs = repair && repair.root === `${root.dev}:${root.ino}` ? repair.entries : {};
     for (const [relative, entry] of Object.entries(current.entries)) {
       const before = snapshot.entries[relative];
       if (!before || before.kind !== entry.kind || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.size
-        || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs || before.mode !== entry.mode) return false;
+        || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs) return false;
+      if (before.mode !== entry.mode) {
+        const authorized = repairs[relative];
+        if (!authorized || authorized.dev !== before.dev || authorized.ino !== before.ino || authorized.mode !== (before.mode & 0o777)
+          || (entry.mode & 0o777) !== (authorized.mode | 0o700)) return false;
+      }
     }
     return true;
   } catch { return false; }
@@ -1440,7 +1447,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       const proof = audit?.proof ?? `private local gate workspace idle for ${options.maxAgeMs / HOUR_MS} h with no process references`;
       const auditBytes = audit?.bytes ?? bytes;
       const auditPath = root.via && original.startsWith(root.via) ? original.slice(root.via.length) : original;
-      gateZone.journal("intent", auditPath, auditBytes, proof);
+      // A replay remains bound to the Cleaner pass that created its durable
+      // intent. Writing it into the currently running pass would credit both.
+      if (!audit) gateZone.journal("intent", auditPath, auditBytes, proof);
       let started = false;
       const start = () => { started = true; mutationStarted(); };
       try {
@@ -1449,10 +1458,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         if (options.remove) await options.remove(trash, start);
         else await removeTreeWithinAttemptBudget(trash, start, undefined, expectedIdentity);
       } catch (error) {
-        if (!started) gateZone.journal("refused", auditPath, auditBytes, proof);
+        if (!started && !audit) gateZone.journal("refused", auditPath, auditBytes, proof);
         throw error;
       }
-      gateZone.journal("removed", auditPath, auditBytes, proof);
+      if (!audit) gateZone.journal("removed", auditPath, auditBytes, proof);
     };
   };
   const measure: typeof measureBytes = async (directory, seen, includeRoot, excluded, linkedFiles) => {
@@ -1494,6 +1503,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         const journal = path.join(root.via + root.path, name);
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
         const storedRow = JSON.parse(fs.readFileSync(journal, "utf8"));
+        // Cleaner-owned gate quarantines require the Cleaner zone's strict
+        // holder inventory, journal and audit policy on every replay.
+        if (!gateZone && isCleanerAuditBinding(storedRow.cleaner)) continue;
         const viewPath = (value: string) => gateZone && root.via
           ? path.join(root.via, value.replace(/^[/\\]+/, "")) : value;
         const row = gateZone ? { ...storedRow, directory: viewPath(storedRow.directory), trash: viewPath(storedRow.trash) } : storedRow;
@@ -1513,12 +1525,17 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           // The native remover may have completed after the cleaner intent
           // and before its outcome. Settle that original pass exactly once.
           const auditPath = String(storedRow.directory);
-          if (await cleanerAuditPending(audit, "local-gate", auditPath)) {
+          const pending = await cleanerAuditPending(audit, "local-gate", auditPath);
+          if (pending) {
             await settleCleanerAudit(audit, "local-gate", auditPath, "removed");
-            await reconcileDiskCleanerReport(audit.passId);
-            report.removed.push({ path: candidate, via: root.via, bytes: audit.bytes ?? 0, ageHours: null, replay: true });
-            report.removedBytes += audit.bytes ?? 0;
+            if (gateZone.passId === audit.passId) {
+              report.removed.push({ path: candidate, via: root.via, bytes: audit.bytes ?? 0, ageHours: null, replay: true });
+              report.removedBytes += audit.bytes ?? 0;
+            }
           }
+          // Terminal audit and archived report writes are separate durable
+          // steps. Reconciliation must remain retryable after the audit ends.
+          await reconcileDiskCleanerReport(audit.passId);
           fs.unlinkSync(journal);
           continue;
         }
@@ -1540,8 +1557,11 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           report.trashFinished!++;
           if (gateZone && audit) {
             const auditPath = String(storedRow.directory);
-            if (await cleanerAuditPending(audit, "local-gate", auditPath))
+            const pending = await cleanerAuditPending(audit, "local-gate", auditPath);
+            if (pending) {
               await settleCleanerAudit(audit, "local-gate", auditPath, "removed");
+              if (gateZone.passId === audit.passId) report.removedBytes += audit.bytes ?? 0;
+            }
             await reconcileDiskCleanerReport(audit.passId);
             fs.unlinkSync(journal);
           }
@@ -1549,7 +1569,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         // A removal that emptied its trash and was lost before it dropped the
         // intent has no row yet either: both paths are gone with the intent.
         const emptied = !left && !fs.existsSync(journal) && !fs.existsSync(row.directory);
-        if (!options.onlyDirectories && (finished || emptied)) {
+        if (!options.onlyDirectories && (finished || emptied) && !(gateZone && audit)) {
           const stray = row.stray === true;
           report.removed.push({ path: candidate, via: root.via, bytes, ageHours: null, replay: true, ...(stray ? { kind: "stray" as const } : {}) });
           report.removedBytes += bytes;

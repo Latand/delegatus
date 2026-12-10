@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./gateSandboxRecords";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { createHookFixture } from "./local-gate.fixture";
@@ -41,6 +42,28 @@ test("release retains a workspace while another process holds its payload, then 
   } finally {
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise<void>(resolve => child.once("exit", () => resolve())); }
     if (prior === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD; else process.env.LLV_GATE_SANDBOX_RECORD = prior;
+  }
+});
+
+test.skipIf(process.platform !== "linux")("release preserves a live UNIX socket with no workspace file descriptor", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "gate-sandbox-socket-")); roots.push(parent);
+  const workspace = path.join(parent, "delegatus-local-gate-S1t2U3"); fs.mkdirSync(workspace, { mode: 0o700 });
+  const socket = path.join(workspace, "listener.sock"), journal = path.join(parent, "sandboxes.ndjson");
+  fs.writeFileSync(journal, "", { mode: 0o600 });
+  const previous = process.env.LLV_GATE_SANDBOX_RECORD;
+  const server = createServer();
+  try {
+    await new Promise<void>(resolve => server.listen(socket, resolve));
+    process.env.LLV_GATE_SANDBOX_RECORD = journal;
+    recordGateSandbox(workspace);
+    expect(() => releaseGateSandbox(workspace)).toThrow("live process still references");
+    expect(fs.statSync(socket).isSocket()).toBeTrue();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    releaseGateSandbox(workspace);
+    expect(fs.existsSync(workspace)).toBeFalse();
+  } finally {
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    if (previous === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD; else process.env.LLV_GATE_SANDBOX_RECORD = previous;
   }
 });
 
