@@ -414,7 +414,7 @@ export function MicButtonView({
           ) : (
             <Square className="h-3.5 w-3.5" fill="currentColor" aria-hidden />
           )}
-          {t("mic.capStopped")}
+          {t("mic.capStopped", { time: fmtElapsed(maxSeconds) })}
         </span>
       </span>
     );
@@ -427,7 +427,7 @@ export function MicButtonView({
         ref={buttonRef}
         type="button"
         aria-label={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictate")}
-        title={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictateHint")}
+        title={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictateHint", { minutes: maxSeconds / 60 })}
         disabled={phase !== "idle" || busy}
         onClick={handleMain}
         data-mic-phase={phase}

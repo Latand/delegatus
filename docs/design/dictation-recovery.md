@@ -27,7 +27,12 @@ Capture starts after microphone permission, while the temporary key and socket
 are still pending. The PCM16 buffer is sized from the capture rate
 (`src/lib/transcribe/dictationBuffer.ts`): 180 seconds, 2,880,000 samples or
 5,760,000 bytes at 16 kHz. That covers 60 seconds of audio the provider has not
-confirmed, the 90-second reconnect budget and a 30-second last attempt. A full
+confirmed, the 90-second reconnect budget and a 30-second last attempt. The
+buffer holds only unconfirmed audio, so it is bounded whatever the recording's
+length (up to the one-hour cap). Besides an endpoint, a Soniox frame confirms
+silence: when no final word waits for its endpoint, the audio up to the frame's
+`final_audio_proc_ms` (never past the start of a non-final word) is released.
+A long pause therefore holds nothing. A full
 buffer stops capture, uploads the retained audio and reports the stop through
 the existing dictation error surface. It never evicts the oldest words silently.
 Uploads are averaged down to 16 kHz, so the whole span stays under the route's
@@ -43,12 +48,12 @@ resent backlog that still drains on a slow uplink is kept. Replacement uses
 backoff (1, 2, 4, then every 8 seconds) for up to 90 seconds. Each attempt
 mints a fresh single-use token. Capture continues throughout. The mic chip
 shows **Reconnecting…** and a polite status announces it. A new connection
-starts at the last confirmed endpoint and receives every retained sample after
+starts at the last confirmed point (an endpoint or a finalised pause) and receives every retained sample after
 it once, in order. Its timestamps count from that seam. Unconfirmed finals from
 the old connection are dropped and recognized again from the resent audio, so
 the draft has no gap or duplicate. The budget counts failing time since the
 provider last confirmed audio: a frame from a new connection pauses the clock,
-and only a confirmed endpoint or segment starts a new budget. A failure that
+and only a confirmed endpoint, segment or finalised pause starts a new budget. A failure that
 repeats on every new connection therefore still runs out, and two outages
 without a commit between them share one budget. Late frames and closes from a
 replaced socket are ignored. Stop during reconnection recovers the retained

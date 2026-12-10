@@ -1,3 +1,4 @@
+import { CAP_SECONDS } from "@/lib/dictationTimer";
 import { TRANSCRIPTION_LANGUAGES, transcriptionResult } from "./languages";
 import type { TranscriptionLanguage } from "./languages";
 
@@ -26,6 +27,13 @@ const MAX_FRAME = 1048576;
 
 export const SONIOX_LIVE_WS_URL = "wss://stt-rt.soniox.com/transcribe-websocket";
 export const SONIOX_LIVE_MODEL = "stt-rt-v5";
+/** Soniox documents 300 minutes per real-time stream; an older reference page
+ * says 65. The shorter figure bounds what a temporary key asks for. */
+export const SONIOX_STREAM_LIMIT_S = 65 * 60;
+/** A temporary key's stream length: the whole recording cap plus a minute for the
+ * drain after Stop. Its timer starts when the stream opens, after the recording
+ * began, and every reconnect mints a new key, so no stream ends before the cap. */
+export const SONIOX_SESSION_SECONDS = Math.min(SONIOX_STREAM_LIMIT_S, CAP_SECONDS + 60);
 
 export interface SonioxStartRequest {
   api_key: string;
@@ -88,6 +96,10 @@ export interface SonioxLiveUpdate {
   /** The server closed the stream (our empty frame, or its own session cap). */
   finished: boolean;
   error: string | null;
+  /** The frame's `final_audio_proc_ms` (stream audio the provider has turned into
+      final tokens), never past the start of a non-final word. With no final text
+      pending, everything before it is either committed or silence. */
+  finalAudioMs?: number;
   segments: number;
   replayedFinals: number;
   finalSegments: number;
@@ -111,6 +123,7 @@ interface SonioxFrame {
   finished?: unknown;
   error_code?: unknown;
   error_message?: unknown;
+  final_audio_proc_ms?: unknown;
 }
 
 /** Error frames carry a code plus a human message; normal frames send
@@ -155,6 +168,8 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
   let finalIdentityValid = state.finalIdentityValid ?? !state.finalText;
   let stableCommit = true;
   let frameFinalEndMs: number | undefined;
+  /* Where the first non-final word of this frame begins; the silence seam never passes it. */
+  let tailStartMs = Number.POSITIVE_INFINITY;
   let finalTokenCount = state.finalTokenCount ?? (state.finalText ? 1 : 0);
   const commitSegment = () => {
     const segment = finalText.trim();
@@ -176,6 +191,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
     if (token.is_final !== true) {
       if (finalText.length + tail.length + token.text.length > MAX_TEXT) return failed("Soniox text limit");
       tail += token.text;
+      tailStartMs = Math.min(tailStartMs, typeof token.start_ms === "number" && Number.isFinite(token.start_ms) ? Math.max(0, token.start_ms) : 0);
       continue;
     }
     if (token.text === ENDPOINT_TOKEN) {
@@ -213,8 +229,10 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
 
   if (frame.finished === true && finalText.trim()) { finalSegments++; commitSegment(); }
   const language = transcriptionResult("", languages).language;
+  const finalAudio = frame.final_audio_proc_ms;
   return {
     ...(language ? { language } : {}),
+    ...(typeof finalAudio === "number" && Number.isFinite(finalAudio) && finalAudio >= 0 ? { finalAudioMs: Math.min(finalAudio, tailStartMs) } : {}),
     state: { finalText, committedThroughMs, finalThroughMs, finalTokenIds: [...tokenIds], finalIdentityValid, finalTokenCount, ...(finalText && language ? { language } : {}) },
     segments: segments.length,
     replayedFinals,

@@ -5,7 +5,8 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { dictationTraceSchema } from "@/lib/transcribe/dictationTraceStore";
 import { DICTATION_BUFFER_SAMPLES, DICTATION_STALL_MS } from "@/lib/transcribe/dictationSession";
-import { DICTATION_RECONNECT_MS } from "@/lib/transcribe/dictationBuffer";
+import { DICTATION_RECONNECT_MS, DICTATION_UNCONFIRMED_SECONDS } from "@/lib/transcribe/dictationBuffer";
+import { CAP_SECONDS } from "@/lib/dictationTimer";
 import { translate } from "@/lib/i18n/core";
 import { invalidateLiveToken, useDictation, type UseDictationResult } from "./useDictation";
 
@@ -973,4 +974,119 @@ test("batch: a silent final tail after confirmed segments completes without repo
   expect(await current.stop()).toBe("");
   expect(uploads).toHaveLength(2); expect(errors).toEqual([]); expect(unclaimed).toEqual([]);
   expect(traces.at(-1)).toMatchObject({ outcome: "complete", batchOutcome: "ok", commits: 1 });
+});
+
+/* The recording timer reads performance.now() and ticks on window.setInterval. Both
+   follow the fixture clock here, so an hour of recording runs in fake time. */
+function fakeRecordingClock(): () => void {
+  const intervals = new Set<number>();
+  const savedInterval = dom.setInterval; const savedClear = globalThis.clearInterval;
+  const savedNow = Object.getOwnPropertyDescriptor(performance, "now");
+  const schedule = (id: number, run: () => void, ms: number) => {
+    timers.set(id, { at: now + ms, run: () => { if (!intervals.has(id)) return; schedule(id, run, ms); run(); } });
+  };
+  dom.setInterval = ((run: () => void, ms = 0) => { const id = ++nextTimer; intervals.add(id); schedule(id, run, Math.max(1, ms)); return id; }) as unknown as typeof dom.setInterval;
+  globalThis.clearInterval = ((id?: number) => { if (typeof id === "number" && intervals.delete(id)) timers.delete(id); else savedClear(id as never); }) as unknown as typeof clearInterval;
+  Object.defineProperty(performance, "now", { configurable: true, writable: true, value: () => now });
+  return () => {
+    dom.setInterval = savedInterval; globalThis.clearInterval = savedClear; intervals.clear();
+    if (savedNow) Object.defineProperty(performance, "now", savedNow); else Reflect.deleteProperty(performance, "now");
+  };
+}
+
+test("an hour: a live recording keeps going past two minutes and through a five-minute pause, and stops only at the cap", async () => {
+  const restore = fakeRecordingClock();
+  try {
+    mount(); const rate = 1000; AudioFixture.rate = rate;
+    await current.start(); const ws = Socket.latest!; ws.open();
+    let said = 0;
+    for (let t = 0; t < CAP_SECONDS; t++) {
+      if (t === 121) { await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); expect(uploads).toHaveLength(0); }
+      // Speech with an endpoint every ten seconds, and five minutes of silence from minute ten.
+      const silent = t >= 600 && t < 900;
+      const from = (t - (t % 10)) * 1000;
+      audio(rate, silent ? 0 : 0.25);
+      if (silent) ws.emit({ tokens: [], final_audio_proc_ms: (t + 1) * 1000 });
+      else if (t % 10 === 9) { said++; ws.emit({ ...segment(`s${t}`, from, (t + 1) * 1000), final_audio_proc_ms: (t + 1) * 1000 }); }
+      else ws.emit({ tokens: [{ text: "…", is_final: false, start_ms: from }], final_audio_proc_ms: from });
+      if (t === CAP_SECONDS - 1) { await settle(); expect(current.phase).toBe("rec"); expect(current.capStopped).toBe(false); expect(errors).toEqual([]); }
+      await advance(1000);
+    }
+    await settle();
+    // The cap's tick stopped the recording and the stream drains.
+    expect(current.elapsed).toBe(CAP_SECONDS); expect(current.capStopped).toBe(true); expect(current.phase).toBe("busy");
+    expect(ws.sent.at(-1)).toBe("");
+    ws.emit({ finished: true }); await settle();
+    expect(current.phase).toBe("idle"); expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+    expect(Socket.latest).toBe(ws); expect(commits).toHaveLength(said);
+    // The retained audio never grew past one utterance, even across the long pause.
+    expect(traces.at(-1)).toMatchObject({ outcome: "complete", reconnects: 0, capturedSamples: CAP_SECONDS * rate });
+    expect((traces.at(-1) as { peakBufferedSamples: number }).peakBufferedSamples).toBeLessThanOrEqual(10 * rate);
+  } finally { restore(); }
+});
+
+test("an hour: a batch recording (an OpenAI token after capture began) keeps transcribing in segments and stops only at the cap", async () => {
+  const restore = fakeRecordingClock();
+  try {
+    mount(); const rate = 1000; AudioFixture.rate = rate;
+    let call = 0; batchAnswer = () => Response.json({ text: `part ${++call}` });
+    let resolve!: (r: Response) => void; tokenAnswer = () => new Promise(r => { resolve = r; });
+    const started = current.start(); await tick();
+    audio(rate, 0.25); resolve(Response.json({ provider: "openai", token: "fixture" })); await started; await tick();
+    for (let t = 0; t < CAP_SECONDS; t++) {
+      if (t) audio(rate, 0.25);
+      if (t === 121) { await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); expect(uploads.length).toBeGreaterThan(0); }
+      if (t === CAP_SECONDS - 1) { await settle(); expect(current.phase).toBe("rec"); expect(current.capStopped).toBe(false); expect(errors).toEqual([]); }
+      await advance(1000);
+    }
+    await settle();
+    expect(current.capStopped).toBe(true); expect(current.phase).toBe("idle"); expect(errors).toEqual([]);
+    // Every captured sample was transcribed exactly once, in order, and no upload held more than one segment.
+    expect(uploads.reduce((sum, file) => sum + samplesOf(file), 0)).toBe(CAP_SECONDS * rate);
+    expect(Math.max(...uploads.map(samplesOf))).toBeLessThanOrEqual(DICTATION_UNCONFIRMED_SECONDS * rate);
+    expect([...commits, ...unclaimed]).toEqual(uploads.map((_, index) => `part ${index + 1}`));
+    expect(traces.at(-1)).toMatchObject({ outcome: "complete", path: "batch", capturedSamples: CAP_SECONDS * rate });
+    expect((traces.at(-1) as { peakBufferedSamples: number }).peakBufferedSamples).toBeLessThanOrEqual((DICTATION_UNCONFIRMED_SECONDS + 1) * rate);
+  } finally { restore(); }
+});
+
+test("silence: audio the provider finalised with nothing pending is not retained, up to the next word's start", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(1600, 0.25); first.emit(segment("said", 0, 100));
+  audio(1600, 0); audio(1600, 0);
+  first.emit({ tokens: [{ text: "ne", is_final: false, start_ms: 250 }], final_audio_proc_ms: 300 });
+  audio(1600, 0.5);
+  first.drop(); await advance(1000); await tick();
+  const second = Socket.latest!; expect(second).not.toBe(first); second.open();
+  // The seam moved through the pause to where the unfinished word begins, and no further.
+  expect(pcmOf(second)).toEqual([...Array(800).fill(0), ...Array(1600).fill(16383)]);
+  second.emit(segment("next", 0, 150));
+  const stopped = current.stop(); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["said", "next"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
+});
+
+test("silence: a final word still waiting for its endpoint keeps its audio for the next connection", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(1600, 0.25); first.emit(segment("said", 0, 100));
+  audio(1600, 0.5); audio(1600, 0);
+  first.emit({ tokens: [{ text: " more", is_final: true, start_ms: 100, end_ms: 200 }], final_audio_proc_ms: 300 });
+  first.drop(); await advance(1000); await tick();
+  const second = Socket.latest!; second.open();
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(16383), ...Array(1600).fill(0)]);
+  const stopped = current.stop(); second.emit(segment("more", 0, 100)); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["said", "more"]); expect(uploads).toHaveLength(0);
+});
+
+test("rotation: a stream the provider ends at its session limit continues on a new one from the confirmed seam", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  audio(1600, 0.25); first.emit(segment("before", 0, 100)); audio(1600, 0.5);
+  // The provider's answer when a temporary key's stream length runs out.
+  first.emit({ error_code: 403, error_message: "Temporary API key session duration limit exceeded" }); first.drop(); await settle();
+  expect(current.phase).toBe("rec"); expect(errors).toEqual([]);
+  audio(1600, 0.75); await advance(1000); await tick();
+  const second = Socket.latest!; expect(second).not.toBe(first); second.open();
+  expect(pcmOf(second)).toEqual([...Array(1600).fill(16383), ...Array(1600).fill(24575)]);
+  second.emit(segment("after", 0, 200));
+  const stopped = current.stop(); second.emit({ finished: true });
+  expect(await stopped).toBe(""); expect(commits).toEqual(["before", "after"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
 });

@@ -266,3 +266,19 @@ test("text at the bound is accepted, and a later frame cannot grow it", () => {
   const overflow = applySonioxFrame(first.state, frame([{ text: "x", is_final: true }]))!;
   expect(overflow.error).toBe("Soniox text limit"); expect(overflow.state.finalText.length).toBe(65536);
 });
+
+test("the finalised audio position never passes the start of a non-final word", () => {
+  const quiet = applySonioxFrame(sonioxLiveInitialState(), frame([], { final_audio_proc_ms: 4800 }))!;
+  expect(quiet.finalAudioMs).toBe(4800);
+  const speaking = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({
+    tokens: [{ text: "wor", is_final: false, start_ms: 4500, end_ms: 4700 }], final_audio_proc_ms: 4800,
+  }))!;
+  expect(speaking.finalAudioMs).toBe(4500);
+  const untimed = applySonioxFrame(sonioxLiveInitialState(), frame([{ text: "wor", is_final: false }]))!;
+  expect(untimed.finalAudioMs).toBe(0);
+});
+
+test.each([undefined, null, -1, "4800", Number.NaN])("a missing or malformed finalised position (%p) moves nothing", value => {
+  const update = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ tokens: [], final_audio_proc_ms: value }))!;
+  expect(update.finalAudioMs).toBeUndefined();
+});

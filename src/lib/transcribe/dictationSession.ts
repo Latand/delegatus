@@ -46,7 +46,8 @@ export interface DictationSessionCallbacks {
  * One owner from microphone grant through live drain or one batch recovery.
  *
  * Audio stays in `chunks` from the last sample the provider confirmed (a live
- * endpoint commit or a transcribed batch segment) to the newest one. A live
+ * endpoint commit, a pause it finalised or a transcribed batch segment) to the
+ * newest one, so it is bounded by unconfirmed audio, never by recording length. A live
  * connection that drops, errors or stalls is replaced with backoff for up to
  * DICTATION_RECONNECT_MS; each new connection receives the retained audio from
  * that seam once, in order, so no sample is lost and no confirmed one is sent
@@ -179,6 +180,13 @@ export class DictationSession {
           this.callbacks.commit(update.commit, update.language);
           publishDictationTrace(this.trace);
         }
+        // With no final word pending, the audio the provider has finalised holds
+        // nothing unconfirmed: a pause moves the seam on, so silence is never
+        // retained and a long one cannot fill the buffer.
+        if (update.finalAudioMs !== undefined && !update.state.finalText.trim()) {
+          const through = Math.min(this.sentSample, this.streamBase + Math.floor(update.finalAudioMs * this.ctx.sampleRate / 1000));
+          if (through > this.baseSample) { this.confirmed(); this.trim(through); }
+        }
         this.callbacks.partial(update.liveText);
         if (update.finished) {
           // The provider ended the stream on its own (its session cap): continue on a new one.
@@ -259,7 +267,7 @@ export class DictationSession {
     if (this.outageAt !== null) { this.spentMs += Date.now() - this.outageAt; this.outageAt = null; }
     this.setReconnecting(false);
   }
-  /** The provider confirmed audio: the next failure starts a whole new budget. */
+  /** The provider confirmed audio (a commit, a segment or finalised silence): the next failure starts a whole new budget. */
   private confirmed(): void {
     this.outageAt = null; this.spentMs = 0; this.attempt = 0;
     this.setReconnecting(false);

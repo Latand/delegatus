@@ -396,7 +396,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
   const flagCapStopped = () => {
     clearCapHold();
     setCapStopped(true);
-    setSrMessage(t("dictation.capStopped"));
+    setSrMessage(t("dictation.capStopped", { minutes: MAX_SECONDS / 60 }));
     chime("dictStop", 0);
     capHoldRef.current = window.setTimeout(() => {
       capHoldRef.current = null;
