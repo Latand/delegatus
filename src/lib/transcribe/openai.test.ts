@@ -65,7 +65,7 @@ test("actual token route mints only a transcription secret with a 120 second exp
     expect(String(url)).toBe("https://api.openai.com/v1/realtime/client_secrets");
     const body = JSON.parse(String(init?.body));
     expect(body.expires_after).toEqual({ anchor: "created_at", seconds: 120 });
-    expect(body.session).toEqual({ type: "transcription", audio: { input: { transcription: { model: "gpt-live-transcribe", languages: [...TRANSCRIPTION_LANGUAGES], delay: "low" }, turn_detection: null } } });
+    expect(body.session).toEqual({ type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 24000 }, transcription: { model: "gpt-live-transcribe", languages: [...TRANSCRIPTION_LANGUAGES], delay: "low" }, turn_detection: null } } });
     return Response.json({ value: temporary, expires_at: expires });
   }) as unknown as typeof fetch;
   const response = await TOKEN(req()); expect(response.status).toBe(200); expect(response.headers.get("cache-control")).toBe("no-store");

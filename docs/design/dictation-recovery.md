@@ -64,8 +64,8 @@ fails too, the status says the last words could not be recovered and claims no
 recovered text. The record has outcome `reconnect-limit` after a recovered
 stop and `incomplete` after a failed one, and counts `reconnects`. Snapshots written before that field existed read as zero.
 
-Batch recordings (no live token, or an ElevenLabs or OpenAI token that arrived
-after capture began) upload a segment whenever 60 seconds are retained. The
+Batch recordings (no live token, or an ElevenLabs token that arrived after
+capture began) upload a segment whenever 60 seconds are retained. The
 segment ends in the middle of the quietest 100 ms of its last ten seconds. The
 transcribed segment enters the draft and its audio is released. A failed
 segment upload is retried on the same 90-second budget, with a 30-second
@@ -78,24 +78,34 @@ after the provider confirmed earlier audio is a silent tail and completes
 normally. A segment cut can fall inside a word when the last ten seconds of a
 segment hold no pause.
 
-When an ElevenLabs or OpenAI token arrives after PCM capture has begun, the
-session keeps recording for batch. Those live transports cannot replay the
-early PCM. The handoff checks the buffer again after connection setup; audio
-captured during an OpenAI offer also stays with the batch owner. Retiring that
-connection preserves the microphone tracks. A handoff is admitted only before
-the first captured sample. Pending OpenAI offers are cancelled when their capture
-ends, and an offer checks its recording generation before installing a peer. A late answer can close only the peer that requested it.
+When an ElevenLabs token arrives after PCM capture has begun, the session
+keeps recording for batch, because that transport cannot replay the early PCM.
+A handoff is admitted only before the first captured sample. After handoff,
+ElevenLabs counts PCM samples as frames are captured and passed to its socket,
+including queued frames flushed on open, and records connection time/outcome,
+final events, draft commits and normalized closure.
 
-After handoff, ElevenLabs counts PCM samples as frames are captured and passed
-to its socket, including queued frames flushed on open. OpenAI retains the
-early capture processor solely as a counter, with no PCM retained: captured
-samples are counted while recording, and sent samples count input offered to
-the connected WebRTC peer. WebRTC owns encoding and packetization, so this
-count does not prove delivery to the provider. Both paths record connection
-time/outcome, unique completed OpenAI items or ElevenLabs final events, draft
-commits, normalized closure and applicable deadlines. Counter observation ends
-at Stop, discard, disconnect or unmount. An OpenAI Stop deadline marks the
-result incomplete and keeps recovered text in the draft for review.
+OpenAI shares the Soniox session (`src/lib/transcribe/dictationSession.ts`):
+the same bounded buffer, seam, stall rule, reconnect budget and batch recovery
+apply, and its connection receives the audio captured before it opened. The
+protocol is in `src/lib/transcribe/openaiLive.ts`. The capture is resampled to
+24 kHz PCM16 per connection, so a replacement socket starts its resampler at
+the seam. Because `gpt-live-transcribe` has no server VAD, the client commits
+a turn after 700 ms of quiet that follows speech, after ten seconds with no
+speech, or after thirty seconds without a pause; a commit under 100 ms is never
+sent. Each commit records the sample it covers. `input_audio_buffer.committed`
+assigns item ids to commits in the order sent, and a turn is released only when
+it and every earlier turn have their completed transcript: its words enter the
+draft once and its audio leaves the buffer. A completed transcript that arrives
+early waits for the turns before it. An `input_audio_buffer_commit_empty` error
+confirms the oldest unassigned turn with no words. Any other error event, a
+failed item or a frame over 1,048,576 code units replaces the connection.
+Released item ids (the last 256) ignore repeated completions and late deltas.
+The stall clock starts at a commit, because OpenAI answers commits rather than
+appends; a silent recording still commits every ten seconds, so a socket that
+stops answering is replaced 15 seconds after the next commit. Stop commits the last turn and waits for every
+pending transcript under the eight-second drain deadline; a close during that
+wait recovers the unreleased turns through one batch upload.
 
 Soniox Stop sends end of input and keeps the socket callbacks alive for up to
 eight seconds. Endpoint-final segments enter the draft once; `finished` also

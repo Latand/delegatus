@@ -18,6 +18,12 @@ compatibility raises the major version.
 - **Update installs the newest version that passed every check.** A newer
   version that is still being measured is named as such and blocks nothing.
   Managed installs no longer deploy a failed revision again by hand.
+- **OpenAI dictation shows your words while you speak, as Soniox does.**
+  Text appears in the field during each phrase and enters the draft at each
+  pause, after the draft you already typed. Words spoken before the
+  connection opened are kept. Before, OpenAI dictation fell back to recording
+  and added its text about once a minute. Recording through OpenAI is now
+  only the fallback.
 - **Agents send Telegram files directly to allowlisted chats.** Excel
   workbooks with formulas and other calculated content go through regular
   inspection. A detected credential blocks the send and tells the agent the

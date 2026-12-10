@@ -27,8 +27,8 @@ agents — the conversation composer (`ConversationComposer`) and the draft-agen
   time. Only a connection that stays lost past the retry budget, or a full
   recovery buffer, can stop it earlier, with an explanation in the existing
   status surface.
-- **busy** — a spinner while batch transcription runs or Soniox drains final
-  tokens after Stop.
+- **busy** — a spinner while batch transcription runs, or while Soniox or
+  OpenAI drains the last words after Stop.
 
 How the recognised text reaches the draft depends on the active backend:
 
@@ -36,22 +36,27 @@ How the recognised text reaches the draft depends on the active backend:
   again (or press Enter) to stop. The audio is uploaded, transcribed, and the
   resulting text is inserted into the draft. The button shows the "busy"
   spinner while the server works.
-- **Live path** (ElevenLabs and Soniox backends): the transcript streams in
+- **Live path** (ElevenLabs, Soniox and OpenAI): the transcript streams in
   while you speak. Each phrase the provider finalises — an ElevenLabs
-  voice-activity commit, a Soniox endpoint — is appended to the draft right
-  away, and the not-yet-final tail is overlaid on the input so you see words
-  appear as you say them. ElevenLabs Stop returns its current tail immediately.
-  Soniox Stop waits up to eight seconds for final tokens and `finished`; an
-  incomplete result preserves confirmed draft text and reports missing words.
+  voice-activity commit, a Soniox endpoint, an OpenAI turn that ends at a
+  pause — is appended to the draft right away, and the not-yet-final tail is
+  overlaid on the input so you see words appear as you say them. The draft
+  already typed stays in front of the new words, and you can edit it between
+  phrases; nothing is sent until you send it. ElevenLabs Stop returns its
+  current tail immediately. Soniox and OpenAI Stop wait up to eight seconds
+  for the last words; an incomplete result preserves confirmed draft text and
+  reports missing words.
 
 While recording, pressing **Enter** (or clicking send) does "stop and send":
 it stops the recording, waits for the final transcript, and sends the message
-in one step. An incomplete Soniox drain or batch recovery aborts that send and
+in one step. An incomplete Soniox or OpenAI drain, or a failed batch recovery, aborts that send and
 leaves the confirmed text in the draft. The `X` button discards the recording.
 
 Capture begins when microphone permission is granted, while the token and
-connection are pending. Empty captures are dropped without uploading audio.
-A dropped, failed or silent Soniox connection does not stop the recording. The
+connection are pending. Soniox and OpenAI receive that early audio once their
+connection opens, followed by the live audio, so the first words are not lost
+while the token arrives. Empty captures are dropped without uploading audio.
+A dropped, failed or silent Soniox or OpenAI connection does not stop the recording. The
 mic chip turns neutral and says **Reconnecting…** while new connections are
 tried with backoff for up to 90 seconds. Each new connection receives the
 audio the provider had not confirmed yet, once and in order. A batch recording
@@ -63,8 +68,8 @@ when that final upload fails too.
 
 Batch uploads use PCM16 WAV at no more than 16 kHz. The buffer holds only audio
 the provider has not confirmed yet, never the whole recording: a Soniox
-endpoint, a transcribed batch segment or a pause Soniox has finalised with no
-word pending releases what came before it. It holds up to 180 seconds at the
+endpoint, an OpenAI turn's final transcript, a transcribed batch segment or a
+pause Soniox has finalised with no word pending releases what came before it. It holds up to 180 seconds at the
 capture rate (2,880,000 samples, 5,760,000 bytes at 16 kHz). That covers one
 minute of unconfirmed audio, the 90-second retry budget and the last attempt's
 30-second deadline. A full buffer still stops with an explicit status.
@@ -79,10 +84,12 @@ A recording runs for the whole hour on each path:
 - **OpenAI** documents 60 minutes per Realtime session. The client secret's
   120-second expiry only limits creating the session; a started session
   continues. The session opens after the recording began, so the recording cap
-  comes first. In practice an OpenAI token arrives after capture has begun, and
-  that WebRTC transport cannot replay the early audio, so OpenAI dictation runs
-  as batch segments: each minute's text enters the draft as it is transcribed.
+  comes first. Turns are committed at every pause, after ten seconds of
+  silence and at the latest after thirty seconds of speech, so the buffer
+  holds at most one turn and its transcript's round trip, and a recording
+  passes two minutes without stopping. A reconnect mints a new secret.
 - **Batch** segments are separate uploads with no session to expire.
+
 The HTTP upload limit remains 16 MB. See [dictation recovery and server
 diagnostics](design/dictation-recovery.md) for deadlines and investigation steps.
 
@@ -286,6 +293,45 @@ mode hands the browser only the temporary key, never the account key.
 
 **Privacy:** audio is streamed/uploaded to Soniox.
 
+### OpenAI
+
+Live, streaming transcription with `gpt-live-transcribe`, chosen for dictation
+on the OpenAI services page once an OpenAI key is saved
+([design](design/openai-key-services.md)).
+
+How it works:
+
+- **Live streaming:** on each dictation start the server mints a client secret
+  (`POST https://api.openai.com/v1/realtime/client_secrets`, 120-second expiry)
+  for a session of `type: "transcription"`: model `gpt-live-transcribe`,
+  languages Ukrainian, Russian and English, `delay: "low"`, input
+  `audio/pcm` at 24 kHz and no server VAD (the model has none). The browser
+  opens a WebSocket to `wss://api.openai.com/v1/realtime?intent=transcription`
+  with the subprotocols `realtime` and `openai-insecure-api-key.<client secret>`,
+  restates that session with `session.update`, and sends the PCM it captured
+  since the press, then the live audio, as `input_audio_buffer.append` events,
+  resampled from the capture rate to 24 kHz. The browser decides where a turn
+  ends: 700 ms of quiet after speech, ten seconds with no speech, or thirty
+  seconds without a pause. It sends `input_audio_buffer.commit` there.
+  `conversation.item.input_audio_transcription.delta` events update the words
+  shown on the input while you speak; the turn's `…completed` transcript
+  replaces them and enters the draft. Completed turns are matched to commits
+  by `item_id` and enter the draft in the order they were spoken, each once.
+- **Reconnect and fallback:** an error event, a failed item, a close or a
+  stall replaces the socket on the same 90-second budget as Soniox, with a new
+  client secret; the new socket receives the audio after the last confirmed
+  turn. When the budget is spent, or no secret can be minted at the press, the
+  audio goes through the batch route (`gpt-transcribe`).
+
+A WebSocket replaces the earlier WebRTC transport because WebRTC sends only the
+live microphone track and could not send the audio captured before the client
+secret arrived, so every OpenAI dictation had fallen back to batch.
+
+Your API key stays on the server: it mints the client secret, and the browser
+receives only that secret.
+
+**Privacy:** audio is streamed/uploaded to OpenAI.
+
 ## Read-aloud (text-to-speech)
 
 The speaker button on an assistant answer reads it out. Its provider is chosen
@@ -407,6 +453,7 @@ the whole board.
 | "missing Soniox key…"                                    | Soniox backend selected but no key found.                       | Add it in Settings → Keys, or set `SONIOX_API_KEY`.                 |
 | "Soniox token: HTTP 401"                                 | The key was rejected when minting the temporary key.            | Check the key; live mode stays off and dictation falls back to batch. |
 | "live transcription is only available with the elevenlabs or soniox backend" | Live token requested while another backend is active. | Expected — the client falls back to batch automatically.            |
+| "OpenAI live transcription unavailable"                  | The client secret could not be minted (key rejected, network).  | Dictation records and transcribes through batch; check the key in Settings → Keys. |
 
 The batch HTTP API returns provider errors such as `ElevenLabs STT: HTTP 401 …`
 and `Soniox STT: upload: HTTP 402 …`. The composer reports a missing tail on a
