@@ -910,6 +910,7 @@ test.each([
   const invalidated = scenario === "reservation-threshold" || scenario === "reservation-unbound";
   const stillborn = scenario === "stillborn" || scenario === "dead-lineage";
   const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
+  const fallbackOnly = kind === "project" && scenario === "weekly";
   const manualFrozen = scenario.startsWith("manual-frozen");
   const proactive = outage || ["weekly", "session", "no-candidate", "partial-wait", "busy-at-threshold", "below-threshold"].includes(scenario);
   const reactiveWithoutRequest = proactive || unattributed;
@@ -948,11 +949,12 @@ test.each([
     });
     registry.recordQuotaObservations([
       sample(main!, activeWeekly, activeSession),
-      sample(best!, noSpare || scenario === "partial-wait" ? 100 : 15, 85, (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
-      sample(alternate!, 40, noSpare || scenario === "partial-wait" ? 95 : 10, (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
+      sample(best!, noSpare || fallbackOnly || scenario === "partial-wait" ? 100 : 15, 85, (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
+      sample(alternate!, 40, scenario === "no-candidate" || fallbackOnly ? 100 : noSpare || scenario === "partial-wait" ? 95 : 10,
+        (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
       sample(reserve!, bound && !noSpare && !waitForSpare ? 0 : 100, 10),
       sample(outside!, bound ? 0 : 100, 10),
-      sample(aged!, 0, 0, NOW - 10 * MINUTE),
+      sample(aged!, 0, scenario === "no-candidate" ? 100 : 0, NOW - 10 * MINUTE),
     ]);
     const register = (artifact: string, accountId: string, state: "busy" | "idle" | "terminal" | "unknown") => {
       registry.reconcileConversations([{ engine, path: artifact, accountId,
@@ -1238,6 +1240,7 @@ test.each([
       if (noSpare) {
         expect(attempts).toBe(0);
         expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+        if (scenario === "no-candidate") expect(rig.journal.at(-1)?.detail).toContain(`Earliest known reset: ${iso(NOW + MINUTE)}`);
         if (kind === "legatus") {
           const alarm = () => rig.deps.readState!(project).quotaAlarm;
           expect(alarm()).toEqual({ seatEpoch: sourceEpoch, reason: "no-candidate" });
@@ -1262,7 +1265,7 @@ test.each([
       }
       return;
     }
-    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : alternate;
+    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : fallbackOnly ? reserve : alternate;
     const failedManual = scenario === "manual-failed" || scenario === "manual-cut-failed";
     if (failedManual) {
       const failed = orchestratorSeatFor(project).history.find(({ seat }) => seat.intent.clientRequestId === "fixture-manual-rotation");

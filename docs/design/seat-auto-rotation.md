@@ -2,6 +2,26 @@
 
 Issue #2577. Design only; no product code changes in this step.
 
+## Successor account capacity
+
+Authentication, context and quota rotations draw from the project's allowed
+accounts. They use the same session, weekly and applicable model-tier quota
+classification as automatic pipeline stage launches. A fresh spent window
+blocks selection at 100% or above, even if a companion window or the auth
+observation is older. An allowed fallback with verified subscription headroom
+can replace a spent or unknown primary. Automatic seat replacements use
+subscription capacity. Stage launches can also use explicitly approved paid
+credits.
+
+Quota evidence is fresh for five minutes. A retained Claude spent window with
+a known future reset remains a hold until that reset. Older partial readings
+and expired Claude holds leave quota unknown. Auth and context rotation can
+consider an unknown account when the pool has no confirmed headroom. Quota
+rotation requires fresh readings for both general windows and usage below 95%.
+When every candidate is exhausted, the existing notices report the hold and
+the incumbent retains the seat. The quota notice includes the earliest known
+candidate reset when available.
+
 ## The requirement
 
 Operator, 2026-10-09 about 02:00 Kyiv, in the orchestrator seat's chat, as the

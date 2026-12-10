@@ -78,7 +78,8 @@ import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
@@ -237,6 +238,8 @@ export interface SpawnCommandDependencies {
   /** Trusted automatic target restriction, checked under the account lock
       immediately before a fresh launch receipt is reserved. */
   assertAccountAdmission?(accountId: string): void;
+  /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
+  seatRecovery?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -1075,11 +1078,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       }
     };
     let account: HealthySpawnAccountResolution;
+    const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
-        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model, launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined);
+        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1274,6 +1279,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.accountId !== account.accountId || current.kind !== account.kind
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
+        }
+        if (ranking && (engine === "claude" || engine === "codex")) {
+          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.();

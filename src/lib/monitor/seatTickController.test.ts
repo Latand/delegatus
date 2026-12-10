@@ -2476,9 +2476,14 @@ describe("seat authentication recovery through production seams", () => {
 
   test("an allowed alternative without capacity parks without widening the binding", async () => {
     await authFixture(true, async (f) => {
-      f.capacity(f.b.id, 100); await f.check(); await f.check();
+      f.capacity(f.b.id, 100);
+      const checked = await f.check();
+      await f.check();
       expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
       expect(f.spawns).toHaveLength(0); expect(f.rig.sent).toHaveLength(0);
+      expect(f.seat().conversationId).toBe(f.original.conversationId);
+      expect(checked?.detail).toContain("no other allowed account has capacity");
+      expect(f.cards()[0]?.text).toContain("вільним лімітом немає");
       expect(f.reports()).toHaveLength(1); f.unchangedBinding();
     });
   });

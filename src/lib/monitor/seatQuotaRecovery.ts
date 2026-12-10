@@ -446,10 +446,9 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     const history = orchestratorSeatFor(project).history;
     const failed = accounts.filter(account => history.some(entry => entry.seat.intent.clientRequestId === keyFor(account.id)))
       .map(account => account.id);
-    const selection = selectProjectAccount({ project, engine, model, now: ports.now(), ranking: "seat",
+    return selectProjectAccount({ project, engine, model, now: ports.now(), ranking: "seat",
       requestedId, requireCapacity: !!requestedId, accounts,
       observations: agentRegistry().quotaObservations(engine), bindings: accountProjectBindings(), unavailableIds: [accountId, ...failed] });
-    return selection.kind === "available" ? selection.accountId : null;
   };
   const current = () => {
     assertSeatTickWork();
@@ -467,7 +466,8 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     report?.("Another seat replacement is pending.", "pending");
     return;
   }
-  const target = pick(pendingKey);
+  const selection = pick(pendingKey);
+  const target = selection?.kind === "available" ? selection.accountId : null;
   if (forceThreshold) {
     const previous = readProactiveQuotaWait(project);
     const windows = new Map((previous && sameSeat(seat, previous.seat) && previous.accountId === accountId
@@ -482,7 +482,9 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     }
   }
   if (!target) {
-    report?.(`No allowed account has verified capacity below ${SEAT_QUOTA_ROTATION_PERCENT}% usage. Waiting for fresh capacity or a provider reset.`, "no-candidate");
+    const reset = selection?.kind === "exhausted" && selection.resetsAt !== null
+      ? ` Earliest known reset: ${new Date(selection.resetsAt * 1000).toISOString()}.` : "";
+    report?.(`No allowed account has verified capacity below ${SEAT_QUOTA_ROTATION_PERCENT}% usage. Waiting for fresh capacity or a provider reset.${reset}`, "no-candidate");
     return;
   }
   const clientRequestId = keyFor(target);
@@ -493,8 +495,14 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     const admitted = phase === "activation" || !!receipt && receipt.membershipAdmitted !== false && receipt.state === "starting";
     const pending = authority.pending?.intent.clientRequestId;
     if (!sameSeat(ports.seat(project), seat)
-      || !admitted && (!current() || pending && pending !== clientRequestId || pick(pending) !== target)) {
+      || !admitted && (!current() || pending && pending !== clientRequestId)) {
       return { status: 409, body: { code: "quota_rotation_held", error: "seat quota rotation evidence changed" } };
+    }
+    if (!admitted) {
+      const currentSelection = pick(pending);
+      if (currentSelection?.kind !== "available" || currentSelection.accountId !== target) {
+        return { status: 409, body: { code: "quota_rotation_held", error: "seat quota rotation evidence changed" } };
+      }
     }
     const structuredTurn = observation.structuredTurn?.();
     if (observation.transcriptVerified === false || !ports.current(observation) || observation.evidence.turn === "busy" || structuredTurn === "busy") {

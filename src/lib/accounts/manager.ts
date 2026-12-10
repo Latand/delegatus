@@ -125,6 +125,7 @@ export async function resolveHealthySpawnAccount(
   project: string | null = null,
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
+  ranking?: ProjectSpawnRequest["ranking"],
 ): Promise<HealthySpawnAccountResolution> {
   if (engine === "antigravity") {
     return antigravityAccountForSpawn(requested ?? null);
@@ -178,6 +179,7 @@ export async function resolveHealthySpawnAccount(
     bindings,
     preferredId: routing ?? null,
     model,
+    ranking,
     /* Both historical launch hints now share reset-aware capacity ranking. */
     unbound: "engine-default" as const,
   };
@@ -277,7 +279,9 @@ export async function resolveHealthySpawnAccount(
      the machine picked with the fence unread. That is the same thing the Codex
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
-  const accounts = claudeAccounts;
+  const selectionTime = Date.now();
+  const accounts = named === null ? claudeAccounts.filter(account =>
+    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity !== "exhausted") : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -790,6 +794,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an
          ORDERING, and neither one widens the candidate set. */

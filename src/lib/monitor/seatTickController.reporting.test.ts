@@ -93,7 +93,7 @@ describe("seat auto-rotation through production seams", () => {
     rig.deps.seatAutoRotation = { rotate: (body, _deps, actor, admission) => executeOrchestratorRotation(body, command, actor, admission) };
     const cards = () => loadTasks(statePath("tasks.json")).filter(t => (t.details ?? "").includes("monitor-ref: seat-auto-rotation"));
     const reports = () => readBridgeReportLog().reports;
-    return { rig, original, spawns, command, settingsBefore, appendUsage, turn, cards, reports, registry, registryPath,
+    return { rig, original, spawns, command, settingsBefore, appendUsage, turn, cards, reports, registry, registryPath, account,
       active: () => orchestratorSeatFor(PROJECT).active!, settings: () => readSeatTickSettings(PROJECT), state: () => readSeatTickState(PROJECT),
       advance: (minutes: number) => { clock += minutes * MINUTE; }, refuse: (status: number) => { spawnStatus = status; },
       check: () => runSeatTickCheck(PROJECT, rig.deps), rotate: executeOrchestratorRotation };
@@ -120,7 +120,7 @@ describe("seat auto-rotation through production seams", () => {
     for (let i = 0; i < 3; i++) { f.advance(5); await f.check(); }
     expect(f.spawns).toHaveLength(1); expect(f.cards()).toHaveLength(1); expect(f.reports()).toHaveLength(1);
   }));
-  test("seat tick launches its successor through the production spawn defer without a request scope", () => fixture(async f => {
+  test.each(["available", "spent before reservation"] as const)("context rotation through production spawn with capacity %s", capacity => fixture(async f => {
     const { productionSpawnCommandDependencies: spawn } = await import("@/lib/agent/spawnCommand");
     const { productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
     const original = { ...spawn };
@@ -130,15 +130,22 @@ describe("seat auto-rotation through production seams", () => {
     let finish!: () => void;
     const finished = new Promise<void>(resolve => { finish = resolve; });
     const cwd = path.dirname(f.registryPath);
-    const account = { engine: "claude" as const, accountId: "rotation-test", kind: "managed" as const,
-      home: path.join(cwd, "account"), transcriptRoot: path.join(cwd, "projects"), env: { NODE_ENV: "test" } };
+    const account = { engine: "claude" as const, accountId: f.account.id, kind: "managed" as const,
+      home: f.account.home, transcriptRoot: f.account.projectsDir, env: { NODE_ENV: "test" } };
     Object.assign(process.env, { LLV_SPAWN_TRANSPORT: "structured", LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_EVENTS: "1", NEXT_PUBLIC_RUNTIME_UI: "1",
       LLV_RUNTIME_HOST_SOCKET: path.join(cwd, "fixture.sock") });
     Object.assign(spawn, {
       registry: () => f.registry,
       engineReadiness: () => "connected",
       assertStructuredRuntime: () => {},
-      resolveHealthySpawnAccount: async () => account,
+      resolveHealthySpawnAccount: async () => {
+        if (capacity === "spent before reservation") {
+          const sample = f.registry.quotaObservations("claude").find(row => row.accountId === account.accountId)!;
+          sample.limits!.weekly = { usedPercent: 100, resetsAt: sample.limits!.session!.resetsAt };
+          f.registry.recordQuotaObservation(sample);
+        }
+        return account;
+      },
       resolveSpawnAccount: () => account,
       resolvePinnedSpawnAdmission: async () => ({ kind: "admissible", basis: "current", stale: false, retryAt: null }),
       runtimeHostClient: () => ({}),
@@ -166,7 +173,16 @@ describe("seat auto-rotation through production seams", () => {
     f.command.startBoardReport = () => {};
     f.command.stampRegistryIdentity = () => {};
     try {
-      await f.check();
+      const checked = await f.check();
+      if (capacity === "spent before reservation") {
+        expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "failed", error: expect.stringContaining("no allowed claude account has capacity") });
+        expect(checked?.detail).toContain("no allowed claude account has capacity");
+        expect(f.active().conversationId).toBe(f.original.conversationId);
+        expect(deferredWork).toBeUndefined();
+        expect(f.cards()).toHaveLength(1);
+        expect(f.cards()[0]?.details).toContain("no allowed claude account has capacity");
+        return;
+      }
       expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "rotated" });
       await finished;
       await deferredWork;
