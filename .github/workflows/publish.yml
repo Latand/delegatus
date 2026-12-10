@@ -288,7 +288,7 @@ jobs:
         id: package
         if: steps.registry.outputs.exists == 'false'
         env:
-          NODE_OPTIONS: --max-old-space-size=6144
+          NODE_OPTIONS: --max-old-space-size=11264
         shell: bash
         run: |
           set -euo pipefail

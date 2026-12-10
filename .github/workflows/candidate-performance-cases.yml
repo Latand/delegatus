@@ -90,7 +90,7 @@ jobs:
           NEXT_TELEMETRY_DISABLED: "1"
           NEXT_PUBLIC_RUNTIME_UI: "1"
           NODE_ENV: production
-          NODE_OPTIONS: --max-old-space-size=6144
+          NODE_OPTIONS: --max-old-space-size=11264
         run: |
           set -euo pipefail
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$LLV_STATE_DIR" "$TMPDIR"
