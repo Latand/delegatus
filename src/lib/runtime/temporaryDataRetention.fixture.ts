@@ -32,6 +32,15 @@ if (mode === "crash-after-remove" || mode === "cleaner-recover-after-audit") {
   const journal = attemptTempJournalPath(store.due(Number(time))[0]!.directory), unlink = fs.unlinkSync;
   fs.unlinkSync = file => { if (String(file) === journal) { process.stdout.write("removed\n"); process.exit(0); } return unlink(file); };
 }
+if (mode === "cleaner-report-emfile") {
+  const open = fs.promises.open;
+  fs.promises.open = async (file, flags, ...args) => {
+    if (String(file).endsWith(".ndjson") && typeof flags === "number" && (flags & fs.constants.O_NOFOLLOW)
+      && !(flags & fs.constants.O_APPEND))
+      throw Object.assign(new Error("fixture report journal open failed: EMFILE"), { code: "EMFILE" });
+    return open(file, flags, ...args);
+  };
+}
 try {
   const report = await sweepTemporaryData(store, {
     now: () => Number(time), mounts: () => [], claim: async () => () => {},

@@ -940,6 +940,7 @@ export type AttemptTempSweepOptions = {
   rootInUse?: (directory: string) => boolean;
   availableBytes?: (scratch: string) => number;
   cleaner?: { idleMs: number; allowed: () => boolean; journal: CleanerJournal;
+    onError?: (directory: string, reason: string) => void;
     /** The minute worker's over-cap reclaim. It finishes a removal it finds
      * interrupted, under the same proofs (the tree was idle when that removal
      * began, and the deletion itself ends that), reports the space each removal
@@ -1701,6 +1702,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       const deferred = result.errors.length > 0 && failures.length === 0;
       report.errors += failures.length;
+      for (const detail of failures) cleaner?.onError?.(owner.directory, detail);
       const failure = failures.join("; ").slice(0, 1024) || null;
       if (noteFailure(failure)) console.error("[attempt temp] retirement retained", failure);
       if (recoveredTrash && !result.removed.length && !result.trashFinished && !store.recoveredTrashCurrent(owner.directory)) {
@@ -1757,6 +1759,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       if (privilegedCleanupUnavailable(error)) { await holdForOperator(bytes, attemptTempFailureDetail(error)); return; }
       report.errors++;
       const detail = attemptTempFailureDetail(error);
+      options.cleaner?.onError?.(owner.directory, detail);
       outcome(owner.directory, "failed", bytes, detail, attemptTempPermissionRefused(detail) ? "retirement_permissions" : "retirement_failed");
       if (noteFailure(detail)) console.error("[attempt temp] root retained", detail);
     } finally {
@@ -1769,6 +1772,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       catch (error) {
         report.errors++;
         const detail = attemptTempFailureDetail(error);
+        options.cleaner?.onError?.(owner.directory, `release retirement claim: ${detail}`);
         if (noteFailure(detail)) console.error("[attempt temp] retirement claim retained", detail);
       }
       // A root no longer held for the operator leaves the blocked listing.
