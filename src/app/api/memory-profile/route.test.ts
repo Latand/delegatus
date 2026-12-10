@@ -15,6 +15,7 @@ import { GET, POST } from "./route";
 import { GET as rules } from "./rules/route";
 import { GET as history } from "./history/route";
 import { POST as download } from "./export/route";
+import { GET as publicationStatus, POST as publication } from "./publication/route";
 
 const origin = "http://127.0.0.1:8898";
 const create = { action: "create", name: "Tile boxes", language: "en" };
@@ -43,6 +44,9 @@ test("every operation checks the caller before reading or creating a private pro
           await rules(request(headers, "GET", undefined, "/rules?kind=excluded")),
           await GET(request(headers)), await history(request(headers, "GET", undefined, "/history")),
           await download(request(headers, "POST", undefined, "/export")), await POST(request(headers, "POST", create)),
+          await publicationStatus(request(headers, "GET", undefined, "/publication")),
+          ...await Promise.all(["clean", "drop", "publish", "stop"].map(action =>
+            publication(request(headers, "POST", { action, review: "b".repeat(32), hash: "a".repeat(64) }, "/publication")))),
           await POST(request(headers, "POST", { action: "record" })),
           await POST(request(headers, "POST", { action: "bind", url: "https://tiles.invalid/tray" })),
           await POST(request(headers, "POST", { action: "sync" })),
@@ -154,3 +158,42 @@ test("the creating page distinguishes pending counts and shows both sides of the
     expect(await (await POST(request(page, "POST", { action: "record" }))).json()).toMatchObject({ profile: { ruleCount: 2, heldBackCount: 0 } });
   } finally { pending.mockRestore(); planned.mockRestore(); }
 }));
+
+test("only the reviewing owner's page can exchange a current approval for a public bundle", () => inProfileInstall(async () => {
+  resetTeamStoreForTests();
+  try {
+    const store = teamStore();
+    const owner = claimInstall(store, "Tile owner", { surface: "desktop", browser: "chrome" });
+    const reader = redeemJoin(store, createInvite(store, owner.member, null).code, "Tile reader", { surface: "phone", browser: "safari" });
+    const page = { cookie: MEMBER_COOKIE + "=" + owner.cookie };
+    const text = "Sort the square samples by shape.";
+    leaveSeatLessons({ source: { origin: "seat", project: "repo-" + "c".repeat(32), roleId: "orchestrator",
+      fixRound: false, conversationId: "sort-samples" }, now: "2026-01-01T00:00:00.000Z",
+      lessons: [{ scope: "machine", rule: text, why: "The shapes have separate trays." }] });
+    expect((await POST(request(page, "POST", create))).status).toBe(201);
+    const models = await import("@/lib/memory/profileModel");
+    const fixture = spyOn(models, "prepareJsonCaller").mockResolvedValue(async () => ({
+      model: "fixture", durationMs: 0, inputTokens: 0, outputTokens: 0,
+      answer: { rows: [{ number: 1, disposition: "keep", target: "machine", text, reason: "General practice." }] },
+    }));
+    try {
+      const post = (headers: Record<string, string>, body: unknown) => publication(request(headers, "POST", body, "/publication"));
+      const response = await post(page, { action: "clean", license: "MIT", target: { kind: "file" } });
+      expect(response.status).toBe(200);
+      const diff = await response.json();
+      expect(diff.rows).toMatchObject([{ publicText: text }]);
+      const approval = { action: "publish", review: diff.review, hash: diff.hash };
+      expect((await post(page, { ...approval, target: { kind: "file" } })).status).toBe(400);
+      expect((await post(page, { ...approval, hash: "0".repeat(64) })).status).toBe(409);
+      const denials: Record<string, string>[] = [{ cookie: MEMBER_COOKIE + "=" + reader.cookie }, { ...page, ...internalServiceHeaders("mcp") },
+        { ...page, "x-llv-spawn-capability": "B".repeat(43) }, { ...page, origin: "https://elsewhere.example" }];
+      for (const denied of denials) {
+        expect((await post(denied, approval)).status).toBe(403);
+      }
+      const accepted = await post(page, approval);
+      expect(accepted.headers.get("content-type")).toBe("application/octet-stream");
+      expect(Buffer.from(await accepted.arrayBuffer()).subarray(0, 8).toString()).toBe("# v2 git");
+      expect((await post(page, approval)).status).toBe(409);
+    } finally { fixture.mockRestore(); }
+  } finally { resetTeamStoreForTests(); }
+}), 60_000);
