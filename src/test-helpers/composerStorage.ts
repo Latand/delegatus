@@ -14,6 +14,10 @@ interface StoreData {
   rows: Map<string, Row>;
 }
 
+interface DatabaseData {
+  stores: Map<string, StoreData>;
+}
+
 class MemoryRequest {
   result: unknown;
   error: unknown = null;
@@ -114,7 +118,9 @@ class MemoryObjectStore {
 
 class MemoryDatabase {
   onversionchange: (() => void) | null = null;
-  readonly stores = new Map<string, StoreData>();
+  private closed = false;
+  constructor(private readonly data: DatabaseData) {}
+  get stores(): Map<string, StoreData> { return this.data.stores; }
   readonly objectStoreNames = { contains: (name: string) => this.stores.has(name) };
 
   createObjectStore(name: string, options: { keyPath: string[] }): { createIndex(index: string, keyPath: string): void } {
@@ -124,12 +130,13 @@ class MemoryDatabase {
   }
 
   transaction(name: string): MemoryTransaction {
+    if (this.closed) throw new DOMException("Database connection is closed", "InvalidStateError");
     const data = this.stores.get(name);
     if (!data) throw new DOMException("No such object store", "NotFoundError");
     return new MemoryTransaction(data);
   }
 
-  close(): void {}
+  close(): void { this.closed = true; }
 }
 
 export interface ComposerStorageForTests {
@@ -139,18 +146,21 @@ export interface ComposerStorageForTests {
 }
 
 export function installComposerStorageForTests(): ComposerStorageForTests {
-  const databases = new Map<string, MemoryDatabase>();
+  const databases = new Map<string, DatabaseData>();
+  const connections = new Set<MemoryDatabase>();
   const chains = new Map<string, Promise<unknown>>();
   const factory = {
     open(name: string): MemoryRequest {
       const request = new MemoryRequest();
       queueMicrotask(() => {
-        let database = databases.get(name);
-        const created = !database;
-        if (!database) {
-          database = new MemoryDatabase();
-          databases.set(name, database);
+        let data = databases.get(name);
+        const created = !data;
+        if (!data) {
+          data = { stores: new Map() };
+          databases.set(name, data);
         }
+        const database = new MemoryDatabase(data);
+        connections.add(database);
         request.result = database;
         if (created) request.onupgradeneeded?.({});
         request.onsuccess?.({});
@@ -179,9 +189,12 @@ export function installComposerStorageForTests(): ComposerStorageForTests {
       chains.clear();
     },
     uninstall() {
-      // Shared payload stores cache their open handles until a version change.
-      // Retire this factory's handles before the next fixture installs its own.
-      for (const database of databases.values()) database.onversionchange?.();
+      // Each open gets its own connection, so every store's version-change
+      // callback can clear its cached handle before the next fixture installs.
+      for (const connection of connections) {
+        connection.onversionchange?.();
+        connection.close();
+      }
       target.indexedDB = previousFactory;
       if (!navigator) return;
       if (previousLocks) Object.defineProperty(navigator, "locks", previousLocks);

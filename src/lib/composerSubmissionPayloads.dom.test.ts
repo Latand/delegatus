@@ -3,6 +3,7 @@ import { Window } from "happy-dom";
 
 import { runtimeReceiptForSend } from "@/lib/runtime/sendSettlement";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
+import { ComposerPayloadStore } from "./composerPayloadStore";
 
 import { ComposerSubmissionPayloads, type ComposerPayloadReceipt } from "./composerSubmissionPayloads";
 
@@ -78,6 +79,34 @@ test("a lower revision that does not end the message, or names another operation
   expect(current).toMatchObject({ status: "delivering", revision: 3 });
   expect(await payloads.settle(ref, current)).toBe(false);
   expect(await payloads.restore(ref)).not.toBeNull();
+});
+
+test("each store connection reopens on the next fixture after uninstall", async () => {
+  const firstFixture = installComposerStorageForTests();
+  const first = new ComposerPayloadStore({ databaseName: "shared-composer-fixture" });
+  const second = new ComposerPayloadStore({ databaseName: "shared-composer-fixture" });
+  const identity = { conversationId: "connection-reopen", key: "same-database" };
+  try {
+    const ref = await first.retain(identity, { payload: "old fixture" });
+    expect(await second.read(identity)).toMatchObject({ payload: { payload: "old fixture" } });
+
+    firstFixture.uninstall();
+    const nextFixture = installComposerStorageForTests();
+    try {
+      expect(await first.read(identity)).toBeNull();
+      expect(await second.read(identity)).toBeNull();
+      expect(await first.retain(identity, { payload: "new fixture" })).toMatchObject({
+        conversationId: identity.conversationId,
+        key: identity.key,
+      });
+      expect(await second.read(identity)).toMatchObject({ payload: { payload: "new fixture" } });
+    } finally {
+      nextFixture.uninstall();
+    }
+    expect(ref.key).toBe(identity.key);
+  } finally {
+    firstFixture.uninstall();
+  }
 });
 
 

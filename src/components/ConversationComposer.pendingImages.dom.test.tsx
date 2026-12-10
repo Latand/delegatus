@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client";
 
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
+import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
@@ -170,6 +171,15 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     }
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
+  const untilPayloadSettled = async (key: string) => {
+    let remaining = 200;
+    let retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    while (retained && remaining-- > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      retained = await composerSubmissionPayloads.restore({ conversationId: "conv-pending-images", key });
+    }
+    expect(retained).toBeNull();
+  };
   const lateReceipt = (revision: number): RuntimeReceipt => ({
     operationId: "op-late-delivery",
     idempotencyKey: sentKeys[0]!,
@@ -231,6 +241,10 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     expect(sentKeys).toHaveLength(2);
     expect(sentKeys[1]).not.toBe(sentKeys[0]);
     expect(sentImageCounts[1]).toBe(1);
+    /* Legacy success starts payload settlement without awaiting it. Wait until
+       its durable tombstone and payload release finish before afterEach restores
+       IndexedDB globals for the next fixture. */
+    await untilPayloadSettled(sentKeys[1]!);
   } finally {
     flushSync(() => root.unmount());
     host.remove();
