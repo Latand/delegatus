@@ -103,6 +103,7 @@ export async function bindLegatusRelay(binding: LegatusRelayBinding, legacyAgend
         .run(binding.operation, payload.key, payload.text);
     }
     if (previous.recipient_epoch < binding.recipient_epoch
+      && !agentRegistry().hasLegatusReservation(binding.operation)
       && db.query("SELECT 1 FROM legatus_outbox WHERE operation = ? AND text IS NOT NULL").get(binding.operation)) {
       db.query("UPDATE legatus_relay SET recipient = ?, recipient_epoch = ? WHERE operation = ?")
         .run(binding.recipient, binding.recipient_epoch, binding.operation);
@@ -113,10 +114,11 @@ export async function bindLegatusRelay(binding: LegatusRelayBinding, legacyAgend
 }
 
 export function earlierRelayBindings(sender: string, project: string, epoch: number) {
-  return reader()?.query<LegatusRelayBinding, [string, string, number]>(`SELECT * FROM legatus_relay
-    WHERE outstanding = 1 AND sender = ? AND project IN (SELECT value FROM json_each(?)) AND recipient_epoch < ?
-      AND NOT EXISTS (SELECT 1 FROM legatus_outbox WHERE operation = legatus_relay.operation AND text IS NOT NULL)
-    ORDER BY recipient_epoch, seq LIMIT 32`).all(sender, JSON.stringify(projectAliasKeys(project)), epoch) ?? [];
+  return reader()?.query<LegatusRelayBinding & { payload_pending: number }, [string, string, number]>(`SELECT relay.*,
+      EXISTS (SELECT 1 FROM legatus_outbox WHERE operation = relay.operation AND text IS NOT NULL) AS payload_pending
+    FROM legatus_relay AS relay WHERE outstanding = 1 AND sender = ? AND project IN (SELECT value FROM json_each(?))
+      AND recipient_epoch < ? ORDER BY recipient_epoch, seq LIMIT 32`)
+    .all(sender, JSON.stringify(projectAliasKeys(project)), epoch) ?? [];
 }
 
 export async function finishRelayPredecessor(operation: string) {
@@ -130,6 +132,12 @@ export function pendingRelayHead(sender: string, project: string) {
     FROM legatus_relay AS relay JOIN legatus_outbox AS outbox USING(operation)
     WHERE relay.outstanding = 1 AND relay.sender = ? AND relay.project IN (SELECT value FROM json_each(?))
       AND outbox.text IS NOT NULL ORDER BY relay.seq LIMIT 1`).get(sender, JSON.stringify(projectAliasKeys(project))) ?? null;
+}
+
+export async function finishRelayReservation(operation: string) {
+  await stateTransactionAsync(filename(), "legatus-relay.reserved", db => {
+    db.query("UPDATE legatus_outbox SET text = NULL WHERE operation = ? AND text IS NOT NULL").run(operation);
+  });
 }
 
 export async function refusePendingRelay(operation: string, reason: string) {

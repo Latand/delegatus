@@ -9559,7 +9559,7 @@ async function recoverSend(
       : saved.recipient === binding.target.identity || canonicalProject(saved.project) === canonicalProject(binding.target.project ?? ""))) {
       const current = await resolveSendReceipt(operationId, dependencies.sendSettlementPorts?.() ?? {});
       if (current) return { outcome: current.state === "in-flight" ? "accepted" : "settled", evidence: "delivery-record",
-        reason: current.reason, ids: { operationId }, facts: current };
+        reason: current.reason, ids: { operationId }, facts: { ...current } };
     }
   }
   if (!binding.target.identity) {

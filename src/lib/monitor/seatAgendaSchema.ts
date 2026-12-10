@@ -46,14 +46,18 @@ export const requeueWaitingLegatusFormsSql = `INSERT INTO seat_agenda(id, kind, 
     AND json_extract((${existing}), '$.nativeAssociation') IS NULL
   ON CONFLICT(id) DO NOTHING`;
 
-// The registry and agenda share state.sqlite. A reservation consumes the
-// payload in the same commit that makes the transport owner visible.
-export const legatusOutboxTable = `CREATE TABLE IF NOT EXISTS legatus_outbox (
+const legatusOutboxTable = `CREATE TABLE IF NOT EXISTS legatus_outbox (
   operation TEXT PRIMARY KEY, client_key TEXT NOT NULL, text TEXT, failure TEXT
 )`;
-export const legatusOutboxReservation = `CREATE TRIGGER IF NOT EXISTS legatus_outbox_reservation
-  AFTER INSERT ON registry_rows WHEN NEW.collection = 'deliveryOperationOwners' AND NEW.row_key GLOB 'legatus_*'
-  BEGIN UPDATE legatus_outbox SET text = NULL WHERE operation = NEW.row_key; END`;
+
+// Keep the reservation fact in the registry's own database. The agenda
+// database can acknowledge it after commit, even if the owner was compacted.
+export const legatusReservationSchema = [
+  `CREATE TABLE IF NOT EXISTS registry_legatus_reservations (operation TEXT PRIMARY KEY)`,
+  `CREATE TRIGGER IF NOT EXISTS registry_legatus_reserve AFTER INSERT ON registry_rows
+    WHEN NEW.collection = 'deliveryOperationOwners' AND NEW.row_key GLOB 'legatus_*'
+    BEGIN INSERT OR IGNORE INTO registry_legatus_reservations VALUES (NEW.row_key); END`,
+];
 
 export const seatAgendaSchema = [
   legatusOutboxTable,

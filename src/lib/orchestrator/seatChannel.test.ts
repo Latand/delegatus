@@ -20,6 +20,8 @@ import { queueLegatusMessage, pendingSeatAgenda, seatAgendaAuthorized, agendaVer
 import { bindLegatusRelay, claimLegacyUrgent, legatusDispatchAllowed, relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
 import { ensureLegatusProject } from "./legatusSeat";
 import { DEFAULT_SEAT_TICK_POLICY } from "@/lib/monitor/seatTick";
+import { emptySeatTickState } from "@/lib/monitor/types";
+import { readSeatTickState, writeSeatTickState } from "@/lib/monitor/seatTickState";
 import { startSeatTick, stopSeatTick, seatTickIdle } from "@/lib/monitor/seatTickController";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { waitFor } from "@/lib/runtime/startupRecipient.fixture";
@@ -77,6 +79,11 @@ test("urgent and direct sends reach an idle engine during an unfinished seat swe
   designateLegatus();
   designate(runtime);
   await runtime.holdTurn!(false);
+  const seat = currentSeat("channel-project")!;
+  const wake = { conversationId: runtime.conversationId, seatEpoch: seat.seatEpoch, operationId: "outstanding-board-wake",
+    clientMessageId: "seat-tick:outstanding-board-wake", preparedAt: AT,
+    commit: { proposal: false, reasons: [], fingerprint: "board-wake", eventsThrough: 1, children: [] } };
+  writeSeatTickState("channel-project", { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, outstandingWake: wake });
   let finish!: () => void;
   expect(startSeatTick({ policy: DEFAULT_SEAT_TICK_POLICY, recordSuccessions: () => [], drainHeld: () => false,
     handoffHeld: () => false, scheduleInterval: () => ({ unref() {} }) as never,
@@ -90,6 +97,7 @@ test("urgent and direct sends reach an idle engine during an unfinished seat swe
     await legatusSend(runtime.conversationId, "second", "Second instruction", "direct");
     await runtime.waitForDelivery(runtime.conversationId, 2);
     expect(runtime.delivered.map(entry => entry.text)).toEqual(["First instruction", "Second instruction"]);
+    expect(readSeatTickState("channel-project").outstandingWake?.clientMessageId).toBe(wake.clientMessageId);
     await runtime.holdTurn!(true);
     const busy = await legatusSend(runtime.conversationId, "third", "At the turn boundary", "urgent");
     await waitFor(() => readDeliveryProgress([busy]).get(busy)?.waitReason === "awaiting-turn", 2000);
@@ -261,7 +269,7 @@ test("a fresh Viewer recovers the first urgent payload before admitting the seco
     import { legatusSend } from "./src/lib/orchestrator/legatusSeatMessage.fixture";
     const state = process.env.LLV_STATE_DIR;
     setAgentRegistryForTests(new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined,
-      { sqliteMode: "sqlite", sqliteFilename: path.join(state, "state.sqlite") }));
+      { sqliteMode: "sqlite" }));
     setConversationHostDependenciesForTests({ enqueueStructuredMessage: async () => process.exit(0) });
     await legatusSend(process.argv[1], "before-reservation", "First after restart", "urgent");
     process.exit(2);
@@ -319,7 +327,15 @@ test("the completed relay key survives compaction of both transport receipts and
   runtime.journal.compact(0, 0);
   expect(runtime.registry.hasDeliveryOperation(original)).toBe(false);
   expect(runtime.journal.operationResult(original)).toBeNull();
-  expect(relayPayload(original)?.text).toBeNull();
+  expect(runtime.registry.hasLegatusReservation(original)).toBe(true);
+  // Recreate the agenda half of the crash boundary immediately after the
+  // registry committed. Both normal transport receipts have since expired.
+  const { Database } = await import("bun:sqlite");
+  using agendaDb = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  agendaDb.query("UPDATE legatus_outbox SET text = 'Already delivered' WHERE operation = ?").run(original);
+  expect(await resolveSendReceipt(original, { registry: runtime.registry, client: null })).toMatchObject({
+    state: "failed", resend: "verify-first", duplicateRisk: true,
+  });
 
   setSystemTime(new Date(AT));
   designate(runtime, true);
@@ -386,7 +402,7 @@ test("a fresh Viewer admits earlier Legatus redirects before a later send to the
     import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
     import { legatusSend } from "./src/lib/orchestrator/legatusSeatMessage.fixture";
     setTimeout(() => { console.error("admission deadline expired"); process.exit(1); }, 12_000).unref();
-    const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: path.join(process.env.LLV_STATE_DIR, "state.sqlite") });
+    const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
     setAgentRegistryForTests(registry);
     const recipient = process.argv[1];
     const instant = Date.parse(process.argv[2]);

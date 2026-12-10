@@ -15,7 +15,7 @@ import { isInterruptedCodexContinuationId } from "@/lib/runtime/recoveryNotices"
 import type { StructuredMessageRequest, StructuredMessageResult } from "@/lib/runtime/structuredMessageDelivery";
 import { existingTeamStore } from "@/lib/team/store";
 import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
-import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
+import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
 import { onLegatusRelayChange, onSeatChannelChange } from "./seatChannelSignal";
 
@@ -449,12 +449,19 @@ export async function settleEarlierLegatusRedirects(project: string, sender: str
   const registry = agentRegistry();
   const client = runtimeHostClient();
   for (const binding of earlier) {
+    if (binding.payload_pending) {
+      // The registry can commit just before a Viewer exit or a rotation.
+      // Recapture that reservation before working on any later predecessor.
+      if (!registry.hasLegatusReservation(binding.operation)) continue;
+      await finishRelayReservation(binding.operation);
+    }
     const revocation = relaySeatRevocation(binding.recipient, binding.recipient_epoch);
     if (!revocation || canonicalOrchestratorProject(revocation.project) !== project || !await reconcileRevocation(revocation, { registry, client, ...ports,
       ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative }, binding.operation)) return false;
     await finishRelayPredecessor(binding.operation);
   }
-  if (earlier.length === 32) return !earlierRelayBindings(sender, project, seat.seatEpoch).length;
+  if (earlier.length === 32) return !earlierRelayBindings(sender, project, seat.seatEpoch)
+    .some(binding => !binding.payload_pending || registry.hasLegatusReservation(binding.operation));
   return true;
 }
 

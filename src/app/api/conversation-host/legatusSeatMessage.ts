@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import type { DeliveryOutcome } from "@/lib/delivery";
+import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
@@ -7,7 +8,7 @@ import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { withConversationActuation } from "@/lib/deliveryActuation";
 import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
 import { legatusMessageDigest, legatusSeatOperationId, queueLegatusMessage, recoverLegatusMessage, SeatAgendaRefusal, validateLegatusSeatMessage, type LegatusSeatMessage } from "@/lib/monitor/seatAgenda";
-import { bindLegatusRelay, claimLegacyUrgent, finishLegacyHandoff, finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusSenderAllowed, markLegacyDirectMessages, migrateLegacyDirectMessages, pendingLegatusRoutes, pendingRelayHead, refusePendingRelay, relayBinding, relayPayload, type LegatusRelayBinding } from "@/lib/monitor/legatusRelay";
+import { bindLegatusRelay, claimLegacyUrgent, finishLegacyHandoff, finishRelayReservation, LEGATUS_ACCESS_CHANGED, legatusSenderAllowed, markLegacyDirectMessages, migrateLegacyDirectMessages, pendingLegatusRoutes, pendingRelayHead, refusePendingRelay, relayBinding, relayPayload, type LegatusRelayBinding } from "@/lib/monitor/legatusRelay";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 import { settleEarlierLegatusRedirects } from "@/lib/orchestrator/seatChannel";
@@ -40,7 +41,7 @@ export async function deliverLegatusSeatMessage(req: NextRequest, input: Legatus
       }
     };
     assertSender();
-    const registry = agentRegistry(); // Prepare the reservation trigger before writing the outbox.
+    const registry = agentRegistry();
     const legacy = recoverLegatusMessage(input.conversationId, input.clientMessageId);
     const publicId = legacy?.operationId ?? operation;
     const previous = relayBinding(operation);
@@ -50,6 +51,7 @@ export async function deliverLegatusSeatMessage(req: NextRequest, input: Legatus
       // The exact direct replay proves which of the old non-urgent rows took
       // the direct route. Scheduled sends still use the agenda-only endpoint.
       const saved = await queueLegatusMessage(input);
+      if (legacy.state === "failed") return { ...refused(legacy.reason, publicId), resend: legacy.resend };
       if (saved.state === "delivered") return { ok: true, target: input.recipient ?? null, operationId: publicId, outcome: "delivered" };
     }
     const currentReceipt = async (): Promise<DeliveryOutcome | null> => {
@@ -60,10 +62,12 @@ export async function deliverLegatusSeatMessage(req: NextRequest, input: Legatus
       return { ok: true, target: current.redirectedTo?.conversationId ?? current.conversationId, operationId: publicId,
         outcome: current.state === "delivered" ? "delivered" : "queued", detail: current.reason ?? undefined };
     };
+    if (previous && registry.hasLegatusReservation(operation) && relayPayload(operation)?.text != null)
+      await finishRelayReservation(operation);
     if (previous && !relayPayload(operation)?.text) return (await currentReceipt()) ?? queued(publicId, previous.recipient);
     // Previous transports could reserve before recording a binding. With no
     // durable payload identity to compare, preserve their original key.
-    if (!previous && registry.hasDeliveryOperation(operation)) throw new SeatAgendaRefusal("the key already belongs to an earlier delivery");
+    if (!previous && registry.hasLegatusReservation(operation)) throw new SeatAgendaRefusal("the key already belongs to an earlier delivery");
     const seat = orchestratorSeatSlotFor(input.project).active;
     if (!seat?.conversationId || (!previous && input.recipient && input.recipient !== seat.conversationId))
       throw new SeatAgendaRefusal("the destination seat is unavailable or changed");
@@ -85,7 +89,7 @@ export async function deliverLegatusSeatMessage(req: NextRequest, input: Legatus
     let result: Awaited<ReturnType<typeof drainLegatusRoute>>;
     try {
       if (!legacy) await migrateLegacyDirectMessages();
-      result = await drainLegatusRoute(input.conversationId, input.project, () => true, operation);
+      result = await drainLegatusRoute(input.conversationId, input.project, viewerReleaseOwnsTraffic, operation);
     } catch (error) {
       notifyLegatusRelay(input.project);
       throw error;
@@ -120,7 +124,7 @@ Promise<{ more?: boolean; outcome?: DeliveryOutcome }> {
       const authorize = () => {
         if (!currentSeat()) throw new DeliveryAdmissionRefusedError("recipient_seat_changed");
         if (!legatusSenderAllowed(binding)) throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
-        if (!relayPayload(binding.operation)?.text && !registry.hasDeliveryOperation(binding.operation))
+        if (registry.hasLegatusReservation(binding.operation) && !registry.hasDeliveryOperation(binding.operation))
           throw new DeliveryAdmissionRefusedError("relay_reservation_history_expired");
       };
       try {
@@ -152,7 +156,8 @@ Promise<{ more?: boolean; outcome?: DeliveryOutcome }> {
       if (old) {
         const operation = old.id.replace(/^agenda_/, "legatus_");
         const stored = relayBinding(operation);
-        if (registry.hasDeliveryOperation(operation) || (stored && !relayPayload(operation)?.text)) {
+        if (registry.hasLegatusReservation(operation) || (stored && !relayPayload(operation)?.text)) {
+          if (stored) await finishRelayReservation(operation);
           await finishLegacyHandoff(old.id);
           continue;
         }
@@ -163,23 +168,31 @@ Promise<{ more?: boolean; outcome?: DeliveryOutcome }> {
         if (!await bindLegatusRelay(binding, old.id, { key: old.id, text: old.text })) return {};
         const result = await send(binding, old.id, old.text);
         if (!result.ok && result.error === LEGATUS_ACCESS_CHANGED) await refusePendingRelay(operation, result.error);
-        else if (!result.ok && !registry.hasDeliveryOperation(operation)) return { more: currentSeat(), outcome: operation === requested ? result : requestedOutcome };
+        else if (registry.hasLegatusReservation(operation)) await finishRelayReservation(operation);
+        else if (!result.ok) return { more: currentSeat(), outcome: operation === requested ? result : requestedOutcome };
         await finishLegacyHandoff(old.id);
         if (operation === requested) requestedOutcome = result;
         continue;
       }
       const head = pendingRelayHead(sender, project);
       if (!head) return { outcome: requestedOutcome };
+      if (registry.hasLegatusReservation(head.operation)) {
+        await finishRelayReservation(head.operation);
+        continue;
+      }
       const binding = { ...head, recipient: target, recipient_epoch: seat.seatEpoch };
       if (!await bindLegatusRelay(binding)) return { outcome: requestedOutcome };
       // A predecessor may have been reserved while a restarted worker woke up.
       if (!relayPayload(head.operation)?.text) continue;
       const result = await send(binding, head.operation, head.text);
       if (head.operation === requested) requestedOutcome = result;
-      if (registry.hasDeliveryOperation(head.operation) || !relayPayload(head.operation)?.text) continue;
+      if (registry.hasLegatusReservation(head.operation)) {
+        await finishRelayReservation(head.operation);
+        continue;
+      }
+      if (!relayPayload(head.operation)?.text) continue;
       if (!result.ok && result.error === LEGATUS_ACCESS_CHANGED) {
         await refusePendingRelay(head.operation, result.error);
-        await finishRelayPredecessor(head.operation);
         continue;
       }
       // A transport without a durable acknowledgement leaves the outbox head

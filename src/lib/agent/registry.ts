@@ -7641,6 +7641,11 @@ export class AgentRegistry {
     return this.readKeyed(file => !!file.deliveryOperationOwners[operationId], { skipColdKeyInitialization: true });
   }
 
+  /** A reservation's replay fence outlives terminal owner retention. */
+  hasLegatusReservation(operationId: string): boolean {
+    return this.sqliteStore?.hasLegatusReservation(operationId) === true || this.hasDeliveryOperation(operationId);
+  }
+
   deliveryRetrySource(operationId: string): string | null {
     return this.readKeyed(file => file.deliveryOperationOwners[operationId]?.retryOfOperationId ?? null, { skipColdKeyInitialization: true });
   }

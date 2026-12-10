@@ -112,7 +112,7 @@ export async function startComposerPayloadRuntime(directory: string, options: { 
     path.join(stateDirectory, "agent-registry.json"),
     undefined,
     undefined,
-    options.sqliteRegistry ? { sqliteMode: "sqlite", sqliteFilename: path.join(stateDirectory, "state.sqlite") } : { sqliteMode: "off" },
+    options.sqliteRegistry ? { sqliteMode: "sqlite" } : { sqliteMode: "off" },
   );
   setAgentRegistryForTests(registry);
   const sessionId = options.secondConversation ? fixtureSessionId(1) : crypto.randomUUID();
