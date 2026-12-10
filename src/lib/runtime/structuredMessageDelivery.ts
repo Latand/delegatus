@@ -1,4 +1,4 @@
-import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed } from "@/lib/monitor/legatusRelay";
+import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
@@ -1211,6 +1211,8 @@ async function deliverHeldAttempt(
     }
     const ended = await registry.deliveryWrite({ label: "delivery.seat-cutoff", operationId },
       () => registry.recordDeliveryOutcome(delivery.id, "failed", reason, "lost"));
+    if (ended.acquired && reason === LEGATUS_ACCESS_CHANGED)
+      await refuseTickLegatusAgenda(id, delivery.clientMessageId ?? "", operationId);
     return ended.acquired ? "failed" as const : heldForRetry("seat withdrawal awaits the registry writer");
   };
   const initialAuthority = await authorityFence();

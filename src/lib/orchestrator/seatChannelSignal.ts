@@ -1,6 +1,15 @@
 import type { OrchestratorRevocation } from "./seats";
 import { wakeRecordedChecks } from "@/lib/recordedChecks/signal";
-const shared = globalThis as typeof globalThis & { __delegatusSeatChannelListener?: (rows: readonly OrchestratorRevocation[]) => void };
+const shared = process as typeof process & {
+  __delegatusSeatChannelListener?: (rows: readonly OrchestratorRevocation[]) => void;
+  __delegatusLegatusRelayListener?: (project: string) => void;
+};
+export function onLegatusRelayChange(listener?: (project: string) => void): void {
+  shared.__delegatusLegatusRelayListener = listener;
+}
+export function notifyLegatusRelay(project: string): void {
+  shared.__delegatusLegatusRelayListener?.(project);
+}
 export function onSeatChannelChange(listener: (rows: readonly OrchestratorRevocation[]) => void): void {
   shared.__delegatusSeatChannelListener = listener;
 }

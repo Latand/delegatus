@@ -2527,17 +2527,20 @@ export class StructuredDeliveryQueue {
          without losing its tool call, where waiting for the turn's end kept a
          stage's operator waiting for the whole stage. A turn awaiting an
          answer keeps the wait, and a seat keeps its combined inbox. */
+      // Older urgent tick sends lack the explicit next-turn fence. Their
+      // Legatus attribution still requires a revocable journal hold.
+      const legatusRelay = effect.origin?.role === "legatus" && !!effect.origin.project;
       const nativeJoinsRunningTurn = host.supportsQueuedSend === true && host.coalescesQueuedInput === true
         && host.sendWaitsForRunningTurn === true && host.acceptsInputDuringTurn === true && effect.kind === "send"
         && (effect.turnId === undefined || effect.turnId === health.turnId) && !effect.onlyIfIdle
-        && effect.origin?.role !== "owner-relay"
+        && effect.origin?.role !== "owner-relay" && !legatusRelay
         && (effect.policy === "queue" || steerOrQueue || waitsForTurn)
         && health.status === "active" && Boolean(health.turnId);
       const joinsRunningTurn = nativeJoinsRunningTurn || (waitsForTurn && host.acceptsInputDuringTurn === true && effect.kind === "send"
         && effect.origin?.kind === "operator" && effect.turnId === undefined && !effect.onlyIfIdle && !canCoalesce(effect)
         && health.status === "active" && Boolean(health.turnId));
       const queuesDuringTurn = joinsRunningTurn || (host.supportsQueuedSend === true && effect.kind === "send"
-        && host.sendWaitsForRunningTurn !== true && effect.turnId !== null
+        && host.sendWaitsForRunningTurn !== true && effect.turnId !== null && !legatusRelay
         && (effect.policy === "queue" || steerOrQueue)
         && (health.status === "active" || health.status === "attention") && Boolean(health.turnId));
       if (host.supportsQueuedSend === true && host.coalescesQueuedInput === true && effect.kind === "send"

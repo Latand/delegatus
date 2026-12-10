@@ -1,4 +1,4 @@
-import { finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed } from "@/lib/monitor/legatusRelay";
+import { finishRelayPredecessor, LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
@@ -1017,7 +1017,8 @@ export async function bindStructuredDeliveryQueue(
   const nativeQueueExecutor = new NativeQueueExecutor({
     client,
     writerClaim: currentHostClaim,
-    requiresDispatchGuard: conversationId => pipelineRequiresReaderUpgrade(conversationId, registry)
+    requiresDispatchGuard: (conversationId, origin) => (origin?.role === "legatus" && !!origin.project)
+      || pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
     authorizeDispatch: (conversationId, operationId, origin) => {
       const verdict = seatRecipient(conversationId);
@@ -1025,6 +1026,11 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       authorizeAccountDispatch(conversationId);
+    },
+    dispatchRefused: async (conversationId, operationId, reason) => {
+      if (reason !== LEGATUS_ACCESS_CHANGED) return;
+      const owner = registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId];
+      if (owner?.clientMessageId) await refuseTickLegatusAgenda(conversationId, owner.clientMessageId, operationId);
     },
     resolveHost: hostResolver(registry, hosts),
     /* Off the loop, a hand-off's own row included (C3, A8). */
@@ -1435,8 +1441,10 @@ export async function bindStructuredDeliveryQueue(
         if ((operationId.startsWith("legatus_") || operationId.startsWith("seat_redirect_"))
           && settled.value?.command.origin?.role === "legatus" && (status === "delivered" || details?.reason === LEGATUS_ACCESS_CHANGED))
           await finishRelayPredecessor(operationId);
-        await acknowledgeTerminalProjection(client, [result.operationId]);
         const recordedKey = settled.value?.clientMessageId ?? result.receipt.idempotencyKey;
+        if (recordedKey && details?.reason === LEGATUS_ACCESS_CHANGED)
+          await refuseTickLegatusAgenda(conversationId, recordedKey, result.receipt.presentationOperationId ?? operationId);
+        await acknowledgeTerminalProjection(client, [result.operationId]);
         const recorded = /^recorded-check:([a-f0-9]{64})(?:$|:)/.exec(recordedKey);
         if (recorded) wakeRecordedChecks(recorded[1]);
         /* The board reads an operator message's delivery from the files

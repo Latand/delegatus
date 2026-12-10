@@ -16,8 +16,8 @@ import { deputyNoteKey } from "./deputySweep";
 import { bridgeDirectiveId } from "@/lib/bridge/directive";
 import { spawnNoticeMessageId } from "@/lib/spawnNotice/sweep";
 import { legatusSend, sender as legatusSender } from "./legatusSeatMessage.fixture";
-import { queueLegatusMessage, pendingSeatAgenda, seatAgendaAuthorized, agendaVersionFor } from "@/lib/monitor/seatAgenda";
-import { bindLegatusRelay, legatusDispatchAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
+import { queueLegatusMessage, pendingSeatAgenda, seatAgendaAuthorized, agendaVersionFor, legatusSeatOperationId } from "@/lib/monitor/seatAgenda";
+import { bindLegatusRelay, claimLegacyUrgent, legatusDispatchAllowed, relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
 import { ensureLegatusProject } from "./legatusSeat";
 import { DEFAULT_SEAT_TICK_POLICY } from "@/lib/monitor/seatTick";
 import { startSeatTick, stopSeatTick, seatTickIdle } from "@/lib/monitor/seatTickController";
@@ -46,7 +46,7 @@ async function fixture(run: (runtime: ComposerPayloadRuntime, ports: SeatChannel
   onSeatChannelChange(() => {});
   setSystemTime(new Date(AT));
   const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "seat-channel-fixture-"));
-  const runtime = await startComposerPayloadRuntime(root, { secondConversation: true, holdFirstTurn: true });
+  const runtime = await startComposerPayloadRuntime(root, { secondConversation: true, holdFirstTurn: true, sqliteRegistry: true });
   const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
   process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "rt.sock");
   const fixtureId = ++fixtureSequence;
@@ -250,6 +250,130 @@ test.each(["journal", "registry"] as const)("native delivery proof from the %s c
   expect(runtime.successor!.delivered.map(entry => entry.text)).toEqual(["Next instruction"]);
 }, { pauseDeliveryQueue: true }));
 
+test("a fresh Viewer recovers the first urgent payload before admitting the second send", async () => fixture(async runtime => {
+  designateLegatus();
+  designate(runtime);
+  const first = legatusSeatOperationId(legatusSender, "before-reservation");
+  const child = Bun.spawn([process.execPath, "-e", `
+    import path from "node:path";
+    import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
+    import { setConversationHostDependenciesForTests } from "./src/app/api/conversation-host/dependencies";
+    import { legatusSend } from "./src/lib/orchestrator/legatusSeatMessage.fixture";
+    const state = process.env.LLV_STATE_DIR;
+    setAgentRegistryForTests(new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined,
+      { sqliteMode: "sqlite", sqliteFilename: path.join(state, "state.sqlite") }));
+    setConversationHostDependenciesForTests({ enqueueStructuredMessage: async () => process.exit(0) });
+    await legatusSend(process.argv[1], "before-reservation", "First after restart", "urgent");
+    process.exit(2);
+  `, runtime.conversationId], { env: { ...process.env }, stderr: "pipe", stdin: "ignore" });
+  try {
+    const [code, errors] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (code !== 0) throw new Error(errors || `child exit ${code}`);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
+  expect(relayPayload(first)?.text).toBe("First after restart");
+  expect(runtime.registry.hasDeliveryOperation(first)).toBe(false);
+  expect(runtime.journal.operationResult(first)).toBeNull();
+
+  await runtime.holdTurn!(false);
+  await legatusSend(runtime.conversationId, "after-restart", "Second after restart", "urgent");
+  await runtime.waitForDelivery(runtime.conversationId, 2);
+  expect(runtime.delivered.map(entry => entry.text)).toEqual(["First after restart", "Second after restart"]);
+  expect(relayPayload(first)?.text).toBeNull();
+}), 15_000);
+
+test("a tick cannot overtake the claimed head of the old urgent agenda", async () => fixture(async runtime => {
+  designateLegatus();
+  designate(runtime);
+  const a = await queueLegatusMessage({ conversationId: legatusSender, project: "channel-project", clientMessageId: "legacy-first",
+    text: "First legacy message", urgent: true });
+  const b = await queueLegatusMessage({ conversationId: legatusSender, project: "channel-project", clientMessageId: "legacy-second",
+    text: "Second legacy message", urgent: true });
+  expect(await claimLegacyUrgent(legatusSender, "channel-project")).toMatchObject({ id: a.operationId });
+  expect(pendingSeatAgenda("channel-project", 2)).toEqual([]);
+  expect(seatAgendaAuthorized("channel-project", runtime.conversationId, ["seat-agenda:" + b.operationId])).toBe(false);
+  await runtime.holdTurn!(false);
+  await legatusSend(runtime.conversationId, "legacy-second", "Second legacy message", "urgent");
+  await runtime.waitForDelivery(runtime.conversationId, 2);
+  expect(runtime.delivered.map(entry => entry.text)).toEqual(["First legacy message", "Second legacy message"]);
+}));
+
+test("the completed relay key survives compaction of both transport receipts and rotation", async () => fixture(async runtime => {
+  designateLegatus();
+  designate(runtime);
+  await runtime.holdTurn!(false);
+  const original = await legatusSend(runtime.conversationId, "compact-original", "Already delivered", "urgent");
+  await runtime.waitForDelivery(runtime.conversationId, 1);
+  await waitFor(() => runtime.registry.deliverySnapshotForOperation(original).deliveryOperationOwners[original]?.terminalState === "delivered", 2000);
+  const conversation = runtime.conversationId as `conversation_${string}`;
+  setSystemTime(new Date(Date.parse(AT) + 8 * 24 * 60 * 60_000));
+  for (let index = 0; index < 201; index++) {
+    const id = "compact-fixture-" + index;
+    const held = runtime.registry.holdDelivery(conversation, id, id, "text", [], null,
+      { operationId: id, kind: "send", policy: "queue", turnId: null });
+    runtime.registry.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
+  }
+  runtime.registry.compactDeliveryReservations();
+  runtime.journal.compact(0, 0);
+  expect(runtime.registry.hasDeliveryOperation(original)).toBe(false);
+  expect(runtime.journal.operationResult(original)).toBeNull();
+  expect(relayPayload(original)?.text).toBeNull();
+
+  setSystemTime(new Date(AT));
+  designate(runtime, true);
+  await expect(legatusSend(runtime.successor!.conversationId, "compact-original", "Already delivered", "urgent"))
+    .rejects.toThrow("delivery history expired");
+  expect(runtime.delivered).toHaveLength(1);
+  expect(runtime.successor!.delivered).toEqual([]);
+}), 15_000);
+
+test("source revocation keeps a receipt pending before the redirect row exists", async () => fixture(async (runtime, ports) => {
+  designateLegatus();
+  designate(runtime);
+  const operation = await legatusSend(runtime.conversationId, "redirect-gap", "One redirected message", "urgent");
+  const source = runtime.conversationId as `conversation_${string}`;
+  designate(runtime, true);
+  runtime.registry.recordDeliveryOutcomeForOperation(source, operation, "failed", SEND_SEAT_REVOKED_REASON, "lost");
+  expect(seatChannelRecord(operation)).toBeNull();
+  expect(await resolveSendReceipt(operation, { registry: runtime.registry, client: ports.client })).toMatchObject({
+    state: "in-flight", resend: "verify-first", reason: "awaiting delivery to the current orchestrator",
+  });
+  expect(await legatusSend(runtime.successor!.conversationId, "redirect-gap", "One redirected message", "urgent")).toBe(operation);
+  expect(await reconcileSeatChannel(orchestratorRevocations().at(-1)!, ports)).toBe(true);
+  await runtime.holdTurn!(false);
+  await runtime.waitForDelivery(runtime.successor!.conversationId, 1);
+  expect(runtime.delivered).toEqual([]);
+  expect(runtime.successor!.delivered.map(row => row.text.split("\n").at(-1))).toEqual(["One redirected message"]);
+}, { pauseDeliveryQueue: true }));
+
+test("an incident-era direct MCP binding recovers ahead of a new send and leaves scheduled agenda intact", async () => fixture(async runtime => {
+  designateLegatus();
+  designate(runtime);
+  const { SqliteMcpReceiptStore } = await import("@/lib/mcp/server");
+  const { sendDownstreamKey } = await import("@/lib/mcp/bindings");
+  const key = "incident-direct";
+  const downstreamKey = sendDownstreamKey(key);
+  const legacy = await queueLegatusMessage({ conversationId: legatusSender, project: "channel-project", clientMessageId: downstreamKey,
+    text: "Old direct send", urgent: false });
+  await queueLegatusMessage({ conversationId: legatusSender, project: "channel-project", clientMessageId: "scheduled",
+    text: "Scheduled item", urgent: false });
+  const receipts = new SqliteMcpReceiptStore(path.join(process.env.LLV_STATE_DIR!, "mcp-receipts.sqlite"));
+  try {
+    receipts.claim("send_message:" + key, "fixture", "durable", { toolName: "send_message", downstreamKey,
+      version: 1, clientRequestId: key, owner: { pid: process.pid, startIdentity: null }, claimedAt: AT,
+      caller: { kind: "worker", conversationId: legatusSender, project: ensureLegatusProject() },
+      target: { identity: runtime.conversationId, project: "channel-project" } });
+    await runtime.holdTurn!(false);
+    await legatusSend(runtime.conversationId, "incident-new", "New direct send", "direct");
+    await runtime.waitForDelivery(runtime.conversationId, 2);
+    expect(runtime.delivered.map(entry => entry.text)).toEqual(["Old direct send", "New direct send"]);
+    expect(await viewerMcpBindings().message_receipt!({ operationId: legacy.operationId })).toMatchObject({ state: "delivered" });
+    expect(pendingSeatAgenda("channel-project", 2).map(row => row.text)).toEqual(["Scheduled item"]);
+  } finally { receipts.close(); }
+}));
+
 test("a fresh Viewer admits earlier Legatus redirects before a later send to the successor", async () => fixture(async (runtime, ports) => {
   designateLegatus();
   designate(runtime);
@@ -262,7 +386,7 @@ test("a fresh Viewer admits earlier Legatus redirects before a later send to the
     import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
     import { legatusSend } from "./src/lib/orchestrator/legatusSeatMessage.fixture";
     setTimeout(() => { console.error("admission deadline expired"); process.exit(1); }, 12_000).unref();
-    const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: path.join(process.env.LLV_STATE_DIR, "state.sqlite") });
     setAgentRegistryForTests(registry);
     const recipient = process.argv[1];
     const instant = Date.parse(process.argv[2]);

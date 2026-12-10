@@ -1,9 +1,13 @@
+import { notifyLegatusRelay } from "@/lib/orchestrator/seatChannelSignal";
+import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { yieldToRuntime } from "@/lib/cooperative";
 import { statePath } from "@/lib/configDir";
 import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
-import { orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
+import { orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
@@ -19,6 +23,7 @@ export interface LegatusRelayBinding {
   recipient_epoch: number;
   digest: string;
   urgent: number;
+  outstanding?: number;
 }
 
 const filename = () => statePath("state.sqlite");
@@ -42,7 +47,22 @@ export function legatusDispatchAllowed(operation: string, origin: MessageOrigin 
     if (!source) return origin?.role !== "legatus";
     operation = source;
   }
-  if (!operation.startsWith("legatus_") && !operation.startsWith("seat_redirect_")) return true;
+  if (!operation.startsWith("legatus_") && !operation.startsWith("seat_redirect_")) {
+    if (origin?.role !== "legatus" || !origin.project) return true;
+    const delivery = (registry ?? agentRegistry()).deliverySnapshotForOperation(operation).deliveryOperationOwners[operation];
+    if (!delivery?.clientMessageId?.startsWith(seatMessageKeys.tick)) return false;
+    const destination = orchestratorSeatIdentityForConversation(recipient);
+    if (!destination) return false;
+    const wake = legatusTickWakes(destination.project).find(row => row.clientMessageId === delivery.clientMessageId);
+    const sender = currentLegatusSeat(origin.conversationId ?? null);
+    const urgent = wake?.commit.urgentLegatus;
+    return !!wake && !!sender?.conversationId && urgent?.conversationId === sender.conversationId
+      && wake.conversationId === recipient && wake.seatEpoch === destination.seatEpoch
+      && orchestratorSeatSlotFor(destination.project).active?.seatEpoch === wake.seatEpoch
+      && (urgent.senderEpoch !== undefined ? sender.seatEpoch === urgent.senderEpoch
+        : !sender.activatedAt || Date.parse(sender.activatedAt) <= Date.parse(wake.preparedAt ?? ""))
+      && legatusSeatProjectAccess(sender)(destination.project) && !hasRequesterRelayCustody(sender.conversationId);
+  }
   const binding = relayBinding(operation);
   if (!binding) return operation.startsWith("seat_redirect_") && origin?.role !== "legatus";
   if (origin?.role !== "legatus" || origin.conversationId !== binding.sender || recipient !== binding.recipient) return false;
@@ -56,22 +76,35 @@ export function legatusSenderAllowed(binding: LegatusRelayBinding): boolean {
     && (!binding.urgent || !hasRequesterRelayCustody(binding.sender));
 }
 
-export async function bindLegatusRelay(binding: LegatusRelayBinding, legacyAgendaId?: string): Promise<boolean> {
-  if (!reader()) await initializeStateCollectionsAsync(filename(), []);
+export function relayPayload(operation: string) {
+  const db = reader();
+  if (!db?.query("SELECT 1 FROM sqlite_master WHERE name='legatus_outbox'").get()) return null;
+  return db.query<{ client_key: string; text: string | null; failure: string | null }, [string]>(
+    "SELECT client_key, text, failure FROM legatus_outbox WHERE operation = ?",
+  ).get(operation);
+}
+
+export async function bindLegatusRelay(binding: LegatusRelayBinding, legacyAgendaId?: string,
+  payload?: { key: string; text: string }, authorize?: () => void): Promise<boolean> {
+  if (!reader()?.query("SELECT 1 FROM sqlite_master WHERE name='legatus_direct_agenda'").get())
+    await initializeStateCollectionsAsync(filename(), []);
   return stateTransactionAsync(filename(), "legatus-relay.bind", db => {
+    authorize?.();
     const agendaId = binding.operation.replace(/^legatus_/, "agenda_");
     if (agendaId !== legacyAgendaId && db.query("SELECT 1 FROM seat_agenda WHERE id = ?").get(agendaId)) return false;
-    db.query(`INSERT INTO legatus_relay(operation,sender,sender_epoch,project,recipient,recipient_epoch,digest,urgent)
+    const inserted = db.query(`INSERT INTO legatus_relay(operation,sender,sender_epoch,project,recipient,recipient_epoch,digest,urgent)
       VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(operation) DO NOTHING`).run(binding.operation, binding.sender, binding.sender_epoch,
       binding.project, binding.recipient, binding.recipient_epoch, binding.digest, binding.urgent);
-    // A previous Viewer may have stopped between the binding and the transport
-    // reservation. Only a new recipient epoch can take that unreserved binding.
     const previous = db.query<LegatusRelayBinding, [string]>("SELECT * FROM legatus_relay WHERE operation = ?").get(binding.operation)!;
     if (previous.sender !== binding.sender || previous.sender_epoch !== binding.sender_epoch || previous.digest !== binding.digest
       || canonicalProject(previous.project) !== canonicalProject(binding.project) || previous.urgent !== binding.urgent) return false;
+    if (inserted.changes && payload) {
+      db.query("INSERT INTO legatus_outbox (operation, client_key, text) VALUES (?, ?, ?)")
+        .run(binding.operation, payload.key, payload.text);
+    }
     if (previous.recipient_epoch < binding.recipient_epoch
-      && !agentRegistry().hasDeliveryOperation(binding.operation)) {
-      db.query("UPDATE legatus_relay SET recipient = ?, recipient_epoch = ?, outstanding = 1 WHERE operation = ?")
+      && db.query("SELECT 1 FROM legatus_outbox WHERE operation = ? AND text IS NOT NULL").get(binding.operation)) {
+      db.query("UPDATE legatus_relay SET recipient = ?, recipient_epoch = ? WHERE operation = ?")
         .run(binding.recipient, binding.recipient_epoch, binding.operation);
       return true;
     }
@@ -82,6 +115,7 @@ export async function bindLegatusRelay(binding: LegatusRelayBinding, legacyAgend
 export function earlierRelayBindings(sender: string, project: string, epoch: number) {
   return reader()?.query<LegatusRelayBinding, [string, string, number]>(`SELECT * FROM legatus_relay
     WHERE outstanding = 1 AND sender = ? AND project IN (SELECT value FROM json_each(?)) AND recipient_epoch < ?
+      AND NOT EXISTS (SELECT 1 FROM legatus_outbox WHERE operation = legatus_relay.operation AND text IS NOT NULL)
     ORDER BY recipient_epoch, seq LIMIT 32`).all(sender, JSON.stringify(projectAliasKeys(project)), epoch) ?? [];
 }
 
@@ -91,15 +125,72 @@ export async function finishRelayPredecessor(operation: string) {
   });
 }
 
+export function pendingRelayHead(sender: string, project: string) {
+  return reader()?.query<LegatusRelayBinding & { text: string }, [string, string]>(`SELECT relay.*, outbox.text
+    FROM legatus_relay AS relay JOIN legatus_outbox AS outbox USING(operation)
+    WHERE relay.outstanding = 1 AND relay.sender = ? AND relay.project IN (SELECT value FROM json_each(?))
+      AND outbox.text IS NOT NULL ORDER BY relay.seq LIMIT 1`).get(sender, JSON.stringify(projectAliasKeys(project))) ?? null;
+}
+
+export async function refusePendingRelay(operation: string, reason: string) {
+  await stateTransactionAsync(filename(), "legatus-relay.refuse", db => {
+    const changed = db.query("UPDATE legatus_outbox SET text = NULL, failure = ? WHERE operation = ? AND text IS NOT NULL")
+      .run(reason, operation);
+    if (changed.changes) db.query("UPDATE legatus_relay SET outstanding = 0 WHERE operation = ?").run(operation);
+  });
+}
+
+function legatusTickWakes(project: string) {
+  const state = peekSeatTickState(project);
+  return [state.outstandingWake, ...(state.retiredWakes ?? []).map(entry => entry.wake)].filter(wake => wake !== null);
+}
+
+const heldWake = (project: string, id: string) => {
+  const marker = "seat-agenda:" + id;
+  const state = peekSeatTickState(project);
+  return state.itemsShown?.includes(marker) || state.outstandingWake?.commit.itemsShown?.includes(marker)
+    || state.retiredWakes.some(entry => entry.wake.commit.itemsShown?.includes(marker));
+};
+const watcherState = process as typeof process & { __llvLegatusTickWaiters?: Map<string, string> };
+const waitingOnTick = watcherState.__llvLegatusTickWaiters ??= new Map<string, string>();
+
+export function resumeAfterLegatusTick(project: string): void {
+  const id = waitingOnTick.get(project);
+  if (!id) return;
+  const row = reader()?.query<{ pending: number }, [string]>("SELECT pending FROM seat_agenda WHERE id = ?").get(id);
+  if (row?.pending === 1 && heldWake(project, id)) return;
+  waitingOnTick.delete(project);
+  notifyLegatusRelay(project);
+}
+
+export async function refuseTickLegatusAgenda(conversation: string, key: string, operation?: string): Promise<void> {
+  if (!key.startsWith(seatMessageKeys.tick)) return;
+  const seat = orchestratorSeatIdentityForConversation(conversation);
+  if (!seat) return;
+  const wake = legatusTickWakes(seat.project).find(row => row.clientMessageId === key && row.conversationId === conversation
+    && (!operation || !row.operationId || row.operationId === operation));
+  if (!wake?.commit.urgentLegatus) return;
+  const ids = (wake.commit.itemsShown ?? []).filter(version => version.startsWith("seat-agenda:"))
+    .map(version => version.slice("seat-agenda:".length));
+  if (!ids.length) return;
+  await stateTransactionAsync(filename(), "legatus-relay.tick-refused", db => {
+    db.query(`UPDATE seat_agenda SET pending = 4, text = '' WHERE pending = 1 AND urgent = 1 AND kind = 'legatus-message'
+      AND id IN (SELECT value FROM json_each(?)) AND sender = ? AND target IN (SELECT value FROM json_each(?))`)
+      .run(JSON.stringify(ids), wake.commit.urgentLegatus!.conversationId, JSON.stringify(projectAliasKeys(seat.project)));
+  });
+  notifyLegatusRelay(seat.project);
+}
+
+export const legacyRelayEligible = `(urgent = 1 OR pending = 2 OR id IN (SELECT id FROM legatus_direct_agenda))`;
 const legacyHead = `SELECT * FROM seat_agenda WHERE sender = ? AND target IN (SELECT value FROM json_each(?))
-  AND kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2) ORDER BY seq LIMIT 1`;
+  AND kind = 'legatus-message' AND ${legacyRelayEligible} AND pending IN (1, 2) ORDER BY seq LIMIT 1`;
 
 /** The tick publishes its outstanding wake before its final pending-row guard.
  * Moving a free row to 2 fences a tick still composing that wake. */
 export async function claimLegacyUrgent(sender: string, project: string) {
   if (!existsSync(filename())) return null;
   const db = sharedStateReadonlyDatabase(filename());
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='seat_agenda'").get()) return null;
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='legatus_direct_agenda'").get()) return null;
   const keys = JSON.stringify(projectAliasKeys(project));
   if (!db.query(legacyHead).get(sender, keys)) return null;
   // Open the accounting reader before acquiring the writer on the same database.
@@ -107,9 +198,10 @@ export async function claimLegacyUrgent(sender: string, project: string) {
   return stateTransactionAsync(filename(), "legatus-relay.handoff", writer => {
     const row = writer.query<SeatAgendaEntry, [string, string]>(legacyHead).get(sender, keys);
     if (!row || row.pending === 2) return row;
-    const state = peekSeatTickState(project);
-    const wakes = [state.outstandingWake, ...(state.retiredWakes ?? []).map(entry => entry.wake)];
-    if (state.itemsShown?.includes("seat-agenda:" + row.id) || wakes.some(wake => wake?.commit.itemsShown?.includes("seat-agenda:" + row.id))) return "tick" as const;
+    if (heldWake(project, row.id)) {
+      waitingOnTick.set(project, row.id);
+      return "tick" as const;
+    }
     writer.query("UPDATE seat_agenda SET pending = 2 WHERE id = ? AND pending = 1").run(row.id);
     return row;
   });
@@ -121,10 +213,68 @@ export async function finishLegacyHandoff(id: string) {
   });
 }
 
-export function pendingLegacyRoutes() {
-  if (!existsSync(filename())) return [];
-  const db = sharedStateReadonlyDatabase(filename());
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='seat_agenda'").get()) return [];
-  return db.query<{ sender: string; target: string; text: string }, []>(`SELECT sender, target, text FROM seat_agenda
-    WHERE kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2) GROUP BY sender, target`).all();
+export async function markLegacyDirectMessages(ids: readonly string[]) {
+  if (!ids.length) return;
+  const pending = reader()?.query("SELECT 1 FROM seat_agenda WHERE id = ? AND pending = 1 AND urgent = 0 AND kind = 'legatus-message'");
+  const candidates = ids.filter(id => pending?.get(id));
+  if (!candidates.length) return;
+  await stateTransactionAsync(filename(), "legatus-relay.direct-upgrade", db => {
+    db.query(`INSERT INTO legatus_direct_agenda (id)
+      SELECT id FROM seat_agenda WHERE id IN (SELECT value FROM json_each(?))
+        AND kind = 'legatus-message' AND urgent = 0 AND pending IN (1, 2)
+      ON CONFLICT DO NOTHING`).run(JSON.stringify(candidates));
+  });
+}
+
+export function pendingLegatusRoutes(projects?: ReadonlySet<string>) {
+  const db = reader();
+  if (!db?.query("SELECT 1 FROM sqlite_master WHERE name='legatus_direct_agenda'").get()) return [];
+  const scope = projects ? JSON.stringify([...projects].flatMap(projectAliasKeys)) : null;
+  return db.query<{ sender: string; project: string }, [string | null]>(`SELECT sender, target AS project FROM seat_agenda
+    WHERE kind = 'legatus-message' AND ${legacyRelayEligible} AND pending IN (1, 2)
+      AND (?1 IS NULL OR target IN (SELECT value FROM json_each(?1)))
+    UNION SELECT sender, project FROM legatus_outbox JOIN legatus_relay USING(operation) WHERE text IS NOT NULL
+      AND (?1 IS NULL OR project IN (SELECT value FROM json_each(?1)))`).all(scope);
+}
+
+// The incident writer used the same agenda format for direct and scheduled
+// messages. Only the saved direct MCP binding can classify an unmatched row.
+let migration: { file: string; done: Promise<void> } | undefined;
+export function migrateLegacyDirectMessages(): Promise<void> {
+  const file = filename();
+  if (migration?.file === file) return migration.done;
+  const done = migrateDirect().catch(error => {
+    if (migration?.done === done) migration = undefined;
+    throw error;
+  });
+  migration = { file, done };
+  return done;
+}
+
+async function migrateDirect(): Promise<void> {
+  const agenda = reader();
+  const receiptsFile = statePath("mcp-receipts.sqlite");
+  if (!agenda?.query("SELECT 1 FROM sqlite_master WHERE name='legatus_direct_agenda'").get() || !existsSync(receiptsFile)
+    || !agenda.query("SELECT 1 FROM seat_agenda WHERE pending = 1 AND urgent = 0 AND kind = 'legatus-message' LIMIT 1").get()) return;
+  const receipts = sharedStateReadonlyDatabase(receiptsFile);
+  if (!receipts.query("SELECT 1 FROM sqlite_master WHERE name='mcp_receipts'").get()) return;
+  const page = receipts.query<{ receipt_key: string; binding_json: string }, [string]>(`SELECT receipt_key, binding_json FROM mcp_receipts
+    WHERE receipt_key > ? AND receipt_key < 'send_messageA' AND json_valid(binding_json)
+    ORDER BY receipt_key LIMIT 128`);
+  let cursor = "send_message:";
+  for (;;) {
+    const rows = page.all(cursor);
+    if (!rows.length) return;
+    const ids: string[] = [];
+    for (const row of rows) {
+      cursor = row.receipt_key;
+      if (!/^send_message(?::|@[0-9a-f]{32}:)/.test(cursor)) continue;
+      const binding = JSON.parse(row.binding_json) as { toolName?: string; caller?: { conversationId?: string }; downstreamKey?: string };
+      const sender = binding?.caller?.conversationId;
+      if (binding?.toolName !== "send_message" || !sender || !/^mcp_send_[0-9a-f]{64}$/.test(binding.downstreamKey ?? "")) continue;
+      ids.push("agenda_" + createHash("sha256").update(JSON.stringify([sender, binding.downstreamKey])).digest("hex"));
+    }
+    await markLegacyDirectMessages(ids);
+    await yieldToRuntime();
+  }
 }

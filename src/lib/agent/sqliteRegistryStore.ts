@@ -1,3 +1,4 @@
+import { legatusOutboxTable, legatusOutboxReservation } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -2028,6 +2029,10 @@ export class SqliteAgentRegistryStore {
           PRIMARY KEY(collection, row_key)
         );
         `);
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_outbox_reservation'").get()) {
+          db.exec(legatusOutboxTable);
+          db.exec(legatusOutboxReservation);
+        }
         // The current connection may reopen a database restored from a
         // predecessor that had no launch-setup index.
         if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));

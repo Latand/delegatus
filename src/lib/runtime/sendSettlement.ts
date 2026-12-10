@@ -1,3 +1,5 @@
+import { relayBinding, relayPayload } from "@/lib/monitor/legatusRelay";
+import { relaySeatRevocation } from "@/lib/orchestrator/seatStore";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
@@ -1072,6 +1074,30 @@ export function sendSettlementDeadline(operationId: string, ports: SendSettlemen
  * delivery queue reads the record this writes before it actuates anything, so
  * the answer stays true when the runtime returns.
  */
+function retainedLegatusReceipt(operationId: string): SendReceipt | null {
+  if (!operationId.startsWith("legatus_") && !operationId.startsWith("seat_redirect_")) return null;
+  const binding = relayBinding(operationId);
+  if (!binding) return null;
+  const payload = relayPayload(operationId);
+  const queued = payload?.text != null;
+  return { operationId, conversationId: binding.recipient, clientMessageId: payload?.client_key ?? null, kind: "send",
+    state: queued ? "in-flight" : "failed", reason: queued ? "Awaiting the seat relay."
+      : payload?.failure ?? "The original delivery history expired. Verify arrival before sending again.",
+    acceptedAt: null, settledAt: null, resend: payload?.failure ? "safe" : "verify-first",
+    duplicateRisk: !queued && !payload?.failure, evidence: "delivery-record" };
+}
+
+function pendingLegatusHandoff(operationId: string, receipt: SendReceipt | null): SendReceipt | null {
+  if (!operationId.startsWith("legatus_") && !operationId.startsWith("seat_redirect_")) return null;
+  const binding = relayBinding(operationId);
+  if (!binding?.outstanding || (!receipt && !relayPayload(operationId)?.text)
+    || (receipt && receipt.reason !== SEND_SEAT_REVOKED_REASON && receipt.state !== "in-flight")
+    || !relaySeatRevocation(binding.recipient, binding.recipient_epoch)) return null;
+  const original = receipt ?? retainedLegatusReceipt(operationId);
+  return original && { ...original, state: "in-flight", reason: "awaiting delivery to the current orchestrator",
+    resend: "verify-first", duplicateRisk: true };
+}
+
 export async function resolveSendReceipt(
   operationId: string,
   ports: SendSettlementPorts = {},
@@ -1085,12 +1111,14 @@ export async function resolveSendReceipt(
     const redirect = seatChannelRecord(targetOperation);
     if (redirect?.outcome === "dropped" && redirect.reason) {
       const original = sendReceiptFor((ports.registry ?? agentRegistry()).deliverySnapshotForOperation(operationId), operationId);
-      return original && { ...original, state: "failed", reason: redirect.reason };
+      const receipt = original ?? retainedLegatusReceipt(operationId);
+      return receipt && { ...receipt, state: "failed", reason: redirect.reason, resend: "verify-first", duplicateRisk: true };
     }
     if (!redirect || redirect.class !== "channel" || redirect.outcome === "dropped") break;
     if (redirect.outcome !== "redirected" || !redirect.toOperationId || !redirect.toConversationId) {
       const original = sendReceiptFor((ports.registry ?? agentRegistry()).deliverySnapshotForOperation(operationId), operationId);
-      return original ? { ...original, state: "in-flight", reason: "awaiting delivery to the current orchestrator", resend: "verify-first", duplicateRisk: false } : null;
+      const receipt = original ?? retainedLegatusReceipt(operationId);
+      return receipt ? { ...receipt, state: "in-flight", reason: "awaiting delivery to the current orchestrator", resend: "verify-first", duplicateRisk: true } : null;
     }
     targetOperation = redirect.toOperationId;
     redirectedTo = { operationId: targetOperation, conversationId: redirect.toConversationId };
@@ -1105,11 +1133,16 @@ export async function resolveSendReceipt(
   if (redirectedTo) {
     const original = sendReceiptFor((ports.registry ?? agentRegistry()).deliverySnapshotForOperation(operationId), operationId);
     const target = await settleSendReceipt(targetOperation, ports);
-    return original && target ? { ...target, operationId, conversationId: original.conversationId,
-      clientMessageId: original.clientMessageId, redirectedTo } : null;
+    const receipt = original ?? retainedLegatusReceipt(operationId);
+    const result = pendingLegatusHandoff(targetOperation, target) ?? target ?? retainedLegatusReceipt(targetOperation);
+    return receipt && result ? { ...result, operationId, conversationId: receipt.conversationId,
+      clientMessageId: receipt.clientMessageId, redirectedTo } : null;
   }
   const receipt = await settleSendReceipt(operationId, ports);
   ports.assertActive?.();
+  const handoff = pendingLegatusHandoff(operationId, receipt);
+  if (handoff) return handoff;
+  if (!receipt) return retainedLegatusReceipt(operationId);
   if (receipt && receipt.state !== "in-flight") {
     try {
       if (receipt.state === "delivered") cancelSendFailureNotice(receipt.operationId);

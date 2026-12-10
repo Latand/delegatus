@@ -17,7 +17,7 @@ import { existingTeamStore } from "@/lib/team/store";
 import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
 import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
-import { onSeatChannelChange } from "./seatChannelSignal";
+import { onLegatusRelayChange, onSeatChannelChange } from "./seatChannelSignal";
 
 
 export const SEND_SEAT_REVOKED_REASON = "the orchestrator seat was replaced before this reached it; it was not delivered there";
@@ -86,6 +86,7 @@ interface ChannelState {
   running?: Promise<void>;
   started: boolean;
   resumeAgenda?: boolean;
+  relayProjects?: Set<string>;
   withdrawNative?: (conversationId: string, operationId: string) => Promise<boolean>;
 }
 function state(): ChannelState {
@@ -464,15 +465,27 @@ function schedule(): void {
   shared.timer = setTimeout(() => {
     shared.timer = undefined;
     shared.running = run().catch(error => console.error("[seat channel] reconcile failed", error instanceof Error ? error.message : String(error)))
-      .finally(() => { shared.running = undefined; if (shared.pending.size || shared.resumeAgenda) schedule(); });
+      .finally(() => { shared.running = undefined; if (shared.pending.size || shared.resumeAgenda || shared.relayProjects?.size) schedule(); });
   }, 1000);
   shared.timer.unref?.();
 }
 async function run(): Promise<void> {
   if (!viewerReleaseOwnsTraffic()) return;
-  if (state().resumeAgenda) {
-    const { resumeLegacyLegatusMessages } = await import("@/app/api/conversation-host/legatusSeatMessage");
-    state().resumeAgenda = !await resumeLegacyLegatusMessages(viewerReleaseOwnsTraffic);
+  const shared = state();
+  const boot = shared.resumeAgenda;
+  const projects = shared.relayProjects;
+  if (boot || projects?.size) {
+    shared.resumeAgenda = false;
+    shared.relayProjects = new Set();
+    try {
+      const { resumeLegatusMessages } = await import("@/app/api/conversation-host/legatusSeatMessage");
+      const retry = await resumeLegatusMessages(viewerReleaseOwnsTraffic, boot ? undefined : projects);
+      for (const project of retry) shared.relayProjects.add(project);
+    } catch (error) {
+      shared.resumeAgenda ||= boot;
+      for (const project of projects ?? []) shared.relayProjects.add(project);
+      console.error("[seat channel] Legatus relay recovery failed", error instanceof Error ? error.message : String(error));
+    }
   }
   const [{ agentRegistry }, { runtimeHostClient }, { enqueueStructuredMessage }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/runtime/client"), import("@/lib/runtime/structuredMessageDelivery"),
@@ -482,11 +495,18 @@ async function run(): Promise<void> {
   for (const [key, revocation] of [...state().pending].slice(0, 8)) {
     try {
       if (await reconcileSeatChannel(revocation, { registry: agentRegistry(), client, enqueue: enqueueStructuredMessage,
-        ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative })) state().pending.delete(key);
+        ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative })) {
+        state().pending.delete(key);
+        queueRelayProject(revocation.project);
+      }
     } finally {
       if (state().pending.get(key) === revocation) { state().pending.delete(key); state().pending.set(key, revocation); }
     }
   }
+}
+function queueRelayProject(project: string): void {
+  (state().relayProjects ??= new Set()).add(project);
+  schedule();
 }
 function queueRevocations(revocations: readonly OrchestratorRevocation[]): void {
   for (const row of revocations) state().pending.set(`${row.project}:${row.seatEpoch}`, row);
@@ -498,6 +518,7 @@ export function startSeatChannel(): void {
     state().started = true;
     state().resumeAgenda = true;
     onSeatChannelChange(queueRevocations);
+    onLegatusRelayChange(queueRelayProject);
     queueRevocations(orchestratorRevocations().filter(row => Date.now() - Date.parse(row.revokedAt) < 24 * 60 * 60_000));
     // Persisted open rows are also resumed after their revocation ages out of the boot window.
     for (const row of collection()?.snapshotForController() ?? []) queueRevocations([{

@@ -1,3 +1,5 @@
+import { LEGATUS_ACCESS_CHANGED, refuseTickLegatusAgenda, resumeAfterLegatusTick } from "./legatusRelay";
+import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { bindSeatAgendaNotification, seatAgendaAuthorized } from "./seatAgenda";
@@ -1692,7 +1694,8 @@ async function runSeatTickAttempt(
 
   try {
     await seatTickMutation("state.open", () => (dependencies.readState ?? readSeatTickState)(canonical));
-    return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord));
+    try { return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord)); }
+    finally { resumeAfterLegatusTick(canonical); }
   } catch (error) {
     let detail = `the check failed: ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}`;
     const progress = seatTickWorkDetail();
@@ -1748,7 +1751,8 @@ function needsWorkSources(verdict: SeatTickVerdict): boolean {
 
 function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickWakeCommit) {
   return commit.urgentLegatus
-    ? { origin: { kind: "agent" as const, role: "legatus", ...commit.urgentLegatus }, policy: "queue" as const }
+    ? { origin: { kind: "agent" as const, role: "legatus", project: commit.urgentLegatus.project,
+      conversationId: commit.urgentLegatus.conversationId }, policy: "queue" as const }
     : { origin: delegatusMessageOrigin("seat-tick", project), policy: "context-or-queue" as const };
 }
 
@@ -2410,8 +2414,11 @@ async function check(
     const state = readState(canonical);
     if (sources.wakeResponse && state.wakeResponse && !wake.commit.urgentLegatus)
       throw new DeliveryAdmissionRefusedError("wake-response-pending");
+    const sender = wake.commit.urgentLegatus;
+    if (sender?.senderEpoch !== undefined && currentLegatusSeat(sender.conversationId)?.seatEpoch !== sender.senderEpoch)
+      throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
     if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? []))
-      throw new DeliveryAdmissionRefusedError("legatus-project-scope-changed");
+      throw new DeliveryAdmissionRefusedError(sender ? LEGATUS_ACCESS_CHANGED : "legatus-project-scope-changed");
   };
   const reconcileResponse = async () => {
     const row = readState(canonical).wakeResponse;
@@ -2998,6 +3005,9 @@ async function check(
       delivery = { clientMessageId, outcome: "refusal-circuit" };
       fenceDetail = seatTickRefusalCircuitSentence(refusals!);
     } else if (commit) {
+      const urgent = commit.urgentLegatus;
+      const sender = urgent && currentLegatusSeat(urgent.conversationId);
+      if (urgent && sender) urgent.senderEpoch = sender.seatEpoch;
       const responseStart = await sources.wakeResponseStart?.(input.seat.conversationId);
       const wake = {
         clientMessageId, conversationId: input.seat.conversationId, seatEpoch: input.seat.seatEpoch,
@@ -3060,10 +3070,14 @@ async function check(
             outcome = token ? await dispatchCall.run({ clientMessageId, token }, () => deliverWake(message)) : await deliverWake(message);
             delivery = { clientMessageId, outcome: deliveryOutcomeLabel(outcome) };
             sendDetail = sendRefusalDetail(outcome);
+            if (outcome && !outcome.ok && (outcome.code === LEGATUS_ACCESS_CHANGED || outcome.error === LEGATUS_ACCESS_CHANGED)
+              && wake.commit.urgentLegatus) await refuseTickLegatusAgenda(wake.conversationId, clientMessageId);
           } catch (error) {
             if (error instanceof DeliveryAdmissionRefusedError) {
               outcome = { ok: false, outcome: "failed", status: 409, code: error.code, error: error.message, admission: "refused" };
               delivery = { clientMessageId, outcome: error.code };
+              if (error.code === LEGATUS_ACCESS_CHANGED && wake.commit.urgentLegatus)
+                await refuseTickLegatusAgenda(wake.conversationId, clientMessageId);
             } else delivery = { clientMessageId, outcome: "unreturned" };
             // Missing receipts do not authorize forgetting a prepared attempt.
             sendDetail = `the transport call for the wake did not return: ${redactBounded(error instanceof Error ? error.message : "unknown error", REASON_LIMIT)}`;

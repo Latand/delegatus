@@ -185,6 +185,39 @@ test.each(["send_message", "send_message_to_orchestrator"] as const)("%s release
   } finally { f.close(); }
 });
 
+test("MCP recovers an urgent acknowledgement from the outbox before transport reservation", async () => {
+  const f = fixture("before-reservation");
+  f.seat();
+  const intent = { project: ensureLegatusProject(), clientRequestId: "legatus-before-reservation" };
+  beginOrchestratorSeatIntent({ ...intent, mandate: "Coordinate", mode: "existing" });
+  const result = completeOrchestratorSeatIntent({ ...intent, conversationId: f.caller.id, path: null });
+  if (result.kind !== "activated") throw new Error("fixture sender was not activated");
+  const { currentSeat } = await import("@/lib/orchestrator/seatChannel");
+  const { bindLegatusRelay } = await import("@/lib/monitor/legatusRelay");
+  const { legatusSeatOperationId, legatusMessageDigest } = await import("@/lib/monitor/seatAgenda");
+  const { McpDispatchUncertainError } = await import("./server");
+  const args = { clientRequestId: "ack-lost", project: f.project, urgent: true, text: "Retain the first instruction" };
+  let operation = "";
+  let dispatches = 0;
+  const dispatch: NonNullable<ViewerControlDependencies["dispatch"]> = async (_route, body) => {
+    dispatches++;
+    const key = String(body.clientMessageId);
+    operation = legatusSeatOperationId(f.caller.id, key);
+    await bindLegatusRelay({ operation, sender: f.caller.id, sender_epoch: result.seat.seatEpoch, project: f.project,
+      recipient: f.first.id, recipient_epoch: currentSeat(f.project)!.seatEpoch, digest: legatusMessageDigest(args), urgent: 1 },
+    undefined, { key, text: args.text });
+    throw new McpDispatchUncertainError("the Viewer exited before transport reservation");
+  };
+  const call = () => f.service({ post: dispatch, dispatch }).callTool("send_message_to_orchestrator", args);
+  try {
+    expect(await call()).toMatchObject({ ok: true, outcome: "accepted", state: "in-flight", operationId: operation });
+    expect(f.registry.hasDeliveryOperation(operation)).toBe(false);
+    f.reopen();
+    expect(await call()).toMatchObject({ ok: true, outcome: "accepted", operationId: operation });
+    expect(dispatches).toBe(1);
+  } finally { f.close(); }
+});
+
 test("every shared receipt backend binds a created recipient once under the original owner", async () => {
   const binding: McpRequestBinding = {
     version: 1, toolName: "send_message_to_orchestrator", clientRequestId: "created-binding",

@@ -1,3 +1,7 @@
+import { resumeLegatusMessages } from "@/app/api/conversation-host/legatusSeatMessage";
+import { legatusDispatchAllowed } from "./legatusRelay";
+import { onLegatusRelayChange } from "@/lib/orchestrator/seatChannelSignal";
+import { deliverHeldStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
@@ -287,22 +291,68 @@ test("a tick already dispatching the old urgent item fences a newer handoff", ()
     return { ok: true, structured: true, target: destinationWorker, outcome: "held", operationId: message.operationId! };
   } });
   const send = () => messagePOST(request("/api/orchestrator/message", "POST", { project: DESTINATION, urgent: true, text: "Second", clientMessageId: "tick-second" }));
+  const woken: string[] = [];
+  onLegatusRelayChange(project => { woken.push(project); });
   const tick = runSeatTickCheck(DESTINATION, rig.deps);
   try {
     await entered.promise;
-    expect(await (await send()).json()).toMatchObject({ admission: "refused", code: "legatus_handoff_pending" });
+    expect(await (await send()).json()).toMatchObject({ state: "queued", operationId: expect.any(String) });
+    expect(await resumeLegatusMessages(() => true, new Set([DESTINATION]))).toEqual(new Set());
     expect(writes).toEqual([]);
+    expect(woken).toEqual([]);
     finish.resolve();
     await tick;
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect(writes).toEqual(["First"]);
+    expect(woken).toEqual([]);
     options.wakeState = "landed";
     await runSeatTickCheck(DESTINATION, rig.deps);
-    expect((await send()).status).toBe(202);
+    expect(woken).toEqual([DESTINATION]);
+    await resumeLegatusMessages(() => true, new Set(woken));
     expect(writes).toEqual(["First", "Second"]);
     expect(legatusMessageReceipt(old.operationId)?.state).toBe("delivered");
   } finally {
     finish.resolve();
     await tick;
+    onLegatusRelayChange();
     setConversationHostDependenciesForTests(null);
+    if (previous === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
+    else process.env.LLV_SEAT_TICK_STATE_FILE = previous;
+  }
+}));
+
+test("a tick-owned urgent send is refused at dispatch when its project grant is revoked", () => isolated(async project => {
+  const { revoke } = memberSeat(project);
+  const fixture = childFixture("revoked-tick-urgent");
+  const seat = designate(DESTINATION, fixture.seat.conversationId);
+  const { journal, client } = hostedSeat(fixture);
+  const previous = process.env.LLV_SEAT_TICK_STATE_FILE;
+  process.env.LLV_SEAT_TICK_STATE_FILE = fixture.stateFile;
+  setAgentRegistryForTests(fixture.registry);
+  try {
+    writeSeatTickState(DESTINATION, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch }, fixture.stateFile);
+    const agenda = await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, text: "Wait behind the active turn",
+      urgent: true, clientMessageId: "tick-revoked-grant" });
+    const rig = withAgenda(harness({ seat: { ...seat, path: fixture.seat.path }, stateFile: fixture.stateFile, turn: "busy",
+      now: NOW + MINUTE, settings: defaultSeatTickSettings(DESTINATION), registry: fixture.registry,
+      deliverWith: realTransport(fixture, client) }));
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const wake = readSeatTickState(DESTINATION, fixture.stateFile).outstandingWake!;
+    const operationId = wake.operationId!;
+    const held = Object.values(fixture.registry.deliverySnapshotForOperation(operationId).heldDeliveries)[0]!;
+    expect(held.command.origin).toMatchObject({ role: "legatus", conversationId: LEGATUS });
+    expect(legatusDispatchAllowed(operationId, held.command.origin, seat.conversationId, fixture.registry)).toBe(true);
+    revoke();
+    expect(legatusDispatchAllowed(operationId, held.command.origin, seat.conversationId, fixture.registry)).toBe(false);
+    expect(await deliverHeldStructuredMessage({ conversationId: seat.conversationId, path: fixture.seat.path!,
+      deliveryId: held.id, clientMessageId: wake.clientMessageId, text: held.text, command: held.command },
+    { enabled: () => true, registry: () => fixture.registry, client: () => client })).toBe("failed");
+    expect(fixture.registry.heldDeliveryById(held.id)?.error).toBe("legatus_seat_access_changed");
+    expect(journal.operationResult(operationId)?.receipt.status).not.toBe("delivered");
+    expect(legatusMessageReceipt(agenda.operationId)).toMatchObject({ state: "failed", reason: "legatus_seat_access_changed" });
+  } finally {
+    journal.close();
+    setAgentRegistryForTests(null);
     if (previous === undefined) delete process.env.LLV_SEAT_TICK_STATE_FILE;
     else process.env.LLV_SEAT_TICK_STATE_FILE = previous;
   }

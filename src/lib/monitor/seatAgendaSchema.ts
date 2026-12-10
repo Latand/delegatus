@@ -46,7 +46,19 @@ export const requeueWaitingLegatusFormsSql = `INSERT INTO seat_agenda(id, kind, 
     AND json_extract((${existing}), '$.nativeAssociation') IS NULL
   ON CONFLICT(id) DO NOTHING`;
 
+// The registry and agenda share state.sqlite. A reservation consumes the
+// payload in the same commit that makes the transport owner visible.
+export const legatusOutboxTable = `CREATE TABLE IF NOT EXISTS legatus_outbox (
+  operation TEXT PRIMARY KEY, client_key TEXT NOT NULL, text TEXT, failure TEXT
+)`;
+export const legatusOutboxReservation = `CREATE TRIGGER IF NOT EXISTS legatus_outbox_reservation
+  AFTER INSERT ON registry_rows WHEN NEW.collection = 'deliveryOperationOwners' AND NEW.row_key GLOB 'legatus_*'
+  BEGIN UPDATE legatus_outbox SET text = NULL WHERE operation = NEW.row_key; END`;
+
 export const seatAgendaSchema = [
+  legatusOutboxTable,
+  `CREATE TABLE IF NOT EXISTS legatus_direct_agenda (id TEXT PRIMARY KEY)`,
+  `CREATE INDEX IF NOT EXISTS legatus_outbox_ready ON legatus_outbox(operation) WHERE text IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS seat_agenda (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL,
     source_project TEXT NOT NULL, ref TEXT NOT NULL, task_id TEXT, text TEXT NOT NULL,
@@ -62,6 +74,8 @@ export const seatAgendaSchema = [
     urgent INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS legatus_relay_predecessor ON legatus_relay(sender, project, recipient_epoch, seq) WHERE outstanding = 1`,
+  `CREATE INDEX IF NOT EXISTS legatus_agenda_route ON seat_agenda(sender, target, seq)
+    WHERE kind = 'legatus-message' AND pending IN (1, 2)`,
   `CREATE INDEX IF NOT EXISTS legatus_agenda_handoff ON seat_agenda(sender, target, seq) WHERE kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2)`,
   `CREATE TABLE IF NOT EXISTS legatus_agenda_reconciliation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows

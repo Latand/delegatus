@@ -27,7 +27,7 @@ export interface SeatAgendaEntry {
   text: string;
   sender: string | null;
   urgent: 0 | 1;
-  pending: 0 | 1 | 2 | 3;
+  pending: 0 | 1 | 2 | 3 | 4;
 }
 
 const filename = () => statePath("state.sqlite");
@@ -81,13 +81,21 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   const reachable = legatus && seat ? legatusReachableProjects(seat) : null;
   if (reachable?.length === 0) return [];
   const sender = !legatus && seat?.conversationId && legatusSeatProjectAccess(seat)(project) ? seat.conversationId : "";
-  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
+  // A tick can compose only the first urgent row on the route, including
+  // when that row is already claimed or excluded by an outstanding wake.
+  const urgentHead = !legatus && sender
+    ? db.query<{ id: string }, [string, string]>(`SELECT id FROM seat_agenda
+      WHERE sender = ? AND target IN (SELECT value FROM json_each(?))
+        AND kind = 'legatus-message' AND pending IN (1, 2) AND (urgent = 1 OR pending = 2)
+      ORDER BY seq LIMIT 1`).get(sender, JSON.stringify(keys))?.id ?? null
+    : null;
+  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number, string | null]>(
     `SELECT * FROM seat_agenda WHERE target = ?1 AND pending = 1 AND id NOT IN (SELECT value FROM json_each(?2))
-      AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
+      AND (kind != 'legatus-message' OR (sender = ?3 AND (urgent = 0 OR id = ?7))) AND urgent <= ?4
       AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5))) ORDER BY urgent DESC, seq LIMIT ?6`);
   const excludedIds = JSON.stringify(agendaIds(excluded));
   const scope = reachable ? JSON.stringify(reachable) : null;
-  const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
+  const entries = keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit, urgentHead))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
   if (!legatus || !seat?.conversationId) return entries;
   for (const entry of entries) {
@@ -106,9 +114,9 @@ export function pendingSeatAgenda(project: string, limit: number, excluded: read
   return entries.map(entry => entry.kind === "legatus-question" && !entry.reportDigest ? { ...entry, text: formPreview(entry, recipient) } : entry);
 }
 
-const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1
+const agendaRowsById = `SELECT id, target, source_project, kind, sender, seq, urgent FROM seat_agenda WHERE pending = 1
   AND target IN (SELECT value FROM json_each(?)) AND id IN (SELECT value FROM json_each(?))`;
-type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender">;
+type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender" | "seq" | "urgent">;
 
 /** Recheck the rows carried by the frozen payload at transport admission. */
 export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[]): boolean {
@@ -128,6 +136,9 @@ export function seatAgendaAuthorized(project: string, recipient: string, version
   const messages = rows.filter(row => row.kind === "legatus-message");
   if (!messages.length) return true;
   const seat = currentLegatusSeat(messages[0]!.sender);
+  const predecessor = db.query(`SELECT 1 FROM seat_agenda WHERE sender = ? AND target IN (SELECT value FROM json_each(?))
+    AND kind = 'legatus-message' AND pending IN (1, 2) AND (urgent = 1 OR pending = 2) AND seq < ? LIMIT 1`);
+  if (messages.some(row => row.urgent && predecessor.get(row.sender, JSON.stringify(agendaTargetKeys(project)), row.seq))) return false;
   return !!seat && messages.every(row => row.sender === seat.conversationId) && legatusSeatProjectAccess(seat)(project);
 }
 
@@ -223,6 +234,8 @@ export function legatusMessageReceipt(operationId: string, sender?: string | nul
     "SELECT target, pending, sender, urgent FROM seat_agenda WHERE id = ? AND kind = 'legatus-message'",
   ).get(operationId);
   if (!row || (sender !== undefined && row.sender !== sender)) return null;
+  if (row.pending === 4) return { operationId, project: row.target, state: "failed" as const, reason: "legatus_seat_access_changed",
+    resend: "safe" as const, duplicateRisk: false };
   return { operationId, project: row.target, state: row.pending ? "queued" as const : "delivered" as const,
     ...(row.pending >= 2 ? { relayOperationId: operationId.replace(/^agenda_/, "legatus_"),
       reason: "Awaiting confirmation from the seat relay." } : row.pending ? { reason: row.urgent ? "Awaiting the seat tick and confirmation of its urgent wake." : "Awaiting the recipient seat’s next ordinary wake." } : {}) };

@@ -68,7 +68,11 @@ function host(send: (entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, a
   };
 }
 
-test.each(["legatus_initial", "seat_redirect_successor"])("a native Claude turn finishes before the Legatus send %s", async operationId => {
+test.each([
+  { operationId: "legatus_initial", turnId: null },
+  { operationId: "seat_redirect_successor", turnId: null },
+  { operationId: "legacy_tick_operation", turnId: undefined },
+])("a native Claude turn finishes before the Legatus send $operationId", async ({ operationId, turnId }) => {
   let running = true;
   let status: StructuredDeliveryTransition = "queued";
   const writes: string[] = [];
@@ -82,7 +86,7 @@ test.each(["legatus_initial", "seat_redirect_successor"])("a native Claude turn 
     agentControlState: () => hostControlFactsFromHealth({ ...idleState(), status: running ? "active" : "idle", activeTurnRef: running ? "current" : null }) });
   const queue = new StructuredDeliveryQueue({
     effects: async () => [{ id: "effect:" + operationId, kind: "runtime.send", eventSeq: 1, payload: { operationId,
-      conversationId: "conversation_seat", text: "Next instruction", policy: "steer-or-queue", turnId: null, origin: { kind: "agent", role: "legatus" } } }],
+      conversationId: "conversation_seat", text: "Next instruction", policy: "steer-or-queue", turnId, origin: { kind: "agent", role: "legatus", project: "legatus-project" } } }],
     status: async () => ({ status }),
     transition: async (_id, next) => { status = next; if (next === "delivered") delivered.resolve(); },
   }, () => adapter);
