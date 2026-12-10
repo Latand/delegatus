@@ -57,7 +57,6 @@ function harness() {
 
 test.each([
   ["src/lib/attention/reconcileController.ts", "startAttentionReconcile", "pass", "attention.reconcile"],
-  ["src/lib/asks/controller.ts", "startAsksClassifier", "sweep", "asks.sweep"],
   ["src/lib/tempSweep.ts", "startTempSweep", "sweep", "temp.sweep"],
   ["src/lib/runtime/structuredHostRetirement.ts", "startStructuredHostRetirement", "sweep", "hosts.retirement"],
 ] as const)("%s labels the scheduled pass, including a rejected port", async (file, name, port, label) => {

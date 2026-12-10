@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
-import { writeAsksYouSettings } from "@/lib/asks/settings";
+import { setMemorySpendCapForTests } from "./spendCap.fixture";
 import { mutateOperatorAsks } from "@/lib/asks/store";
 import { setSharedMemoryEnabled, sharedMemoryEnabled } from "./settings";
 import { memoryIndex } from "./service";
@@ -42,12 +42,12 @@ test("status explains every blocker and permits ready injection", () => {
   setSharedMemoryEnabled("fixture-project", false);
   expect(memorySettingView("fixture-project", now).reasons).toEqual(["projectOff"]);
   setSharedMemoryEnabled("fixture-project", true);
-  writeAsksYouSettings({ capUsd: .01 });
+  setMemorySpendCapForTests(.01);
   mutateOperatorAsks(file => { file.spend.usd = .001; }, now);
   expect(memorySettingView("fixture-project", now).reasons).toEqual(["capped"]);
   // Raising a cap clears the reason even with a historical cap-hit count.
   mutateOperatorAsks(file => { file.spend.capped = 4; }, now);
-  writeAsksYouSettings({ capUsd: 1 });
+  setMemorySpendCapForTests(1);
   expect(memorySettingView("fixture-project", now).reasons).toEqual([]);
   process.env.PORT = "9876";
   fs.writeFileSync(path.join(root, "viewer-release.json"), JSON.stringify({ endpoint: "http://127.0.0.1:9875" }));

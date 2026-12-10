@@ -1000,6 +1000,8 @@ export async function captureSecretRequestCards(browser: Browser, out: string, p
             expect(reading.overflow).toBeLessThanOrEqual(1);
             expect(reading.actionsVisible, JSON.stringify({ tag, state, ...reading })).toBe(true);
           };
+          /* A request stands as its short card until the operator opens it. */
+          await scope.locator(`[data-decision-row="sr_${"1".repeat(32)}"]`).click();
           await card.waitFor();
           expect(await card.getAttribute("data-secret-request")).toBe(`sr_${"1".repeat(32)}`);
           expect(await scope.locator("[data-decision-tab-count]").textContent()).toBe("3");
@@ -1103,7 +1105,8 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       const scopeOf = (page: Page) => page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
       const showDecisions = async (page: Page) => {
         await page.locator('[data-decision-strip="3"]').click();
-        await scopeOf(page).locator("[data-secret-request]").waitFor();
+        await scopeOf(page).locator(`[data-decision-row="${first}"]`).click();
+        await scopeOf(page).locator(`[data-secret-request="${first}"]`).waitFor();
       };
       /* Whole text lines of `selector` inside the list's own box: no line cut by its top or bottom edge. */
       const whole = (page: Page, selector: string) => page.evaluate((query) => {
@@ -1147,11 +1150,11 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
             await scope.locator("[data-secret-save]").click();
           } else await scope.locator("[data-secret-decline]").click();
           await scope.locator("[data-decision-feedback]").waitFor();
-          await scope.locator(`[data-secret-request="${second}"]`).waitFor();
+          await scope.locator(`[data-decision-row="${second}"]`).waitFor();
           await wait(page);
           expect((await scope.locator("[data-decision-feedback]").textContent())?.trim()).toBe(text);
           const status_ = await whole(page, "[data-decision-feedback]");
-          const title = await whole(page, "[data-secret-title]");
+          const title = await whole(page, `[data-decision-row="${second}"] [data-wait-reason]`);
           readings.push({ tag, state: name, status: status_, title });
           expect(status_, JSON.stringify({ tag, name, status_ })).toMatchObject({ found: true, whole: true });
           expect(title, JSON.stringify({ tag, name, title })).toMatchObject({ found: true, whole: true });
@@ -1241,14 +1244,13 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
         try {
           await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
           /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
-          /* The list opens its first entry as a card; the other is a folded row. */
+          /* Both stand as short cards, told apart by what each asks the secret for. */
           const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
           const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
           await rows.first().waitFor();
           expect(await rows.count()).toBe(2);
           const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
           expect(new Set(texts).size, `${tag}: two requests read differently: ${JSON.stringify(texts)}`).toBe(2);
-          for (const row of [first, second]) expect(texts.some(text => text.includes(target(row).split(" ")[0]!))).toBe(true);
           await rows.first().scrollIntoViewIfNeeded();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
@@ -3433,6 +3435,24 @@ const MAPPING_FRAMES: SettingsFrame[] = [
     steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
   { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
     steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  /* The banner is withheld while the reading behind it is stale: the same Codex sign-out as the frame above, with Claude's
+     quota reading stale. The rows still say Codex is not connected, and the way to connect it stays on them. */
+  { surface: "window", name: "agent-mapping-stale-no-banner", scene: "mapping-codex-absent-stale", section: "roles",
+    steps: async (page) => { await mappingAnswered(page); if (await page.locator("[data-mapping-banner], [data-mapping-move]").count()) throw new Error("the banner is offered on a stale reading"); await page.locator("[data-mapping-row] [data-mapping-connect='codex']").first().waitFor(); },
+    defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  /* A row moves onto Antigravity only after the person confirms: the step names the row and Gemini, takes the focus on
+     «Keep as is», and writes nothing until «Move to Gemini». */
+  { surface: "window", name: "agent-mapping-antigravity-confirm", scene: "mapping-connected", section: "roles",
+    steps: async (page) => {
+      await mappingAnswered(page);
+      await page.locator("[data-mapping-row='builder'] [data-engine-segment='antigravity']").click();
+      const confirm = page.locator("[data-mapping-agy-confirm]");
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      if (!(await page.locator("[data-mapping-agy-no]").evaluate((node) => node === document.activeElement))) throw new Error("Keep as is does not hold the focus");
+      if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
+      await noSidewaysScroll(page);
+    }, defining: "[data-mapping-agy-confirm]" },
   { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
     steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
     defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },

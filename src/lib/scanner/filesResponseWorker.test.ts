@@ -744,7 +744,7 @@ test("seat agenda worker is byte-identical to the unscoped projection across ali
       }, { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
       const expected = { asks: seatAgendaAsks(body, SEAT_READ_NOW, project), forms: { rows: forms.rows, count: forms.count, routedToSeat: forms.routedToSeat } };
       expect(expected.asks.length).toBeGreaterThan(0);
-      expect(expected.forms.count).toBeGreaterThan(0);
+      expect(expected.forms.rows.length).toBeGreaterThan(0);
       const actual = await runSeatSourceInWorker({ type: "seat-agenda", bodyFile, project, now: SEAT_READ_NOW, seatConversationId: "conversation_seat" }, runtime);
       expect(actual.body).toBe(JSON.stringify(expected));
     }
