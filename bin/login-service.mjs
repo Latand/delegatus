@@ -3,22 +3,22 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
+import { lockPosixFile } from "./launcher-lock.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
 import { applyCpuPlacement } from "./install-cpu-placement.mjs";
+import { detectWsl } from "./wsl-environment.mjs";
+import { ensureLinger, keepaliveScript, LINGER_FIX, windowsKeepalive, wslDistro } from "./wsl-service.mjs";
 
 export const SERVICE_MARKER = 'Written by "delegatus service install". "delegatus service remove" deletes it.';
-import { SERVICE_NAME, AGENT_NAME, launchdDisabled, managerConfigHome, serviceCommand } from "./service-manager.mjs";
+import { SERVICE_NAME, AGENT_NAME, launchdDisabled, managerConfigHome, serviceCommand, serviceContainer } from "./service-manager.mjs";
 const SETTINGS = ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "LANG", "LC_ALL", "LLV_LANG", "DELEGATUS_TELEMETRY", "LLV_TELEMETRY", "DO_NOT_TRACK"];
-
-export function serviceContainer(env = process.env) {
-  return env.LLV_DOCKER_NSENTER_SHIMS === "1" || existsSync("/.dockerenv") || existsSync("/run/.containerenv");
-}
 
 export function loginServiceHost() {
   return {
     platform: process.platform, uid: process.getuid?.() ?? -1, home: homedir(), accountHome: userInfo().homedir,
     env: { ...process.env }, bun: process.versions.bun ? process.execPath : "", temp: tmpdir(),
     container: serviceContainer(),
+    wsl: detectWsl,
     run: serviceCommand,
     live(record) { try { assertLauncherAvailable({ record }); return false; } catch { return true; } },
     portFree,
@@ -80,6 +80,14 @@ const COPY = {
     later: "Changes apply at the next start (on macOS, next login). Restart at a quiet moment:",
     check: "Check: delegatus doctor", undo: "Undo: delegatus service remove", removed: "Removed:", stopped: "Delegatus stopped. Run delegatus to start it from a terminal.",
     dropin: "Your service drop-ins were left in place:",
+    wslManager: "WSL needs systemd and a running user service manager. Enable systemd in /etc/wsl.conf, run wsl.exe --shutdown from Windows, and reopen this distribution.",
+    wslLinger: "WSL linger could not be enabled. Run this in the WSL terminal:",
+    wslKeepalive: "WSL can stop Delegatus when the last WSL window closes. Run this in Windows PowerShell to register and start the keepalive task:",
+    wslReady: "WSL linger is on and the Windows keepalive task is running. The task starts again at Windows sign-in.",
+    wslIncomplete: "WSL service setup is incomplete. After applying the commands above, rerun delegatus service install.",
+    wslRemove: "Could not remove the WSL keepalive automatically. Run this in Windows PowerShell:",
+    wslRemoved: "Removed the Windows keepalive task.",
+    wslBusy: "Another Delegatus service command is changing WSL settings. Retry when it finishes.",
   },
   uk: {
     usage: "Використання: delegatus service install [--port <n>] | delegatus service remove",
@@ -100,6 +108,14 @@ const COPY = {
     later: "Зміни діятимуть із наступного запуску (у macOS — входу). Перезапустіть у вільний момент:",
     check: "Перевірка: delegatus doctor", undo: "Скасування: delegatus service remove", removed: "Видалено:", stopped: "Delegatus зупинено. Команда delegatus запустить його з термінала.",
     dropin: "Ваші додаткові налаштування служби збережено:",
+    wslManager: "Для WSL потрібні systemd і запущений менеджер служб користувача. Увімкніть systemd у /etc/wsl.conf, виконайте wsl.exe --shutdown у Windows і знову відкрийте цей дистрибутив.",
+    wslLinger: "Не вдалося ввімкнути linger у WSL. Виконайте в терміналі WSL:",
+    wslKeepalive: "WSL може зупинити Delegatus після закриття останнього вікна WSL. Виконайте це в Windows PowerShell, щоб зареєструвати й запустити задачу підтримки WSL:",
+    wslReady: "Linger у WSL увімкнено, і задача підтримки WSL у Windows працює. Задача знову запуститься під час входу в Windows.",
+    wslIncomplete: "Налаштування служби у WSL ще триває. Виконайте команди вище й повторіть delegatus service install.",
+    wslRemove: "Не вдалося автоматично видалити задачу підтримки WSL. Виконайте це в Windows PowerShell:",
+    wslRemoved: "Задачу підтримки WSL у Windows видалено.",
+    wslBusy: "Інша команда Delegatus змінює налаштування служби WSL. Повторіть спробу, коли вона завершиться.",
   },
 };
 
@@ -150,8 +166,9 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
   const [action, ...options] = args;
   let port = 8898;
   if (action === "install" && options.length === 2 && options[0] === "--port" && /^\d+$/.test(options[1])) port = Number(options[1]);
-  else if (!["install", "remove"].includes(action) || options.length) { log(copy.usage); return 2; }
+  else if (!["install", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
   if (!Number.isInteger(port) || port < 1 || port > 65535) { log(lang === "uk" ? `Некоректний порт: ${options[1]}` : `Invalid port: ${options[1]}`); return 1; }
+  let wslLock;
   try {
     for (const [refused, message] of [
       [!["linux", "darwin"].includes(host.platform), copy.unsupported], [host.uid === 0, copy.root],
@@ -168,6 +185,16 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (manual.stateDirectory !== managed.stateDirectory) throw new Error(`${copy.state} ${manual.stateDirectory} / ${managed.stateDirectory}`);
     const record = path.join(manual.stateDirectory, "self-update", `launcher-${manual.installId}.json`);
     const linux = host.platform === "linux";
+    const wsl = host.wsl(host);
+    const removeKeepalive = async () => {
+      if (!wsl) return 0;
+      const result = await windowsKeepalive("remove", host);
+      if (result === "absent") return 0;
+      if (result === "removed") { log(copy.wslRemoved); return 0; }
+      log(copy.wslRemove);
+      log(keepaliveScript("remove", wslDistro(host.env), host.uid));
+      return 1;
+    };
     const domain = `gui/${host.uid}`;
     const job = `${domain}/${AGENT_NAME}`;
     const call = (args) => host.run(linux ? "systemctl" : "launchctl", linux ? ["--user", ...args] : args, {
@@ -177,10 +204,15 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     let unit = {}, loaded = false, macRunning = false, disabled = false, config = path.join(host.accountHome, ".config");
     if (linux) {
       const manager = await call(["show", "--property=Version"]);
-      if (manager.code !== 0) throw new Error(copy.manager);
+      if (manager.code !== 0) throw new Error(wsl ? copy.wslManager : copy.manager);
       const managerEnv = await requireCall(["show-environment"]);
       config = safe(managerConfigHome(managerEnv.stdout, config));
       if (!path.isAbsolute(config)) throw new Error(copy.manager);
+      if (wsl) {
+        // Hold both managers' changes under the same kernel lock. A retry
+        // after process exit can reconcile a partially completed install.
+        wslLock = lockPosixFile(path.join(config, "systemd", ".delegatus-wsl-service.lock"), copy.wslBusy);
+      }
       const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState,NeedDaemonReload"]);
       unit = properties(shown.stdout);
       if (!unit.LoadState || shown.code !== 0 && unit.LoadState !== "not-found") throw new Error(copy.manager);
@@ -204,8 +236,10 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (linux && unit.FragmentPath && unit.FragmentPath !== file) throw new Error(`${copy.foreign} ${unit.FragmentPath}`);
     const previous = ownedFile(file, copy);
     if (previous === null && (linux ? unit.LoadState !== "not-found" : loaded)) throw new Error(`${copy.foreign} ${file}`);
-    if (action === "remove") {
+    if (action !== "install") {
       if (previous === null) {
+        const status = await removeKeepalive();
+        if (status !== 0) return status;
         log(copy.absent); return 0;
       }
       assertFile(file, previous, copy);
@@ -223,11 +257,11 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       log(`${copy.removed} ${file}`);
       if (linux ? unit.ActiveState === "active" : macRunning) log(copy.stopped);
       if (linux && existsSync(`${file}.d`)) log(`${copy.dropin} ${file}.d`);
-      return 0;
+      return await removeKeepalive();
     }
     const bytes = renderLoginService({ platform: host.platform, root, bun, port, env, home: host.accountHome });
     const changed = bytes !== previous;
-    if (changed) { replaceFile(file, previous, bytes, copy); log(`${copy.written} ${file}`); }
+    if (changed) replaceFile(file, previous, bytes, copy);
     const guarded = async args => { assertFile(file, bytes, copy); const result = await requireCall(args); assertFile(file, bytes, copy); return result; };
     if (linux) {
       try {
@@ -255,6 +289,19 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
         else await guarded(linux ? ["start", SERVICE_NAME] : loaded ? ["kickstart", job] : ["bootstrap", domain, file]);
       }
     }
+    if (wsl) {
+      const linger = await ensureLinger(host);
+      if (!linger) { log(copy.wslLinger); log(LINGER_FIX); }
+      assertFile(file, bytes, copy);
+      const keepalive = await windowsKeepalive("install", host) === "ready";
+      if (!keepalive) {
+        log(copy.wslKeepalive);
+        log(keepaliveScript("install", wslDistro(host.env), host.uid));
+      }
+      if (!linger || !keepalive) { log(copy.wslIncomplete); return 1; }
+      assertFile(file, bytes, copy);
+      log(copy.wslReady);
+    }
     if (!changed) log(copy.already);
     log(`${copy.written} ${file}`);
     log(`${copy.command} ${[bun, path.join(root, "bin", "cli.mjs"), "--no-open", "--port", port].map(shellWord).join(" ")}`);
@@ -265,5 +312,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
   } catch (error) {
     log(error.message === "unsafe-value" ? copy.unsafe : error.message === "relative-path" ? copy.absolute : error.code === "ENOENT" || error.killed ? copy.manager : error.message || copy.failed);
     return 1;
+  } finally {
+    wslLock?.release();
   }
 }

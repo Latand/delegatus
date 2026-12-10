@@ -1,7 +1,12 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 export const SERVICE_NAME = "delegatus.service";
 export const AGENT_NAME = "org.delegatus.server";
+
+export function serviceContainer(env = process.env) {
+  return env.LLV_DOCKER_NSENTER_SHIMS === "1" || existsSync("/.dockerenv") || existsSync("/run/.containerenv");
+}
 
 /** systemctl show-environment uses shell quoting. Decode the config path
  * without evaluating the user's environment as code.

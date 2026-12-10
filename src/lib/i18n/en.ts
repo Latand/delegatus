@@ -7148,6 +7148,7 @@ export const en = {
   "onboarding.overviewEntry": "Set up engines and agents",
   "onboarding.engines.heading": "Your agent accounts",
   "onboarding.engines.lead": "Agents run through the programs below, on your own subscriptions. One signed-in account is enough to start.",
+  "onboarding.engines.wsl": "Delegatus in WSL can only see agent programs installed inside WSL. Install and sign in to your agent here, even if you already use it in Windows.",
   "onboarding.engines.connected": "Connected · {plan}",
   "onboarding.engines.connectedNoPlan": "Connected",
   "onboarding.engines.signedOut": "Installed, signed out",

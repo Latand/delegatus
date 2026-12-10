@@ -92,6 +92,46 @@ Copilot runs single agents; it cannot run the orchestrator. To keep a
 `delegatus` command installed, change the port or set environment variables,
 read [Configuration](docs/guide/configuration.md).
 
+### Windows setup with WSL 2
+
+Copy the Claude Code or Codex setup prompt from [delegatus.org](https://delegatus.org),
+or follow these steps as your regular user in a WSL 2 distribution with systemd enabled.
+Without a Windows keepalive task, WSL shuts down the distribution when its last
+client exits and stops Delegatus, even with systemd linger enabled.
+
+1. Run `command -v unzip` before installing Bun. On Ubuntu or Debian, if it is
+   missing, run `sudo apt-get install -y unzip` in WSL and enter the password
+   yourself, or run `wsl -d <distro> -u root -- apt-get install -y unzip` from
+   PowerShell. Substitute your distribution name.
+2. Download and run each installer you need inside WSL. Run each line in Bash.
+
+   ```bash
+   (installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://bun.com/install -o "$installer" && bash "$installer" </dev/null)
+   export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+   bun --version
+   ```
+
+   Install your agent inside WSL and sign in there. A Windows installation
+   cannot supply the CLI to Delegatus in WSL.
+
+   - Claude Code: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://claude.ai/install.sh -o "$installer" && bash "$installer" </dev/null)`, then `claude --version`.
+   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null)`, then `codex --version`.
+
+3. Run `bun add -g delegatus-cli </dev/null`, check `delegatus --version`, then
+   run `delegatus service install`. Follow any instructions to enable linger or
+   run the printed command in Windows PowerShell, then rerun the install.
+   Check with `delegatus doctor`. To remove the service and its Windows task,
+   use `delegatus service uninstall`.
+4. Connect MCP in WSL for the agent you use.
+
+   - Claude Code: `claude mcp add viewer -s user -- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"`
+   - Codex: `codex mcp add viewer -- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"`
+
+5. Open `http://127.0.0.1:8898/` and follow the setup guide.
+
+For multi-line steps launched from PowerShell, save them in a Bash script and
+run `wsl -d <distro> -- bash /mnt/c/.../setup.sh`.
+
 ### From a clone
 
 Use this to run Delegatus from its source code.

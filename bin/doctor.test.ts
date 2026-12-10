@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { agentBinaryCandidates, findAgentBinary } from "./agent-binaries.mjs";
 import { doctorHost, doctorWhisperPython, runDoctor } from "./doctor.mjs";
 import { formatDoctor, runDoctorCommand } from "./doctor-command.mjs";
-import { CAPABILITY_IDS, type CapabilityReport, type DoctorHost, type Inspection } from "../src/lib/doctor/contracts";
+import { CAPABILITY_IDS, WSL_CAPABILITY_IDS, type CapabilityId, type CapabilityReport, type DoctorHost, type Inspection } from "../src/lib/doctor/contracts";
 
 const NOW = Date.UTC(2026, 9, 21, 12);
 
@@ -34,7 +34,7 @@ function fakeHost(platform: NodeJS.Platform = "linux") {
   return { host, entries, inspected };
 }
 
-function capability(report: CapabilityReport, id: typeof CAPABILITY_IDS[number]) {
+function capability(report: CapabilityReport, id: CapabilityId) {
   return report.capabilities.find(row => row.id === id)!;
 }
 
@@ -114,6 +114,46 @@ describe("read-only diagnostics registry", () => {
       expect(row.timedOut).toBe(false);
     }
     expect(JSON.stringify(report)).not.toContain(host.home);
+  });
+
+  test("WSL doctor checks linger and the Windows task without changing either, and gives both fixes", async () => {
+    const { host } = fakeHost();
+    host.env.WSL_DISTRO_NAME = "Ubuntu Dev";
+    let linger = "no";
+    let keepalive = "absent";
+    const calls: string[] = [];
+    host.wslService = { uid: 501, run: async (command, args) => {
+      calls.push(command);
+      if (command === "loginctl") {
+        expect(args).toEqual(["--no-ask-password", "show-user", "501", "--property=Linger", "--value"]);
+        return { code: 0, stdout: linger, stderr: "" };
+      }
+      expect(command).toBe("powershell.exe");
+      const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+      expect(script).toContain("Get-ScheduledTask");
+      expect(script).not.toMatch(/Register-ScheduledTask|Start-ScheduledTask|Unregister-ScheduledTask/);
+      return { code: 0, stdout: keepalive, stderr: "" };
+    } };
+    const read = () => runDoctor({ host });
+    const report = await read();
+    expect(report.capabilities.map(row => row.id)).toEqual([...CAPABILITY_IDS, ...WSL_CAPABILITY_IDS]);
+    expect(capability(report, "service.wsl.linger")).toMatchObject({ state: "degraded", reason: "WSL_LINGER_OFF" });
+    expect(capability(report, "service.wsl.keepalive")).toMatchObject({ state: "degraded", reason: "WSL_KEEPALIVE_MISSING" });
+    expect(calls.sort()).toEqual(["loginctl", "powershell.exe"]);
+    for (const locale of ["en", "uk"] as const) {
+      const formatted = formatDoctor(report, locale);
+      expect(formatted).toContain('sudo loginctl enable-linger "$(id -un)"');
+      expect(formatted).toContain("delegatus service install");
+    }
+    expect(JSON.stringify(report)).not.toContain("Ubuntu Dev");
+
+    linger = "yes";
+    keepalive = "inactive";
+    expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "degraded", reason: "WSL_KEEPALIVE_INACTIVE" });
+    keepalive = "ready";
+    for (const id of WSL_CAPABILITY_IDS) expect(capability(await read(), id)).toMatchObject({ state: "available", reason: null });
+    delete host.env.WSL_DISTRO_NAME;
+    expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "unknown", reason: "WSL_KEEPALIVE_UNKNOWN" });
   });
 
   test("a fresh host names missing prerequisites and leaves history independent", async () => {
@@ -211,7 +251,7 @@ describe("read-only diagnostics registry", () => {
       const source = await readFile(path.resolve("bin/doctor.mjs"), "utf8");
       const delayed = source.replace("DOCTOR_PROBE_TIMEOUT_MS = 1500", "DOCTOR_PROBE_TIMEOUT_MS = 6000");
       expect(delayed).not.toBe(source);
-      for (const name of ["agent-binaries.mjs", "login-service-status.mjs", "service-manager.mjs"]) await copyFile(path.resolve("bin", name), path.join(root, name));
+      for (const name of ["agent-binaries.mjs", "login-service-status.mjs", "service-manager.mjs", "wsl-environment.mjs", "wsl-service.mjs"]) await copyFile(path.resolve("bin", name), path.join(root, name));
       const modulePath = path.join(root, "doctor.mjs");
       await writeFile(modulePath, delayed);
       await expect(watchDoctorChild(modulePath)).rejects.toThrow("report and exit watchdog");
@@ -287,7 +327,7 @@ test("packaged CLI runs offline from another cwd without custody, updates or wri
     const bin = path.join(root, "package", "bin");
     const home = path.join(root, "home");
     await mkdir(bin, { recursive: true }); await mkdir(home);
-    for (const name of ["cli.mjs", "launcher-inherited-children.mjs", "doctor.mjs", "doctor-command.mjs", "agent-binaries.mjs", "launcher-deadline.mjs", "login-service-status.mjs", "service-manager.mjs"]) {
+    for (const name of ["cli.mjs", "launcher-inherited-children.mjs", "doctor.mjs", "doctor-command.mjs", "agent-binaries.mjs", "launcher-deadline.mjs", "login-service-status.mjs", "service-manager.mjs", "wsl-environment.mjs", "wsl-service.mjs"]) {
       await copyFile(path.resolve("bin", name), path.join(bin, name));
     }
     // These modules would fail if doctor entered any launcher path.

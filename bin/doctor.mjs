@@ -7,6 +7,9 @@ import path from "node:path";
 
 import { agentBinaryCandidates } from "./agent-binaries.mjs";
 import { inspectLoginService } from "./login-service-status.mjs";
+import { serviceContainer } from "./service-manager.mjs";
+import { detectWsl } from "./wsl-environment.mjs";
+import { inspectLinger, windowsKeepalive } from "./wsl-service.mjs";
 
 /** @typedef {import('../src/lib/doctor/contracts').DoctorHost} DoctorHost */
 /** @typedef {import('../src/lib/doctor/contracts').CapabilityStatus} CapabilityStatus */
@@ -39,9 +42,12 @@ async function inspect(file, kind, signal) {
 
 /** @returns {DoctorHost} */
 export function doctorHost() {
+  const { platform, env } = process;
+  const uid = process.getuid?.();
+  const wslService = uid !== undefined && !serviceContainer(env) && detectWsl({ platform, env }) ? { uid } : undefined;
   return {
-    home: homedir(), platform: process.platform, arch: process.arch, env: process.env,
-    now: Date.now, inspect,
+    home: homedir(), platform, arch: process.arch, env,
+    now: Date.now, inspect, wslService,
     loginService(signal) { return inspectLoginService(this, signal); },
     async viewer(port, signal) {
       // node:http connects directly, ignoring ambient proxies. HEAD runs no probes.
@@ -141,7 +147,7 @@ export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
     if (result === "unreadable") throw new Error("transcript source unreadable");
     return result === "present" ? ["available", null] : ["degraded", "TRANSCRIPT_ROOT_MISSING"];
   };
-  /** @type {Array<[CapabilityStatus['id'], Probe]>} */
+  /** @type {Array<[CapabilityStatus['id'], Probe, number?]>} */
   const probes = [
     ["engine.claude", engineProbe("claude")],
     ["engine.codex", engineProbe("codex")],
@@ -170,14 +176,29 @@ export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
     }],
     ["service.login", async signal => host.loginService ? host.loginService(signal) : ["unknown", "SERVICE_UNAVAILABLE"]],
   ];
-  const capabilities = await Promise.all(probes.map(async ([id, probe]) => {
+  if (host.wslService) {
+    const wsl = { ...host.wslService, env: host.env };
+    probes.push(["service.wsl.linger", async signal => {
+      const state = await inspectLinger(wsl, signal);
+      if (state === "yes") return ["available", null];
+      if (state === "no") return ["degraded", "WSL_LINGER_OFF"];
+      return ["unknown", "WSL_LINGER_UNKNOWN"];
+    }], ["service.wsl.keepalive", async signal => {
+      const state = await windowsKeepalive("inspect", wsl, signal);
+      if (state === "ready") return ["available", null];
+      if (state === "absent") return ["degraded", "WSL_KEEPALIVE_MISSING"];
+      if (state === "inactive") return ["degraded", "WSL_KEEPALIVE_INACTIVE"];
+      return ["unknown", "WSL_KEEPALIVE_UNKNOWN"];
+    }, 8000]);
+  }
+  const capabilities = await Promise.all(probes.map(async ([id, probe, deadlineMs = DOCTOR_PROBE_TIMEOUT_MS]) => {
     const start = host.now();
     const controller = new AbortController();
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
     /** @type {Promise<never>} */
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => { controller.abort(); reject(new Error("probe deadline")); }, DOCTOR_PROBE_TIMEOUT_MS);
+      timer = setTimeout(() => { controller.abort(); reject(new Error("probe deadline")); }, deadlineMs);
     });
     /** @type {CapabilityStatus['state']} */
     let state;

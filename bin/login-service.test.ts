@@ -7,6 +7,7 @@ import { loginServiceHost, renderLoginService, runServiceCommand, serviceEnviron
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
 import { managerConfigHome } from "./service-manager.mjs";
 import { readStartIdentity } from "./self-update-supervisor.mjs";
+import { detectWsl } from "./wsl-environment.mjs";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -25,10 +26,12 @@ function fixture(platform: "linux" | "darwin" = "linux") {
   const manager = { load: "not-found", enabled: "disabled", active: "inactive", fragment: "", graphical: true, loaded: false, disabled: false, environment: `XDG_CONFIG_HOME=${managerConfig}\n`, fail: "", priority: new Map<string, { cpu: string; io: string; file: string }>() };
   const host: ReturnType<typeof loginServiceHost> = {
     ...loginServiceHost(), platform, uid: 501, home, accountHome: home, container: false,
+    wsl: host => detectWsl({ ...host, exists: () => false, read: () => "" }),
     temp: path.join(base, "tmp"), bun: process.execPath,
     env: { PATH: path.dirname(process.execPath), XDG_CONFIG_HOME: path.join(home, "shell-config"), XDG_CACHE_HOME: path.join(home, "cache"), LLV_LANG: "en", NODE_ENV: "test" },
     live: () => false, portFree: async () => true,
-    run: async (_command, args) => {
+    run: async (command, args) => {
+      expect(command).toBe(platform === "linux" ? "systemctl" : "launchctl");
       calls.push(args);
       if (args.includes(manager.fail)) return { code: 1, stdout: "", stderr: "denied" };
       const cmd = platform === "linux" ? args[1] : args[0];
@@ -96,7 +99,7 @@ test("service commands refuse a checkout before launcher startup", () => {
   expect(result.stdout + result.stderr).not.toContain("Unknown option");
 });
 
-test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("packaged CLI installs and removes through a persistent manager stub in separate processes", () => {
+for (const wsl of [false, true]) test.skipIf(process.platform !== "linux" || process.getuid?.() === 0 || (!wsl && detectWsl(process)))(`packaged CLI on ${wsl ? "WSL" : "Linux"} installs and removes through persistent manager stubs in separate processes`, () => {
   const f = fixture();
   mkdirSync(path.join(f.root, "bin"));
   for (const name of readdirSync("bin").filter(name => name.endsWith(".mjs"))) copyFileSync(path.join("bin", name), path.join(f.root, "bin", name));
@@ -137,17 +140,149 @@ if (command === "daemon-reload") {
 }
 fs.writeFileSync(file, JSON.stringify(value));
 `, { mode: 0o755 });
+  const lifetime = path.join(f.base, "lifetime.json");
+  if (wsl) {
+    const stub = `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const file = ${JSON.stringify(lifetime)};
+const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { linger: false, task: false, enabled: 0, registered: 0, removed: 0 };
+const args = process.argv.slice(2);
+if (path.basename(process.argv[1]) === "loginctl") {
+  if (args[0] !== "--no-ask-password" || args[2] !== String(process.getuid())) process.exit(2);
+  if (args[1] === "show-user") console.log(state.linger ? "yes" : "no");
+  else if (args[1] === "enable-linger") { state.linger = true; state.enabled++; }
+  else process.exit(2);
+} else {
+  if (args[3] !== "-EncodedCommand") process.exit(2);
+  const script = Buffer.from(args[4], "base64").toString("utf16le");
+  if (!script.includes("$distro = 'Ubuntu'")) process.exit(2);
+  if (script.includes("Unregister-ScheduledTask")) {
+    if (state.task) { state.task = false; state.removed++; console.log("removed"); }
+    else console.log("absent");
+  } else if (script.includes("Register-ScheduledTask")) {
+    if (!state.task || !script.includes("if (-not $task) {")) { state.task = true; state.registered++; }
+    console.log("ready");
+  } else process.exit(2);
+}
+fs.writeFileSync(file, JSON.stringify(state));
+`;
+    for (const name of ["loginctl", "powershell.exe"]) writeFileSync(path.join(commands, name), stub, { mode: 0o755 });
+  }
   const runtime = path.join(f.base, "runtime"); mkdirSync(runtime, { mode: 0o700 });
   const env = { ...f.host.env, HOME: f.home, PATH: `${commands}:${f.host.env.PATH}:/usr/bin:/bin`, LLV_STATE_DIR: path.join(f.home, "state"), TMPDIR: path.join(f.base, "ephemeral"), XDG_RUNTIME_DIR: runtime, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
   mkdirSync(env.TMPDIR);
-  const command = (action: string) => spawnSync(process.execPath, [path.join(f.root, "bin/cli.mjs"), "service", action], { env, encoding: "utf8", timeout: 10000 });
-  expect(command("install")).toMatchObject({ status: 0, stderr: "" });
+  const command = (action: string) => spawnSync(process.execPath, [path.join(f.root, "bin/cli.mjs"), "service", action], { env: { ...env, WSL_DISTRO_NAME: wsl ? "Ubuntu" : "" }, encoding: "utf8", timeout: 10000 });
+  const installed = command("install");
+  expect(installed).toMatchObject({ status: 0, stderr: "" });
+  expect(installed.stdout.match(/^Service file:/gm)).toHaveLength(1);
+  if (wsl) expect(installed.stdout).toContain("Windows keepalive task is running");
   const first = readFileSync(callFile, "utf8").trim().split("\n").length;
   expect(command("install").status).toBe(0);
   const later = readFileSync(callFile, "utf8").trim().split("\n").slice(first).map(line => JSON.parse(line)[1]);
   expect(later).toEqual(["show", "show-environment", "show", "show", "show"]);
-  expect(command("remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
+  expect(command(wsl ? "uninstall" : "remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(command("remove").stdout).toContain("Not installed");
+  if (wsl) {
+    expect(JSON.parse(readFileSync(lifetime, "utf8"))).toEqual({ linger: true, task: false, enabled: 1, registered: 1, removed: 1 });
+  }
+});
+
+test("WSL install returns incomplete with both fixes and can retry after those prerequisites are met", async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu Dev";
+  const systemctl = f.host.run;
+  const attempts: string[] = [];
+  let linger = "no";
+  let interop = false;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") {
+      expect(args[0]).toBe("--no-ask-password");
+      if (args[1] === "enable-linger") return { code: 1, stdout: "", stderr: "denied" };
+      return { code: 0, stdout: linger, stderr: "" };
+    }
+    expect(command).toBe("powershell.exe");
+    attempts.push(Buffer.from(args.at(-1)!, "base64").toString("utf16le"));
+    if (!interop) throw Object.assign(new Error("interop unavailable"), { code: "ENOENT" });
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  expect(await f.run()).toBe(1);
+  expect(f.output.join("\n")).toContain('sudo loginctl enable-linger "$(id -un)"');
+  expect(f.output.join("\n")).toContain("setup is incomplete");
+  expect(f.output).toContain(attempts[0]);
+  expect(f.output.join("\n")).not.toContain("Already installed.");
+  expect(existsSync(f.file)).toBe(true);
+
+  linger = "yes";
+  expect(await f.run()).toBe(1);
+  interop = true;
+  expect(await f.run()).toBe(0);
+  expect(f.output.join("\n")).toContain("Windows keepalive task is running");
+  expect(f.mutations().filter(args => args[1] === "start")).toHaveLength(1);
+});
+
+test("WSL uninstall can retry a Windows cleanup after the Linux unit has been removed", async () => {
+  const f = fixture();
+  expect(await f.run()).toBe(0);
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  let interop = false;
+  let task = true;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    expect(command).toBe("powershell.exe");
+    expect(Buffer.from(args.at(-1)!, "base64").toString("utf16le")).toContain("Unregister-ScheduledTask -InputObject $task");
+    if (!interop) return { code: 1, stdout: "", stderr: "interop unavailable" };
+    const stdout = task ? "removed" : "absent";
+    task = false;
+    return { code: 0, stdout, stderr: "" };
+  };
+  expect(await f.run(["uninstall"])).toBe(1);
+  expect(existsSync(f.file)).toBe(false);
+  expect(task).toBe(true);
+  expect(f.output.join("\n")).toContain("Could not remove the WSL keepalive automatically.");
+  interop = true;
+  expect(await f.run(["uninstall"])).toBe(0);
+  expect(task).toBe(false);
+  expect(await f.run(["uninstall"])).toBe(0);
+});
+
+test.skipIf(process.platform === "win32")("WSL uninstall can retry after a concurrent install settles", async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let task = false;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") return { code: 0, stdout: "yes", stderr: "" };
+    expect(command).toBe("powershell.exe");
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    if (script.includes("Unregister-ScheduledTask")) {
+      task = false;
+      return { code: 0, stdout: "removed", stderr: "" };
+    }
+    entered.resolve();
+    await release.promise;
+    task = true;
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  const installing = f.run();
+  try {
+    await Promise.race([entered.promise, installing.then(() => { throw new Error("Install ended before Windows interop"); })]);
+    expect(await f.run(["uninstall"])).toBe(1);
+    expect(f.output.join("\n")).toContain("Another Delegatus service command is changing WSL settings.");
+    expect(existsSync(f.file)).toBe(true);
+  } finally {
+    release.resolve();
+    expect(await installing).toBe(0);
+  }
+  expect(task).toBe(true);
+  expect(await f.run(["uninstall"])).toBe(0);
+  expect(task).toBe(false);
+  expect(existsSync(f.file)).toBe(false);
 });
 
 test("Linux install captures only settings, preserves state identity and is idempotent across invocations", async () => {

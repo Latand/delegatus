@@ -7078,6 +7078,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "onboarding.overviewEntry": "Налаштувати рушії та агентів",
   "onboarding.engines.heading": "Ваші акаунти агентів",
   "onboarding.engines.lead": "Агенти працюють через програми нижче, за вашими підписками. Для початку досить одного акаунта з виконаним входом.",
+  "onboarding.engines.wsl": "Delegatus у WSL бачить лише програми агентів, встановлені всередині WSL. Встановіть агента й увійдіть до акаунта у WSL, навіть якщо вже користуєтеся ним у Windows.",
   "onboarding.engines.connected": "Підключено · {plan}",
   "onboarding.engines.connectedNoPlan": "Підключено",
   "onboarding.engines.signedOut": "Встановлено, вхід не виконано",
