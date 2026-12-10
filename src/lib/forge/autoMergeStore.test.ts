@@ -135,7 +135,7 @@ function completedLane(id: string): Pipeline {
   } as unknown as Pipeline;
 }
 
-test.each(["released", "replaced"] as const)("a deferred review-pass refresh respects %s delivery", async ownership => {
+test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
   resetAutoMergeForTests();
   const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
   const lane = missingPrLane("deferred-review-pass");
@@ -157,8 +157,9 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
   const suffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.\n";
   const resultBody = (head: string, outcome: string) => `${prefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${suffix}`;
   const original = resultBody(lane.baseRef, "Last fix re-checked with 1 findings left (P1: 1).");
+  const refreshed = resultBody(HEAD, "Review passed with no findings on this head.");
   let body = original;
-  let available = false;
+  let available = scenario === "lost-reply";
   let takeoverStarted = false;
   const calls: string[] = [];
   const exec: ExecPort = async (command, args) => {
@@ -167,7 +168,7 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
     if (command === "gh" && args[0] === "pr" && args[1] === "view") {
       if (!available) return { code: 1, stdout: "", stderr: "forge unavailable" };
       calls.push("view");
-      if (ownership === "replaced" && !takeoverStarted) {
+      if (scenario === "replaced" && !takeoverStarted) {
         takeoverStarted = true;
         const takeover = await takeoverPipelineDelivery("new-review-owner", lane.id, epoch, "continue delivery", null);
         expect(takeover.error).toBeUndefined();
@@ -179,13 +180,17 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
       calls.push("patch");
       const field = args.find(arg => arg.startsWith("body=@"))!;
       body = fs.readFileSync(field.slice("body=@".length), "utf8");
+      if (scenario === "lost-reply") {
+        available = false;
+        return { code: null, stdout: "", stderr: "response lost" };
+      }
       return { code: 0, stdout: "", stderr: "" };
     }
     throw new Error("unexpected PR refresh command");
   };
   try {
     expect(await ensureStagePullRequest(lane, review, exec)).toEqual({ ok: true });
-    expect(body).toBe(original);
+    expect(body).toBe(scenario === "lost-reply" ? refreshed : original);
     lane.state = "completed";
     lane.cursor = null;
     lane.closedAt = iso(T0);
@@ -194,7 +199,7 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
     expect(released.delivery).toMatchObject({ active: false, publish: "disabled", pendingPullRequestRefresh: {
       epoch, sha: HEAD, number: target.pr, kind: "review-pass",
     } });
-    if (ownership === "replaced") {
+    if (scenario === "replaced") {
       const comparison = buildPipeline({ id: "new-review-owner", task: released.task, project: released.project,
         repoDir: released.repoDir, stages: released.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
       assignPipelineDelivery(comparison, target, true);
@@ -208,7 +213,7 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
     await sweepAutoMerge(ports);
     const rows = loadPipelines();
     const pending = rows.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh;
-    if (ownership === "replaced") {
+    if (scenario === "replaced") {
       expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
       expect(calls).toEqual(["view"]);
       expect(body).toBe(original);
@@ -217,7 +222,7 @@ test.each(["released", "replaced"] as const)("a deferred review-pass refresh res
       expect(pending).toBeUndefined();
       await sweepAutoMerge(ports);
       expect(calls).toEqual(["view", "patch", "view"]);
-      expect(body).toBe(resultBody(HEAD, "Review passed with no findings on this head."));
+      expect(body).toBe(refreshed);
     }
   } finally { savePipelines([]); }
 });

@@ -61,6 +61,41 @@ test("a review pass leaves an unmarked PR body byte for byte", async () => {
   } finally { f.close(); }
 });
 
+test("a passing read-only audit leaves the previous head's marked result byte for byte", async () => {
+  const f = await publishedHeadFixture();
+  try {
+    const { pipeline, attempt, row } = f;
+    const stage = pipeline.stages[0]!;
+    const auditRole = { ...attempt.effectiveRole, roleId: "prod-auditor" as const, access: "read-only" as const };
+    stage.role = { roleId: auditRole.roleId };
+    stage.access = auditRole.access;
+    stage.effectiveRole = attempt.effectiveRole = auditRole;
+    attempt.verdict = { status: "pass", confidence: 1 };
+    attempt.report = {
+      seq: 1, at: f.h.ports.now(), actor: { kind: "agent", role: auditRole.roleId, conversationId: attempt.conversationId },
+      verdict: attempt.verdict, summary: "Audit completed.", calls: 1,
+      provenance: { head: row.headRefOid, branch: row.headRefName, uncommitted: [], pullRequest: null, outputs: [] },
+    };
+    const original = reviewBody("2".repeat(40), "Last fix re-checked with 1 findings left (P1: 1).");
+    let body = original;
+    const calls: string[][] = [];
+    const exec: ExecPort = async (command, args) => {
+      expect(command).toBe("gh");
+      calls.push(args);
+      if (isBodyPatch(args)) {
+        const field = args.find(arg => arg.startsWith("body=@"))!;
+        body = fs.readFileSync(field.slice("body=@".length), "utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      expect(args.slice(0, 3)).toEqual(["pr", "view", "17"]);
+      return { code: 0, stdout: JSON.stringify({ ...row, title: pipeline.task, body }), stderr: "" };
+    };
+    expect(await ensureStagePullRequest(pipeline, attempt, exec)).toEqual({ ok: true });
+    expect(body).toBe(original);
+    expect(calls.filter(isBodyPatch)).toHaveLength(0);
+  } finally { f.close(); }
+});
+
 
 test.each(["Checks corrected.", "Виправлено перевірки."])("PR refresh omits a localized fix report and records an advisory body hint (%s)", async result => {
   const f = await finalBudgetFixFixture();

@@ -7,7 +7,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { deliveryPullRequestRepository, githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalRepository } from "@/lib/forge/resolve";
-import { isReviewStage } from "@/lib/forge/autoMerge";
+import { isReviewGate } from "@/lib/roles/sizing";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
@@ -48,8 +48,9 @@ function passedReviewOfHead(pipeline: Pipeline, attempt: PipelineStageAttempt, h
   if (attempt.historical || attempt.verdict?.status !== "pass" || attempt.verdict.blocked || attempt.verdict.findings?.length
     || (attempt.reviewHeadSha ?? attempt.reviewedHead ?? attempt.report?.provenance.head) !== head) return false;
   const stage = pipeline.stages.find(candidate => candidate.id === pipeline.cursor?.stageId);
+  const role = attempt.effectiveRole.roleId;
   return stage !== undefined && pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1) === attempt
-    && isReviewStage(pipeline, stage);
+    && (isReviewGate(stage) || role === "reviewer" || role === "visual-critic");
 }
 
 const RESULT_START = "<!-- delegatus:latest-pipeline-result -->";
