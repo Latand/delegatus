@@ -47,7 +47,7 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
 import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -105,6 +105,7 @@ import {
 } from "./seatTickRefusal";
 import { SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickRefusalRun } from "./types";
 import type {
+  SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
   SeatTickOutstandingWake,
@@ -1283,7 +1284,7 @@ async function reconcileOutstandingWake(context: {
        still the one it was prepared for. A row that moved on belongs to the
        controller that moved it; a seat that moved is the next check's to
        release. */
-    if (context.refreshWake && state.accounting && !wake.dispatch?.legacy) {
+    if (context.refreshWake && state.accounting) {
       const payload = await context.refreshWake(state, wake);
       const accounting = tickAccounting(state.accounting.filename, context.project);
       const fresh = accounting.readState();
@@ -1510,6 +1511,10 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
  * controller imports, must not reference it at all. */
 const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
   (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
+const reconcileQuotaPendingRotation = async (project: string) =>
+  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project);
+const SEAT_QUOTA_CARD = "seat-quota-recovery";
+const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
 
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
@@ -2558,8 +2563,11 @@ async function check(
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation); }
-  catch { quotaHeld = true; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
+  let quotaReason: SeatQuotaWaitReason = "capacity";
+  const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+  catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
 
@@ -2706,17 +2714,55 @@ async function check(
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
 
+  const quotaCard = (open: boolean, detail: string, at: string) => {
+    if (legatus) return;
+    const state = readState(canonical);
+    if (!open && state.quotaAlarmPending === false) return;
+    // Record the obligation before the board write so an interruption or a
+    // refused close can be reconciled on the next tick.
+    const card = { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail } as const;
+    if (!open && state.quotaAlarmPending === undefined
+      && !standingSeatTickCard(loadTasksForList(statePath("tasks.json")), canonical, card)) {
+      writeState(canonical, { ...state, quotaAlarmPending: false });
+      return true;
+    }
+    if (!state.quotaAlarmPending) writeState(canonical, { ...state, quotaAlarmPending: true });
+    const updated = ensureCard(canonical, card, at);
+    if (open || !updated) return false;
+    writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
+    return true;
+  };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
     const active = sources.seatFor(canonical).active;
-    const replaced = quota && active && active.seatEpoch !== quota.seat.seatEpoch;
+    const replaced = quotaIncumbent && active?.path && active.seatEpoch !== quotaIncumbent.seatEpoch;
+    const owed = (quota?.state === "owed" || quota?.state === "submitted") && quota.seat.seatEpoch === active?.seatEpoch;
     const detail = replaced ? "Seat changed during quota recovery. Pending input follows the normal seat handoff."
-      : `Seat quota recovery retains the unanswered request. ${quotaDiagnostic ?? quota?.reason ?? "Capacity or control evidence pending"}; provider reset ${quota?.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}`;
-    ensureCard(canonical, { ref: "seat-quota-recovery", kind: "host-recovery", state: replaced ? "resolved" : "open", detail }, new Date(sources.now()).toISOString());
-    const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
+      : [SEAT_QUOTA_WAIT, quotaDiagnostic ?? (owed ? quota.reason : "Capacity or control evidence pending."),
+        owed ? `The unanswered request is retained. Provider reset ${quota.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}.` : null].filter(Boolean).join(" ");
+    const at = new Date(sources.now()).toISOString();
+    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at));
+    if (legatus) await seatTickMutation("quota alarm", () => {
+      const state = readState(canonical);
+      const current = sources.seatFor(canonical).active;
+      if (current?.seatEpoch !== active?.seatEpoch) return;
+      const quotaAlarm = !replaced && active?.conversationId ? { seatEpoch: active.seatEpoch, reason: quotaReason } : undefined;
+      if (state.quotaAlarm?.seatEpoch !== quotaAlarm?.seatEpoch || state.quotaAlarm?.reason !== quotaAlarm?.reason) {
+        writeState(canonical, { ...state, quotaAlarm, lastCheckAt: at });
+      }
+    });
+    const record: SeatTickRunRecord = { schemaVersion: 1, at, project: canonical,
       seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
     appendRecord(record); return record;
+  }
+  if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
+    await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
+    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending };
+  }
+  if (sources.recoverQuota && legatus && readState(canonical).quotaAlarm) {
+    await seatTickMutation("quota alarm", () => writeState(canonical, { ...readState(canonical), quotaAlarm: undefined }));
+    settled = { ...settled, quotaAlarm: undefined };
   }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;

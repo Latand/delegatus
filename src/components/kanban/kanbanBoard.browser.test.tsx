@@ -23879,6 +23879,82 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
 
+  browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const { LEGATUS_POLL_MS } = await import("@/components/legatus/useLegatusScreen");
+    const out = path.join(OUT, "quota-wait");
+    const work = path.resolve(".artifacts/legatus-quota-wait-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const sockets = ownedBrowserSocketEnvironment();
+    const readings: Record<string, unknown> = {};
+    try {
+      const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      try {
+        for (const width of [390, 1440]) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+          const phone = width === 390;
+          const viewport = { width, height: phone ? 844 : 900 };
+          const at = new Date("2026-12-09T10:00:00Z");
+          const { context, page, pageErrors } = await openFixture(browser,
+            `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2`,
+            viewport, theme, lang, "reduce", phone, 1, at, at);
+          try {
+            await page.waitForSelector("[data-needs-you-fixture-ready]", { state: "attached" });
+            await page.evaluate(() => {
+              const browserWindow: Window = window;
+              const fixtureFetch = browserWindow.fetch;
+              browserWindow.fetch = async (input, init) => {
+                const response = await fixtureFetch(input, init);
+                if (input !== "/api/legatus" || !response.ok || (init?.method ?? "GET") !== "GET") return response;
+                const waiting = document.documentElement.hasAttribute("data-fixture-quota-wait");
+                return Response.json({ ...await response.json(), quotaWait: waiting ? "no-candidate" : null });
+              };
+              document.documentElement.setAttribute("data-fixture-quota-wait", "");
+            });
+            await page.clock.runFor(1_000);
+            if (phone) {
+              await page.locator('[data-mobile2-open="projects"]').click();
+              await page.clock.runFor(500);
+              await page.locator("[data-mobile2-legatus]").click();
+            } else {
+              const dismiss = page.locator("[data-attention-toast-dismiss]");
+              if (await dismiss.count()) await dismiss.first().click();
+              await page.locator("[data-attention-count]").click();
+            }
+            await page.clock.runFor(1_000);
+            const screen = page.locator('[data-legatus-screen="running"]');
+            await screen.waitFor();
+            expect(await screen.locator(phone ? "[data-legatus-column-flow]" : "[data-legatus-grid-column]").count()).toBe(1);
+            const warning = screen.locator('[data-legatus-quota-wait][role="status"]');
+            for (const [phase, waiting] of [["appeared", true], ["recovered", false], ["returned", true]] as const) {
+              if (phase !== "appeared") {
+                await page.evaluate((value) => document.documentElement.toggleAttribute("data-fixture-quota-wait", value), waiting);
+                await page.clock.runFor(LEGATUS_POLL_MS);
+              }
+              await warning.waitFor({ state: waiting ? "visible" : "detached" });
+              const name = `${width}-${lang}-${theme}-${phase}`;
+              if (waiting) {
+                const reading = await warning.evaluate((node) => {
+                  const box = node.getBoundingClientRect();
+                  return { text: node.textContent?.trim(), whole: box.top >= 0 && box.bottom <= innerHeight &&
+                    box.left >= 0 && box.right <= innerWidth && node.scrollWidth <= node.clientWidth };
+                });
+                expect(reading).toEqual({ text: translate(lang, "legatus.quotaWait.no-candidate"), whole: true });
+                readings[name] = reading;
+              } else {
+                readings[name] = { visible: false };
+              }
+              await page.screenshot({ path: path.join(out, `${name}.png`) });
+              expect(pageErrors).toEqual([]);
+            }
+          } finally { await context.close(); }
+        }
+        fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+      } finally { await browser.close(); }
+    } finally { sockets.close(); server.stop(); }
+  }, 120_000);
+
   /* «Needs you» holds forms only (docs/design/needs-attention.md; operator, 2026-12-04). `?legatus=empty&scenario=stops`
      puts six stopped lanes, two secret requests and one form on the installation: the column lists the form and the two
      requests, each request in two lines that open into its entry form, and the island, the tab, the rail and the phone's
@@ -47140,7 +47216,10 @@ describe("the Settings window", () => {
 });
 
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
-   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
+   Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the desktop", async () => {
@@ -49308,7 +49387,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
     { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
-    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: the critic and the orchestrator still need Claude", uk: "Ролі · лише Antigravity: критикові й оркестратору ще потрібен Claude" } },
+    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
     { token: "roles-changed", label: { en: "Roles · Builder pointed at Antigravity, which is not signed in", uk: "Ролі · розробника призначено на Antigravity, де входу немає" } },

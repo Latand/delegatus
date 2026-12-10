@@ -3433,6 +3433,24 @@ const MAPPING_FRAMES: SettingsFrame[] = [
     steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
   { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
     steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  /* The banner is withheld while the reading behind it is stale: the same Codex sign-out as the frame above, with Claude's
+     quota reading stale. The rows still say Codex is not connected, and the way to connect it stays on them. */
+  { surface: "window", name: "agent-mapping-stale-no-banner", scene: "mapping-codex-absent-stale", section: "roles",
+    steps: async (page) => { await mappingAnswered(page); if (await page.locator("[data-mapping-banner], [data-mapping-move]").count()) throw new Error("the banner is offered on a stale reading"); await page.locator("[data-mapping-row] [data-mapping-connect='codex']").first().waitFor(); },
+    defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  /* A row moves onto Antigravity only after the person confirms: the step names the row and Gemini, takes the focus on
+     «Keep as is», and writes nothing until «Move to Gemini». */
+  { surface: "window", name: "agent-mapping-antigravity-confirm", scene: "mapping-connected", section: "roles",
+    steps: async (page) => {
+      await mappingAnswered(page);
+      await page.locator("[data-mapping-row='builder'] [data-engine-segment='antigravity']").click();
+      const confirm = page.locator("[data-mapping-agy-confirm]");
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      if (!(await page.locator("[data-mapping-agy-no]").evaluate((node) => node === document.activeElement))) throw new Error("Keep as is does not hold the focus");
+      if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
+      await noSidewaysScroll(page);
+    }, defining: "[data-mapping-agy-confirm]" },
   { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
     steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
     defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },

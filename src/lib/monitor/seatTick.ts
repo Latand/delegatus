@@ -19,6 +19,7 @@ import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
 import type { EffectiveSeatTickSettings } from "./seatTickSettings";
 import {
   SEAT_TICK_ANNOUNCED_DEPLOYS_LIMIT,
+  SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT,
   SEAT_TICK_REPORTED_STALLS_LIMIT,
   SEAT_TICK_CHILDREN_SHOWN_LIMIT,
   SEAT_TICK_REPORTS_OWED_LIMIT,
@@ -2408,6 +2409,10 @@ export function seatTickWakeCommitPlan(
   const reportedStalls = items.flatMap((item) => item.stallToken ? [item.stallToken] : []);
   /* The pressure episode this wake names, credited once the item is seen. */
   const disk = items.find((item) => item.diskPressureEpisode && item.itemVersion);
+  /* Telegram failure signals the wake carries: the landing records them, so
+     a successor after rotation is not woken for them again. */
+  const telegramFailuresShown = items.filter(item => item.kind === "signal" && item.id.startsWith("prototype-telegram:") && item.itemVersion)
+    .map(item => ({ id: item.id, version: item.itemVersion! }));
   const acknowledgmentLines = items.flatMap(item => {
     const keys = [
       ...(item.kind === "child" ? (item.outcomeIds?.length ? item.outcomeIds : [item.outcomeId ?? item.id])
@@ -2439,6 +2444,7 @@ export function seatTickWakeCommitPlan(
     ...response, proposal: false, reasons: verdict.reasons.map((reason) => reason.kind), fingerprint, eventsThrough: deliveredThrough, children, announcedLanes, announcedDeploys, announcedMaintenance, shownChildren, ...note,
     ...(verdict.activeStallTokens ? { activeStallTokens: verdict.activeStallTokens } : {}),
     ...(disk ? { diskPressure: { episode: disk.diskPressureEpisode!, version: disk.itemVersion! } } : {}),
+    ...(telegramFailuresShown.length ? { telegramFailuresShown } : {}),
     itemsShown: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])]), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version))],
     itemLines: [...pageRows.flatMap(row => [row.item.itemVersion!, ...(row.item.creditVersions ?? [])].map(version => ({ version, line: redactMonitorText(row.line) }))), ...items.flatMap(item => [item.itemVersion, ...(item.creditVersions ?? [])].filter((version): version is string => !!version)
       .map(version => ({ version, line: redactMonitorText(item.manifestLine ?? seatTickBullet(item)) })))],
@@ -2550,6 +2556,7 @@ export function seatTickWakeCommit(
     harvestedChildren: harvested(state.harvestedChildren, commit.children),
     childrenShown: childrenShown(state.childrenShown ?? [], commit.shownChildren ?? []),
     ...(commit.diskPressure && agendaVersions.includes(commit.diskPressure.version) ? { diskPressureShown: commit.diskPressure.episode } : {}),
+    ...telegramFailuresLanded(state, commit, agendaVersions),
     ...(formPageAfter ? { formPageAfter } : {}),
     itemsShown: mergeAgendaVersions(state.itemsShown ?? [], agendaVersions.map(version => reminderDeliveredVersion(version, now)), commit.activeStallTokens, now),
     announcedLanes: announced(state.announcedLanes ?? [], commit.announcedLanes ?? []),
@@ -2565,6 +2572,17 @@ export function seatTickWakeCommit(
       : {}),
     ...(owed ?? {}),
   };
+}
+
+/** Credit the failure occurrence carried by the wake, even if the form has
+    since retried under the same send key. Rotation keeps this bounded ledger. */
+function telegramFailuresLanded(state: SeatTickProjectState, commit: SeatTickWakeCommit, agendaVersions: readonly string[]): Pick<SeatTickProjectState, "telegramFailuresShown"> {
+  const landed = (commit.telegramFailuresShown ?? []).filter(entry => agendaVersions.includes(entry.version)).map(entry => entry.id);
+  if (!landed.length) return {};
+  const wake = state.outstandingWake;
+  const recipient = { conversationId: wake?.conversationId ?? null, seatEpoch: wake?.seatEpoch ?? state.seatEpoch ?? null };
+  const kept = (state.telegramFailuresShown ?? []).filter(entry => !landed.includes(entry.id));
+  return { telegramFailuresShown: [...kept, ...landed.map(id => ({ id, ...recipient }))].slice(-SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT) };
 }
 
 /** Keep each lane announcement until source eligibility expires. Deployments
