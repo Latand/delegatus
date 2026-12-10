@@ -155,3 +155,54 @@ test("the registry's proof admits an operator-origin root and refuses an externa
   expect(roleMemoryCollection()?.snapshot() ?? []).toEqual([]);
   expect(await call(lesson("project"), caller(operator))).toMatchObject({ ok: true, left: [{ scope: `project:${project}` }] });
 });
+
+test("D6a: an owner relay run is the operator's root, launched with project and machine rules and leaving lessons there; requester and guest runs are refused", async () => {
+  chooseSource("active");
+  const { externalRelayFile } = await import("@/lib/externalRelay/store");
+  const { learnedRulesForLaunchProfile } = await import("@/lib/memory/roleLaunch");
+  const registry = new AgentRegistry(path.join(sandbox, `relay-registry-${state}.json`), undefined, undefined, { sqliteMode: "off" });
+  // A relay run launches through the operator capability: an operator-origin root with the target's project (ownerRun.ts, autonomousConversation.ts).
+  const begun = registry.beginSpawnRequest({ engine: "codex", cwd: "/repo", origin: { kind: "operator" }, explicitProject: project,
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Relay · Fixture clone" }) });
+  if (begun.kind !== "created") throw new Error("expected a fresh admission");
+  expect(begun.receipt.launchProfile.learnedRules).toEqual({ project, roleId: null, reader: "operator" });
+  const settled = registry.settleSpawn(begun.receipt.launchId, { key: { engine: "codex", sessionId: "relay-run" }, artifactPath: "/sessions/relay-run.jsonl",
+    cwd: "/repo", accountId: "account", status: "live", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+  if (settled.kind !== "settled") throw new Error("settlement conflict");
+  const relayRun = settled.conversation.id;
+  const ledger = (turn: Record<string, unknown>) => {
+    fs.mkdirSync(path.dirname(externalRelayFile("runs")), { recursive: true });
+    fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [{ requestId: "relay-request", leaseId: "relay-lease", relayId: "paired",
+      targetId: "clone", childPid: null, childIdentity: null, ownerPid: null, ownerIdentity: null, runDir: "", startedAt: "2026-12-10T12:00:00.000Z",
+      conversationId: relayRun, ownerTurn: { clientAttemptId: "relay-attempt", ...turn } }] }));
+  };
+  const api = (kind: string) => createMcpToolService(viewerMcpBindings(undefined, undefined, {
+    callerAttribution: () => ({ kind, conversationId: relayRun, role: null }),
+    authorizedSeats: () => [],
+    operatorConversation: (asked: string) => operatorConversationFromSnapshot(registry.readOnlySnapshot(), asked),
+    listPipelineRecords: () => [],
+  } as never), new MemoryMcpReceiptStore());
+  const entry = (tier: "owner" | "requester") => ({ entry: { id: `${tier}-entry`, kind: tier === "owner" ? "paired-owner" : "requester", tier, project, label: "Fixture" } });
+
+  for (const [name, turn] of [["requester", entry("requester")], ["guest", { rawRequest: { delivery: "guest" } }]] as const) {
+    ledger(turn);
+    for (const kind of ["gateway", "agent"]) for (const scope of ["project", "machine"])
+      expect([name, kind, scope, await call(lesson(scope), api(kind))]).toMatchObject([name, kind, scope, { ok: false, details: { code: "LESSON_RELAY_REQUESTER" } }]);
+  }
+  expect(roleMemoryCollection()?.snapshot() ?? []).toEqual([]);
+
+  ledger(entry("owner"));
+  const machineRule = "Pin a closed control port before running any suite on this machine.";
+  expect(await call(lesson("project"), api("gateway"))).toMatchObject({ ok: true, project, left: [{ scope: `project:${project}`, state: "active" }] });
+  expect(await call(lesson("machine", machineRule), api("agent"))).toMatchObject({ ok: true, left: [{ scope: "machine", state: "active" }] });
+  const rules = (roleMemoryCollection()?.snapshot() ?? []).filter(row => row.kind === "rule");
+  expect(rules.map(row => row.kind === "rule" ? [row.scope, row.source] : null).sort((a, b) => String(a?.[0]).localeCompare(String(b?.[0])))).toEqual([
+    ["machine", { origin: "operator", project, roleId: null, fixRound: false, conversationId: relayRun }],
+    [`project:${project}`, { origin: "operator", project, roleId: null, fixRound: false, conversationId: relayRun }],
+  ]);
+  // The next run's launch selector receives both levels.
+  const block = await learnedRulesForLaunchProfile(begun.receipt.launchProfile);
+  expect(block).toContain(rule);
+  expect(block).toContain(machineRule);
+  expect(block).toContain("1 project · 1 machine");
+});

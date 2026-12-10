@@ -62,7 +62,7 @@ import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
@@ -3284,7 +3284,15 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     const operator = () => {
       if (!caller.conversationId || caller.role || !operatorMemoryEnabled()) return null;
       const found = (dependencies.operatorConversation ?? productionOperatorConversation)(caller.conversationId);
-      return found ? { project: found.project, conversationId: caller.conversationId } : null;
+      if (!found) return null;
+      /* Every relay run launches through the operator capability, so its root
+         carries the operator stamp. The owner's run is the operator's root
+         (clone-telegram-hands.md D6a); a trusted requester's or a guest's
+         run is not, live or settled. */
+      const principal = relayRunPrincipal(caller.conversationId);
+      if (principal === "requester" || principal === "guest" || hasRequesterRelayCustody(caller.conversationId))
+        throw new RoleMemoryRefusal("LESSON_RELAY_REQUESTER", "a trusted requester's or guest's relay run cannot leave lessons");
+      return { project: found.project, conversationId: caller.conversationId };
     };
     if (caller.kind === "manager" && !seat) throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this caller has no active project designation");
     if (caller.kind === "gateway" && !seat) {
