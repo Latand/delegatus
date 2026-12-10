@@ -266,7 +266,7 @@ export async function runSeatAutoRotation(
       const rotate = ports.rotate ?? (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation;
       const result = await rotate({ project: input.project, clientRequestId: seatAutoRotationKey(a.id), expectedIncumbentSeatEpoch: a.seatEpoch,
         handoffNotes: `Automatic rotation at the context threshold: ${a.tokens} of ${a.windowTokens} tokens (${Math.round(a.tokens / a.windowTokens * 100)}%, provider-reported); threshold ${a.thresholdPercent}%.` }, undefined, null,
-      { autonomous: true, seatRecovery: true, replacementHold, automaticReplacement: { conversationId: a.conversationId, seatEpoch: a.seatEpoch } });
+      { autonomous: true, seatRecovery: true, replacementHold, automaticReplacement: { conversationId: a.conversationId, seatEpoch: a.seatEpoch, recheckCapacity: true } });
       current = sources.seatFor(input.project).active;
       if (result.body.code === "launch_held_for_update" || result.body.code === "AUTO_UPDATE_DRAIN") return "auto-rotation: held for the automatic update";
       if (result.body.code === "rotation_turn_unsettled") return "auto-rotation: waiting for the incumbent turn to end";

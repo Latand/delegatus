@@ -222,13 +222,14 @@ function obligationId(row: Pick<SeatQuotaObligation, "project" | "seat" | "cutAt
 const quotaRotationPrefix = (row: SeatQuotaObligation) => `quota-rotation-${digest(row.id)}-`;
 
 /** Prepare credential reads outside the seat writer. The returned check joins
- * the original reservation to current account, binding and quota evidence. */
-export async function prepareSeatQuotaTargetCheck(pending: OrchestratorSeat,
+ * an automatic replacement's receipt to its current account, binding and quota evidence. */
+export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorSeat,
   launch: { conversationId: string; launchId?: string | null }) {
   const { intent, project, engine, model } = pending;
   const legacy = /^quota-(reserve|rotation)-/.test(intent.clientRequestId);
   const reservedAccount = intent.automaticReplacement?.quotaAccountId;
-  if (!reservedAccount && !legacy) return null;
+  const recheckCapacity = intent.automaticReplacement?.recheckCapacity === true;
+  if (!reservedAccount && !legacy && !recheckCapacity) return null;
   const registry = agentRegistry();
   const initialReceipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
   const target = reservedAccount ?? initialReceipt?.accountId;

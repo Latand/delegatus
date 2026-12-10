@@ -280,8 +280,10 @@ export async function resolveHealthySpawnAccount(
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
   const selectionTime = Date.now();
-  const accounts = named === null ? claudeAccounts.filter(account =>
-    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity !== "exhausted") : claudeAccounts;
+  const accounts = named === null ? claudeAccounts.filter(account => {
+    const capacity = accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity;
+    return ranking ? capacity === "available" : capacity !== "exhausted";
+  }) : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no

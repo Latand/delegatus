@@ -378,7 +378,8 @@ const result = await rotate({
   project, clientRequestId: `seat-autorotate-${sha256(attempt.id)}`,   // 80 chars, inside 8–128
   expectedIncumbentSeatEpoch: seat.seatEpoch,
   handoffNotes: `Automatic rotation at the context threshold: ${tokens} of ${windowTokens} tokens (${percent}%, provider-reported); threshold ${thresholdPercent}%.`,
-}, undefined, null, { autonomous: true });
+}, undefined, null, { autonomous: true, seatRecovery: true,
+  automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, recheckCapacity: true } });
 ```
 
 That is the path `rotate_orchestrator` reaches, unchanged: the same compacted
@@ -392,6 +393,16 @@ binding as for any rotation. `actor: null` records no human trigger, and the
 `seat-autorotate-` prefix on the seat's `intent.clientRequestId` is what marks
 the rotation as automatic in the seat history, which is how auth recovery
 recognises its own (`seatAuthRecovery.ts:225`).
+
+Automatic context and authentication rotations carry a durable capacity
+recheck marker. After the spawn receipt settles, activation and pending-launch
+reconciliation verify that receipt's account is still allowed and has fresh
+capacity before transferring seat authority. A lost check keeps the incumbent
+and reports the reason through the rotation's existing notice. Direct seat
+spawns and project-bound stage launches share `selectProjectAccount`. In the
+Claude health continuation used by direct spawns, capacity-ranked automatic
+choices pass only candidates with verified headroom, so stale quota on a
+primary cannot displace a live fallback.
 
 ### 6.2 Outcomes
 

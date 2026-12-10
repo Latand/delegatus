@@ -120,11 +120,13 @@ describe("seat auto-rotation through production seams", () => {
     for (let i = 0; i < 3; i++) { f.advance(5); await f.check(); }
     expect(f.spawns).toHaveLength(1); expect(f.cards()).toHaveLength(1); expect(f.reports()).toHaveLength(1);
   }));
-  test.each(["available", "spent before reservation"] as const)("context rotation through production spawn with capacity %s", capacity => fixture(async f => {
+  test.each(["available", "spent before reservation", "spent after receipt"] as const)("context rotation through production spawn with capacity %s", capacity => fixture(async f => {
     const { productionSpawnCommandDependencies: spawn } = await import("@/lib/agent/spawnCommand");
     const { productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
     const original = { ...spawn };
     const env = { ...process.env };
+    const { spyOn } = await import("bun:test");
+    const nowSpy = spyOn(Date, "now").mockReturnValue(TS);
     let launched = false;
     let deferredWork: Promise<void> | undefined;
     let finish!: () => void;
@@ -139,11 +141,13 @@ describe("seat auto-rotation through production seams", () => {
       engineReadiness: () => "connected",
       assertStructuredRuntime: () => {},
       resolveHealthySpawnAccount: async () => {
+        const sample = f.registry.quotaObservations("claude").find(row => row.accountId === account.accountId)!;
+        sample.observedAt = sample.authCheckedAt = new Date(TS).toISOString();
+        sample.limits!.capturedAt = Math.floor(TS / 1000);
         if (capacity === "spent before reservation") {
-          const sample = f.registry.quotaObservations("claude").find(row => row.accountId === account.accountId)!;
           sample.limits!.weekly = { usedPercent: 100, resetsAt: sample.limits!.session!.resetsAt };
-          f.registry.recordQuotaObservation(sample);
         }
+        f.registry.recordQuotaObservation(sample);
         return account;
       },
       resolveSpawnAccount: () => account,
@@ -168,15 +172,27 @@ describe("seat auto-rotation through production seams", () => {
           conversationId: input.receipt.conversationId, launched: true, retrySafe: false, initialMessage: "delivered", state: "settled" };
       },
     });
-    f.command.spawn = productionSeatCommandDependencies.spawn;
+    const productionSpawn = productionSeatCommandDependencies.spawn;
+    f.command.spawn = async body => {
+      const result = await productionSpawn(body);
+      if (capacity === "spent after receipt") {
+        const sample = f.registry.quotaObservations("claude").find(row => row.accountId === account.accountId)!;
+        sample.observedAt = sample.authCheckedAt = new Date(TS).toISOString();
+        sample.limits!.weekly = { usedPercent: 100, resetsAt: sample.limits!.session!.resetsAt };
+        sample.limits!.capturedAt = Math.floor(TS / 1000);
+        f.registry.recordQuotaObservation(sample);
+      }
+      return result;
+    };
     f.command.engineReadiness = () => "connected";
     f.command.startBoardReport = () => {};
     f.command.stampRegistryIdentity = () => {};
     try {
       const checked = await f.check();
-      if (capacity === "spent before reservation") {
-        expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "failed", error: expect.stringContaining("no allowed claude account has capacity") });
-        expect(checked?.detail).toContain("no allowed claude account has capacity");
+      if (capacity !== "available") {
+        const reason = capacity === "spent before reservation" ? "no allowed claude account has capacity" : "no longer has verified, allowed quota capacity";
+        expect(f.state().autoRotation?.lastAttempt).toMatchObject({ state: "failed", error: expect.stringContaining(reason) });
+        expect(checked?.detail).toContain(reason);
         expect(f.active().conversationId).toBe(f.original.conversationId);
         expect(deferredWork).toBeUndefined();
         expect(f.cards()).toHaveLength(1);
@@ -195,6 +211,7 @@ describe("seat auto-rotation through production seams", () => {
     } finally {
       await deferredWork?.catch(() => {});
       Object.assign(spawn, original);
+      nowSpy.mockRestore();
       for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
       Object.assign(process.env, env);
     }

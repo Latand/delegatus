@@ -27,7 +27,7 @@ export interface OrchestratorSeatIntent {
   /** Terminal error of the last completion attempt; null while none failed. */
   error: string | null;
   /** Trusted automatic-rotation fence, retained when the launching request dies. */
-  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string };
+  automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string; recheckCapacity?: true };
 }
 
 /**
@@ -257,7 +257,8 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
         && Number.isSafeInteger(intent.automaticReplacement.seatEpoch) && intent.automaticReplacement.seatEpoch > 0
         ? { automaticReplacement: { conversationId: intent.automaticReplacement.conversationId, seatEpoch: intent.automaticReplacement.seatEpoch,
           ...(typeof intent.automaticReplacement.quotaAccountId === "string" && intent.automaticReplacement.quotaAccountId
-            ? { quotaAccountId: intent.automaticReplacement.quotaAccountId } : {}) } } : {}),
+            ? { quotaAccountId: intent.automaticReplacement.quotaAccountId } : {}),
+          ...(intent.automaticReplacement.recheckCapacity === true ? { recheckCapacity: true as const } : {}) } } : {}),
     },
     designatedAt: seat.designatedAt,
     activatedAt: seat.activatedAt ?? null,

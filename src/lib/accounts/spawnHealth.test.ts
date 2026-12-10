@@ -212,6 +212,55 @@ test("production Claude health selection keeps fallback behind every healthy pri
   }
 });
 
+test("capacity-ranked Claude context selection keeps verified fallback headroom over stale primary health", async () => {
+  const { createManagedClaudeAccount } = await import("./claude");
+  const { accountProjectBindings, bindAccountToProject } = await import("./projectBindings");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { resolveHealthySpawnAccount } = await import("./manager");
+  removeStateDir();
+  const project = "repo-context-capacity-health";
+  const now = NOW;
+  const nowSpy = spyOn(Date, "now").mockReturnValue(now);
+  let primary!: ClaudeAccount;
+  let fallback!: ClaudeAccount;
+  const fetchBefore = globalThis.fetch;
+  try {
+    primary = createManagedClaudeAccount("account-primary", undefined, { id: "account-primary" });
+    fallback = createManagedClaudeAccount("account-fallback", undefined, { id: "account-fallback" });
+    for (const [candidate, token] of [[primary, "primary-token"], [fallback, "fallback-token"]] as const) {
+      fs.writeFileSync(path.join(candidate.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+        ["access" + "Token"]: token, expiresAt: now + 60_000,
+      } }), { mode: 0o600 });
+    }
+    bindAccountToProject("claude", primary.id, project, () => new Date(NOW).toISOString());
+    bindAccountToProject("claude", fallback.id, project, () => new Date(NOW).toISOString(), true);
+    const registry = agentRegistry();
+    const reset = Math.floor(now / 1000) + 3600;
+    const observation = (accountId: string, usedPercent: number, observedAt: number) => ({
+      engine: "claude" as const, accountId, authenticated: true,
+      authCheckedAt: new Date(observedAt).toISOString(), observedAt: new Date(observedAt).toISOString(), bootId: "context-capacity-health",
+      limits: { session: { usedPercent, resetsAt: reset },
+        weekly: { usedPercent, resetsAt: reset + 3600 }, plan: "max", capturedAt: Math.floor(observedAt / 1000) },
+      provenance: { source: "live" as const, reason: null, staleSince: null },
+    });
+    registry.recordQuotaObservations([
+      observation(primary.id, 12, now - 10 * 60_000), observation(fallback.id, 45, now),
+    ]);
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get("authorization");
+      return token === "Bearer primary-token" ? new Response(null, { status: 503 })
+        : Response.json({ five_hour: { utilization: 0.45, resets_at: new Date(reset * 1000).toISOString() },
+          seven_day: { utilization: 0.45, resets_at: new Date((reset + 3600) * 1000).toISOString() } });
+    }) as typeof globalThis.fetch;
+    const selection = await resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery");
+    expect(selection.accountId).toBe(fallback.id);
+  } finally {
+    nowSpy.mockRestore();
+    globalThis.fetch = fetchBefore;
+    removeStateDir();
+  }
+});
+
 for (const primaryHealth of ["current", "last-known", "unavailable"] as const) {
   test(`Claude health ranks a ${primaryHealth} primary before fallback preference`, async () => {
     const primary = account("zzz-primary", NOW + 60_000);

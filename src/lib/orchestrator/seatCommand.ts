@@ -48,7 +48,7 @@ import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
-import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatQuotaTargetCheck } from "@/lib/monitor/seatQuotaRecovery";
+import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
   boundHistoryBody,
@@ -599,8 +599,10 @@ async function activate(
   const observed = orchestratorSeatFor(input.project);
   const observedPending = observed.pending?.intent.clientRequestId === input.clientRequestId ? observed.pending : null;
   const observedFence = observedPending?.intent.automaticReplacement;
-  const quotaTarget = observedFence && observedPending ? await prepareSeatQuotaTargetCheck(observedPending, input) : null;
-  const quotaPorts = quotaTarget && !admission?.replacementHold ? defaultSeatQuotaRecoveryPorts() : null;
+  const capacityTarget = observedFence && observedPending ? await prepareSeatReplacementCapacityCheck(observedPending, input) : null;
+  const quotaRecoveryIntent = !!observedFence?.quotaAccountId
+    || /^quota-(reserve|rotation)-/.test(observedPending?.intent.clientRequestId ?? "");
+  const quotaPorts = capacityTarget && quotaRecoveryIntent && !admission?.replacementHold ? defaultSeatQuotaRecoveryPorts() : null;
   const incumbent = observed.active;
   const quotaTurn = quotaPorts && incumbent?.conversationId
     ? await quotaPorts.observe(input.project, { ...incumbent, conversationId: incumbent.conversationId }) : null;
@@ -625,8 +627,8 @@ async function activate(
       refused = { status: 409, body: { code: "incumbent_changed", error } };
       return { kind: "missing" } as const;
     }
-    if (quotaTarget) {
-      const { eligible, launchId, terminal } = quotaTarget(Date.parse(dependencies.now()));
+    if (capacityTarget) {
+      const { eligible, launchId, terminal } = capacityTarget(Date.parse(dependencies.now()));
       if (!eligible || !input.path) {
         const error = eligible ? "Waiting for the quota replacement to materialize."
           : "The reserved replacement account no longer has verified, allowed quota capacity.";
