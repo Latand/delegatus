@@ -3,7 +3,7 @@ import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import type { TaskSummaryContent } from "@/lib/tasks/types";
 import type { MergeRecovery } from "@/lib/forge/postMerge";
 import type { BackgroundWait } from "./backgroundTasks";
-import type { StageCheckWait } from "./stageRecordedChecks";
+import type { StageCheckDeliveryAttempt, StageCheckWait } from "./stageRecordedChecks";
 
 export type PipelineAccess = "read-only" | "read-write";
 export type PipelineSandbox = "full" | "restricted";
@@ -660,6 +660,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    waitUntil?: string;
+    attempts?: StageCheckDeliveryAttempt[];
   };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {

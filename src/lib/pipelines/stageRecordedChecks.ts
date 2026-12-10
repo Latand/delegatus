@@ -27,11 +27,14 @@ function attemptScratch(pipelineId: string, launchId: string): ScratchOwner | nu
 }
 
 export type StageCheckOutcome = "resumed" | "reported" | "parked" | "interrupted" | "superseded";
+export type StageCheckDeliveryAttempt = { at: string; scanCompletedAt: string | null; refusal?: string };
 export type StageCheckWait = {
   runId: string;
   openedAt: string;
   until: string;
   identity: string;
+  bootId: string;
+  restartAt?: string;
   settledAt?: string;
   outcome?: StageCheckOutcome;
   delivery?: {
@@ -46,6 +49,7 @@ export type StageCheckWait = {
     lastRefusal?: string;
     acceptedAt?: string;
     awaitingTurn?: true;
+    attempts?: StageCheckDeliveryAttempt[];
   };
 };
 
@@ -114,7 +118,11 @@ export async function readStageCheckRuns(pipelineId: string, attempt: PipelineSt
       if (stat?.isFile()) files.push({ id: entry.name.slice(0, -5), modified: stat.mtimeMs });
     }
     files.sort((a, b) => b.modified - a.modified || a.id.localeCompare(b.id));
-    const ids = new Set([...files.slice(0, MAX_DISCOVERED_RUNS).map(file => file.id), ...openStageCheckRows(attempt).map(row => row.runId)]);
+    const ids = new Set(openStageCheckRows(attempt).map(row => row.runId));
+    for (const file of files) {
+      if (ids.size >= MAX_DISCOVERED_RUNS) break;
+      ids.add(file.id);
+    }
     if (physical(owner.directory) !== owner.identity) return [];
     const runs: StageCheckRun[] = [];
     for (const runId of ids) {
@@ -125,11 +133,11 @@ export async function readStageCheckRuns(pipelineId: string, attempt: PipelineSt
   } catch { return []; }
 }
 
-export function openNewStageCheckRows(attempt: PipelineStageAttempt, runs: StageCheckRun[], now: string): void {
+export function openNewStageCheckRows(attempt: PipelineStageAttempt, runs: StageCheckRun[], now: string, bootId: string): void {
   for (const run of runs) {
     if (run.kind !== "pending" || attempt.stageCheckWaits?.some(row => row.runId === run.runId && row.outcome !== "superseded")) continue;
     const until = new Date(Date.parse(now) + Math.min(run.remainingMs, BACKGROUND_TASK_WAIT_LIMIT_MS)).toISOString();
-    (attempt.stageCheckWaits ??= []).push({ runId: run.runId, identity: run.identity, openedAt: now, until });
+    (attempt.stageCheckWaits ??= []).push({ runId: run.runId, identity: run.identity, openedAt: now, until, bootId });
   }
 }
 

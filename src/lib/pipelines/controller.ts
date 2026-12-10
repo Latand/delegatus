@@ -54,7 +54,7 @@ type TimeoutHandle = unknown;
 export interface FlowPipelineControllerPorts {
   handoffHeld?: () => boolean;
   scan?: () => Promise<{ files: FileEntry[]; complete: boolean }>;
-  tickPipelines: (entries: FileEntry[]) => Promise<TickResult>;
+  tickPipelines: (entries: FileEntry[], firstScanCompletedAt: string | null) => Promise<TickResult>;
   now?: () => number;
   monotonicNow?: () => number;
   scheduleTimeout?: (callback: () => void, delayMs: number) => TimeoutHandle;
@@ -124,7 +124,7 @@ function productionPorts(): FlowPipelineControllerPorts {
     // Consume the latest completed generation immediately. The shared scan
     // cache starts stale revalidation in the background for the next pass.
     scan: controllerFileScan,
-    tickPipelines: tickPipelinesController,
+    tickPipelines: (entries, firstScanCompletedAt) => tickPipelinesController(entries, undefined, firstScanCompletedAt),
     sweepProviderRecovery: () => {
       void import("./providerRecovery").then(({ scheduleProviderRecovery }) => scheduleProviderRecovery())
         .catch(error => console.error("[pipelines] provider recovery sweep could not start", error));
@@ -161,6 +161,7 @@ export class FlowPipelineController {
   private readonly requestDeadlineMs: number;
   private requestDeadline = 0;
   private incompleteScan: { startedAt: number; reportedAt: number; checks: number; reports: number } | null = null;
+  private firstScanCompletedAt: string | null = null;
 
   constructor(ports: FlowPipelineControllerPorts, options: FlowPipelineControllerOptions = {}) {
     this.ports = {
@@ -266,7 +267,7 @@ export class FlowPipelineController {
         cycle,
         pass,
         trigger,
-        () => this.ports.tickPipelines(entries),
+        () => this.ports.tickPipelines(entries, this.firstScanCompletedAt),
       );
       const scanOutcome = pass === 1
         ? await this.runPhase("scan", cycle, pass, trigger, this.ports.scan)
@@ -340,6 +341,7 @@ export class FlowPipelineController {
   }
 
   private reportScanProgress(complete: boolean): void {
+    if (complete) this.firstScanCompletedAt ??= new Date(this.ports.now()).toISOString();
     // A quiet CLI has no announced episode to complete. Enabling diagnostics
     // later starts an episode on the next incomplete observation.
     if (startupDiagnosticsQuiet()) { this.incompleteScan = null; return; }
