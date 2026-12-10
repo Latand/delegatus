@@ -62,7 +62,7 @@ import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, linkedOwnerRelayText, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
@@ -9216,6 +9216,11 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
   }
+  // An owner quote crosses a link without operator authority; the run that
+  // built this handoff must still hold the owner tier.
+  if (!seat && owner && link && !handoff?.linkedText) {
+    throw new McpToolRefusal("only a live owner-tier relay run may relay the owner's request over a link", { code: "orchestrator_relay_refused", retryable: false });
+  }
   // A linked installation is the same operator's: the message leaves as written.
   const outgoing = message;
   return {
@@ -9223,7 +9228,7 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
     caller: { kind: caller.kind, conversationId: caller.conversationId, project: caller.project },
     target: { project, identity: link ? `machine:${link.install}` : project ? orchestratorSeatFor(project).active?.conversationId ?? null : null },
     // An owner relay over a link freezes the exact words the Viewer queues.
-    sendPayload: seat ? orchestratorRelayPayload(outgoing, seat) : owner && link ? { ...owner, text: linkedOwnerRelayText(owner.text) } : owner ?? {
+    sendPayload: seat ? orchestratorRelayPayload(outgoing, seat) : owner && link ? { ...owner, text: handoff!.linkedText! } : owner ?? {
       text: message, origin: { kind: "agent", role: "gateway", conversationId: attribution.conversationId! },
     },
     // Separate from direct send: equal client keys on different tools are

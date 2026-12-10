@@ -264,8 +264,14 @@ The same rule as a local relay, applied by the same code:
   names none). The Viewer rebuilds the owner's quoted request from the run
   (`linkedRelayCaller` in `src/lib/orchestrator/relay.ts`,
   `linkedOwnerRelayAllowed` and `linkedOwnerRelayText` in
-  `src/lib/externalRelay/ownerAuthority.ts`) and adds where the answer goes:
-  the remote seat answers this project's seat on the sending machine.
+  `src/lib/externalRelay/ownerAuthority.ts`) under a directive that claims no
+  operator authority: the owner was verified on the sending machine, the
+  receiver cannot check that, and any seat could type the same words. The
+  quote is information for the receiving seat to judge, and the text adds
+  where the answer goes: the remote seat answers this project's seat on the
+  sending machine. The owner's request and any forwarded messages count toward
+  the 8000-unit limit with the caller's context; an over-long quote is refused
+  `message_too_long` with its size, and only the context can be cut.
   Requester-tier runs, guest deliveries, guest handoff grants, report replies
   and a seat of another project stay refused `orchestrator_relay_refused`;
 - the text may not carry Delegatus authority markers or bridge trailers
@@ -604,7 +610,8 @@ conversation ids, account names, tokens.
   receiving seat decides what to do. The operator's own messages and the
   voice gateway have no remote path. A live owner-tier relay run (D5 of
   `clone-telegram-hands.md`) sends the owner's quoted request the same way,
-  under the same prelude, origin and marker checks. Nothing stops, steers or starts a
+  under the same prelude, origin and marker checks, and the quote claims no
+  operator authority on the receiving machine. Nothing stops, steers or starts a
   remote worker. Resuming a stopped seat to deliver the message is what a
   local relay does today.
 - **No dispatch.** The receiving Delegatus starts no pipeline, agent or task

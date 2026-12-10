@@ -76,6 +76,11 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
     if (voice) return NextResponse.json({ error: "voice delegation requires the operator's confirmed proposal", code: "voice_admission_refused", admission: "refused" }, { status: 403 });
     try {
       const link = resolveSeatMessageMachine(body.machine, project, { exactInstallOnly: body.boundMachineInstall === body.machine });
+      // The server builds an owner quote around the caller's context, so say
+      // what counts toward the limit; only the context is the caller's to cut.
+      if (link && sender.ownerQuote && sender.text.length > 8_000) return NextResponse.json({
+        error: `The owner relay quote is ${sender.text.length} UTF-16 units; a linked seat message allows 8000. The owner's request, any forwarded messages and the fixed directive count toward it. Shorten the relay context, or tell the owner the request is too long to relay over the link.`,
+        code: "message_too_long", admission: "refused" }, { status: 409 });
       if (link) return NextResponse.json(queueSeatMessage(link, project, sender.text, sender.conversationId, body.clientMessageId, typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined));
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,

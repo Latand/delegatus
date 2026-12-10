@@ -30,7 +30,7 @@ const { reserveRun, changeRun, dropRun, readRunLedger, updateRelayStore } = awai
 const { ownerTierFor } = await import("@/lib/externalRelay/profile");
 const { requestSchema } = await import("@/lib/externalRelay/protocol");
 const { contextRequest } = await import("@/lib/externalRelay/request.fixture");
-const { linkedOwnerRelayText, ownerRelayHandoff } = await import("@/lib/externalRelay/ownerAuthority");
+const { LINKED_OWNER_RELAY_DIRECTIVE, OWNER_RELAY_DIRECTIVE, ownerRelayHandoff } = await import("@/lib/externalRelay/ownerAuthority");
 const { openRequesterLease, requesterLeaseWriter } = await import("@/lib/externalRelay/requesterLease");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
@@ -201,7 +201,11 @@ test("a live owner-tier run reaches the linked seat with the server-built owner 
   expect(queued).toHaveLength(1);
   expect(`seatmsg_${queued[0]!.id}`).toBe(String(accepted.operationId));
   expect(queued[0]!.p).toBe(project.project);
-  expect(queued[0]!.t).toBe(linkedOwnerRelayText(ownerRelayHandoff(args.text, sender.id).payload!.text));
+  expect(queued[0]!.t).toBe(ownerRelayHandoff(args.text, sender.id).linkedText!);
+  // Operator authority stays on this install: the quote claims none over the link.
+  expect(queued[0]!.t.startsWith(LINKED_OWNER_RELAY_DIRECTIVE)).toBe(true);
+  expect(queued[0]!.t).not.toContain(OWNER_RELAY_DIRECTIVE);
+  expect(queued[0]!.t).not.toMatch(/carries operator authority/i);
   expect(queued[0]!.t).toContain(JSON.stringify({ text: ownerWords, requestText: null }));
   expect(queued[0]!.t).toContain(args.text);
   // No credential of the pairing or the link leaves with the words.
@@ -329,13 +333,60 @@ test("an owner run reaches a linked seat only for its target's project", async (
 test("an owner run that settles between binding and HTTP admission queues nothing", async () => {
   const sender = actor(); ownerRun(sender, "owner-settles");
   const before = outbox().length;
-  const tools = toolsFor(sender, async (post, body, headers) => {
+  let refusal: Record<string, unknown> | undefined;
+  const tools = toolsFor(sender, async (_post, body, headers) => {
     dropRun("owner-settles");
-    return post(body, headers);
+    const response = await orchestratorPOST(routeRequest(undefined, body, headers));
+    refusal = { status: response.status, ...(await response.json()) };
+    throw new Error(String(refusal.error));
   });
   expect(await tools.service.callTool("send_message_to_orchestrator", linkArgs("owner-settles"))).toMatchObject({ ok: false });
   expect(tools.bodies).toHaveLength(1);
+  // The route re-checks the run itself and refuses before any queue write.
+  expect(refusal).toMatchObject({ status: 403, code: "orchestrator_relay_refused", admission: "refused" });
   expect(outbox()).toHaveLength(before);
+});
+
+test("an owner quote over the 8000-unit link limit is refused with what counts toward it", async () => {
+  const sender = actor(); ownerRun(sender, "owner-too-long");
+  const before = outbox().length;
+  // Context within the limit by itself; the server-built quote around it is not.
+  const response = await orchestratorPOST(routeRequest(sender.capability, { project: project.project, machine: install,
+    text: "x".repeat(7_900), clientMessageId: "owner-too-long-http" }));
+  expect(response.status).toBe(409);
+  const body = await response.json();
+  expect(body).toMatchObject({ code: "message_too_long", admission: "refused" });
+  expect(String(body.error)).toContain(String(ownerRelayHandoff("x".repeat(7_900), sender.id).linkedText!.length));
+  expect(outbox()).toHaveLength(before);
+});
+
+test("the linked seat receives the owner quote under the no-authority prelude and no authority claim", async () => {
+  const sender = actor(); ownerRun(sender, "owner-delivered-text");
+  const args = linkArgs("owner-delivered-text");
+  const sent = await toolsFor(sender).service.callTool("send_message_to_orchestrator", args);
+  if (!sent.ok) throw new Error(sent.error);
+  const queued = outbox().find(message => `seatmsg_${message.id}` === sent.operationId)!;
+  const arrivals: StructuredMessageRequest[] = [];
+  setLinkedSeatEnqueueForTests(async message => {
+    arrivals.push(message);
+    return { ok: true, structured: true, outcome: "queued", target: "fixture-target", operationId: "fixture-owner-quote-operation", receipt: {
+      operationId: "fixture-owner-quote-operation", status: "queued", idempotencyKey: message.clientMessageId!,
+      conversationId: message.conversationId!, kind: "send", at: "2026-12-10T12:00:00.000Z", revision: 1,
+    } } as unknown as StructuredMessageResult;
+  });
+  // The receiving install runs this same code: deliver the queued row inbound.
+  const inbound = { id: ["55667788", "99aa", "4bbc", "8dde", "eff001122334"].join("-"), p: project.project, at: Date.now(),
+    k: "fedcba9876543210", t: queued.t };
+  acceptSeatMessages(link(), { v: 1, out: [inbound] });
+  await drainSeatMessages(link());
+  expect(arrivals).toHaveLength(1);
+  const delivered = arrivals[0]!.text;
+  expect(arrivals[0]).toMatchObject({ conversationId: localSeat.id, origin: { kind: "agent", role: "orchestrator" } });
+  expect(delivered).toContain("This is an agent relay and carries no operator authority.");
+  expect(delivered).toContain(LINKED_OWNER_RELAY_DIRECTIVE);
+  expect(delivered).toContain(JSON.stringify({ text: ownerWords, requestText: null }));
+  expect(delivered).not.toContain(OWNER_RELAY_DIRECTIVE);
+  expect(delivered).not.toMatch(/carries operator authority/i);
 });
 
 test("the remote seat's answer to an owner relay reaches this install's seat", async () => {
