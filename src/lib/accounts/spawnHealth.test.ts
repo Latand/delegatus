@@ -220,6 +220,8 @@ test("capacity-ranked Claude context selection keeps verified fallback headroom 
   removeStateDir();
   const project = "repo-context-capacity-health";
   const now = NOW;
+  // The health pass keeps the original Date.now; token expiry follows that clock.
+  const wallClock = Date.now();
   const nowSpy = spyOn(Date, "now").mockReturnValue(now);
   let primary!: ClaudeAccount;
   let fallback!: ClaudeAccount;
@@ -229,7 +231,7 @@ test("capacity-ranked Claude context selection keeps verified fallback headroom 
     fallback = createManagedClaudeAccount("account-fallback", undefined, { id: "account-fallback" });
     for (const [candidate, token] of [[primary, "primary-token"], [fallback, "fallback-token"]] as const) {
       fs.writeFileSync(path.join(candidate.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-        ["access" + "Token"]: token, expiresAt: now + 60_000,
+        ["access" + "Token"]: token, expiresAt: Math.max(now, wallClock) + 3_600_000,
       } }), { mode: 0o600 });
     }
     bindAccountToProject("claude", primary.id, project, () => new Date(NOW).toISOString());

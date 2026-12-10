@@ -723,7 +723,9 @@ test.each(["claude", "codex"] as const)("an unpinned %s stage reserves its fallb
   const reset = now / 1000 + 3600;
   const create = (label: string) => {
     const account = engine === "claude" ? createManagedClaudeAccount(label) : createManagedCodexAccount(label);
-    fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), "{}");
+    // A Claude launch needs a current OAuth expiry before its health probe runs.
+    fs.writeFileSync(path.join(account.home, engine === "claude" ? ".credentials.json" : "auth.json"), engine === "claude"
+      ? JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: `token-${label}`, expiresAt: now + 3_600_000 } }) : "{}", { mode: 0o600 });
     return account.id;
   };
   const primary = create("Account A");
@@ -739,6 +741,12 @@ test.each(["claude", "codex"] as const)("an unpinned %s stage reserves its fallb
     { engine, accountId: fallback, project: ATLAS, createdAt: at, fallback: true },
   ] });
   setSystemTime(now);
+  // The Claude health probe reads live usage; answer it here instead of the network.
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({
+    five_hour: { utilization: 20, resets_at: new Date(reset * 1000).toISOString() },
+    seven_day: { utilization: 60, resets_at: new Date(reset * 1000).toISOString() },
+  })) as unknown as typeof globalThis.fetch;
   try {
     const base = spawnInput(null);
     const role = { ...base.role, engine, model: engine === "claude" ? "opus" : "gpt-5.6-sol" };
@@ -750,6 +758,7 @@ test.each(["claude", "codex"] as const)("an unpinned %s stage reserves its fallb
       expect(reserved).toEqual([fallback]);
     }
   } finally {
+    globalThis.fetch = fetchBefore;
     setSystemTime();
     clearAccountFixture(BINDINGS_SOURCE);
   }
