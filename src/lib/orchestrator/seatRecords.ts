@@ -16,6 +16,17 @@ export const ORCHESTRATOR_SEATS_SCHEMA_VERSION = 1;
     without limit; the oldest entries are trimmed first. */
 export const ORCHESTRATOR_SEAT_HISTORY_CAP = 50;
 
+/** Terminal reasons of a pending spawn intent whose launch provably never
+    reached a host: no reservation was admitted, or the admitted reservation
+    lost its dispatcher before anything was queued or started. The account it
+    named did nothing wrong, so an automatic rotation may try it again under a
+    fresh key. */
+export const SEAT_LAUNCH_UNADMITTED_REASON = "spawn attempt was never admitted; pending intent retired after launch grace";
+export const SEAT_LAUNCH_STRANDED_REASON = "seat launch reservation was never dispatched; pending intent retired after launch grace";
+export function seatLaunchNeverDispatched(error: string | null | undefined): boolean {
+  return error === SEAT_LAUNCH_UNADMITTED_REASON || error === SEAT_LAUNCH_STRANDED_REASON;
+}
+
 export interface OrchestratorSeatIntent {
   /** Client idempotency key; doubles as the spawn clientAttemptId or the
       delivery clientMessageId, so every side effect replays instead of

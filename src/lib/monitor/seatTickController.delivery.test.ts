@@ -22,6 +22,7 @@ import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeR
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { ensureSeatTickCard } from "./seatTickController";
+import { SEAT_LAUNCH_STRANDED_REASON } from "@/lib/orchestrator/seatRecords";
 
 // Terminal inbound failures survive fresh controller instances and enter the
 // same recovery record that ordinary composer revival and lost-seat rotation use.
@@ -892,6 +893,8 @@ test.each([
   ["project", "claude", "manual-frozen"],
   ["legatus", "claude", "manual-frozen-cancelled"],
   ["project", "claude", "manual-frozen-delivered"],
+  ["project", "claude", "stranded"],
+  ["project", "claude", "stranded-aged"],
 ] as const)("%s %s quota rotation and input custody (%s)", async (kind, engine, scenario) => {
   const root = fs.mkdtempSync(path.join(SANDBOX, "quota-rotation-"));
   const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
@@ -912,6 +915,9 @@ test.each([
   const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
   const fallbackOnly = kind === "project" && scenario === "weekly";
   const manualFrozen = scenario.startsWith("manual-frozen");
+  // The spawn admission reserves the launch, then its late guard refuses and
+  // hands back dispatch custody with nothing queued (aged: on every replay).
+  const stranded = scenario === "stranded" || scenario === "stranded-aged";
   const proactive = outage || ["weekly", "session", "no-candidate", "partial-wait", "busy-at-threshold", "below-threshold"].includes(scenario);
   const reactiveWithoutRequest = proactive || unattributed;
   const activeWeekly = scenario === "incumbent-unbound" ? 90 : !proactive ? 100 : scenario === "session" ? 25 : scenario === "below-threshold" ? 94 : 95;
@@ -1010,6 +1016,30 @@ test.each([
     writeSeatTickSettings(project, settings);
     const launches: { accountId: unknown; role: unknown; prompt: unknown }[] = [];
     let manualFailurePending = false;
+    const strandedCalls: { key: string; accountId: string }[] = [];
+    const strandedLaunch = async (body: Record<string, unknown>, admission: Parameters<SeatCommandDependencies["spawn"]>[2]) => {
+      const key = String(body.clientAttemptId), accountId = String(body.accountId);
+      const first = !registry.spawnReceiptForClientAttempt(key);
+      strandedCalls.push({ key, accountId });
+      if (first) {
+        // The route runs the caller's account admission only for a fresh reservation.
+        const commit = await admission?.prepareAccount?.(accountId);
+        commit?.();
+        const reservation = registry.beginSpawnRequest({ engine, cwd: root, accountId, clientAttemptId: key, transport: "structured",
+          explicitProject: project, launchProfile: emptyLaunchProfile({ cwd: root, project, model, title: "Fixture quota replacement" }) });
+        if (reservation.kind !== "created") throw new Error("fixture launch was not reserved");
+        expect(reservation.receipt.membershipAdmitted).toBe(true);
+      }
+      const receipt = registry.spawnReceiptForClientAttempt(key)!;
+      if (key === strandedCalls[0]!.key && (first || scenario === "stranded-aged")) {
+        if (receipt.admissionOwner) expect(registry.releaseSpawnActuation(receipt.launchId, receipt.admissionOwner).released).toBe(true);
+        return { status: 500, body: { ok: false, error: "seat quota rotation account or authority changed before reservation" } };
+      }
+      if (!first) expect(registry.claimStartingStructuredSpawn(receipt.launchId).claimed).toBe(true);
+      registry.settleSpawn(receipt.launchId, { key: { engine, sessionId: `fixture-${receipt.launchId}` }, artifactPath: successorPath,
+        cwd: root, accountId, launchProfile: receipt.launchProfile, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+      return { status: 201, body: { ok: true, conversationId: receipt.conversationId, path: successorPath, launchId: receipt.launchId } };
+    };
     const frozenPrompt = Promise.withResolvers<void>();
     const releaseReadiness = Promise.withResolvers<void>();
     const commands: SeatCommandDependencies = {
@@ -1026,6 +1056,7 @@ test.each([
       },
       startBoardReport: undefined,
       spawn: async (body, _autonomous, admission) => {
+        if (stranded) return strandedLaunch(body, admission);
         if ((scenario === "manual-failed" || scenario === "manual-cut-failed") && manualFailurePending) {
           manualFailurePending = false;
           return { status: 503, body: { ok: false, error: "fixture launch refused before prompt delivery" } };
@@ -1080,7 +1111,7 @@ test.each([
         await release.promise;
       }
       return rotate(body, commands, actor, admission);
-    }, report, ports);
+    }, report, ports, stranded ? key => reconcileOrchestratorSeatLaunch(key, commands) : undefined);
     const tick = () => runSeatTickCheck(project, rig.deps);
     if (lateCut) {
       writeIncumbent([...native.slice(0, 1), { type: "assistant", timestamp: iso(cut), message: {
@@ -1132,6 +1163,36 @@ test.each([
       } finally { release.resolve(); }
     }
     await first;
+    if (stranded) {
+      const strandedKey = strandedCalls[0]?.key;
+      if (!strandedKey) throw new Error("expected a quota replacement launch");
+      // The request that stranded its own reservation replays it under the same key at once.
+      expect(strandedCalls).toEqual([{ key: strandedKey, accountId: alternate }, { key: strandedKey, accountId: alternate }]);
+      if (scenario === "stranded") {
+        expect(orchestratorSeatFor(project)).toMatchObject({ pending: null, active: { seatEpoch: sourceEpoch + 1,
+          predecessorConversationId: incumbent, intent: { clientRequestId: strandedKey, error: null } } });
+        expect(registry.spawnReceiptForClientAttempt(strandedKey)?.state).toBe("completed");
+        return;
+      }
+      expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      setSystemTime(NOW + MINUTE);
+      await tick();
+      // Inside the bound nothing retires the reservation and nothing launches.
+      expect(strandedCalls).toHaveLength(2);
+      expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      setSystemTime(NOW + 3 * MINUTE);
+      await tick();
+      expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "failed", error: SEAT_LAUNCH_STRANDED_REASON });
+      expect(orchestratorSeatFor(project).history.at(-1)).toMatchObject({ reason: "terminal_error",
+        seat: { intent: { clientRequestId: strandedKey, error: SEAT_LAUNCH_STRANDED_REASON } } });
+      // The same free account is tried again under a fresh key and seats in this tick.
+      expect(strandedCalls).toHaveLength(3);
+      expect(strandedCalls[2]).toMatchObject({ accountId: alternate });
+      expect(strandedCalls[2]!.key).not.toBe(strandedKey);
+      expect(orchestratorSeatFor(project)).toMatchObject({ pending: null, active: { seatEpoch: sourceEpoch + 2,
+        predecessorConversationId: incumbent, intent: { clientRequestId: strandedCalls[2]!.key, error: null } } });
+      return;
+    }
     if (scenario === "busy-at-threshold" || scenario === "stale-spares") {
       expect(launches).toEqual([]);
       expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);

@@ -3999,6 +3999,13 @@ function failInitialSpawnReceiptForDelivery(file: RegistryFile, delivery: HeldDe
     || (bound?.structuredHost?.process && bound.structuredHostOperationId === receipt.launchId)) receipt.admissionOwner = null;
 }
 
+/** See {@link AgentRegistry.spawnReceiptDispatchStranded}. */
+export function spawnReceiptStranded(receipt: SpawnReceipt, ownerAlive: (owner: ProcessIdentity) => boolean): boolean {
+  return receipt.transport === "structured" && receipt.state === "starting" && !receipt.key && !receipt.pane
+    && !receipt.rejection && receipt.membershipAdmitted !== false && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+    && (!receipt.admissionOwner || !ownerAlive(receipt.admissionOwner));
+}
+
 function markFailedLaunchReporting(receipt: SpawnReceipt, announce = true): void {
   const reporting = receipt.failureReporting;
   if (!reporting || !receipt.membershipAdmitted || receipt.rejection || !announce) receipt.failureAnnouncementSuppressed = true;
@@ -8925,6 +8932,29 @@ export class AgentRegistry {
     return this.mutate((file) => {
       const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
       if (!receipt || receipt.membershipAdmitted !== false || receipt.state !== "starting" || receipt.key || receipt.pane) return false;
+      receipt.state = "failed";
+      receipt.error = reason;
+      markFailedLaunchReporting(receipt, false);
+      receipt.admissionOwner = null;
+      terminalizeFailedSpawnDeliveriesInFile(file, receipt.launchId);
+      return true;
+    });
+  }
+
+  /** A reservation whose membership committed but whose dispatch custody is
+      gone: still `starting`, never bound to a host, no queued payload a
+      reaper owns, and no live admission owner. Only a same-key spawn replay
+      can claim it again; nothing else ever dispatches it. */
+  spawnReceiptDispatchStranded(receipt: SpawnReceipt): boolean {
+    return spawnReceiptStranded(receipt, this.ownerAlive);
+  }
+
+  /** Terminalize a stranded reservation under one compare-and-set, so a
+      replay that claimed it in the meantime keeps its launch. */
+  retireStrandedSpawn(clientAttemptId: string, reason: string): boolean {
+    return this.mutate((file) => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt || !spawnReceiptStranded(receipt, this.ownerAlive)) return false;
       receipt.state = "failed";
       receipt.error = reason;
       markFailedLaunchReporting(receipt, false);

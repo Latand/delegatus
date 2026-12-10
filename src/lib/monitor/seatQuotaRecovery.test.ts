@@ -6,7 +6,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { runtimeScope } from "@/lib/runtime/contracts";
 import os from "node:os";
 import path from "node:path";
-import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, recoverSeatQuota, readSeatQuotaControlPage, readSeatQuotaObligation, seatQuotaDispatchGuard, type SeatQuotaObservation, type SeatQuotaRecoveryPorts } from "./seatQuotaRecovery";
+import { cancelSeatQuotaOnControl, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck, recoverSeatQuota, readSeatQuotaControlPage, readSeatQuotaObligation, seatQuotaDispatchGuard, type SeatQuotaObservation, type SeatQuotaRecoveryPorts } from "./seatQuotaRecovery";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
@@ -18,6 +18,8 @@ import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
 import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
 import { SeatTickWork } from "./seatTickWork";
 import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
+import { createManagedClaudeAccount } from "@/lib/accounts/claude";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-quota-check-"));
 const previous = process.env.LLV_STATE_DIR;
@@ -746,3 +748,67 @@ test.each([false, true])("a stale control page preserves newer completed verific
   await f.recover();
   expect(f.h.sent).toHaveLength(1);
 });
+
+/* 851/852: a launch that already ran was failed at activation on a stale
+   reading of a free account. Only affirmative evidence may end it. */
+test.each(["fresh", "stale", "stale-with-fallback", "spent", "threshold", "unbound"] as const)(
+  "replacement capacity at activation is affirmative only for a decided %s target", async evidence => {
+    const directory = path.join(root, `capacity-${++ordinal}`);
+    fs.mkdirSync(directory, { recursive: true });
+    const env = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME };
+    process.env.LLV_STATE_DIR = path.join(directory, "state");
+    process.env.LLV_CLAUDE_HOME = path.join(directory, "legacy-claude");
+    setSystemTime(new Date(CUT));
+    const registry = new AgentRegistry(path.join(directory, "registry.json"));
+    setAgentRegistryForTests(registry);
+    try {
+      const project = "fixture-capacity", at = new Date(CUT).toISOString();
+      const [target, fallback] = ["capacity-primary", "capacity-fallback"].map(id => {
+        const account = createManagedClaudeAccount(id, undefined, { id });
+        fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+        expect(bindAccountToProject("claude", account.id, project, () => at, id === "capacity-fallback").ok).toBe(true);
+        return account.id;
+      });
+      const sample = (accountId: string, weekly: number, session: number, observed = CUT): DurableQuotaObservation => ({
+        engine: "claude", accountId, authenticated: true, observedAt: new Date(observed).toISOString(),
+        authCheckedAt: new Date(observed).toISOString(), bootId: "fixture",
+        limits: { session: { usedPercent: session, resetsAt: RESET / 1000 }, weekly: { usedPercent: weekly, resetsAt: (CUT + 3_600_000) / 1000 },
+          plan: null, capturedAt: observed / 1000 },
+        provenance: { source: "live", reason: null, staleSince: null },
+      });
+      const incumbentPath = path.join(directory, "incumbent.jsonl");
+      fs.writeFileSync(incumbentPath, "");
+      const incumbent = registry.ensureConversation("claude", incumbentPath, target!);
+      beginOrchestratorSeatIntent({ project, clientRequestId: "capacity-incumbent", mandate: "Coordinate.", mode: "existing", engine: "claude", now: at });
+      const activated = completeOrchestratorSeatIntent({ project, clientRequestId: "capacity-incumbent", conversationId: incumbent.id, path: incumbentPath, now: at });
+      if (activated.kind !== "activated") throw new Error("fixture seat was not activated");
+      const key = "capacity-replacement";
+      beginOrchestratorSeatIntent({ project, clientRequestId: key, mandate: "Coordinate.", mode: "spawn", engine: "claude", model: "opus", now: at,
+        automaticReplacement: { conversationId: incumbent.id, seatEpoch: activated.seat.seatEpoch, quotaAccountId: target!,
+          recheckCapacity: true, capacityPolicy: "quota" } });
+      const reservation = registry.beginSpawnRequest({ engine: "claude", cwd: directory, accountId: target!, clientAttemptId: key,
+        transport: "structured", explicitProject: project, launchProfile: emptyLaunchProfile({ cwd: directory, project, model: "opus" }) });
+      if (reservation.kind !== "created") throw new Error("fixture launch was not reserved");
+      const successorPath = path.join(directory, "successor.jsonl");
+      fs.writeFileSync(successorPath, "");
+      registry.settleSpawn(reservation.receipt.launchId, { key: { engine: "claude", sessionId: "capacity-successor" }, artifactPath: successorPath,
+        cwd: directory, accountId: target!, launchProfile: reservation.receipt.launchProfile, status: "idle", host: null,
+        claimEpoch: 0, claimOwner: null, pendingAction: null });
+      const stale = evidence === "stale" || evidence === "stale-with-fallback";
+      registry.recordQuotaObservations([
+        sample(target!, evidence === "spent" ? 100 : 20, evidence === "threshold" ? 96 : 20, stale ? CUT - 10 * 60_000 : CUT),
+        // The fallback qualifies only where the case says another account is the current pick.
+        sample(fallback!, evidence === "stale-with-fallback" ? 10 : 100, 10),
+      ]);
+      const pending = orchestratorSeatFor(project).pending!;
+      expect(pending.intent.clientRequestId).toBe(key);
+      const check = await prepareSeatReplacementCapacityCheck(pending,
+        { conversationId: reservation.receipt.conversationId, launchId: reservation.receipt.launchId });
+      if (evidence === "unbound") expect(unbindAccountFromProject("claude", target!, project).ok).toBe(true);
+      expect(check!(CUT)).toEqual({ eligible: evidence === "fresh", launchId: reservation.receipt.launchId, terminal: true,
+        affirmative: evidence !== "fresh" && evidence !== "stale" });
+    } finally {
+      registry.close();
+      for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });

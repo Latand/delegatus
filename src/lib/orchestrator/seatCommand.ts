@@ -48,6 +48,7 @@ import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
+import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON } from "./seatRecords";
 import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
@@ -205,6 +206,9 @@ export interface SeatCommandDependencies {
   /** Retire a reservation whose membership prerequisite never committed after
    * its bounded SQLite retry budget is spent. */
   retireUnconsumedLaunch?(clientRequestId: string, reason: string): Promise<void>;
+  /** Fail an admitted reservation that no dispatcher holds, under one
+   * compare-and-set; a replay that claimed it first keeps its launch. */
+  retireStrandedLaunch?(clientRequestId: string, reason: string): Promise<void>;
   /** How long a designation queues for the account store; `SEAT_STORE_WAIT_MS`
       when absent. A seam for tests that hold the store past the bound. */
   seatStoreWaitMs?: number;
@@ -259,6 +263,9 @@ export type LaunchSettlement =
       launchId: string | null;
       engine?: string | null;
       model?: string | null;
+      /** Admitted, but nothing holds its dispatch: never started, nothing
+          queued, no live admission owner. Only a same-key replay claims it. */
+      stranded?: boolean;
     }
   /** The launch terminally failed; the intent can record the error. */
   | { kind: "failed"; error: string }
@@ -451,10 +458,14 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
       launchId: receipt.launchId,
       engine: receipt.engine,
       model: receipt.launchProfile.model,
+      ...(registry.spawnReceiptDispatchStranded(receipt) ? { stranded: true } : {}),
     };
   },
   retireUnconsumedLaunch: async (clientRequestId, reason) => {
     (await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireUnconsumedSpawn" }, agentRegistry().retireUnconsumedSpawn.bind(agentRegistry(), clientRequestId, reason)));
+  },
+  retireStrandedLaunch: async (clientRequestId, reason) => {
+    (await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireStrandedSpawn" }, agentRegistry().retireStrandedSpawn.bind(agentRegistry(), clientRequestId, reason)));
   },
   resolvedConversation: (conversationId) => {
     if (!conversationId) return null;
@@ -628,14 +639,21 @@ async function activate(
       return { kind: "missing" } as const;
     }
     if (capacityTarget) {
-      const { eligible, launchId, terminal } = capacityTarget(Date.parse(dependencies.now()));
+      const { eligible, launchId, terminal, affirmative } = capacityTarget(Date.parse(dependencies.now()));
+      const pendingAge = Date.parse(dependencies.now()) - Date.parse(pending?.designatedAt ?? "");
+      /* A launch that already ran is ended only on affirmative evidence. A stale
+         window or a moved account revision is unverified: the next settlement
+         reads it again, within a bound that keeps the project unblocked. */
+      const unverifiedExpired = Number.isFinite(pendingAge) && pendingAge >= UNVERIFIED_CAPACITY_GRACE_MS;
       if (!eligible) {
-        if (!terminal) {
+        if (!terminal || !affirmative && !unverifiedExpired) {
           refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
             error: "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
           return { kind: "missing" } as const;
         }
-        const error = "The automatic replacement account no longer has verified, allowed quota capacity.";
+        const error = affirmative
+          ? "The automatic replacement account no longer has verified, allowed quota capacity."
+          : "The automatic replacement account's quota capacity stayed unverified past its settlement bound.";
         if (launchId) {
           failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), launchId);
         }
@@ -923,6 +941,17 @@ export async function reconcileOrchestratorSeatLaunch(
     as failed; see {@link reconcileOrchestratorSeatLaunch}. */
 export const READ_FAILURE_GRACE_MS = 15_000;
 
+/** How long an admitted seat launch may sit with no dispatcher before its
+    pending intent is retired. A same-key replay inside the bound claims the
+    reservation and dispatches it; after it, a stranded reservation would
+    otherwise hold the project's seat transitions forever. */
+export const STRANDED_LAUNCH_GRACE_MS = 2 * 60_000;
+
+/** How long a launch that already ran may wait at activation for verified
+    capacity evidence before it is ended as unverified. Longer than the
+    five-minute freshness window, so one missed account probe never ends it. */
+export const UNVERIFIED_CAPACITY_GRACE_MS = 10 * 60_000;
+
 /**
  * Reconcile a pending spawn intent against the durable settlement of the launch
  * its request attempted, so a 202 Accepted spawn converges to exactly one seat
@@ -939,13 +968,30 @@ export const READ_FAILURE_GRACE_MS = 15_000;
  * progresses synchronously to its durable begin before yielding, which is what
  * keeps two concurrent requests serialized by the pending-intent write.
  */
-function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDependencies, failureGraceMs = 0, retryingSqliteRequestId?: string): Promise<unknown> | null {
+function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDependencies, failureGraceMs = 0,
+  retryingSqliteRequestId?: string, replayingRequestId?: string): Promise<unknown> | null {
   const pending = orchestratorSeatFor(project).pending;
   if (!pending || pending.intent.mode !== "spawn" || pending.intent.error !== null) return null;
   const settlement = dependencies.launchSettlement({
     launchId: pending.intent.launchId,
     clientRequestId: pending.intent.clientRequestId,
   });
+  if (settlement.kind === "settled" && settlement.stranded) {
+    /* Admitted but never dispatched: nothing runs under this conversation id,
+       so it is never seated. A replay of this very key claims the reservation
+       and dispatches it; anyone else waits out the bound and then retires it. */
+    if (pending.intent.clientRequestId === replayingRequestId) return null;
+    const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
+    if (!Number.isFinite(age) || age < STRANDED_LAUNCH_GRACE_MS) return null;
+    const retire = dependencies.retireStrandedLaunch;
+    if (!retire) return null;
+    return retire(pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON).then(() => {
+      const after = dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId: pending.intent.clientRequestId });
+      // A replay that claimed the reservation first keeps its launch.
+      if (after.kind !== "failed") return;
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON, dependencies.now());
+    });
+  }
   if (settlement.kind === "settled") {
     return activate({
       project,
@@ -975,8 +1021,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
       "pending seat launch had no admitted reservation after its grace period").then(() => {
       if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
         clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return;
-      failOrchestratorSeatIntent(project, pending.intent.clientRequestId,
-        "spawn attempt was never admitted; pending intent retired after launch grace", dependencies.now());
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON, dependencies.now());
     });
   }
   return null;
@@ -1255,7 +1300,7 @@ async function runOrchestratorSeatRequest(
      predecessor back in front of this request (#1757). */
   const activeReconciliation = reconcileActiveSeatLaunch(project, dependencies);
   if (activeReconciliation instanceof Promise) await activeReconciliation;
-  const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId);
+  const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId, clientRequestId);
   if (reconciliation) await reconciliation;
 
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
@@ -1267,7 +1312,9 @@ async function runOrchestratorSeatRequest(
   const pendingLaunch = orchestratorSeatFor(project).pending;
   if (pendingLaunch?.intent.automaticReplacement && pendingLaunch.intent.clientRequestId === clientRequestId) {
     const settlement = dependencies.launchSettlement({ launchId: pendingLaunch.intent.launchId, clientRequestId });
-    if (settlement.kind === "unknown" || settlement.kind === "settled" && !settlement.path) {
+    /* A stranded reservation is not settling: nothing dispatches it but this
+       replay, which reaches the spawn below and claims it under the same key. */
+    if (settlement.kind === "unknown" || settlement.kind === "settled" && !settlement.path && !settlement.stranded) {
       return { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
         error: "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
     }
@@ -1567,7 +1614,17 @@ async function runOrchestratorSeatRequest(
     const commitBaseline = await prepareOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, begun.seat.seatEpoch, launchEngine, accountId);
     return () => { commitCaller?.(); commitBaseline(); };
   } };
-  const spawned = await dependencies.spawn(spawnBody, admission?.autonomous || begun.seat.triggeredBy?.kind === "agent", spawnAdmission);
+  const autonomousSpawn = admission?.autonomous || begun.seat.triggeredBy?.kind === "agent";
+  let spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);
+  /* The spawn admission re-checks its account guards after the reservation and
+     its membership are durable, and a refusal there releases dispatch custody
+     with nothing queued: the reservation is admitted under this very key and
+     nothing will ever start it. Its same-key replay is the one claimant, so
+     this request, which owns the key, makes that replay once at once. */
+  if (!(spawned.status >= 200 && spawned.status < 300 && spawned.body.ok !== false)) {
+    const own = dependencies.launchSettlement({ launchId: text(spawned.body.launchId) || null, clientRequestId });
+    if (own.kind === "settled" && own.stranded) spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);
+  }
   if (spawned.body.code === "AUTO_UPDATE_DRAIN") {
     // No receipt was admitted: keep the pending intent and its downstream key.
     return { status: 409, body: { ...spawned.body, code: "launch_held_for_update", seat: begun.seat } };
@@ -1824,7 +1881,7 @@ async function runOrchestratorRotation(
       },
     }
     : {};
-  const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId);
+  const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId, clientRequestId);
   if (reconciliation) await reconciliation;
   const incumbent = orchestratorSeatFor(project).active;
   if (!incumbent?.conversationId) {
