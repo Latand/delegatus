@@ -538,7 +538,7 @@ export interface PipelinePorts {
   publicationRepairProducerState?(conversationId: string): Promise<"active" | "idle" | "gone" | "blocked" | "unknown">;
   /** Whether a delivery for this conversation is still waiting to land. A
       continuation is never added on top of one (#1747). */
-  conversationDeliveryOutstanding?(conversationId: string): boolean;
+  conversationDeliveryOutstanding?(conversationId: string, excludeDeliveryId?: string): boolean;
   /** Settles the repair's own send by its durable key, never by conversation activity. */
   stageRepairDelivery?(conversationId: string, clientMessageId: string, deadline: number): Promise<import("./types").PipelineRepairDelivery>;
   /** Whether the transcript artifact a launch receipt named exists. A delivery
@@ -558,7 +558,7 @@ export interface PipelinePorts {
     /** A switch continuation owes a new turn, even if recovery finds one active. */
     turnId?: null;
     /** Recheck the cut after delivery preflight; the runtime also fences its idle revision. */
-    continuationAllowed?: () => Promise<boolean>;
+    continuationAllowed?: (reservedDeliveryId?: string) => Promise<boolean>;
     /** The delivery layer's refusal, retained by provider recovery when it parks. */
     onRefused?: (reason: string, admission?: "refused") => void;
     project?: string;
@@ -2971,8 +2971,8 @@ export function defaultPipelinePorts(
         return null;
       }
     },
-    conversationDeliveryOutstanding: (conversationId) =>
-      outstandingDeliverySince(currentSnapshot(), conversationId) !== null,
+    conversationDeliveryOutstanding: (conversationId, excludeDeliveryId) =>
+      outstandingDeliverySince(currentSnapshot(), conversationId, excludeDeliveryId) !== null,
     stageRepairDelivery: async (conversationId, clientMessageId, deadline) => {
       try { return await stageRepairDelivery(registry, conversationId, clientMessageId, deadline, { client: runtimeHostClient() }); }
       finally { invalidateRegistryProjection(); }
@@ -8820,6 +8820,9 @@ async function deliverStageCheck(
     promptBoundary: durable?.promptCount, externalPromptAt: durable?.newestExternalPromptAt ?? undefined,
     requestedAt: now, refusals: 0, nextAt: now,
   };
+  if (row.restartAt && !delivery.acceptedAt && delivery.attempts?.at(-1)?.admission === "refused") {
+    delivery.text = stageCheckMessage(run, exit, row.restartAt);
+  }
   const current = () => {
     const live = findPipelineRecord(pipeline.id);
     const owner = live && currentAttempt(live, stage.id);
@@ -8863,7 +8866,7 @@ async function deliverStageCheck(
     await persist();
     return;
   }
-  const continuationAllowed = async () => {
+  const continuationAllowed = async (reservedDeliveryId?: string) => {
     if (!current() || unixMs(ports.now()) >= unixMs(row.until)) return false;
     const latest = await ports.durableTurnEvidence(attempt.effectiveRole.engine, agentPath, undefined, attemptEvidenceFloor(attempt));
     const active = await ports.conversationAgentActive(conversationId);
@@ -8872,8 +8875,9 @@ async function deliverStageCheck(
     const deployCut = await deployCutOf(attempt, ports);
     if (!current() || unixMs(ports.now()) >= unixMs(row.until) || !latest || !stageCheckTurnReady(latest, row)
       || active === true || stopped || restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(deployCut, ports)
-      || ports.conversationDeliveryOutstanding?.(conversationId)
+      || ports.conversationDeliveryOutstanding?.(conversationId, reservedDeliveryId)
       || !row.restartAt && harnessOwesCheckTurn(attempt, latest, unixMs(ports.now()))
+        && (run.kind !== "finished" || run.completedAt === undefined || (latest.backgroundReportedAt ?? 0) >= run.completedAt)
       || latest.hasUndatedExternalPrompt || stageCheckTurnAt(latest) > delivery.turnAt
       || (latest.lastExternalPromptIndex ?? -1) >= (delivery.promptBoundary ?? Infinity)
       || (latest.newestExternalPromptAt ?? 0) > (delivery.externalPromptAt ?? 0)
@@ -8884,6 +8888,7 @@ async function deliverStageCheck(
       && !stageAccountBlocked(pipeline, attempt, ports);
   };
   let refusal = "continuation was refused";
+  let admission: "refused" | undefined;
   let uncertain = false;
   // Avoid reserving a delivery while the transcript or runtime still owns
   // the turn. The same check is run again by the delivery port at actuation.
@@ -8901,7 +8906,7 @@ async function deliverStageCheck(
   try {
     const accepted = await ports.resumeSeveredTurn({
       conversationId, transcriptPath: agentPath, clientMessageId: delivery.key, text: delivery.text,
-      policy: "queue", continuationAllowed, onRefused: reason => { refusal = reason; }, onUncertain: () => { uncertain = true; },
+      policy: "queue", continuationAllowed, onRefused: (reason, result) => { refusal = reason; admission = result; }, onUncertain: () => { uncertain = true; },
       project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir, cohortAt: attempt.startedAt ?? undefined,
     });
     if (!current()) return;
@@ -8912,6 +8917,7 @@ async function deliverStageCheck(
     uncertain = true;
   }
   sent.refusal = delivery.lastRefusal = redactBounded(refusal, 300);
+  if (!uncertain) sent.admission = admission;
   delivery.refusals += uncertain ? 0 : 1;
   delivery.nextAt = new Date(unixMs(now) + STAGE_CHECK_DELIVERY_WAIT_MS).toISOString();
   if (!row.restartAt && delivery.refusals >= 3) {
@@ -8996,9 +9002,12 @@ async function holdForRecordedChecks(
     const harnessReportedDuringWait = attempt.effectiveRole.engine === "claude"
       && (durable?.backgroundReportedAt ?? 0) >= unixMs(row.openedAt)
       && (!row.restartAt || (durable?.lastAgentOutputAt ?? 0) > unixMs(row.restartAt));
-    if (attempt.report || harnessReportedDuringWait) {
+    const reportIsFresh = Boolean(attempt.report && row.interimReportSeq !== attempt.report.seq);
+    const harnessReportedAfterExit = Boolean(harnessReportedDuringWait && run?.kind === "finished"
+      && run.completedAt !== undefined && (durable?.backgroundReportedAt ?? 0) >= run.completedAt);
+    if (reportIsFresh || harnessReportedAfterExit) {
       row.settledAt = now;
-      row.outcome = run.kind === "interrupted" ? "interrupted" : attempt.report ? "reported" : "resumed";
+      row.outcome = run.kind === "interrupted" ? "interrupted" : reportIsFresh ? "reported" : "resumed";
       const remaining = openStageCheckRows(attempt).length;
       if (!remaining) {
         clearRecordedBackgroundWait(attempt);
@@ -9008,7 +9017,9 @@ async function holdForRecordedChecks(
       // The next pass either sees the harness turn or keeps the other rows held.
       return !attempt.report || remaining > 0;
     }
-    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))) continue;
+    if (!row.restartAt && harnessOwesCheckTurn(attempt, durable, unixMs(now))
+      && (run.kind !== "finished" || run.completedAt === undefined
+        || (durable?.backgroundReportedAt ?? 0) >= run.completedAt)) continue;
     if (stageCheckTurnReady(durable, row)) await deliverStageCheck(pipeline, stage, attempt, row, run, exit, durable, ports, persist);
     break;
   }

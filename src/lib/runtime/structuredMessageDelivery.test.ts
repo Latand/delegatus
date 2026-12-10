@@ -14,6 +14,7 @@ import { emptyLaunchProfile, type HeldDelivery } from "@/lib/accounts/migration/
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
+import { outstandingDeliverySince } from "./liveness";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, type RuntimeSnapshot } from "./contracts";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, RuntimeImageStore, runtimeImageCapability } from "./runtimeImageStore";
 import { structuredContentDigest, type StructuredImageRef } from "./structuredContent";
@@ -4586,6 +4587,46 @@ test.each(["unchanged", "active", "reply-during-read", "reply-before-command"] a
     if (scenario === "unchanged") expect(reservations[0]!.command.onlyIfIdle).toEqual({ revision: 1, writerClaim: "fixture:1" });
     if (scenario === "reply-before-command") expect(reservations[0]!.state).toBe("failed");
   });
+});
+
+test("an automatic continuation excludes its reservation and still fences unrelated outstanding sends", async () => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const current = snapshot(conversation.id);
+  current.sessions[0]!.writerClaim = "fixture:1";
+  let commands = 0;
+  let guardReads = 0;
+  const client = {
+    readSession: sessionReader(async () => current),
+    command: async (command: Record<string, unknown>) => {
+      commands++;
+      return { operationId: command.operationId, replayed: false, receipt: {
+        operationId: command.operationId, idempotencyKey: command.idempotencyKey, conversationId: conversation.id,
+        kind: "send", status: "queued", at: "2026-10-05T00:00:00Z", revision: 1,
+      } };
+    },
+  } as unknown as RuntimeHostClient;
+  const continuation = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+    clientMessageId: "recorded-check-continuation", text: "continue", origin: { kind: "agent", role: "pipeline" } }, {
+    enabled: () => true, client: () => client, registry: () => registry, kick: () => {},
+    idleContinuationAllowed: reservedId => {
+      guardReads++;
+      return outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id, reservedId) === null;
+    },
+  });
+  expect(continuation).toMatchObject({ ok: true });
+  expect(commands).toBe(1);
+  expect(guardReads).toBe(3);
+  expect(outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id)).not.toBeNull();
+
+  registry.holdDelivery(conversation.id, "unrelated pending send", "unrelated-pending-send");
+  const unrelated = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+    clientMessageId: "another-continuation", text: "continue", origin: { kind: "agent", role: "pipeline" } }, {
+    enabled: () => true, client: () => client, registry: () => registry, kick: () => {},
+    idleContinuationAllowed: reservedId => outstandingDeliverySince(registry.readOnlySnapshot().file, conversation.id, reservedId) === null,
+  });
+  expect(unrelated).toMatchObject({ ok: false, status: 409 });
+  expect(commands).toBe(1);
 });
 
 

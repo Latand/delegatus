@@ -803,7 +803,11 @@ function recordFixture(tmp: string, runId = waitRunId, corruption?: "root" | "co
   writeEnvelope(path.join(directory, "completion.json"), corruption === "completion"
     ? { ...record, deadlineUptimeMs: record.deadlineUptimeMs + 1 } : record);
   publishGateRun(tmp, record);
-  return { log, directory, finish: (code = 0) => fs.writeFileSync(path.join(directory, "exit"), `${code}\n`) };
+  return { log, directory, finish: (code = 0, completedAt?: number) => {
+    const exit = path.join(directory, "exit");
+    fs.writeFileSync(exit, `${code}\n`);
+    if (completedAt !== undefined) fs.utimesSync(exit, new Date(completedAt), new Date(completedAt));
+  } };
 }
 
 function checkEvents() {
@@ -982,6 +986,72 @@ test("stage_report refuses both verdicts and accepts an explicit decision during
   expect(attempt().stageCheckWaits?.[0]?.outcome).toBe("reported");
 });
 
+test("an interim report stays open through a later recorded run and requires a fresh verdict", async () => {
+  const h = harness();
+  await runningStage(h);
+  const early = await reportStageCompletion({ verdict: "pass", summary: "Before the final check" }, agent, h.ports);
+  expect(early.report).toBeDefined();
+  const run = recordFixture(stageScratch());
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits).toMatchObject([{ interimReportSeq: early.report!.seq }]);
+  run.finish(17, h.now() + 1_000);
+  const delivered: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (await input.continuationAllowed?.()) delivered.push(input.clientMessageId);
+    return true;
+  };
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(delivered).toEqual([`stage-check-${loadPipelines()[0]!.id}-build-1-${waitRunId}`]);
+  expect(attempt().state).toBe("running");
+  expect(attempt().verdict).toBeUndefined();
+  const fresh = await reportStageCompletion({ verdict: "fail", findings: [{ severity: "P1", text: "check exited 17" }] }, agent, h.ports);
+  expect(fresh.report?.seq).toBe(early.report!.seq + 1);
+  await tickPipelines([], h.ports);
+  expect(attempt().state).toBe("failed");
+});
+
+test("a notification from another harness task before the run exit cannot consume its continuation", async () => {
+  const h = harness();
+  await runningStage(h);
+  const run = recordFixture(stageScratch());
+  append(records.backgroundStart(h.now() + 100));
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  append(records.notification(h.now() + 300, TASK_ID, "completed"),
+    records.endTurn(h.now() + 400, fenced("pass")));
+  h.setHead(STAGE_HEAD);
+  await tickPipelines([], h.ports);
+  run.finish(17, h.now() + 500);
+  const sent: string[] = [];
+  h.ports.resumeSeveredTurn = async input => {
+    if (await input.continuationAllowed?.()) sent.push(input.clientMessageId);
+    return true;
+  };
+  await tickPipelines([], h.ports);
+  expect(sent).toEqual([`stage-check-${loadPipelines()[0]!.id}-build-1-${waitRunId}`]);
+  expect(attempt().state).toBe("running");
+});
+
+test("the newest pending run retains a report refusal after 32 older waits settle", async () => {
+  const h = harness();
+  await runningStage(h);
+  const tmp = stageScratch();
+  const old = Array.from({ length: 32 }, (_, index) => recordFixture(tmp, (index + 1).toString(16).padStart(2, "0").repeat(32)));
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  expect(attempt().stageCheckWaits).toHaveLength(32);
+  old.forEach(run => run.finish(0, h.now() + 100));
+  const newestId = "f".repeat(64);
+  recordFixture(tmp, newestId);
+  for (const verdict of ["pass", "fail"] as const) {
+    const report = await reportStageCompletion({ verdict, summary: "Must wait" }, agent, h.ports);
+    expect(report).toMatchObject({ code: "STAGE_REPORT_RECORDED_CHECK_RUNNING", status: 409 });
+    expect(attempt().report).toBeUndefined();
+  }
+});
+
 for (const corruption of ["root", "completion", "log"] as const) {
   test(`an invalid recorded check ${corruption} holds nothing`, async () => {
     const h = harness();
@@ -1031,7 +1101,7 @@ test("a Claude harness notification owns its recorded check continuation", async
   append(records.backgroundStart(h.now() + 300));
   endForCheck(h);
   await tickPipelines([], h.ports);
-  run.finish();
+  run.finish(0, h.now() + 200);
   await tickPipelines([], h.ports);
   expect(h.requests).toEqual([]);
   expect(attempt().state).toBe("running");
@@ -1071,6 +1141,38 @@ test("the same check key is retried and the third refusal parks once with its re
   expect(new Set(keys).size).toBe(1);
   expect(attempt().error).toContain("idle writer unavailable");
   expect(checkEvents()).toHaveLength(1);
+});
+
+test("a definite pre-admission refusal refreshes the same key with the restart notice", async () => {
+  const h = harness();
+  await runningStage(h);
+  h.ports.restartRecoveryBootId = () => "original-controller";
+  const run = recordFixture(stageScratch());
+  const messages: Array<{ key: string; text: string }> = [];
+  let refuses = true;
+  h.ports.resumeSeveredTurn = async input => {
+    if (!await input.continuationAllowed?.()) return false;
+    messages.push({ key: input.clientMessageId, text: input.text });
+    if (refuses) {
+      refuses = false;
+      input.onRefused?.("delivery rejected before reservation", "refused");
+      return false;
+    }
+    return true;
+  };
+  endForCheck(h);
+  await tickPipelines([], h.ports);
+  run.finish(0, h.now() + 100);
+  await tickPipelines([], h.ports);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.text).not.toContain("Delegatus restarted");
+  h.advance(3 * 60_000);
+  h.ports.restartRecoveryBootId = () => "restarted-controller";
+  await tickPipelines([], h.ports);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]!.key).toBe(messages[0]!.key);
+  expect(messages[1]!.text).toContain("Delegatus restarted");
+  expect(attempt().state).toBe("running");
 });
 
 test("a receipt changed during delivery preflight fences the send", async () => {

@@ -34,7 +34,7 @@ function recorderRoot(owner: ScratchOwner): string | null {
 }
 
 export type StageCheckOutcome = "resumed" | "reported" | "parked" | "interrupted" | "superseded";
-export type StageCheckDeliveryAttempt = { at: string; scanCompletedAt: string | null; refusal?: string };
+export type StageCheckDeliveryAttempt = { at: string; scanCompletedAt: string | null; refusal?: string; admission?: "refused" };
 export type StageCheckWait = {
   runId: string;
   openedAt: string;
@@ -42,6 +42,7 @@ export type StageCheckWait = {
   identity: string;
   bootId: string;
   restartAt?: string;
+  interimReportSeq?: number;
   settledAt?: string;
   outcome?: StageCheckOutcome;
   delivery?: {
@@ -69,7 +70,7 @@ type GateState =
   | { kind: "interrupted" };
 
 export type StageCheckRun = GateState & {
-  runId: string; log: string; relativeLog: string; identity: string; remainingMs: number;
+  runId: string; log: string; relativeLog: string; identity: string; remainingMs: number; completedAt?: number;
 };
 
 function observeRun(root: string, runId: string): StageCheckRun {
@@ -77,7 +78,15 @@ function observeRun(root: string, runId: string): StageCheckRun {
   const run = { runId, log: record.log, relativeLog: path.relative(root, record.log), identity: digest(record),
     remainingMs: record.deadlineUptimeMs + CUSTODY_CLEANUP_MS - custodyClock() };
   const exit = readGateExit(record.log);
-  if (exit) return { ...run, kind: "finished", code: exit.code, exitIdentity: exit.identity };
+  if (exit) {
+    let completedAt: number | undefined;
+    try {
+      const exitFile = path.join(record.directory, "exit");
+      const stat = fs.lstatSync(exitFile);
+      if (stat.isFile() && !stat.isSymbolicLink()) completedAt = stat.mtimeMs;
+    } catch { /* The receipt remains authoritative. */ }
+    return { ...run, kind: "finished", code: exit.code, exitIdentity: exit.identity, ...(completedAt ? { completedAt } : {}) };
+  }
   if (run.remainingMs <= 0) return { ...run, kind: "expired" };
   if (cpuOwnerStatus(record.recorder) === "dead" || cpuOwnerExited(record.recorder)) {
     // A recorder can finish between the first exit read and the PID check.
@@ -141,11 +150,10 @@ export async function readStageCheckRuns(pipelineId: string, attempt: PipelineSt
       files.sort(newestFirst);
       if (files.length > MAX_DISCOVERED_RUNS) files.pop();
     }
-    const ids = new Set(openStageCheckRows(attempt).map(row => row.runId));
-    for (const file of files) {
-      if (ids.size >= MAX_DISCOVERED_RUNS) break;
-      ids.add(file.id);
-    }
+    // Keep the full newest-record window for admission even when many older
+    // rows remain open; also retain every already-open run for reconciliation.
+    const ids = new Set(files.map(file => file.id));
+    for (const row of openStageCheckRows(attempt)) ids.add(row.runId);
     if (recorderRoot(owner) !== root) return [];
     const runs: StageCheckRun[] = [];
     for (const runId of ids) {
@@ -160,7 +168,8 @@ export function openNewStageCheckRows(attempt: PipelineStageAttempt, runs: Stage
   for (const run of runs) {
     if (run.kind !== "pending" || attempt.stageCheckWaits?.some(row => row.runId === run.runId && row.outcome !== "superseded")) continue;
     const until = new Date(Date.parse(now) + Math.min(run.remainingMs, BACKGROUND_TASK_WAIT_LIMIT_MS)).toISOString();
-    (attempt.stageCheckWaits ??= []).push({ runId: run.runId, identity: run.identity, openedAt: now, until, bootId });
+    (attempt.stageCheckWaits ??= []).push({ runId: run.runId, identity: run.identity, openedAt: now, until, bootId,
+      ...(attempt.report && attempt.report.verdict.status !== "needs_decision" ? { interimReportSeq: attempt.report.seq } : {}) });
   }
 }
 
