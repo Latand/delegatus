@@ -369,8 +369,8 @@ test("the injection action is offered, and choosing it posts only to the injecti
   const action = menuAction(host, "Add to context");
   expect(action).toBeDefined();
   expect(action!.hasAttribute("disabled")).toBe(false);
-  /* While a turn is running the hint says what actually happens to it. */
-  expect(action!.textContent).toContain("without interrupting");
+  /* A running-turn insertion is conditional on the host proving placement. */
+  expect(action!.textContent).toContain("when this host can guarantee placement");
 
   await settle(() => action!.click());
   await settle(() => {});
@@ -1346,13 +1346,16 @@ test("a proven context refusal preserves words typed while the answer was pendin
 });
 
 test("a real-writer placement refusal restores the context draft and shows its reason", async () => {
-  injectAnswer = { ok: false, status: 409, operationId: "inject-live-refused",
-    receipt: { ...injectionReceipt("failed"), reason: "live-context-placement-unavailable" } };
+  holdInjection = true;
   const { host, root } = await mount();
   try {
     await type(host, "keep this for the current turn");
     await openSendMenu(host);
     await settle(() => menuAction(host, "Add to context")!.click());
+    expect(injections).toHaveLength(1);
+    injectAnswer = { ok: false, status: 409, operationId: "inject-live-refused",
+      receipt: { ...injectionReceipt("failed"), reason: "live-context-placement-unavailable" } };
+    await settle(() => releaseInjection?.());
     await settleUntil(() => textarea(host).value.includes("keep this for the current turn"));
     expect(textarea(host).value).toBe("keep this for the current turn");
     expect(host.textContent).toContain("Codex cannot guarantee adding context to the running turn. Your draft is back.");
