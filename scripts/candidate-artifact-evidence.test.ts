@@ -66,6 +66,30 @@ test("a spoiled deadline is repeated and every attempt retains its CPU", async (
   ]);
 });
 
+test("three deadline attempts without reports retain null load and refuse deployment", async () => {
+  const result = await measureCandidateArtifact(image, {
+    run: async () => ({
+      startedAt: "2026-12-10T00:00:00.000Z", durationMs: 600_000, report: null,
+      failure: { kind: "deadline", text: "runtime measurement deadline exceeded" },
+    }),
+    base: async () => { throw new Error("a missing report cannot be compared"); },
+    buildBase: async () => { throw new Error("a missing report cannot start a build"); },
+  });
+
+  expect(result).toMatchObject({
+    verdict: "spoiled", final: null,
+    attempts: [
+      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
+      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
+      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
+    ],
+  });
+  expect(result.attempts).toHaveLength(3);
+  expect(deployEvidence(result)).toMatchObject({
+    state: "refused", detail: expect.stringContaining("no final measurement"),
+  });
+});
+
 test("three spoiled runs stay inconclusive, and state loss refuses immediately under the same load", async () => {
   const noisy = passingReport({ ...clean, stealPercent: 14 });
   const run = async () => reading(noisy);
