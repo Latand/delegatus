@@ -583,6 +583,7 @@ export const en = {
   "externalRelay.reason.hardCap": "the run reached its time limit",
   "externalRelay.reason.profileViolation": "the agent tried to use a tool it may not use",
   "externalRelay.reason.installRestarted": "Delegatus restarted during the run",
+  "externalRelay.history.notInOwnerChat": "The selected Celestia clone is not in this Telegram group.",
   "externalRelay.noTargets": "The relay service lists no targets for you yet.",
   "externalRelay.review.no_relay": "Telegram reviews are off: connect Celestia first.",
   "externalRelay.review.paused": "Telegram reviews are off: the Celestia relay is paused.",
