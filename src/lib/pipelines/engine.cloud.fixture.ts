@@ -33,9 +33,19 @@ export const attempt = () => lane().runs[0]!.attempts.at(-1)!;
 
 export const privacyDigest = (value: string) => crypto.createHash("sha256").update(value).digest("hex");
 
-export async function fixture(options: { accountId?: string; enabled?: boolean; publication?: "internal" | "remote-branch"; stages?: PipelineStageInput[]; repoDir?: string; deliveryBranch?: string } = {}) {
+export async function fixture(options: { accountId?: string; enabled?: boolean; publication?: "internal" | "remote-branch"; stages?: PipelineStageInput[]; repoDir?: string; deliveryBranch?: string; origin?: string } = {}) {
   await settlePipelineControllerJobs();
   const h = harness();
+  const origin = options.origin;
+  if (origin) {
+    const execute = h.ports.exec;
+    h.ports.exec = (command, args, ...rest) => {
+      if (command === "git" && args[0] === "remote" && args[1] === "get-url" && args.at(-1) === "origin") {
+        return { code: 0, stdout: origin + "\n", stderr: "" };
+      }
+      return execute(command, args, ...rest);
+    };
+  }
   if (options.deliveryBranch) {
     const execute = h.ports.exec;
     h.ports.exec = async (command, args, cwd, env, execOptions) => {

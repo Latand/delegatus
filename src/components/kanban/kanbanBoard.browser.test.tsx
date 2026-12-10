@@ -36882,11 +36882,14 @@ describe("creating a new agent: the composer alone, and the conversation after S
               expect(within(found.message), `${label(state)} the first message in the window`).toBe(true);
               return found;
             };
-            /* The account the conversation's window names: the phone's top bar, or the chip nearest the row
-               on the board. */
+            const conversation = page.locator(view.touch
+              ? '[data-mobile2-screen="chat"]'
+              : "[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]");
+            const conversationRows = (text: string) => conversation.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true });
+            /* The account the conversation names in its phone bar or desktop reader. */
             const accountShown = async (text: string) => {
               if (view.touch) return (await page.locator("[data-mobile2-chat-account-runs]").filter({ visible: true }).first().innerText()).replace(/^@\s*/, "").trim();
-              return page.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true }).first().evaluate((row) => {
+              return conversationRows(text).first().evaluate((row) => {
                 for (let at: Element | null = row; at; at = at.parentElement) {
                   const chip = at.querySelector(".ch-account");
                   if (chip) return (chip.querySelector(".cur") ?? chip).textContent?.trim() ?? "";
@@ -36894,25 +36897,30 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 return "";
               });
             };
-            /* The launch answered: the product's own conversation window took the pane over. The first
-               message is the same row in the same place and of the same height, the picture's count under
-               it included; nothing the operator was reading moved. */
+            /* On desktop the launch hands the in-card draft over to the agent window. On the phone
+               the conversation takes over the same screen and preserves the message's position. */
             const receipt = async (state: string, text: string, before: { message: { left: number; top: number; right: number; bottom: number } }) => {
               await page.locator("[data-draft-pane]").first().waitFor({ state: "detached", timeout: 10_000 });
-              const row = page.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true }).first();
+              const row = conversationRows(text);
               await row.waitFor({ timeout: 5_000 });
+              expect(await row.count(), `${label(state)} one first message in the active conversation`).toBe(1);
               const message = await box(row);
+              expect(within(message), `${label(state)} the first message in the viewport`).toBe(true);
+              if (view.touch) {
+                const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - before.message[edge])));
+                expect(moved, `${label(state)} the first message where it was: ${JSON.stringify({ before: before.message, after: message })}`).toBeLessThanOrEqual(1);
+              } else {
+                const panel = await box(conversation);
+                expect(message.left >= panel.left && message.right <= panel.right && message.top >= panel.top && message.bottom <= panel.bottom,
+                  `${label(state)} the entire first message inside the active reader`).toBe(true);
+              }
               const account = await accountShown(text);
               await shoot(state);
-              /* Each edge within a pixel: the window lays the row out a fraction of a pixel off the pane's, which
-                 rounds either way; the jump this guards against was 18 px. */
-              const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - before.message[edge])));
-              expect(moved, `${label(state)} the first message where it was: ${JSON.stringify({ before: before.message, after: message })}`).toBeLessThanOrEqual(1);
               return { message, account };
             };
             /* The loaded conversation is the product's own window: the first message once, and the agent's answer. */
             const loaded = async (state: string, text: string) => {
-              const answer = page.getByText("Summary: the README describes the layout above", { exact: false }).filter({ visible: true }).first();
+              const answer = conversation.getByText("Summary: the README describes the layout above", { exact: false }).filter({ visible: true }).first();
               await answer.waitFor({ timeout: 30_000 });
               await page.waitForTimeout(400);
               await settle();
@@ -36938,6 +36946,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const sent = await opening(`${pass}-sent`, words || count);
               const caption = await draft.locator("[data-draft-opening] [data-message-row]").getByText(count, { exact: true }).count();
               const answered = await receipt(`${pass}-receipt`, words || count, sent);
+              expect(await conversationRows(words || count).getByText(count, { exact: true }).count(), `${label(`${pass}-receipt`)} the picture's count in the conversation`).toBe(1);
               const posted = await launches();
               const launchedWith = { count: posted.length, images: (posted[0]?.images as unknown[] | undefined)?.length ?? 0, prompt: posted[0]?.prompt };
               readings.push({ view: view.name, scheme, lang, state: pass, refusedForm, attachedForm, caption, launchedWith, sent, receipt: answered, pageErrors });
@@ -37052,9 +37061,13 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const sent = await opening("task-card-sent", TYPED[lang]);
               const answered = await receipt("task-card-receipt", TYPED[lang], sent);
               const done = await loaded("task-card-loaded", TYPED[lang]);
-              /* The conversation is on the card whose button was pressed. */
-              const holder = await page.locator("[data-message-row]").filter({ hasText: TYPED[lang] }).filter({ visible: true }).first().evaluate((row) => row.closest(".card")?.getAttribute("data-id") ?? "");
-              expect(holder, `${label("task-card-loaded")} the conversation on its card`).toBe(card);
+              /* The agent's reader opens in the window and its board tile stays with the original task. */
+              const readerPath = await conversation.getAttribute("data-reader-path");
+              expect(readerPath).toBeTruthy();
+              const holders = await page.locator("[data-member]").evaluateAll((tiles, readerPath) => tiles
+                .filter((tile) => tile.getAttribute("data-member") === readerPath)
+                .map((tile) => tile.closest(".card")?.getAttribute("data-id")), readerPath);
+              expect(holders, `${label("task-card-loaded")} the conversation's task on the board`).toEqual([card]);
               const posted = await launches();
               expect({ count: posted.length, taskId: posted[0]?.taskId, cwd: posted[0]?.cwd, role: posted[0]?.role ?? null }, `${label("task-card-sent")} what was launched`).toEqual({ count: 1, taskId: card.slice("task:".length), cwd: "/repo", role: null });
               expect(answered.account, `${label("task-card-receipt")} the account the window names`).toBe(done.account);
@@ -37080,7 +37093,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 sheetTitle = (await runtimeSheet.locator("h2").innerText()).trim();
                 expect(sheetTitle, `${label("picker")} the sheet says it is a new agent`).toBe(tr("draft.sheetTitle"));
                 expect(await nextMessageNames(), `${label("picker")} the sheet speaks of no next message`).toEqual([]);
-                await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: "Claude · Fable" }).click();
+                await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: "Claude · Fable 5.2" }).click();
                 await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: /^high$/ }).click();
                 await runtimeSheet.locator('[data-runtime-sheet-account="account-c"]').click();
                 await runtimeSheet.locator("[data-runtime-sheet-close]").click();
@@ -37092,7 +37105,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 await settle();
                 await shoot("picker");
                 expect(within(await box(popover)), `${label("picker")} the popover in the window`).toBe(true);
-                await popover.locator('[data-runtime-value="fable"]').click();
+                await popover.locator('[data-runtime-value="claude-fable-5-2"]').click();
                 await pill.click();
                 await popover.locator('[data-runtime-value="tier-high"]').click();
                 await pill.click();
@@ -37104,7 +37117,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await settle();
               await shoot("chosen");
               const face = (await pill.innerText()).replace(/\s+/g, " ").trim();
-              expect(face, `${label("chosen")} the pill names the model`).toContain("Fable");
+              expect(face, `${label("chosen")} the pill names the model`).toContain("Fable 5.2");
               expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
                  does not, and its sheet marks the account the launch goes to. */
@@ -37132,7 +37145,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               /* One press launched it, with what the pill said and the directory the board derived. */
               const posted = await launches();
               const launchedWith = { count: posted.length, engine: posted[0]?.engine, model: posted[0]?.model, effort: posted[0]?.effort, accountId: posted[0]?.accountId, cwd: posted[0]?.cwd, role: posted[0]?.role ?? null };
-              expect(launchedWith, `${label("sent")} what was launched`).toEqual({ count: 1, engine: "claude", model: "fable", effort: "high", accountId: "account-c", cwd: "/repo", role: null });
+              expect(launchedWith, `${label("sent")} what was launched`).toEqual({ count: 1, engine: "claude", model: "claude-fable-5-2", effort: "high", accountId: "account-c", cwd: "/repo", role: null });
               /* The window names the account the pill chose, from the launch's answer on. */
               expect({ receipt: answered.account, loaded: done.account }, `${label("receipt")} the account the window names`).toEqual({ receipt: "Account C", loaded: "Account C" });
               readings.push({ view: view.name, scheme, lang, state: pass, empty, defaultFace, sheetTitle, face, pillName, dictatingForm, launchedWith, sent, receipt: answered, loaded: done, pageErrors });
