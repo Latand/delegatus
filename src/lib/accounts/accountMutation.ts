@@ -6,7 +6,7 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 
-import { readClaudeCredentials } from "./claudeCredentials";
+import { readClaudeCredentials, readClaudeCredentialsAsync } from "./claudeCredentials";
 
 import { accountsCollectionRevision } from "./accountsStore";
 import { AccountCommitBusyError } from "./accountMutationContext";
@@ -462,11 +462,16 @@ export function claudeProbeCredentialIdentity(home: string, read = readClaudeCre
   return crypto.createHash("sha256").update(JSON.stringify(credential)).digest("hex");
 }
 
+export async function claudeProbeCredentialIdentityAsync(home: string): Promise<string | null> {
+  const credential = await readClaudeCredentialsAsync(home);
+  return claudeProbeCredentialIdentity(home, () => credential);
+}
+
 /** Catalog readers can perform startup recovery or query Keychain. Run them
     before the lease, then admit only the revision/credential identity read.
     A concurrent catalog write gets a fresh read outside the lease. */
 export async function accountProbeSnapshot<T extends { home: string }>(
-  read: () => T,
+  read: () => T | Promise<T>,
   options: AccountMutationOptions,
 ): Promise<{ account: T; identity: string; revision: number }> {
   const deadline = performance.now() + (options.waitMs ?? (options.caller ? ACCOUNT_MUTATION_ADMISSION_WAIT_MS : ACCOUNT_MUTATION_WAIT_MS));
@@ -474,7 +479,10 @@ export async function accountProbeSnapshot<T extends { home: string }>(
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const revision = accountsCollectionRevision();
     let account: T;
-    try { account = read(); }
+    try {
+      const resolved = read();
+      account = resolved instanceof Promise ? await resolved : resolved;
+    }
     catch (error) {
       if (!(error instanceof AccountMutationBusyError)) throw error;
       // Startup recovery in a catalog reader can itself require admission.

@@ -3,6 +3,7 @@ import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssocia
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { PrototypeDecision, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeReviewRound, PrototypeReviewSummary, PrototypeReviewNotice, PrototypeRoundView, PrototypeMedia, PrototypeReviewReplica } from "./types";
+import { safeTelegramPost } from "./telegramPostFailure";
 
 /** How long a decision's message may keep failing to reach the seat before it
     asks for the operator's attention. A deploy or a seat's rotation passes
@@ -22,7 +23,7 @@ export function prototypeRoundMetadata(round: PrototypeReviewRound): PrototypeRo
   const { publicationKey: _key, inputDigest: _digest, critic: _critic, nativeAssociation: _association, decision, variants, ...publicRound } = round;
   void _critic; void _association;
   const media = (item: PrototypeMedia) => ({ ...item, available: false, url: null });
-  return { ...publicRound, ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
+  return { ...publicRound, ...(publicRound.telegramPost ? { telegramPost: safeTelegramPost(publicRound.telegramPost) } : {}), ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
     frames: v.frames.map(({ image, original, ...frame }) => ({ ...frame, image: media(image), ...(original ? { original: media(original) } : {}) })),
     videos: v.videos.map(video => ({ ...video, media: media(video.media) })) })),
     ...(decision ? { decision: { chosen: decision.chosen, ...(decision.originalReply !== undefined ? { originalReply: decision.originalReply } : {}),

@@ -6,6 +6,7 @@ import { applyOnboardingPatch, parseOnboardingPatch, readOnboardingMarker, resol
 import { DEFAULT_SEAT_TICK_POLICY, seatTickPolicy } from "@/lib/monitor/seatTick";
 import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { loadPipelines } from "@/lib/pipelines/store";
+import { wslContext } from "@/lib/projects/wslEnvironment";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { loadTasksForList } from "@/lib/tasks/store";
 
@@ -28,7 +29,13 @@ function existingInstall(): boolean {
 export async function GET(): Promise<NextResponse> {
   try {
     const checkIntervalMs = seatTickPolicy()?.checkIntervalMs ?? DEFAULT_SEAT_TICK_POLICY.checkIntervalMs;
-    return NextResponse.json({ marker: resolveOnboardingMarker(existingInstall), legacyState: usesLinkedLegacyState(), seatTickCheckMinutes: Math.round(checkIntervalMs / 60_000), hostPlatform: process.platform });
+    return NextResponse.json({
+      marker: resolveOnboardingMarker(existingInstall),
+      legacyState: usesLinkedLegacyState(),
+      seatTickCheckMinutes: Math.round(checkIntervalMs / 60_000),
+      hostPlatform: process.platform,
+      ...(wslContext() ? { hostWsl: true } : {}),
+    });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
   }
