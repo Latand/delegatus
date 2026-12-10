@@ -14,6 +14,13 @@ export interface SwarmPack { schemaVersion: 1; rules: SwarmRule[] }
 export const swarmScope = (role: string) => `swarm:${role}`;
 export const swarmRuleId = (role: string, rule: string) => `r_${createHash("sha256").update(`${role}\n${rule}`).digest("hex").slice(0, 16)}`;
 
+/** Both public formats use the same text bounds. A profile declares its language. */
+export function validPublicRuleText(text: unknown, language: "en" | "uk"): text is string {
+  return typeof text === "string" && text === text.trim() && !/[\r\n]/u.test(text)
+    && (language === "uk" ? /\p{Script=Cyrillic}/u.test(text) : /[a-z]/i.test(text) && !/\p{Script=Cyrillic}/u.test(text))
+    && [...text].length <= RULE_MAX_CHARS && !staticSensitiveClasses(text).size && !/\b\S+@\S+\b/u.test(text);
+}
+
 /** A release input, validated before any public-text exemption can use it. */
 export function validateSwarmPack(value: unknown): SwarmPack {
   const pack = value as SwarmPack;
@@ -22,10 +29,7 @@ export function validateSwarmPack(value: unknown): SwarmPack {
   for (const entry of pack.rules) {
     if (!entry || Object.keys(entry).some(key => !["id", "role", "rule", "since", "replaces"].includes(key))
       || !SWARM_ROLE_IDS.some(role => role === entry.role)
-      || typeof entry.rule !== "string" || entry.rule !== entry.rule.trim() || /[\r\n]/u.test(entry.rule)
-      || !/[a-z]/i.test(entry.rule) || /\p{Script=Cyrillic}/u.test(entry.rule)
-      || [...entry.rule].length > RULE_MAX_CHARS || staticSensitiveClasses(entry.rule).size
-      || /\b\S+@\S+\b/u.test(entry.rule)
+      || !validPublicRuleText(entry.rule, "en")
       || typeof entry.since !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(entry.since) || !Number.isFinite(Date.parse(entry.since)) || new Date(entry.since).toISOString().slice(0, 10) !== entry.since
       || entry.id !== swarmRuleId(entry.role, entry.rule) || ids.has(entry.id)
       || (entry.replaces !== undefined && (!/^r_[a-f0-9]{16}$/u.test(entry.replaces) || entry.replaces === entry.id))) throw Error("Invalid swarm pack entry");
