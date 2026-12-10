@@ -26,8 +26,9 @@ compatibility raises the major version.
   yours, work through the API only: no countdown or buttons are on screen yet
   ([#4689]).
 - **Legatus can approve clean issue reports for the Delegatus repository.** It
-  takes a separate policy that starts off, set through the API; the settings
-  have no switch for it yet. A report the privacy hints flag stays with you
+  requires both the issue-report policy and the installation-wide Legatus
+  switch to be on. The policy is set through the API; settings have no switch
+  for it yet. A report the privacy hints flag stays with you
   ([#4739], [#4852]).
 - **Legatus watches the machine's capacity.** While Legatus is on, a Linux
   install samples CPU, memory, pressure and temperature every five minutes and
@@ -50,8 +51,9 @@ compatibility raises the major version.
 - **Let an agent finish a failed update.** On managed and checkout installs the
   Update panel offers it beside the reason an update failed. A deployer receives
   that failure and a target revision: on a managed install, the newest verified
-  one when there is one. While verification is pending it gets the failed target
-  with no permission to deploy it, and is told to investigate read-only. Its
+  revision when one newer than the installed revision exists. Otherwise it gets
+  the failed target with no permission to deploy it, and is told to investigate
+  read-only. Its
   instructions tell it to ask you before every step that changes the running
   Delegatus. Pressing again while it works opens it ([#4855]).
 - **A deployment reports what became of interrupted agents.** Delegatus watches
@@ -59,15 +61,18 @@ compatibility raises the major version.
   recovered, still owed work and given up. The requesting seat's tick announces
   the settled deployment; only when something needs a decision does that notice
   add how many are still owed or given up ([#4749]).
-- **Projects that share a name say where each one lives.** The project rail and
-  the phone's project list add a second line with the part of the path that
-  tells them apart ([#4918]).
+- **Projects that share a name say where each one lives.** When their project
+  roots are available, the project rail and the phone's project list add a
+  second line with the part of the path that tells them apart ([#4918]).
 - **Relay: videos, project choice and local time.** With a relay service that
   supports it, agents receive video originals of up to 2 GiB. A private-message
-  task with an unclear project offers project buttons, an owner's earlier
-  request reaches the seat once the project is named, and a target can carry a
-  project of its own. Relay prompts give the owner's time zone and local message
-  times ([#4657], [#4691], [#4720], [#4751], [#4927]).
+  task with an unclear project can offer project buttons when the relay peer
+  supports that choice. Without the negotiated choice capability, it asks,
+  "Which project should receive this task? Please resend the full request with
+  the project name." An owner's earlier request reaches the seat once the
+  project is named, and a target can carry a project of its own. Relay prompts
+  give the owner's time zone and local message times
+  ([#4657], [#4691], [#4720], [#4751], [#4927]).
 - **An owner's relay request continues on another account** when Codex refuses
   it for quota before any action, if the project's pool has an account with room
   ([#4837]).
@@ -83,8 +88,11 @@ compatibility raises the major version.
 
 ### Changed
 - **Update installs the newest version that passed every check.** A newer
-  version that is still being measured is named as such and blocks nothing.
-  Managed installs no longer deploy a failed revision again by hand
+  candidate still being measured is reported as pending; if it is the only
+  candidate ahead of a managed install, Update returns 409 and admits no
+  deployment. When an older verified candidate ahead of the installed version
+  exists, Update can install it. Managed installs no longer deploy a failed
+  revision again by hand
   ([#4855]).
 - **Agents send Telegram files directly to allowlisted chats.** The owner
   confirmation page is gone, including the remembered approval. Excel workbooks
@@ -97,10 +105,12 @@ compatibility raises the major version.
   and its key settings are removed ([#4884]).
 - **A finished agent reads as done.** The red "agent inactive" banner and its
   buttons are gone; sending a message brings the agent back ([#4679]).
-- **A spent review budget ends in one last fix, then a merge.** The remaining
-  findings stay on the lane for a follow-up task. With "Merge when the review
-  passes" on, that head merges once the required checks are green, and so does a
-  completed lane whose pipeline has no review stage ([#4701], [#4890]).
+- **Under the default advance policy, a spent review budget allows one last
+  fix.** When that fix passes and the eligible lane completes, its head is
+  merged automatically once the required checks are green. Findings from
+  the exhausted review stay on the lane for a follow-up task. With
+  stop-after-fix, the lane waits in needs_review; with park, it reaches
+  needs_decision first ([#4701], [#4890]).
 - **Merge batches land on reviewed heads and green required checks.** The local
   test gate is now optional ([#4479]).
 - **Skipping a stage can name the exact commit to accept,** and the next stage

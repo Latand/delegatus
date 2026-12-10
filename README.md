@@ -185,9 +185,12 @@ and a report is due, the ticker wakes the orchestrator so it can report back.
 The orchestrator reports back with a link to the pull request so you can see the
 reviewed changes. By default, you decide when to merge them into your main
 branch. Turn on **Merge when the review passes** for the project if you want
-Delegatus to merge after review and the required checks pass. A review that
-runs out of rounds ends with one last fix, which merges the same way, and the
-findings it leaves stay on the pipeline.
+Delegatus to merge after review and the required checks pass. Under the default
+advance policy, a spent review budget allows one last fix; when that fix passes
+and the eligible lane completes, its head is merged automatically once the
+required checks are green. Findings from the exhausted review stay on the
+pipeline for a follow-up task. With stop-after-fix, the lane waits in
+needs_review; with park, it reaches needs_decision first.
 
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.
