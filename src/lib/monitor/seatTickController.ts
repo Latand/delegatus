@@ -2082,7 +2082,15 @@ async function check(
         handoffNotes: response && wakeResponseRecoveryKey(response) === clientMessageId
           ? `A delivered wake in the previous seat remains unanswered (operation ${response.operationId}). Read that seat's transcript and continue the original request from its existing results. Undelivered work remains owed.`
           : "The designated session could not publish a replacement host. Undelivered wakes remain owed." }, undefined, null,
-      { autonomous: true, automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch }, replacementHold });
+      { autonomous: true, seatRecovery: true,
+        automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch,
+          recheckCapacity: true, capacityPolicy: "headroom" }, replacementHold });
+      if (result.body.code === "rotation_launch_pending") {
+        record.state = "pending";
+        record.detail = "successor launch accepted; waiting for its receipt to settle";
+        await persistRecovery(record);
+        return;
+      }
       record.state = result.body.code === "incumbent_changed" ? "superseded"
         : settledHold && result.body.code === "rotation_turn_unsettled" ? "pending"
         : result.status >= 200 && result.status < 300 && result.body.ok !== false ? "rotated" : "failed";

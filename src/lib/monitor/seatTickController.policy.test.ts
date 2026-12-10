@@ -466,9 +466,12 @@ test.each(["rotated", "failed"] as const)("a definitively failed dead-seat reviv
   rig.deps.mcpHealth = () => failedFreshReceipt ? { status: "untracked", detail: "failed successor is still inside MCP startup grace" }
     : { status: "dead", detail: "old MCP has no heartbeat" };
   const rotations: Record<string, unknown>[] = [];
-  rig.deps.seatRecovery = { rotate: async body => {
+  rig.deps.seatRecovery = { rotate: async (body, _dependencies, _triggeredBy, admission) => {
     rotations.push(body);
     expect(body.expectedIncumbentSeatEpoch).toBe(7);
+    expect(admission).toMatchObject({ seatRecovery: true, automaticReplacement: {
+      conversationId: CONVERSATION, seatEpoch: 7, recheckCapacity: true, capacityPolicy: "headroom",
+    } });
     expect(rig.deps.readState!(PROJECT).outstandingWake?.dispatch?.state).toBe("refused");
     if (state === "rotated") rig.seat = { conversationId: SUCCESSOR, seatEpoch: 8, path: null };
     return state === "rotated" ? { status: 200, body: { ok: true } }

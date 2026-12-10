@@ -2990,7 +2990,7 @@ test("lost response, then the launch settles: the read seats the orchestrator wi
   expect(recorded.spawns).toEqual([]);
 });
 
-test("a reserved quota successor survives a lost response and a busy incumbent without admitting another key", async () => {
+test("a reserved headroom successor at 97% survives a lost response and busy incumbent without admitting another key", async () => {
   const file = path.join(sandbox, "quota-reservations.json");
   let registry = new AgentRegistry(file);
   const old = registry.ensureConversation("codex", path.join(sandbox, "incumbent.jsonl"), "account-a");
@@ -2999,8 +2999,9 @@ test("a reserved quota successor survives a lost response and a busy incumbent w
   const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "quota-incumbent",
     conversationId: old.id, path: old.generations[0]!.path, now: AT });
   if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
-  const automaticReplacement = { conversationId: old.id, seatEpoch: activated.seat.seatEpoch };
-  const clientRequestId = "quota-reserved-successor";
+  const automaticReplacement = { conversationId: old.id, seatEpoch: activated.seat.seatEpoch,
+    recheckCapacity: true as const, capacityPolicy: "headroom" as const };
+  const clientRequestId = "seat-autorotate-reserved-successor";
   beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId,
     mode: "spawn", engine: "codex", model: "gpt-5.6-sol", automaticReplacement, now: AT });
   try {
@@ -3010,7 +3011,7 @@ test("a reserved quota successor survives a lost response and a busy incumbent w
     expect(receipt.membershipAdmitted).toBe(true);
     registry.recordQuotaObservations([{
       engine: "codex", accountId: "account-b", authenticated: true, observedAt: AT, authCheckedAt: AT,
-      limits: { session: { usedPercent: 95, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },
+      limits: { session: { usedPercent: 97, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },
       provenance: { source: "live", reason: null, staleSince: null }, bootId: "fixture",
     }]);
     registry.close();

@@ -599,7 +599,7 @@ async function activate(
   const observed = orchestratorSeatFor(input.project);
   const observedPending = observed.pending?.intent.clientRequestId === input.clientRequestId ? observed.pending : null;
   const observedFence = observedPending?.intent.automaticReplacement;
-  const capacityTarget = observedFence && observedPending ? await prepareSeatReplacementCapacityCheck(observedPending, input) : null;
+  const capacityTarget = observedPending ? await prepareSeatReplacementCapacityCheck(observedPending, input) : null;
   const quotaRecoveryIntent = !!observedFence?.quotaAccountId
     || /^quota-(reserve|rotation)-/.test(observedPending?.intent.clientRequestId ?? "");
   const quotaPorts = capacityTarget && quotaRecoveryIntent && !admission?.replacementHold ? defaultSeatQuotaRecoveryPorts() : null;
@@ -629,13 +629,22 @@ async function activate(
     }
     if (capacityTarget) {
       const { eligible, launchId, terminal } = capacityTarget(Date.parse(dependencies.now()));
-      if (!eligible || !input.path) {
-        const error = eligible ? "Waiting for the quota replacement to materialize."
-          : "The reserved replacement account no longer has verified, allowed quota capacity.";
-        if (!eligible && terminal && launchId) {
+      if (!eligible) {
+        if (!terminal) {
+          refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
+            error: "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
+          return { kind: "missing" } as const;
+        }
+        const error = "The automatic replacement account no longer has verified, allowed quota capacity.";
+        if (launchId) {
           failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), launchId);
         }
         refused = { status: 409, body: { code: "quota_rotation_held", error } };
+        return { kind: "missing" } as const;
+      }
+      if (!input.path) {
+        refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
+          error: "The automatic replacement launch was accepted and is still settling." } };
         return { kind: "missing" } as const;
       }
     }

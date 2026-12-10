@@ -18,6 +18,15 @@ a known future reset remains a hold until that reset. Older partial readings
 and expired Claude holds leave quota unknown. Auth and context rotation can
 consider an unknown account when the pool has no confirmed headroom. Quota
 rotation requires fresh readings for both general windows and usage below 95%.
+Auth and context rotation use the stage selector's `seat-recovery` policy at
+selection, health continuation and activation: fresh usage below 100% is
+eligible, including 97%, and an unknown primary yields to an allowed fallback
+with verified headroom. Unknown usage may be considered only when the allowed
+pool has no confirmed headroom. Quota-triggered rotation keeps its stricter
+95% cutoff at all three points. Durable auth, context and host-recovery request
+keys identify pending automatic rotations written before these capacity fields
+existed; reconciliation checks their admitted receipt before transferring the
+seat.
 When every candidate is exhausted, the existing notices report the hold and
 the incumbent retains the seat. The quota notice includes the earliest known
 candidate reset when available.

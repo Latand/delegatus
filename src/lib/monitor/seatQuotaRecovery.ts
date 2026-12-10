@@ -226,10 +226,13 @@ const quotaRotationPrefix = (row: SeatQuotaObligation) => `quota-rotation-${dige
 export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorSeat,
   launch: { conversationId: string; launchId?: string | null }) {
   const { intent, project, engine, model } = pending;
-  const legacy = /^quota-(reserve|rotation)-/.test(intent.clientRequestId);
+  const legacyQuota = /^quota-(reserve|rotation)-/.test(intent.clientRequestId);
+  const legacySeatRotation = /^(?:seat-auth-|seat-autorotate-|seat-host-recovery-)/.test(intent.clientRequestId);
   const reservedAccount = intent.automaticReplacement?.quotaAccountId;
   const recheckCapacity = intent.automaticReplacement?.recheckCapacity === true;
-  if (!reservedAccount && !legacy && !recheckCapacity) return null;
+  if (!reservedAccount && !legacyQuota && !legacySeatRotation && !recheckCapacity) return null;
+  const policy = intent.automaticReplacement?.capacityPolicy ?? (reservedAccount || legacyQuota ? "quota" : "headroom");
+  const ranking = policy === "quota" ? "seat" : "seat-recovery";
   const registry = agentRegistry();
   const initialReceipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
   const target = reservedAccount ?? initialReceipt?.accountId;
@@ -245,7 +248,7 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
     const eligible = !!target && (engine === "claude" || engine === "codex") && sameReceipt
       && (!receipt || !receipt.rejection && receipt.state !== "failed" && receipt.state !== "conflicted")
       && revision === accountsCollectionRevision()
-      && selectProjectAccount({ project, engine, model, now, ranking: "seat", requestedId: target, requireCapacity: true,
+      && selectProjectAccount({ project, engine, model, now, ranking, requestedId: target, requireCapacity: true,
         accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }).kind === "available";
     return { eligible, launchId: receipt?.launchId, terminal };
   };

@@ -289,7 +289,7 @@ export async function recoverSeatAuthentication(
           handoffNotes: `Automatic rotation after authentication failure on ${incident.engine} account ${failedLabel}`,
         }, undefined, null, {
           autonomous: true,
-          automaticReplacement: { conversationId: incident.conversationId, seatEpoch: incident.seatEpoch, recheckCapacity: true },
+          automaticReplacement: { conversationId: incident.conversationId, seatEpoch: incident.seatEpoch, recheckCapacity: true, capacityPolicy: "headroom" },
           assertAccount: (accountId) => {
             if (accountId !== targetAccountId) throw new Error("automatic authentication recovery target changed");
             // A target selected before the handoff is still an automatic pick.
@@ -306,6 +306,7 @@ export async function recoverSeatAuthentication(
           incident.rotation.state = "held";
           return `${incident.id}: held`;
         }
+        if (result.body.code === "rotation_launch_pending") return `${incident.id}: launch pending`;
         if (result.status === 409 && (result.body.code === "incumbent_changed" || sources.seatFor(input.project).active?.seatEpoch !== incident.seatEpoch)) {
           close(); return null;
         }

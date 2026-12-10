@@ -415,6 +415,20 @@ test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallba
   }
 });
 
+test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback over an exhausted or stale primary", engine => {
+  const reset = NOW / 1000 + 3600;
+  const primary = { ...observation(RESERVED, 100, reset), engine };
+  primary.limits!.weekly = { usedPercent: 100, resetsAt: reset };
+  const fallback = { ...observation(SPARE, 97, reset), engine };
+  fallback.limits!.weekly = { usedPercent: 97, resetsAt: reset };
+  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
+  const input = { project: ATLAS, engine, accounts: ACCOUNTS, bindings, now: NOW, ranking: "seat-recovery" as const };
+  expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+
+  const stalePrimary = { ...primary, observedAt: new Date(NOW - 10 * 60_000).toISOString(), authCheckedAt: new Date(NOW - 10 * 60_000).toISOString() };
+  expect(selectProjectAccount({ ...input, observations: [stalePrimary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
+});
+
 test("seat replacement requires subscription capacity even with approval to spend credits", () => {
   const reset = NOW / 1000 + 3600;
   const spent = { ...observation(RESERVED, 100, reset), engine: "codex" as const };

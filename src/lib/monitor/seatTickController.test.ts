@@ -1475,7 +1475,15 @@ describe("seat authentication recovery through production seams", () => {
       spawn: async (body) => {
         spawns.push(body);
         expect(body.accountId).toBe(b.id);
-        return { status: 200, body: { ok: true, conversationId: successor.id, path: successorPath } };
+        const begun = registry.beginSpawnRequest({ engine, cwd: dir, transport: "structured", accountId: b.id,
+          explicitProject: PROJECT, role: "orchestrator", clientAttemptId: String(body.clientAttemptId),
+          conversationId: successor.id, launchProfile: emptyLaunchProfile({ cwd: dir, model: engine === "claude" ? "opus" : "gpt-6-astra" }) });
+        if (begun.kind !== "created") throw new Error("expected an admitted auth-rotation receipt");
+        const launchId = begun.receipt.launchId;
+        registry.settleSpawn(launchId, { key: { engine, sessionId: `auth-successor-${spawns.length}` }, artifactPath: successorPath,
+          cwd: dir, accountId: b.id, launchProfile: begun.receipt.launchProfile, status: "live", host: null,
+          claimEpoch: 0, claimOwner: null, pendingAction: null });
+        return { status: 200, body: { ok: true, conversationId: successor.id, path: successorPath, launchId } };
       },
       deliver: async () => ({ ok: true, outcome: "delivered" }),
       conversationTarget: productionSeatCommandDependencies.conversationTarget,
@@ -2276,6 +2284,18 @@ describe("seat authentication recovery through production seams", () => {
       f.appendTurn("authentication_failed", "2026-10-08T00:08:00Z");
       for (let n = 0; n < 3; n++) await f.check();
       expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1);
+    });
+  });
+
+  test("authentication recovery activates an allowed fallback at 97% usage", async () => {
+    await authFixture(true, async f => {
+      f.capacity(f.b.id, 97);
+      await f.check();
+      expect(f.row().authIncident?.rotation.state).toBe("rotated");
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch + 1);
+      expect(f.registry.spawnReceiptForClientAttempt(f.seat().intent.clientRequestId)?.accountId).toBe(f.b.id);
+      expect(f.reports().map(report => report.class)).toEqual(["status"]);
+      expect(f.cards().every(card => card.status === "done")).toBe(true);
     });
   });
 
