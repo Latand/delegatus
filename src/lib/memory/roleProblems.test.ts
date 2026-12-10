@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import * as problems from "./roleProblems";
 import { parseLessons } from "./roleStage";
-import { leaveLessons, lessonRequest, recordLessonRequest, roleMemoryCollection, newRuleId } from "./roleStore";
+import { ADMITTED_LESSONS, REFUSED_LESSONS } from "./lessonCases.fixture";
+import { leaveLessons, lessonRequest, projectView, recordLessonRequest, roleMemoryCollection, newRuleId } from "./roleStore";
 import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
 import { seatTickDecision, seatTickWakeCommit, seatTickWakeCommitPlan, seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { seatTickWakePayload } from "@/lib/monitor/report";
@@ -89,12 +90,12 @@ test("the production controller credits a landed problem before losing the seat 
   expect(sources.memoryProblems!(PROJECT, [], base.seat)).toEqual([]);
 });
 
-test("concrete file paths are steered to problem on Unix and Windows", () => {
+test("statements about a file are steered to problem on Unix and Windows", () => {
   const paths = ["config/locales.js", ["", "workspace", "config", "locales.js"].join("/"), ["C:", "workspace", "config", "locales.js"].join("\\")];
-  for (const file of paths) expect(() => problems.assertGenericRule(`Read ${file} before translation work.`, "project")).toThrow(/answer problem/);
+  for (const file of paths) expect(() => problems.assertGenericRule(`${file} omits two languages from the translation picker.`, "project")).toThrow(/answer problem/);
 });
 
-test("leave_lesson accepts generic runtime and framework guidance while concrete paths remain guarded", () => {
+test("leave_lesson accepts generic runtime and framework guidance while statements about a file remain guarded", () => {
   const rules = [
     "Before changing Node.js stream handling, test errors after the first write.",
     "Before changing Next.js route handling, test requests after the first response.",
@@ -106,13 +107,13 @@ test("leave_lesson accepts generic runtime and framework guidance while concrete
     recordLessonRequest({ ...source, taskId: `runtime-guidance-task-${index}`, at: new Date(NOW).toISOString() });
     expect(leaveLessons({ request: source, source, ...parsed }).left).toHaveLength(1);
   }
-  expect(() => parseLessons({ lesson: { scope: "role", rule: "Read config/locales.js before changing language handling.", why: "A runtime boundary needs a repeatable validation check." } }, "builder")).toThrow(/answer problem/);
+  expect(() => parseLessons({ lesson: { scope: "role", rule: "The handler in config/locales.js changes language handling.", why: "A runtime boundary needs a repeatable validation check." } }, "builder")).toThrow(/answer problem/);
 });
 
-test("capitalized component filenames are refused before the lesson request is consumed", () => {
+test("a statement about a capitalized component file is refused before the lesson request is consumed", () => {
   const source = { project: PROJECT, pipelineId: "capitalized-file", stageId: "fix", attempt: 1, roleId: "builder", conversationId: "capitalized-file-conversation", fixRound: true };
   recordLessonRequest({ ...source, taskId: "capitalized-file-task", at: new Date(NOW).toISOString() });
-  expect(() => parseLessons({ lesson: { scope: "role", rule: "Read PaymentForm.tsx before changing its submit handler.", why: "The specific file contains a project implementation detail." } }, "builder")).toThrow(/answer problem/);
+  expect(() => parseLessons({ lesson: { scope: "role", rule: "PaymentForm.tsx resets its submit handler on every render.", why: "The specific file contains a project implementation detail." } }, "builder")).toThrow(/answer problem/);
   expect(lessonRequest(source.pipelineId, source.stageId, source.attempt)?.ruleIds).toEqual([]);
   expect(lessonRequest(source.pipelineId, source.stageId, source.attempt)?.none).toBeNull();
 });
@@ -170,4 +171,46 @@ test("a summarized problem points to a complete local report even after delivery
   problems.memoryProblemSignals(PROJECT, [seatTickSignalVersion(signal, null)]);
   expect(lessonRequest(source.pipelineId, source.stageId, source.attempt)?.problemDeliveredAt).toBeTruthy();
   expect(problems.readMemoryProblem(PROJECT, signal.id)).toEqual(problem);
+});
+
+const FAILED_FIRST = "One text message was refused above the bot's length limit; the document send then worked.";
+const answer = (rule: string, scope: string) => parseLessons({ lesson: { scope, rule, why: FAILED_FIRST } }, "builder");
+function closingRequest(lane: string) {
+  const source = { project: PROJECT, pipelineId: lane, stageId: "build", attempt: 1, roleId: "builder", conversationId: `${lane}-conversation`, fixRound: false };
+  recordLessonRequest({ ...source, taskId: `${lane}-task`, at: new Date(NOW).toISOString() });
+  return source;
+}
+
+test.each(ADMITTED_LESSONS)("%s: a working way is stored as a stage's closing answer", (id, rule, scope) => {
+  const source = closingRequest(`admitted-${id}`);
+  expect(leaveLessons({ request: source, source, ...answer(rule, scope) }).left).toMatchObject([{ state: "active" }]);
+});
+
+test.each(REFUSED_LESSONS)("%s: stays refused", (_id, rule, scope, code) => {
+  let refusal: unknown;
+  try { answer(rule, scope); } catch (error) { refusal = error; }
+  expect(refusal).toMatchObject({ code });
+});
+
+test("a statement about a script that opens with a noun is admitted and left to the curator", () => {
+  expect(answer("Pre-push in scripts/local-gate.ts skips types for prose-only pushes.", "project").lessons).toHaveLength(1);
+});
+
+test("a curator rewrites a working lesson that names a script, and cannot turn it into a statement about the file", () => {
+  const source = closingRequest("curated");
+  const id = leaveLessons({ request: source, source, ...answer("Run heavy checks through scripts/gate-slot.sh so they get their own memory scope.", "project"), now: new Date(NOW).toISOString() }).left[0].id;
+  const pass = claimPass({ project: PROJECT, repoDir: root, now: NOW + 10 })!;
+  const scope = `project:${PROJECT}`;
+  const rewrite = (rule: string) => {
+    const row = roleMemoryCollection()!.get(`s:${scope}`);
+    if (row?.kind !== "scope") throw Error("scope missing");
+    applyCuration(pass, { scopes: [{ scope, revision: row.revision, order: [id] }], rewrite: [{ id, rule, note: "Names the wrapper every heavy check goes through." }] }, new Date(NOW + 20).toISOString());
+  };
+  const active = () => projectView(PROJECT).scopes.flatMap(entry => entry.active).map(entry => entry.rule);
+  const before = active();
+  expect(() => rewrite("scripts/gate-slot.sh gives each heavy check its own memory scope.")).toThrow("answer problem");
+  expect(active()).toEqual(before);
+  const better = "Run every heavy check, builds included, through scripts/gate-slot.sh.";
+  rewrite(better);
+  expect(active()).toEqual([better]);
 });
