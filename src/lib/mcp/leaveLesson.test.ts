@@ -19,7 +19,7 @@ const { learnedRulesBlock, lessonRequest, stageLessons, projectView } = await im
 const { parseLessons } = await import("@/lib/memory/roleStage");
 const { lessonRequestLines } = await import("@/lib/memory/roleRender");
 const { memoryProblemSignals } = await import("@/lib/memory/roleProblems");
-const { REFUSED_LESSONS } = await import("@/lib/memory/lessonCases.fixture");
+const { ADMITTED_LESSONS, REFUSED_LESSONS } = await import("@/lib/memory/lessonCases.fixture");
 type Pipeline = import("@/lib/pipelines/types").Pipeline;
 type McpToolResult = import("./server").McpToolResult;
 
@@ -429,11 +429,30 @@ test("a registered role outside a pipeline can leave an operator correction with
   expect(await serviceAs("conversation_scheduled", false, pipeline(), "curator").callTool("leave_lesson", { clientRequestId: "scheduled-ordinary", lesson: args.lesson })).toMatchObject({ ok: false, details: { code: "LESSON_NOT_AN_ATTEMPT" } });
 });
 
-test("a stage's refused statements leave the request open for the way that works", async () => {
-  await call("conversation_fix", "stage_report", { verdict: "pass" });
-  for (const [, rule, scope, code] of REFUSED_LESSONS) {
-    expect(await call("conversation_fix", "leave_lesson", { lesson: { scope, rule, why: "The first attempt failed." } })).toMatchObject({ ok: false, details: { code } });
-  }
-  const works = "Run heavy checks through scripts/gate-slot.sh so they get their own memory scope.";
-  expect(await call("conversation_fix", "leave_lesson", { lesson: { scope: "project", rule: works, why: "A plain test run hit the agent memory cap and was killed." } })).toMatchObject({ ok: true, left: [{ state: "active" }] });
+test.each(ADMITTED_LESSONS)("%s: the stage MCP closing answer stores its working rule", async (id, rule, scope) => {
+  const record = pipeline();
+  const service = serviceAs("conversation_fix", false, record);
+  expect(await service.callTool("stage_report", { clientRequestId: `stage-report-${id}`, verdict: "pass" })).toMatchObject({ ok: true, lessonRequest: expect.any(Array) });
+  const answer = await service.callTool("leave_lesson", {
+    clientRequestId: `stage-answer-${id}`, lesson: { scope, rule, why: "The first attempt failed; this method worked." },
+  });
+  expect(answer).toMatchObject({ ok: true, left: [{ state: "active" }] });
+  const storedId = (answer.left as { id: string }[])[0].id;
+  const expectedScope = scope === "machine" ? "machine" : scope === "project" ? `project:${PROJECT}` : `role:${PROJECT}:builder`;
+  expect(projectView(PROJECT).scopes.flatMap(entry => entry.active).find(entry => entry.id === storedId))
+    .toMatchObject({ scope: expectedScope, rule });
+  expect(lessonRequest(record.id, "fix", 1)).toMatchObject({ ruleIds: [storedId] });
+});
+
+test.each(REFUSED_LESSONS)("%s: stage MCP refusal preserves the fresh closing request and stores no rule", async (_id, rule, scope, code) => {
+  const record = pipeline();
+  const service = serviceAs("conversation_fix", false, record);
+  expect(await service.callTool("stage_report", { clientRequestId: `refusal-report-${_id}`, verdict: "pass" })).toMatchObject({ ok: true, lessonRequest: expect.any(Array) });
+  const before = projectView(PROJECT).scopes.flatMap(entry => [...entry.active, ...entry.left]).map(entry => entry.id).sort();
+  const refusal = await service.callTool("leave_lesson", {
+    clientRequestId: `refusal-answer-${_id}`, lesson: { scope, rule, why: "The first attempt failed." },
+  });
+  expect(refusal).toMatchObject({ ok: false, details: { code } });
+  expect(lessonRequest(record.id, "fix", 1)).toBeTruthy();
+  expect(projectView(PROJECT).scopes.flatMap(entry => [...entry.active, ...entry.left]).map(entry => entry.id).sort()).toEqual(before);
 });
