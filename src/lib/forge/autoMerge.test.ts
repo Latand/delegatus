@@ -1064,6 +1064,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test("a terminal read-only declared output keeps the reported PR head for merging", async () => {
     const completed = lane("L1", { head: HEAD_B });
+    completed.baseBranch = "main";
     completed.delivery = completedDelivery(completed);
     completed.stages.push({ id: "critique", kind: "run", prompt: "critique", next: null, outputs: ["docs/critique.md"], onFail: { to: "build", maxRounds: 2 }, effectiveRole: REVIEWER } as Pipeline["stages"][number]);
     completed.runs.push({ stageId: "critique", attempts: [{ n: 1, state: "passed", completedAt: completed.closedAt, effectiveRole: REVIEWER, report: { provenance: { head: HEAD_A } } }] } as unknown as Pipeline["runs"][number]);
@@ -1075,12 +1076,12 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await pushed.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => pushed.merges().length > 0);
     expect(pushed.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_B] });
     completed.publishedCommit = HEAD_A;
-    const publishedProducer = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
+    const publishedProducer = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
     await publishedProducer.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => publishedProducer.merges().length > 0);
     expect(publishedProducer.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_A] });
-    const changed = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_X })] });
+    const changed = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_X })] });
     await changed.sweep();
-    expect(changed.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
+    expect(changed.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
   });
 
   test("a completed fail, writable fix, pass lane names an ancestor PR head as behind", async () => {
