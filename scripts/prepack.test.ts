@@ -7,6 +7,13 @@ import { fileURLToPath } from "node:url";
 const prepack = fileURLToPath(new URL("./prepack.mjs", import.meta.url));
 const revision = "a".repeat(40);
 const previousRevision = "b".repeat(40);
+const effectiveNodeHeapMiB = (nodeOptions: string) => {
+  const result = Bun.spawnSync(["node", "-e", "process.stdout.write(String(Math.ceil(require('node:v8').getHeapStatistics().heap_size_limit / 1048576)))"], {
+    env: { ...process.env, NODE_OPTIONS: nodeOptions }, stdout: "pipe", stderr: "pipe",
+  });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  return Number(result.stdout.toString());
+};
 
 function runPrepackWithFailingNext(root: string, { githubSha, nodeOptions }: {
   githubSha?: string;
@@ -77,6 +84,10 @@ test.each([
   ["a larger caller heap and an unrelated flag", "--max-old-space-size=16384 --enable-source-maps", 16384],
   ["a smaller caller heap", "--max-old-space-size=4096", 11264],
   ["multiple caller heap settings", "--max_old_space_size 16384 --max-old-space-size=4096", 16384],
+  ["a percentage cap below the floor", "--max-old-space-size-percentage=10", 11264],
+  ["a percentage cap and unrelated options", "--max-old-space-size-percentage=10 --enable-source-maps", 11264],
+  ["a percentage cap with a larger fixed limit", "--max-old-space-size-percentage=10 --max-old-space-size=16384", 16384],
+  ["a larger percentage cap", "--max-old-space-size-percentage=90", "effective"],
 ] as const)("prepack passes the Next build its heap with %s", (_label, nodeOptions, heap) => {
   const root = mkdtempSync(join(tmpdir(), "llv-prepack-"));
   try {
@@ -84,7 +95,8 @@ test.each([
     runPrepackWithFailingNext(root, { nodeOptions });
 
     const buildOptions = readFileSync(join(root, "build-node-options"), "utf8");
-    expect(buildOptions).toBe([nodeOptions, `--max-old-space-size=${heap}`].filter(Boolean).join(" "));
+    const expectedHeap = heap === "effective" ? effectiveNodeHeapMiB(nodeOptions!) : heap;
+    expect(buildOptions).toBe([nodeOptions?.replace(/--max-old-space-size-percentage=\d+\s*/g, "").trim(), `--max-old-space-size=${expectedHeap}`].filter(Boolean).join(" "));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

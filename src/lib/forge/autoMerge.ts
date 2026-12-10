@@ -705,6 +705,93 @@ function blockingCheck(view: PullRequestView, required: readonly CheckRequiremen
     || required.some(requirement => matchesRequirement(check, requirement))));
 }
 
+function requiredChecksGreen(view: PullRequestView, required: readonly CheckRequirement[] | null): boolean {
+  return required !== null && required.length > 0 && view.checks.length > 0
+    && required.every(requirement => view.checks.some(check => matchesRequirement(check, requirement) && check.verdict === "green"));
+}
+
+async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | null | undefined, ports: AutoMergePorts): Promise<void> {
+  if (!ports.setting(pipeline.project).enabled || !mergeEligible(pipeline) || !pipeline.merge
+    || pipeline.merge.state !== "blocked" || pipeline.merge.reason !== MERGE_REASONS.draft
+    || !expected || !pipeline.merge.chain.includes(expected)) return;
+  await ports.mutate(pipeline.id, live => {
+    const merge = live.merge;
+    if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
+      || merge.state !== "blocked" || merge.reason !== MERGE_REASONS.draft
+      || (live.publishedCommit ?? live.lastPassedCommit) !== expected || !merge.chain.includes(expected)) return false;
+    merge.state = "queued";
+    merge.reason = null;
+    merge.nextReadAt = null;
+    merge.readFailures = 0;
+    merge.headSeenAt = null;
+    merge.lastChecks = null;
+    return true;
+  });
+}
+
+/** Draft status is reconciled independently of auto-merge admission. A PR can
+ * outlive the controller that created it, so each pass proves the current
+ * published head and complete required-check rollup before marking it ready. */
+async function reconcileDraftReadiness(pipelines: readonly Pipeline[], ports: AutoMergePorts): Promise<void> {
+  for (const observed of pipelines) {
+    const delivery = observed.delivery;
+    const number = delivery?.target.pr;
+    if (!delivery || delivery.disposition !== "owner" || delivery.ownerId !== observed.id
+      || (!delivery.active && delivery.publish !== "enabled") || !number) continue;
+    const linked = ports.pullRequestOf(observed);
+    const repository = linked?.repository;
+    const expected = observed.publishedCommit ?? observed.lastPassedCommit;
+    if (!repository || !linked || linked.number !== number) continue;
+    try {
+      let currentPolicy: RequiredPolicy | null = null;
+      try { currentPolicy = await requiredPolicy(repository, observed.baseBranch, ports); }
+      catch { ports.log?.(`[auto merge] PR #${number} required checks could not be verified; keeping it draft`); }
+      const readiness = await readMergeReadiness(repository, number, ports.run);
+      const live = ports.loadPipelines().find(pipeline => pipeline.id === observed.id);
+      const livePr = live ? ports.pullRequestOf(live) : null;
+      if (!live || live.delivery?.ownerId !== observed.id || live.delivery.disposition !== "owner"
+        || live.delivery.target.pr !== number
+        || livePr?.number !== number || livePr.repository !== repository
+        || (!live.delivery.active && live.delivery.publish !== "enabled")
+        || (live.publishedCommit ?? live.lastPassedCommit) !== expected) continue;
+      if (readiness.view.state !== "OPEN") continue;
+      const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
+        && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
+        && (!currentPolicy?.baseTip || currentPolicy.baseTip === readiness.baseTip);
+      const makeDraft = !targetMatches || !requiredChecksGreen(readiness.view, currentPolicy?.contexts ?? null);
+      if (readiness.view.isDraft === makeDraft) {
+        if (!makeDraft) await restoreDraftBlockedMerge(live, expected, ports);
+        continue;
+      }
+
+      await ports.write(["pr", "ready", String(number), "--repo", repository, ...(makeDraft ? ["--undo"] : [])], repository);
+      const after = await readMergeReadiness(repository, number, ports.run);
+      const latest = ports.loadPipelines().find(pipeline => pipeline.id === observed.id);
+      const latestPr = latest ? ports.pullRequestOf(latest) : null;
+      if (!latest || latest.delivery?.ownerId !== observed.id || latest.delivery.disposition !== "owner"
+        || latest.delivery.target.pr !== number
+        || latestPr?.number !== number || latestPr.repository !== repository
+        || (!latest.delivery.active && latest.delivery.publish !== "enabled")
+        || (latest.publishedCommit ?? latest.lastPassedCommit) !== expected) continue;
+      const stillReady = after.view.state === "OPEN" && after.view.headRefOid === expected
+        && after.view.baseRefName === observed.baseBranch
+        && (!currentPolicy?.baseTip || currentPolicy.baseTip === after.baseTip)
+        && requiredChecksGreen(after.view, currentPolicy?.contexts ?? null);
+      if (!after.view.isDraft && !stillReady) {
+        await ports.write(["pr", "ready", String(number), "--repo", repository, "--undo"], repository);
+        const fenced = await readMergeReadiness(repository, number, ports.run);
+        if (fenced.view.state === "OPEN" && !fenced.view.isDraft) {
+          ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
+        }
+      } else if (stillReady) {
+        await restoreDraftBlockedMerge(latest, expected, ports);
+      }
+    } catch (error) {
+      ports.log?.(`[auto merge] PR #${number} draft readiness could not be verified`, error);
+    }
+  }
+}
+
 function failedCheckReason(name: string, required: readonly CheckRequirement[] | null): string {
   return required === null ? `${checkFailedReason(name)}; ${MERGE_REASONS.requiredUnknown}` : checkFailedReason(name);
 }
@@ -1989,6 +2076,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   await ports.prepareRead?.();
   const now = ports.now();
   const pipelines = performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
+  await reconcileDraftReadiness(pipelines, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
   const pending = new Set<string>();

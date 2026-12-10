@@ -214,6 +214,11 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
       else if (!options.queuedMerge) pr.state = "MERGED";
       return "";
     }
+    if (args[0] === "pr" && args[1] === "ready") {
+      const pr = prs.get(Number(args[2]))!;
+      pr.isDraft = args.includes("--undo");
+      return "";
+    }
     throw new Error(`unexpected gh ${args.join(" ")}`);
   };
 
@@ -1952,6 +1957,46 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     h.prs.get(11)!.checks = [green("ci"), green("privacy-publication")];
     await h.run(MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merges()).toHaveLength(1);
+  });
+
+  test("a published lane PR stays draft until every required check on its exact head is green", async () => {
+    const record = lane("draft-readiness");
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.publishedCommit = HEAD_A;
+    const pr = openPr(11, { isDraft: true, checks: [green("ci")] });
+    const h = harness({ required: ["ci", "privacy"], lanes: [record], prs: [pr] });
+    await h.sweep();
+    expect(h.writes.filter(write => write.args[0] === "pr" && write.args[1] === "ready")).toEqual([]);
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    h.prs.get(11)!.checks = [green("ci"), green("privacy")];
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+    expect(h.merge("draft-readiness")).toBeDefined();
+    expect(h.writes.some(write => write.args[0] === "pr" && write.args[1] === "ready"
+      && !write.args.includes("--undo"))).toBe(true);
+  });
+
+  test("draft readiness runs with auto-merge disabled", async () => {
+    const record = lane("draft-no-auto-merge");
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+    expect(h.merge("draft-no-auto-merge")).toBeUndefined();
+  });
+
+  test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {
+    const record = lane("stale-ready-head");
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.publishedCommit = HEAD_A;
+    const h = harness({ required: ["ci"], lanes: [record], prs: [openPr(11, { isDraft: false, head: HEAD_X })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes.some(write => write.args[0] === "pr" && write.args[1] === "ready"
+      && write.args.includes("--undo"))).toBe(true);
   });
 
   test("an empty rollup waits for required contexts until they report", async () => {
