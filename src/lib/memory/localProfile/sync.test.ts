@@ -101,7 +101,10 @@ async function interruptedLegacyMerge() {
   roleMemoryCollection()!.boundedPatch(1, tx => tx.put(changed));
   // Stop the real writer after it has saved the binding and pack, before any
   // objects from the accepted commit have reached the local repository.
-  const interrupted = spyOn(ProfileRepository.prototype, "settle").mockRejectedValueOnce(new Error("interrupted"));
+  const settle = ProfileRepository.prototype.settle;
+  const interrupted = spyOn(ProfileRepository.prototype, "settle")
+    .mockImplementationOnce(function (this: ProfileRepository, ...args) { return settle.apply(this, args); })
+    .mockRejectedValueOnce(new Error("interrupted"));
   try { await expect(recordChanges()).rejects.toThrow("interrupted"); }
   finally { interrupted.mockRestore(); }
   const accepted = await getBinding();
