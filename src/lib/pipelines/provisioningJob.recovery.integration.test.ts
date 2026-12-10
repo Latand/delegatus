@@ -5,6 +5,9 @@ import { initializeStateCollections } from "../state/sqliteStateStore";
 import { workflowStateCollectionSeed } from "../workflows/store";
 import type { ViewerReleaseIdentity } from "../runtime/contracts";
 import { viewerComposeSnapshotName } from "../../runtime-host/deploymentArtifacts";
+import { ViewerDeploymentCoordinator } from "../../runtime-host/deployment";
+import { FakeDeploymentAdapter, healthy } from "../../runtime-host/fixtures/fakeDeploymentAdapter";
+import { RuntimeJournal } from "../../runtime-host/journal";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
@@ -354,7 +357,7 @@ esac
   }
 }), 105_000);
 
-test.skipIf(process.platform !== "linux" || !legacyTree)("adapter promotion retires pre-v1 before admitting provisioning", () =>
+test.skipIf(process.platform !== "linux" || !legacyTree)("installed host retires pre-v1 before admitting provisioning", () =>
   withControllerAuditState(async () => {
     const { h, git, repo, root } = await realWorktreeLane("release-switch-install", BUILD_ONLY as never);
     const previous = fixtureRelease(legacyRevision, "http://127.0.0.1:1", "legacy");
@@ -371,6 +374,7 @@ test.skipIf(process.platform !== "linux" || !legacyTree)("adapter promotion reti
     let old: ReturnType<typeof startFixtureController> | undefined;
     let peer: ReturnType<typeof startFixtureController> | undefined;
     let promote: ReturnType<ReturnType<typeof switchFixture>["run"]> | undefined;
+    let hostJournal: RuntimeJournal | undefined;
     try {
       supplier = await seedProvisioningPackage(repo, root, process.env, process.execPath, undefined, "fixture-private");
       await git(repo, "add", ".");
@@ -419,22 +423,55 @@ esac
         fs.readFileSync = (file, ...args) => file === "/proc/${owner.pid}/cgroup"
           ? "0::/docker-${container.id}.scope\\n" : read(file, ...args);
       `);
-      promote = deployment.run("promote", { preload, env: { NODE_ENV: "test", FIXTURE_STOP_REQUESTED: stopRequested, FIXTURE_STOPPED: stopped } });
-      await waitForFixture(() => fs.existsSync(stopRequested) || promote!.child.exitCode !== null
-        || deployment.readTarget().revision === candidate.revision, "managed retirement before promotion");
-      expect(fs.existsSync(stopRequested)).toBe(true);
-      expect(readHotStateAuthority(deployment.state)?.checkpoint).toMatchObject({ revisions: expect.any(Object) });
-      expect(readHotStateAuthority(deployment.state)?.checkpoint?.provisioningStopped).toBeUndefined();
-      expect(deployment.readTarget()).toEqual(previous);
+      // Drive the held install through the installed host coordinator. The
+      // untracked pre-v1 host must hand off to the matching successor before
+      // any promotion adapter can publish the candidate.
+      hostJournal = new RuntimeJournal(path.join(root, "runtime-host.sqlite"));
+      const hostAdapter = new FakeDeploymentAdapter();
+      hostAdapter.current = previous;
+      hostAdapter.currentMcp = previous.mcpRuntime!;
+      const fakePromote = hostAdapter.promote.bind(hostAdapter);
+      hostAdapter.buildCandidate = async () => candidate;
+      hostAdapter.verifyCandidate = async value => healthy(value.endpoint);
+      hostAdapter.promote = async value => {
+        promote = deployment.run("promote", { preload, env: { NODE_ENV: "test", FIXTURE_STOP_REQUESTED: stopRequested, FIXTURE_STOPPED: stopped } });
+        await waitForFixture(() => fs.existsSync(stopRequested) || promote!.child.exitCode !== null,
+          "installed host adapter holds retirement before publication");
+        expect(fs.existsSync(stopRequested)).toBe(true);
+        expect(readHotStateAuthority(deployment.state)?.checkpoint).toMatchObject({ revisions: expect.any(Object) });
+        expect(readHotStateAuthority(deployment.state)?.checkpoint?.provisioningStopped).toBeUndefined();
+        expect(deployment.readTarget()).toEqual(previous);
+        expect(processIdentityStatus(owner)).toBe("alive");
+        expect(fs.existsSync(dispatched)).toBe(false);
+        await old!.stop("SIGKILL");
+        expect(processIdentityStatus(owner)).toBe("dead");
+        fs.writeFileSync(stopped, "");
+        await waitForFixture(() => deployment.readTarget().revision === candidate.revision, "candidate target publication");
+        markHotStateActivationReady(deployment.state, readHotStateAuthority(deployment.state)!);
+        const promoted = await promote!.result;
+        expect(promoted[0], promoted[2]).toBe(0);
+        return fakePromote(value);
+      };
+      const predecessor = new ViewerDeploymentCoordinator(hostJournal, hostAdapter, { pid: 10, startIdentity: "10:predecessor" }, {
+        hostGeneration: () => ({ image: previous.image, revision: null }),
+      });
+      const receipt = await predecessor.requestViewerDeployment({ idempotencyKey: "pre-v1-installed-host-forward", revision: candidate.revision });
+      if (receipt.state !== "accepted") throw new Error("pre-v1 deployment was not accepted");
+      await predecessor.waitForDeployment(receipt.deploymentId);
+      expect(hostJournal.viewerDeployment(receipt.deploymentId)).toMatchObject({ phase: "promoting", terminal: false });
+      expect(hostAdapter.calls.some(call => call.startsWith("promote:"))).toBe(false);
+      expect(hostAdapter.calls.some(call => call.startsWith("stage-host-successor:"))).toBe(true);
       expect(processIdentityStatus(owner)).toBe("alive");
       expect(fs.existsSync(dispatched)).toBe(false);
-      await old.stop("SIGKILL");
-      expect(processIdentityStatus(owner)).toBe("dead");
-      fs.writeFileSync(stopped, "");
-      await waitForFixture(() => deployment.readTarget().revision === candidate.revision, "candidate target publication");
-      markHotStateActivationReady(deployment.state, readHotStateAuthority(deployment.state)!);
-      const promoted = await promote.result;
-      expect(promoted[0], promoted[2]).toBe(0);
+
+      const successor = new ViewerDeploymentCoordinator(hostJournal, hostAdapter, { pid: 11, startIdentity: "11:successor" }, {
+        ownerAlive: () => false,
+        hostGeneration: () => ({ image: candidate.image, revision: candidate.revision }),
+      });
+      await successor.recover();
+      await successor.waitForDeployment(receipt.deploymentId);
+      expect(hostAdapter.calls.filter(call => call.startsWith("promote:"))).toHaveLength(1);
+      expect(fs.existsSync(dispatched)).toBe(false);
 
       const peerLane = (await createPipelineFromRequest({ task: "Start a peer on the promoted release",
         repoDir: repo, publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
@@ -449,6 +486,7 @@ esac
       await peer?.stop();
       fs.writeFileSync(stopped, "");
       await promote?.result;
+      hostJournal?.close();
       await supplier?.();
       await settleProvisioningJobsForTests();
       await settlePipelineControllerJobs();
