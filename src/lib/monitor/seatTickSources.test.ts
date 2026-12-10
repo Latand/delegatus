@@ -3273,7 +3273,7 @@ test("a lane that parked before it ran a stage carries why it never started (#17
   expect((await gather({ pipelines: [afterAStage] })).ownLanes).toMatchObject([{ settled: "needs_decision" }]);
 });
 
-function decisionLane(attempt: number, pending = false) {
+function decisionLane(attempt: number, pending = false, unchangedMovement = false) {
   return lane({
     srcConversationId: CONVERSATION,
     state: pending ? "running" : "needs_decision",
@@ -3282,6 +3282,8 @@ function decisionLane(attempt: number, pending = false) {
       const startedAt = new Date(NOW + index * 10 * MINUTE_MS).toISOString();
       return pending && index + 1 === attempt
         ? { n: attempt, state: "pending", startedAt: null, completedAt: null }
+        : unchangedMovement && index + 1 === attempt
+          ? { n: attempt, state: "needs_decision", startedAt: null, completedAt: null }
         : { n: index + 1, state: "needs_decision", startedAt, completedAt: new Date(Date.parse(startedAt) + MINUTE_MS).toISOString() };
     }) }],
   });
@@ -3311,7 +3313,9 @@ test("each new decision attempt wakes the seat and an unlanded park stays eligib
       const resumed = await gather({ pipelines: [decisionLane(attempt, true)], now: now - 2 * MINUTE_MS }, state);
       expect(resumed.ownLanes).toEqual([]);
     }
-    const pipelines = [deepFreeze(decisionLane(attempt))];
+    /* resolve-decision can create an attempt that parks before it moves. Keep
+       the prior attempt's movement timestamp while changing the decision key. */
+    const pipelines = [deepFreeze(decisionLane(attempt, false, attempt > 1))];
     const input = await gather({ pipelines, now }, state);
     const key = `pipeline_a1:needs_decision:build:${attempt}`;
     const wake = await decisionParkWake(input);

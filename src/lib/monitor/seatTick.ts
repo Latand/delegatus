@@ -1411,7 +1411,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const verifiedIdleDue = verifiedIdleWakeDue(input);
   const lastWake = instant(input.state.lastWakeAt);
   if (wakeDue || laneEvents.some(event => Date.parse(event.at) > lastWake)
-    || ownLanes.some(lane => instant(lane.updatedAt) > lastWake)) {
+    || ownLanes.some(lane => lane.settled === "needs_decision" || instant(lane.updatedAt) > lastWake)) {
     /* Fresh lane events are due on the next check. Routine progress never
        wakes on its own, and recent merges remain owed after their lane finishes.
 
@@ -2240,6 +2240,9 @@ function wakeItems(context: {
     if (existing) {
       existing.stallToken = laneStallToken(entry.pipeline);
       existing.label += `; ${entry.reason}`;
+      const decisionVersion = existing.laneAnnouncement && decisionAnnouncementScope(existing.laneAnnouncement)
+        ? `decision:${existing.laneAnnouncement}` : null;
+      if (decisionVersion) existing.creditVersions = [...new Set([...(existing.creditVersions ?? []), decisionVersion])];
       return;
     }
     items.push({ kind: "pipeline", id: entry.pipeline.id, label: `${entry.pipeline.title} — ${entry.reason}`, stallToken: laneStallToken(entry.pipeline) });
@@ -2268,8 +2271,14 @@ function wakeItems(context: {
   for (const reminder of context.reminders) {
     const existing = items.find(item => item.kind === reminder.kind && item.id === reminder.id);
     if (existing) {
+      const decisionLabel = existing.laneAnnouncement && decisionAnnouncementScope(existing.laneAnnouncement)
+        ? existing.label : null;
       const fulfilled = agendaVersion(existing, input);
       Object.assign(existing, reminder);
+      /* A pause reminder may replace this item's label, while its decision
+         token still earns delivery credit. Keep the decision visible in the
+         merged line so the proof matches what the seat can read. */
+      if (decisionLabel) existing.label = `${existing.label}; ${decisionLabel}`;
       if (fulfilled) existing.creditVersions = [...new Set([...(existing.creditVersions ?? []), fulfilled])];
     }
     else items.push(reminder);
