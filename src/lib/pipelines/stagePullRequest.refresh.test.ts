@@ -10,6 +10,58 @@ import { fs, os, path, realExec, tickPipelines, loadPipelines, savePipelines } f
 import { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary } from "./stagePullRequest.fixture";
 
 
+async function successorReviewFixture(body: (oldHead: string) => string) {
+  const f = await fixture();
+  try {
+    f.link();
+    const lane = loadPipelines().find(row => row.id === f.id)!;
+    lane.delivery!.epoch = 2;
+    savePipelines([lane]);
+    f.setBody(body(f.base));
+    await f.commit();
+    expect((await f.finish()).cursor?.stageId).toBe("review");
+    expect(f.body()).toBe(body(f.base));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    await tickPipelines([], f.h.ports);
+    return f;
+  } catch (error) { f.close(); throw error; }
+}
+
+const reviewPrefix = "Operator introduction.  \r\n<!-- delegatus:latest-pipeline-result -->";
+const reviewSuffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.  \r\n";
+const reviewBody = (head: string, outcome: string) => `${reviewPrefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${reviewSuffix}`;
+
+test("the successor's first review pass replaces the previous head's marked result", async () => {
+  const f = await successorReviewFixture(head => reviewBody(head, "Last fix re-checked with 1 findings left (P1: 1)."));
+  try {
+    f.setLost();
+    const lane = await f.finish("Internal review report.", 2);
+    const reviews = lane.runs.find(run => run.stageId === "review")!.attempts;
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]!.verdict?.status).toBe("pass");
+    expect(lane.publishedCommit).not.toBe(f.base);
+    expect(lane.delivery!.epoch).toBe(2);
+    expect(f.body()).toBe(reviewBody(lane.publishedCommit!, "Review passed with no findings on this head."));
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(1);
+    expect(f.calls.at(-1)?.slice(0, 3)).toEqual(["pr", "view", "17"]);
+  } finally { f.close(); }
+});
+
+test("a review pass leaves an unmarked PR body byte for byte", async () => {
+  const original = "Operator introduction.  \r\n\r\nProducer notes.\n";
+  const f = await successorReviewFixture(() => original);
+  try {
+    const lane = await f.finish("Internal review report.", 2);
+    expect(lane.state, lane.stateDetail ?? undefined).toBe("completed");
+    expect(f.body()).toBe(original);
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(0);
+    expect(f.calls.at(-1)?.at(-1)).toContain(",body,title");
+    expect(lane.delivery!.pendingPullRequestRefresh).toBeUndefined();
+  } finally { f.close(); }
+});
+
+
 test.each(["Checks corrected.", "Виправлено перевірки."])("PR refresh omits a localized fix report and records an advisory body hint (%s)", async result => {
   const f = await finalBudgetFixFixture();
   try {
