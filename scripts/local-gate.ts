@@ -1,5 +1,5 @@
-import { recordGateSandbox, releaseGateSandbox, retainGateSandbox } from "./gateSandboxRecords";
-import { LOCAL_GATE_SANDBOX_PREFIX } from "../src/lib/gateSandboxProof";
+import { recordGateSandbox, releaseGateSandbox, retainGateSandbox, rollbackUnregisteredGateSandbox } from "./gateSandboxRecords";
+import { LOCAL_GATE_SANDBOX_PREFIX, type SandboxIdentity } from "../src/lib/gateSandboxProof";
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { AppServerCloudTransport, cloudCheckInputs, cloudRefusalLine, runCloudChecks } from "./cloud-checks";
 import { cloudCheckConfig } from "./cloud-check-config";
@@ -56,12 +56,18 @@ export function createGateSandbox(
     if (platform === "win32" || !["EROFS", "EACCES", "ENOENT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw error;
     directory = create(path.join("/tmp", LOCAL_GATE_SANDBOX_PREFIX));
   }
+  let expected: SandboxIdentity | undefined;
+  try {
+    const stat = lstatSync(directory);
+    if (stat.isDirectory() && !stat.isSymbolicLink())
+      expected = { directory: realpathSync(directory), dev: stat.dev, ino: stat.ino, generation: randomUUID() };
+  } catch { /* No captured identity means rollback retains the allocation. */ }
   try {
     return recordGateSandbox(directory);
   } catch (error) {
-    // Nobody has received this directory yet, and the outer runner may
-    // never have received its registration.
-    rmSync(directory, { recursive: true, force: true });
+    // Registration failed, so rollback has no durable allocation authority.
+    // Use the guarded remover and leave anything uncertain for retention.
+    rollbackUnregisteredGateSandbox(directory, expected);
     throw error;
   }
 }

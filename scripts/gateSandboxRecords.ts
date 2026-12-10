@@ -7,14 +7,30 @@ import { GATE_ALLOCATION_FILE, GATE_OWNER_FILE, isSandboxJournal, LOCAL_GATE_SAN
 import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { retentionProcessScan } from "../src/lib/selfUpdate/retentionInspection";
-import { procBackend } from "../src/lib/proc";
+import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "../src/lib/processFileIdentity";
 
 const allocations = new Map<string, { identity: SandboxIdentity; journal: string }>();
 const identityKey = (row: SandboxIdentity) => JSON.stringify([row.directory, row.dev, row.ino, row.generation]);
 
+function treeHasSocket(directory: string): boolean {
+  const pending = [directory]; let visited = 0;
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (++visited > 100_000) throw new Error("gate sandbox socket inspection exceeded its limit");
+    const stat = fs.lstatSync(current);
+    if (stat.isSocket()) return true;
+    if (stat.isDirectory() && !stat.isSymbolicLink())
+      for (const name of fs.readdirSync(current)) pending.push(path.join(current, name));
+  }
+  return false;
+}
+
 /** A timed-out test can leave a sealed dependency cache behind. Restore write
  * access on owned directories only, after the test's runner has ended. */
 function removeSandbox(directory: string, expected?: SandboxIdentity): void {
+  // Portable proc inventories do not prove descriptor or mapping ownership.
+  // Keep the allocation for retention on hosts without the Linux proof.
+  if (process.platform !== "linux") return;
   const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
   if (!stat) return;
   const checkRoot = (current: fs.Stats) => {
@@ -24,24 +40,34 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
   };
   checkRoot(stat);
   const current = fs.realpathSync(directory);
-  const strict = process.platform === "linux" ? retentionProcessScan(current) : null;
+  const strict = retentionProcessScan(current);
   if (strict?.uncertain?.length) throw new Error("gate sandbox process inventory is incomplete");
-  const processes = new Map<number, { paths: string[] }>();
-  const addProcessPath = (pid: number, file: string) => {
-    const row = processes.get(pid) ?? { paths: [] };
-    row.paths.push(file);
-    processes.set(pid, row);
-  };
-  for (const proc of strict?.processes ?? []) {
-    const prior = processes.get(proc.pid);
-    if (prior) prior.paths.push(...proc.paths);
-    else processes.set(proc.pid, { paths: [...proc.paths] });
+  const identities = identitiesInUse(strict.processes.flatMap(proc => proc.procDirectory
+    ? [{ directory: proc.procDirectory, namespace: proc.namespace, mapped: proc.mapped, paths: proc.paths }] : []));
+  // Keep the raw descriptor and mapping identities too. A bind alias can
+  // spell the file outside this namespace's tree while preserving its inode.
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    const base = path.join("/proc", name);
+    try {
+      for (const fd of fs.readdirSync(path.join(base, "fd"))) {
+        try {
+          const target = path.join(base, "fd", fd), stat = fs.statSync(target, { bigint: true });
+          identities.add(`${stat.dev}:${stat.ino}`);
+        } catch { /* The retention scan owns unreadable-process uncertainty. */ }
+      }
+      for (const line of fs.readFileSync(path.join(base, "maps"), "utf8").split("\n")) {
+        const identity = mappedFileIdentity(line);
+        if (identity) identities.add(identity);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH" && strict.uncertain?.some(row => row.pid === Number(name)))
+        throw new Error("gate sandbox process inventory is incomplete");
+    }
   }
-  if (process.platform !== "linux") {
-    if (procBackend.name === "windows") throw new Error("gate sandbox process inventory cannot prove file holders on this host");
-    for (const proc of procBackend.listProcesses()) if (proc.cwd) addProcessPath(proc.pid, proc.cwd);
-    procBackend.scanFdTargetsUnder(current, (target, pid) => addProcessPath(pid, target));
-  }
+  if (treeHoldsIdentity(current, identities, 100_000)) throw new Error("a live process holds a gate sandbox file by identity");
+  if (treeHasSocket(current)) throw new Error("a UNIX socket remains in the gate sandbox");
   // A live UNIX socket can survive without a workspace file descriptor or
   // cwd. Its pathname remains in this kernel table while a process holds it.
   // An unreadable table fails closed.
@@ -53,12 +79,6 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
     }
     if (activeSocket) throw new Error("a live process still references the gate sandbox socket");
   }
-  const named = [...processes.values()].some(proc => proc.paths.some(file => {
-    const clean = path.resolve(file.replace(/ \(deleted\)$/, ""));
-    return clean === current || clean.startsWith(current + path.sep);
-  }));
-  if (named)
-    throw new Error("a live process still references the gate sandbox");
   removeTreeWithPermissionRepair(directory, `${stat.dev}:${stat.ino}`);
 }
 
@@ -108,6 +128,20 @@ export function recordGateSandbox(directory: string): string {
   return directory;
 }
 
+/** Roll back an allocation whose owner-journal append failed. It has no
+ * recorded authority, so capture its identity now and use the same guarded
+ * remover; any uncertainty leaves it for retention. */
+export function rollbackUnregisteredGateSandbox(directory: string, expected: SandboxIdentity | undefined): void {
+  if (!expected) return;
+  try {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== expected.dev || stat.ino !== expected.ino
+      || fs.realpathSync(directory) !== expected.directory) return;
+    removeSandbox(directory, expected);
+  } catch { /* Retention owns an allocation whose safe removal was unproven. */ }
+}
+
 /** Normal cleanup retires this allocation's identity. A later directory at the
  * same path belongs to a different owner and must survive outer cleanup. */
 export function releaseGateSandbox(directory: string) {
@@ -119,6 +153,12 @@ export function releaseGateSandbox(directory: string) {
     return;
   }
   const { identity, journal } = allocation;
+  if (process.platform !== "linux") {
+    try { fs.appendFileSync(journal, JSON.stringify({ ...identity, retained: true }) + "\n"); }
+    catch { /* The workspace remains available to the configured retention scan. */ }
+    allocations.delete(key);
+    return;
+  }
   removeSandbox(identity.directory, identity);
   fs.appendFileSync(journal, JSON.stringify({ ...identity, released: true }) + "\n");
   allocations.delete(key);

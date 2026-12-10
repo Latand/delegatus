@@ -8,6 +8,8 @@ import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows 
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
 import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
+import { REGISTRY_WRITER_BUSY } from "./registryErrors";
+export { REGISTRY_WRITER_BUSY } from "./registryErrors";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
 import { assertMemberLaunchAllowed, memberLaunchRevocationId } from "@/lib/team/memberLaunchAuthority";
 import { worktreeProtection, type WorktreeProtection } from "./worktreeProtection";
@@ -6011,8 +6013,6 @@ function journalStructuredTermination(registryFilename: string, record: Record<s
 
 /** A delivery write found the registry's write lock held by another writer
     past its asynchronous deadline, and wrote nothing. */
-export const REGISTRY_WRITER_BUSY = "the delivery record's write lock is held by another writer";
-
 /** A registry write a delivery path waited for off the loop and was refused:
     nothing was written, so the durable state is what it was before the step,
     and the next pass resumes from it. */

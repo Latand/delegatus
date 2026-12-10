@@ -17,7 +17,7 @@ import { OWNED_TEMP_PREFIX } from "@/lib/tempDirs";
 import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, gateSandboxOwnerMayRun, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
-import { cleanerAuditPending, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerJournal } from "@/lib/cleaner/diskJournal";
+import { cleanerAuditPending, cleanerJournal, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerJournal } from "@/lib/cleaner/diskJournal";
 import { reconcileDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
@@ -1005,7 +1005,7 @@ function claimedTrashForJournal(row: { directory: string; trash: string; identit
 }
 
 type TreeSnapshot = { entries: Record<string, { kind: "directory" | "file" | "symlink" | "other"; dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; mode: number }>; count: number };
-function snapshotTree(directory: string): TreeSnapshot {
+export function snapshotTree(directory: string): TreeSnapshot {
   const root = fs.lstatSync(directory); const entries: TreeSnapshot["entries"] = {}; const pending = [directory]; let count = 0;
   while (pending.length) {
     const current = pending.pop()!; const stat = fs.lstatSync(current); const relative = path.relative(directory, current);
@@ -1029,7 +1029,7 @@ export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): bool
       if (!before || before.kind !== entry.kind || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.size
         || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs) return false;
       if (before.mode !== entry.mode) {
-        const authorized = repairs[relative];
+        const authorized = repairs[relative || "."];
         if (!authorized || authorized.dev !== before.dev || authorized.ino !== before.ino || authorized.mode !== (before.mode & 0o777)
           || (entry.mode & 0o777) !== (authorized.mode | 0o700)) return false;
       }
@@ -1232,7 +1232,8 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     try { inspection = (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
       mounts: (options.mountPoints ?? mountPointsUnder)(candidate, root.via), ignoreRootCtime: afterQuarantine,
       preserveEvidence: !options.disposable && !stray && !gateZone,
-      ...(stray || gateZone ? { sockets: true } : {}), ...(gateZone ? { git: "linked" as const } : {}),
+      ...(stray || gateZone || detachedOwner(root, path.basename(candidate)) === "gate" ? { sockets: true } : {}),
+      ...(gateZone ? { git: "linked" as const } : {}),
       // A quarantined tree is mid-removal: its inspection runs to the end.
       ...(afterQuarantine || !options.checkpoint ? {} : { checkpoint: options.checkpoint }) }); }
     catch (error) {
@@ -1449,7 +1450,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       const auditPath = root.via && original.startsWith(root.via) ? original.slice(root.via.length) : original;
       // A replay remains bound to the Cleaner pass that created its durable
       // intent. Writing it into the currently running pass would credit both.
-      if (!audit) gateZone.journal("intent", auditPath, auditBytes, proof);
+      // Persist the intent to the pass that owns this allocation, including
+      // replay after a different pass starts. It must exist before mutation.
+      const writeIntent = audit ? cleanerJournal(audit.passId, "local-gate") : gateZone.journal;
+      writeIntent("intent", auditPath, auditBytes, proof);
       let started = false;
       const start = () => { started = true; mutationStarted(); };
       try {

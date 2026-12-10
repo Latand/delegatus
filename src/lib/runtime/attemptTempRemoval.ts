@@ -35,6 +35,7 @@ export function readPermissionRepair(directory: string): { root: string; entries
  * rejected before its contents are read. */
 function removeAnchored(directory: string, expectedIdentity: string, repairPermissions = false): void {
   const parentPath = path.dirname(directory), name = path.basename(directory);
+  const expectedRoot = path.resolve(directory);
   const parentFd = fs.openSync(parentPath, directoryFlags);
   let rootFd: number | undefined;
   try {
@@ -43,6 +44,13 @@ function removeAnchored(directory: string, expectedIdentity: string, repairPermi
     const root = fs.fstatSync(rootFd), rootMount = process.platform === "linux" ? mountId(rootFd) : undefined;
     if (`${root.dev}:${root.ino}` !== expectedIdentity || root.isSymbolicLink() || process.platform === "linux" && !rootMount)
       throw new Error("owned tree identity changed during anchored removal");
+    const assertContained = (fd: number) => {
+      const location = fs.realpathSync(descriptorPath(fd));
+      if (location !== expectedRoot && !location.startsWith(expectedRoot + path.sep))
+        throw new Error("owned tree moved outside its managed zone during removal");
+      if (fs.realpathSync(descriptorPath(rootFd!)) !== expectedRoot)
+        throw new Error("owned tree root moved during removal");
+    };
     let repairFile: string | undefined;
     if (repairPermissions) {
       const priorRepair = readPermissionRepair(directory);
@@ -53,7 +61,7 @@ function removeAnchored(directory: string, expectedIdentity: string, repairPermi
         const stat = fs.fstatSync(fd);
         if (stat.uid !== process.getuid?.() || stat.dev !== root.dev || process.platform === "linux" && mountId(fd) !== rootMount)
           throw new Error("owned tree boundary changed during permission repair");
-        if ((stat.mode & 0o700) !== 0o700) changed[relative] = { dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
+        if ((stat.mode & 0o700) !== 0o700) changed[relative || "."] = { dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
         const anchor = descriptorPath(fd);
         for (const entry of fs.readdirSync(anchor, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
@@ -76,11 +84,13 @@ function removeAnchored(directory: string, expectedIdentity: string, repairPermi
         const rootRepair = changed["."];
         if (rootRepair) fs.fchmodSync(rootFd, rootRepair.mode | 0o700);
         const repairChildren = (fd: number, rel: string) => {
+          assertContained(fd);
           for (const childName of fs.readdirSync(descriptorPath(fd))) {
             const childPath = `${descriptorPath(fd)}/${childName}`, st = fs.lstatSync(childPath);
             if (!st.isDirectory() || st.isSymbolicLink()) continue;
             const child = fs.openSync(childPath, directoryFlags), childRel = path.join(rel, childName), auth = changed[childRel];
             try {
+              assertContained(child);
               const opened = fs.fstatSync(child);
               if (auth && (opened.dev !== auth.dev || opened.ino !== auth.ino || (opened.mode & 0o777) !== auth.mode))
                 throw new Error("owned tree changed before recorded permission repair");
@@ -93,6 +103,7 @@ function removeAnchored(directory: string, expectedIdentity: string, repairPermi
       }
     }
     const visit = (fd: number) => {
+      assertContained(fd);
       const stat = fs.fstatSync(fd);
       if (stat.dev !== root.dev || process.platform === "linux" && mountId(fd) !== rootMount)
         throw new Error("owned tree contains a mount boundary");
@@ -103,17 +114,23 @@ function removeAnchored(directory: string, expectedIdentity: string, repairPermi
         if (childStat.isDirectory() && !childStat.isSymbolicLink()) {
           const child = fs.openSync(childPath, directoryFlags);
           try {
+            assertContained(child);
             const opened = fs.fstatSync(child);
             if (opened.dev !== childStat.dev || opened.ino !== childStat.ino || opened.dev !== root.dev
               || process.platform === "linux" && mountId(child) !== rootMount)
               throw new Error("owned tree contains a mount boundary or changed directory");
             visit(child);
           } finally { fs.closeSync(child); }
+          assertContained(fd);
           fs.rmdirSync(childPath);
-        } else fs.unlinkSync(childPath);
+        } else {
+          assertContained(fd);
+          fs.unlinkSync(childPath);
+        }
       }
     };
     visit(rootFd);
+    assertContained(rootFd);
     const current = fs.lstatSync(path.join(parentAnchor, name));
     if (!current.isDirectory() || current.isSymbolicLink() || `${current.dev}:${current.ino}` !== expectedIdentity)
       throw new Error("owned tree identity changed at removal edge");

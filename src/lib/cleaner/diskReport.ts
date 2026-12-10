@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { redactBounded } from "@/lib/monitor/redact";
 import type { SeatTickSignalInput } from "@/lib/monitor/types";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
@@ -8,7 +7,7 @@ import { formatDiskBytes } from "@/lib/state/diskPressure";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { STATE_LOCK_WAIT_MS } from "@/lib/state/lockWait";
-import { cleanerJournalFile, diskCleanerReportsFile, DISK_CLEANER_CLASSES } from "./diskJournal";
+import { cleanerJournalDiagnostics, diskCleanerReportsFile, readCleanerJournal } from "./diskJournal";
 import type { DiskCleanerPass } from "./diskState";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import type { SeatTickSeatInput } from "@/lib/monitor/types";
@@ -19,7 +18,31 @@ function readReports(): DiskCleanerPass[] {
 }
 
 function pendingFile() { return `${diskCleanerReportsFile()}.pending`; }
+function journalRetriesFile() { return `${diskCleanerReportsFile()}.journal-retries`; }
 type PendingReportWrite = { pending: DiskCleanerPass[]; archive: DiskCleanerPass };
+type JournalRetries = Record<string, number>;
+const JOURNAL_RETRY_MS = 60_000;
+
+async function readJournalRetries(): Promise<JournalRetries | null> {
+  try { return JSON.parse(await fs.promises.readFile(journalRetriesFile(), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+function needsJournalRetry(pass: DiskCleanerPass) {
+  return pass.finished?.journalReadFailed && !pass.journalUnavailable;
+}
+
+function archivedJournalRetries(reports: DiskCleanerPass[]): JournalRetries {
+  return Object.fromEntries(reports.filter(needsJournalRetry).map(pass => [pass.id, 0]));
+}
+
+function dueJournalRetry(retries: JournalRetries, now: number) {
+  let due: string | undefined;
+  for (const [id, at] of Object.entries(retries)) {
+    if (at <= now && (due === undefined || at < retries[due]!)) due = id;
+  }
+  return due;
+}
 
 function writeArchive(pass: DiskCleanerPass, reports: DiskCleanerPass[]) {
   const index = reports.findIndex(row => row.id === pass.id);
@@ -59,11 +82,21 @@ function publishReport(pass: DiskCleanerPass, pending: DiskCleanerPass[], report
 /** Called under the pass lease. Keep completed wake items available while
  * the next pass runs, including for seats that are still mid-turn. */
 export async function recordDiskCleanerReport(pass: DiskCleanerPass): Promise<DiskCleanerPass> {
-  return withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", () => {
+  return withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", async () => {
     const pending = readPending();
     const prior = readReports(), recorded = prior.find(row => row.id === pass.id);
     if (recorded) return recorded;
     publishReport(pass, pending, prior);
+    if (needsJournalRetry(pass)) {
+      try {
+        const retries = await readJournalRetries() ?? archivedJournalRetries(prior);
+        retries[pass.id] = 0;
+        writeJsonDurably(journalRetriesFile(), retries);
+      } catch {
+        // The archived report is the source for rebuilding retry metadata.
+        // Keep completion delivery independent from this auxiliary file.
+      }
+    }
     return pass;
   }, { waitMs: STATE_LOCK_WAIT_MS });
 }
@@ -106,29 +139,51 @@ export async function reconcileDiskCleanerReport(passId: string): Promise<boolea
     const pending = readPending();
     const reports = readReports(), index = reports.findIndex(pass => pass.id === passId && pass.finished);
     if (index < 0) return false;
-    const removed = { "attempt-temp": 0, release: 0, evidence: 0, "local-gate": 0 };
-    const outstanding = new Set<string>();
-    let errors = 0;
-    const lines = createInterface({ input: fs.createReadStream(cleanerJournalFile(passId)), crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        try {
-          const row = JSON.parse(line), kind = row.class as keyof typeof removed;
-          if (!DISK_CLEANER_CLASSES.includes(kind) || typeof row.path !== "string" || !Number.isFinite(row.bytes) || row.bytes < 0) throw new Error("invalid journal row");
-          const key = JSON.stringify([kind, row.path]);
-          if (row.phase === "intent") outstanding.add(key);
-          else if (row.phase === "removed" && outstanding.delete(key)) removed[kind] += row.bytes;
-          else if (row.phase === "refused" && outstanding.delete(key)) continue;
-          else throw new Error("unbound journal outcome");
-        } catch { errors++; }
+    return refreshReport(reports[index]!, pending, reports);
+  }, { waitMs: STATE_LOCK_WAIT_MS });
+}
+
+async function refreshReport(original: DiskCleanerPass, pending: DiskCleanerPass[], reports: DiskCleanerPass[], active = () => true) {
+  const finished = original.finished!;
+  const journal = await readCleanerJournal(original.id, !original.journalUnavailable);
+  if (!active()) return false;
+  // Keep the published diagnostics and the caller's retry record on failure.
+  if (journal.journalReadFailed)
+    throw new Error(`Reconcile Cleaner report: ${journal.journalIssues.at(-1) ?? "pass journal unavailable"}`);
+  const counted = finished.missingErrorDetails === undefined
+    ? Math.max(original.errors ?? 0, finished.errors - journal.journalIssues.length, 0)
+    : finished.errors - (finished.journalIssues?.length ?? 0);
+  const diagnostics = cleanerJournalDiagnostics(journal, counted, original.errorFallback);
+  const { removed, removedCount, uncertain } = journal;
+  const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, removedCount, uncertain, ...diagnostics,
+    incomplete: !!original.incomplete || !!finished.ownersUnreadable || diagnostics.errors > 0 || uncertain > 0 } };
+  if (JSON.stringify(finished) !== JSON.stringify(updated.finished)) publishReport(updated, pending, reports);
+  return true;
+}
+
+/** Retry one archived journal per pressure beat, including during pass backoff. */
+export async function retryDiskCleanerReport(now: number, active: () => boolean) {
+  const observed = await readJournalRetries();
+  if (observed ? !dueJournalRetry(observed, now) : !fs.existsSync(diskCleanerReportsFile())) return;
+  await withFileTransactionAsync(pendingFile(), "disk cleaner pending reports", async () => {
+    const stored = await readJournalRetries();
+    if (!active() || stored && !dueJournalRetry(stored, now)) return;
+    const pending = readPending(), reports = readReports();
+    // Seed retries once for archives created before the retry file existed.
+    const retries = stored ?? archivedJournalRetries(reports);
+    const id = dueJournalRetry(retries, now);
+    if (id) {
+      const original = reports.find(pass => pass.id === id && needsJournalRetry(pass));
+      try {
+        if (original && !await refreshReport(original, pending, reports, active)) return;
+      } catch (error) {
+        retries[id] = now + JOURNAL_RETRY_MS;
+        writeJsonDurably(journalRetriesFile(), retries);
+        throw error;
       }
-    } catch { errors++; }
-    const original = reports[index]!, finished = original.finished!;
-    const updated: DiskCleanerPass = { ...original, finished: { ...finished, removed, uncertain: outstanding.size,
-      errors: Math.max(finished.errors, errors), incomplete: errors > 0 || outstanding.size > 0 || finished.errors > 0 } };
-    if (JSON.stringify(finished) === JSON.stringify(updated.finished)) return true;
-    publishReport(updated, pending, reports);
-    return true;
+      delete retries[id];
+    }
+    writeJsonDurably(journalRetriesFile(), retries);
   }, { waitMs: STATE_LOCK_WAIT_MS });
 }
 
@@ -136,14 +191,21 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const result = pass.finished;
   if (!result) return "Автоматичне прибирання диска триває.";
   const space = (bytes: number | null) => bytes === null ? "невідомо" : formatDiskBytes(bytes);
-  const readings = pass.before.map(row => `${row.roles.join("/")} ${space(row.freeBytes)} → ${space(result.after.find(after => after.volume === row.volume)?.freeBytes ?? null)}`);
+  const readings = new Set(pass.before.map(row => `${row.roles.join("/")} ${space(row.freeBytes)} → ${space(result.after.find(after => after.volume === row.volume)?.freeBytes ?? null)}`));
   const kept = result.kept.map(row => `${redactBounded(path.basename(row.path), 120)} (${space(row.bytes)}, ${redactBounded(row.reason, 140)})`);
+  const missing = result.missingErrorDetails ?? result.errors;
   return [
-    `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${readings.join(", ")}.`,
+    `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${[...readings].join(", ")}.`,
     `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}, локальні перевірки ${space(result.removed["local-gate"] ?? 0)}.`,
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",
-    `Журнал disk-cleaner/${pass.id}.ndjson`,
+    !result.journalReadFailed || result.journalHasErrorDetails || !pass.journalUnavailable
+      ? `Журнал disk-cleaner/${pass.id}.ndjson` : "",
+    result.journalReadFailed && !pass.journalUnavailable
+      ? `Діагностика помилки читання журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.`
+      : pass.errorFallback?.length || result.journalIssues?.length
+        ? `Діагностика збоїв журналу для проходу ${pass.id} збережена в disk-cleaner/reports.json.` : "",
+    missing ? `Для ${missing} з підрахованих помилок причини недоступні.` : "",
   ].filter(Boolean).join("\n");
 }

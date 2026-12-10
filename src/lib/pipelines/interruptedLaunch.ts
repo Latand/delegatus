@@ -1,5 +1,6 @@
-import { missingSetupProcess, REGISTRY_WRITER_BUSY, resolveConversationAlias, setupProcessMayOwn,
+import { missingSetupProcess, resolveConversationAlias, setupProcessMayOwn,
   type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
+import { REGISTRY_WRITER_BUSY } from "@/lib/agent/registryErrors";
 import { registryKeysMatching } from "@/lib/agent/sqliteRegistryStore";
 import { processIdentityStatus } from "@/lib/processIdentity";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
