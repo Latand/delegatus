@@ -11,7 +11,7 @@ import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { messageOriginProject, sameMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { lookupOriginalSend, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { admittedVoiceBinding } from "@/lib/voiceCompanion/admission";
-import { hasRequesterRelayCustody, ownerRelayHandoff, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, linkedOwnerRelayText, ownerRelayHandoff, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 
 import { authorizedManagerSeats, type AuthorizedManagerSeat } from "./authority";
 import { deputyAskerOf } from "./deputyAsker";
@@ -284,10 +284,19 @@ export function resolveOrchestratorRelay(
     ...(terminalReceipt ? { terminalReceipt } : {}) };
 }
 
-/** Remote senders must be a designated seat of this shared project. */
-export function linkedRelayCaller(request: Pick<NextRequest, "headers">, project: string): AuthorizedManagerSeat | null {
+/** Remote senders must be a designated seat of this shared project, or a
+ * live owner-tier relay run for its target's project (D5). A designated seat
+ * keeps seat authorship, so a seat of another project is never an owner sender.
+ * The owner's words are the server-built quote; the body supplies only context. */
+export function linkedRelayCaller(request: Pick<NextRequest, "headers">, project: string, text: string): { conversationId: string; text: string } | null {
   const conversationId = callerConversationId(request);
-  if (conversationId && hasRequesterRelayCustody(conversationId)) return null;
-  return conversationId ? authorizedManagerSeats(productionManagerAuthoritySources())
-    .find(seat => seat.conversationId === conversationId && !!seat.project && canonicalOrchestratorProject(seat.project) === canonicalOrchestratorProject(project)) ?? null : null;
+  if (!conversationId || hasRequesterRelayCustody(conversationId)) return null;
+  const seats = authorizedManagerSeats(productionManagerAuthoritySources());
+  const seat = seats.find(seat => seat.conversationId === conversationId && !!seat.project && canonicalOrchestratorProject(seat.project) === canonicalOrchestratorProject(project));
+  if (seat) return { conversationId, text };
+  if (seats.some(seat => seat.conversationId === conversationId) || !linkedOwnerRelayAllowed(conversationId, project)) return null;
+  const handoff = ownerRelayHandoff(text, conversationId);
+  if (!handoff.payload || handoff.payload.requesterRequestId || handoff.requester) return null;
+  if (handoff.forward && canonicalOrchestratorProject(handoff.forward.project) !== canonicalOrchestratorProject(project)) return null;
+  return { conversationId, text: linkedOwnerRelayText(handoff.payload.text) };
 }

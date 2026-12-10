@@ -287,6 +287,28 @@ function entryAllowsProject(entry: NonNullable<RunRecord["ownerTurn"]>["entry"],
     && canonicalOrchestratorProject(entry.project) === canonicalOrchestratorProject(project);
 }
 
+/** A live owner-tier relay run may message the linked seat of its target's
+ * project. A target without a project serves the whole install, so the named
+ * project stands. Requester tier, guest deliveries, guest handoff grants and
+ * report replies (which belong to their local source seat) are refused. Reads only. */
+export function linkedOwnerRelayAllowed(conversationId: string, project: string): boolean {
+  const authority = conversationRelayAuthority(conversationId);
+  const run = authority?.run;
+  const turn = run?.ownerTurn;
+  if (!authority || authority.requester || !run || !turn || turn.entry?.tier !== "owner" || guestOwnerTurn(turn)
+    || turn.bridgeReport || ownerRelayHandoffOnlyGrant(conversationId)) return false;
+  const target = readAuthorityStore()?.relays.find(relay => relay.id === run.relayId)?.targets.find(target => target.id === run.targetId);
+  if (!target) return false;
+  return !target.project || canonicalOrchestratorProject(target.project) === canonicalOrchestratorProject(project);
+}
+
+/** The words a linked seat receives for an owner relay: the server-built
+ * owner quote, plus where the answer goes. One function for the MCP binding
+ * and the HTTP route, so recovery compares the exact queued text. */
+export function linkedOwnerRelayText(handoffText: string): string {
+  return `${handoffText}\n\nThis owner relay came over a link from another machine; that machine's seat for this project did not see it. Answer with send_message_to_orchestrator to this project's seat on the sending machine, in words that stand on their own. That seat reports to the owner.`;
+}
+
 export function ownerRelayProjectMatches(conversationId: string, project: string): boolean {
   const turn = liveOwnerRelayRun(conversationId)?.ownerTurn;
   return !!turn && entryAllowsProject(turn.entry, project);

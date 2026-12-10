@@ -259,6 +259,15 @@ The same rule as a local relay, applied by the same code:
   voice gateway and the operator have no remote path: a message from them to
   another machine's seat would be the operator steering that machine, which
   §6 rules out;
+- since slice D5 of `clone-telegram-hands.md` §3, also a live owner-tier
+  relay run, for its relay target's project (any project when the target
+  names none). The Viewer rebuilds the owner's quoted request from the run
+  (`linkedRelayCaller` in `src/lib/orchestrator/relay.ts`,
+  `linkedOwnerRelayAllowed` and `linkedOwnerRelayText` in
+  `src/lib/externalRelay/ownerAuthority.ts`) and adds where the answer goes:
+  the remote seat answers this project's seat on the sending machine.
+  Requester-tier runs, guest deliveries, guest handoff grants, report replies
+  and a seat of another project stay refused `orchestrator_relay_refused`;
 - the text may not carry Delegatus authority markers or bridge trailers
   (`relay_reserved_metadata`, `relay.ts:59-61`), checked on the sending
   machine and again on the receiving one;
@@ -593,7 +602,9 @@ conversation ids, account names, tokens.
   same project, as a relay without operator authority: the prelude says so,
   the origin is an agent, and markers are refused on both machines. The
   receiving seat decides what to do. The operator's own messages and the
-  voice gateway have no remote path. Nothing stops, steers or starts a
+  voice gateway have no remote path. A live owner-tier relay run (D5 of
+  `clone-telegram-hands.md`) sends the owner's quoted request the same way,
+  under the same prelude, origin and marker checks. Nothing stops, steers or starts a
   remote worker. Resuming a stopped seat to deliver the message is what a
   local relay does today.
 - **No dispatch.** The receiving Delegatus starts no pipeline, agent or task
