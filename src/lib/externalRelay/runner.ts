@@ -65,6 +65,7 @@ import {
   type ExternalRelayAnswer,
   type ExternalRelayDecision,
   handoffAnswerSchema,
+  AUTOMATED_TRIGGER_DETAIL,
   INVALID_REQUESTER_DETAIL,
   offersHandoff,
   requestSchema,
@@ -164,8 +165,8 @@ function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerIns
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const { id, reply_to, author, text, kind, sticker_format, media_description } = promptConversationMessage(message);
-      return { id, reply_to, assistant: author.self, text, kind, sticker_format, media_description, ...promptReplyContext(message) };
+      const { id, reply_to, author, bot_reply, text, kind, sticker_format, media_description } = promptConversationMessage(message);
+      return { id, reply_to, assistant: author.self, bot_reply, text, kind, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",
@@ -277,7 +278,7 @@ export async function runClaimedRequest(
   const parsed = requestSchema.safeParse(raw);
   const refusalDetail = parsed.success
     ? ownerBindingRefusal(relay, parsed.data)
-    : parsed.error.issues.find(issue => issue.message === INVALID_REQUESTER_DETAIL)?.message ?? null;
+    : parsed.error.issues.find(issue => issue.message === AUTOMATED_TRIGGER_DETAIL || issue.message === INVALID_REQUESTER_DETAIL)?.message ?? null;
   const verified = parsed.success && !refusalDetail ? parsed.data : null;
   const request = verified ? { ...verified, input: redactRequesterCodes(verified.input) } : null;
   const caps = request ? answerCapabilities(request, relay.targets.find(t => t.id === request.target_id)?.engine ?? "") : null;
