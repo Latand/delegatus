@@ -10,7 +10,8 @@ export type ReasonCode = "CLI_MISSING" | "AUTH_ABSENT" | "TRANSCRIPT_ROOT_MISSIN
   | "VIEWER_AUTH_REQUIRED" | "VIEWER_UNRECOGNIZED" | "PROBE_TIMEOUT" | "PROBE_ERROR"
   | "SERVICE_NOT_INSTALLED" | "SERVICE_DISABLED" | "SERVICE_NOT_RUNNING" | "SERVICE_RESTARTING"
   | "SERVICE_FAILED" | "SERVICE_RUNNING" | "SERVICE_UNAVAILABLE"
-  | "WSL_LINGER_OFF" | "WSL_LINGER_UNKNOWN" | "WSL_KEEPALIVE_MISSING" | "WSL_KEEPALIVE_INACTIVE" | "WSL_KEEPALIVE_UNKNOWN";
+  | "WSL_1_UNSUPPORTED" | "WSL_LINGER_OFF" | "WSL_LINGER_UNKNOWN" | "WSL_KEEPALIVE_MISSING"
+  | "WSL_KEEPALIVE_INACTIVE" | "WSL_KEEPALIVE_DRIFTED" | "WSL_KEEPALIVE_UNKNOWN";
 
 export interface CapabilityStatus {
   id: CapabilityId;
@@ -40,6 +41,6 @@ export interface DoctorHost {
   inspect(file: string, kind: "directory" | "real-directory" | "credential" | "executable" | "file", signal?: AbortSignal): Promise<Inspection>;
   viewer(port: number, signal: AbortSignal): Promise<ViewerInspection>;
   loginService?(signal: AbortSignal): Promise<[CapabilityState, ReasonCode]>;
-  wslService?: { uid: number; run?: typeof import("../../../bin/service-manager.mjs").serviceCommand };
+  wslService?: { uid: number; wsl1?: boolean; run?: typeof import("../../../bin/service-manager.mjs").serviceCommand };
 }
 export interface DoctorOptions { host?: DoctorHost; port?: number }

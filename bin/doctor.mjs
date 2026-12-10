@@ -8,7 +8,7 @@ import path from "node:path";
 import { agentBinaryCandidates } from "./agent-binaries.mjs";
 import { inspectLoginService } from "./login-service-status.mjs";
 import { serviceContainer } from "./service-manager.mjs";
-import { detectWsl } from "./wsl-environment.mjs";
+import { detectWslKind } from "./wsl-environment.mjs";
 import { inspectLinger, windowsKeepalive } from "./wsl-service.mjs";
 
 /** @typedef {import('../src/lib/doctor/contracts').DoctorHost} DoctorHost */
@@ -44,7 +44,8 @@ async function inspect(file, kind, signal) {
 export function doctorHost() {
   const { platform, env } = process;
   const uid = process.getuid?.();
-  const wslService = uid !== undefined && !serviceContainer(env) && detectWsl({ platform, env }) ? { uid } : undefined;
+  const wsl = !serviceContainer(env) && detectWslKind({ platform, env });
+  const wslService = uid !== undefined && wsl ? { uid, wsl1: wsl === "wsl1" } : undefined;
   return {
     home: homedir(), platform, arch: process.arch, env,
     now: Date.now, inspect, wslService,
@@ -174,9 +175,12 @@ export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
       if (result === "unrecognized") return ["unknown", "VIEWER_UNRECOGNIZED"];
       return ["blocked", "VIEWER_UNREACHABLE"];
     }],
-    ["service.login", async signal => host.loginService ? host.loginService(signal) : ["unknown", "SERVICE_UNAVAILABLE"]],
+    ["service.login", async signal => {
+      if (host.wslService?.wsl1) return ["blocked", "WSL_1_UNSUPPORTED"];
+      return host.loginService ? host.loginService(signal) : ["unknown", "SERVICE_UNAVAILABLE"];
+    }],
   ];
-  if (host.wslService) {
+  if (host.wslService && !host.wslService.wsl1) {
     const wsl = { ...host.wslService, env: host.env };
     probes.push(["service.wsl.linger", async signal => {
       const state = await inspectLinger(wsl, signal);
@@ -188,6 +192,7 @@ export async function runDoctor({ host = doctorHost(), port = 8898 } = {}) {
       if (state === "ready") return ["available", null];
       if (state === "absent") return ["degraded", "WSL_KEEPALIVE_MISSING"];
       if (state === "inactive") return ["degraded", "WSL_KEEPALIVE_INACTIVE"];
+      if (state === "drifted") return ["degraded", "WSL_KEEPALIVE_DRIFTED"];
       return ["unknown", "WSL_KEEPALIVE_UNKNOWN"];
     }, 8000]);
   }

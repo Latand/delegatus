@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { detectWsl, WSL_INTEROP_FILE } from "./wsl-environment.mjs";
+import { detectWsl, detectWslKind, WSL_INTEROP_FILE } from "./wsl-environment.mjs";
 import { ensureLinger, keepaliveScript, windowsKeepalive } from "./wsl-service.mjs";
 
 test("WSL detection recognizes either proc or environment evidence and ignores it on other platforms", () => {
@@ -18,6 +18,12 @@ test("WSL detection recognizes either proc or environment evidence and ignores i
   proc.delete(WSL_INTEROP_FILE);
   proc.set("/proc/version", "Linux version 6.6-microsoft-standard-WSL2");
   expect(detectWsl(host)).toBe(true);
+  proc.set("/proc/version", "Linux version 4.4.0-19041-Microsoft (build)");
+  expect(detectWsl(host)).toBe(true);
+  expect(detectWslKind(host)).toBe("wsl1");
+  expect(detectWslKind({ ...host, env: { WSL_DISTRO_NAME: "Ubuntu" } })).toBe("wsl1");
+  proc.set("/proc/version", "Linux version 4.4.0-1109-azure (Microsoft Linux build)");
+  expect(detectWsl(host)).toBe(false);
 });
 
 test("linger targets the Linux UID, suppresses authentication prompts and must read back enabled", async () => {
@@ -74,11 +80,34 @@ test("Windows Task Scheduler uses a quoted WSL distro, current Windows user, unl
   expect(script).toContain("if ($task.State -notin 'Running', 'Queued') { Start-ScheduledTask");
   expect(script).not.toContain("-Force");
   expect(keepaliveScript("remove", distro, 501)).toContain("Unregister-ScheduledTask -InputObject $task -Confirm:$false");
-  expect(keepaliveScript("remove", distro, 501)).toContain("$task.Description -cne $marker");
+  expect(keepaliveScript("remove", distro, 501)).toContain("$found.Description -cne $marker");
 
   calls.length = 0;
   expect(await windowsKeepalive("install", { ...host, env: { WSL_DISTRO_NAME: "Ubuntu\" --exec other" } })).toBeNull();
   expect(await windowsKeepalive("remove", { ...host, env: {} })).toBeNull();
   expect(calls).toEqual([]);
   expect(keepaliveScript("install", null, 501)).toContain("Read-Host 'WSL distribution name (see wsl.exe --list --quiet)'");
+});
+
+test("install and doctor validate the same task definition before accepting Running", () => {
+  const install = keepaliveScript("install", "Ubuntu", 501);
+  const inspect = keepaliveScript("inspect", "Ubuntu", 501);
+  const validation = inspect.slice(inspect.indexOf("function Test-CurrentUser"), inspect.lastIndexOf("Get-KeepaliveStatus $task"));
+  expect(install).toContain(validation);
+  expect(validation).toContain("$userId -in $identity.User.Value, $identity.Name");
+  expect(validation).toContain("([Security.Principal.NTAccount]::new($userId)).Translate([Security.Principal.SecurityIdentifier])");
+  expect(validation).toContain("$sid.Value -eq $identity.User.Value");
+  expect(validation).toContain("Test-CurrentUser $candidate.Principal.UserId");
+  expect(validation).toContain("$action.Execute -eq $conhost -and $action.Arguments -ceq $arguments");
+  expect(validation).toContain("$trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $trigger.Enabled");
+  expect(validation).toContain("Test-CurrentUser $trigger.UserId");
+  expect(validation).toContain("$trigger.ExecutionTimeLimit -eq 'PT0S' -and -not $trigger.Repetition.StopAtDurationEnd");
+  expect(validation).toContain("$settings.ExecutionTimeLimit -eq 'PT0S'");
+  expect(validation).toContain("-not $settings.DisallowStartIfOnBatteries -and -not $settings.StopIfGoingOnBatteries");
+  expect(validation).toContain("if (-not (Test-KeepaliveDefinition $candidate)) { return 'drifted' }\n  if ($candidate.State -eq 'Running') { return 'ready' }");
+  expect(install).toContain("if (-not (Test-KeepaliveDefinition $task)) {");
+  expect(install).toContain("$trigger.ExecutionTimeLimit = 'PT0S'");
+  expect(install).toContain("Set-ScheduledTask @definition");
+  expect(install).toContain("$current = Get-KeepaliveStatus (Get-DelegatusKeepalive)");
+  expect(inspect).not.toMatch(/(?:Register|Set|Start|Stop|Unregister)-ScheduledTask/);
 });

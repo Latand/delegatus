@@ -6,7 +6,7 @@ import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
 import { lockPosixFile } from "./launcher-lock.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
 import { applyCpuPlacement } from "./install-cpu-placement.mjs";
-import { detectWsl } from "./wsl-environment.mjs";
+import { detectWslKind } from "./wsl-environment.mjs";
 import { ensureLinger, keepaliveScript, LINGER_FIX, windowsKeepalive, wslDistro } from "./wsl-service.mjs";
 
 export const SERVICE_MARKER = 'Written by "delegatus service install". "delegatus service remove" deletes it.';
@@ -18,7 +18,7 @@ export function loginServiceHost() {
     platform: process.platform, uid: process.getuid?.() ?? -1, home: homedir(), accountHome: userInfo().homedir,
     env: { ...process.env }, bun: process.versions.bun ? process.execPath : "", temp: tmpdir(),
     container: serviceContainer(),
-    wsl: detectWsl,
+    wsl: detectWslKind,
     run: serviceCommand,
     live(record) { try { assertLauncherAvailable({ record }); return false; } catch { return true; } },
     portFree,
@@ -81,10 +81,17 @@ const COPY = {
     check: "Check: delegatus doctor", undo: "Undo: delegatus service remove", removed: "Removed:", stopped: "Delegatus stopped. Run delegatus to start it from a terminal.",
     dropin: "Your service drop-ins were left in place:",
     wslManager: "WSL needs systemd and a running user service manager. Enable systemd in /etc/wsl.conf, run wsl.exe --shutdown from Windows, and reopen this distribution.",
+    wsl1: "Delegatus services require WSL 2. In Windows PowerShell, check the distribution name with wsl.exe --list --verbose, then run wsl.exe --set-version <distro> 2 with that name. Reopen the distribution and enable systemd.",
+    wslRunning: "Delegatus is already running outside the service. To switch now: delegatus stop --all, then rerun the service install command.",
+    wslPort: "Free the port or choose another with delegatus service install --port <n>.",
+    wslInactive: "Delegatus needs an active, enabled user service. Check journalctl --user -u delegatus.service and rerun the install once the service can start.",
     wslLinger: "WSL linger could not be enabled. Run this in the WSL terminal:",
-    wslKeepalive: "WSL can stop Delegatus when the last WSL window closes. Run this in Windows PowerShell to register and start the keepalive task:",
-    wslReady: "WSL linger is on and the Windows keepalive task is running. The task starts again at Windows sign-in.",
-    wslIncomplete: "WSL service setup is incomplete. After applying the commands above, rerun delegatus service install.",
+    wslKeepalive: "WSL can stop Delegatus when the last WSL window closes. Run this in Windows PowerShell under your Windows account to configure and start the keepalive task:",
+    wslManual: "In Windows, look for ready in the PowerShell output and confirm that the Delegatus WSL keepalive task for this distribution is Running in Task Scheduler Library. In WSL, confirm that loginctl show-user \"$(id -un)\" -p Linger --value prints yes and systemctl --user is-active delegatus.service prints active. If interop stays disabled, use these manual checks. CLI verification requires powershell.exe to work from WSL and WSL_DISTRO_NAME to be set.",
+    wslReady: "The Delegatus user service is running, WSL linger is on and the Windows keepalive task is running. The task starts again at Windows sign-in.",
+    wslIncomplete: "WSL service verification is incomplete. Follow the steps above.",
+    wslRetryLinger: "After enabling linger, rerun delegatus service install.",
+    wslLinuxCleanup: "Linux service cleanup is unfinished. Resolve the service error above and rerun delegatus service uninstall.",
     wslRemove: "Could not remove the WSL keepalive automatically. Run this in Windows PowerShell:",
     wslRemoved: "Removed the Windows keepalive task.",
     wslBusy: "Another Delegatus service command is changing WSL settings. Retry when it finishes.",
@@ -109,10 +116,17 @@ const COPY = {
     check: "Перевірка: delegatus doctor", undo: "Скасування: delegatus service remove", removed: "Видалено:", stopped: "Delegatus зупинено. Команда delegatus запустить його з термінала.",
     dropin: "Ваші додаткові налаштування служби збережено:",
     wslManager: "Для WSL потрібні systemd і запущений менеджер служб користувача. Увімкніть systemd у /etc/wsl.conf, виконайте wsl.exe --shutdown у Windows і знову відкрийте цей дистрибутив.",
+    wsl1: "Для служби Delegatus потрібен WSL 2. У Windows PowerShell перевірте назву дистрибутива командою wsl.exe --list --verbose і підставте її в команду wsl.exe --set-version <distro> 2. Знову відкрийте дистрибутив і ввімкніть systemd.",
+    wslRunning: "Delegatus уже працює поза службою. Щоб перейти на службу, виконайте delegatus stop --all і повторіть команду встановлення служби.",
+    wslPort: "Звільніть порт або вкажіть інший командою delegatus service install --port <n>.",
+    wslInactive: "Служба користувача Delegatus має бути активною й увімкненою. Перевірте журнал командою journalctl --user -u delegatus.service і повторіть встановлення, коли служба зможе запуститися.",
     wslLinger: "Не вдалося ввімкнути linger у WSL. Виконайте в терміналі WSL:",
-    wslKeepalive: "WSL може зупинити Delegatus після закриття останнього вікна WSL. Виконайте це в Windows PowerShell, щоб зареєструвати й запустити задачу підтримки WSL:",
-    wslReady: "Linger у WSL увімкнено, і задача підтримки WSL у Windows працює. Задача знову запуститься під час входу в Windows.",
-    wslIncomplete: "Налаштування служби у WSL ще триває. Виконайте команди вище й повторіть delegatus service install.",
+    wslKeepalive: "WSL може зупинити Delegatus після закриття останнього вікна WSL. Виконайте це в Windows PowerShell під своїм обліковим записом Windows, щоб налаштувати й запустити задачу підтримки WSL:",
+    wslManual: "У Windows перевірте, що PowerShell вивів ready, а задача Delegatus WSL keepalive для цього дистрибутива має стан Running у бібліотеці Планувальника завдань. У WSL перевірте, що loginctl show-user \"$(id -un)\" -p Linger --value виводить yes, а systemctl --user is-active delegatus.service виводить active. Якщо взаємодію з Windows вимкнено, скористайтеся цими перевірками вручну. Для перевірки через CLI потрібні доступна у WSL команда powershell.exe і задана змінна WSL_DISTRO_NAME.",
+    wslReady: "Служба користувача Delegatus працює, linger у WSL увімкнено, а задача підтримки WSL у Windows запущена. Задача знову запуститься під час входу в Windows.",
+    wslIncomplete: "Перевірку служби у WSL ще не завершено. Виконайте кроки вище.",
+    wslRetryLinger: "Коли linger буде ввімкнено, повторіть delegatus service install.",
+    wslLinuxCleanup: "Видалення служби в Linux не завершено. Усуньте наведену вище помилку служби й повторіть delegatus service uninstall.",
     wslRemove: "Не вдалося автоматично видалити задачу підтримки WSL. Виконайте це в Windows PowerShell:",
     wslRemoved: "Задачу підтримки WSL у Windows видалено.",
     wslBusy: "Інша команда Delegatus змінює налаштування служби WSL. Повторіть спробу, коли вона завершиться.",
@@ -168,7 +182,7 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
   if (action === "install" && options.length === 2 && options[0] === "--port" && /^\d+$/.test(options[1])) port = Number(options[1]);
   else if (!["install", "remove", "uninstall"].includes(action) || options.length) { log(copy.usage); return 2; }
   if (!Number.isInteger(port) || port < 1 || port > 65535) { log(lang === "uk" ? `Некоректний порт: ${options[1]}` : `Invalid port: ${options[1]}`); return 1; }
-  let wslLock;
+  let wslLock, recoverWindowsRemoval;
   try {
     for (const [refused, message] of [
       [!["linux", "darwin"].includes(host.platform), copy.unsupported], [host.uid === 0, copy.root],
@@ -186,15 +200,18 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     const record = path.join(manual.stateDirectory, "self-update", `launcher-${manual.installId}.json`);
     const linux = host.platform === "linux";
     const wsl = host.wsl(host);
-    const removeKeepalive = async () => {
+    if (wsl === "wsl1" && action === "install") throw new Error(copy.wsl1);
+    const removeKeepalive = async (automatic = true) => {
       if (!wsl) return 0;
-      const result = await windowsKeepalive("remove", host);
+      const result = automatic && await windowsKeepalive("remove", host);
       if (result === "absent") return 0;
       if (result === "removed") { log(copy.wslRemoved); return 0; }
       log(copy.wslRemove);
       log(keepaliveScript("remove", wslDistro(host.env), host.uid));
       return 1;
     };
+    // Without the manager's config directory we cannot take the shared lock.
+    if (wsl && action !== "install") recoverWindowsRemoval = () => removeKeepalive(false);
     const domain = `gui/${host.uid}`;
     const job = `${domain}/${AGENT_NAME}`;
     const call = (args) => host.run(linux ? "systemctl" : "launchctl", linux ? ["--user", ...args] : args, {
@@ -204,14 +221,16 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     let unit = {}, loaded = false, macRunning = false, disabled = false, config = path.join(host.accountHome, ".config");
     if (linux) {
       const manager = await call(["show", "--property=Version"]);
-      if (manager.code !== 0) throw new Error(wsl ? copy.wslManager : copy.manager);
+      if (manager.code !== 0) throw new Error(wsl === "wsl1" ? copy.wsl1 : wsl ? copy.wslManager : copy.manager);
       const managerEnv = await requireCall(["show-environment"]);
       config = safe(managerConfigHome(managerEnv.stdout, config));
       if (!path.isAbsolute(config)) throw new Error(copy.manager);
       if (wsl) {
         // Hold both managers' changes under the same kernel lock. A retry
         // after process exit can reconcile a partially completed install.
+        recoverWindowsRemoval = undefined;
         wslLock = lockPosixFile(path.join(config, "systemd", ".delegatus-wsl-service.lock"), copy.wslBusy);
+        if (action !== "install") recoverWindowsRemoval = removeKeepalive;
       }
       const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState,NeedDaemonReload"]);
       unit = properties(shown.stdout);
@@ -280,13 +299,18 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     const active = linux ? ["active", "activating", "deactivating"].includes(unit.ActiveState) : macRunning;
     if (changed && (active || loaded)) log(`${copy.later} ${linux ? "systemctl --user restart delegatus.service" : `launchctl bootout ${job}; launchctl bootstrap ${domain} ${shellWord(file)}`}`);
     if (!active || (linux && unit.ActiveState === "failed")) {
-      if (host.live(record)) log(copy.running);
-      else if (!await host.portFree(port)) log(`${copy.busy} ${port}`);
-      else {
-        assertFile(file, bytes, copy);
-        // A launcher may have appeared while the port probe awaited.
-        if (host.live(record)) log(copy.running);
-        else await guarded(linux ? ["start", SERVICE_NAME] : loaded ? ["kickstart", job] : ["bootstrap", domain, file]);
+      // Recheck the launcher if the port probe awaited.
+      const liveBeforeProbe = host.live(record);
+      const free = !liveBeforeProbe && await host.portFree(port);
+      if (free) assertFile(file, bytes, copy);
+      if (liveBeforeProbe || (free && host.live(record))) {
+        log(wsl ? copy.wslRunning : copy.running);
+        if (wsl) return 1;
+      } else if (!free) {
+        log(`${copy.busy} ${port}`);
+        if (wsl) { log(copy.wslPort); return 1; }
+      } else {
+        await guarded(linux ? ["start", SERVICE_NAME] : loaded ? ["kickstart", job] : ["bootstrap", domain, file]);
       }
     }
     if (wsl) {
@@ -297,9 +321,17 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       if (!keepalive) {
         log(copy.wslKeepalive);
         log(keepaliveScript("install", wslDistro(host.env), host.uid));
+        log(copy.wslManual);
+      } else if (!linger) {
+        log(copy.wslRetryLinger);
+      }
+      const observed = await guarded(["show", SERVICE_NAME, "--property=FragmentPath,UnitFileState,ActiveState"]);
+      const installed = properties(observed.stdout);
+      if (installed.FragmentPath !== file || installed.UnitFileState !== "enabled" || installed.ActiveState !== "active") {
+        log(copy.wslInactive);
+        return 1;
       }
       if (!linger || !keepalive) { log(copy.wslIncomplete); return 1; }
-      assertFile(file, bytes, copy);
       log(copy.wslReady);
     }
     if (!changed) log(copy.already);
@@ -311,6 +343,10 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     return 0;
   } catch (error) {
     log(error.message === "unsafe-value" ? copy.unsafe : error.message === "relative-path" ? copy.absolute : error.code === "ENOENT" || error.killed ? copy.manager : error.message || copy.failed);
+    if (recoverWindowsRemoval) {
+      log(copy.wslLinuxCleanup);
+      await recoverWindowsRemoval();
+    }
     return 1;
   } finally {
     wslLock?.release();

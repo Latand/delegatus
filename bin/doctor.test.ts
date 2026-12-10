@@ -120,7 +120,7 @@ describe("read-only diagnostics registry", () => {
     const { host } = fakeHost();
     host.env.WSL_DISTRO_NAME = "Ubuntu Dev";
     let linger = "no";
-    const scheduler: { task?: { Principal: { UserId: string }; State: "Ready" | "Running" } } = {};
+    let taskStatus = "absent";
     const calls: string[] = [];
     host.wslService = { uid: 501, run: async (command, args) => {
       calls.push(command);
@@ -131,13 +131,8 @@ describe("read-only diagnostics registry", () => {
       expect(command).toBe("powershell.exe");
       const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
       expect(script).toContain("Get-ScheduledTask");
-      expect(script).not.toMatch(/Register-ScheduledTask|Start-ScheduledTask|Unregister-ScheduledTask/);
-      const { task } = scheduler;
-      if (task && script.includes("$task.Principal.UserId -notin") && task.Principal.UserId !== "MACHINE\\scheduler-user") {
-        return { code: 1, stdout: "", stderr: "The task principal did not match the qualified account name." };
-      }
-      const stdout = !task ? "absent" : task.State === "Running" ? "ready" : "inactive";
-      return { code: 0, stdout, stderr: "" };
+      expect(script).not.toMatch(/(?:Register|Set|Start|Stop|Unregister)-ScheduledTask/);
+      return { code: 0, stdout: taskStatus, stderr: "" };
     } };
     const read = () => runDoctor({ host });
     const report = await read();
@@ -153,12 +148,29 @@ describe("read-only diagnostics registry", () => {
     expect(JSON.stringify(report)).not.toContain("Ubuntu Dev");
 
     linger = "yes";
-    scheduler.task = { Principal: { UserId: "scheduler-user" }, State: "Ready" };
+    taskStatus = "inactive";
     expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "degraded", reason: "WSL_KEEPALIVE_INACTIVE" });
-    scheduler.task.State = "Running";
+    taskStatus = "drifted";
+    const drifted = await read();
+    expect(capability(drifted, "service.wsl.keepalive")).toMatchObject({ state: "degraded", reason: "WSL_KEEPALIVE_DRIFTED" });
+    for (const locale of ["en", "uk"] as const) {
+      expect(formatDoctor(drifted, locale)).toContain("delegatus service install");
+    }
+    taskStatus = "ready";
     for (const id of WSL_CAPABILITY_IDS) expect(capability(await read(), id)).toMatchObject({ state: "available", reason: null });
     delete host.env.WSL_DISTRO_NAME;
     expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "unknown", reason: "WSL_KEEPALIVE_UNKNOWN" });
+  });
+
+  test("WSL 1 doctor shows the conversion command and skips WSL 2 probes", async () => {
+    const { host } = fakeHost();
+    host.wslService = { uid: 501, wsl1: true, run: async () => { throw new Error("WSL 2 probe"); } };
+    const report = await runDoctor({ host });
+    expect(report.capabilities.map(row => row.id)).toEqual([...CAPABILITY_IDS]);
+    expect(capability(report, "service.login")).toMatchObject({ state: "blocked", reason: "WSL_1_UNSUPPORTED" });
+    for (const locale of ["en", "uk"] as const) {
+      expect(formatDoctor(report, locale)).toContain("wsl.exe --set-version <distro> 2");
+    }
   });
 
   test("a fresh host names missing prerequisites and leaves history independent", async () => {

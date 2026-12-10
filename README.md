@@ -118,10 +118,17 @@ client exits and stops Delegatus, even with systemd linger enabled.
    - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null)`, then `codex --version`.
 
 3. Run `bun add -g delegatus-cli </dev/null`, check `delegatus --version`, then
-   run `delegatus service install`. Follow any instructions to enable linger or
-   run the printed command in Windows PowerShell, then rerun the install.
-   Check with `delegatus doctor`. To remove the service and its Windows task,
-   use `delegatus service uninstall`.
+   run `delegatus service install`. Follow any instructions to enable linger.
+   If the installer prints a PowerShell command, run it under your Windows
+   account. Look for `ready` in its output and confirm that the Delegatus WSL
+   keepalive task for this distribution is **Running** in Task Scheduler
+   Library. Its **At log on** trigger should be enabled for your account.
+   In WSL, check that `loginctl show-user "$(id -un)" -p Linger --value` prints
+   `yes` and `systemctl --user is-active delegatus.service` prints `active`.
+   These checks complete the manual setup when interop stays disabled. Rerun
+   the installer for CLI verification once `powershell.exe` works from WSL and
+   `WSL_DISTRO_NAME` is set. Use `delegatus doctor` to check the setup from WSL
+   and `delegatus service uninstall` to remove the service and its Windows task.
 4. Connect MCP in WSL for the agent you use.
 
    - Claude Code: `claude mcp add viewer -s user -- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"`
