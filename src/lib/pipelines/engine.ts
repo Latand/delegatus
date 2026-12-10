@@ -8327,8 +8327,11 @@ async function continueRestoredClaudeStage(
   }
   const cut = await ports.conversationRestartCut?.(attempt.conversationId);
   if (!attempt.restoreContinuation && (!cut || unixMs(cut.recordedAt) < unixMs(evidenceFloor))) return false;
-  const waitUntil = attempt.restoreContinuation?.waitUntil
-    ?? waitOpenAt(attempt, attempt.restoreContinuation?.cutAt ?? cut!.recordedAt);
+  const cutAt = attempt.restoreContinuation?.cutAt ?? cut!.recordedAt;
+  const waitUntil = attempt.restoreContinuation?.waitUntil ?? waitOpenAt(attempt, cutAt);
+  const finalAfterWait = (evidence: StageTurnEvidence | null) => evidence?.turn === "terminal" && evidence.message
+    && evidence.message.ts > Math.max(unixMs(attemptEvidenceFloor(attempt)), waitUntil ? unixMs(cutAt) : 0)
+    && parsePipelineStageVerdict(evidence.message.text);
   if (waitUntil && (await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true }))?.state === "gone"
     && !restartCutHoldsStageRecovery(attempt, ports) && !deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) {
     await parkLostStageWait(pipeline, attempt, ports, persist);
@@ -8359,8 +8362,7 @@ async function continueRestoredClaudeStage(
   if (attempt.report || attempt.verdict) return false;
   if (!liveOwner()) return true;
   // Positive final evidence keeps ordinary settlement, including stale live ledgers.
-  const final = durable?.turn === "terminal" && durable.message && durable.message.ts > unixMs(attemptEvidenceFloor(attempt))
-    && parsePipelineStageVerdict(durable.message.text);
+  const final = finalAfterWait(durable);
   if (final && "verdict" in final) return false;
   if (restartCutHoldsStageRecovery(attempt, ports) || deployCutHoldsAttempt(await deployCutOf(attempt, ports), ports)) return true;
   if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
@@ -8478,8 +8480,7 @@ async function continueRestoredClaudeStage(
     if (!latest || latest.promptCount === undefined || latest.snapshot && stageTurnEvidenceCurrent(latest) !== true) return false;
     if (latest.hasUndatedExternalPrompt || latest.prompts?.some(prompt => prompt.origin === "external" && prompt.ts <= 0)) return false;
     if (recovery.promptBoundary === null || external(latest)) return false;
-    const latestFinal = latest.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))
-      && parsePipelineStageVerdict(latest.message.text);
+    const latestFinal = finalAfterWait(latest);
     if (latestFinal && "verdict" in latestFinal) return false;
     const latestProvider = latest.turn === "terminal" && latest.terminalProviderMessage;
     if (latestProvider && classifyProviderCondition("claude", latestProvider.errorClass, latestProvider.text).kind !== "turn_cut") return false;
