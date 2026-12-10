@@ -24379,14 +24379,19 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
               .filter((node) => !(node.hasAttribute("data-answered-where") && node.getAttribute("title") === node.textContent))
               .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5 || (node.scrollWidth > node.clientWidth + 0.5 && getComputedStyle(node).overflow !== "visible")))
               .map((node) => node.textContent ?? "");
-            /* A row action overlaps no other text of its row. */
+            /* A row action overlaps no other text of its row. Text is read as painted: a clipped line ends at its own box. */
+            const painted = (node: HTMLElement) => {
+              if (getComputedStyle(node).overflowX === "visible") return rects(node);
+              const own = node.getBoundingClientRect();
+              return rects(node).map((r) => ({ left: Math.max(r.left, own.left), right: Math.min(r.right, own.right), top: r.top, bottom: r.bottom })).filter((r) => r.right > r.left);
+            };
             const overlaps: string[] = [];
             for (const action of region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")) {
               const a = action.getBoundingClientRect();
               const li = action.closest("li")!;
               for (const other of li.querySelectorAll<HTMLElement>("p, span, time")) {
                 if (action.contains(other) || other.contains(action) || other.children.length) continue;
-                if (rects(other).some((r) => r.left < a.right - 0.5 && r.right > a.left + 0.5 && r.top < a.bottom - 0.5 && r.bottom > a.top + 0.5)) overlaps.push(`${action.textContent} over ${other.textContent}`);
+                if (painted(other).some((r) => r.left < a.right - 0.5 && r.right > a.left + 0.5 && r.top < a.bottom - 0.5 && r.bottom > a.top + 0.5)) overlaps.push(`${action.textContent} over ${other.textContent}`);
               }
             }
             return {
