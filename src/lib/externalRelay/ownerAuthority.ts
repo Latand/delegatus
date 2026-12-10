@@ -13,6 +13,7 @@ import { isOwnerRequestTimeoutReply } from "./requestTimeout";
 import { bindRequesterEntry, canonicalRelayProject, legacyRequesterId, pairedOwnerTier, requesterEntries } from "./trustedRequesters";
 import { requesterLeaseActive, requesterLeaseUntilAsync } from "./requesterLease";
 import { OWNER_QUOTA_SWITCH_PREFIX, ownerQuotaTargetCurrent } from "./ownerQuota";
+import { guestOwnerTurn, recordedRelayPrincipal, verifiedGuestHandoff } from "./relayPrincipals";
 
 function currentRunEntry(run: RunRecord, relay: PairedRelay, relays: readonly PairedRelay[]) {
   const target = relay.targets.find(item => item.id === run.targetId);
@@ -28,12 +29,6 @@ function currentRunEntry(run: RunRecord, relay: PairedRelay, relays: readonly Pa
   if (saved && (current.kind !== saved.kind || current.tier !== saved.tier
     || !acceptedOwnerHandoff && canonicalRelayProject(current.project) !== canonicalRelayProject(saved.project))) return null;
   return saved ?? current;
-}
-
-function verifiedGuestHandoff(run: RunRecord): boolean {
-  const requester = (run.ownerTurn?.rawRequest as { input?: { requester?: { is_owner?: unknown; is_anonymous_admin?: unknown } } } | undefined)?.input?.requester;
-  return run.ownerTurn?.seatHandoff === true && run.ownerTurn.entry?.tier === "owner"
-    && requester?.is_owner === true && requester.is_anonymous_admin === false;
 }
 
 function requesterDeadlineAllows(run: RunRecord): boolean {
@@ -151,10 +146,6 @@ export function ownerRelayHandoffOnlyGrant(conversationId: string): boolean {
   return conversation?.generations.some(generation => generation.launchProfile.ownerRelayHandoffOnly === true) ?? false;
 }
 
-function guestOwnerTurn(turn: NonNullable<RunRecord["ownerTurn"]>): boolean {
-  return (turn.rawRequest as { delivery?: unknown } | undefined)?.delivery === "guest";
-}
-
 /** The intent probe runs before an owner turn exists. Read settings without
  * taking the pairing lock or creating state in the native launch guard. */
 export function ownerRelayIntentEnabled(relayId: string, targetId: string): boolean {
@@ -185,34 +176,52 @@ function readAuthorityStore(): RelayStore | null {
   } catch { return null; }
 }
 
+/** The run ledger for relayRunPrincipal: only a missing file reads as empty. */
+function readPrincipalLedger(): RunLedger | "absent" | "unreadable" {
+  let text: string;
+  try { text = fs.readFileSync(externalRelayFile("runs"), "utf8"); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable"; }
+  try {
+    const ledger = JSON.parse(text) as RunLedger | null;
+    return ledger?.v === 1 && Array.isArray(ledger.runs) ? ledger : "unreadable";
+  } catch { return "unreadable"; }
+}
+
 /**
  * Whom a relay run answered in this conversation, live or settled: "guest"
  * for a guest delivery or a guest handoff launch, "requester" for a trusted
  * requester's turn, "owner" for the paired owner's, null when no relay run
- * names the conversation. Reads only; an unreadable ledger proves nothing.
- * One requester or guest turn marks the conversation for good, because the
- * operator-origin stamp it was launched with cannot tell those principals apart.
+ * ever named the conversation. One requester or guest turn marks the
+ * conversation for good, because the operator-origin stamp it was launched
+ * with cannot tell those principals apart. The durable record in
+ * relayPrincipals.ts keeps a settled run's principal after the ledger drops
+ * its row; the ledger adds rows written before that record existed.
+ * "unreadable" means neither source can prove the answer, and every caller
+ * refuses on it: a foreign or corrupt record, or a corrupt ledger while no
+ * record exists yet.
  */
-export function relayRunPrincipal(conversationId: string): "owner" | "requester" | "guest" | null {
+export function relayRunPrincipal(conversationId: string): "owner" | "requester" | "guest" | "unreadable" | null {
   if (ownerRelayHandoffOnlyGrant(conversationId)) return "guest";
-  let principal: "owner" | null = null;
-  try {
-    const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
-    if (ledger.v !== 1 || !Array.isArray(ledger.runs)) return null;
-    let store: RelayStore | null | undefined;
-    for (const run of ledger.runs) {
-      if (!run.ownerTurn || run.ownerTurn.prototype || run.conversationId !== conversationId) continue;
-      if (guestOwnerTurn(run.ownerTurn) && !verifiedGuestHandoff(run)) return "guest";
-      if (run.ownerTurn.entry) { if (run.ownerTurn.entry.tier === "requester") return "requester"; }
-      else {
-        // A row from before entries were saved: its current grant decides, and no provable grant fails closed.
-        store ??= readAuthorityStore();
-        const relay = store?.relays.find(item => item.id === run.relayId);
-        if (!relay || currentRunEntry(run, relay, store!.relays)?.tier !== "owner") return "requester";
-      }
-      principal = "owner";
+  const recorded = recordedRelayPrincipal(conversationId);
+  if (recorded === "unreadable" || recorded === "requester" || recorded === "guest") return recorded;
+  let principal: "owner" | null = recorded === "owner" ? "owner" : null;
+  const ledger = readPrincipalLedger();
+  if (ledger === "absent") return principal;
+  // The record holds every conversation the ledger bound since it was created.
+  if (ledger === "unreadable") return recorded === "absent" ? "unreadable" : principal;
+  let store: RelayStore | null | undefined;
+  for (const run of ledger.runs) {
+    if (!run?.ownerTurn || run.ownerTurn.prototype || run.conversationId !== conversationId) continue;
+    if (guestOwnerTurn(run.ownerTurn) && !verifiedGuestHandoff(run)) return "guest";
+    if (run.ownerTurn.entry) { if (run.ownerTurn.entry.tier === "requester") return "requester"; }
+    else {
+      // A row from before entries were saved: its current grant decides, and no provable grant fails closed.
+      store ??= readAuthorityStore();
+      const relay = store?.relays.find(item => item.id === run.relayId);
+      if (!relay || currentRunEntry(run, relay, store!.relays)?.tier !== "owner") return "requester";
     }
-  } catch { return null; }
+    principal = "owner";
+  }
   return principal;
 }
 

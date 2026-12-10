@@ -206,3 +206,77 @@ test("D6a: an owner relay run is the operator's root, launched with project and 
   expect(block).toContain(machineRule);
   expect(block).toContain("1 project · 1 machine");
 });
+
+test("D6a: a settled requester or guest run stays refused after the ledger drops its row; unreadable relay records fail closed", async () => {
+  chooseSource("active");
+  const { dropRun, externalRelayFile, readRunLedger, updateRunLedger } = await import("@/lib/externalRelay/store");
+  const { relayPrincipalsFile } = await import("@/lib/externalRelay/relayPrincipals");
+  const registry = new AgentRegistry(path.join(sandbox, `settled-relay-registry-${state}.json`), undefined, undefined, { sqliteMode: "off" });
+  // Relay runs and the operator's own root are all operator-origin roots with the project (ownerRun.ts).
+  const root = (session: string, title: string) => {
+    const begun = registry.beginSpawnRequest({ engine: "codex", cwd: "/repo", origin: { kind: "operator" }, explicitProject: project,
+      launchProfile: emptyLaunchProfile({ cwd: "/repo", title }) });
+    if (begun.kind !== "created") throw new Error("expected a fresh admission");
+    const settled = registry.settleSpawn(begun.receipt.launchId, { key: { engine: "codex", sessionId: session }, artifactPath: `/sessions/${session}.jsonl`,
+      cwd: "/repo", accountId: "account", status: "live", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    if (settled.kind !== "settled") throw new Error("settlement conflict");
+    return settled.conversation.id;
+  };
+  const requesterRun = root("settled-requester", "Relay · Fixture clone · Fixture");
+  const guestRun = root("settled-guest", "Relay · Fixture clone");
+  const operatorRoot = root("operator-root", "Operator conversation");
+  const row = (requestId: string, conversation: string, turn: Record<string, unknown>) => ({ requestId, leaseId: `${requestId}-lease`, relayId: "paired",
+    targetId: "clone", childPid: null, childIdentity: null, ownerPid: process.pid, ownerIdentity: null, runDir: "", startedAt: "2026-12-10T12:00:00.000Z",
+    conversationId: conversation, ownerTurn: { clientAttemptId: `relay-owner-${requestId}`, ...turn } }) as never;
+  updateRunLedger(ledger => ({ ...ledger, runs: [
+    row("requester-request", requesterRun, { entry: { id: "requester-entry", kind: "requester", tier: "requester", project, label: "Fixture" } }),
+    row("guest-request", guestRun, { rawRequest: { delivery: "guest" } }),
+  ] }));
+  // The runs settle and the ledger forgets them, as runner.ts and poller.ts do.
+  dropRun("requester-request");
+  dropRun("guest-request");
+  expect(readRunLedger().runs).toEqual([]);
+
+  const api = (conversation: string, kind: string) => createMcpToolService(viewerMcpBindings(undefined, undefined, {
+    callerAttribution: () => ({ kind, conversationId: conversation, role: null }),
+    authorizedSeats: () => [],
+    operatorConversation: (asked: string) => operatorConversationFromSnapshot(registry.readOnlySnapshot(), asked),
+    listPipelineRecords: () => [],
+  } as never), new MemoryMcpReceiptStore());
+  const refusedRuns = async (code: string) => {
+    for (const conversation of [requesterRun, guestRun]) for (const kind of ["gateway", "agent"]) for (const scope of ["project", "machine"])
+      expect([conversation, kind, scope, await call(lesson(scope), api(conversation, kind))])
+        .toMatchObject([conversation, kind, scope, { ok: false, details: { code } }]);
+  };
+  await refusedRuns("LESSON_RELAY_REQUESTER");
+  expect(roleMemoryCollection()?.snapshot() ?? []).toEqual([]);
+
+  // A corrupt or foreign ledger reopens nothing; the record still shows the operator's own root ran no relay turn.
+  const machineRule = "Pin a closed control port before running any suite on this machine.";
+  fs.writeFileSync(externalRelayFile("runs"), "{not json");
+  await refusedRuns("LESSON_RELAY_REQUESTER");
+  expect(await call(lesson("project"), api(operatorRoot, "gateway"))).toMatchObject({ ok: true, left: [{ scope: `project:${project}` }] });
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 2, runs: [] }));
+  await refusedRuns("LESSON_RELAY_REQUESTER");
+  expect(await call(lesson("machine", machineRule), api(operatorRoot, "agent"))).toMatchObject({ ok: true, left: [{ scope: "machine" }] });
+  const left = (roleMemoryCollection()?.snapshot() ?? []).filter(item => item.kind === "rule");
+  expect(left.map(item => item.kind === "rule" ? item.source : null)).toEqual([
+    { origin: "operator", project, roleId: null, fixRound: false, conversationId: operatorRoot },
+    { origin: "operator", project, roleId: null, fixRound: false, conversationId: operatorRoot },
+  ]);
+
+  // Without a record, a corrupt ledger proves nothing about anyone; an unreadable record refuses everyone.
+  const extra = "Before reporting, compare the final state with the acceptance list.";
+  const before = roleMemoryCollection()?.snapshot() ?? [];
+  const recorded = fs.readFileSync(relayPrincipalsFile(), "utf8");
+  fs.rmSync(relayPrincipalsFile());
+  fs.writeFileSync(externalRelayFile("runs"), "{not json");
+  expect(await call(lesson("project", extra), api(operatorRoot, "gateway"))).toMatchObject({ ok: false, details: { code: "LESSON_RELAY_UNVERIFIED" } });
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [] }));
+  fs.writeFileSync(relayPrincipalsFile(), JSON.stringify({ v: 1, conversations: { [requesterRun]: "visitor" } }));
+  await refusedRuns("LESSON_RELAY_UNVERIFIED");
+  expect(await call(lesson("project", extra), api(operatorRoot, "gateway"))).toMatchObject({ ok: false, details: { code: "LESSON_RELAY_UNVERIFIED" } });
+  expect(roleMemoryCollection()?.snapshot() ?? []).toEqual(before);
+  fs.writeFileSync(relayPrincipalsFile(), recorded);
+  await refusedRuns("LESSON_RELAY_REQUESTER");
+});

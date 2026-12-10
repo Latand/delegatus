@@ -8,6 +8,7 @@ import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import type { OwnerTurnDiagnostic } from "./diagnostic";
 import { ACTION_VERIFICATION_READS } from "./actionOutcome";
 import { ExternalRelayError } from "./errors";
+import { recordRelayPrincipals } from "./relayPrincipals";
 import { canonicalRelayProject, requesterEntries, type RelayRunEntry, type TrustedRequesterEntry, type TrustedRequesterSettings } from "./trustedRequesters";
 import type { RelayGrantStatus } from "./settingsView";
 
@@ -333,6 +334,7 @@ export function updateRunLedger(
   const file = externalRelayFile("runs");
   return withFileLock(file, () => {
     const next = change(readRunLedger());
+    recordRelayPrincipals(next.runs);
     writeRelayFile(file, next);
     return next;
   }, waitMs);
@@ -444,6 +446,7 @@ export async function updateRunLedgerAsync(change: (ledger: RunLedger) => RunLed
   const file = externalRelayFile("runs");
   return withFileLockAsync(file, () => {
     const next = change(readRunLedger());
+    recordRelayPrincipals(next.runs);
     writeRelayFile(file, next);
     return next;
   }, until);

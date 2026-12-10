@@ -850,8 +850,9 @@ export function ExternalRelaySection({ pairEngine = null, pairDisabled = false, 
           </p>
         ) : null;
         const connected = state.relays.map((relay) => relay.origin);
-        const cards = state.relays.map((relay) => (
-          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} ownerTools={state.ownerTools} onChanged={refresh} />
+        // The owner-tools switch is install-wide, so only the first pairing row carries its line.
+        const cards = state.relays.map((relay, index) => (
+          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} ownerTools={index === 0 ? state.ownerTools : undefined} onChanged={refresh} />
         ));
         const pairing = <RelayPairing key="pairing" resume={resume} disabled={pairDisabled} known={known} connected={connected} onPaired={paired} onChanged={() => void refresh()} />;
         // The one-button connection leads while a built-in relay is still to connect.

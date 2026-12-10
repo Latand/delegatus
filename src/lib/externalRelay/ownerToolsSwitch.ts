@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { statePath } from "@/lib/configDir";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -51,7 +52,7 @@ function prune(now: number) {
  * included), or the operator's own root conversation as the trusted
  * requesters admit it. A trusted requester's run and a guest run are refused,
  * live or settled, and so is a settled owner run, which no longer carries an
- * owner request.
+ * owner request. Unreadable relay records refuse every proposer.
  */
 export function ownerToolsProposerAuthority(req: NextRequest,
   isSeat: (conversation: string) => boolean = conversation => isCurrentOperatorSeat(conversation, agentRegistry())): { conversation: string; check: () => OwnerToolsProposer } {
@@ -62,7 +63,7 @@ export function ownerToolsProposerAuthority(req: NextRequest,
   const check = (): OwnerToolsProposer => {
     if (req.signal.aborted || callerConversationId(req) !== conversation) throw refusedProposer();
     const principal = relayRunPrincipal(conversation);
-    if (principal === "requester" || principal === "guest" || hasRequesterRelayCustody(conversation)) throw refusedProposer();
+    if (principal === "requester" || principal === "guest" || principal === "unreadable" || hasRequesterRelayCustody(conversation)) throw refusedProposer();
     if (liveOwnerRelayRunRecord(conversation)) return "owner-relay";
     if (principal === "owner" || liveOwnerRelayConversation(conversation)) throw refusedProposer();
     if (isSeat(conversation)) return "seat";
@@ -113,22 +114,23 @@ export function ownerToolsView() {
     pending: newest ? { state: stateName(newest[1].value), expiresAt: new Date(newest[1].expires).toISOString(), confirmationPath: confirmationPath(newest[0]) } : null };
 }
 
-export type OwnerToolsAuditRow = { time: string; action: "owner_tools"; state: "on" | "off"; before: "on" | "off";
+/*
+ * The audit is append-only and written in two steps around the switch write.
+ * The "intent" row names who proposed and who approved and is fsynced before
+ * switches.json changes, so no change exists without its row. The outcome row
+ * that follows says whether the switch moved: "applied" with the state now
+ * stored, or "failed" with a reason code. An intent with no outcome is a write
+ * that was interrupted; switches.json says where it landed.
+ */
+export type OwnerToolsAuditIntent = { time: string; action: "owner_tools"; outcome: "intent"; attempt: string; state: "on" | "off"; before: "on" | "off";
   approvedBy: string; surface: "mcp"; proposer: OwnerToolsProposer; proposingConversation: string; proposal: string };
+export type OwnerToolsAuditOutcome = { time: string; action: "owner_tools"; outcome: "applied"; attempt: string; state: "on" | "off" }
+  | { time: string; action: "owner_tools"; outcome: "failed"; attempt: string; reason: string };
+export type OwnerToolsAuditRow = OwnerToolsAuditIntent | OwnerToolsAuditOutcome;
 export const ownerToolsAuditFile = () => statePath("external-relay", "owner-tools-audit.jsonl");
 
-async function auditRows(): Promise<OwnerToolsAuditRow[]> {
-  let text: string;
-  try { text = await fs.readFile(ownerToolsAuditFile(), "utf8"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).flatMap(line => {
-    try { const row = JSON.parse(line); return row?.action === "owner_tools" ? [row as OwnerToolsAuditRow] : []; } catch { return []; }
-  });
-}
-
-/** Called under the relay-store lock. A retry after a failed switch write reuses the row its approval already wrote. */
+/** Called under the relay-store lock. */
 async function appendAudit(row: OwnerToolsAuditRow) {
-  if ((await auditRows()).some(saved => saved.proposal === row.proposal)) return;
   const file = ownerToolsAuditFile();
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const handle = await fs.open(file, "a", 0o600);
@@ -136,26 +138,34 @@ async function appendAudit(row: OwnerToolsAuditRow) {
   finally { await handle.close(); }
 }
 
-export async function ownerToolsHistory(limit = 20) {
-  return (await auditRows()).slice(-limit).reverse();
-}
+const failureReason = (error: unknown) => error instanceof ExternalRelayError ? error.code
+  : error instanceof FileTransactionBusyError ? "switches_busy" : "switch_write_failed";
 
 /**
- * The owner's approval: one audit row naming who proposed and who approved,
- * then the switch. The row is written first, so no change exists without
- * its row; a failed switch write leaves the proposal open for another try.
+ * The owner's approval. Expiry is checked once, before anything is written;
+ * an approval accepted then is carried through. The intent row comes next,
+ * then the switch, then its outcome. A failed switch write records "failed"
+ * and leaves the proposal open, so the same link can be approved again.
  */
 export async function applyOwnerToolsProposal(id: string, authorize: Authorize) {
   return withRelayStoreLock(async store => {
     const approval = authorize(store);
     const proposal = readProposal(id);
     const before = readRelaySwitches().owner_tools;
-    await appendAudit({ time: new Date().toISOString(), action: "owner_tools", state: stateName(proposal.value), before: stateName(before),
-      approvedBy: approval.approvedBy, surface: "mcp", proposer: proposal.proposer, proposingConversation: proposal.conversation,
-      proposal: createHash("sha256").update(id).digest("hex").slice(0, 16) });
-    readProposal(id);
-    const after = setRelaySwitch("relay:owner_tools:enabled", proposal.value).owner_tools;
+    const attempt = randomBytes(8).toString("hex");
+    await appendAudit({ time: new Date().toISOString(), action: "owner_tools", outcome: "intent", attempt, state: stateName(proposal.value),
+      before: stateName(before), approvedBy: approval.approvedBy, surface: "mcp", proposer: proposal.proposer,
+      proposingConversation: proposal.conversation, proposal: createHash("sha256").update(id).digest("hex").slice(0, 16) });
+    let after: boolean;
+    try { after = setRelaySwitch("relay:owner_tools:enabled", proposal.value).owner_tools; }
+    catch (error) {
+      // The intent row already stands; a lost outcome row leaves it reading as interrupted, never as applied.
+      await appendAudit({ time: new Date().toISOString(), action: "owner_tools", outcome: "failed", attempt, reason: failureReason(error) }).catch(() => {});
+      throw error;
+    }
     proposals.delete(id);
+    // The switch moved and its intent row is durable; a lost outcome row must not report the change as failed.
+    await appendAudit({ time: new Date().toISOString(), action: "owner_tools", outcome: "applied", attempt, state: stateName(after) }).catch(() => {});
     return { state: stateName(after), changed: after !== before };
   });
 }

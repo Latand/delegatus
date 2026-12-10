@@ -1,5 +1,6 @@
-import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import { NextRequest } from "next/server";
 import { GET, POST } from "@/app/api/external-relay/owner-tools/route";
 import { POST as proposal } from "@/app/api/external-relay/owner-tools/proposal/route";
@@ -18,7 +19,9 @@ import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/sto
 import { knownRelay } from "./knownRelays";
 import { readOwnerHistory } from "./ownerHistory";
 import { historyDouble } from "./ownerHistory.fixture";
-import { externalRelayFile, updateRelayStore, updateRunLedger, type PairedRelay, type RunRecord } from "./store";
+import { dropRun, externalRelayFile, readRunLedger, updateRelayStore, updateRunLedger, type PairedRelay, type RunRecord } from "./store";
+import { relayPrincipalsFile } from "./relayPrincipals";
+import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { readRelaySwitches, setRelaySwitch } from "./switches";
 import { forgetOwnerToolsProposalsForTests, OWNER_TOOLS_CONFIRMATION_PREFIX, ownerToolsAuditFile, ownerToolsProposerAuthority,
   ownerToolsView } from "./ownerToolsSwitch";
@@ -107,6 +110,7 @@ afterEach(() => {
   resetTeamStoreForTests();
   for (const file of [teamStoreFile(), teamStoreFile() + "-wal", teamStoreFile() + "-shm", ownerToolsAuditFile(), externalRelayFile("runs")])
     fs.rmSync(file, { force: true });
+  fs.rmSync(relayPrincipalsFile(), { force: true });
   setRelaySwitch("relay:owner_tools:enabled", false);
   double.state.admissions = 0;
 });
@@ -139,8 +143,13 @@ test("a proposal changes nothing until the owner approves; the approval writes s
   expect(applied.status).toBe(200);
   expect(await applied.json()).toEqual({ state: "on", changed: true });
   expect(storedSwitch()).toBe(true);
-  expect(auditRows()).toEqual([{ time: at, action: "owner_tools", state: "on", before: "off", approvedBy: "owner", surface: "mcp",
-    proposer: "operator", proposingConversation: operator.conversation, proposal: expect.stringMatching(/^[a-f0-9]{16}$/) }]);
+  const attempt = expect.stringMatching(/^[a-f0-9]{16}$/);
+  expect(auditRows()).toEqual([
+    { time: at, action: "owner_tools", outcome: "intent", attempt, state: "on", before: "off", approvedBy: "owner", surface: "mcp",
+      proposer: "operator", proposingConversation: operator.conversation, proposal: expect.stringMatching(/^[a-f0-9]{16}$/) },
+    { time: at, action: "owner_tools", outcome: "applied", attempt, state: "on" },
+  ]);
+  expect(auditRows()[0].attempt).toBe(auditRows()[1].attempt);
   expect((await approve(id, f.owner)).status).toBe(410);
   expect(ownerToolsView()).toEqual({ enabled: true, pending: null });
   expect(await history(f.relay)).toMatchObject({ available: true, groups: [{ chat: "-101" }, { chat: "-102" }, { chat: "-103" }] });
@@ -149,7 +158,8 @@ test("a proposal changes nothing until the owner approves; the approval writes s
   const off = confirmationId(await f.propose(operator.token, { state: "off" }));
   expect(await (await approve(off, f.owner)).json()).toEqual({ state: "off", changed: true });
   expect(storedSwitch()).toBe(false);
-  expect(auditRows().map(row => [row.state, row.before])).toEqual([["on", "off"], ["off", "on"]]);
+  expect(auditRows().map(row => [row.outcome, row.state, row.before])).toEqual([["intent", "on", "off"], ["applied", "on", undefined],
+    ["intent", "off", "on"], ["applied", "off", undefined]]);
   expect(await history(f.relay)).toMatchObject({ available: false, reason: "switch_off" });
 });
 
@@ -217,4 +227,81 @@ test("owner_tools takes only a state, and state belongs to no other action; refu
   expect(seen).toEqual([]);
   expect(await service.callTool("relay_owner_history", { action: "owner_tools", state: "off" })).toMatchObject({ ok: true, status: "awaiting_owner" });
   expect(seen).toEqual([["/api/external-relay/owner-tools/proposal", { state: "off" }]]);
+});
+
+test("a settled requester or guest run still cannot propose once the ledger drops its row; unreadable relay records refuse every proposer", async () => {
+  const f = fixture();
+  const requesterRoot = root("dropped-requester");
+  const guestRoot = root("dropped-guest");
+  const operator = root("operator-beside-relay");
+  updateRunLedger(ledger => ({ ...ledger, runs: [run(requesterRoot.conversation, "requester_dropped", { entry: requester }),
+    run(guestRoot.conversation, "guest_dropped", { rawRequest: { delivery: "guest" } } as never)] }));
+  dropRun("requester_dropped");
+  dropRun("guest_dropped");
+  expect(readRunLedger().runs).toEqual([]);
+  expect(JSON.parse(fs.readFileSync(relayPrincipalsFile(), "utf8")).conversations).toEqual({
+    [requesterRoot.conversation]: "requester", [guestRoot.conversation]: "guest" });
+  const direct = (token: string) => proposal(req("/proposal", { state: "on" }, { ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: token }));
+  for (const [name, caller] of [["requester", requesterRoot], ["guest", guestRoot]] as const) {
+    expect([name, await f.propose(caller.token, { state: "on" })]).toMatchObject([name, { ok: false, code: "owner_tools_refused" }]);
+    expect([name, (await direct(caller.token)).status]).toEqual([name, 403]);
+  }
+
+  // A corrupt or foreign ledger cannot reopen them; the record still proves the operator's own root is no relay run.
+  for (const text of ["{not json", JSON.stringify({ v: 2, runs: [] })]) {
+    fs.writeFileSync(externalRelayFile("runs"), text);
+    for (const caller of [requesterRoot, guestRoot]) expect((await direct(caller.token)).status).toBe(403);
+    expect((await direct(operator.token)).status).toBe(200);
+    forgetOwnerToolsProposalsForTests();
+  }
+  // With no record yet, a corrupt ledger proves nothing about anyone.
+  fs.rmSync(relayPrincipalsFile());
+  expect((await direct(operator.token)).status).toBe(403);
+  // An unreadable record refuses everyone, whatever the ledger says.
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify({ v: 1, runs: [] }));
+  fs.writeFileSync(relayPrincipalsFile(), JSON.stringify({ v: 1, conversations: { [requesterRoot.conversation]: "visitor" } }));
+  expect((await direct(operator.token)).status).toBe(403);
+  expect(readRelaySwitches().owner_tools).toBe(false);
+  expect(auditRows()).toEqual([]);
+});
+
+test("a switch write that fails leaves an intent and a failed outcome, no applied row, and the link open for another approval", async () => {
+  const f = fixture();
+  const operator = root("busy-switch");
+  const id = confirmationId(await f.propose(operator.token, { state: "on" }));
+  // An install transfer holds the switches file.
+  const refused = await withFileTransactionAsync(statePath("external-relay/switches.json"), "transfer holds the switches", () => approve(id, f.owner));
+  expect(refused.status).not.toBe(200);
+  expect(readRelaySwitches().owner_tools).toBe(false);
+  expect(auditRows()).toEqual([
+    expect.objectContaining({ outcome: "intent", state: "on", before: "off", approvedBy: "owner" }),
+    { time: at, action: "owner_tools", outcome: "failed", attempt: auditRows()[0].attempt, reason: "switches_busy" },
+  ]);
+  expect(auditRows().some(row => row.outcome === "applied")).toBe(false);
+  expect(ownerToolsView().pending).toMatchObject({ state: "on", confirmationPath: `${OWNER_TOOLS_CONFIRMATION_PREFIX}${id}` });
+
+  // The same link approved again, once the file is free, moves the switch under a new attempt.
+  expect(await (await approve(id, f.owner)).json()).toEqual({ state: "on", changed: true });
+  const rows = auditRows();
+  expect(rows.map(row => row.outcome)).toEqual(["intent", "failed", "intent", "applied"]);
+  expect(rows[2].attempt).not.toBe(rows[0].attempt);
+  expect(rows[3].attempt).toBe(rows[2].attempt);
+  expect(storedSwitch()).toBe(true);
+});
+
+test("an approval checked before expiry is carried through when the clock passes expiry during the audit append", async () => {
+  const f = fixture();
+  const operator = root("expiry-during-append");
+  const id = confirmationId(await f.propose(operator.token, { state: "on" }));
+  const open = fsp.open.bind(fsp) as unknown as (...args: unknown[]) => ReturnType<typeof fsp.open>;
+  const spy = spyOn(fsp, "open").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+    if (String(file) === ownerToolsAuditFile()) setSystemTime(epoch + 600_000);
+    return open(file, ...rest);
+  }) as unknown as typeof fsp.open);
+  try {
+    expect(await (await approve(id, f.owner)).json()).toEqual({ state: "on", changed: true });
+  } finally { spy.mockRestore(); }
+  expect(storedSwitch()).toBe(true);
+  expect(auditRows().map(row => [row.outcome, row.state])).toEqual([["intent", "on"], ["applied", "on"]]);
+  expect((await approve(id, f.owner)).status).toBe(410);
 });

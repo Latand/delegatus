@@ -3288,8 +3288,11 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       /* Every relay run launches through the operator capability, so its root
          carries the operator stamp. The owner's run is the operator's root
          (clone-telegram-hands.md D6a); a trusted requester's or a guest's
-         run is not, live or settled. */
+         run is not, live or settled. When the relay records cannot say
+         which, the root is refused rather than taken for the operator's. */
       const principal = relayRunPrincipal(caller.conversationId);
+      if (principal === "unreadable")
+        throw new RoleMemoryRefusal("LESSON_RELAY_UNVERIFIED", "the relay run records are unreadable, so this conversation cannot be proven the operator's");
       if (principal === "requester" || principal === "guest" || hasRequesterRelayCustody(caller.conversationId))
         throw new RoleMemoryRefusal("LESSON_RELAY_REQUESTER", "a trusted requester's or guest's relay run cannot leave lessons");
       return { project: found.project, conversationId: caller.conversationId };
