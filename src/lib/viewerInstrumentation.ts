@@ -134,8 +134,6 @@ interface CurrentReleaseControllerLoaders {
   /** Optional for the same reason. */
   loadWorktreeSweep?: () => Promise<{ startWorktreeSweep: () => void }>;
   /** Optional for the same reason. */
-  loadAsksClassifier?: () => Promise<{ startAsksClassifier: () => void }>;
-  /** Optional for the same reason. */
   loadAttentionReconcile?: () => Promise<{ startAttentionReconcile: () => void }>;
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
@@ -152,6 +150,7 @@ interface CurrentReleaseControllerLoaders {
 }
 
 interface ViewerRuntimeActivationSteps {
+  migrateWaitingFormRefs?: () => Promise<void>;
   initializeOperatorCapability: () => Promise<void>;
   runIdentityMigration?: () => Promise<void> | void;
   runClaudeLoginRecovery?: () => Promise<void>;
@@ -496,7 +495,6 @@ export async function startCurrentReleaseControllers(
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
     loadDeputySweep: () => import("@/lib/orchestrator/deputySweep"),
     loadRoleMappingRetirements: () => import("@/lib/roles/retirements"),
-    loadAsksClassifier: () => import("@/lib/asks/controller"),
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
@@ -663,15 +661,6 @@ export async function startCurrentReleaseControllers(
     worktreeSweep?.startWorktreeSweep();
   } catch (error) {
     console.error("[worktree sweep] start failed", error instanceof Error ? error.name : "unknown");
-  }
-  /* "Asks you" (docs/research/attention-classifier.md §7), on the same clock
-     for the same reason. Each sweep reads the switch first; off, it reads one
-     small file and stops. */
-  try {
-    const asks = await loaded(loaders.loadAsksClassifier?.());
-    asks?.startAsksClassifier();
-  } catch (error) {
-    console.error("[asks you] start failed", error instanceof Error ? error.name : "unknown");
   }
   /* Waits that no longer ask anyone leave «Waiting for you» on their own
      (docs/design/attention-auto-resolve.md), on the same clock. */
@@ -1053,6 +1042,10 @@ export async function completeViewerRuntimeActivation(
   steps: ViewerRuntimeActivationSteps,
   onStep?: () => void,
 ): Promise<void> {
+  if (steps.migrateWaitingFormRefs) {
+    await steps.migrateWaitingFormRefs();
+    onStep?.();
+  }
   await steps.initializeOperatorCapability();
   onStep?.();
   if (steps.runIdentityMigration) {
@@ -1359,11 +1352,12 @@ export async function registerViewerRuntime(): Promise<void> {
     assertStartupActive();
     activationStep();
     const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
-    await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
-      migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
-    assertStartupActive();
-    activationStep();
     await completeViewerRuntimeActivation({
+      migrateWaitingFormRefs: async () => {
+        await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+          migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+        assertStartupActive();
+      },
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {
         const { recoverClaudeLoginsAtStartup } = await import("@/lib/accounts/claudeLogin");

@@ -31,7 +31,6 @@ the one in the chosen authority.
 | Report frame base and content policy | `src/app/api/artifact/frame/[...rest]/route.ts` | changed: pictures load behind a Host-rewriting proxy |
 | Prototype review post in Telegram | `src/lib/prototypeReview/telegramPost.ts` | changed: the configured public origin comes first |
 | Task link in a relay answer | `src/lib/externalRelay/dmTask.ts` | changed: the configured public origin comes first |
-| Owner's file confirmation link in a Telegram tool answer | `src/lib/telegram/bot/http.ts`, `src/lib/mcp/bindings.ts` | changed: the server process names its origin, because the MCP process does not hold the setting |
 | Push notices | `src/lib/push.ts` | unchanged: a path, opened on the origin that subscribed |
 | Conversation, task and board links in the page | `src/components/kanban/KanbanBoard.tsx`, `src/lib/accounts/identity.ts` | unchanged: a fragment, or the page's own `location.origin` |
 | Sign-in redirect for a member without a workspace | `src/lib/team/gate.ts` | unchanged: Next.js sends a same-host proxy redirect as a relative path |

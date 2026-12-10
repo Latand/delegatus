@@ -273,19 +273,24 @@ test("telegram_bot_send_document forwards the document with the caller capabilit
   expect(dispatched[0]!.body).not.toHaveProperty("conversationId");
 });
 
-test("a document secret refusal reaches the MCP answer with its class and replays without a second dispatch", async () => {
+test.each([
+  ["telegram_bot_send_document", { document: { path: "/sandbox/handoff/report.md" } }],
+  ["telegram_bot_send_media", { images: [{ path: "/sandbox/handoff/photo.png", caption: "" }] }],
+] as const)("%s returns the credential class and line on the original refusal and replay", async (tool, file) => {
   let calls = 0;
   const viewer = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => {
     calls += 1;
-    return telegramBotFailure(new TelegramBotError("document_secret", "the file contains what looks like a secret (private_key, line 3)", { secretClass: "private_key" }));
+    return telegramBotFailure(new TelegramBotError("document_secret", "the file contains what looks like a secret (private_key, line 3)", { secretClass: "private_key", line: 3 }));
   } });
   process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${viewer.port}`;
   try {
     const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true)), new MemoryMcpReceiptStore());
-    const args = { clientRequestId: "doc-secret", chat: "team-reports", document: { path: "/sandbox/handoff/key.md" } };
-    const first = await service.callTool("telegram_bot_send_document", args);
-    expect(first).toMatchObject({ ok: false, code: "document_secret", retryable: false, details: { secretClass: "private_key" } });
-    expect(await service.callTool("telegram_bot_send_document", args)).toMatchObject({ ok: false, code: "document_secret", replayed: true });
+    const args = { clientRequestId: "file-secret", chat: "team-reports", ...file };
+    const first = await service.callTool(tool, args);
+    expect(first).toMatchObject({ ok: false, code: "document_secret", retryable: false, details: { secretClass: "private_key", line: 3 } });
+    expect(await service.callTool(tool, args)).toMatchObject({
+      ok: false, code: "document_secret", replayed: true, details: { secretClass: "private_key", line: 3 },
+    });
     expect(calls).toBe(1);
   } finally {
     viewer.stop(true);
@@ -414,49 +419,3 @@ function fakeRefusal() {
   const extra = ["private", "extra"].join("-");
   return {bot:{name:"First bot",username:"first_fixture_bot",botId:extra},code:"forbidden",reason:"Removed from chat",source:"send",at:"2026-10-20T12:00:00Z",token:extra};
 }
-
-
-test.each([
-  { tool: "telegram_bot_send_document", publicOrigin: null },
-  { tool: "telegram_bot_send_media", publicOrigin: null },
-  { tool: "telegram_bot_send_document", publicOrigin: "https://example.invalid" },
-  { tool: "telegram_bot_send_media", publicOrigin: "https://example.invalid" },
-  /* The Viewer's own configured origin, which the MCP process cannot read, wins over the saved address. */
-  { tool: "telegram_bot_send_document", publicOrigin: "https://example.invalid", reported: "https://public.example.invalid:8443" },
-  { tool: "telegram_bot_send_media", publicOrigin: "https://example.invalid", reported: "javascript:alert(1)" },
-])("%s preserves the owner confirmation link through real HTTP and MCP receipt replay", async ({ tool, publicOrigin, reported }: { tool: string; publicOrigin: string | null; reported?: string }) => {
-  const selfFile = path.join(process.env.LLV_STATE_DIR!, "links/self.json");
-  fs.mkdirSync(path.dirname(selfFile), { recursive: true });
-  fs.writeFileSync(selfFile, JSON.stringify({ v: 1, installId: "fixture", label: "Fixture", publicUrl: publicOrigin, check: null }));
-  let calls = 0;
-  const confirmation = { id: "confirmation-fixture", url: "/telegram-file-confirmation?id=confirmation-fixture", expiresAt: "2026-10-20T12:10:00.000Z" };
-  const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
-    calls++;
-    return Response.json({ error: "Owner confirmation required", code: "document_forbidden_path", retryable: false, confirmation, ...(reported ? { confirmationOrigin: reported } : {}) }, { status: 403 });
-  } });
-  process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${viewer.port}`;
-  try {
-    const mcp = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true)), new MemoryMcpReceiptStore());
-    const input = { clientRequestId: "confirmation", chat: "reports", ...(tool === "telegram_bot_send_document" ? { document: { path: "/sandbox/file.md" } } : { images: [{ path: "/sandbox/frame.png", caption: "Frame" }] }) };
-    const absolute = { ...confirmation, url: `${(reported?.startsWith("https:") ? reported : publicOrigin) ?? `http://127.0.0.1:${viewer.port}`}${confirmation.url}` };
-    expect(await mcp.callTool(tool, input)).toMatchObject({ ok: false, code: "document_forbidden_path", retryable: false, details: { confirmation: absolute } });
-    expect(await mcp.callTool(tool, input)).toMatchObject({ replayed: true, details: { confirmation: absolute } });
-    expect(calls).toBe(1);
-  } finally { viewer.stop(true); fs.rmSync(selfFile); }
-});
-
-test("the Viewer names its configured public origin beside an owner confirmation, and nothing without one", async () => {
-  const confirmation = { id: "confirmation-fixture", url: "/telegram-file-confirmation?id=confirmation-fixture", expiresAt: "2026-10-20T12:10:00.000Z" };
-  const error = new TelegramBotError("document_forbidden_path", "Owner confirmation required", { confirmation });
-  const saved = { token: process.env.LLV_TOKEN, origin: process.env.LLV_PUBLIC_ORIGIN };
-  try {
-    process.env.LLV_TOKEN = "test-access-key";
-    process.env.LLV_PUBLIC_ORIGIN = "https://public.example.invalid:8443";
-    expect(await telegramBotFailure(error).json()).toMatchObject({ confirmation, confirmationOrigin: "https://public.example.invalid:8443" });
-    delete process.env.LLV_PUBLIC_ORIGIN;
-    expect(await telegramBotFailure(error).json()).not.toHaveProperty("confirmationOrigin");
-  } finally {
-    if (saved.token === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = saved.token;
-    if (saved.origin === undefined) delete process.env.LLV_PUBLIC_ORIGIN; else process.env.LLV_PUBLIC_ORIGIN = saved.origin;
-  }
-});

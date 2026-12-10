@@ -61,7 +61,8 @@ export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: C
  * - connected: a completed read shows an account with its credential present
  *   (`authPresent`, or `authHealth` "authenticated"), and the command is not
  *   missing. Limits play no part: a stale reading, `loginState` "idle" or a
- *   window used up to 100 % leaves a signed-in account connected.
+ *   window used up to 100 % leaves a signed-in account connected. A stale
+ *   reading is carried as `stale`, which only withholds the banner's move.
  * - not connected: a completed read shows no such account, or the command is
  *   missing.
  * - not known yet: the first read is out, or the read failed or never answered.
@@ -71,7 +72,15 @@ export function engineReady(state: Pick<EngineAccountsState, "accounts">, cli: C
 export function engineStatus(state: Pick<EngineAccountsState, "accounts" | "active" | "status">, cli: CliPresence): EngineStatus {
   if (cli === "missing") return { connected: false, missing: true, account: null };
   if (state.status !== "ready") return { connected: false, unknown: state.status === "loading" ? "loading" : "failed", account: null };
-  return { connected: engineConnected(state), account: engineAccount(state) };
+  const connected = engineConnected(state);
+  const account = engineAccount(state);
+  /* The reading that backs the status is stale when the account that speaks for the engine carries a quota reading the server
+     marked stale; an engine with no signed-in account is read through its accounts that do not confirm a sign-out. The
+     status still says what the read found. The mapping's banner offers no move on it (`AgentMappingTable`). */
+  const stale = connected
+    ? account?.limits?.freshness === "stale"
+    : state.accounts.some((candidate) => candidate.limits?.freshness === "stale" && candidate.authHealth !== "signed_out");
+  return { connected, account, ...(stale ? { stale: true } : {}) };
 }
 
 /** Antigravity's three states, from its recorded sign-in: connected once a check or a launch recorded the sign-in of an
@@ -517,7 +526,7 @@ export function anyAgentSignedIn(claude: Pick<EngineAccountsState, "accounts">, 
   return engineReady(claude, cli.claude) || engineReady(codex, cli.codex) || antigravityCardState(antigravity, cli.antigravity ?? antigravity.cli) === "connected";
 }
 
-export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", onRecheck, heading = true, framed = true }: {
+export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", wsl = false, onRecheck, heading = true, framed = true }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   /** Antigravity's recorded sign-in and its check; the dialog owns it because the mapping rows read it too. */
@@ -530,6 +539,7 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
   now: number;
   /** The system Delegatus runs on: on Windows a row shows the PowerShell line, and Codex asks for WSL 2. */
   platform?: HostPlatform;
+  wsl?: boolean;
   onRecheck: () => unknown;
   /** The step's own heading. A Settings page names the step in its back row and draws none. */
   heading?: boolean;
@@ -594,6 +604,7 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
           </div>
         ) : offersRecheck ? <div data-settings-unit="" className="flex min-w-0 justify-end"><RecheckAll onClick={recheckAll} /></div> : null}
         <p data-onboarding-accounts-lead="" data-settings-unit="" className={`${heading || offersRecheck ? "mt-2" : ""} text-pretty text-body leading-[1.45] text-secondary`}>{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
+        {wsl ? <p data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.wsl")}</p> : null}
         {pasteHint ? <p data-onboarding-recheck-hint="" data-settings-unit="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className={`flex flex-col divide-y divide-border ${framed ? "rounded-[12px] border border-border bg-card" : "-mx-4"}`}>

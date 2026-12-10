@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 2,
+  "classification": "synthetic",
+  "runId": "llv-readme-SbVgBp",
+  "capturedAt": "2026-12-03T11:48:24.681Z",
+  "generator": "scripts/capture-readme-media.ts",
+  "generatorSha256": "7e3cdba6b687662c4e7ef692719ac36208de578bf7aa7b6dd8b8720e2155395a",
+  "seed": "scripts/readme-demo-state.ts",
+  "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
+  "command": "bun run build && bun scripts/capture-readme-media.ts",
+  "assets": [
+    {
+      "path": "board.svg",
+      "description": "Three columns of a project's board: a task in Inbox; in In progress the agents working on each task, a running pipeline's stages and a card waiting on your answer, counted in the column's head; in Waiting a card that names what it waits for.",
+      "viewport": {
+        "width": 1728,
+        "height": 600
+      },
+      "crop": {
+        "x": 260,
+        "y": 106,
+        "width": 1139,
+        "height": 418
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 18,
+      "renderBack": {
+        "worstTileMean": 4.296,
+        "changedTileShare": 0,
+        "meanDifference": 0.228,
+        "ringsClipped": 1
+      },
+      "sha256": "5ef6b18039cdda5114f6a3b38dc268cf54e5bdc2ab160b6b8021b758518a566f"
+    },
+    {
+      "path": "orchestrator.svg",
+      "description": "A project's orchestrator: its chat with the operator, its worker count against the limit, and beside it a task's decision form waiting for an answer, already sent to Telegram.",
+      "viewport": {
+        "width": 1728,
+        "height": 1200
+      },
+      "crop": {
+        "x": 462,
+        "y": 61,
+        "width": 1037,
+        "height": 898
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 14,
+      "renderBack": {
+        "worstTileMean": 13.513,
+        "changedTileShare": 0.033,
+        "meanDifference": 0.616,
+        "ringsClipped": 1
+      },
+      "sha256": "9501846e62c9acc90f8a55cc34ace4c4f2cb7c11be48d009b475e00a0e39fd11"
+    },
+    {
+      "path": "conversation.svg",
+      "description": "A Claude Code conversation read as a chat: an edit shown as a diff, a test run with its output, and the answer.",
+      "viewport": {
+        "width": 1440,
+        "height": 1080
+      },
+      "crop": {
+        "x": 504,
+        "y": 56,
+        "width": 928,
+        "height": 1016
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 16,
+      "renderBack": {
+        "worstTileMean": 14.152,
+        "changedTileShare": 0.006,
+        "meanDifference": 0.351,
+        "ringsClipped": 2
+      },
+      "sha256": "82bc8b959ae0ac133dc1bc9c6a6becb1882d78fb2d533321da36e9d34462878d"
+    },
+    {
+      "path": "pipeline.svg",
+      "description": "A pipeline opened from its card: the stage tabs with the fail rule under them, and the selected stage's conversation.",
+      "viewport": {
+        "width": 1272,
+        "height": 944
+      },
+      "crop": {
+        "x": 12,
+        "y": 12,
+        "width": 1248,
+        "height": 920
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 23,
+      "renderBack": {
+        "worstTileMean": 8.39,
+        "changedTileShare": 0,
+        "meanDifference": 0.164,
+        "ringsClipped": 1
+      },
+      "sha256": "cb63f9366c35c05c09a20486c6280c04b942d7beffbbd67de057c497ea77ef98"
+    },
+    {
+      "path": "card-menu.svg",
+      "description": "A task card's ⋯ menu: the columns in a row, icon actions with what hiding leaves running, the priorities, and the sections that open in place.",
+      "viewport": {
+        "width": 2560,
+        "height": 944
+      },
+      "crop": {
+        "x": 706,
+        "y": 106,
+        "width": 936,
+        "height": 418
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 22,
+      "renderBack": {
+        "worstTileMean": 4.588,
+        "changedTileShare": 0,
+        "meanDifference": 0.282,
+        "ringsClipped": 1
+      },
+      "sha256": "85284c977e8a45d017212928df5072050e193f03eef056e81d0e581fdad32f1c"
+    },
+    {
+      "path": "accounts.svg",
+      "description": "Claude accounts with their five-hour, weekly and per-model limits; switch the active account or add one here.",
+      "viewport": {
+        "width": 1440,
+        "height": 896
+      },
+      "crop": {
+        "x": 255,
+        "y": 461,
+        "width": 400,
+        "height": 321
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 20,
+      "renderBack": {
+        "worstTileMean": 2.702,
+        "changedTileShare": 0,
+        "meanDifference": 0.214,
+        "ringsClipped": 1
+      },
+      "sha256": "de706c8b88260cb462a11382a36a4dd95c24f34fe44cc277363a1e3a96db00a2"
+    },
+    {
+      "path": "phone-conversation.svg",
+      "description": "The same conversation on a phone screen, its test run expanded.",
+      "viewport": {
+        "width": 416,
+        "height": 848
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 1,
+      "renderBack": {
+        "worstTileMean": 11.718,
+        "changedTileShare": 0.018,
+        "meanDifference": 0.735,
+        "ringsClipped": 0
+      },
+      "sha256": "6e377d5a061b31316407d38d9fb73a8ab67d4862c0e4698ee44b172e7bef4acb"
+    },
+    {
+      "path": "phone-board.svg",
+      "description": "A project's board on a phone: the four status columns as tabs, In progress counting the card that needs you and showing it first.",
+      "viewport": {
+        "width": 416,
+        "height": 848
+      },
+      "colorScheme": "dark",
+      "rasterTiles": 10,
+      "renderBack": {
+        "worstTileMean": 12.37,
+        "changedTileShare": 0.022,
+        "meanDifference": 0.42,
+        "ringsClipped": 0
+      },
+      "sha256": "1aa62cad8ce3f501e3cd44c0c4eaa609aad59d510d80998be5a5176d2e4d525e"
+    }
+  ]
+}

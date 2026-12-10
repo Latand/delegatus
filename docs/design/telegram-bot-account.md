@@ -480,6 +480,28 @@ the requirement says agents read "the messages the bot sees", and the
 allowlist governs posting. `text` passes through the MCP layer's existing
 `redactPayload` like every other answer.
 
+### Agent file sends
+
+`telegram_bot_send_document` and `telegram_bot_send_media` send directly to an
+allowlisted chat without owner confirmation. Use an absolute path that resolves
+inside a configured document folder. The default is `handoff/` in the Viewer
+host's home. Hidden paths and the Delegatus state directory are refused.
+
+Documents can be up to 20 MB. Media supports JPEG or PNG photos up to 10 MB
+each, as single photos or albums of 2–10. Excel formulas, calculated text,
+conditional formatting, defined names, number formats and recalculation
+settings go through the ordinary Office inspection. It checks expanded ZIP
+members, decoded XML and nested packages up to two levels deep, with a
+combined 20 MB expanded limit and 4096 member limit. Uninspectable Office
+packages answer `document_invalid`.
+
+A credential detected in a text or Office document, caption, path, or send
+metadata answers `document_secret` with its detector class, line and safe field
+or Office package-member location. Remove the credential before sending.
+Reusing the request ID after a successful send returns its receipt. A legacy
+receipt containing the retired confirmation prompt returns an uncertain outcome
+and directs the caller to inspect the destination before starting a new send.
+
 ## Decision 7 — Viewer routes
 
 - **`/api/telegram/bot`**, the operator surface for the panel. `GET` returns a

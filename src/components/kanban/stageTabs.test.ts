@@ -296,14 +296,16 @@ test("a reviewer is named in its own case", () => {
 test("a lane stopped by a refused publication says so although its stage passed", () => {
   const record = lane([stage("fix", "builder", null)], { fix: [attempt(1, "passed")] }, "needs_decision", "fix", { stateDetail: "publishing the passed stage failed: push refused" });
   const result = waits(record);
-  expect(result.owner).toBe("you");
-  expect(result.words).toBe("Needs your answer: the branch could not be published");
+  /* Its project has no seat and no form waits: the stop is told in grey, owed to nobody. */
+  expect(result.owner).toBe("waiting");
+  expect(result.words).toBe("Lane on hold: the branch could not be published");
   expect(waits(record, uk).words).toContain("гілку не вдалося опублікувати");
 });
 
-test("a stop the seat owns reads differently from one the operator owns", () => {
+test("a stop the seat owns reads differently from one nobody is asked about", () => {
   const record = lane([stage("fix", "builder", null)], { fix: [attempt(1, "failed", { error: "committing the passed stage: index.lock exists" })] }, "needs_decision", "fix");
-  expect(waits(record).owner).toBe("you");
+  expect(waits(record).owner).toBe("waiting");
+  expect(waits(record).words).toBe("Lane on hold: the fix commit failed");
   record.attentionRoute = { key: laneRouteKey(record, "lane-decision"), owner: "seat", seat: "conversation_seat" };
   const seat = waits(record);
   expect(seat.owner).toBe("seat");

@@ -39,7 +39,7 @@ export function isolationCorpus(files: FileEntry[], openProject: string, seat: F
   const seen = new Set<string>();
   const byProject = new Map<string, number>();
   function addSession(file: FileEntry, id: string) {
-    if (seen.has(id) || file.engine === "shell" || file.engine === "openclaw") return;
+    if (seen.has(id) || file.engine === "shell" || file.engine === "openclaw" || file.engine === "opencode") return;
     seen.add(id);
     byProject.set(file.project, (byProject.get(file.project) ?? 0) + 1);
     sessions.push({ conversationId: id, sessionKey: { engine: file.engine, sessionId: id },

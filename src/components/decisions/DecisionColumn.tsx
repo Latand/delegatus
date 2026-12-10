@@ -1,17 +1,20 @@
 "use client";
 
-import { KeyRound, MessageCircleQuestionMark } from "lucide-react";
+import { MessageCircleQuestionMark } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { ChevronRight } from "@/components/icons";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import { usePrototypeNoticesFor, useSecretRequestCount } from "@/components/prototypeReview/prototypeReviewStore";
+import { SCROLL_FADE } from "@/components/scrollFade";
 import { useLocale } from "@/lib/i18n";
 import type { OperatorDecisionView } from "@/lib/prototypeReview/types";
 
-import { DecisionCard, DecisionRecord, DecisionRow, FoldedDecisionRow } from "./DecisionCard";
-import { SecretRequestCard, secretRequestTitle } from "./SecretRequestCard";
+import { DecisionCard, DecisionRecord, DecisionRow, WithdrawDecision } from "./DecisionCard";
+import { useDecisionOrigin } from "./decisionOrigin";
+import { SecretRequestCard } from "./SecretRequestCard";
 import { useOperatorDecisions } from "./useOperatorDecisions";
+import { WaitCard } from "./WaitCard";
 
 /*
  * Variant 3 of docs/design/operator-decision-forms.md: the column beside the
@@ -19,9 +22,13 @@ import { useOperatorDecisions } from "./useOperatorDecisions";
  * project and «Звіти» with the report log as it was. The newest decision is
  * listed first. One decision stands open as its form; the rest are folded to
  * their titles and open on a press, and a press on the open form's header folds
- * it too, until the operator opens one again or a request names one. A saved
- * answer returns as a record while delivery needs attention; confirmed
- * delivery leaves the column, and the seat's feed keeps its record.
+ * it too, until the operator opens one again or a request names one. «Needs
+ * you» holds only the forms that wait for an answer (operator, 2026-12-04): a
+ * saved answer whose delivery needs attention, and an access grant still
+ * revocable, are records, listed with Retry and Revoke above the «Reports» log
+ * (`SavedAnswers`); confirmed delivery leaves both, and the seat's feed keeps
+ * its record. A secret request stands as its short card until the operator
+ * opens it (`WaitCard`).
  */
 
 /** «Answered for you» exists only in the Legatus column (docs/design/legatus/build-plan.md, slice 4). */
@@ -40,20 +47,21 @@ export function newestDecisionsFirst(decisions: readonly OperatorDecisionView[])
 }
 
 /** How many decisions wait in a project: the page's one poll already counts
-    them. An answered form whose delivery needs attention waits on nobody: it
-    stays in the list as its record with Retry and leaves this count, the same
-    rule as `needsYouHolds` (needs-you-restructure.md §3), so the tab, the strip
-    and the seat chip agree with the header. */
+    them. An answered form whose delivery needs attention waits on nobody: its
+    record, with Retry, stands in «Reports» (`SavedAnswers`) and leaves both this
+    count and the «Needs you» list, the same rule as `needsYouHolds`, so the
+    tab, the strip and the seat chip agree with the header and the rows. */
 export function useOpenDecisionCount(project: string): number {
   const awaitingAnswers = usePrototypeNoticesFor(project).filter((notice) => !notice.undelivered).length;
   return awaitingAnswers + useSecretRequestCount(project);
 }
 
-export function DecisionList({ project, active = true, focus, touch = false, initial, tail }: {
+export function DecisionList({ project, active = true, focus, touch = false, initial, records = false }: {
   project: string;
-  /** Rows after the forms, in the same scroll (the Legatus column's other waits). */
-  tail?: { count: number; node: ReactNode };
   active?: boolean;
+  /** The saved answers instead of the open forms: the records «Reports» lists
+      above its log. Draws nothing while none is held. */
+  records?: boolean;
   /** The decision a request asked to open; its nonce opens it again. */
   focus?: { reviewId?: string; nonce: number } | null;
   /** The phone's sheet: 44 px rows and the frames drawn small. */
@@ -75,6 +83,7 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The control a press on a row or a header hands the keyboard focus to. */
   const follow = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const origin = useDecisionOrigin();
   /* The status line stands above the list, so a list left scrolled down hides it. */
   useEffect(() => {
     if (feedback) listRef.current?.scrollTo?.({ top: 0 });
@@ -99,20 +108,23 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The form last shown stays open while reads add newer ones above it; the
      newest is the default only on the first draw and once the shown form leaves. */
   const [held, setHeld] = useState<string | null>(null);
-  const decisions = newestDecisionsFirst(read.decisions ?? []);
+  /* The same set the header, the tab and the badge count: a form without an
+     answer, and a secret request. A saved answer is a record, listed apart. */
+  const decisions = newestDecisionsFirst(read.decisions ?? []).filter(decision => records === Boolean(decision.decision));
   const rows = [
     ...decisions.map(decision => ({ id: decision.id, at: Date.parse(decision.createdAt) || 0, decision })),
-    ...(read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
+    ...(records ? [] : read.secretRequests ?? []).map(secret => ({ id: secret.id, at: secret.createdAt, secret })),
   ].sort((a, b) => b.at - a.at);
-  const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows[0] ?? null;
+  const expanded = collapsed ? null : rows.find(row => row.id === picked) ?? rows.find(row => row.id === held) ?? rows.find(row => "decision" in row) ?? null;
   if (expanded && expanded.id !== held) setHeld(expanded.id);
   /* A request that named a form brings it into the column's view; a first
      paint scrolls nothing, so the board around the column stays put. */
   const expandedId = expanded?.id ?? null;
+  const focusedReview = focus?.reviewId ?? null;
   useEffect(() => {
-    if (seenFocus === null || !expandedId) return;
+    if (seenFocus === null || !expandedId || focusedReview !== expandedId) return;
     listRef.current?.querySelector<HTMLElement>(`[data-decision-review="${expandedId}"]`)?.scrollIntoView?.({ block: "nearest" });
-  }, [seenFocus, expandedId]);
+  }, [seenFocus, expandedId, focusedReview]);
   /* The pressed row or header leaves the page as it turns: its counterpart takes the focus. */
   useEffect(() => {
     const id = follow.current;
@@ -145,53 +157,56 @@ export function DecisionList({ project, active = true, focus, touch = false, ini
   /* The card is the column's width less its gutter; a narrow column keeps the title. */
   const narrow = touch || (width > 0 && width < 460);
   const columns = width >= 624 && !touch ? 2 : 1;
+  const withdraw = (decision: OperatorDecisionView) => (
+    <WithdrawDecision busy={read.withdrawing === decision.id} failed={read.withdrawError === decision.id} onWithdraw={() => void read.withdraw(decision)} />
+  );
+  /* The records section stands only while it holds one. */
+  if (records && (!read.loaded || !rows.length) && !feedback) return null;
   let body: ReactNode;
   if (!read.loaded) {
     body = <p role="status" data-decision-list-state={read.failed ? "failed" : "loading"} className="m-0 px-1 py-2 text-body text-muted">{t(read.failed ? "decisions.failed" : "decisions.loading")}</p>;
-  } else if (!rows.length && !tail?.count) {
+  } else if (!rows.length) {
     body = <p data-decision-list-empty="" className="m-0 px-1 py-2 text-body text-muted">{t("decisions.empty")}</p>;
   } else {
     body = rows.map(row => {
       if ("secret" in row) {
         const { secret } = row;
+        const reason = t("secretRequest.titleFor", { target: secret.purpose.split(/\r?\n/, 1)[0] ?? "" });
         return row.id === expanded?.id
           ? <SecretRequestCard key={row.id} request={secret} onCollapse={() => collapse(row.id)}
             onUpdate={(answer, status) => { read.updateSecrets(secret, answer); if (status) setFeedback(status); }} />
-          : <FoldedDecisionRow key={row.id} id={row.id} title={secretRequestTitle(t, secret)} mark={KeyRound} wrap onOpen={() => open(row.id)} />;
+          : <WaitCard key={row.id} toggleId={row.id} reason={reason} clip where={origin ? origin.projectName(secret.project) : null}
+            open={false} onToggle={() => open(row.id)} />;
       }
       const { decision } = row;
       return decision.id === expanded?.id
-      ? <div key={decision.id} className="flex shrink-0 flex-col gap-2">{decision.decision
-        ? <DecisionRecord key={decision.id} decision={decision} onCollapse={() => collapse(decision.id)}
+      ? decision.decision
+        ? <DecisionRecord key={decision.id} decision={decision} withdraw={withdraw(decision)} onCollapse={() => collapse(decision.id)}
           onRetry={() => void read.answer(decision.id, { retry: true }, decision)}
           retryError={read.error?.reviewId === decision.id && read.error.kind !== "revoke" ? read.error.message : null}
           onRevoke={() => read.answer(decision.id, { chosen: [], comment: "",
           answers: (decision.questions ?? []).map(question => ({ questionId: question.id, options: [0] })) }, decision)}
           revokeError={read.error?.reviewId === decision.id && read.error.kind !== "retry" ? read.error.message : null} />
-        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} />}
-      <div className="flex shrink-0 flex-col gap-2 px-3 pb-3">
-        <button type="button" data-decision-withdraw="" disabled={read.withdrawing === decision.id}
-          className="min-h-11 self-start text-ui font-semibold text-muted hover:text-primary"
-          onClick={() => void read.withdraw(decision)}>{t("decisions.withdraw")}</button>
-        {read.withdrawError === decision.id ? <p role="alert" data-decision-withdraw-error="" className="m-0 text-label text-danger">{t("decisions.withdrawFailed")}</p> : null}
-      </div>
-      </div>
+        : <DecisionCard key={decision.id} decision={decision} narrow={narrow} columns={columns} onAnswer={read.answer} error={read.error?.reviewId === decision.id ? read.error.message : null} onCollapse={() => collapse(decision.id)} withdraw={withdraw(decision)} />
       : <DecisionRow key={decision.id} decision={decision} onOpen={() => open(decision.id)} />;
     });
   }
+  /* Containment is for a list that scrolls itself. In a phone sheet and on the phone Legatus screen the list
+     grows to its rows and the sheet's body or the screen scrolls; contained there, a finger on a card moves
+     nothing, so the drag passes through to that scroller. */
   return (
     <div
       ref={listRef}
       role="region"
-      aria-label={t("decisions.listAria")}
-      data-decision-list={rows.length + (tail?.count ?? 0)}
+      aria-label={t(records ? "decisions.recordsTitle" : "decisions.listAria")}
+      data-decision-list={records ? undefined : rows.length}
+      data-decision-records={records ? rows.length : undefined}
       data-decision-expanded={expandedId ?? ""}
-      className={`flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-y-contain ${touch ? "px-3 pb-4 pt-3" : "p-3"}`}
+      className={`flex min-h-0 flex-col gap-2 overflow-y-auto overscroll-y-contain [[data-mobile2-sheet-body]_&]:overscroll-y-auto [[data-legatus-column-flow]_&]:overscroll-y-auto ${records ? "max-h-[50%] shrink-0 border-b border-border px-3 pb-3 pt-3" : `flex-1 ${touch ? "px-3 pb-4 pt-3" : `px-3 pt-3 ${SCROLL_FADE}`}`}`}
     >
+      {records ? <h3 className="m-0 px-1 text-label font-semibold uppercase tracking-wide text-muted">{t("decisions.recordsTitle")}</h3> : null}
       {feedback ? <p role={feedback.error ? "alert" : "status"} data-decision-feedback="" className={`m-0 px-1 py-1 text-ui [overflow-wrap:anywhere] ${feedback.error ? "text-danger" : "text-primary"}`}>{feedback.text}</p> : null}
       {body}
-      {/* The other waits stand on the board's own read, whatever the forms' read answered. */}
-      {tail?.count ? tail.node : null}
     </div>
   );
 }
@@ -249,9 +264,16 @@ export function DecisionColumn({ project, tab, onTab, focus }: {
       <DecisionTabs tab={tab} onTab={onTab} count={count} />
       {tab === "decisions"
         ? <DecisionList key={project} project={project} focus={focus} />
-        : <ReportLog key={project} project={project} variant="column" headless />}
+        : <><SavedAnswers project={project} /><ReportLog key={project} project={project} variant="column" headless /></>}
     </div>
   );
+}
+
+/** The saved answers that still need the operator's hand (a delivery to
+    retry, an access grant to revoke): records, so outside «Needs you», above
+    the «Reports» log of the same column or sheet. Nothing while none is held. */
+export function SavedAnswers({ project, touch = false }: { project: string; touch?: boolean }) {
+  return <DecisionList key={`records:${project}`} project={project} touch={touch} records />;
 }
 
 /** One line under the seat's header while decisions wait and the column is

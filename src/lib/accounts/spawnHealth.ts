@@ -6,10 +6,10 @@ import { gatingWindows } from "@/lib/accounts/migration/quotaPolicy";
 import { fetchClaudeLimits } from "@/lib/limits";
 import { LIMITS_REAUTH_REQUIRED_REASON, type EngineLimits } from "@/lib/types";
 
-import { listClaudeAccounts, listSavedClaudeProviderModels, readClaudeProviderToken, UnknownClaudeAccountError, UnsafeClaudeHomeError, type ClaudeAccount } from "./claude";
+import { listClaudeAccountsAsync, listSavedClaudeProviderModels, readClaudeProviderToken, UnknownClaudeAccountError, UnsafeClaudeHomeError, type ClaudeAccount } from "./claude";
 import { readProviderMessageHealth } from "./claudeProviderHealth";
-import { claudeOauthMetadata, refreshClaudeOauth } from "./claudeOauth";
-import { accountProbeIdentity, accountProbeSnapshot, claudeProbeCredentialIdentity, isAccountAdmissionRetryable, AccountAdmissionChangedError, withAccountMutationLockAsync } from "./accountMutation";
+import { claudeOauthMetadataAsync, refreshClaudeOauth } from "./claudeOauth";
+import { accountProbeIdentity, accountProbeSnapshot, claudeProbeCredentialIdentityAsync, isAccountAdmissionRetryable, AccountAdmissionChangedError, withAccountMutationLockAsync } from "./accountMutation";
 
 export type ClaudeValidityProbeResult = SpawnAccountAdmission & {
   /** Shared provider read; each waiter applies its own model without another probe. */
@@ -156,8 +156,8 @@ async function liveValidityProbe(account: ClaudeAccount): Promise<ClaudeValidity
   return { ...claudeValidityFromLimitRead(result), limitRead: result };
 }
 
-function currentClaudeAccount(account: ClaudeAccount): ClaudeAccount {
-  const current = listClaudeAccounts().find((candidate) => candidate.id === account.id);
+async function currentClaudeAccount(account: ClaudeAccount): Promise<ClaudeAccount> {
+  const [current] = await listClaudeAccountsAsync(new Set([account.id]));
   if (!current || current.kind !== account.kind || path.resolve(current.home) !== path.resolve(account.home)) {
     throw new UnknownClaudeAccountError(account.id);
   }
@@ -189,17 +189,17 @@ function admissionRevalidation(snapshot: Awaited<ReturnType<typeof claudeAdmissi
   return async () => {
     const current = await claudeAdmissionSnapshot(snapshot.account, "Claude pinned selection recheck");
     if (current.identity !== snapshot.identity
-      || claudeProbeCredentialIdentity(current.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
+      || await claudeProbeCredentialIdentityAsync(current.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
   };
 }
 
 async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRevision = false): Promise<ClaudeValidityProbeResult> {
   // Capture credentials before yielding admission: the initial snapshot can
   // itself queue behind a holder that changes this account.
-  const credentialIdentity = claudeProbeCredentialIdentity(account.home);
+  const credentialIdentity = await claudeProbeCredentialIdentityAsync(account.home);
   if (credentialIdentity === null) throw new ClaudeCredentialUnavailableError();
   const original = await claudeAdmissionSnapshot(account, "Claude validity snapshot");
-  if (claudeProbeCredentialIdentity(original.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
+  if (await claudeProbeCredentialIdentityAsync(original.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
   for (let attempt = 0; attempt < (retryUnrelatedRevision ? 3 : 1); attempt += 1) {
     let snapshot = original;
     if (attempt > 0) snapshot = await claudeAdmissionSnapshot(account, "Claude validity snapshot");
@@ -213,10 +213,10 @@ async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRev
       // inside the probe's own read invalidates admission before fallback can
       // classify an ordinary credential failure and reserve a terminal receipt.
       if (error instanceof ClaudeCredentialUnavailableError
-        || claudeProbeCredentialIdentity(snapshot.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
+        || await claudeProbeCredentialIdentityAsync(snapshot.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
       throw error;
     }
-    const currentCredentialIdentity = claudeProbeCredentialIdentity(snapshot.account.home);
+    const currentCredentialIdentity = await claudeProbeCredentialIdentityAsync(snapshot.account.home);
     // Becoming unreadable after the snapshot is an admission change too.
     // It must not enter the pinned fallback and burn a failed receipt.
     if (credentialIdentity !== currentCredentialIdentity) throw new AccountAdmissionChangedError();
@@ -226,7 +226,7 @@ async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRev
     }, { holder: "Claude validity recheck", caller: "spawn health" });
     // Keychain rotations have no filesystem metadata for the lease to fence.
     // Re-read outside the lease after waiting for the final revision check.
-    if (claudeProbeCredentialIdentity(snapshot.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
+    if (await claudeProbeCredentialIdentityAsync(snapshot.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
     if (unchanged) return { ...result, revalidate: admissionRevalidation(snapshot, credentialIdentity) };
   }
   throw new AccountAdmissionChangedError();
@@ -235,10 +235,10 @@ async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRev
 async function refreshValidityProbe(account: ClaudeAccount, retryUnrelatedRevision = false): Promise<ClaudeValidityProbeResult> {
   // A pinned refresh must retain the credential observed before its initial
   // account admission yields as well as across the later network exchange.
-  const expectedCredentialIdentity = retryUnrelatedRevision ? claudeProbeCredentialIdentity(account.home) : undefined;
+  const expectedCredentialIdentity = retryUnrelatedRevision ? await claudeProbeCredentialIdentityAsync(account.home) : undefined;
   if (expectedCredentialIdentity === null) throw new ClaudeCredentialUnavailableError();
   const { account: current } = await claudeAdmissionSnapshot(account, "Claude refresh admission");
-  if (retryUnrelatedRevision && claudeProbeCredentialIdentity(current.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
+  if (retryUnrelatedRevision && await claudeProbeCredentialIdentityAsync(current.home) !== expectedCredentialIdentity) throw new AccountAdmissionChangedError();
   const refreshed = await refreshClaudeOauth(current, undefined, expectedCredentialIdentity);
   let revalidate: ClaudeValidityProbeResult["revalidate"];
   // A rejection/unknown result can still follow an external pin change.
@@ -246,11 +246,11 @@ async function refreshValidityProbe(account: ClaudeAccount, retryUnrelatedRevisi
   if (retryUnrelatedRevision) {
     // Successful replacement establishes a new credential baseline. Preserve
     // it across the queued recheck just as a rejected refresh preserves the old one.
-    const expectedAfterRefresh = refreshed === "refreshed" ? claudeProbeCredentialIdentity(current.home) : expectedCredentialIdentity;
+    const expectedAfterRefresh = refreshed === "refreshed" ? await claudeProbeCredentialIdentityAsync(current.home) : expectedCredentialIdentity;
     if (expectedAfterRefresh == null) throw new AccountAdmissionChangedError();
     const after = await claudeAdmissionSnapshot(current, "Claude refresh recheck");
     if (claudeCatalogIdentity(after.account) !== claudeCatalogIdentity(current)) throw new AccountAdmissionChangedError();
-    if (claudeProbeCredentialIdentity(current.home) !== expectedAfterRefresh) throw new AccountAdmissionChangedError();
+    if (await claudeProbeCredentialIdentityAsync(current.home) !== expectedAfterRefresh) throw new AccountAdmissionChangedError();
     revalidate = admissionRevalidation(after, expectedAfterRefresh);
   }
   if (refreshed === "invalid") {
@@ -288,13 +288,13 @@ export async function selectHealthyClaudeAccount(
   const forModel = (result: ClaudeValidityProbeResult): SpawnAccountAdmission => result.limitRead
     ? claudeValidityFromLimitRead(result.limitRead, now, model)
     : result;
-  const classified = accounts.map((account) => {
+  const classified = await Promise.all(accounts.map(async account => {
     if (account.provider) return { account, oauth: null, unknown: false, provider: true };
-    const metadata = claudeOauthMetadata(account);
+    const metadata = await claudeOauthMetadataAsync(account);
     const unknown = metadata === "unknown";
     if (unknown && pinPreferred && account.id === preferredId) throw new ClaudeCredentialUnavailableError();
     return { account, oauth: unknown ? null : metadata, unknown, provider: false };
-  });
+  }));
   type Evaluated = { account: ClaudeAccount; admission: SpawnAccountAdmission; revalidate?: () => Promise<void> };
   const unknownAccounts = new Set(classified.filter((candidate) => candidate.unknown).map((candidate) => candidate.account.id));
   let changedCandidate: AccountAdmissionChangedError | undefined;

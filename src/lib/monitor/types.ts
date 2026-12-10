@@ -966,6 +966,9 @@ export interface SeatTickWakeCommit {
   deployResumeThrough?: string;
   /** Versions of agenda items carried by this frozen delivery plan. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals this plan carries, with their item
+      versions, so the landing records exactly the ones the seat saw. */
+  telegramFailuresShown?: { id: string; version: string }[];
   /** Stall episodes still active when this wake was decided. */
   activeStallTokens?: string[];
   /** Complete redacted bullets used to verify visibility in the frozen text. */
@@ -1212,7 +1215,20 @@ export interface SeatTickReportsInput {
   latestCoversOwedAt: string | null;
 }
 
+/** Telegram failure signals a landed wake showed; bounded, newest last. */
+export const SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT = 500;
+
+/** A prototype Telegram failure signal a landed wake carried, and its recipient. */
+export interface SeatTickTelegramFailureShown {
+  id: string;
+  conversationId: string | null;
+  seatEpoch: number | null;
+}
+
 /** Project tick state; SQLite accounting owns persistence and legacy migration. */
+export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
+export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1223,6 +1239,7 @@ export interface SeatTickProjectState {
   /** Last confirmed wake bounding the backlog held for that host loss. */
   unreachableBacklogSince?: string | null;
   hostRecovery?: import("./seatHostRecovery").SeatHostRecovery;
+  hostRecoveryAlarm?: import("./seatHostRecovery").SeatHostRecoveryAlarm;
   autoRotation?: import("./seatAutoRotation").SeatAutoRotationState;
   authIncident?: SeatAuthIncident;
   /** Recovered credential scopes still owe their original operator notice. */
@@ -1238,6 +1255,9 @@ export interface SeatTickProjectState {
   diskPressureShown?: string;
   /** Latest delivered versions, bounded to 2000 recent agenda items. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals a landed wake showed, and to which
+      seat. Kept across rotation, so a successor is not woken for them again. */
+  telegramFailuresShown?: SeatTickTelegramFailureShown[];
   /** Problem versions whose delivered credit awaits the asynchronous memory read. */
   memoryProblemCreditOwed?: { shown: string[]; recipient: { conversationId: string; seatEpoch: number } | null };
   accounting?: { filename: string; revision: number; gap: string | null };
@@ -1246,6 +1266,9 @@ export interface SeatTickProjectState {
   /** Last finished lane examined for local ancestry, persisted across checks. */
   localFinishedLaneCursor?: string | null;
   wakeDecidedSince?: string | null;
+  /** The standing quota card still needs a confirmed close. */
+  quotaAlarmPending?: boolean;
+  quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */
