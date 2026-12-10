@@ -416,7 +416,7 @@ test.each(["multipart", "pixels"] as const)("the clone transport retains the int
   const transport = cloneTransport(port, route, "fixture-writer", `internal-${mode}`, async () => {}, persistKey);
   const result = await transport.call("sendDocument", {
     chat_id: group.id,
-    document: new File([officeZip(officeParts(extension))], `report.${extension}`, { type: mime }),
+    document: new File([Uint8Array.from(officeZip(officeParts(extension)))], `report.${extension}`, { type: mime }),
   });
   expect(result).toMatchObject({
     ok: false,
