@@ -331,6 +331,9 @@ jobs:
           NEXT_TELEMETRY_DISABLED: "1"
           NODE_ENV: production
           NEXT_PUBLIC_RUNTIME_UI: "1"
+          # Webpack's production build hits the default ~4 GB V8 heap on hosted runners (main 32014a21 failed three attempts with the same cache as a green run).
+          # Task 3829ab7f tracks measuring what fills the heap.
+          NODE_OPTIONS: --max-old-space-size=6144
         # npm's prepack builds the Viewer and the standalone runtime together.
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
