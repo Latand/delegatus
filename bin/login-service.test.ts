@@ -146,7 +146,7 @@ fs.writeFileSync(file, JSON.stringify(value));
 const fs = require("node:fs");
 const path = require("node:path");
 const file = ${JSON.stringify(lifetime)};
-const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { linger: false, task: false, enabled: 0, registered: 0, removed: 0 };
+const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { linger: false, task: null, enabled: 0, registered: 0, removed: 0 };
 const args = process.argv.slice(2);
 if (path.basename(process.argv[1]) === "loginctl") {
   if (args[0] !== "--no-ask-password" || args[2] !== String(process.getuid())) process.exit(2);
@@ -158,10 +158,15 @@ if (path.basename(process.argv[1]) === "loginctl") {
   const script = Buffer.from(args[4], "base64").toString("utf16le");
   if (!script.includes("$distro = 'Ubuntu'")) process.exit(2);
   if (script.includes("Unregister-ScheduledTask")) {
-    if (state.task) { state.task = false; state.removed++; console.log("removed"); }
+    if (state.task) { state.task = null; state.removed++; console.log("removed"); }
     else console.log("absent");
   } else if (script.includes("Register-ScheduledTask")) {
-    if (!state.task || !script.includes("if (-not $task) {")) { state.task = true; state.registered++; }
+    // Task Scheduler can return the bare account name after registration with a qualified name.
+    if (state.task && script.includes("$task.Principal.UserId -notin") && state.task.Principal.UserId !== "MACHINE\\\\scheduler-user") process.exit(1);
+    if (!state.task || !script.includes("if (-not $task) {")) {
+      state.task = { Principal: { UserId: "scheduler-user" } };
+      state.registered++;
+    }
     console.log("ready");
   } else process.exit(2);
 }
@@ -176,15 +181,20 @@ fs.writeFileSync(file, JSON.stringify(state));
   const installed = command("install");
   expect(installed).toMatchObject({ status: 0, stderr: "" });
   expect(installed.stdout.match(/^Service file:/gm)).toHaveLength(1);
-  if (wsl) expect(installed.stdout).toContain("Windows keepalive task is running");
+  if (wsl) {
+    expect(installed.stdout).toContain("Windows keepalive task is running");
+    expect(JSON.parse(readFileSync(lifetime, "utf8")).task.Principal.UserId).toBe("scheduler-user");
+  }
   const first = readFileSync(callFile, "utf8").trim().split("\n").length;
-  expect(command("install").status).toBe(0);
+  const reinstalled = command("install");
+  expect(reinstalled.status).toBe(0);
+  if (wsl) expect(reinstalled.stdout).toContain("Windows keepalive task is running");
   const later = readFileSync(callFile, "utf8").trim().split("\n").slice(first).map(line => JSON.parse(line)[1]);
   expect(later).toEqual(["show", "show-environment", "show", "show", "show"]);
   expect(command(wsl ? "uninstall" : "remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(command("remove").stdout).toContain("Not installed");
   if (wsl) {
-    expect(JSON.parse(readFileSync(lifetime, "utf8"))).toEqual({ linger: true, task: false, enabled: 1, registered: 1, removed: 1 });
+    expect(JSON.parse(readFileSync(lifetime, "utf8"))).toEqual({ linger: true, task: null, enabled: 1, registered: 1, removed: 1 });
   }
 });
 

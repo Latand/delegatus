@@ -36,28 +36,15 @@ export function keepaliveScript(action, distro, uid) {
   ];
   if (action === "remove") return [...header, ...remove, "}"].join("\n");
 
-  const definition = [
-    "$conhost = Join-Path $env:SystemRoot 'System32\\conhost.exe'",
-    "$wsl = Join-Path $env:SystemRoot 'System32\\wsl.exe'",
-    `$arguments = '--headless "{0}" -d "{1}" --exec /bin/sleep infinity' -f $wsl, $distro`,
-    "if ($task) {",
-    "  $trigger = $task.Triggers[0]",
-    "  $users = $identity.Name, $identity.User.Value",
-    "  if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $conhost -or $task.Actions[0].Arguments -cne $arguments -or",
-    "      @($task.Triggers).Count -ne 1 -or $trigger.CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or -not $trigger.Enabled -or",
-    "      $trigger.UserId -notin $users -or $task.Principal.UserId -notin $users -or",
-    "      $task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or $task.Settings.ExecutionTimeLimit -ne 'PT0S') {",
-    "    throw 'The Delegatus task was modified. Remove it with delegatus service uninstall before reinstalling.'",
-    "  }",
-    "}",
-  ];
   const inspect = [
     "if (-not $task) { 'absent' } elseif ($task.State -eq 'Running') { 'ready' } else { 'inactive' }",
   ];
   const install = [
     "if (-not $task) {",
+    "  $conhost = Join-Path $env:SystemRoot 'System32\\conhost.exe'",
+    "  $wsl = Join-Path $env:SystemRoot 'System32\\wsl.exe'",
+    `  $arguments = '--headless "{0}" -d "{1}" --exec /bin/sleep infinity' -f $wsl, $distro`,
     "  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name",
-    "  $trigger.ExecutionTimeLimit = 'PT0S'",
     "  $task = Register-ScheduledTask -TaskPath '\\' -TaskName $taskName -Description $marker `",
     "    -Action (New-ScheduledTaskAction -Execute $conhost -Argument $arguments) `",
     "    -Principal (New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited) `",
@@ -72,7 +59,7 @@ export function keepaliveScript(action, distro, uid) {
     "}",
     "'inactive'",
   ];
-  return [...header, ...definition, ...(action === "inspect" ? inspect : install), "}"].join("\n");
+  return [...header, ...(action === "inspect" ? inspect : install), "}"].join("\n");
 }
 
 /** @typedef {{ env: NodeJS.ProcessEnv, uid: number, run?: typeof serviceCommand }} WslServiceHost */

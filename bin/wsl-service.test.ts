@@ -69,7 +69,6 @@ test("Windows Task Scheduler uses a quoted WSL distro, current Windows user, unl
   expect(script).toContain("System32\\conhost.exe");
   expect(script).toContain("System32\\wsl.exe");
   expect(script).toContain('--headless "{0}" -d "{1}" --exec /bin/sleep infinity');
-  expect(script).toContain("$trigger.ExecutionTimeLimit = 'PT0S'");
   expect(script).toContain("-ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew");
   expect(script).toContain("if (-not $task) {");
   expect(script).toContain("if ($task.State -notin 'Running', 'Queued') { Start-ScheduledTask");

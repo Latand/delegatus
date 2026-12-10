@@ -120,7 +120,7 @@ describe("read-only diagnostics registry", () => {
     const { host } = fakeHost();
     host.env.WSL_DISTRO_NAME = "Ubuntu Dev";
     let linger = "no";
-    let keepalive = "absent";
+    const scheduler: { task?: { Principal: { UserId: string }; State: "Ready" | "Running" } } = {};
     const calls: string[] = [];
     host.wslService = { uid: 501, run: async (command, args) => {
       calls.push(command);
@@ -132,7 +132,12 @@ describe("read-only diagnostics registry", () => {
       const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
       expect(script).toContain("Get-ScheduledTask");
       expect(script).not.toMatch(/Register-ScheduledTask|Start-ScheduledTask|Unregister-ScheduledTask/);
-      return { code: 0, stdout: keepalive, stderr: "" };
+      const { task } = scheduler;
+      if (task && script.includes("$task.Principal.UserId -notin") && task.Principal.UserId !== "MACHINE\\scheduler-user") {
+        return { code: 1, stdout: "", stderr: "The task principal did not match the qualified account name." };
+      }
+      const stdout = !task ? "absent" : task.State === "Running" ? "ready" : "inactive";
+      return { code: 0, stdout, stderr: "" };
     } };
     const read = () => runDoctor({ host });
     const report = await read();
@@ -148,9 +153,9 @@ describe("read-only diagnostics registry", () => {
     expect(JSON.stringify(report)).not.toContain("Ubuntu Dev");
 
     linger = "yes";
-    keepalive = "inactive";
+    scheduler.task = { Principal: { UserId: "scheduler-user" }, State: "Ready" };
     expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "degraded", reason: "WSL_KEEPALIVE_INACTIVE" });
-    keepalive = "ready";
+    scheduler.task.State = "Running";
     for (const id of WSL_CAPABILITY_IDS) expect(capability(await read(), id)).toMatchObject({ state: "available", reason: null });
     delete host.env.WSL_DISTRO_NAME;
     expect(capability(await read(), "service.wsl.keepalive")).toMatchObject({ state: "unknown", reason: "WSL_KEEPALIVE_UNKNOWN" });
