@@ -347,7 +347,8 @@ when available; an agent relays it in the operator's language. No outcome carrie
 | `time_zone_unknown` | no browser has reported the operator's zone | no |
 | `invalid_arguments` | a bad continuation token or a malformed chat id here; 400 or 422 `malformed` from Celestia (shape, unknown zone, `from` after `to`, over 31 days) | depends |
 | `unauthorized` | 401: the pairing credential was refused or the pairing is revoked | yes |
-| `not_found` | 404. On the group list: Celestia's switch is off, or the target is routed elsewhere. On messages: no such group for the owner, Celestia or a clone is absent there, the owner is no member, or Celestia's switch is off (S15) | yes |
+| `not_in_owner_chat` | 404 with `error.code` set to `not_in_owner_chat` on messages or media. The selected clone is absent from the group. | yes |
+| `not_found` | Other HTTP 404 responses. On the group list: Celestia's switch is off, or the target is routed elsewhere. On messages: the group is unavailable to the owner or Celestia's switch is off (S15). On media: the message may be missing. | yes |
 | `unsupported_version` | 426 | yes |
 | `rate_limited` | 429 after the rule of §3.6, with `retryAfterSeconds` | yes |
 | `service_error` | 500 or 503: Celestia could not read now (S17) | yes |

@@ -73,6 +73,7 @@ import {
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
 import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { relayClock } from "./relayClock";
 import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
 import { readRelayStepObservation } from "./stepObservation";
@@ -1368,15 +1369,17 @@ export async function runClaimedRequest(
       const ownerSeatRouting: AnswerPromptOptions["ownerSeatRouting"] = guestOwner && !owner
         ? ownerIntent === "rejected" || ownerIntent === "empty_instruction" ? "not_selected" : "unavailable" : undefined;
       try {
-        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead, progressNote }, target.engine)
-          : answerPrompt(request, target.engine, { progressNote, ownerSeatRouting });
+        // Every round reads the clock afresh: the round that writes the reply can come minutes after the first.
+        const clock = relayClock((runtime?.now ?? Date.now)());
+        const roundPrompt = loop ? toolRoundPrompt(request, rounds, { results: loop.results, callsLeft: loop.callsLeft(), final, actionSent: loop.actionSent, pageRead: !owner && profile.pageRead, progressNote }, target.engine, clock)
+          : answerPrompt(request, target.engine, { progressNote, ownerSeatRouting }, clock);
         const frame = roundPrompt.slice(roundPrompt.lastIndexOf("[Answer with one JSON object"));
         const ownerTarget = target;
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.
@@ -1392,9 +1395,9 @@ export async function runClaimedRequest(
           if (unavailable) return await finish(unavailable);
           cloudFailed = true;
         }
-        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame);
+        if (conversation && rounds === 1) turn = preparedOwner ?? conversationTurnPrompt(request, conversation, frame, clock);
         const persistentPrompt = preparedOwner?.prompt ?? (conversation ? rounds === 1 ? turn!.prompt
-          : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame) : roundPrompt);
+          : conversationRoundPrompt(loop!.results.filter((r) => r.round === rounds - 1), frame, clock) : roundPrompt);
         if (conversation) {
           const promptBytes = Buffer.byteLength(persistentPrompt);
           chain = rounds === 1 ? { continued: owner ? !!conversation.conversationId : !!conversation.sessionId, promptBytes }
@@ -1428,7 +1431,7 @@ export async function runClaimedRequest(
           // A confirmed Cloud refusal may fall back to a native conversation;
           // recompute from unchanged inputs for that actual delivery mode.
           if (owner && cloudFailed) {
-            const fallbackAdditions = { mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
+            const fallbackAdditions = { clock, mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
               rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : ""].filter(Boolean).join("\n") };
             preparedOwner = conversation?.conversationId
               ? ownerContinuationPrompt(request, owner, ownerTarget.hardCapMinutes, conversation, fallbackAdditions)

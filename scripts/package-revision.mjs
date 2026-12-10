@@ -31,8 +31,13 @@ export function stampPackageRevision(root, revision = headRevision(root)) {
   return revision;
 }
 
-export function restorePackageRevision(root) {
+export function restorePackageRevision(root, originalManifest) {
   const file = join(root, "package.json");
+  // Prepack failure restores the original bytes, including any previous stamp.
+  if (originalManifest !== undefined) {
+    writeFileSync(file, originalManifest);
+    return;
+  }
   const text = readFileSync(file, "utf8");
   const restored = text.replace(STAMP, "");
   if (restored !== text) writeFileSync(file, restored);
