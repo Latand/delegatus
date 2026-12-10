@@ -5,6 +5,8 @@ import path from "node:path";
 import { GATE_ALLOCATION_FILE, GATE_OWNER_FILE, isSandboxJournal, LOCAL_GATE_SANDBOX_NAME, readSandboxRows,
   type SandboxIdentity } from "../src/lib/gateSandboxProof";
 import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
+import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
+import { retentionProcessScan } from "../src/lib/selfUpdate/retentionInspection";
 
 const allocations = new Map<string, { identity: SandboxIdentity; journal: string }>();
 const identityKey = (row: SandboxIdentity) => JSON.stringify([row.directory, row.dev, row.ino, row.generation]);
@@ -20,36 +22,20 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
         || fs.realpathSync(directory) !== expected.directory))) throw new Error("recorded gate sandbox changed identity");
   };
   checkRoot(stat);
-  const remove = () => fs.rmSync(directory, { recursive: true, force: true });
-  try { remove(); }
-  catch (error) {
-    if (process.platform !== "linux" || (error as NodeJS.ErrnoException).code !== "EACCES") throw error;
-    const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-    const uid = process.getuid!();
-    const mount = (fd: number) => /^mnt_id:\s*(\d+)$/m.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
-    const root = fs.openSync(directory, flags);
-    try {
-      checkRoot(fs.fstatSync(root));
-      const rootMount = mount(root);
-      if (!rootMount) throw error;
-      const unseal = (fd: number) => {
-        const entry = fs.fstatSync(fd);
-        if (entry.uid !== uid || entry.dev !== stat.dev || mount(fd) !== rootMount) throw error;
-        if ((entry.mode & 0o700) !== 0o700) fs.fchmodSync(fd, (entry.mode & 0o777) | 0o700);
-        const anchor = `/proc/self/fd/${fd}`;
-        for (const child of fs.readdirSync(anchor, { withFileTypes: true })) {
-          if (!child.isDirectory()) continue;
-          const nested = fs.openSync(path.join(anchor, child.name), flags);
-          try { unseal(nested); }
-          finally { fs.closeSync(nested); }
-        }
-      };
-      unseal(root);
-      checkRoot(fs.lstatSync(directory));
-      remove();
-    } finally { fs.closeSync(root); }
-  }
+  const strict = process.platform === "linux" ? retentionProcessScan(currentPath(directory)) : null;
+  if (strict?.uncertain?.length)
+    throw new Error("gate sandbox process inventory is incomplete");
+  const current = fs.realpathSync(directory);
+  const named = (strict?.processes ?? []).some(proc => proc.paths.some(file => {
+    const clean = path.resolve(file.replace(/ \(deleted\)$/, ""));
+    return clean === current || clean.startsWith(current + path.sep);
+  }));
+  if (named)
+    throw new Error("a live process still references the gate sandbox");
+  removeTreeWithPermissionRepair(directory, `${stat.dev}:${stat.ino}`);
 }
+
+function currentPath(directory: string): string { return fs.realpathSync(directory); }
 
 function writeRecoveryRecord(file: string, values: object): void {
   try {

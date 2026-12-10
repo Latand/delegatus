@@ -115,6 +115,39 @@ test.skipIf(process.platform !== "linux")("the gate zone reclaims only stale, un
   }
 }, 30_000);
 
+test.skipIf(process.platform !== "linux")("the gate zone rechecks the fail-closed inventory at removal and defers unreadable holders", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-gate-inventory-")));
+  const saved = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, PORT: process.env.PORT, LLV_CLEANER: process.env.LLV_CLEANER };
+  process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT; process.env.LLV_CLEANER = "on";
+  const id = createHash("sha256").update("gate final inventory fence").digest("hex").slice(0, 36);
+  const now = Date.UTC(2031, 10, 23), temp = path.join(root, "temp");
+  const directory = path.join(temp, "delegatus-local-gate-bb0001");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 }); fs.chmodSync(directory, 0o700);
+  fs.writeFileSync(path.join(directory, "payload"), "must survive");
+  fs.utimesSync(directory, (now - 10 * 3_600_000) / 1000, (now - 10 * 3_600_000) / 1000);
+  const calls: string[] = [];
+  const unreadable = Object.assign(new ProcessOwnersUnreadable("holder links became unreadable after admission"), {});
+  const ports = {
+    gateRoots: [{ path: temp, via: "" }], now: () => now, gateContainerMounts: async () => [],
+    scan: () => {
+      calls.push("inventory");
+      if (calls.length <= 2) return { ownNamespace: "fixture", processes: [] };
+      throw unreadable;
+    },
+  };
+  try {
+    writeJsonDurably(diskCleanerStateFile(), { id, startedAt: now, project: "fixture", mode: "on", episode: null, before: [] });
+    createCleanerJournal(id);
+    const result = await runCleanerSweep({ id, class: "local-gate" }, ports);
+    expect(result.ownersUnreadable).toBeTrue();
+    expect(calls.length).toBeGreaterThan(2);
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("must survive");
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a deferred Cleaner pass loses authority when the configured mode changes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-mode-change-"));
   const saved = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, PORT: process.env.PORT, LLV_CLEANER: process.env.LLV_CLEANER,

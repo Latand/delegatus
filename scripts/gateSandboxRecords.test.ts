@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hasActiveGateSandbox } from "./gateSandboxRecords";
+import { spawn } from "node:child_process";
+import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./gateSandboxRecords";
+import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { createHookFixture } from "./local-gate.fixture";
 import { isolatedEnvironment } from "./local-gate";
 
@@ -10,6 +12,50 @@ const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 afterEach(() => {
   for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("release retains a workspace while another process holds its payload, then reclaims it", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gate-sandbox-holder-")); roots.push(directory);
+  const workspace = path.join(directory, "delegatus-local-gate-H1j2K3");
+  fs.mkdirSync(workspace, { mode: 0o700 });
+  const payload = path.join(workspace, "payload"); fs.writeFileSync(payload, "held");
+  const journal = path.join(directory, "sandboxes.ndjson"); fs.writeFileSync(journal, "", { mode: 0o600 });
+  const prior = process.env.LLV_GATE_SANDBOX_RECORD;
+  process.env.LLV_GATE_SANDBOX_RECORD = journal;
+  const child = spawn(process.execPath, ["-e", `
+    const fs = require("node:fs"); const fd = fs.openSync(process.argv[1], "r");
+    console.log("ready"); process.stdin.once("end", () => { fs.closeSync(fd); process.exit(0); });
+  `, payload], { stdio: ["pipe", "pipe", "inherit"] });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.stdout.once("data", () => resolve());
+    });
+    recordGateSandbox(workspace);
+    expect(() => releaseGateSandbox(workspace)).toThrow("a live process still references");
+    expect(fs.readFileSync(payload, "utf8")).toBe("held");
+    const exited = new Promise<void>((resolve, reject) => { child.once("error", reject); child.once("exit", () => resolve()); });
+    child.stdin.end(); await exited;
+    releaseGateSandbox(workspace);
+    expect(fs.existsSync(workspace)).toBeFalse();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise<void>(resolve => child.once("exit", () => resolve())); }
+    if (prior === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD; else process.env.LLV_GATE_SANDBOX_RECORD = prior;
+  }
+});
+
+test("permission repair refuses a mount boundary before deleting any payload", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "gate-sandbox-mount-fence-")); roots.push(root);
+  const payload = path.join(root, "payload"); fs.writeFileSync(payload, "preserve");
+  const read = fs.readFileSync.bind(fs);
+  const mount = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (file === "/proc/self/mountinfo") return `1 0 0:1 / ${root}/nested rw - tmpfs tmpfs rw`;
+    return (read as (...values: unknown[]) => Buffer | string)(file, ...args);
+  }) as typeof fs.readFileSync);
+  try {
+    expect(() => removeTreeWithPermissionRepair(root, `${fs.statSync(root).dev}:${fs.statSync(root).ino}`)).toThrow("mount boundary");
+    expect(fs.readFileSync(payload, "utf8")).toBe("preserve");
+  } finally { mount.mockRestore(); }
 });
 
 for (const hook of ["pre-commit", "pre-push"]) test("a completed " + hook + " retires its allocation before a later path recreation", async () => {

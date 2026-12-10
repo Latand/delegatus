@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { removeAttemptTree, snapshotAttemptProtection, allocatedAttemptBytes, attemptTempUtilityImage } from "./attemptTempFilesystem";
 import * as removal from "./attemptTempRemoval";
+import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptMutationCurrent } from "./attemptMutationFence";
 import { execFile } from "node:child_process";
@@ -41,6 +42,18 @@ const refuseRemoval = (reason: string) => spyOn(removal, "removeTreeWithinAttemp
 });
 const repair = (directory: string, dispatch = allowed, authority = allowed) =>
   removeAttemptTree(directory, directory, async () => true, false, dispatch, authority, true);
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+  "the attempt remover repairs an expired sealed cache without changing linked targets", async () => {
+    const f = fixture(), outside = path.join(f.parent, "linked-target");
+    fs.mkdirSync(outside, { mode: 0o555 }); fs.writeFileSync(path.join(outside, "keep"), "preserve");
+    fs.symlinkSync(outside, path.join(f.cache, "linked"), "dir");
+    const stat = fs.lstatSync(f.directory);
+    await removeTreeWithinAttemptBudget(f.directory, () => {}, undefined, `${stat.dev}:${stat.ino}`);
+    expect(fs.existsSync(f.directory)).toBeFalse();
+    expect(fs.statSync(outside).mode & 0o777).toBe(0o555);
+    expect(fs.readFileSync(path.join(outside, "keep"), "utf8")).toBe("preserve");
+  });
 
 test.skipIf(process.platform !== "linux").each(["uv/sdists-v9/.git", ".git/worktrees/fixture/gitdir"])(
   "protection versions marker content independently of directory metadata (%s)", async relative => {

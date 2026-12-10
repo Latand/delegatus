@@ -41,13 +41,16 @@ export class ProcessOwnersUnreadable extends Error {}
 
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
-  const view = retentionProcessScan(path.dirname(directories[0]!));
-  if (view.uncertain?.length) throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners");
+  const roots = [...new Set(directories.map(directory => directory === "/tmp" || directory === "/var/tmp"
+    ? directory : path.dirname(directory)))];
+  const views = roots.map(root => retentionProcessScan(root));
+  if (views.some(view => view.uncertain?.length)) throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners");
   // Preserve the full cwd inventory for checkout links as well as the
   // stricter observer's cross-mount references.
   const full = scanProcesses("/proc", directories);
   if (!full.ownNamespace) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
-  return { ...full, processes: [...full.processes, ...view.processes] };
+  const processes = new Map([...full.processes, ...views.flatMap(view => view.processes)].map(proc => [proc.pid, proc]));
+  return { ...full, processes: [...processes.values()] };
 }
 
 function scratchOwnerMatches(owner: AttemptTempOwner, project: string): boolean {
@@ -121,9 +124,11 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
       const paths = roots.map(root => root.path);
       const report = await sweepStaleTempDirs({
         roots, mode, maxAgeMs, now: ports.now, checkpoint: ports.checkpoint,
-        currentScan: () => ports.scan ? scan(paths) : scanProcesses("/proc", paths),
+        // Use the stricter fail-closed inventory at the removal edge too.
+        // The lightweight scan alone omits unreadable holders after a UID change.
+        currentScan: () => scan(paths),
         containerMounts: ports.gateContainerMounts, dispatchGuard: allowed,
-        gateSandboxes: { journal },
+        gateSandboxes: { journal, passId: request.id },
       });
       const kept = (report.held ?? []).map(row => ({ path: row.path, bytes: row.bytes, reason: row.reason }));
       if (unreadable) return stopped(kept, report.errors.length);
