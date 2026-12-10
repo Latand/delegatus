@@ -62,9 +62,10 @@ export function keepaliveScript(action, distro, uid) {
   return [...header, ...(action === "inspect" ? inspect : install), "}"].join("\n");
 }
 
-/** @typedef {{ env: NodeJS.ProcessEnv, uid: number, run?: typeof serviceCommand }} WslServiceHost */
+/** @typedef {import("./wsl-environment.mjs").WslEnvironment} WslEnvironment */
+/** @typedef {{ env: WslEnvironment, uid: number, run?: typeof serviceCommand }} WslServiceHost */
 
-/** @param {NodeJS.ProcessEnv} env */
+/** @param {WslEnvironment} env */
 export function wslDistro(env) {
   const distro = env.WSL_DISTRO_NAME?.trim();
   return distro && /^[^"\\/<>:|?*\x00-\x1f\x7f]{1,128}$/.test(distro) && !distro.startsWith("-") ? distro : null;
