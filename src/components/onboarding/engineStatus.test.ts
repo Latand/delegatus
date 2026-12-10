@@ -188,8 +188,10 @@ test("a row on a confirmed-absent engine holds while an engine the rule would tr
   expect(onCodex({ claude: off, codex: off, antigravity: on })).toEqual({ config: shipped, waiting: true });
   /* An engine behind the chosen one cannot change the landing, so it holds nothing back. */
   expect(onCodex({ claude: on, codex: off, antigravity: out }).config.engine).toBe("claude");
-  /* Nothing signed in and one engine not known: the row waits for the answer, and is not called stuck. */
-  expect(onCodex({ claude: off, codex: off, antigravity: out }).waiting).toBe(false);
+  /* Nothing signed in and Claude not known: the row waits for the answer, and is not called stuck. */
+  expect(onCodex({ claude: out, codex: off, antigravity: off }).waiting).toBe(false);
+  /* Antigravity not known changes nothing: it is no landing, so the row is already stuck. */
+  expect(onCodex({ claude: off, codex: off, antigravity: out }).waiting).toBe(true);
   expect(onCodex({ claude: off, codex: off, antigravity: off }).waiting).toBe(true);
   const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }))
     .map((role) => (role.id === "builder" ? { ...role, config } : role)) as MappingCatalogItem[];

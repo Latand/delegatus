@@ -299,7 +299,8 @@ test("no write moves a row onto Antigravity unless the operator's confirmation n
 
 test("moves between Claude and Codex are written without a confirmation", async () => {
   await tools(SEAT).role_presets({ clientRequestId: "plain-1", overrides: { builder: { config: SONNET }, reviewer: { config: SOL } } });
-  expect(auditLines()).toMatchObject([{ clientRequestId: "plain-1", rows: [{ row: "builder" }, { row: "reviewer" }] }]);
+  /* Audit rows follow the registry's role order, whatever order the request named them in. */
+  expect(auditLines()).toMatchObject([{ clientRequestId: "plain-1", rows: [{ row: "reviewer" }, { row: "builder" }] }]);
   expect(auditLines()[0].antigravityMoves).toBeUndefined();
 });
 

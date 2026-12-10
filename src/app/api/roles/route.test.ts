@@ -1,4 +1,5 @@
 import { hasRoleOverrides, loadRoleOverrides } from "@/lib/roles/store";
+import type { RoleMappingAuditEntry } from "@/lib/roles/audit";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -243,7 +244,7 @@ test("role memory caps round trip through the mapping route and invalid writes p
 
 const auditFile = () => path.join(sandbox, "role-presets-audit.jsonl");
 const auditLines = () => fs.existsSync(auditFile())
-  ? fs.readFileSync(auditFile(), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { actor: { kind: string; surface?: string }; revisionBefore: string; revisionAfter: string; rows: { row: string; before: unknown; after: unknown }[]; antigravityMoves?: string[] })
+  ? fs.readFileSync(auditFile(), "utf8").trim().split("\n").map((line) => JSON.parse(line) as RoleMappingAuditEntry)
   : [];
 const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
 
