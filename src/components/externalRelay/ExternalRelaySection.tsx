@@ -25,6 +25,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { offersCloneCreate } from "@/lib/externalRelay/cloneNames";
 
 import { CloneStatus } from "./CloneCreate";
+import { OwnerToolsLine, type OwnerToolsState } from "./OwnerTools";
 import type { RelayCloneCreated, RelayCloneRequest, RelayCloneResult } from "@/lib/externalRelay/store";
 import { alertLine, call, Dot, FOCUS, LINK, openBlankWindow, ownerLine, PRIMARY, QUIET, safeLink } from "./relayUi";
 
@@ -97,6 +98,8 @@ export type RelayState = {
   pending: PendingView[];
   status: StatusRow[];
   reviewDestination?: { reason: OwnerDestinationReason } | { targetName: string; installationOwner: boolean };
+  /** The installation's owner-tools switch and an agent's open proposal (clone-telegram-hands.md D0). */
+  ownerTools?: OwnerToolsState;
 };
 type PairingStatus = { status: "pending" | "awaiting_install" | "completed" | "expired" | "denied" | "cancelled"; owner?: Owner; reason?: string };
 
@@ -676,7 +679,7 @@ async function adoptTargets(relayId: string, targets: Target[], engine: RelayEng
  * the others (the sidebar's entry for the service) and open in the agent window.
  * For clone-capable relays the card also shows the agent's latest request.
  */
-function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
+function RelayCard({ relay: stored, projects = [], status, signedIn, ownerTools, onChanged }: { relay: RelayView; projects?: readonly RelayProjectOption[]; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; ownerTools?: OwnerToolsState; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
   const [busy, setBusy] = useState(false);
   /* The last refused write: a target's own carries the control that asked. */
@@ -785,6 +788,7 @@ function RelayCard({ relay: stored, projects = [], status, signedIn, onChanged }
         <MeterLine label={t("externalRelay.lastOutcome")} value={<span data-external-relay-last-outcome="">{outcome}</span>} percent={null} color="" bar={false} />
         {alarm ? <MeterLine label={t("externalRelay.alarm")} value={<span data-external-relay-alarm={alarmKind ?? undefined} className="text-warning">{alarm}</span>} percent={null} color="" bar={false} /> : null}
         {progress ? <MeterLine label={t("externalRelay.lastProgress")} value={<span data-external-relay-last-progress="" title={progress.label}>{`${progressTarget} · ${clock(progress.at, locale)}`}</span>} percent={null} color="" bar={false} /> : null}
+        {ownerTools ? <OwnerToolsLine view={ownerTools} /> : null}
       </div>
       {relay.targets.length ? (
         <div className="flex min-w-0 flex-col">
@@ -847,7 +851,7 @@ export function ExternalRelaySection({ pairEngine = null, pairDisabled = false, 
         ) : null;
         const connected = state.relays.map((relay) => relay.origin);
         const cards = state.relays.map((relay) => (
-          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} onChanged={refresh} />
+          <RelayCard key={relay.id} relay={relay} projects={state.projects} status={state.status.find((row) => row.id === relay.id) ?? null} signedIn={signedIn} ownerTools={state.ownerTools} onChanged={refresh} />
         ));
         const pairing = <RelayPairing key="pairing" resume={resume} disabled={pairDisabled} known={known} connected={connected} onPaired={paired} onChanged={() => void refresh()} />;
         // The one-button connection leads while a built-in relay is still to connect.

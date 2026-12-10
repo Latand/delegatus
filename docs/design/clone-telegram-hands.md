@@ -331,6 +331,7 @@ R5 makes the agent the surface: the owner asks a seat, Legatus or the relay, the
 - **Switches:**
   - D0, the owner-tools switch: an action `owner_tools {on|off}` on `relay_owner_history` proposes the change. The owner approves it through the single-use approval path that `relay_trusted_requesters` already uses, and the change is audited.
   - D6b, the per-link memory switch: the same proposal and approval, from `LinkedSettingsDialog.tsx`'s link row or from a seat.
+  - As built in D0: a live owner-tier relay run, a designated seat (Legatus included) or the operator's own root conversation may propose. A trusted requester's run and a guest run are refused, live or settled, and so is a settled owner run. The proposal is a single-use link (`/#relay-owner-tools=<id>`) that lives ten minutes in the Viewer process; a restart forgets it and the link then answers `confirmation_expired`. The owner approves with the browser authority that approves trusted-requester proposals. Each approval appends one row to `external-relay/owner-tools-audit.jsonl` (state before and after, who proposed, who approved, when) before `switches.json` changes. Code: `src/lib/externalRelay/ownerToolsSwitch.ts`, `src/components/externalRelay/OwnerTools.tsx`.
 - **State shown:** the pairing row in Settings, under External relay (`ExternalRelaySection.tsx`), shows:
   - D0: the owner-tools state, read-only, with the pending proposal if any.
   - D3: a Business line with Celestia's feature state and confirmed sends today against the cap.

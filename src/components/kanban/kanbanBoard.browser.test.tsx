@@ -53261,6 +53261,121 @@ describe("relay requester enrolment on the board", () => {
   }, 180_000);
 });
 
+describe("relay owner-tools switch in the pairing row", () => {
+  // clone-telegram-hands.md D0: the switch is read-only in the pairing row; an agent's proposal opens the owner's approval.
+  browserTest("shows the switch, an agent's open proposal and its approval at phone, tablet and desktop widths", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "relay-owner-tools");
+    fs.mkdirSync(out, { recursive: true });
+    const build = fs.mkdtempSync(path.join(os.tmpdir(), "owner-tools-board-"));
+    const server = await serveEvidenceFixture(build);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: { frame: string; width: number; lang: string; scheme: string; overflow: boolean; clipped: number; shortControls: number }[] = [];
+    try {
+      for (const width of [1440, 834, 390]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
+          ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        try {
+          await context.addInitScript(locale => {
+            localStorage.setItem("llv_lang", locale);
+            const network = window.fetch.bind(window);
+            let fetcher = network;
+            Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+              fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+                return url.pathname.startsWith("/api/external-relay") ? network(input, init) : next(input, init);
+              }) as typeof fetch;
+            } });
+          }, lang);
+          const proposalId = "b".repeat(48);
+          const expiresAt = "2030-10-01T08:10:00Z";
+          const target = { id: "fixture-clone", name: "Workshop clone", answered_by: "install", fallback: "none",
+            enabled: true, engine: "codex", model: "gpt-5.4", effort: null, project: null, concurrency: 1, hardCapMinutes: 30 };
+          const relay = { id: "fixture-relay", origin: "https://relay.example", name: "Chat relay", description: "",
+            owner: { namespace: "telegram", id: "owner", display_name: "Owner", handle: null }, pairedAt: "2026-12-10T08:00:00Z", paused: false, targets: [target] };
+          let ownerTools: { enabled: boolean; pending: null | { state: "on"; expiresAt: string; confirmationPath: string } } =
+            { enabled: false, pending: { state: "on", expiresAt, confirmationPath: `/#relay-owner-tools=${proposalId}` } };
+          const approvals: unknown[] = [];
+          await context.route("**/api/external-relay**", async route => {
+            const req = route.request();
+            const url = new URL(req.url());
+            const send = (json: unknown, status = 200) => route.fulfill({ status, json });
+            if (url.pathname === "/api/external-relay") return send({ relays: [relay], pending: [], ownerTools,
+              status: [{ id: relay.id, state: { state: "polling", lastOutcome: null, lastOutcomeAt: null, lastProgress: null }, running: {} }] });
+            if (url.pathname === "/api/external-relay/known") return send({ known: [] });
+            if (url.pathname !== "/api/external-relay/owner-tools") return send({}, 404);
+            if (req.method() === "POST") {
+              approvals.push(req.postDataJSON());
+              ownerTools = { enabled: true, pending: null };
+              return send({ state: "on", changed: true });
+            }
+            return url.searchParams.get("proposal") === proposalId
+              ? send({ state: "on", current: "off", proposer: "owner-relay", expiresAt }) : send({ error: "confirmation_expired" }, 410);
+          });
+          const page = await context.newPage();
+          await page.goto(server.base);
+          await page.locator(phone ? "[data-mobile2-shell], [data-mobile-shell], [data-phone-card]" : "[data-kanban-board]").first().waitFor();
+          await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-external-relay-settings")));
+          const card = page.locator(`[data-external-relay="${relay.id}"]`);
+          const frame = async (name: string, shown = card) => {
+            const filename = `${width}-${lang}-${scheme}-${name}.png`;
+            const measurement = await shown.evaluate((element, phone) => {
+              const owned = "[data-external-relay-owner-tools-pending], [data-owner-tools-confirm]";
+              return {
+                overflow: [...element.querySelectorAll<HTMLElement>(owned)].some(node => node.scrollWidth > node.clientWidth + 1),
+                // No line of the owner-tools state or its proposal is cut or pushed past the viewport.
+                clipped: [...element.querySelectorAll("[data-external-relay-owner-tools], [data-external-relay-owner-tools-pending], [data-owner-tools-confirm] p")]
+                  .filter(node => node.scrollWidth > node.clientWidth + 1 || node.getBoundingClientRect().right > innerWidth + 0.5).length,
+                shortControls: phone ? [...element.querySelectorAll("[data-external-relay-owner-tools-pending] a, [data-owner-tools-confirm] button")]
+                  .filter(control => control.getBoundingClientRect().height < 44).length : 0,
+              };
+            }, phone);
+            expect(measurement).toEqual({ overflow: false, clipped: 0, shortControls: 0 });
+            await shown.screenshot({ path: path.join(out, filename) });
+            readings.push({ frame: filename, width, lang, scheme, ...measurement });
+          };
+          const state = card.locator("[data-external-relay-owner-tools]");
+          await state.waitFor();
+          expect(await state.getAttribute("data-external-relay-owner-tools")).toBe("off");
+          expect(await state.textContent()).toBe(translate(lang, "externalRelay.ownerTools.off"));
+          // Read-only: the pairing row offers no switch for owner tools.
+          expect(await card.locator("[role=switch][data-external-relay-owner-tools]").count()).toBe(0);
+          const pending = card.locator('[data-external-relay-owner-tools-pending="on"]');
+          expect((await pending.textContent())!.startsWith(translate(lang, "externalRelay.ownerTools.pendingOn", { time: "" }).split("·")[0]!.trim())).toBe(true);
+          await frame("1-pending");
+          const review = pending.locator("[data-external-relay-owner-tools-review]");
+          await (phone ? review.tap() : review.click());
+          const panel = page.locator("[data-owner-tools-proposal]");
+          const confirm = panel.locator('[data-owner-tools-confirm="on"]');
+          await confirm.waitFor();
+          expect(await panel.count()).toBe(1);
+          await confirm.getByText(translate(lang, "externalRelay.ownerTools.proposer.owner-relay"), { exact: true }).waitFor();
+          await confirm.getByText(translate(lang, "externalRelay.ownerTools.proposal.leadOn"), { exact: true }).waitFor();
+          expect(await confirm.locator("button").allTextContents()).toEqual([translate(lang, "common.cancel"), translate(lang, "externalRelay.ownerTools.proposal.on")]);
+          expect(approvals).toEqual([]);
+          await frame("2-approval", panel);
+          const approve = confirm.locator("[data-owner-tools-approve]");
+          await (phone ? approve.tap() : approve.click());
+          await panel.getByText(translate(lang, "externalRelay.ownerTools.savedOn"), { exact: true }).waitFor();
+          expect(approvals).toEqual([{ confirmed: true, proposalId }]);
+          await card.locator('[data-external-relay-owner-tools="on"]').waitFor({ timeout: 15_000 });
+          expect(await card.locator("[data-external-relay-owner-tools-pending]").count()).toBe(0);
+          await frame("3-approved");
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
+      expect(readings).toHaveLength(36);
+    } finally {
+      await browser.close();
+      server.stop();
+      sockets.close();
+      fs.rmSync(build, { recursive: true, force: true });
+    }
+  }, 300_000);
+});
+
 describe("one set of hints and one row of controls: priority hints belong to the Inbox, the pane's «…» keeps its line, the command has one copy", () => {
   /*
    * Rendered evidence for what the phone and the desktop disagreed on in the

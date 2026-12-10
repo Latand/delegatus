@@ -185,6 +185,37 @@ function readAuthorityStore(): RelayStore | null {
   } catch { return null; }
 }
 
+/**
+ * Whom a relay run answered in this conversation, live or settled: "guest"
+ * for a guest delivery or a guest handoff launch, "requester" for a trusted
+ * requester's turn, "owner" for the paired owner's, null when no relay run
+ * names the conversation. Reads only; an unreadable ledger proves nothing.
+ * One requester or guest turn marks the conversation for good, because the
+ * operator-origin stamp it was launched with cannot tell those principals apart.
+ */
+export function relayRunPrincipal(conversationId: string): "owner" | "requester" | "guest" | null {
+  if (ownerRelayHandoffOnlyGrant(conversationId)) return "guest";
+  let principal: "owner" | null = null;
+  try {
+    const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8")) as RunLedger;
+    if (ledger.v !== 1 || !Array.isArray(ledger.runs)) return null;
+    let store: RelayStore | null | undefined;
+    for (const run of ledger.runs) {
+      if (!run.ownerTurn || run.ownerTurn.prototype || run.conversationId !== conversationId) continue;
+      if (guestOwnerTurn(run.ownerTurn) && !verifiedGuestHandoff(run)) return "guest";
+      if (run.ownerTurn.entry) { if (run.ownerTurn.entry.tier === "requester") return "requester"; }
+      else {
+        // A row from before entries were saved: its current grant decides, and no provable grant fails closed.
+        store ??= readAuthorityStore();
+        const relay = store?.relays.find(item => item.id === run.relayId);
+        if (!relay || currentRunEntry(run, relay, store!.relays)?.tier !== "owner") return "requester";
+      }
+      principal = "owner";
+    }
+  } catch { return null; }
+  return principal;
+}
+
 export function hasRequesterRelayCustody(conversationId: string): boolean {
   return conversationRelayAuthority(conversationId)?.requester === true;
 }

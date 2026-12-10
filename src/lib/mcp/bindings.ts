@@ -6443,6 +6443,8 @@ async function relayClones(args: McpToolArgs, control: ViewerControlDependencies
 }
 
 async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDependencies, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  if (args.action === "owner_tools") return proposeOwnerToolsSwitch(args, control, context);
+  if (args.state !== undefined) throw new McpToolRefusal("state is only for action owner_tools.", { code: "invalid_arguments", retryable: false });
   if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
   if (ownerHistoryFilterKeys.some(key => args[key] !== undefined)
     && (args.action !== "messages" || !ownerHistoryFiltersSchema.safeParse(args).success)) {
@@ -6460,6 +6462,23 @@ async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDepend
     if (args.action !== "media" || answer.status !== "in_progress" || Date.now() + 3500 >= deadline) return redactPayload(answer);
     await ownerMediaPause(Math.min(1000, Math.max(1, Number(answer.retryAfterSeconds) || 1) * 1000), undefined, { signal: context?.signal });
   }
+}
+
+/*
+ * D0 (docs/design/clone-telegram-hands.md §5): an agent proposes the
+ * owner-tools switch and the installation owner approves it in the browser,
+ * through the same single-use approval the trusted requesters use. The route
+ * decides who may propose; this binding forwards only the value and the
+ * caller's capability. A live owner relay run reaches it too, because the
+ * owner may ask the relay; the route refuses requester and guest runs.
+ */
+async function proposeOwnerToolsSwitch(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  context?.signal?.throwIfAborted();
+  context?.assertCaller?.();
+  const extra = Object.keys(args).filter(key => !["action", "state", "clientRequestId"].includes(key) && args[key] !== undefined);
+  if ((args.state !== "on" && args.state !== "off") || extra.length)
+    throw new McpToolRefusal("owner_tools takes only state on or off.", { code: "invalid_arguments", retryable: false });
+  return dispatchControl(control)("/api/external-relay/owner-tools/proposal", { state: args.state }, callerCapabilityHeaders(), context);
 }
 
 /*
