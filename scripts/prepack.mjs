@@ -55,6 +55,12 @@ if (process.versions.bun) {
 function runNextBuild() {
   return new Promise((resolve, reject) => {
     const env = { ...withoutUnsupportedApiCredentials(process.env), LLV_STANDALONE: "1" };
+    const nodeOptions = env.NODE_OPTIONS ?? "";
+    // Keep quoted values together when looking for a caller's heap limit.
+    const options = nodeOptions.match(/(?:[^" ]|"(?:[^"\\]|\\.)*")+/g) ?? [];
+    if (!options.some((option) => /^--max[-_]old[-_]space[-_]size(?:=|$)/.test(option.replaceAll('"', "")))) {
+      env.NODE_OPTIONS = ["--max-old-space-size=6144", nodeOptions].filter(Boolean).join(" ");
+    }
     for (const key of Object.keys(env)) {
       if (key.startsWith("__NEXT_PRIVATE_")) delete env[key];
     }
