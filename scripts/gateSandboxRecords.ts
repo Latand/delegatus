@@ -7,7 +7,7 @@ import { GATE_ALLOCATION_FILE, GATE_OWNER_FILE, isSandboxJournal, LOCAL_GATE_SAN
 import { cpuOwnerIdentity } from "../src/lib/runtime/signalSandboxContext";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { retentionProcessScan } from "../src/lib/selfUpdate/retentionInspection";
-import { scanProcesses } from "../src/lib/tempSweep";
+import { procBackend } from "../src/lib/proc";
 
 const allocations = new Map<string, { identity: SandboxIdentity; journal: string }>();
 const identityKey = (row: SandboxIdentity) => JSON.stringify([row.directory, row.dev, row.ino, row.generation]);
@@ -26,13 +26,21 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
   const current = fs.realpathSync(directory);
   const strict = process.platform === "linux" ? retentionProcessScan(current) : null;
   if (strict?.uncertain?.length) throw new Error("gate sandbox process inventory is incomplete");
-  const inventory = scanProcesses("/proc", [current]);
-  if (inventory.unverified) throw new Error("gate sandbox process inventory is incomplete");
   const processes = new Map<number, { paths: string[] }>();
-  for (const proc of [...(strict?.processes ?? []), ...inventory.processes]) {
+  const addProcessPath = (pid: number, file: string) => {
+    const row = processes.get(pid) ?? { paths: [] };
+    row.paths.push(file);
+    processes.set(pid, row);
+  };
+  for (const proc of strict?.processes ?? []) {
     const prior = processes.get(proc.pid);
     if (prior) prior.paths.push(...proc.paths);
     else processes.set(proc.pid, { paths: [...proc.paths] });
+  }
+  if (process.platform !== "linux") {
+    if (procBackend.name === "windows") throw new Error("gate sandbox process inventory cannot prove file holders on this host");
+    for (const proc of procBackend.listProcesses()) if (proc.cwd) addProcessPath(proc.pid, proc.cwd);
+    procBackend.scanFdTargetsUnder(current, (target, pid) => addProcessPath(pid, target));
   }
   // A live UNIX socket can survive without a workspace file descriptor or
   // cwd. Its pathname remains in this kernel table while a process holds it.

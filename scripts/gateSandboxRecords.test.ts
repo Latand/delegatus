@@ -2,8 +2,8 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { spawn, spawnSync } from "node:child_process";
 import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./gateSandboxRecords";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
 import { createHookFixture } from "./local-gate.fixture";
@@ -13,6 +13,18 @@ const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 afterEach(() => {
   for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("gate sandbox inventory imports without resolving operator state", () => {
+  const env = { ...process.env };
+  delete env.LLV_STATE_DIR;
+  delete env.LLV_STATE_OWNER;
+  delete env.LLV_GATE_STATE_DIR;
+  delete env.DELEGATUS_STATE_DIR;
+  const result = spawnSync(process.execPath, ["-e", 'await import("./scripts/gateSandboxRecords.ts")'], {
+    cwd: root, env, encoding: "utf8", timeout: 15_000,
+  });
+  expect({ status: result.status, stderr: result.stderr }).toMatchObject({ status: 0 });
 });
 
 test("release retains a workspace while another process holds its payload, then reclaims it", async () => {
