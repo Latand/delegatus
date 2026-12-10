@@ -36,6 +36,7 @@ export function* inlineLinks(source: string): Generator<InlineLink> {
   const brackets: number[] = [];
   const tokens = /^(?:[ \t>]*>)? {0,3}(?:(`{3,})(?!`)([^`\n]*)$|(~{3,})([^\n]*))|\\[\s\S]|`+|!?\[|\]|\n/gm;
   const linePrefix = /([ \t]*)(?:(\r?(?=\n|$))|([-+*]|\d{1,9}[.)])([ \t]+|(?=\r?(?:\n|$))))?/y;
+  const thematicBreak = /([*-])(?:[ \t]*\1){2,}[ \t]*(?=\r?(?:\n|$))/y;
   let afterBlankOrCode = true;
   let listIndent = 0;
   const skipIndentedCode = (start: number) => {
@@ -55,6 +56,9 @@ export function* inlineLinks(source: string): Generator<InlineLink> {
     }
     afterBlankOrCode = false;
     if (bullet && !listIndent) {
+      // Thematic breaks take precedence over list markers.
+      thematicBreak.lastIndex = start + leading.length;
+      if (thematicBreak.test(source)) return;
       const markerEnd = indent + bullet.length;
       const gap = indentColumns(padding, markerEnd) - markerEnd;
       listIndent = markerEnd + (gap >= 1 && gap <= 4 ? gap : 1);

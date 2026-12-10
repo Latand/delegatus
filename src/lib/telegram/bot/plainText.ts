@@ -7,12 +7,12 @@ type LinkEntity = { offset: number; length: number } & (
 export interface MessageText { text: string; entities?: LinkEntity[]; parse_mode?: "HTML" }
 
 // Capture the authority of explicit URLs, bare dotted names and IPv6 literals.
-// Consume the path and query so their contents aren't read as other hosts.
+// Consume the path and query up to surrounding punctuation, including Unicode quotes.
 const LABEL_ADDRESSES = new RegExp(
   /(?<![\p{L}\p{M}\p{N}_%-])/.source + "(?:"
-  + /(?:[a-z][a-z\d+.-]*:)?\/\/([^\s/?#<>()"',;`]*)/.source + "|"
+  + /(?:[a-z][a-z\d+.-]*:)?\/\/([^\s\p{Quotation_Mark}/?#<>(),;`]*)/u.source + "|"
   + /((?:[\w.%+-]+(?::[\w.%+-]*)?@)?(?:\[[\da-f:.]+\]|[\p{L}\p{M}\p{N}_%-]+(?:[.。．｡][\p{L}\p{M}\p{N}_%-]+)+[.。．｡]?)(?::\d+)?)/u.source
-  + ")" + /(?:[/?#][^\s<>()"',;`]*)?/.source,
+  + ")" + /(?:[/?#][^\s\p{Quotation_Mark}<>(),;`]*)?/u.source,
   "giu",
 );
 

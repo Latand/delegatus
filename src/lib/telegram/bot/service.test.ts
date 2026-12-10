@@ -1524,7 +1524,7 @@ test("plain sends expose both addresses for a different host and link same-host 
     `[example.org](${withUserInfo.href})`,
     `[site](${url.replace("://", "://@")})`,
   ].join("\n");
-  const sameHost = "Official site: example.org (https://EXAMPLE.org/docs/file.md)";
+  const sameHost = "Official site: example.org “https://EXAMPLE.org/docs/file.md”、“https://example.org”";
   const text = `${literal} ${sameHost} site 1`;
   transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
   await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
@@ -1534,6 +1534,14 @@ test("plain sends expose both addresses for a different host and link same-host 
     { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
     { type: "text_link", offset: text.length - 1, length: 1, url },
   ] });
+});
+
+test("plain sends keep quoted URLs with conflicting hosts literal", async () => {
+  await allowedTeam();
+  const text = "[Sources: “https://example.org/docs”、“https://bank.example”](https://example.org)";
+  transport.script("sendMessage", ok({ message_id: 85, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "quoted-link-host", text });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{ chat_id: TEAM.id, text }]);
 });
 
 test("plain sends link indented list items and prose while keeping indented code literal", async () => {
@@ -1551,6 +1559,8 @@ test("plain sends link indented list items and prose while keeping indented code
       text: `1. a\n\n    - docs\nOutside\n\n    ${link}\n\t${link}`,
       entities: [{ type: "text_link", offset: 12, length: 4, url }] },
     { source: `    ${link}\n\t${link}`, text: `    ${link}\n\t${link}` },
+    { source: "* * *\n\n    [x](tg://user?id=5)", text: "* * *\n\n    [x](tg://user?id=5)" },
+    { source: `-\t- -\r\n\r\n\t${link}`, text: `-\t- -\r\n\r\n\t${link}` },
   ];
   for (const [index, { source, text, entities }] of cases.entries()) {
     transport.script("sendMessage", ok({ message_id: 130 + index, date: T0 }));
