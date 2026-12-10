@@ -674,7 +674,11 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
             check(await words(close) === translate(lang, "orchPanel.stuckClose"), `the close reads «${await words(close)}»`);
             await close.click();
             const reasonField = stuck.locator("[data-orchestrator-close-stuck-reason]");
-            await read("close reason", reasonField);
+            // A textarea carries its prefilled reason as a value, which has no text ink to measure.
+            await reasonField.waitFor({ timeout: 20_000 });
+            const reasonText = (await reasonField.inputValue()).trim();
+            text["close reason"] = reasonText;
+            check(reasonText.length > 0 && await reasonField.isVisible(), "the close confirm has no visible prefilled reason");
             await read("close confirm", stuck.locator("[data-orchestrator-close-stuck-submit]"));
             check(closes.length === 0, "opening the confirm closed the intent");
             await frame("stuck-confirm");
