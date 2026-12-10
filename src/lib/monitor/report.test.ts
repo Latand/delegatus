@@ -445,7 +445,7 @@ test("the operator requests section precedes the task page, stays bounded and ne
     return { id, title: `Request ${index} ${"long title ".repeat(20)}`, status: "inbox" as const, owned: false, updatedAt: askedAt, ...(hold ? { hold } : {}) };
   });
   const input = { project: PROJECT, now, state: emptySeatTickState(), workerAsksObserved: true, decisionForms: { rows: [], count: 0 },
-    tasks: withOperatorRequests([...tasks].reverse(), rows, [], now) } as unknown as SeatTickCheckInput;
+    tasks: withOperatorRequests([...tasks].reverse(), rows, () => [], now) } as unknown as SeatTickCheckInput;
   const requestPage = seatTickRequestPage(input)!;
   const [header, ...lines] = requestPage.lines;
   expect(header).toStartWith("Operator requests: 12 without movement over 48 h and no choice, 0 queued, 0 waiting for the operator, 0 moving.");
@@ -465,7 +465,7 @@ test("the operator requests section precedes the task page, stays bounded and ne
   expect(text).not.toContain(quote);
 
   /* A project with no marked task gets the wake it got before. */
-  const unmarked = withOperatorRequests(tasks, new Map(), [], now);
+  const unmarked = withOperatorRequests(tasks, new Map(), () => [], now);
   expect(unmarked).toBe(tasks);
   expect(seatTickRequestPage({ ...input, tasks: unmarked })).toBeUndefined();
   expect(seatTickWakeMessage({ ...base, requestPage: undefined })).toBe(seatTickWakeMessage(base));

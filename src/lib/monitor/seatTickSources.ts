@@ -112,7 +112,7 @@ import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
 import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
-import { withOperatorRequests } from "./operatorRequests";
+import { markedRequests, reagedOperatorRequests, withOperatorRequests, type MarkedRequest, type TaskLanes } from "./operatorRequests";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -3042,7 +3042,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
     priority: task.priority, createdAt: task.createdAt, dueHistory: task.dueHistory,
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  })), sourceById, hotLanes, now);
+  })), sourceById, seatTaskLanes(hotLanes), now);
   const ownLanes = performanceSpans.sync("seat-tick.project", () => ownSettledLanes(
     input.project, input.seat, input.state.announcedLanes ?? [], projectRows(hotLanes, input.project), !!seatTickCatchUp({ ...input, now, settings })), hotLanes.length);
   const openIds = openSeatPipelineIds(hotLanes);
@@ -3062,6 +3062,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
       pipelinesSource: hotLanes, tasksSource: sourceTasks, project: input.project,
       seatKey: seatInputKey(input.seat), announcedKey,
       aliasesKey: `${projectRowsAliasKey(hotLanes)}\0${projectRowsAliasKey(sourceTasks)}`, pipelines, tasks, ownLanes,
+      requests: markedRequests(tasks, sourceById),
       linkedKey: linked ? JSON.stringify(linked) : null,
       openIds, openTasks, pausedLanes: hotLanes.filter(lane => lane.state === "paused" && canonicalProject(lane.project) === input.project),
       pipelineById: new Map(pipelines.map(pipeline => [pipeline.id, pipeline])),
@@ -3083,6 +3084,7 @@ type SeatTickRefreshCache = {
   linkedKey: string | null;
   pipelines: SeatTickPipelineInput[];
   tasks: SeatTickTaskInput[];
+  requests: readonly MarkedRequest[];
   ownLanes: SeatTickOwnLaneInput[];
   openIds: Set<string>;
   openTasks: Set<string>;
@@ -3143,8 +3145,8 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     && input.pullRequests === cache.pullRequests && input.pullRequestsUnavailable === cache.pullRequestsUnavailable
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
   /* An operator request ages with the clock while its row stands still. */
-  const tasks = cache.tasks.some(task => task.operatorRequest)
-    ? withOperatorRequests(cache.tasks, new Map(projectRows(cache.tasksSource, input.project).map(task => [task.id, task] as const)), cache.pipelinesSource, now)
+  const tasks = cache.requests.length
+    ? reagedOperatorRequests(cache.tasks, cache.requests, seatTaskLanes(cache.pipelinesSource), now)
     : cache.tasks;
   const refreshed: SeatTickCheckInput = {
     ...input, now, pipelines, tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
@@ -3153,7 +3155,7 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
     changeFingerprint: fingerprintStable ? cache.fingerprint : seatTickFingerprint(pipelines, cache.tasks, input.children,
       input.pullRequests, input.pullRequestsUnavailable, cache.ownLanes, input.settledDeploys ?? [], input.settledMaintenance ?? []),
   };
-  seatTickRefreshCache.set(refreshed, { ...cache, pipelines, children: input.children, pullRequests: input.pullRequests,
+  seatTickRefreshCache.set(refreshed, { ...cache, pipelines, tasks, children: input.children, pullRequests: input.pullRequests,
     pullRequestsUnavailable: input.pullRequestsUnavailable, settledDeploys: input.settledDeploys,
     settledMaintenance: input.settledMaintenance, pipelineById: pauseChanged
       ? new Map(pipelines.map(pipeline => [pipeline.id, pipeline])) : cache.pipelineById,
@@ -3333,6 +3335,12 @@ function seatTaskPipelineIds(tasks: readonly BoardTask[], pipelines: readonly Pi
   const linked = new Map<string, Pipeline>();
   for (const task of tasks) for (const lane of held.taskLanes.get(task.id) ?? []) linked.set(lane.id, lane);
   return projectTaskPipelineIds(tasks, [...linked.values()].sort((left, right) => held.order.get(left)! - held.order.get(right)!));
+}
+/** The lanes naming a task, from the index the prepared rows already keep. */
+function seatTaskLanes(pipelines: readonly Pipeline[]): TaskLanes {
+  const held = Object.isFrozen(pipelines) ? projectRowsCache.get(pipelines) : undefined;
+  return held?.complete ? taskId => held.taskLanes.get(taskId) ?? []
+    : taskId => pipelines.filter(lane => lane.taskIds?.includes(taskId));
 }
 function openSeatPipelineIds(pipelines: readonly Pipeline[]): Set<string> {
   const held = Object.isFrozen(pipelines) ? projectRowsCache.get(pipelines) : undefined;
@@ -3639,7 +3647,7 @@ async function gatherSeatTickInputWork(
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     /* The guard is the guarantee; this only saves wakes (M.4). */
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  })), sourceById, hotLanes, now);
+  })), sourceById, seatTaskLanes(hotLanes), now);
 
   const announcedLanes = retainedLaneAnnouncements(state.announcedLanes ?? [], projectRows(hotLanes, canonical), canonical, seat, now, policy.backlogAfterMs);
   const ownLanes = performanceSpans.sync("seat-tick.project",
@@ -3784,6 +3792,7 @@ async function gatherSeatTickInputWork(
       seatKey: seatInputKey(seat),
       announcedKey: announcedLaneKey(gathered.state, seatTickCatchUp(gathered)?.key ?? null),
       aliasesKey: `${projectRowsAliasKey(hotLanes)}\0${projectRowsAliasKey(hotTasks)}`, pipelines, tasks, ownLanes,
+      requests: markedRequests(tasks, sourceById),
       linkedKey: linked ? JSON.stringify(linked) : null,
       openIds: openPipelineIds, openTasks,
       pipelineById: new Map(pipelines.map(pipeline => [pipeline.id, pipeline])),

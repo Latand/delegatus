@@ -60,7 +60,6 @@ describe("movement", () => {
       [task({ assignments: [assignment("linked", later, { launchId: "launch-one" })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "operator" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "legatus", conversationId: "conversation_legatus" }) })] }), []],
-      [task({ prototypeReviews: [round({ decision: answer(later, { kind: "member", memberId: "member-owner" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later) })] }), []],
     ];
     for (const [row, lanes] of sources) expect(movedAt(row, lanes)).toBe(iso(later));
@@ -78,6 +77,7 @@ describe("movement", () => {
       task({ operatorRequest: { ...task().operatorRequest!, lastAskedAt: iso(later) } }),
       task({ assignments: [assignment("failed", later), assignment("linked", later)] }),
       task({ prototypeReviews: [round({ decision: answer(later, { kind: "agent", conversationId: "conversation_seat" }) })] }),
+      task({ prototypeReviews: [round({ decision: answer(later, { kind: "member", memberId: "member-colleague" }) })] }),
     ];
     for (const row of edits) expect(movedAt(row, [stalledLane])).toBe(iso(ASKED));
     const moved = patchTask([task()], ID, { status: "assigned" }, iso(later));
@@ -150,7 +150,7 @@ describe("states", () => {
   });
 });
 
-describe("a seat decision form that names the task", () => {
+describe("a decision form that asks about the task", () => {
   const form = (over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
     id: "prototype:seat", kind: "prototype", title: "Which first", line: "Choose one", since: iso(ASKED + DAY), taskId: null,
     subject: { reviewId: "pr_seat" }, target: null, stale: false, evidence: [], ...over,
@@ -161,6 +161,16 @@ describe("a seat decision form that names the task", () => {
     for (const named of [form({ question: `Task ${ID}: start now?` }), form({ title: "Start 1a2b3c4d now?" }), form({ options: ["Keep 1a2b3c4d waiting"] })]) {
       expect(operatorRequestAgeing(task(), [], [named], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + DAY) } });
     }
+  });
+
+  test("an undecided round counts only while the read form source lists it as waiting", () => {
+    const waiting = form({ id: "prototype:task", taskId: ID, since: iso(ASKED + HOUR) });
+    const row = task({ prototypeReviews: [round()] });
+    expect(operatorRequestAgeing(row, [], [waiting], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + HOUR) } });
+    expect(operatorRequestAgeing(row, [], [], now)).toMatchObject({ state: "aged", choice: null });
+    expect(operatorRequestAgeing(row, [], null, now)!.state).toBe("asked");
+    const held = { ...row, hold: hold({ until: iso(ASKED + 5 * DAY) }) };
+    expect(operatorRequestAgeing(held, [lane()], [], now)).toMatchObject({ state: "queued", choice: { until: iso(ASKED + 5 * DAY) } });
   });
 
   test("counts for nothing when unread, answered, of another kind or naming another task", () => {

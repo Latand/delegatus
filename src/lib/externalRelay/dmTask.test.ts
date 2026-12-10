@@ -267,7 +267,9 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
   await reply(await claimThroughRelay(press), !author.is_owner);
   const [task] = newTasks();
   const url = `${publicAddress}/#task=${task!.id}`;
-  expect(task).toMatchObject({ project: atlas, status: "assigned", operatorRequest: { via: "telegram-dm", askedAt: stamp } });
+  expect(task).toMatchObject({ project: atlas, status: "assigned" });
+  if (author.is_owner) expect(task!.operatorRequest).toMatchObject({ via: "telegram-dm", askedAt: stamp });
+  else expect(task!.operatorRequest).toBeUndefined();
   expect(completions.at(-1)).toEqual({
     lease_id: press.lease_id, outcome: "answered", duration_ms: 0,
     answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
@@ -378,6 +380,7 @@ test("a live trusted requester reaches only the granted project as an owner requ
   const allowed = await reply(claim(trusted));
   expect(allowed.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
+  expect(newTasks()[0]!.operatorRequest).toBeUndefined();
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
 });
 

@@ -326,7 +326,8 @@ interface TaskOperatorRequest {
    (`seatTick.ts:1518-1525`). A team member's create is never stamped.
    `via: "board"`.
 2. `dmTask.ts:426` (Telegram DM to the relay). `via: "telegram-dm"`,
-   `askedAt` = the DM's time.
+   `askedAt` = the DM's time. Only the owner's DM is stamped; a trusted
+   requester's card, granted for one project, carries no mark.
 3. `create_task` from a verified owner relay (`bindings.ts:2621`). `via:
    "owner-relay"`.
 
@@ -412,7 +413,9 @@ operator owes a move and has not asked.
 
 A seat decision form (`seat-decisions` rows) counts when it names the task's
 id and the tick's form source was read in this check
-(`seatTickFormPage`, `src/lib/monitor/seatTickForms.ts:5-29`). When that source
+(`seatTickFormPage`, `src/lib/monitor/seatTickForms.ts:5-29`). The same read
+decides a round on the task: it counts while that source lists a waiting row
+for the task, so a withdrawn round stops counting. When that source
 was skipped, as in both wakes read on 2026-12-09, only the round on the task
 row counts and the row says "form source not read".
 
@@ -692,8 +695,9 @@ Acceptance criteria:
 - **A1.2** The owner's move of an unmarked task from `inbox` to `assigned`
   stamps it with the move's time; a member's move does not; a move of a marked
   task leaves its marker as it was.
-- **A1.3** A Telegram DM task carries `via: "telegram-dm"` with `askedAt` equal
-  to the DM's time; a replay of the same DM yields one task with one marker.
+- **A1.3** The owner's Telegram DM task carries `via: "telegram-dm"` with
+  `askedAt` equal to the DM's time; a replay of the same DM yields one task with
+  one marker. A trusted requester's DM task carries none.
 - **A1.4** A `create_task` from a verified owner relay carries
   `via: "owner-relay"`; the same call from an ordinary agent carries none.
 - **A1.5** Declarations follow the caller table. The seat and Legatus are

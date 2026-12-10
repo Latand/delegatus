@@ -3235,4 +3235,26 @@ describe("operator requests in the wake", () => {
     const unread = wakeOf({ tasks, workerAsksObserved: false }).verdict.requestPage!;
     expect(unread.rows[0]!.line).toContain("| form source not read |");
   });
+
+  test("a round on the task row counts as asked only while the read form source lists it as waiting", () => {
+    const movedAt = iso(NOW - 3 * DAY);
+    const asked = requested("request-asked", 3, { ageing: { state: "asked", movedAt, choice: { kind: "asked", since: movedAt } } });
+    const tasks = [asked, requested("request-aged", 5)];
+    const waiting = { id: "prototype:task", kind: "prototype" as const, title: "Which first", line: "Choose", since: movedAt,
+      taskId: "request-asked", subject: { reviewId: "pr_task" }, target: null, stale: false, evidence: [] };
+
+    const listed = wakeOf({ tasks, decisionForms: { rows: [waiting], count: 1 }, workerAsksObserved: true }).verdict;
+    expect(requestRows(listed)).toEqual(["request-aged"]);
+    expect(listed.requestPage!.lines[0]).toContain("1 waiting for the operator");
+
+    /* Withdrawn: the round stays undecided on the task, and no row waits. */
+    const withdrawn = wakeOf({ tasks, decisionForms: { rows: [], count: 0 }, workerAsksObserved: true }).verdict;
+    expect(requestRows(withdrawn)).toEqual(["request-aged", "request-asked"]);
+    expect(withdrawn.requestPage!.lines[0]).toContain("0 waiting for the operator");
+
+    const unread = wakeOf({ tasks, workerAsksObserved: false }).verdict;
+    expect(requestRows(unread)).toEqual(["request-aged"]);
+    expect(unread.requestPage!.lines[0]).toContain("1 waiting for the operator");
+    expect(unread.requestPage!.rows[0]!.line).toContain("| form source not read |");
+  });
 });

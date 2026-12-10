@@ -4147,6 +4147,9 @@ test("both builders carry the operator mark and its ageing, from rows the check 
   const startedAt = new Date(NOW - 3 * DAY_MS).toISOString();
   const worked = lane({ id: "pipeline_request", taskIds: ["task_marked"], createdAt: askedAt, state: "completed", closedAt: startedAt,
     runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", conversationId: STAGE_CONVERSATION, startedAt, completedAt: startedAt }] }] });
+  /* Frozen as the published rows are, so the reuse path reads the task index. */
+  Object.freeze(worked.taskIds);
+  Object.freeze(worked);
   const run = async (marked: boolean) => {
     let tasks = [boardCard({ id: "task_marked", status: "inbox", ...(marked ? { operatorRequest } : {}) }), boardCard({ id: "task_plain" })];
     const reads = { tasks: 0, pipelines: 0, archived: 0 };
@@ -4167,7 +4170,8 @@ test("both builders carry the operator mark and its ageing, from rows the check 
     const frozen = refreshSeatTickInput(gathered, ports);
     now = NOW;
     const reused = refreshSeatTickInput(frozen, ports);
-    return { gathered, refreshed, reused, reads };
+    const again = refreshSeatTickInput(reused, ports);
+    return { gathered, refreshed, reused, again, reads };
   };
   const marked = await run(true);
   const ageing = (state: string) => ({ state, movedAt: startedAt, choice: null });
@@ -4176,6 +4180,8 @@ test("both builders carry the operator mark and its ageing, from rows the check 
   expect(row(marked.gathered).ageing).toEqual(ageing("moving") as never);
   expect(row(marked.refreshed).ageing).toEqual(ageing("aged") as never);
   expect(row(marked.reused).ageing).toEqual(ageing("aged") as never);
+  /* Nothing aged further, so the cached rows are handed on untouched. */
+  expect(marked.again.tasks).toBe(marked.reused.tasks);
   expect(JSON.stringify(marked.gathered.tasks)).not.toContain("words only get_task returns");
 
   const plain = await run(false);
