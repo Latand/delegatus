@@ -2,7 +2,8 @@ import { redactRequesterCodeText } from "./requesterEnrolmentContract";
 import { z } from "zod";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withHistoryDeadline, type HistoryClock } from "./historyDeadline";
-import { isTimeZone, operatorTimeZone } from "@/lib/operator/settings";
+import { isTimeZone, operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { translate } from "@/lib/i18n/core";
 import { ExternalRelayError, relayCall } from "./client";
 import { ownerHistoryDecimalCursor, ownerHistoryFilterKeys, ownerHistoryFiltersSchema, ownerHistoryGroupsSchema,
   ownerHistoryPageSchema, ownerHistoryScopedCursor, type OwnerHistoryPage } from "./protocol";
@@ -12,8 +13,8 @@ import { readRelaySwitches } from "./switches";
 import { cloneDirectory } from "./cloneDirectory";
 
 export const OWNER_HISTORY_PRIVACY = "Use this history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A bridge report may say that the answer is in this conversation.";
-export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
-const notes: Record<OwnerHistoryReason, string> = {
+export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "not_in_owner_chat" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
+const notes: Record<Exclude<OwnerHistoryReason, "not_in_owner_chat">, string> = {
   switch_off: "Telegram group history is disabled by this installation's owner-tools switch.",
   no_relay: "Pair Celestia with this installation first.", paused: "The Celestia pairing is paused.",
   no_target: "No enabled Celestia target is answered by this installation.", invalid_owner: "The pairing has no valid Telegram owner.",
@@ -36,8 +37,12 @@ const notes: Record<OwnerHistoryReason, string> = {
   http_error: "Celestia returned an HTTP error while reading group history.",
   malformed_response: "Celestia returned an invalid group history response.",
 };
+export function ownerChatMembershipNote(): string {
+  return translate(operatorLocale() ?? "en", "externalRelay.history.notInOwnerChat");
+}
 const unavailable = (reason: OwnerHistoryReason, retryAfterSeconds: number | null = null) =>
-  ({ available: false as const, reason, retryAfterSeconds, note: notes[reason] });
+  ({ available: false as const, reason, retryAfterSeconds,
+    note: reason === "not_in_owner_chat" ? ownerChatMembershipNote() : notes[reason] });
 // Next instrumentation and route bundles must share the cooldown.
 const gateKey = Symbol.for("delegatus.ownerHistory.notBefore");
 const shared = globalThis as typeof globalThis & { [gateKey]?: Map<string, number> };
@@ -112,7 +117,7 @@ async function historyAttempt<T>(kind: OwnerHistoryInput["action"], runtime: Run
       // Allowlist only: error messages, payloads, routes and identifiers can all
       // carry private history or credentials, including on malformed responses.
       const status = error instanceof ExternalRelayError && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599 ? error.status : observedStatus;
-      console.warn(`[relay owner-history] ${JSON.stringify({ cause: ownerHistoryReason(error), routeKind: kind, status,
+      console.warn(`[relay owner-history] ${JSON.stringify({ cause: ownerHistoryReason(error, kind), routeKind: kind, status,
         elapsedMs: Math.round(metrics.elapsedMs), loopGapMs: Math.round(metrics.loopGapMs) })}`);
       throw error;
     }
@@ -143,7 +148,7 @@ export async function readOwnerGroupMessages(relay: PairedRelay, targetId: strin
     return parsed.data;
   });
 }
-export function ownerHistoryReason(error: unknown): OwnerHistoryReason {
+export function ownerHistoryReason(error: unknown, action: OwnerHistoryInput["action"] | "media"): OwnerHistoryReason {
   if (!(error instanceof ExternalRelayError)) {
     const code = error && typeof error === "object" && "code" in error ? error.code : null;
     if (typeof code === "string") {
@@ -156,7 +161,9 @@ export function ownerHistoryReason(error: unknown): OwnerHistoryReason {
   if ([400, 422].includes(error.status)) return "invalid_arguments";
   if (error.status === 403) return "forbidden";
   if (error.status === 401) return "unauthorized";
-  if (error.status === 404) return "not_found";
+  if (error.status === 404) {
+    return (action === "messages" || action === "media") && error.code === "not_in_owner_chat" ? "not_in_owner_chat" : "not_found";
+  }
   if (error.status === 426) return "unsupported_version";
   if (error.status === 429) return "rate_limited";
   if (error.status === 408) return "request_timeout";
@@ -223,7 +230,7 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
       nextCursor, privacy: OWNER_HISTORY_PRIVACY };
   } catch (error) {
     if (!ports.switches().owner_tools) return unavailable("switch_off");
-    const outcome = unavailable(ownerHistoryReason(error), error instanceof ExternalRelayError && error.status === 429 ? error.retryAfterSeconds : null);
+    const outcome = unavailable(ownerHistoryReason(error, args.data.action), error instanceof ExternalRelayError && error.status === 429 ? error.retryAfterSeconds : null);
     if (error instanceof ExternalRelayError && error.status >= 300) {
       outcome.note = outcome.reason === "http_error" ? `Celestia returned HTTP ${error.status} while reading group history.`
         : `${outcome.note} HTTP ${error.status}.`;

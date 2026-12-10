@@ -111,6 +111,15 @@ test("A1/A6: media arguments survive the real MCP schema and binding without rec
   expect(claim).not.toHaveBeenCalled(); expect(complete).not.toHaveBeenCalled();
 });
 
+test("owner history MCP returns the clone membership reason and note for messages and media", async () => {
+  const refusal = { available: false, reason: "not_in_owner_chat", note: "The selected Celestia clone is not in this Telegram group." };
+  const control = { post: async (_route: string, body: unknown) =>
+    (body as { op: string }).op === "media" ? { ...refusal, status: "refused" } : refusal };
+  const service = createMcpToolService(viewerMcpBindings(undefined, control), new MemoryMcpReceiptStore());
+  expect(await service.callTool("relay_owner_history", { action: "messages", chat: "-101" })).toMatchObject({ ok: true, ...refusal });
+  expect(await service.callTool("relay_owner_history", { action: "media", chat: "-101", messageId: 7 })).toMatchObject({ ok: true, ...refusal, status: "refused" });
+});
+
 test("media binding joins progress to completion within its caller deadline", async () => {
   const seen: unknown[] = [];
   const control = { post: async (_route: string, body: unknown) => {
