@@ -1,11 +1,12 @@
 import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { scheduleMemoryImport } from "@/lib/memory/importController";
-import { memorySource, selectMemorySource } from "@/lib/memory/source";
+import { memorySource, projectMemoryTrial, selectProjectMemorySource, validMemoryProject } from "@/lib/memory/source";
 import { memoryImportFailure, memoryImportStatus, memorySyncState } from "@/lib/memory/importStatus";
 import { memoryImportAdmissionHold, memoryImportUndo } from "@/lib/memory/importState";
 import { setMemorySyncInterval, validSyncInterval } from "@/lib/memory/importSync";
-import { activeOrchestratorSeatsOrUnknown } from "@/lib/orchestrator/seats";
+import { activeOrchestratorSeatsOrUnknown, orchestratorSeatForOrUnknown } from "@/lib/orchestrator/seats";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { MemorySourceView } from "@/lib/memory/viewTypes";
 
@@ -18,14 +19,33 @@ function installationHasOrchestrator(): boolean {
   return seats === null || seats.length > 0;
 }
 
-export async function GET() {
-  const status = memoryImportStatus();
-  const sync = memorySyncState();
-  const failure = memoryImportFailure();
-  const admission = memoryImportAdmissionHold(), undo = memoryImportUndo();
+function hasSeat(project: string) {
+  return Boolean(orchestratorSeatForOrUnknown(project)?.active);
+}
+
+function sourceView(project?: string) {
+  const trial = projectMemoryTrial(project);
+  const includeImport = !project || trial && !trial.undo && !trial.failed;
+  const status = includeImport ? memoryImportStatus(project) : null;
+  const sync = project ? null : memorySyncState();
+  const failure = memoryImportFailure(project);
+  const admission = status ? memoryImportAdmissionHold(project) : null;
+  const undo = status ? memoryImportUndo(project) : null;
   const imported = status ? { ...status, ...(admission ? { admission } : {}), ...(undo ? { undo } : {}) } : null;
-  const body: MemorySourceView = { ...memorySource(), orchestrator: installationHasOrchestrator(), ...(imported ? { import: imported } : {}), ...(sync ? { sync } : {}), ...(failure ? { lastFailure: failure } : {}) };
+  const body: MemorySourceView = {
+    ...memorySource(project), project, orchestrator: project ? hasSeat(project) : installationHasOrchestrator(),
+    ...(trial && !trial.failed ? { trial: { id: trial.source.importId!, startedAt: trial.source.importStartedAt!,
+      previousChoice: trial.previous?.source === "engines" ? "engines" : null, drainedAt: trial.source.drainedAt,
+      ...(trial.undo ? { undo: { at: trial.undo.at, by: trial.undo.by } } : {}) } } : {}),
+    ...(imported ? { import: imported } : {}), ...(sync ? { sync } : {}), ...(failure ? { lastFailure: failure } : {}),
+  };
   return Response.json(body, { headers: { "Cache-Control": "no-store" } });
+}
+
+export async function GET(request: Request) {
+  const project = new URL(request.url).searchParams.get("project");
+  if (project != null && !validMemoryProject(project)) return Response.json({}, { status: 400 });
+  return sourceView(project ? canonicalProject(project) : undefined);
 }
 
 export async function PUT(request: NextRequest) {
@@ -35,16 +55,21 @@ export async function PUT(request: NextRequest) {
   let body: unknown;
   try { body = await request.json(); } catch { return Response.json({}, { status: 400 }); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({}, { status: 400 });
-  const { source, syncIntervalHours } = body as Record<string, unknown>;
-  if (source === undefined && syncIntervalHours === undefined) return Response.json({}, { status: 400 });
-  if (source !== undefined && source !== "delegatus" && source !== "engines") return Response.json({}, { status: 400 });
-  if (syncIntervalHours !== undefined && !validSyncInterval(syncIntervalHours)) return Response.json({}, { status: 400 });
+  const { source, syncIntervalHours, project, undo } = body as Record<string, unknown>;
+  const sync = project === undefined && source === undefined && undo === undefined && validSyncInterval(syncIntervalHours);
+  const start = source === "delegatus" && undo === undefined;
+  const revert = source === undefined && typeof undo === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(undo);
+  if (!sync && (!validMemoryProject(project) || syncIntervalHours !== undefined || !(start || revert))) return Response.json({}, { status: 400 });
   try {
     // The periodic sync's interval (memory-source-switch.md §4.9); 0 turns it off.
-    if (syncIntervalHours !== undefined) setMemorySyncInterval(syncIntervalHours);
-    if (source === undefined) return GET();
-    const error = await selectMemorySource(source, undefined, () => installationHasOrchestrator() ? null : "no_orchestrator");
-    if (!error && source === "delegatus") void scheduleMemoryImport();
-    return error ? Response.json({ error }, { status: 409 }) : GET();
+    if (sync) {
+      setMemorySyncInterval(syncIntervalHours);
+      return sourceView();
+    }
+    if (!validMemoryProject(project)) return Response.json({}, { status: 400 });
+    const key = canonicalProject(project);
+    const error = await selectProjectMemorySource(key, revert ? undo : null, () => hasSeat(key));
+    if (!error && start) void scheduleMemoryImport();
+    return error ? Response.json({ error }, { status: 409 }) : sourceView(key);
   } catch { return Response.json({ error: "write_failed" }, { status: 500 }); }
 }

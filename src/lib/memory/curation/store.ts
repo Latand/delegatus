@@ -14,6 +14,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
+import { readImportRecord } from "../importStore";
 import { roleMemoryEnabled } from "../settings";
 import { legacyDecisionPairs } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
@@ -464,7 +465,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   fence?.value("import:" + project, () => selectImportBatch(project), batch);
   const hasMemoryWork = summary.active || !!batch || sweepPending;
   const decisionsAt = machine?.kind === "machine" ? machine.decisionsScannedAt : undefined;
-  const active = hasMemoryWork || roleMemoryEnabled() && !!activeLegatusProject();
+  const active = hasMemoryWork || roleMemoryEnabled(project) && !!activeLegatusProject();
   const lastPassId = projectRows(project, fence).flatMap(row => row.passes).at(-1);
   const lastPass = lastPassId ? observedPass(lastPassId, fence) : null;
   const importing = !!batch && (!lastPass || lastPass.state === "succeeded");
@@ -666,14 +667,15 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   // failed first pass. Freeze the initial interval floor on the first claim.
   const firstWindow = new Date(input.now - setting.intervalMs).toISOString();
   const after = decisionsThrough ?? firstWindow;
-  const decisionSelection = input.importOnly || !roleMemoryEnabled() ? undefined
+  const scopedImport = importBatch ? Boolean(readImportRecord(importBatch.importId)?.project) : false;
+  const decisionSelection = input.importOnly || scopedImport || !roleMemoryEnabled(project) ? undefined
     : withViewerOperation("memory.curation-admission", () => selectDecisionEvidence(after, claimedAt,
       machine?.kind === "machine" ? machine.decisionReviewedIds ?? [] : []));
   const decisionEvidence = decisionSelection?.refs;
   const memory = roleMemoryCollection();
   const sweepRevision = memory?.revision();
   const sweepMode = archiveSweepMode(machine);
-  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && sweepMode !== "complete" ? {} : undefined;
+  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && !scopedImport && sweepMode !== "complete" ? {} : undefined;
   if (sweepCandidates) for (const { id, scope } of budgetArchiveCandidates(undefined, sweepMode === "decisions")) (sweepCandidates[scope] ??= []).push(id);
   // The older form has known replacement rows. Let the curator compare their
   // actual conditions across scopes and merge each into the matching guidance.
@@ -686,7 +688,7 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
     recoveryScopes.push(canonicalScope(source.scope), canonicalScope(replacement.scope));
     return copy;
   }) : [];
-  const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
+  const scopes = [...new Set([...passScopes(project).filter(scope => !scopedImport || scopeProject(scope) === project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
     ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])];
   const claimRevisions: Record<string, number> = Object.fromEntries(scopes.map(scope => [scope, 0]));
   for (const row of curationScopes(project)) {

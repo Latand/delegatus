@@ -322,7 +322,7 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
       active: active.items, activeCount: active.count, activeNext: active.next,
       hasLeft: scopeFamily(scope, family).some(key => !!hasLeft?.get(key)) };
   });
-  if (!after && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (!after && swarmRulesEnabled(project)) for (const role of SWARM_ROLE_IDS) {
     const active = swarmRulesForRole(role);
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, bound: SWARM_ROLE_BOUND,
       active: active.map(row => ({
@@ -332,7 +332,7 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
       activeCount: active.length, activeNext: null, hasLeft: false });
   }
   const saved = db && !after ? passes(db, family, panelCursor([basis, "passes", ""])) : { items: [], next: null };
-  const enabled = roleMemoryEnabled();
+  const enabled = roleMemoryEnabled(project);
   return { project, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}),
     scopes, scopeNext: next ? cursor.next(next) : null,
     curation: { lastAt: db && !after ? lastPassAt(db, family) : null, passes: saved.items, next: saved.next } };

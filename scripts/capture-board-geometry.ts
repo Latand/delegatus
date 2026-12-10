@@ -8303,6 +8303,7 @@ async function memorySourceMain(): Promise<void> {
     if (!guide.ok) throw new Error(`the setup guide could not be marked done: ${guide.status}`);
     /* The project's Settings page is the taller one (it adds Shared memory); the overview, where the row also stands, is framed at rest. */
     const { project } = await waitForBoard(baseUrl, false);
+    const sourceRequest = new Request(`${baseUrl}/api/memory/source?${new URLSearchParams({ project })}`);
     browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
     for (const width of [1440, 800]) for (const lang of ["en", "uk"] as const) for (const colorScheme of ["light", "dark"] as const) {
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme, reducedMotion: "reduce" });
@@ -8312,10 +8313,10 @@ async function memorySourceMain(): Promise<void> {
       const pageErrors: string[] = [];
       page.on("pageerror", (error) => pageErrors.push(error.message));
       await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
-      await page.route("**/api/memory/source", async (route) => {
+      await page.route("**/api/memory/source*", async (route) => {
         if (route.request().method() !== "PUT") {
           if (failReads) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "read_failed" }) });
-          const answer = await GET();
+          const answer = await GET(sourceRequest);
           return route.fulfill({ status: answer.status, contentType: "application/json", headers: { "cache-control": "no-store" }, body: await answer.text() });
         }
         writes += 1;
@@ -8323,10 +8324,10 @@ async function memorySourceMain(): Promise<void> {
         return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "write_failed" }) });
       });
       try {
-        for (const [state, place] of [...MEMORY_SOURCE_FRAME_STATES.map((one) => [one, "project"] as const), ["unchosen", "overview"] as const]) {
+        for (const [state, place] of [...MEMORY_SOURCE_FRAME_STATES.filter((state) => !state.startsWith("engines-sync")).map((one) => [one, "project"] as const), ["unchosen", "overview"] as const]) {
           const tag = `memory-source-${state}-${lang}-${colorScheme}-${width}${place === "overview" ? "-overview" : ""}`;
           try {
-            await seedMemorySourceState(state);
+            await seedMemorySourceState(state, undefined, project);
             failReads = state === "read-failed";
             /* A fresh document each frame, named by its query: a goto that changes only the hash would keep the open menu. */
             pageErrors.length = 0;
@@ -8336,6 +8337,13 @@ async function memorySourceMain(): Promise<void> {
             await page.locator("[data-rail-menu-settings]").click();
             await page.locator("[data-rail-menu-memory]").click();
             const row = page.locator("[data-settings-window] [data-header-menu-memory-source]");
+            if (place === "overview") {
+              await page.getByText(translate(lang, "memorySource.chooseProject"), { exact: true }).waitFor();
+              if (await row.count()) throw Error("the overview exposed a project switch");
+              await page.screenshot({ path: path.join(evidenceDir, `${tag}.png`) });
+              report.frames.push({ tag, state, place, lang, colorScheme, width, file: `${tag}.png` });
+              continue;
+            }
             await row.waitFor();
             const first = state === "pressed" ? "unchosen" : state === "refused" ? "active" : MEMORY_SOURCE_FRAME_ROW[state];
             await page.waitForFunction((want) => document.querySelector("[data-header-menu-memory-source]")?.getAttribute("data-memory-source-state") === want, first, { timeout: 30_000 });
@@ -8391,9 +8399,9 @@ async function memorySourceMain(): Promise<void> {
             const x = Math.max(0, geometry.panel.left - 24), y = Math.max(0, geometry.panel.top - 24);
             await page.screenshot({ path: path.join(evidenceDir, crop), clip: { x, y, width: Math.min(width - x, geometry.panel.width + 48), height: Math.min(900 - y, geometry.panel.height + 48) } });
             const t = (name: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, name, params);
-            const view = state === "read-failed" ? null : await (await GET()).json();
+            const view = state === "read-failed" ? null : await (await GET(sourceRequest)).json();
             const words = state === "read-failed" ? memorySourceLine(null, true, t, lang)
-                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang);
+                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang, undefined, true);
             const expected = state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
             report.frames.push({ tag, state, place, lang, colorScheme, width, file: `${tag}.png`, crop, expected, pageErrors: [...pageErrors], ...geometry });
             const fail = (message: string) => report.failures.push(`${tag}: ${message}`);

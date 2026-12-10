@@ -279,14 +279,15 @@ test("Help and learning opens in place under its own row", async () => {
   expect(host.querySelector("[data-rail-menu-interface-walk]")!.textContent).toBe(translate("en", "onboarding.menu.walk"));
 });
 
-test("the overview has no project: Settings carries no memory state and the window no memory panel, but the installation's memory row", async () => {
+test("the overview directs the operator to a project before changing its memory source", async () => {
   const host = await mount(<><HeaderMenuPanel project={null} onClose={() => {}} /><SettingsWindowHost project={null} /></>);
   const settings = host.querySelector("[data-rail-menu-settings]")!;
   expect(settings.querySelector("[data-memory-state]")).toBeNull();
   await click(settings);
   await click(section("memory"));
   expect(inWindow("[data-memory-page]")).toBeNull();
-  expect(inWindow("[data-header-menu-memory-source] [data-memory-source-line]")!.textContent).toBe(`${translate("en", "memorySource.unchosen")} ${translate("en", "memorySource.limit")}`);
+  expect(inWindow("[data-header-menu-memory-source]")).toBeNull();
+  expect(inWindow("[data-header-menu-page=memory]")?.textContent).toContain(translate("en", "memorySource.chooseProject"));
   expect(section("keys")).not.toBeNull();
 });
 

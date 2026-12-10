@@ -177,7 +177,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (protectedOperation && rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
       dispositions.add(id); touched.add(id); return work.get(id)!;
     };
-    if (input.adoptDecision?.length && !roleMemoryEnabled()) refuse("CURATE_DECISION", "role memory is switched off");
+    if (input.adoptDecision?.length && !roleMemoryEnabled(pass.project)) refuse("CURATE_DECISION", "role memory is switched off");
     for (const item of input.adoptDecision ?? []) {
       const ref = fresh.decisionEvidence?.find(ref => ref.id === item.evidence);
       if (!ref) refuse("CURATE_DECISION", "decision evidence must belong to this pass");
@@ -258,7 +258,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       note(item.note);
       if (item.where?.startsWith("swarm:")) {
         const role = scopeRole(rule.scope);
-        if (item.reason !== "in-instructions" || !swarmRulesEnabled() || !role
+        if (item.reason !== "in-instructions" || !swarmRulesEnabled(pass.project) || !role
           || !swarmRulesForRole(role).some(entry => item.where === `swarm:${entry.id}`)) {
           refuse("CURATE_EVIDENCE", "swarm evidence requires in-instructions and an entry for this role in the receiving pack");
         }

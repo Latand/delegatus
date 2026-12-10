@@ -16,6 +16,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { stageMemoryForLaunch } from "./roleStage";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { leaveLessons, recordLessonRequest } from "./roleStore";
+import { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } from "./source";
 
 const previous = process.env.LLV_STATE_DIR;
 const SID = "00000000-0000-0000-0000-000000000000";
@@ -42,6 +43,27 @@ function assertClaude(value: Record<string, unknown>, off: boolean) {
   expect(value.autoMemoryEnabled).toBe(off ? false : undefined);
   expect((value.env as Record<string, unknown>).CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe(off ? "1" : undefined);
 }
+
+test("the same workspace can launch and resume on opposite sides of a project trial", async () => {
+  const project = "atlas", other = "boreal", at = "2026-10-17T00:00:00.000Z";
+  const home = path.join(root, "agent");
+  fs.mkdirSync(home);
+  expect(await selectProjectMemorySource(project, null, () => true, at)).toBeNull();
+  const id = readMemorySourceFile(project)!.importId!;
+  expect(await advanceMemorySource(id, "draining", at, undefined, project)).toBe(true);
+  for (const [key, off] of [[project, true], [other, false]] as const) {
+    const options = { project: key, codexHome: home, allowSubagents: true };
+    assertClaude(settings(freshSpecFor("claude", root, options).command), off);
+    assertClaude(settings(resumeSpecForSession("claude", SID, root, home, options)!.command), off);
+    expect(freshSpecFor("codex", root, options).command.includes("features.memories=false")).toBe(off);
+    expect(resumeSpecForSession("codex", SID, root, home, options)!.command.includes("features.memories=false")).toBe(off);
+    const config = headlessCodexThreadConfig({ config: { mcp_servers: {} } }, true, [], [], "stdio", [], false, false, key);
+    expect((config.features as Record<string, unknown>).memories).toBe(off ? false : undefined);
+  }
+  expect(await selectProjectMemorySource(project, id, () => true, at)).toBeNull();
+  assertClaude(settings(freshSpecFor("claude", root, { project }).command), false);
+  expect(freshSpecFor("codex", root, { project, allowSubagents: true }).command).not.toContain("features.memories=false");
+});
 
 test.each([...SOURCE_STATES])("%s: Claude policy, terminal specs, account terminals and reviewers", state => {
   const home = path.join(root, "claude"); fs.mkdirSync(home);

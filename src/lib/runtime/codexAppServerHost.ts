@@ -7,7 +7,7 @@ import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "./engi
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, type HostStopDiagnostic } from "./hostExit";
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
-import { engineMemoryOff } from "@/lib/memory/source";
+import { engineMemoryOff, memoryLaunchProject } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
 import { codexOperatorQuestionPolicy } from "@/lib/agent/operatorQuestionPolicy";
 import { memoryField, memoryKillText } from "./agentMemoryState";
@@ -249,6 +249,7 @@ export interface CodexAppServerHostOptions {
   operatorDecisionForms?: boolean;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
+  project?: string | null;
   omitSkillsInstructions?: boolean;
   /** The verified owner guest worker can only relay to its project seat. */
   ownerRelayHandoffOnly?: boolean;
@@ -1798,6 +1799,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         features,
         options.cleanMemory === true,
         options.omitSkillsInstructions === true,
+        memoryLaunchProject(options.project, options.cwd),
       );
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true

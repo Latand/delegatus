@@ -108,7 +108,7 @@ export function firstOpenStep(marker: Pick<OnboardingMarker, "steps"> | null, gu
   return guide.find((step) => marker?.steps[step] !== "done" && !(OPTIONAL.includes(step) && marker?.steps[step] === "skipped")) ?? guide[0]!;
 }
 
-export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pending", onClose, projects = [], legacyState = false, selfOpened = false, hostPlatform = "linux", checkMinutes = DEFAULT_CHECK_MINUTES, onCreateProject }: {
+export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pending", onClose, projects = [], currentProject, legacyState = false, selfOpened = false, hostPlatform = "linux", checkMinutes = DEFAULT_CHECK_MINUTES, onCreateProject }: {
   mode: OnboardingMode;
   /** A first run opened the guide by itself: with no step settled it shows its welcome first. */
   selfOpened?: boolean;
@@ -469,7 +469,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   ) : current === "voice" ? (
     <VoiceStep onSkip={() => skipLater("voice")} onGoEngines={() => goTo("engines")} />
   ) : current === "memory" ? (
-    <MemoryStep onGoOrchestrator={() => goTo("orchestrator")} onState={setMemoryState} />
+    <MemoryStep project={chosen?.project ?? currentProject ?? null} onGoOrchestrator={() => goTo("orchestrator")} onState={setMemoryState} />
   ) : current === "relay" ? (
     <RelayStep claude={claude} codex={codex} onGoEngines={() => goTo("engines")} onPaired={() => { relayPaired.current = true; markDone("relay"); }} onHasRelay={onHasRelay} onSkip={() => skipLater("relay")} />
   ) : current === "project" ? (

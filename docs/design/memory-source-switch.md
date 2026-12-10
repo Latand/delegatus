@@ -1,5 +1,33 @@
 # One memory per installation: a switch between Delegatus memory and the engines' own memory
 
+## Project pilot
+
+The approved one-week pilot applies to the Delegatus project. The Settings
+control takes the open project's key. Untouched projects inherit the existing
+installation choice. The last trial's private source record holds the prior
+choice, the import and drain times, and the operator's manual undo receipt.
+Undo restores the prior source on subsequent engine starts. Engine files,
+backups and curator dispositions stay available.
+
+The import offers the project's Claude notes and project-attributed entries
+from the shared Codex summary to that project's curator. It writes imported
+rules to project and project-role scopes. The Codex store's original bytes
+stay in the private backup and history stays searchable. The drain follows
+only earlier Claude generations of the pilot project.
+
+Run `bun scripts/memory-weekly-metrics.ts --state-dir <state-directory> --project <project-key>`
+after the review grace. The report uses the seven days before the switch press
+and the seven days starting at the project's drain time. It records that
+project's workload and launch conditions beside the installation deploy and
+worker-limit context. Supply `--held-change` for changes to the lesson request,
+curator brief or budgets. An early undo invalidates the week. The report
+reuses the decision rule in §6.6 as advice for the operator. A change to the
+installation default requires the operator's decision after reading the
+result. The pilot uses ordinary work and runs no paid replay.
+
+The installation-wide scope and pooled decision below describe the original
+design. Explicit windows remain available for the memory benchmark.
+
 Implementation update, 2026-11-03: every scope now has a 15 000-code-point
 target from `ROLE_MEMORY_BOUND` in `src/lib/memory/roleTypes.ts`. Earlier
 10 000-point measurements and decisions below describe their recorded dates.

@@ -46,6 +46,63 @@ const input = (pipelines: MetricsPipeline[], extra: Partial<MetricsInput> = {}):
 /** A read time after every fixture window's review grace. */
 const LATE = "2026-11-01T00:00:00.000Z";
 
+test("the decision, guards and load are invariant to a second project's work", () => {
+  const baseline = lane("own-base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3))], "old-A");
+  const trial = lane("own-trial", [builder(1, at(TRIAL, 1))], [reviewer(1, at(TRIAL, 3))]);
+  const scope = { key: "A", canonical: (key: string) => key === "old-A" ? "A" : key };
+  const own = input([baseline, trial]);
+  const expected = weeklyReport(own, BASE, [TRIAL], LATE, scope);
+  const foreign = Array.from({ length: 20 }, (_, i) => lane(`foreign-${i}`, [builder(1, at(TRIAL, i + 1), { effectiveRole: { roleId: "builder", model: "changed" } })],
+    [reviewer(1, at(TRIAL, i + 3), { verdict: { status: "fail" } })], "B"));
+  const data = input([...own.pipelines, ...foreign], {
+    memory: [{ kind: "rule", id: "foreign-budget", scope: "role:B:builder", departures: [{ at: at(TRIAL, 2), reason: "budget", curated: false }] }],
+    imports: [{ kind: "import", project: "B", legacyGenerations: [trial.runs[0].attempts[0].sessionId] },
+      { kind: "candidate", occurrences: [{ project: "B" }], dispositions: [{ at: at(TRIAL, 1), kind: "adopt" }] }],
+    deliveries: [...LEDGER, { at: at(TRIAL, 2), attempt: { pipelineId: "foreign-0" }, engineMemory: ["foreign hash"] }],
+  });
+  const scoped = weeklyReport(data, BASE, [TRIAL], LATE, scope);
+  expect(scoped).toEqual(expected);
+  expect(scoped.baseline.load.byProject).toEqual({ A: 2 });
+  expect(scoped.windows[0]).toMatchObject({ load: { attemptsStarted: 2, byProject: { A: 2 } }, guards: { engineMemoryStarts: 0 }, valid: true });
+  expect(scoped.decision.outcome).toBe("delegatus");
+  expect(weeklyReport(data, BASE, [TRIAL], LATE).decision.outcome).not.toBe(scoped.decision.outcome);
+  expect(weeklyReport({ ...data, deliveries: [...LEDGER, { at: at(TRIAL, 2), project: "A", engineMemory: ["target hash"] }] }, BASE, [TRIAL], LATE, scope)
+    .windows[0].invalidBecause).toContain("engine-memory-loaded");
+});
+
+test("the project week holds the same scaffold and preset across the comparison", () => {
+  const baseline = lane("base", [builder(1, at(BASE, 1))], [reviewer(1, at(BASE, 3))]);
+  const attempt = builder(1, at(TRIAL, 1), { effectiveRole: { roleId: "builder", engine: "codex", model: "m3", promptScaffold: "changed scaffold" } });
+  const trial = lane("trial", [attempt], [reviewer(1, at(TRIAL, 3))]);
+  const report = weeklyReport(input([baseline, trial]), BASE, [TRIAL], LATE, { key: "A", endedAt: at(TRIAL, 60) });
+  expect(report.windows[0].invalidBecause).toEqual(["held-still-changed", "preset-changed", "trial-ended-early"]);
+  expect(report.decision.outcome).toBe("pending");
+});
+
+test("the CLI derives one week from the selected project and keeps early undo visible", async () => {
+  const prior = process.env.LLV_STATE_DIR!;
+  const stateDir = path.join(sandbox, "cli-state");
+  fs.mkdirSync(stateDir);
+  process.env.LLV_STATE_DIR = stateDir;
+  try {
+    const { selectProjectMemorySource, readMemorySourceFile, advanceMemorySource } = await import("./source");
+    const { run } = await import("../../../scripts/memory-weekly-metrics");
+    expect(await selectProjectMemorySource("A", null, () => true, BASE.to)).toBeNull();
+    const id = readMemorySourceFile("A")!.importId!;
+    expect(await advanceMemorySource(id, "draining", IMPORT.from, undefined, "A")).toBe(true);
+    expect(await advanceMemorySource(id, "active", TRIAL.from, undefined, "A")).toBe(true);
+    expect(await selectProjectMemorySource("A", id, () => true, at(TRIAL, 72))).toBeNull();
+    const flags = ["--state-dir", stateDir, "--now", LATE];
+    expect(() => run([...flags, "--project", "B"])).toThrow("project has no recorded trial");
+    const report = run([...flags, "--project", "A"]);
+    expect(report.project).toBe("A");
+    expect(report.baseline.window).toMatchObject(BASE);
+    expect(report.windows.map(row => row.window)).toEqual([{ ...TRIAL, label: "trial 1" }]);
+    expect(report.windows[0].invalidBecause).toContain("trial-ended-early");
+    expect(report.decision.outcome).toBe("pending");
+  } finally { process.env.LLV_STATE_DIR = prior; }
+});
+
 test("every verdict writer gives one first-review verdict", () => {
   expect(reviewVerdict(reviewer(1, at(TRIAL, 3), { report: { at: at(TRIAL, 3), verdict: { status: "fail", findings: ["P1 — a test is missing"] } } }))).toMatchObject({ status: "fail", findings: ["P1 — a test is missing"] });
   expect(reviewVerdict(reviewer(1, at(TRIAL, 3), { verdict: { status: "pass" } }))).toMatchObject({ status: "pass" });

@@ -14783,7 +14783,7 @@ describe("memory source settings", () => {
     let failReads = false;
     const server = await serveEvidenceFixture(path.join(FRAMES, "bundle-root"), undefined, {
       "/api/memory/source": async (request: Request) => {
-        if (request.method !== "PUT") return failReads ? Response.json({ error: "read_failed" }, { status: 500 }) : GET();
+        if (request.method !== "PUT") return failReads ? Response.json({ error: "read_failed" }, { status: 500 }) : GET(request);
         writes.push(await request.json());
         await new Promise<void>((resolve) => { releaseWrite = resolve; });
         return Response.json({ error: "write_failed" }, { status: 500 });
@@ -14802,10 +14802,10 @@ describe("memory source settings", () => {
         const viewport = { width, height: width === 360 ? 740 : width === 375 ? 812 : 844 };
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=keys&header=1`, viewport, theme, lang, "reduce", true, 2);
         try {
-          for (const state of MEMORY_SOURCE_FRAME_STATES) {
+          for (const state of MEMORY_SOURCE_FRAME_STATES.filter((state) => !state.startsWith("engines-sync"))) {
             const key = `memory-source-${state}-${lang}-${theme}-${width}`;
             try {
-              await seedMemorySourceState(state);
+              await seedMemorySourceState(state, undefined, "atlas");
               failReads = state === "read-failed";
               await page.goto(`${server.base}?scenario=keys&header=1`);
               await page.locator('[data-mobile2-open="menu"]').first().click();
@@ -14865,9 +14865,9 @@ describe("memory source settings", () => {
               });
               await page.screenshot({ path: path.join(FRAMES, `${key}.png`) });
               const t = (name: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, name, params);
-              const view = state === "read-failed" ? null : await (await GET()).json();
+              const view = state === "read-failed" ? null : await (await GET(new Request(`${server.base}api/memory/source?project=atlas`))).json();
               const words = state === "read-failed" ? memorySourceLine(null, true, t, lang)
-                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang);
+                : memorySourceLine(state === "pressed" ? { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } } : view, false, t, lang, undefined, true);
               const expected = state === "refused" ? `${t("memorySource.saveFailed")} ${words}` : words;
               readings.push({ key, state, lang, theme, width, file: `${key}.png`, expected, pageErrors: [...pageErrors], ...geometry });
               if (geometry.rowState !== MEMORY_SOURCE_FRAME_ROW[state]) failures.push(`${key}: row reads ${geometry.rowState}`);
@@ -14889,7 +14889,7 @@ describe("memory source settings", () => {
         } finally { await context.close(); }
       }
       /* Each frame pressed once: the held press and the refused one. */
-      if (writes.length !== 2 * 2 * 3 * 2 || writes.some((body) => JSON.stringify(body) !== JSON.stringify({ source: "delegatus" }) && JSON.stringify(body) !== JSON.stringify({ source: "engines" }))) failures.push(`writes ${JSON.stringify(writes.slice(0, 4))} (${writes.length})`);
+      if (writes.length !== 2 * 2 * 3 * 2 || writes.some((body) => JSON.stringify(body) !== JSON.stringify({ project: "atlas", source: "delegatus" }) && JSON.stringify(body) !== JSON.stringify({ project: "atlas", undo: "frame-refused" }))) failures.push(`writes ${JSON.stringify(writes.slice(0, 4))} (${writes.length})`);
     } finally {
       await browser.close(); server.stop();
       if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;

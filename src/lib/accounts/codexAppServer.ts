@@ -14,6 +14,7 @@ import {
   type AppServerRequestId,
 } from "./codexAppServerProtocol";
 import { signalDetachedProcessGroup, signalProcessGroup, type ProcessSignal } from "../processGroup";
+import { memoryLaunchProject } from "@/lib/memory/source";
 import { headlessCodexThreadConfig } from "../codexHeadlessConfig";
 
 export interface CodexAppServerChild {
@@ -458,7 +459,7 @@ export class CodexAppServerClient {
       includeLayers: false,
     });
     const config = {
-      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true),
+      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true, memoryLaunchProject(null, options.cwd)),
       ...(options.effort ? { model_reasoning_effort: options.effort } : {}),
     };
     const resumeParams = {

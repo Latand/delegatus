@@ -25,12 +25,13 @@ afterEach(() => {
 
 const NOW = Date.parse("2026-10-23T12:00:00.000Z");
 const COUNTS = { files: 351, parts: 351, pendingFiles: 231, pendingParts: 231, pendingLoadedParts: 231, adopted: 80, dropped: 40 };
+const TRIAL = { id: "fixture-trial", startedAt: "2026-10-23T00:00:00.000Z", previousChoice: "engines" as const };
 const VIEWS = {
   unchosen: { choice: null, phase: null },
-  preparing: { choice: "delegatus", phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } },
-  importing: { choice: "delegatus", phase: "importing", import: { counts: COUNTS, remainingGenerations: 0, hold: null } },
-  draining: { choice: "delegatus", phase: "draining", import: { counts: { ...COUNTS, pendingFiles: 0, pendingParts: 0, pendingLoadedParts: 0 }, remainingGenerations: 2, hold: null } },
-  active: { choice: "delegatus", phase: "active", import: { counts: { ...COUNTS, pendingFiles: 0, pendingParts: 0, pendingLoadedParts: 0 }, remainingGenerations: 0, hold: null } },
+  preparing: { choice: "delegatus", trial: TRIAL, phase: "importing", import: { counts: null, remainingGenerations: 0, hold: null } },
+  importing: { choice: "delegatus", trial: TRIAL, phase: "importing", import: { counts: COUNTS, remainingGenerations: 0, hold: null } },
+  draining: { choice: "delegatus", trial: TRIAL, phase: "draining", import: { counts: { ...COUNTS, pendingFiles: 0, pendingParts: 0, pendingLoadedParts: 0 }, remainingGenerations: 2, hold: null } },
+  active: { choice: "delegatus", trial: TRIAL, phase: "active", import: { counts: { ...COUNTS, pendingFiles: 0, pendingParts: 0, pendingLoadedParts: 0 }, remainingGenerations: 0, hold: null } },
   engines: { choice: "engines", phase: "active", sync: { intervalHours: 24, lastAt: new Date(NOW - 3 * 3_600_000).toISOString(), nextAt: null, added: 4, capped: false, failure: null } },
 } satisfies Record<string, MemorySourceView>;
 type Name = keyof typeof VIEWS;
@@ -61,7 +62,7 @@ const puts: unknown[] = [];
 function serve(read: Handler, write: Handler = () => Response.json({ error: "unexpected" }, { status: 500 })) {
   puts.length = 0;
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-    expect(String(input)).toBe("/api/memory/source");
+    expect(String(input)).toBe(init?.method === "PUT" ? "/api/memory/source" : "/api/memory/source?project=atlas");
     if (init?.method === "PUT") puts.push(JSON.parse(String(init.body)));
     const answer = await (init?.method === "PUT" ? write : read)(init);
     return answer instanceof Response ? answer : Response.json(answer);
@@ -70,7 +71,7 @@ function serve(read: Handler, write: Handler = () => Response.json({ error: "une
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 async function render(phone = false, inset = false) {
   const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
-  await act(async () => { root!.render(<MemorySourceRow phone={phone} inset={inset} />); });
+  await act(async () => { root!.render(<MemorySourceRow project="atlas" phone={phone} inset={inset} />); });
   await settle();
   return host;
 }
@@ -83,6 +84,27 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+test("a write for the previous project cannot change the newly opened project's row", async () => {
+  const write = deferred<Response>();
+  const writes: unknown[] = [];
+  globalThis.fetch = (async (input, init) => {
+    if (init?.method === "PUT") {
+      writes.push(JSON.parse(String(init.body)));
+      return write.promise;
+    }
+    return Response.json(String(input).endsWith("project=atlas") ? VIEWS.active : VIEWS.unchosen);
+  }) as typeof fetch;
+  const host = await render();
+  await act(async () => { switchOf(host).click(); });
+  expect(writes).toEqual([{ project: "atlas", undo: TRIAL.id }]);
+  await act(async () => { root!.render(<MemorySourceRow project="boreal" />); });
+  expect(stateOf(host)).toBe("unchosen");
+  write.resolve(Response.json(VIEWS.engines));
+  await settle();
+  expect(stateOf(host)).toBe("unchosen");
+  expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
+});
+
 for (const lang of ["en", "uk"] as const) test(`${lang}: every state reads in the design's words, with the switch where the state puts it`, async () => {
   setLocale(lang);
   for (const name of Object.keys(VIEWS) as Name[]) {
@@ -94,7 +116,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: every state reads in th
     const host = await render();
     expect(stateOf(host)).toBe(name);
     expect(lineOf(host)).toBe(DESIGN[lang][name]);
-    expect(host.querySelector("[data-memory-source-title]")!.textContent).toBe(lang === "en" ? "Delegatus memory" : "Пам’ять Delegatus");
+    expect(host.querySelector("[data-memory-source-title]")!.textContent).toBe(translate(lang, "memorySource.title"));
     expect(switchOf(host).getAttribute("aria-checked")).toBe(String(name !== "unchosen"));
     expect(switchOf(host).getAttribute("aria-label")).toBe(translate(lang, "memorySource.title"));
     expect(switchOf(host).getAttribute("aria-describedby")).toBe(host.querySelector("[data-memory-source-line]")!.id);
@@ -196,7 +218,7 @@ test("a press moves the switch and the line at once; the server's counts arrive 
   expect(switchOf(host).getAttribute("aria-checked")).toBe("true");
   expect(stateOf(host)).toBe("preparing");
   expect(lineOf(host)).toBe(translate("en", "memorySource.preparing"));
-  expect(puts).toEqual([{ source: "delegatus" }]);
+  expect(puts).toEqual([{ project: "atlas", source: "delegatus" }]);
   /* A second press while the write is out sends nothing. */
   await act(async () => { switchOf(host).click(); });
   expect(puts).toHaveLength(1);
@@ -212,11 +234,11 @@ for (const refusal of ["500", "409", "network"] as const) test(`a refused write 
   serve(() => VIEWS.active, () => write.promise);
   const host = await render();
   await act(async () => { switchOf(host).click(); });
-  expect(puts).toEqual([{ source: "engines" }]);
+  expect(puts).toEqual([{ project: "atlas", undo: TRIAL.id }]);
   expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
   expect(lineOf(host)).toBe(translate("en", "memorySource.engines"));
   write.resolve(refusal === "500" ? Response.json({ error: "write_failed" }, { status: 500 })
-    : refusal === "409" ? Response.json({ error: "first_choice_delegatus" }, { status: 409 })
+    : refusal === "409" ? Response.json({ error: "trial_changed" }, { status: 409 })
     : Promise.reject(new TypeError("fetch failed")));
   await settle();
   expect(switchOf(host).getAttribute("aria-checked")).toBe("true");
@@ -239,7 +261,7 @@ test("a read that started before the press never lands over it", async () => {
   let server: Name = "active";
   serve(() => (++reads === 2 ? stale.promise : VIEWS[server]), () => { server = "engines"; return VIEWS.engines; });
   const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
-  await act(async () => { root!.render(<MemorySourceRow readEveryMs={20} />); });
+  await act(async () => { root!.render(<MemorySourceRow project="atlas" readEveryMs={20} />); });
   await settle();
   expect(stateOf(host)).toBe("active");
   /* The next refresh goes out and hangs; the press answers first, then the refresh with the older state. */
@@ -268,7 +290,7 @@ test("a later failed read is unknown with the switch where it was, and the next 
   let answer: () => unknown = () => VIEWS.active;
   serve(() => answer());
   const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
-  await act(async () => { root!.render(<MemorySourceRow readEveryMs={10} />); });
+  await act(async () => { root!.render(<MemorySourceRow project="atlas" readEveryMs={10} />); });
   await settle();
   expect(stateOf(host)).toBe("active");
   answer = () => Response.json({}, { status: 503 });
@@ -298,7 +320,7 @@ test("a write that landed before the connection dropped: the next read moves the
   let server: Name = "active";
   serve(() => VIEWS[server], () => { server = "engines"; return Promise.reject(new TypeError("fetch failed")); });
   const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
-  await act(async () => { root!.render(<MemorySourceRow readEveryMs={10} />); });
+  await act(async () => { root!.render(<MemorySourceRow project="atlas" readEveryMs={10} />); });
   await settle();
   await act(async () => { switchOf(host).click(); });
   for (let step = 0; step < 200 && stateOf(host) !== "engines"; step++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 1)); });
@@ -313,12 +335,11 @@ test("a write that landed before the connection dropped: the next read moves the
    same view is the ordinary unchosen state. */
 for (const lang of ["en", "uk"] as const) test(`${lang}: without an orchestrator the switch is disabled with the reason; with one it can be turned on`, async () => {
   setLocale(lang);
-  /* The Ukrainian line carries no-break spaces after one-letter words, so it never ends a row on one. */
-  const reason = lang === "en" ? "Needs an orchestrator first: create one in a project." : "Спершу потрібен оркестратор: створіть його в\u00a0проєкті.";
+  const reason = translate(lang, "memorySource.needsOrchestrator");
   const states: string[] = [];
   serve(() => ({ choice: null, phase: null, orchestrator: false } satisfies MemorySourceView));
   const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
-  await act(async () => { root!.render(<MemorySourceRow onState={(state) => states.push(state)} />); });
+  await act(async () => { root!.render(<MemorySourceRow project="atlas" onState={(state) => states.push(state)} />); });
   await settle();
   expect(stateOf(host)).toBe("needs-orchestrator");
   expect(lineOf(host)).toBe(reason);
@@ -330,12 +351,12 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: without an orchestrator
   expect(states.at(-1)).toBe("needs-orchestrator");
   act(() => root?.unmount()); document.body.innerHTML = "";
 
-  serve(() => ({ choice: null, phase: null, orchestrator: true } satisfies MemorySourceView), () => ({ choice: "delegatus", phase: "importing", orchestrator: true, import: { counts: null, remainingGenerations: 0, hold: null } }));
+  serve(() => ({ choice: null, phase: null, orchestrator: true } satisfies MemorySourceView), () => ({ choice: "delegatus", trial: TRIAL, phase: "importing", orchestrator: true, import: { counts: null, remainingGenerations: 0, hold: null } }));
   const second = await render();
   expect(stateOf(second)).toBe("unchosen");
   expect(lineOf(second)).toBe(`${translate(lang, "memorySource.unchosen")} ${translate(lang, "memorySource.limit")}`);
   expect(switchOf(second).disabled).toBe(false);
   await act(async () => { switchOf(second).click(); });
   await settle();
-  expect(puts).toEqual([{ source: "delegatus" }]);
+  expect(puts).toEqual([{ project: "atlas", source: "delegatus" }]);
 });

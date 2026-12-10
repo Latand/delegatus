@@ -446,6 +446,7 @@ export function applyClaudeSpawnPolicy(
     /** A clean launch (src/lib/memory/eligibility.ts): no shared-memory hook,
         and Claude's own auto memory off in the settings and their env. */
     cleanMemory?: boolean;
+    project?: string | null;
     baseSettingsPath?: string | null;
     providerAccount?: boolean;
     /** Installation publication settings from the launch's original env. */

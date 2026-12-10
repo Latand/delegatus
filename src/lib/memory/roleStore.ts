@@ -151,7 +151,7 @@ function scopeResolver(): (scope: string) => string {
 
 /** Local scopes plus the receiving role's public swarm scope, in render order. */
 export function readableScopes(project: string, roleId: string | null): string[] {
-  return [...(roleId ? [roleScope(project, roleId), crossProjectRoleScope(roleId), ...(swarmRulesEnabled() && SWARM_ROLE_IDS.some(role => role === roleId) ? [swarmScope(roleId)] : [])] : []), projectScope(project), MACHINE_SCOPE];
+  return [...(roleId ? [roleScope(project, roleId), crossProjectRoleScope(roleId), ...(swarmRulesEnabled(project) && SWARM_ROLE_IDS.some(role => role === roleId) ? [swarmScope(roleId)] : [])] : []), projectScope(project), MACHINE_SCOPE];
 }
 
 export class RoleMemoryRefusal extends Error {
@@ -268,7 +268,7 @@ export function learnedRulesSnapshot(project: string, roleId: string | null, max
       ? [{ scope: row.scope, revision: row.revision, revisionScope: row.revisionScope ?? row.scope }] : []);
     return { scope, revisions, rules: leavingOrder(active).reverse() };
   });
-  const rendered = renderLearnedRulesSelection(scopes, maxBytes, { ...(reader ? { reader } : {}), engineMemoryOff: engineMemoryOff() });
+  const rendered = renderLearnedRulesSelection(scopes, maxBytes, { ...(reader ? { reader } : {}), engineMemoryOff: engineMemoryOff({ project }) });
   return { block: rendered.block, scopes: scopes.map(({ scope, revisions }) => ({ scope, revisions })),
     rules: rendered.rules.map(rule => ({ id: rule.id, hash: crypto.createHash("sha256").update(rule.rule).digest("hex") })),
     entries: rendered.rules.map(rule => [scopes.findIndex(scope => scope.scope === resolve(rule.scope)), rule.id, crypto.createHash("sha256").update(rule.rule).digest("hex")] as [number, string, string]),
@@ -835,7 +835,7 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
     projectScope(context.canonical), MACHINE_SCOPE];
   const basis = activeProfileBasis(wanted);
   const scopes: ProfileRulesView["scopes"] = wanted.map(scope => ({ scope, kind: scopeKind(scope), roleId: scopeRole(scope), active: basis.get(scope)! }));
-  if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (swarmRulesEnabled(context.canonical)) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role,
       active: swarmRulesForRole(role).map(({ id, changedAt }) => ({ id, changedAt })) });
   }
@@ -896,19 +896,17 @@ function projectViewContext(project: string, now: number, allowCachedView = true
   // File settings can change independently of SQLite.
   // A relocated settings store has its own SQLite authority.
   const settingsDatabase = path.join(path.dirname(settingsFile), "state.sqlite");
-  const swarm = swarmRulesEnabled();
-  const guard = `${roleViewVersion()}:${settingsDatabase === file ? "" : stateDatabaseSignature(settingsDatabase)}:${[projectStoreSignature("project-aliases.json", path.dirname(file)), ...[path.join(path.dirname(file), "memory-source.json"), settingsFile].map(fileStamp)].join("|")}:${process.env.LLV_ROLE_MEMORY}:${swarm}`;
+  const swarm = swarmRulesEnabled(canonical);
+  const enabled = roleMemoryEnabled(canonical);
+  const guard = `${roleViewVersion()}:${settingsDatabase === file ? "" : stateDatabaseSignature(settingsDatabase)}:${[projectStoreSignature("project-aliases.json", path.dirname(file)), fileStamp(settingsFile)].join("|")}:${process.env.LLV_ROLE_MEMORY}:${swarm}:${enabled}`;
   const memo = allowCachedView ? projectViews.get(memoKey) : undefined;
   if (memo?.guard === guard && now >= memo.from && now < memo.until) {
     projectViews.delete(memoKey); projectViews.set(memoKey, memo);
-    return { canonical, file, memoKey, guard, enabled: roleMemoryEnabled(), version: () => ({ stamp: "", other: "", memoryRevision: undefined }), hit: timedProjectView(memo.value, now) };
+    return { canonical, file, memoKey, guard, enabled, version: () => ({ stamp: "", other: "", memoryRevision: undefined }), hit: timedProjectView(memo.value, now) };
   }
-  const enabled = roleMemoryEnabled();
-  // The selector tells the kill switch from the engines position, which the view names apart.
-  const selector = roleMemorySelectorEnabled();
   const version = (): ProjectViewVersion => {
     const memoryRevision = roleMemoryCollection()?.revision();
-    const other = `${databaseFileIdentity(file)}:${curationRevision()}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}`;
+    const other = `${databaseFileIdentity(file)}:${curationRevision()}:${roleMemoryEnabled(canonical)}:${roleMemorySelectorEnabled()}:${swarmRulesEnabled(canonical)}:${JSON.stringify(projectAliasSnapshot().aliases)}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}`;
     return { memoryRevision, other, stamp: `${other}|memory:${memoryRevision}` };
   };
   const revision = version().stamp;
@@ -973,7 +971,7 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
       active: active.map(render), left: left.map(render),
     };
   });
-  if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (swarmRulesEnabled(canonical)) for (const role of SWARM_ROLE_IDS) {
     const active = swarmRulesForRole(role);
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, chars: scopeChars(active), bound: SWARM_ROLE_BOUND, addedToday: 0,
       active: active.map(row => ({ ...view(row, now, rulesById, 0), fresh: false, awaitingCuration: false })), left: [] });

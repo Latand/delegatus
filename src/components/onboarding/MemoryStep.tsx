@@ -12,15 +12,16 @@ import { useLocale } from "@/lib/i18n";
  * orchestrator exists (the import runs as an agent's work); while it does, the
  * step offers the way to the orchestrator step instead of a second control.
  */
-export function MemoryStep({ onGoOrchestrator, onState }: { onGoOrchestrator: () => void; onState?: (state: MemorySourceState) => void }) {
+export function MemoryStep({ project, onGoOrchestrator, onState }: { project: string | null; onGoOrchestrator: () => void; onState?: (state: MemorySourceState) => void }) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
   const [state, setState] = useState<MemorySourceState>("loading");
   const report = useCallback((next: MemorySourceState) => { setState(next); onState?.(next); }, [onState]);
+  if (!project) return <p className="text-body text-secondary">{t("memorySource.chooseProject")}</p>;
   return (
     <div data-onboarding-memory="" className="flex flex-col items-start gap-4 max-sm:items-stretch">
       <div className="w-full rounded-[10px] border border-border bg-card">
-        <MemorySourceRow phone={isMobile} inset onState={report} />
+        <MemorySourceRow project={project} phone={isMobile} inset onState={report} />
       </div>
       {state === "needs-orchestrator" ? (
         <button

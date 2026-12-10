@@ -78,6 +78,7 @@ export function headlessCodexThreadConfig(
   /** A clean launch (src/lib/memory/eligibility.ts): Codex's memories off for this thread. */
   cleanMemory = false,
   omitSkillsInstructions = false,
+  project?: string | null,
 ): JsonObject {
   const config = record(record(configRead)?.config);
   const servers = record(config?.mcp_servers);
@@ -156,7 +157,7 @@ export function headlessCodexThreadConfig(
       plugins: granted.length > 0,
       multi_agent: allowSubagents,
       realtime_conversation: true,
-      ...(engineMemoryOff({ cleanMemory }) ? { memories: false } : {}),
+      ...(engineMemoryOff({ cleanMemory, project }) ? { memories: false } : {}),
     },
     agents: { enabled: allowSubagents },
     ...(!allowSubagents ? { approvals_reviewer: "user" } : {}),

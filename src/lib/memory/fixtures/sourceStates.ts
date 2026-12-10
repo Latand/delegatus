@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { statePath } from "@/lib/configDir";
+import { stateDir, statePath } from "@/lib/configDir";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { defaultSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { curationCollection, type CuratorPass } from "../curation/store";
@@ -10,7 +10,8 @@ import type { RoleMemoryRule } from "../roleTypes";
 import { writeImportRows } from "../importStore";
 import { setMemorySyncInterval } from "../importSync";
 import type { ImportRecord } from "../importTypes";
-import type { MemorySourceFile } from "../source";
+import { projectMemoryTrialPath, type MemorySourceFile, type ProjectMemoryTrial } from "../source";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 
 /* Every state the Settings row of the memory source switch draws
    (memory-source-switch.md §3.4, §4.9), seeded as real state in a private
@@ -41,15 +42,29 @@ const FRAME_HOST = "frame-host";
 const DONE = { ...PROGRESS, pendingFiles: 0, pendingParts: 0, pendingLoadedParts: 0, adopted: 371, dropped: 195 };
 
 /** Writes the state's source file and import record; the source and sync caches are dropped so the next read sees them. */
-export async function seedMemorySourceState(state: MemorySourceFrameState, now = Date.now()): Promise<void> {
+export async function seedMemorySourceState(state: MemorySourceFrameState, now = Date.now(), project?: string): Promise<void> {
   const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
   const id = `frame-${state}`;
-  const record = (patch: Partial<ImportRecord>): ImportRecord => ({ kind: "import", id, state: "ready", at: at(300), previous: null,
+  if (project && !orchestratorSeatFor(project).active) {
+    const seat = { project, clientRequestId: "frame-seat", conversationId: "conversation_frame", now: at(400) } as const;
+    beginOrchestratorSeatIntent({ ...seat, mode: "existing", mandate: "Fixture mandate" });
+    completeOrchestratorSeatIntent({ ...seat, path: null });
+  }
+  const record = (patch: Partial<ImportRecord>): ImportRecord => ({ kind: "import", id, project, state: "ready", at: at(300), previous: null,
     backup: statePath(`backups/engine-memory/${id}`), files: 566, candidates: 566, parts: 575, ...patch });
   const source = (value: MemorySourceFile | null) => {
     const file = statePath("memory-source.json");
+    if (project) {
+      const trial = projectMemoryTrialPath(stateDir(), project);
+      if (value?.source === "delegatus") {
+        const previous = state === "refused" ? { schemaVersion: 1 as const, source: "engines" as const, changedAt: at(400) } : null;
+        writeJsonDurably(trial, { project, source: value, previous, startedBy: "operator" } satisfies ProjectMemoryTrial);
+        fs.rmSync(file, { force: true });
+        return;
+      }
+      fs.rmSync(trial, { force: true });
+    }
     if (value) writeJsonDurably(file, value); else fs.rmSync(file, { force: true });
-    (globalThis as { __delegatusMemorySource?: unknown }).__delegatusMemorySource = undefined;
   };
   const delegatus = (phase: "importing" | "draining" | "active"): MemorySourceFile => ({ schemaVersion: 1, source: "delegatus", phase, changedAt: at(300), importId: id, importStartedAt: at(300),
     ...(phase !== "importing" ? { flippedAt: at(60) } : {}), ...(phase === "active" ? { drainedAt: at(20) } : {}) });
@@ -67,7 +82,10 @@ export async function seedMemorySourceState(state: MemorySourceFrameState, now =
   switch (state) {
     /* A failed read is the driver's own answer; the state under it is the unchosen one. */
     case "unchosen": case "pressed": case "read-failed": source(null); return;
-    case "unchosen-failed": source(null); return;
+    case "unchosen-failed":
+      source(null);
+      if (project) writeJsonDurably(projectMemoryTrialPath(stateDir(), project), { project, source: delegatus("importing"), previous: null, startedBy: "operator", failed: true } satisfies ProjectMemoryTrial);
+      return;
     case "preparing":
       await writeImportRows([record({ state: "copying", at: at(1), files: 0, candidates: 0, parts: 0 })]);
       source(delegatus("importing"));

@@ -49,7 +49,7 @@ export function lessonRequestForReport(pipeline: Pipeline, stageId: string, n: n
   const attempt = attemptOf(pipeline, stageId, n);
   if (!stage || !attempt) return null;
   const roleId = attempt.effectiveRole.roleId ?? null;
-  if (stageMemoryExcluded(stage, roleId) || !roleMemoryEnabled()) return null;
+  if (stageMemoryExcluded(stage, roleId) || !roleMemoryEnabled(pipeline.project)) return null;
   const created = recordLessonRequest({ pipelineId: pipeline.id, taskId: pipeline.taskIds?.[0], stageId, attempt: n, project: pipeline.project, roleId, conversationId, at: now });
   return created ? lessonRequestLines(handedFindings(pipeline, attempt)) : null;
 }
@@ -150,8 +150,8 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
     // conversation still proves its provenance; no closing request is spent.
     const current = held.filter(entry => entry.stage);
     if (current.length !== 1) throw new RoleMemoryRefusal("LESSON_AMBIGUOUS", "a correction lesson requires one recorded stage attempt for this conversation");
-    if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
     const target = current[0];
+    if (!roleMemoryEnabled(target.pipeline.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
     const roleId = target.attempt.effectiveRole.roleId ?? null;
     const parsed = parseLessons(args, roleId);
     const result = leaveCorrectionLessons({ source: {
@@ -166,7 +166,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
   const latest = target ?? held.at(-1)!;
   const roleId = latest.attempt.effectiveRole.roleId ?? null;
   if (stageMemoryExcluded(latest.stage, roleId)) throw new RoleMemoryRefusal("LESSON_CLEAN_STAGE", "a review stage reads no learned rules and leaves only explicit operator correction lessons");
-  if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+  if (!roleMemoryEnabled(latest.pipeline.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
   if (!target) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "report the stage with stage_report first; its answer asks for the lesson");
   const parsed = parseLessons(args, roleId);
   const usage = lessonUsage(args);
@@ -188,7 +188,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
 /** The binding supplies the fresh server-authorized designation, never the caller's arguments. */
 export function leaveLessonForSeat(seat: { project: string | null; conversationId: string; roleId?: "orchestrator" | "legatus" }, args: LessonAnswerArgs, now = new Date().toISOString()) {
   if (!seat.project || seat.project === "*") throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "the designated seat has no concrete project");
-  if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+  if (!roleMemoryEnabled(seat.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
   try {
     const usage = lessonUsage(args);
     if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
@@ -214,7 +214,7 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
 export function leaveCorrectionForRole(caller: { project: string | null; conversationId: string; roleId: string | null }, args: LessonAnswerArgs, now = new Date().toISOString()) {
   const roleId = caller.roleId;
   if (args.correction !== true || !caller.project || caller.project === "*" || !roleId || !(ROLE_IDS as readonly string[]).includes(roleId)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a correction needs a registered role and concrete project");
-  if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+  if (!roleMemoryEnabled(caller.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
   const parsed = parseLessons(args, roleId);
   const result = leaveCorrectionLessons({ source: { origin: "conversation", project: caller.project, roleId, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, now });
   return { project: caller.project, roleId: caller.roleId, ...result };
@@ -223,8 +223,8 @@ export function leaveCorrectionForRole(caller: { project: string | null; convers
 /** The binding supplies the server-resolved operator root conversation and its
     project; this only runs in Delegatus mode (memory-source-switch.md §3.3). */
 export function leaveLessonForOperator(caller: { project: string | null; conversationId: string }, args: LessonAnswerArgs, now = new Date().toISOString()) {
-  if (!caller.project || caller.project === "*" || !operatorMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, by a project's designated orchestrator seat, or by the operator's own conversation while Delegatus memory is on; this conversation is none of them");
-  if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+  if (!caller.project || caller.project === "*" || !operatorMemoryEnabled(caller.project)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, by a project's designated orchestrator seat, or by the operator's own conversation while Delegatus memory is on; this conversation is none of them");
+  if (!roleMemoryEnabled(caller.project)) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off for this project");
   try {
     const usage = lessonUsage(args);
     if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");

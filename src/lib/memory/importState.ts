@@ -17,9 +17,9 @@ import { readMemorySourceFile } from "./source";
 
 /** The hold that stops the import's pending passes, read for its host project, which stands in
     for the others: a seat wakes setting is per project, an update or a deployment is machine-wide. */
-export function memoryImportAdmissionHold(): AdmissionHoldKind | null {
+export function memoryImportAdmissionHold(project?: string): AdmissionHoldKind | null {
   return withViewerOperation("memory.import.status", () => {
-    const source = readMemorySourceFile();
+    const source = readMemorySourceFile(project);
     if (source?.source !== "delegatus" || !source.importId) return null;
     const record = readImportRecord(source.importId);
     if (!record?.hostProject || !(record.progress && record.progress.pendingParts > 0)) return null;
@@ -34,9 +34,9 @@ const NEWEST_UNDONE_PASSES = 16;
 /** The current import's undone passes: "partly undone" while a rule they produced survives a later
     edit (the undo's own skipped list), "undone" while a candidate they re-pended waits for the curator
     again; null once the curator has dealt with every one of them. */
-export function memoryImportUndo(): MemoryImportUndo | null {
+export function memoryImportUndo(project?: string): MemoryImportUndo | null {
   return withViewerOperation("memory.import.status", () => {
-    const importId = readMemorySourceFile()?.importId;
+    const importId = readMemorySourceFile(project)?.importId;
     if (!importId) return null;
     /* The Settings row reads this every few seconds: one answer per state of the three stores it derives from. */
     const stamp = `${statePath("state.sqlite")}:${importId}:${curationRevision()}:${roleMemoryCollection()?.revision()}:${importCollection()?.revision()}`;

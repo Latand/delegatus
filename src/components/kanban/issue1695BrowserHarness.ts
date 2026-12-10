@@ -3158,6 +3158,24 @@ const PLAN_FRAMES = [
 ] satisfies SettingsFrame[];
 
 const SETTINGS_FRAMES: SettingsFrame[] = [
+  ...(["default", "importing", "active", "undo", "refused"] as const).map((state): SettingsFrame => ({
+    surface: "window", name: `memory-project-${state}`, scene: `memory-project-${state}`, section: "memory",
+    defining: "[data-header-menu-memory-source]",
+    steps: async (page) => {
+      const row = "[data-header-menu-memory-source]";
+      const first = state === "default" ? "unchosen" : state === "importing" ? "importing" : "active";
+      await page.locator(`${row}[data-memory-source-state="${first}"]`).waitFor();
+      if (state !== "undo" && state !== "refused") return;
+      const control = page.locator("[data-memory-source-switch]");
+      await control.click();
+      if (state === "refused") {
+        await page.locator(`${row}[data-memory-source-state="active"] [data-memory-source-failed]`).waitFor();
+        return;
+      }
+      await page.locator(`${row}[data-memory-source-state="unchosen"] [data-memory-source-switch][aria-checked="false"]:not([disabled])`).waitFor();
+      if (await page.locator("[data-memory-source-failed]").count()) throw Error("the project undo was refused");
+    },
+  })),
   /* The window. */
   { surface: "window", name: "from-menu", scene: "telegram-rest", steps: OPEN_MENU, defining: "[data-settings-title], [data-settings-section-row='general']" },
   { surface: "window", name: "keys-on-key", scene: "voice-file", steps: async (page) => page.evaluate(() => window.dispatchEvent(new CustomEvent("delegatus:open-keys", { detail: { key: "openai" } }))), defining: "[data-header-menu-page='keys'] [data-keys-row='openai']" },
@@ -3457,7 +3475,7 @@ const SETTINGS_COMBOS = [
   { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
 ] as const;
 /* A landscape phone is short: the sheet opens there too (MOBILE_LAYOUT_QUERY), with the sheet's 44 px targets. */
-const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
+const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, phoneSmall: { width: 360, height: 740 }, landscape: { width: 844, height: 390 } } as const;
 
 /** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
 function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {

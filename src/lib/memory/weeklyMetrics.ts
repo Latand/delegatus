@@ -3,6 +3,7 @@ import { automaticMemoryExcluded, roleIsClean } from "./eligibility";
 import { ROLE_MEMORY_HISTORY_LIMIT, type RuleDeparture } from "./roleTypes";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { defaultRoleParameterValue } from "@/lib/roles/parameters";
+import { scopeProject } from "./roleScopes";
 
 /* The weekly memory report (docs/design/memory-source-switch.md §6, slice 6):
    the metrics of §6.2 and the load of §6.4 for any windows, the guards of
@@ -39,7 +40,13 @@ export interface MetricsPipeline {
   }[];
   runs: { stageId: string; attempts: MetricsAttempt[] }[];
 }
-export interface MetricsDelivery { at: string; engineMemory?: readonly unknown[] }
+export interface MetricsDelivery {
+  at: string;
+  project?: string | null;
+  conversationId?: string;
+  attempt?: { pipelineId: string };
+  engineMemory?: readonly unknown[];
+}
 export interface MetricsInput {
   pipelines: readonly MetricsPipeline[];
   /** role_memory rows: rules and lesson requests. */
@@ -52,9 +59,63 @@ export interface MetricsInput {
   /** Install deploy records (deployments.json rows). */
   deployments?: readonly { phase?: string; updatedAt?: string }[];
   /** worker-limit.json. */
-  workerLimit?: { machine?: { value: number; changedAt: string } | null; history?: readonly { at: string; scope: string; from: number | null; to: number | null }[] } | null;
+  workerLimit?: {
+    machine?: { value: number; changedAt: string } | null;
+    projects?: Readonly<Record<string, { value: number; changedAt: string }>>;
+    history?: readonly { at: string; scope: string; project?: string | null; from: number | null; to: number | null }[];
+  } | null;
   /** Times at which a held-still item (§6.5) changed: lesson request text, curator brief, budgets. */
   heldChanges?: readonly string[];
+}
+
+export interface MetricsProject {
+  key: string;
+  canonical?: (project: string) => string;
+  endedAt?: string;
+}
+
+function projectMetrics(input: MetricsInput, project: MetricsProject) {
+  const canonical = project.canonical ?? (value => value);
+  const belongs = (value: unknown) => typeof value === "string" && canonical(value) === project.key;
+  const pipelines = input.pipelines.filter(row => belongs(row.project)).map(row => ({ ...row, project: project.key }));
+  const byPipeline = new Map(input.pipelines.map(row => [row.id, row.project]));
+  const byConversation = new Map<string, Set<string>>();
+  for (const pipeline of input.pipelines) for (const run of pipeline.runs) for (const attempt of run.attempts) {
+    if (!attempt.conversationId) continue;
+    const projects = byConversation.get(attempt.conversationId) ?? new Set<string>();
+    projects.add(canonical(pipeline.project));
+    byConversation.set(attempt.conversationId, projects);
+  }
+  const attributed = (row: MetricsDelivery) => {
+    if (row.project) return row.project;
+    if (row.attempt && byPipeline.has(row.attempt.pipelineId)) return byPipeline.get(row.attempt.pipelineId);
+    const projects = row.conversationId ? byConversation.get(row.conversationId) : undefined;
+    return projects?.size === 1 ? projects.values().next().value : row.project;
+  };
+  const ledger = Array.isArray(input.deliveries) ? input.deliveries as readonly MetricsDelivery[] : null;
+  const ids = new Set(pipelines.map(row => row.id));
+  const scopeOwn = (row: Record<string, unknown>) => typeof row.scope === "string" && belongs(scopeProject(row.scope));
+  const memory = input.memory.filter(row => {
+    if (row.kind === "request") return belongs(row.project) || typeof row.pipelineId === "string" && ids.has(row.pipelineId);
+    if (scopeOwn(row)) return true;
+    const source = row.source as { project?: string } | undefined;
+    return row.kind === "rule" && typeof row.scope === "string" && scopeProject(row.scope) === null && belongs(source?.project);
+  });
+  const imports = input.imports.filter(row => {
+    if (row.kind === "import") return belongs(row.project);
+    return row.kind === "candidate" && Array.isArray(row.occurrences) && row.occurrences.length > 0
+      && row.occurrences.every((occurrence: { project?: string }) => belongs(occurrence.project));
+  });
+  const workerLimit = input.workerLimit && { ...input.workerLimit,
+    projects: Object.fromEntries(Object.entries(input.workerLimit.projects ?? {}).filter(([key]) => belongs(key)).map(([, row]) => [project.key, row])),
+    history: input.workerLimit.history?.filter(row => row.scope === "machine" || belongs(row.project)),
+  };
+  const scoped: MetricsInput = { ...input, pipelines, memory, imports, workerLimit, deliveries: ledger ? ledger.filter(row => belongs(attributed(row))) : input.deliveries };
+  return {
+    input: scoped,
+    ledgerFrom: ledger?.reduce((from, row) => Number.isFinite(ms(row.at)) ? Math.min(from, ms(row.at)) : from, Infinity),
+    unattributed: ledger?.filter(row => attributed(row) === undefined && row.engineMemory?.length),
+  };
 }
 
 const GRACE_MS = 24 * 60 * 60 * 1000;
@@ -207,11 +268,12 @@ export interface WindowReport {
   lessons: { stage: Record<string, number>; fixRound: Record<string, number>; seatRules: number; operatorRules: number };
   evictions: { neverCurated: number; curated: number };
   imports: { adopted: number; dropped: Record<string, number>; adoptedArchived: number };
+  conditions?: Record<"builder" | "reviewer", Record<string, { scaffolds: string[]; presets: string[] }>>;
   load: {
     attemptsStarted: number; nonClean: number;
     byEngine: Record<string, number>; byModel: Record<string, number>; byProject: Record<string, number>;
     meanConcurrent: number; peakConcurrent: number; lanesWithAttempts: number;
-    workerLimit: { atStart: number | null; changes: number };
+    workerLimit: { atStart: number | null; changes: number; project?: { atStart: number | null; changes: number } };
     deploys: number;
     presets: Record<"builder" | "reviewer", Record<string, number>>;
   };
@@ -257,13 +319,14 @@ function lessonKind(row: Record<string, unknown>): string {
   return "open";
 }
 
-function workerLimitAt(input: MetricsInput["workerLimit"], at: string): number | null {
-  const history = (input?.history ?? []).filter(row => row.scope === "machine").sort((a, b) => ms(a.at) - ms(b.at));
+function workerLimitAt(input: MetricsInput["workerLimit"], at: string, project?: string): number | null {
+  const history = (input?.history ?? []).filter(row => row.scope === (project ? "project" : "machine")).sort((a, b) => ms(a.at) - ms(b.at));
   const before = history.filter(row => ms(row.at) <= ms(at)).at(-1);
   if (before) return before.to;
   const after = history.find(row => ms(row.at) > ms(at));
   if (after) return after.from;
-  return input?.machine && ms(input.machine.changedAt) <= ms(at) ? input.machine.value : null;
+  const saved = project ? input?.projects?.[project] : input?.machine;
+  return saved && ms(saved.changedAt) <= ms(at) ? saved.value : null;
 }
 
 function concurrency(intervals: readonly [number, number][], window: MetricsWindow): { mean: number; peak: number } {
@@ -317,7 +380,7 @@ export function windowDepartures(memory: MetricsInput["memory"], window: Metrics
 }
 
 /** Metrics, load and guards for one window. `baselineAttempts` drives the load guard. */
-export function windowReport(input: MetricsInput, window: MetricsWindow, baselineAttempts?: number): WindowReport {
+export function windowReport(input: MetricsInput, window: MetricsWindow, baselineAttempts?: number, ledgerFrom?: number, project?: string): WindowReport {
   const legacy = legacyGenerations(input.imports);
   const lanes: LaneMetrics[] = [];
   let excludedLegacy = 0;
@@ -384,6 +447,8 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
     workerLimit: {
       atStart: workerLimitAt(input.workerLimit, window.from),
       changes: (input.workerLimit?.history ?? []).filter(row => row.scope === "machine" && inside(row.at, window)).length,
+      ...(project ? { project: { atStart: workerLimitAt(input.workerLimit, window.from, project),
+        changes: (input.workerLimit?.history ?? []).filter(row => row.scope === "project" && inside(row.at, window)).length } } : {}),
     },
     deploys: (input.deployments ?? []).filter(row => row.phase === "succeeded" && inside(row.updatedAt, window)).length,
     presets: { builder: {}, reviewer: {} },
@@ -417,8 +482,8 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   else {
     // The ledger keeps its newest starts only. A start before its oldest row may have loaded engine memory unseen.
     const firstStart = Math.min(...started.flatMap(({ attempt }) => attempt.startedAt ? [ms(attempt.startedAt)] : []));
-    const ledgerFrom = Math.min(...ledger.map(row => ms(row.at)).filter(Number.isFinite));
-    if (Number.isFinite(firstStart) && !(ledgerFrom <= firstStart)) unverified.push("delivery-ledger-incomplete");
+    const earliest = ledgerFrom ?? Math.min(...ledger.map(row => ms(row.at)).filter(Number.isFinite));
+    if (Number.isFinite(firstStart) && !(earliest <= firstStart)) unverified.push("delivery-ledger-incomplete");
   }
   const engineMemoryStarts = ledger ? ledger.filter(row => inside(row.at, window) && (row.engineMemory?.length ?? 0) > 0).length : null;
   const attemptsChange = baselineAttempts ? (started.length - baselineAttempts) / baselineAttempts : null;
@@ -426,6 +491,9 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
   const changed = (variants: Map<string, Set<string>>) => [...variants.values()].filter(hashes => hashes.size > 1).length;
   const scaffoldGuard = { builder: { variants: scaffolds.builder.size, changed: changed(scaffolds.builder) }, reviewer: { variants: scaffolds.reviewer.size, changed: changed(scaffolds.reviewer) } };
   const presetGuard = { builder: { variants: presets.builder.size, changed: changed(presets.builder) }, reviewer: { variants: presets.reviewer.size, changed: changed(presets.reviewer) } };
+  const conditions = (role: "builder" | "reviewer") => Object.fromEntries([...scaffolds[role]].map(([variant, hashes]) => [variant, {
+    scaffolds: [...hashes].sort(), presets: [...presets[role].get(variant)!].sort(),
+  }]));
   const invalidBecause = [
     ...(engineMemoryStarts ? ["engine-memory-loaded"] : []),
     ...(evictions.neverCurated ? ["never-curated-eviction"] : []),
@@ -440,6 +508,7 @@ export function windowReport(input: MetricsInput, window: MetricsWindow, baselin
     fixRounds: { perLane, mean: perLane.length ? mean(perLane) : null, interval: bootstrapMean(perLane), median: perLane.length ? median(perLane) : null },
     repeatedClasses: { repeated, later, share: later ? repeated / later : null, interval: wilson(repeated, later) },
     lessons, evictions, imports, load,
+    ...(project ? { conditions: { builder: conditions("builder"), reviewer: conditions("reviewer") } } : {}),
     guards: { engineMemoryStarts, neverCuratedEvictions: evictions.neverCurated, attemptsChange, heldChanges, scaffolds: scaffoldGuard, presets: presetGuard },
     valid: invalidBecause.length === 0 && unverified.length === 0,
     invalidBecause,
@@ -509,30 +578,57 @@ export function decide(baseline: DecisionSample, windows: readonly { sample: Dec
 }
 
 export interface WeeklyReport {
+  project?: string;
   baseline: WindowReport;
   /** `provisional`: the window's reviews may still complete, so its numbers can change and decide nothing yet. */
   windows: (WindowReport & { provisional: boolean })[];
   decision: Decision & { heldWindows: { index: number; because: string[] }[] };
 }
 
+function comparisonChanges(base: WindowReport, trial: WindowReport): string[] {
+  const changed = (field: "scaffolds" | "presets") => (["builder", "reviewer"] as const).some(role =>
+    Object.entries(trial.conditions?.[role] ?? {}).some(([key, after]) => {
+      const before = base.conditions?.[role][key];
+      return before && (before[field].length !== 1 || after[field].length !== 1 || before[field][0] !== after[field][0]);
+    }));
+  return [
+    ...(base.guards.heldChanges || changed("scaffolds") ? ["held-still-changed"] : []),
+    ...(changed("presets") ? ["preset-changed"] : []),
+  ];
+}
+
 /** The baseline is reported with its guards but never invalidates a trial window. §6.6 runs over the
     windows in order and stops before the first one that cannot decide yet: a window still inside its
     24-hour review grace at `now` (§6.1), or one whose delivery ledger cannot check the §6.5 guard. */
-export function weeklyReport(input: MetricsInput, baseline: MetricsWindow, windows: readonly MetricsWindow[], now: string): WeeklyReport {
+export function weeklyReport(input: MetricsInput, baseline: MetricsWindow, windows: readonly MetricsWindow[], now: string, project?: MetricsProject): WeeklyReport {
   const at = ms(now);
   if (!Number.isFinite(at)) throw Error("the report needs the time it is read at");
-  const base = windowReport(input, baseline);
-  const reports = windows.map(window => windowReport(input, window, base.load.attemptsStarted)).map(report => ({ ...report, provisional: observedUntil(report.window) > at }));
+  const scoped = project ? projectMetrics(input, project) : null;
+  const data = scoped?.input ?? input;
+  const base = windowReport(data, baseline, undefined, scoped?.ledgerFrom, project?.key);
+  const reports = windows.map(window => {
+    const report = windowReport(data, window, base.load.attemptsStarted, scoped?.ledgerFrom, project?.key);
+    if (project) {
+      const between = data.heldChanges?.filter(change => inside(change, { from: baseline.to, to: window.from })).length ?? 0;
+      report.guards.heldChanges += between;
+      report.invalidBecause = [...new Set([...report.invalidBecause, ...comparisonChanges(base, report), ...(between ? ["held-still-changed"] : [])])];
+    }
+    if (scoped?.unattributed?.some(row => inside(row.at, window))) report.unverified.push("engine-memory-project-unattributed");
+    if (project?.endedAt && ms(project.endedAt) < ms(window.to)) report.invalidBecause.push("trial-ended-early");
+    report.valid = report.invalidBecause.length === 0 && report.unverified.length === 0;
+    return { ...report, provisional: observedUntil(window) > at };
+  });
+  const result = { ...(project ? { project: project.key } : {}), baseline: base, windows: reports };
   const heldWindows = reports.flatMap((report, index) => report.provisional || report.unverified.length
     ? [{ index, because: [...report.provisional ? [`reviews-until-${report.observedUntil}`] : [], ...report.unverified] }] : []);
   const held = (reason: string): WeeklyReport["decision"] => ({ outcome: "pending", usedWindows: [], primary: null, corroborating: null, invalidWindows: [], reason, heldWindows });
-  if (observedUntil(baseline) > at) return { baseline: base, windows: reports, decision: held(`the baseline's reviews may still complete until ${base.observedUntil}`) };
+  if (observedUntil(baseline) > at) return { ...result, decision: held(`the baseline's reviews may still complete until ${base.observedUntil}`) };
   const decidable = reports.slice(0, heldWindows[0]?.index ?? reports.length);
   const decision = decide(decisionSample(base), decidable.map(report => ({ sample: decisionSample(report), valid: report.valid, invalidBecause: report.invalidBecause })));
   const next = heldWindows[0];
   if (next && (decision.outcome === "pending" || decision.outcome === "extend")) {
     const why = reports[next.index].provisional ? `its reviews may still complete until ${reports[next.index].observedUntil}` : `the delivery ledger cannot check it (${reports[next.index].unverified.join(", ")})`;
-    return { baseline: base, windows: reports, decision: { ...decision, reason: `${decision.reason}; window ${next.index} decides nothing yet: ${why}`, heldWindows } };
+    return { ...result, decision: { ...decision, reason: `${decision.reason}; window ${next.index} decides nothing yet: ${why}`, heldWindows } };
   }
-  return { baseline: base, windows: reports, decision: { ...decision, heldWindows } };
+  return { ...result, decision: { ...decision, heldWindows } };
 }

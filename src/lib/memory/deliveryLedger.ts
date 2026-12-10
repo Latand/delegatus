@@ -27,6 +27,7 @@ function sqliteDatabase(): typeof import("bun:sqlite").Database {
 export interface MemoryEngineStart {
   engine: "codex" | "claude" | "antigravity";
   conversationId: string;
+  project?: string | null;
   attempt?: { pipelineId: string; stageId: string; attempt: number };
   cwd: string;
   home?: string;
@@ -44,6 +45,7 @@ export interface MemoryDelivery {
   confirmed?: boolean;
   receiptToken?: string;
   conversationId: string;
+  project?: string | null;
   attempt?: MemoryEngineStart["attempt"];
   engine: MemoryEngineStart["engine"];
   at: string;
@@ -76,7 +78,7 @@ async function optionalFile(file: string): Promise<Buffer | null> {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 async function engineMemory(start: MemoryEngineStart, clean: boolean) {
-  if (start.engine === "antigravity" || engineMemoryOff({ cleanMemory: clean }) || start.nativeMemoryEnabled === false) return [];
+  if (start.engine === "antigravity" || engineMemoryOff({ cleanMemory: clean, project: start.project }) || start.nativeMemoryEnabled === false) return [];
   const home = start.home ?? path.join(start.env?.HOME ?? process.env.HOME ?? os.homedir(), start.engine === "codex" ? ".codex" : ".claude");
   let file: string;
   if (start.engine === "codex") {
@@ -231,7 +233,7 @@ export async function recordMemoryDelivery(start: MemoryEngineStart, clean: bool
             // are captured together, including omissions at the byte ceiling.
             const selection = select();
             const token = randomUUID();
-            const row: MemoryDelivery = { schemaVersion: 1, confirmed: false, receiptToken: token, conversationId: start.conversationId, ...(start.attempt ? { attempt: start.attempt } : {}), engine: start.engine, at: new Date().toISOString(), scopes: selection?.scopes ?? [], rules: selection?.rules ?? [], bytes: Buffer.byteLength(selection?.block ?? ""), ...(selection?.reason ? { reason: selection.reason, shadowIds: selection.shadowIds, removed: selection.removed } : {}), engineMemory: files.map(({ kind, hash, bytes, loadedBytes }) => ({ kind, hash, bytes, loadedBytes })) };
+            const row: MemoryDelivery = { schemaVersion: 1, confirmed: false, receiptToken: token, conversationId: start.conversationId, project: start.project ?? null, ...(start.attempt ? { attempt: start.attempt } : {}), engine: start.engine, at: new Date().toISOString(), scopes: selection?.scopes ?? [], rules: selection?.rules ?? [], bytes: Buffer.byteLength(selection?.block ?? ""), ...(selection?.reason ? { reason: selection.reason, shadowIds: selection.shadowIds, removed: selection.removed } : {}), engineMemory: files.map(({ kind, hash, bytes, loadedBytes }) => ({ kind, hash, bytes, loadedBytes })) };
             if (selection?.evidence) row.evidence = selection.evidence;
             const body = JSON.stringify(row);
             if (Buffer.byteLength(body) > 256 * 1024) throw Error("memory delivery metadata exceeds ledger limit");
