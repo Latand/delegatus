@@ -29,13 +29,14 @@ import { recordProvisionFixtureEvent } from "./provisionFixtureSupervisor";
 import { PROVISION_STEPS, provisioningStepView, validProvisioningRecord, type ProvisioningRecord, type ProvisioningStepView, type ProvisionStep } from "./provisioningRecord";
 import { acknowledgeExcludedProvisioning, controllerPipelineVersionNow, deliveryJournal, findControllerPipeline, provisioningCacheOwnerKeys, selectExcludedProvisioning, withProvisioningCheckpoint } from "./store";
 import type { Pipeline, PipelineBoundedWait } from "./types";
-import type { StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
+import { StatePatchRowBudgetExceededError, type StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
 
 const MAX_EXECUTORS = 4;
 const EXCLUDED_PROVISIONING_BUDGET_MS = 5_000;
 const EXCLUDED_PROVISIONING_RECHECK_MS = 5_000;
 const EXECUTION_MS = 360_000;
 const RETRY_MS = 180_000;
+const ROW_BUDGET_WAIT = "state-patch-row-budget-exceeded";
 const ADD_ROLLBACK_DEFERRAL_MS = 300_000;
 const METADATA_STEPS = new Set<ProvisionStep>(["startingToolchain", "checkingDependencies", "validatingSealedGraph"]);
 const instance = randomUUID();
@@ -364,7 +365,8 @@ export function advanceProvisioningJob(row: Pipeline, ports: ProvisionPorts, hoo
     return prior.finished;
   }
   const clock = clockFor(ports), current = row.provisioningJob;
-  const at = cleanup ? 0 : current?.admittedAdd ? 0 : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
+  const at = cleanup || (current?.admittedAdd && current.waitReason !== ROW_BUDGET_WAIT)
+    ? 0 : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
   if (at > clock.wallMs()) {
     schedule(pool, at, clock, ports);
     return;
@@ -604,7 +606,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     ...previous, version: 1, kind: "provision", subject: handle.subject, planSubject: planSubject(row), generation: (previous?.generation ?? 0) + 1,
     token: randomUUID(), owner: { ...captureProcessIdentity(process.pid), instance, release },
     step: "resolvingRepository", status: "running", since: wall, deadlineAt: wall + PROVISION_STEPS.resolvingRepository,
-    executionDeadlineAt: wall + EXECUTION_MS, retryAt: undefined,
+    executionDeadlineAt: wall + EXECUTION_MS, retryAt: undefined, waitReason: undefined,
     retryPausedAt: priorRetry ? previous?.retryPausedAt ?? (claimed ? wall : Math.min(wall, due(priorRetry.retryAfter))) : undefined,
     cacheOwner: undefined,
   };
@@ -710,7 +712,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     arm();
     read();
   };
-  const park = async (reason: string) => {
+  const park = async (reason: string, initial = false) => {
     const bounded = reason.slice(0, 256);
     await write(current => {
       current.state = "needs_decision";
@@ -723,7 +725,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     }, { ...slot, status: "parked", retryAt: undefined,
       interruption: slot.interruption ?? { step: slot.step, since: slot.since, deadlineAt: slot.deadlineAt, observedAt: clock.wallMs(),
         reason: /^[a-z][a-z-]{1,63}$/.test(bounded) ? bounded : "provisioning-refused" } },
-    false, true);
+    initial, true);
     hooks.parked(row!);
   };
   const pauseRetry = () => slot.retryPausedAt ?? (transientWait(row!, slot.admittedAdd) ? clock.wallMs() : undefined);
@@ -1047,7 +1049,8 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     try { await Promise.race([execute(), revoked]); }
     finally { signal.removeEventListener("abort", rejectRevoked); }
   } catch (error) {
-    if (!changed || error instanceof JobRevoked) return changed;
+    const rowBudget = error instanceof StatePatchRowBudgetExceededError;
+    if (error instanceof JobRevoked || (!changed && !rowBudget)) return changed;
     if (error instanceof StoreBusyBeforeAdmissionError) {
       schedule(pool, clock.wallMs() + 1_000, clock, ports);
       return changed;
@@ -1083,13 +1086,14 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     const gitReason = message.startsWith(WORKTREE_INITIALIZATION_HELD) ? "lock" : transientGitFailure(message);
     const timeout = error instanceof StepDeadline || signal.reason instanceof StepDeadline;
     const workerFailure = error instanceof ProvisionToolchainFailure && error.reason !== "private-install-unverified";
-    if (!timeout && !workerFailure && !gitReason) {
+    if (!timeout && !workerFailure && !gitReason && !rowBudget) {
       await park(error instanceof ProvisionToolchainFailure ? error.reason : message);
       return true;
     }
     const now = clock.wallMs();
     let reason: string;
-    if (timeout) {
+    if (rowBudget) reason = ROW_BUDGET_WAIT;
+    else if (timeout) {
       if (clock.monotonicMs() >= executionStop) reason = "provision-execution-budget-exhausted";
       else reason = slot.step === "startingToolchain" && !slot.worker ? "toolchain-start-failed" : "provision-step-timeout";
     } else reason = workerFailure ? error.reason : describeTransientGitFailure(gitReason!, message).cause;
@@ -1101,7 +1105,8 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       + (slot.retryPausedAt === undefined ? 0 : Math.ceil(clock.monotonicMs() - claimStart)) : 0;
     const remaining = budget - spent;
     if (remaining <= 0) {
-      await park(`${reason}; inspect the last provisioning step and retry-stage`);
+      await park(rowBudget ? "State patch row budget still exceeded after the provisioning retry window. Inspect the last provisioning step and retry-stage."
+        : `${reason}; inspect the last provisioning step and retry-stage`, !changed);
       return true;
     }
     const rounds = earlier?.rounds ?? 0, retryMaxMs = earlier?.retryMaxMs ?? 60_000;
@@ -1109,10 +1114,11 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     const retry: PipelineBoundedWait = { startedAt: asDate(now - spent), rounds: rounds + 1, retryAfter: asDate(retryAt), budgetMs: budget, retryMaxMs };
     await write(current => {
       if (!slot.admittedAdd) current.provisioningWait = retry;
-      current.stateDetail = `provisioning deferred: ${reason}`;
+      current.stateDetail = rowBudget ? "Provisioning is waiting for state write capacity (state patch row budget exceeded)"
+        : `provisioning deferred: ${reason}`;
     }, { ...slot, ...(slot.admittedAdd ? { admittedAdd: { ...slot.admittedAdd, previousWait: retry } } : {}),
-      retryAt, retryPausedAt: retryAt, status: "waiting",
-      interruption: slot.interruption ?? { step: slot.step, since: slot.since, deadlineAt: slot.deadlineAt, observedAt: now, reason } }, false, true);
+      retryAt, retryPausedAt: retryAt, status: "waiting", waitReason: reason,
+      interruption: slot.interruption ?? { step: slot.step, since: slot.since, deadlineAt: slot.deadlineAt, observedAt: now, reason } }, !changed, true);
     schedule(pool, retryAt, clock, ports);
   } finally {
     cleanup();

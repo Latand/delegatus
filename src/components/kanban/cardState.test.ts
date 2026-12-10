@@ -107,6 +107,19 @@ test("an automatic retry waits with its time; a cleared stop says who cleared it
   expect(cardStateText(uk, state, clock)).toBe("Зупинилось · знято (оркестратор)");
 });
 
+test("a launch memory wait shows both RAM readings and asks for no answer", () => {
+  const pipeline = lane("memory", "running");
+  pipeline.cursor!.state = "pending";
+  const attempt = pipeline.runs[0]!.attempts[0]!;
+  Object.assign(attempt, { state: "pending", startedAt: null, completedAt: null, error: null,
+    launchMemoryWait: { startedAt: iso(1), rounds: 1, retryAfter: iso(0), availableMiB: 1536, requiredMiB: 2048 } });
+  const state = cardState(card([pipeline]), NOW / 1000)!;
+  expect(state.owner).toBe("waiting");
+  expect(cardStateText(en, state, clock)).toBe("Waiting for launch memory · 1536 MiB available, 2048 MiB required");
+  expect(cardStateText(uk, state, clock)).toBe("Очікування пам’яті для запуску · доступно 1536 МіБ, потрібно 2048 МіБ");
+  expect(cardAnswers(state)).toBe(false);
+});
+
 test("a seat-routed merge names its PR and reason; the most urgent lane leads the card", () => {
   const blockedAt = iso(15);
   const merge = routed(lane("merge", "completed", {

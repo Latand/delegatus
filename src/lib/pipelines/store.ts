@@ -629,6 +629,7 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
             ...(attempt.accounting ? { accounting: copyNested(attempt.accounting) } : {}),
             ...(attempt.setup ? { setup: { ...attempt.setup, command: [...attempt.setup.command] } } : {}),
             ...(attempt.startupOwnerWait ? { startupOwnerWait: { ...attempt.startupOwnerWait } } : {}),
+            ...(attempt.launchMemoryWait ? { launchMemoryWait: { ...attempt.launchMemoryWait } } : {}),
             ...(attempt.roleMemoryDispatchWait ? { roleMemoryDispatchWait: { ...attempt.roleMemoryDispatchWait } } : {}),
             ...(attempt.roleMemoryDelivery ? { roleMemoryDelivery: { ...attempt.roleMemoryDelivery } } : {}),
             ...(attempt.suspension ? { suspension: { ...attempt.suspension } } : {}),

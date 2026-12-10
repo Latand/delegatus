@@ -97,6 +97,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
           const jobDue = fresh ? provisioningDueAt(fresh) : undefined;
           if (jobDue !== undefined) due = Math.min(due, jobDue);
+          const launchMemoryRetry = Date.parse(attempt?.launchMemoryWait?.retryAfter ?? "");
+          if (fresh?.state === "running" && fresh.cursor?.state === "pending" && launchMemoryRetry > now) {
+            due = Math.min(due, launchMemoryRetry);
+          }
           for (const ref of refs) {
             const run = fresh?.runs[ref.run], attempt = run?.attempts[ref.attempt];
             if (run?.stageId !== ref.stageId || !attempt || attempt.n !== ref.n) continue;

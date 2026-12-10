@@ -6,7 +6,7 @@ import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/type
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
 import { pipelineActionOptions } from "@/components/kanban/stagesModel";
 import { stageAccess, type StageChipState } from "./pipelineModel";
-import { currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
+import { currentLaunchMemoryWait, currentProviderWait, latestAttempt, stageAttempts } from "@/lib/pipelines/stageChip";
 import { pipelineMovedAtMs, stageFindings } from "@/lib/pipelines/laneReads";
 
 const provisionWaitCause: Partial<Record<string, Parameters<TFunction>[0]>> = {
@@ -16,6 +16,7 @@ const provisionWaitCause: Partial<Record<string, Parameters<TFunction>[0]>> = {
   "waiting-for-provisioning-turn": "pipelineBlock.provision.cause.provisioningTurn",
   "provisioning-owner-expired": "pipelineBlock.provision.cause.ownerExpired",
   "checkout-writer-unverified": "pipelineBlock.provision.cause.checkoutWriter",
+  "state-patch-row-budget-exceeded": "pipelineBlock.provision.cause.stateWriteCapacity",
 };
 
 export { pipelineMovedAtMs, stageFindings };
@@ -338,7 +339,14 @@ export function parkedStage(pipeline: Pipeline): PipelineStage | null {
 export function screenCurrentStageId(summary: KanbanPipeline): string | null {
   const { pipeline, chips } = summary;
   if (pipelineEnded(pipeline)) return null;
-  return parkedStage(pipeline)?.id ?? (currentProviderWait(pipeline) ? pipeline.cursor?.stageId : null) ?? chips[currentChipIndex(chips)]?.stage.id ?? null;
+  return parkedStage(pipeline)?.id
+    ?? (currentLaunchMemoryWait(pipeline) || currentProviderWait(pipeline) ? pipeline.cursor?.stageId : null)
+    ?? chips[currentChipIndex(chips)]?.stage.id ?? null;
+}
+
+export function launchMemoryWaitText(t: TFunction, pipeline: Pipeline): string | null {
+  const memory = currentLaunchMemoryWait(pipeline);
+  return memory ? t("pipelineBlock.reason.launchMemory", { available: memory.availableMiB, required: memory.requiredMiB }) : null;
 }
 
 /**
@@ -360,6 +368,8 @@ export function pipelineReason(t: TFunction, pipeline: Pipeline, nameOf: (stage:
       + (step.blockerToken ? ` · ${t("pipelineBlock.provision.blocker", { token: step.blockerToken.slice(0, 8) })}` : "") : "";
     return step.status === "parked" && pipeline.stateDetail ? `${detail}${cause} · ${pipeline.stateDetail}` : `${detail}${cause}`;
   }
+  const memory = launchMemoryWaitText(t, pipeline);
+  if (memory) return memory;
   const wait = currentProviderWait(pipeline);
   if (wait?.condition.kind === "transient") {
     const reason = t(wait.condition.label === "model at capacity" ? "pipelineBlock.provider.capacity"
