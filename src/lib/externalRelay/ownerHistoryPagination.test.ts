@@ -92,6 +92,7 @@ test.each([
   const ports = { switches: () => ({ owner_tools: true }), relays: () => [double.relay], timeZone: () => timeZone, now: () => double.state.now };
   const request = { action: "messages", chat: "-101", ...dates, ...filters };
   const baseQuery = [["tz", "UTC"], ...Object.entries(dates)];
+  const filterQuery = wire.map(([key, value]) => [key, value]);
   const page = { ...filteredPage, start, end };
   try {
     double.state.forced = { body: { ...page, next_cursor: relayCursor } };
@@ -102,7 +103,7 @@ test.each([
     });
     expect(double.state.historyVersion).toBe("2");
     expect(double.state.exchanges.at(-1)?.request).toEqual({ method: "GET", path: "/v1/targets/first/owner/groups/-101/messages",
-      query: [...baseQuery, ...wire] });
+      query: [...baseQuery, ...filterQuery] });
     if (!first.available || !("nextCursor" in first) || first.nextCursor === null) throw new Error("missing continuation");
     const continuation = first.nextCursor;
     expect(continuation.length).toBeLessThanOrEqual(400);
@@ -122,7 +123,7 @@ test.each([
       available: true, timeZone: "UTC", start, end, editsReported: true,
       messages: [{ messageId: nextId, topicId: 5, editedAt: null }], nextCursor: null,
     });
-    expect(double.state.exchanges.at(-1)?.request.query).toEqual([...baseQuery, ["cursor", relayCursor], ...wire]);
+    expect(double.state.exchanges.at(-1)?.request.query).toEqual([...baseQuery, ["cursor", relayCursor], ...filterQuery]);
   } finally { await double.close(); }
 });
 
