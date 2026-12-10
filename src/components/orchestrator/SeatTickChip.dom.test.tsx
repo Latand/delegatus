@@ -47,9 +47,7 @@ const { resetMaintainerRoleCacheForTests } = await import("./useMaintainerRole")
 const { setLocale, translate } = await import("@/lib/i18n");
 
 const PROJECT = "viewer";
-/* Every instant in a fixture is relative to the clock the component reads:
-   the reading ages against `Date.now()`, so a pinned calendar date would
-   drift by whatever the real date is. */
+/* Keep fixtures relative to the clock the component reads. */
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 function record(overrides: Partial<SeatTickSettingsAnswer> = {}): SeatTickSettingsAnswer {
@@ -174,6 +172,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof fetch;
 
 const roots = new Set<Root>();
+let previousTimeZone: string | undefined;
 
 /** Unmount and deregister, so a root is torn down exactly once and never
     after the DOM under it has been cleared. */
@@ -183,6 +182,7 @@ function unmount(root: Root): void {
 }
 
 beforeEach(() => {
+  previousTimeZone = process.env.TZ;
   resetSeatTickSettingsCacheForTests();
   resetMaintainerRoleCacheForTests();
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium" };
@@ -200,6 +200,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   setSystemTime();
+  if (previousTimeZone === undefined) delete process.env.TZ;
+  else process.env.TZ = previousTimeZone;
   for (const root of [...roots]) unmount(root);
   dom.document.body.replaceChildren();
 });
@@ -707,6 +709,12 @@ function choose(element: HTMLSelectElement, value: string): void {
 }
 
 type MaintenanceBlock = NonNullable<SeatTickSettingsAnswer["maintenance"]>;
+function pinMaintenanceClock(): void {
+  // These cases expect times for runs that start and end on the same local day.
+  process.env.TZ = "UTC";
+  setSystemTime(new Date("2026-11-12T12:00:00Z"));
+}
+
 function withMaintenance(overrides: Partial<MaintenanceBlock>, base: SeatTickSettingsAnswer = record()): SeatTickSettingsAnswer {
   return { ...base, maintenance: { ...base.maintenance!, ...overrides } };
 }
@@ -737,6 +745,7 @@ test("maintenance: turned off, the group follows the wakes with the agent line, 
 });
 
 test("maintenance: turning it on shows the interval, and the one Save sends only the maintenance change", async () => {
+  pinMaintenanceClock();
   const { root } = await mount();
   await open(root);
   press(mSwitch());
@@ -830,6 +839,7 @@ test("a refusal shows beside the Save in the server's words, and keeps what was 
 });
 
 test("maintenance: a run in progress is named with its start and its card", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "live-run",
     live: { ...endedRun({ state: "running", endedAt: null, taskId: "live-card" }), counts: endedRun().counts },
@@ -843,6 +853,7 @@ test("maintenance: a run in progress is named with its start and its card", asyn
 });
 
 test("maintenance: a succeeded run shows its time and count, and N need you opens the run's card from the status and the group", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({ enabled: true, waitingOn: "interval", lastRun: endedRun(), nextRunAt: new Date(Date.now() + 3 * 3_600_000).toISOString() });
   const { root } = await mount();
   await open(root);
@@ -881,6 +892,7 @@ test("maintenance: a succeeded run shows its time and count, and N need you open
 });
 
 test("maintenance: a failed run is a warning with its reason by kind, no engine detail, and the Accounts remedy for a missing account", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "ENGINE_NOT_CONNECTED at /srv/engine/state.json" } }),
@@ -918,6 +930,7 @@ test("maintenance: a failed run is a warning with its reason by kind, no engine 
 });
 
 test("maintenance: a no-account run on Claude names Claude and its Accounts link opens the Claude accounts", async () => {
+  pinMaintenanceClock();
   getAnswer = withMaintenance({
     enabled: true, waitingOn: "interval", nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
     lastRun: endedRun({ state: "failed", failure: { kind: "no-account", detail: "", engine: "claude" } }),

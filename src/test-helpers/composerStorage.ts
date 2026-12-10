@@ -179,6 +179,9 @@ export function installComposerStorageForTests(): ComposerStorageForTests {
       chains.clear();
     },
     uninstall() {
+      // Shared payload stores cache their open handles until a version change.
+      // Retire this factory's handles before the next fixture installs its own.
+      for (const database of databases.values()) database.onversionchange?.();
       target.indexedDB = previousFactory;
       if (!navigator) return;
       if (previousLocks) Object.defineProperty(navigator, "locks", previousLocks);

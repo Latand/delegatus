@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { Window } from "happy-dom";
@@ -10,13 +10,15 @@ import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { FileEntry } from "@/lib/types";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 
 const dom = new Window();
-Object.assign(globalThis, {
+const globals = {
   window: dom,
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   HTMLButtonElement: dom.HTMLButtonElement,
   Event: dom.Event,
@@ -28,7 +30,8 @@ Object.assign(globalThis, {
   cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
   localStorage: dom.localStorage,
   sessionStorage: dom.sessionStorage,
-});
+  fetch: async () => Response.json({}, { status: 404 }),
+};
 (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
   matches: query.includes("max-width"),
   media: query,
@@ -49,13 +52,24 @@ function publishReceipts(next: RuntimeReceipt[]): void {
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
-import { translate } from "@/lib/i18n";
+import { getLocale, setLocale, translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
-const composerStorage = installComposerStorageForTests();
-afterAll(() => composerStorage.uninstall());
+let composerStorage: ReturnType<typeof installComposerStorageForTests>;
+const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
+let previousLocale: ReturnType<typeof getLocale>;
 
 beforeEach(() => {
+  // Other DOM files install their own globals, including a queued FileReader.
+  previousLocale = getLocale();
+  for (const key of Object.keys(globals)) previousGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.assign(globalThis, globals);
+  dom.localStorage.clear();
+  dom.sessionStorage.clear();
+  setLocale("en");
+  resetOutboxForTests();
+  resetRetainedQueueAdmissionsForTests();
+  composerStorage = installComposerStorageForTests();
   setRuntimeUiEnabledForTests(false);
   setConversationComposerRuntimeDependenciesForTests({
     useRuntimeReceiptsForArtifact: () => useSyncExternalStore(
@@ -69,10 +83,21 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  composerStorage.reset();
-  setConversationComposerRuntimeDependenciesForTests(null);
-  setRuntimeUiEnabledForTests(null);
+afterEach(async () => {
+  try {
+    await dom.happyDOM.abort();
+  } finally {
+    composerStorage.uninstall();
+    resetOutboxForTests();
+    resetRetainedQueueAdmissionsForTests();
+    setConversationComposerRuntimeDependenciesForTests(null);
+    setRuntimeUiEnabledForTests(null);
+    setLocale(previousLocale);
+    for (const [key, descriptor] of previousGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
 
 test("queue-first: a lost image send keeps its own immutable snapshot while retry is blocked until the late delivery settles it", async () => {
@@ -208,9 +233,8 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     expect(sentImageCounts[1]).toBe(1);
   } finally {
     flushSync(() => root.unmount());
+    host.remove();
     publishReceipts([]);
-    sessionStorage.clear();
-    resetOutboxForTests();
   }
 });
 
@@ -271,7 +295,7 @@ test("staged pictures on the phone grow the composer box by their row and leave 
     expect(height()).toBe(alone);
   } finally {
     flushSync(() => root.unmount());
-    sessionStorage.clear();
+    host.remove();
     if (original) Object.defineProperty(proto, "scrollHeight", original);
     else Reflect.deleteProperty(proto, "scrollHeight");
   }
