@@ -9,6 +9,7 @@ import {
   OpenAiTurns,
   OPENAI_LIVE_SAMPLE_RATE,
   OPENAI_LIVE_WS_URL,
+  OPENAI_MIN_COMMIT_SAMPLES,
   PcmResampler,
   reduceOpenAiTranscript,
   type OpenAiTranscript,
@@ -30,7 +31,10 @@ export const DICTATION_TOKEN_MS = 10_000;
 export const DICTATION_CONNECT_MS = 10_000;
 export const DICTATION_DRAIN_MS = 8_000;
 export const DICTATION_BATCH_MS = 120_000;
-/** A live connection that has taken audio and answered nothing for this long is stalled. */
+/** The batch upload that recovers an OpenAI Stop whose live drain did not finish. */
+export const DICTATION_TAIL_BATCH_MS = 20_000;
+/** A live connection that has taken audio and answered nothing for this long is stalled;
+ * for OpenAI, also one that leaves its oldest committed turn untranscribed this long. */
 export const DICTATION_STALL_MS = 15_000;
 /** The buffer at the 16 kHz capture rate: every sample of the retry span, never evicted. */
 export const DICTATION_BUFFER_SAMPLES = dictationBufferSamples(16_000);
@@ -47,9 +51,10 @@ export type DictationLiveProvider = "soniox" | "openai";
 interface OpenAiStream {
   resampler: PcmResampler;
   turns: OpenAiTurns;
-  /** Commits sent and not yet released, in the order sent. `item` arrives with
+  /** Commits sent and not yet released, in the order sent. `at` is when the commit
+   * was sent; `voiced` says whether the turn held speech. `item` arrives with
    * `input_audio_buffer.committed`; `text` with the item's completed transcript. */
-  pending: Array<{ through: number; item: string | null; text: string | null }>;
+  pending: Array<{ through: number; at: number; voiced: boolean; item: string | null; text: string | null }>;
   heard: OpenAiTranscript;
   flushed: Set<string>;
 }
@@ -272,24 +277,31 @@ export class DictationSession {
         }
         const chunk = this.chunks[this.sentChunks];
         const openAi = this.openAi;
-        ws.send(openAi ? openAiAppendFrame(openAi.resampler.push(chunk)) : chunk.slice().buffer);
+        const pcm = openAi?.resampler.push(chunk);
+        ws.send(pcm ? openAiAppendFrame(pcm) : chunk.slice().buffer);
         this.trace.sentSamples += chunk.length;
         this.sentSample += chunk.length;
         this.sentChunks++;
         progressed = true;
-        // OpenAI answers a commit, not every append: only a commit starts its stall clock.
+        // OpenAI answers a commit, not every append: its stall clock runs from the oldest unreleased commit.
         if (!openAi) this.unansweredSince ??= Date.now();
-        else if (openAi.turns.push(chunk) && !this.commitTurn(ws, openAi)) return;
+        else if (openAi.turns.push(chunk, pcm!.length) && !this.commitTurn(ws, openAi)) return;
       }
       this.blockedSince = null;
     } catch { this.trace.closeReason = "error"; this.lost(); }
   }
 
-  /** A connection that stays open but answers nothing, or takes nothing, is replaced like a dropped one. */
+  /** A connection that stays open but answers nothing, or takes nothing, is replaced like a dropped one.
+   * So is an OpenAI connection whose oldest committed turn stays untranscribed: deltas and later
+   * turns cannot release audio behind it, so their frames do not reset its clock. */
   private checkStall(): void {
     if (!this.ws || this.inputStopped) return;
-    const since = Math.min(this.unansweredSince ?? Number.POSITIVE_INFINITY, this.blockedSince ?? Number.POSITIVE_INFINITY);
+    const head = this.openAi?.pending[0]?.at ?? Number.POSITIVE_INFINITY;
+    const since = Math.min(this.unansweredSince ?? Number.POSITIVE_INFINITY, this.blockedSince ?? Number.POSITIVE_INFINITY, head);
     if (!Number.isFinite(since) || Date.now() - since < DICTATION_STALL_MS) return;
+    // The withheld turn failed when it was committed, so a socket that keeps withholding
+    // it spends the reconnect budget and ends in batch recovery instead of looping.
+    if (since === head) this.outageAt ??= since;
     this.trace.closeReason = "error";
     this.lost();
   }
@@ -347,24 +359,30 @@ export class DictationSession {
     this.trace.drainOutcome = "pending";
     this.drainDeadlineAt = Date.now() + DICTATION_DRAIN_MS;
     this.drainTimer = window.setTimeout(() => {
+      this.drainTimer = null;
       this.trace.drainOutcome = "deadline";
+      // OpenAI still holds every unreleased turn from the confirmed seam: one batch upload recovers it.
+      if (this.openAi) { void this.recover(); return; }
       this.finish(null, "tail");
     }, DICTATION_DRAIN_MS);
     publishDictationTrace(this.trace);
     const openAi = this.openAi;
     if (!openAi) { try { this.ws.send(""); } catch { void this.recover(); } return; }
-    // The last turn is committed whatever its length. Under 100 ms there is nothing OpenAI would accept.
-    if (openAi.turns.committable && !this.commitTurn(this.ws, openAi)) return;
+    // The last turn is committed whatever its length; commitTurn pads a short one to OpenAI's minimum.
+    if (openAi.turns.length && !this.commitTurn(this.ws, openAi)) return;
     this.releaseOpenAi(openAi);
   }
 
   /** Commits everything sent since the previous commit; false when the send failed and the connection was retired. */
   private commitTurn(ws: WebSocket, openAi: OpenAiStream): boolean {
-    try { ws.send(JSON.stringify(openAiCommitEvent())); }
-    catch { this.trace.closeReason = "error"; this.lost(); return false; }
-    openAi.pending.push({ through: this.sentSample, item: null, text: null });
+    try {
+      // Only the Stop tail can be shorter than OpenAI accepts; silence after it lets its words commit.
+      const padding = OPENAI_MIN_COMMIT_SAMPLES - openAi.turns.transmitted;
+      if (padding > 0) ws.send(openAiAppendFrame(new Int16Array(padding)));
+      ws.send(JSON.stringify(openAiCommitEvent()));
+    } catch { this.trace.closeReason = "error"; this.lost(); return false; }
+    openAi.pending.push({ through: this.sentSample, at: Date.now(), voiced: openAi.turns.voiced, item: null, text: null });
     openAi.turns.reset();
-    this.unansweredSince ??= Date.now();
     return true;
   }
 
@@ -379,9 +397,11 @@ export class DictationSession {
     this.answered();
     const unassigned = () => openAi.pending.find(entry => entry.item === null && entry.text === null);
     if (event.type === "error") {
-      // A commit OpenAI found empty confirms that turn with no words; any other error replaces the connection.
+      // A refused commit of silence confirms that turn with no words. A refused turn that held
+      // speech keeps its audio: the connection is replaced and the audio resent from the seam,
+      // or, after Stop, recovered through batch. Any other error replaces the connection too.
       const entry = event.error?.code === "input_audio_buffer_commit_empty" ? unassigned() : undefined;
-      if (!entry) { this.trace.closeReason = "error"; this.lost(); return; }
+      if (!entry || entry.voiced) { this.trace.closeReason = "error"; this.lost(); return; }
       entry.text = "";
     } else if (event.type === "conversation.item.input_audio_transcription.failed") {
       this.trace.closeReason = "error"; this.lost(); return;
@@ -404,7 +424,7 @@ export class DictationSession {
     }
     this.releaseOpenAi(openAi);
     if (this.ended) return;
-    this.callbacks.partial(openAiTranscriptText(openAi.heard));
+    this.callbacks.partial(openAiTranscriptText(openAi.heard, openAi.pending.map(entry => entry.item)));
   }
 
   /** Releases finished turns strictly in the order they were committed: their words enter the draft and their audio leaves the buffer. */
@@ -413,10 +433,8 @@ export class DictationSession {
       const entry = openAi.pending.shift()!;
       if (entry.item !== null) {
         const item = entry.item;
-        const at = openAi.heard.items.findIndex(heard => heard.id === item);
-        // Earlier partial items no pending turn names cannot complete any more; they leave the overlay with this turn.
-        openAi.heard = { items: openAi.heard.items.filter((heard, index) => heard.id !== item
-          && (index > at || openAi.pending.some(pending => pending.item === heard.id))) };
+        // Only the released turn leaves the overlay: a later turn heard before this one completed keeps its words.
+        openAi.heard = { items: openAi.heard.items.filter(heard => heard.id !== item) };
         openAi.flushed.add(item);
         if (openAi.flushed.size > MAX_FLUSHED_ITEMS) openAi.flushed.delete(openAi.flushed.values().next().value!);
       }
@@ -552,8 +570,10 @@ export class DictationSession {
   private async upload(): Promise<void> {
     if (!this.trace.bufferedSamples) { this.trace.batchOutcome = "ok"; this.finish(""); return; }
     const abort = new AbortController(); this.batchAbort = abort;
-    // A close during live Stop shares the original drain deadline.
-    const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
+    // A Soniox close during live Stop shares the original drain deadline. An OpenAI Stop that
+    // did not drain, by close or by deadline, gets one bounded upload for its unreleased turns.
+    const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS
+      : this.openAi ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
     const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery"); }, allowance);
     try {
       const form = new FormData(); form.append("file", this.wav(), "dictation.wav"); form.append("language", this.callbacks.language);

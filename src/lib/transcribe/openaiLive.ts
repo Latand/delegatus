@@ -104,6 +104,9 @@ export const OPENAI_SILENT_TURN_MS = 10_000;
 export const OPENAI_MAX_TURN_MS = 30_000;
 /** OpenAI refuses a commit of less audio than this. */
 export const OPENAI_MIN_TURN_MS = 100;
+/** The same minimum in the 24 kHz samples actually sent: resampling 100 ms of
+ * capture can yield one sample short of it, and that commit would be refused. */
+export const OPENAI_MIN_COMMIT_SAMPLES = OPENAI_LIVE_SAMPLE_RATE * OPENAI_MIN_TURN_MS / 1000;
 const WINDOW_MS = 100;
 /** Mean absolute level, in PCM16 units, that counts as speech (about 2 % of full scale). */
 const SPEECH_LEVEL = 650;
@@ -115,43 +118,52 @@ const QUIET_LEVEL = 330;
  * capture-rate samples exactly as they are sent, in 100 ms windows, and says
  * when everything sent so far should be committed: at a pause after speech,
  * after ten seconds with no speech, or after thirty seconds without a pause.
+ * Whether a commit is large enough is judged on the 24 kHz samples actually
+ * transmitted, which is what OpenAI measures.
  */
 export class OpenAiTurns {
   private readonly window: number;
   private samples = 0;
+  private sent = 0;
   private windowSum = 0;
   private windowFill = 0;
   private peak = 0;
-  private voiced = false;
+  private speech = false;
   private quiet = 0;
 
   constructor(private readonly rate: number) { this.window = Math.max(1, Math.round(rate * WINDOW_MS / 1000)); }
 
-  /** Samples sent since the last commit. */
+  /** Capture-rate samples sent since the last commit. */
   get length(): number { return this.samples; }
-  /** True once the turn holds enough audio for OpenAI to accept a commit. */
-  get committable(): boolean { return this.samples >= this.ms(OPENAI_MIN_TURN_MS); }
+  /** 24 kHz samples transmitted since the last commit. */
+  get transmitted(): number { return this.sent; }
+  /** True once the transmitted turn holds enough audio for OpenAI to accept a commit. */
+  get committable(): boolean { return this.sent >= OPENAI_MIN_COMMIT_SAMPLES; }
+  /** True when any part of the turn, including an unfinished last window, reached speech level.
+   * Only a turn that is false here may be confirmed without words when OpenAI refuses it. */
+  get voiced(): boolean { return this.speech || (this.windowFill > 0 && this.windowSum / this.windowFill >= SPEECH_LEVEL); }
 
-  /** Feeds samples just sent; true when the turn should be committed now. */
-  push(chunk: Int16Array): boolean {
+  /** Feeds capture-rate samples just sent as `transmitted` 24 kHz samples; true when the turn should be committed now. */
+  push(chunk: Int16Array, transmitted: number): boolean {
     for (const value of chunk) {
       this.windowSum += Math.abs(value);
       if (++this.windowFill < this.window) continue;
       const level = this.windowSum / this.window;
       this.windowSum = 0; this.windowFill = 0;
       this.peak = Math.max(this.peak, level);
-      if (level >= SPEECH_LEVEL) this.voiced = true;
+      if (level >= SPEECH_LEVEL) this.speech = true;
       this.quiet = level < Math.max(QUIET_LEVEL, this.peak / 4) ? this.quiet + this.window : 0;
     }
     this.samples += chunk.length;
+    this.sent += transmitted;
     if (!this.committable) return false;
-    return (this.voiced && this.quiet >= this.ms(OPENAI_PAUSE_MS))
-      || (!this.voiced && this.samples >= this.ms(OPENAI_SILENT_TURN_MS))
+    return (this.speech && this.quiet >= this.ms(OPENAI_PAUSE_MS))
+      || (!this.speech && this.samples >= this.ms(OPENAI_SILENT_TURN_MS))
       || this.samples >= this.ms(OPENAI_MAX_TURN_MS);
   }
 
   reset(): void {
-    this.samples = 0; this.windowSum = 0; this.windowFill = 0; this.peak = 0; this.voiced = false; this.quiet = 0;
+    this.samples = 0; this.sent = 0; this.windowSum = 0; this.windowFill = 0; this.peak = 0; this.speech = false; this.quiet = 0;
   }
 
   private ms(value: number): number { return Math.round(this.rate * value / 1000); }
@@ -175,4 +187,11 @@ export function reduceOpenAiTranscript(state: OpenAiTranscript, value: unknown):
   if (index < 0) items.push(next); else items[index] = next;
   return { items };
 }
-export function openAiTranscriptText(state: OpenAiTranscript): string { return state.items.map(item => item.text.trim()).filter(Boolean).join(" "); }
+/** The heard words in spoken order: items named in `order` (commit order) first,
+ * then items no commit names yet, which belong to later turns, in arrival order. */
+export function openAiTranscriptText(state: OpenAiTranscript, order: readonly (string | null)[] = []): string {
+  const rank = (id: string) => { const at = order.indexOf(id); return at < 0 ? order.length : at; };
+  return state.items.map((item, index) => ({ item, index }))
+    .sort((a, b) => rank(a.item.id) - rank(b.item.id) || a.index - b.index)
+    .map(({ item }) => item.text.trim()).filter(Boolean).join(" ");
+}

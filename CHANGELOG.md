@@ -21,7 +21,10 @@ compatibility raises the major version.
 - **OpenAI dictation shows your words while you speak, as Soniox does.**
   Text appears in the field during each phrase and enters the draft at each
   pause, after the draft you already typed. Words spoken before the
-  connection opened are kept. Before, OpenAI dictation fell back to recording
+  connection opened are kept. You can keep editing the typed draft while the
+  unfinished words are shown. If OpenAI has not finished the last phrase
+  within eight seconds of Stop, that phrase is transcribed from the recording
+  instead of being dropped. Before, OpenAI dictation fell back to recording
   and added its text about once a minute. Recording through OpenAI is now
   only the fallback.
 - **Agents send Telegram files directly to allowlisted chats.** Excel

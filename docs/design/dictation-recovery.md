@@ -92,20 +92,35 @@ protocol is in `src/lib/transcribe/openaiLive.ts`. The capture is resampled to
 24 kHz PCM16 per connection, so a replacement socket starts its resampler at
 the seam. Because `gpt-live-transcribe` has no server VAD, the client commits
 a turn after 700 ms of quiet that follows speech, after ten seconds with no
-speech, or after thirty seconds without a pause; a commit under 100 ms is never
-sent. Each commit records the sample it covers. `input_audio_buffer.committed`
+speech, or after thirty seconds without a pause. A turn is committable once
+2,400 samples at 24 kHz (100 ms) have actually been transmitted since the last
+commit, counted after resampling, because 100 ms of 16 kHz capture can resample
+to 2,399. Each commit records the sample it covers. `input_audio_buffer.committed`
 assigns item ids to commits in the order sent, and a turn is released only when
 it and every earlier turn have their completed transcript: its words enter the
 draft once and its audio leaves the buffer. A completed transcript that arrives
-early waits for the turns before it. An `input_audio_buffer_commit_empty` error
-confirms the oldest unassigned turn with no words. Any other error event, a
-failed item or a frame over 1,048,576 code units replaces the connection.
-Released item ids (the last 256) ignore repeated completions and late deltas.
-The stall clock starts at a commit, because OpenAI answers commits rather than
-appends; a silent recording still commits every ten seconds, so a socket that
-stops answering is replaced 15 seconds after the next commit. Stop commits the last turn and waits for every
-pending transcript under the eight-second drain deadline; a close during that
-wait recovers the unreleased turns through one batch upload.
+early waits for the turns before it. Releasing a turn removes only that item
+from the overlay, so a later turn whose deltas arrived first keeps its words;
+the overlay lists acknowledged items in commit order, then items not yet
+acknowledged in arrival order. An `input_audio_buffer_commit_empty` error
+confirms the oldest unassigned turn with no words only when that turn held no
+speech. A refused turn with speech keeps its audio: the connection is replaced
+and the audio resent from the seam, or recovered through batch after Stop. Any
+other error event, a failed item or a frame over 1,048,576 code units replaces
+the connection. Released item ids (the last 256) ignore repeated completions
+and late deltas. OpenAI answers commits rather than appends, so its stall
+clock runs from the oldest unreleased commit: deltas and later completions do
+not reset it, because nothing behind that turn can be released. A socket that
+leaves that turn untranscribed for 15 seconds is replaced, and the time since
+that commit is charged to the reconnect budget, so a socket that keeps
+withholding it ends in batch recovery instead of filling the buffer. A silent
+recording still commits every ten seconds. Stop commits the last turn whatever
+its length, padding a tail under 100 ms with silence to OpenAI's minimum, and
+waits for every pending transcript under the eight-second drain deadline.
+Whether that wait ends at the deadline with the socket still open or with a
+close, the unreleased turns from the confirmed seam are recovered through one
+batch upload with its own 20-second allowance; the recovered text is appended
+once after the typed draft and the turns already released.
 
 Soniox Stop sends end of input and keeps the socket callbacks alive for up to
 eight seconds. Endpoint-final segments enter the draft once; `finished` also

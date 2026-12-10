@@ -6,6 +6,7 @@ import {
   openAiTranscriptText,
   OpenAiTurns,
   OPENAI_LIVE_SAMPLE_RATE,
+  OPENAI_MIN_COMMIT_SAMPLES,
   PcmResampler,
   reduceOpenAiTranscript,
   type OpenAiTranscript,
@@ -14,6 +15,8 @@ import {
 const RATE = 16_000;
 const ms = (value: number) => Math.round(RATE * value / 1000);
 const filled = (samples: number, value: number) => new Int16Array(samples).fill(value);
+/* A 16 kHz chunk sent as its 24 kHz equivalent. */
+const feed = (turns: OpenAiTurns, chunk: Int16Array) => turns.push(chunk, chunk.length * 3 / 2);
 const delta = (item: string, text: string) => ({ type: "conversation.item.input_audio_transcription.delta", item_id: item, delta: text });
 const completed = (item: string, text: string) => ({ type: "conversation.item.input_audio_transcription.completed", item_id: item, transcript: text });
 
@@ -61,42 +64,71 @@ test("the resampler passes 24 kHz through, keeps a constant level and downsample
 
 test("a turn is committed at the first 700 ms pause after speech, never during speech", () => {
   const turns = new OpenAiTurns(RATE);
-  for (let i = 0; i < 50; i++) expect(turns.push(filled(ms(100), 8000))).toBe(false);
-  for (let i = 0; i < 6; i++) expect(turns.push(filled(ms(100), 0))).toBe(false);
-  expect(turns.push(filled(ms(100), 0))).toBe(true);
+  for (let i = 0; i < 50; i++) expect(feed(turns, filled(ms(100), 8000))).toBe(false);
+  for (let i = 0; i < 6; i++) expect(feed(turns, filled(ms(100), 0))).toBe(false);
+  expect(feed(turns, filled(ms(100), 0))).toBe(true);
   // Quiet relative to the turn's loudest speech counts as a pause even above the floor.
   turns.reset();
-  for (let i = 0; i < 5; i++) turns.push(filled(ms(100), 12000));
-  for (let i = 0; i < 6; i++) expect(turns.push(filled(ms(100), 1500))).toBe(false);
-  expect(turns.push(filled(ms(100), 1500))).toBe(true);
+  for (let i = 0; i < 5; i++) feed(turns, filled(ms(100), 12000));
+  for (let i = 0; i < 6; i++) expect(feed(turns, filled(ms(100), 1500))).toBe(false);
+  expect(feed(turns, filled(ms(100), 1500))).toBe(true);
 });
 
 test("a short breath inside a phrase does not end the turn", () => {
   const turns = new OpenAiTurns(RATE);
   for (let round = 0; round < 10; round++) {
-    for (let i = 0; i < 5; i++) expect(turns.push(filled(ms(100), 8000))).toBe(false);
-    for (let i = 0; i < 6; i++) expect(turns.push(filled(ms(100), 0))).toBe(false);
+    for (let i = 0; i < 5; i++) expect(feed(turns, filled(ms(100), 8000))).toBe(false);
+    for (let i = 0; i < 6; i++) expect(feed(turns, filled(ms(100), 0))).toBe(false);
   }
 });
 
 test("silence alone is committed every ten seconds and speech without a pause every thirty", () => {
   const silent = new OpenAiTurns(RATE);
-  for (let i = 0; i < 99; i++) expect(silent.push(filled(ms(100), 0))).toBe(false);
-  expect(silent.push(filled(ms(100), 0))).toBe(true);
+  for (let i = 0; i < 99; i++) expect(feed(silent, filled(ms(100), 0))).toBe(false);
+  expect(feed(silent, filled(ms(100), 0))).toBe(true);
   const speech = new OpenAiTurns(RATE);
-  for (let i = 0; i < 299; i++) expect(speech.push(filled(ms(100), 8000))).toBe(false);
-  expect(speech.push(filled(ms(100), 8000))).toBe(true);
+  for (let i = 0; i < 299; i++) expect(feed(speech, filled(ms(100), 8000))).toBe(false);
+  expect(feed(speech, filled(ms(100), 8000))).toBe(true);
   expect(speech.length).toBe(ms(30_000));
 });
 
 test("under 100 ms a turn is never committable; reset starts a new turn", () => {
   const turns = new OpenAiTurns(RATE);
-  turns.push(filled(ms(99), 8000));
+  feed(turns, filled(ms(99), 8000));
   expect(turns.committable).toBe(false);
-  turns.push(filled(ms(1), 8000));
+  feed(turns, filled(ms(1), 8000));
   expect(turns.committable).toBe(true);
   turns.reset();
-  expect(turns.length).toBe(0); expect(turns.committable).toBe(false);
+  expect(turns.length).toBe(0); expect(turns.transmitted).toBe(0); expect(turns.committable).toBe(false);
+});
+
+test("the 100 ms minimum counts the 24 kHz samples transmitted, not the capture samples", () => {
+  expect(OPENAI_MIN_COMMIT_SAMPLES).toBe(2400);
+  // 100 ms at 16 kHz resamples to 2,399 samples in a first chunk: one short of what OpenAI accepts.
+  const resampler = new PcmResampler(16_000, 24_000);
+  const turns = new OpenAiTurns(RATE);
+  const first = filled(ms(100), 0);
+  const sent = resampler.push(first);
+  expect(sent).toHaveLength(2399);
+  turns.push(first, sent.length);
+  expect(turns.length).toBe(ms(100)); expect(turns.transmitted).toBe(2399); expect(turns.committable).toBe(false);
+  const next = filled(1, 0);
+  turns.push(next, resampler.push(next).length);
+  // One more capture sample completes two output positions.
+  expect(turns.transmitted).toBe(2401); expect(turns.committable).toBe(true);
+});
+
+test("voiced covers an unfinished last window, so a short spoken tail is never confirmed as silence", () => {
+  const silent = new OpenAiTurns(RATE);
+  feed(silent, filled(ms(1000), 0)); feed(silent, filled(ms(50), 100));
+  expect(silent.voiced).toBe(false);
+  const tail = new OpenAiTurns(RATE);
+  feed(tail, filled(ms(1000), 0)); feed(tail, filled(ms(50), 8000));
+  expect(tail.voiced).toBe(true);
+  tail.reset(); expect(tail.voiced).toBe(false);
+  const spoken = new OpenAiTurns(RATE);
+  feed(spoken, filled(ms(100), 8000)); feed(spoken, filled(ms(700), 0));
+  expect(spoken.voiced).toBe(true);
 });
 
 test("reducer: deltas append in arrival order per item, and items keep the order they were first heard", () => {
@@ -118,6 +150,16 @@ test("reducer: completed replaces the partial once; a repeated completion or a l
   // A completion with no earlier delta adds its item.
   state = reduceOpenAiTranscript(state, completed("b", "Next."));
   expect(openAiTranscriptText(state)).toBe("Hello there. Next.");
+});
+
+test("transcript text: acknowledged items in commit order, then unacknowledged items in arrival order", () => {
+  let state: OpenAiTranscript = { items: [] };
+  // B's delta arrives before A's first transcript event, so B is heard first.
+  for (const event of [delta("b", "Как"), completed("a", "Привіт."), delta("c", "ще")]) state = reduceOpenAiTranscript(state, event);
+  expect(state.items.map(item => item.id)).toEqual(["b", "a", "c"]);
+  expect(openAiTranscriptText(state, ["a", null])).toBe("Привіт. Как ще");
+  expect(openAiTranscriptText(state, ["a", "b"])).toBe("Привіт. Как ще");
+  expect(openAiTranscriptText(state)).toBe("Как Привіт. ще");
 });
 
 test("reducer: malformed and unrelated events leave the state untouched", () => {

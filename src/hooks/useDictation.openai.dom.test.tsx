@@ -4,9 +4,9 @@ import { useLayoutEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { dictationTraceSchema } from "@/lib/transcribe/dictationTraceStore";
-import { DICTATION_DRAIN_MS } from "@/lib/transcribe/dictationSession";
+import { DICTATION_DRAIN_MS, DICTATION_STALL_MS } from "@/lib/transcribe/dictationSession";
 import { DICTATION_RECONNECT_MS } from "@/lib/transcribe/dictationBuffer";
-import { OPENAI_LIVE_WS_URL, openAiSessionUpdate } from "@/lib/transcribe/openaiLive";
+import { OPENAI_LIVE_WS_URL, OPENAI_MIN_COMMIT_SAMPLES, openAiSessionUpdate } from "@/lib/transcribe/openaiLive";
 import { CAP_SECONDS } from "@/lib/dictationTimer";
 import { translate } from "@/lib/i18n/core";
 import { invalidateLiveToken, useDictation, type UseDictationResult } from "./useDictation";
@@ -73,6 +73,18 @@ class Socket extends EventTarget {
     });
   }
   commitCount() { return this.events().filter(event => event.type === "input_audio_buffer.commit").length; }
+  /* The PCM16 samples appended between commit `index` (0 = the start) and the next commit. */
+  turnPcm(index: number): number[] {
+    const out: number[] = []; let turn = 0;
+    for (const event of this.events()) {
+      if (event.type === "input_audio_buffer.commit") { turn++; continue; }
+      if (turn !== index || event.type !== "input_audio_buffer.append") continue;
+      out.push(...new Int16Array(Uint8Array.from(atob(event.audio!), c => c.charCodeAt(0)).buffer));
+    }
+    return out;
+  }
+  delta(item: string, delta: string) { this.emit({ type: "conversation.item.input_audio_transcription.delta", item_id: item, content_index: 0, delta }); }
+  refuseEmpty() { this.emit({ type: "error", error: { type: "invalid_request_error", code: "input_audio_buffer_commit_empty" } }); }
   /* The provider's answer to one commit: the item, its deltas and its final transcript. */
   turn(item: string, final: string, deltas: string[] = []) {
     this.emit({ type: "input_audio_buffer.committed", item_id: item, previous_item_id: null });
@@ -208,26 +220,150 @@ test("completed: a repeated completion or a late delta adds nothing, and turns t
   expect(await current.stop()).toBe(""); expect(commits).toEqual(["один", "два", "три"]); expect(errors).toEqual([]);
 });
 
-test("an empty commit OpenAI refuses confirms that turn with no words", async () => {
+test("an empty commit OpenAI refuses confirms a silent turn with no words", async () => {
   mount(); await current.start(); const ws = Socket.latest!; ws.open();
-  phrase(); expect(ws.commitCount()).toBe(1);
-  ws.emit({ type: "error", error: { type: "invalid_request_error", code: "input_audio_buffer_commit_empty" } });
+  // Ten seconds without speech are committed as one turn.
+  for (let i = 0; i < 100; i++) audio(1600, 0);
+  expect(ws.commitCount()).toBe(1);
+  ws.refuseEmpty();
   expect(commits).toEqual([]); expect(Socket.all).toHaveLength(1);
   expect(traces.at(-1)).toMatchObject({ bufferedSamples: 0 });
   phrase(); ws.turn("item_b", "далі");
   expect(await current.stop()).toBe(""); expect(commits).toEqual(["далі"]); expect(errors).toEqual([]);
 });
 
-test("Stop: the deadline keeps the confirmed draft, reports the missing tail and ignores a late transcript", async () => {
+test("a refused commit of speech keeps its audio: a new socket receives it from the seam and transcribes it", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  phrase(); first.turn("item_a", "перше");
+  phrase(0.5); expect(first.commitCount()).toBe(2);
+  first.refuseEmpty(); await settle();
+  // Nothing was confirmed and nothing left the buffer; the connection is replaced.
+  expect(commits).toEqual(["перше"]); expect(current.reconnecting).toBe(true);
+  expect(traces.at(-1)).toMatchObject({ bufferedSamples: 11 * 1600 });
+  await advance(1000); await tick(); await settle();
+  const second = Socket.latest!; expect(second).not.toBe(first);
+  second.open();
+  expect(second.pcm()).toHaveLength(resampled(11 * 1600)); expect(second.pcm()[0]).toBe(16383);
+  expect(second.commitCount()).toBe(1);
+  second.turn("item_b", "друге");
+  expect(await current.stop()).toBe(""); expect(commits).toEqual(["перше", "друге"]);
+  expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
+});
+
+test("Stop: a spoken tail under 100 ms is padded with silence to OpenAI's minimum and committed", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open();
+  phrase(); ws.turn("item_a", "перше");
+  audio(800, 0.5);
+  const stopped = current.stop(); await tick();
+  expect(ws.commitCount()).toBe(2);
+  const tail = ws.turnPcm(1);
+  expect(tail).toHaveLength(OPENAI_MIN_COMMIT_SAMPLES);
+  // 50 ms of speech resample to 1,200 samples (the first one interpolates from the pause
+  // before it); silence makes up the rest of OpenAI's minimum.
+  expect(tail.slice(1, 1200).every(value => value === 16383)).toBe(true);
+  expect(tail.slice(1200).every(value => value === 0)).toBe(true);
+  ws.turn("item_b", "так");
+  expect(await stopped).toBe(""); expect(commits).toEqual(["перше", "так"]);
+  expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
+});
+
+test("Stop: OpenAI refusing the spoken tail recovers it through batch instead of finishing without it", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open();
+  phrase(); ws.turn("item_a", "перше");
+  audio(800, 0.5);
+  const stopped = current.stop(); await tick();
+  ws.refuseEmpty();
+  expect(await stopped).toBe("recovered tail"); expect(commits).toEqual(["перше"]);
+  expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + 800 * 2);
+  expect(errors).toEqual([]);
+});
+
+test("Stop: a socket held open past the drain deadline gives its unreleased turns to one batch upload", async () => {
   mount(); await current.start(); const ws = Socket.latest!; ws.open();
   phrase(); ws.turn("item_a", "kept");
-  for (let i = 0; i < 4; i++) audio(1600, 0.25);
+  for (let i = 0; i < 4; i++) audio(1600, 0.5);
+  ws.delta("item_b", "хві"); await settle();
+  expect(current.liveText).toBe("хві");
   const stopped = current.stop(); await tick(); expect(ws.commitCount()).toBe(2);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item_b", previous_item_id: "item_a" });
   await advance(DICTATION_DRAIN_MS);
-  expect(await stopped).toBeNull(); expect(commits).toEqual(["kept"]);
+  // The retained turn, from the confirmed seam, is uploaded once and its text returned once.
+  expect(await stopped).toBe("recovered tail"); expect(commits).toEqual(["kept"]);
+  expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + 6400 * 2);
+  expect(new Int16Array(await uploads[0].arrayBuffer(), 44)[0]).toBe(16383);
+  expect(errors).toEqual([]);
+  await settle(); expect(current.liveText).toBe("");
+  expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", path: "live-batch", batchOutcome: "ok", outcome: "complete" });
+  // The socket was retired: its late transcript adds nothing.
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item_b", content_index: 0, transcript: "late" });
+  expect(commits).toEqual(["kept"]); expect(uploads).toHaveLength(1);
+});
+
+test("Stop: a failed batch upload after the drain deadline keeps the confirmed draft and reports the missing tail", async () => {
+  mount(); batchAnswer = () => new Response(null, { status: 503 });
+  await current.start(); const ws = Socket.latest!; ws.open();
+  phrase(); ws.turn("item_a", "kept");
+  for (let i = 0; i < 4; i++) audio(1600, 0.25);
+  const stopped = current.stop(); await tick();
+  await advance(DICTATION_DRAIN_MS);
+  expect(await stopped).toBeNull(); expect(commits).toEqual(["kept"]); expect(uploads).toHaveLength(1);
   expect(errors).toHaveLength(1); expect(message("dictation.tailMissing")).toContain(errors[0]);
-  expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", outcome: "incomplete" });
-  ws.turn("item_b", "late"); expect(commits).toEqual(["kept"]);
+  expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", batchOutcome: "error", outcome: "incomplete" });
+});
+
+test("a later turn heard before an earlier one completes keeps its words when the earlier one is released", async () => {
+  mount(); await current.start(); const ws = Socket.latest!; ws.open();
+  phrase(); expect(ws.commitCount()).toBe(1);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item_a", previous_item_id: null });
+  // B is still being spoken and is not committed; its first delta arrives before any transcript event of A.
+  for (let i = 0; i < 4; i++) audio(1600, 0.25);
+  ws.delta("item_b", "Как"); await settle();
+  expect(current.liveText).toBe("Как");
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item_a", content_index: 0, transcript: "Привіт." }); await settle();
+  expect(commits).toEqual(["Привіт."]); expect(current.liveText).toBe("Как");
+  ws.delta("item_b", " дела"); await settle();
+  expect(current.liveText).toBe("Как дела");
+  for (let i = 0; i < 7; i++) audio(1600, 0);
+  expect(ws.commitCount()).toBe(2);
+  ws.emit({ type: "input_audio_buffer.committed", item_id: "item_b", previous_item_id: "item_a" });
+  ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item_b", content_index: 0, transcript: "Как дела?" }); await settle();
+  expect(commits).toEqual(["Привіт.", "Как дела?"]); expect(current.liveText).toBe("");
+  expect(await current.stop()).toBe(""); expect(commits).toEqual(["Привіт.", "Как дела?"]); expect(errors).toEqual([]);
+});
+
+test("stall: a committed turn whose transcript never arrives replaces the socket within the stall bound, even while later turns complete", async () => {
+  mount(); await current.start(); const first = Socket.latest!; first.open();
+  phrase(); expect(first.commitCount()).toBe(1);
+  first.emit({ type: "input_audio_buffer.committed", item_id: "item_a", previous_item_id: null });
+  first.delta("item_a", "пер");
+  // Every second another turn is heard and completed; the first one's transcript is withheld.
+  const seconds = DICTATION_STALL_MS / 1000 - 1;
+  for (let second = 1; second <= seconds; second++) {
+    await advance(1000);
+    phrase(); first.turn(`item_${second}`, `later ${second}`);
+  }
+  await settle();
+  // Nothing behind the withheld turn can enter the draft or leave the buffer yet.
+  expect(commits).toEqual([]); expect(Socket.all).toHaveLength(1); expect(current.reconnecting).toBe(false);
+  await advance(1000); audio(1600, 0.25); await settle();
+  expect(current.reconnecting).toBe(true); expect(current.phase).toBe("rec");
+  await advance(1000); await tick(); await settle();
+  const second = Socket.latest!; expect(second).not.toBe(first);
+  second.open();
+  // The new socket starts at the confirmed seam: every turn since the start, once, in order.
+  const retained = (seconds + 1) * 11 * 1600 + 1600;
+  expect(second.pcm()).toHaveLength(resampled(retained));
+  expect(second.commitCount()).toBe(seconds + 1);
+  second.turn("item_r0", "перше");
+  for (let turn = 1; turn <= seconds; turn++) second.turn(`item_r${turn}`, `later ${turn}`);
+  first.turn("item_stale", "stale");
+  const expected = ["перше", ...Array.from({ length: seconds }, (_, index) => `later ${index + 1}`)];
+  expect(commits).toEqual(expected);
+  const stopped = current.stop(); await tick();
+  second.turn("item_tail", "кінець");
+  expect(await stopped).toBe(""); expect(commits).toEqual([...expected, "кінець"]);
+  expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
+  expect(traces.at(-1)).toMatchObject({ provider: "openai", path: "live", reconnects: 1, outcome: "complete" });
 });
 
 test("Stop: a drop while the last turn transcribes recovers that turn's audio through batch", async () => {

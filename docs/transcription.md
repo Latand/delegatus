@@ -41,11 +41,14 @@ How the recognised text reaches the draft depends on the active backend:
   voice-activity commit, a Soniox endpoint, an OpenAI turn that ends at a
   pause — is appended to the draft right away, and the not-yet-final tail is
   overlaid on the input so you see words appear as you say them. The draft
-  already typed stays in front of the new words, and you can edit it between
-  phrases; nothing is sent until you send it. ElevenLabs Stop returns its
-  current tail immediately. Soniox and OpenAI Stop wait up to eight seconds
-  for the last words; an incomplete result preserves confirmed draft text and
-  reports missing words.
+  already typed stays in front of the new words, and you can edit it while the
+  unfinished words are shown; an edit inside those words is undone, because the
+  provider still owns them. Nothing is sent until you send it. ElevenLabs Stop
+  returns its current tail immediately. Soniox and OpenAI Stop wait up to eight
+  seconds for the last words. When OpenAI has not finished by then, the audio of
+  its unfinished turns is transcribed through one batch upload (up to 20 more
+  seconds) and appended once. An incomplete result preserves confirmed draft
+  text and reports missing words.
 
 While recording, pressing **Enter** (or clicking send) does "stop and send":
 it stops the recording, waits for the final transcript, and sends the message
@@ -312,15 +315,18 @@ How it works:
   since the press, then the live audio, as `input_audio_buffer.append` events,
   resampled from the capture rate to 24 kHz. The browser decides where a turn
   ends: 700 ms of quiet after speech, ten seconds with no speech, or thirty
-  seconds without a pause. It sends `input_audio_buffer.commit` there.
+  seconds without a pause. It sends `input_audio_buffer.commit` there, once at
+  least 100 ms of 24 kHz audio has been sent; a shorter tail at Stop is padded
+  with silence to that minimum.
   `conversation.item.input_audio_transcription.delta` events update the words
   shown on the input while you speak; the turn's `…completed` transcript
   replaces them and enters the draft. Completed turns are matched to commits
   by `item_id` and enter the draft in the order they were spoken, each once.
-- **Reconnect and fallback:** an error event, a failed item, a close or a
-  stall replaces the socket on the same 90-second budget as Soniox, with a new
-  client secret; the new socket receives the audio after the last confirmed
-  turn. When the budget is spent, or no secret can be minted at the press, the
+- **Reconnect and fallback:** an error event, a failed item, a refused commit
+  of speech, a close or a stall replaces the socket on the same 90-second
+  budget as Soniox, with a new client secret; the new socket receives the audio
+  after the last confirmed turn. A socket that keeps answering but leaves a
+  committed turn untranscribed for 15 seconds counts as stalled. When the budget is spent, or no secret can be minted at the press, the
   audio goes through the batch route (`gpt-transcribe`).
 
 A WebSocket replaces the earlier WebRTC transport because WebRTC sends only the
