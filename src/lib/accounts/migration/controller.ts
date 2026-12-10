@@ -16,9 +16,10 @@ import { loadFlows } from "@/lib/flows/store";
 import { reconcileHandoffConversationOwnershipCooperatively } from "@/lib/handoffLineage";
 import { listFilesWithProjectCatalog, reconcileFileControllers } from "@/lib/scanner";
 import { persistedFileScanSnapshot } from "@/lib/scanner/scanCache";
+import { INVENTORY_PAGE_SIZE, inventoryCatalogPages } from "@/lib/scanner/inventoryCatalog";
 import { coordinatedControllerScan } from "@/lib/scanner/scanCoordinator";
 import { pidAlive, readPpid } from "@/lib/scanner/process";
-import { publishReaperReport, reconcileReaperRegistry, runReaperCycle } from "@/lib/reaperRuntime";
+import { publishPagedReaperReport, reconcileReaperRegistry, runReaperCycle } from "@/lib/reaperRuntime";
 import { runHeadlessProcessReaper } from "@/lib/headlessProcessReaper";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
@@ -31,7 +32,7 @@ import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { processTreeUsage, watchProcessMemory } from "@/lib/maintenance/processUsage";
 import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 
-import { INVENTORY_PAGE_SIZE, reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
+import { reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
   reconcileMigrations, reconcilePagedMigrationInventory, type HeldDeliveryPort } from "./coordinator";
 import { createMigrationDeliveryPort } from "./deliveryPort";
 export { createMigrationDeliveryPort } from "./deliveryPort";
@@ -291,11 +292,9 @@ async function reconcileHeadlessReviewers(): Promise<void> {
 }
 
 async function reaperMaintenancePoll(registry: AgentRegistry): Promise<void> {
-  const { files, complete } = await accountControllerScan();
-  if (!complete) return;
   await reconcileHeadlessReviewers();
   try {
-    await publishReaperReport({ registry, files });
+    await publishPagedReaperReport(registry);
   } catch (error) {
     console.error("[agent reaper] report failed", error);
   }
@@ -304,8 +303,6 @@ async function reaperMaintenancePoll(registry: AgentRegistry): Promise<void> {
   } catch (error) {
     console.error("[account migration controller] login reconciliation failed", error);
   }
-  // Whole-corpus registry hygiene runs after the report is durable. A restart
-  // reopens the registry and retries it on the next scheduled pass.
   await reconcileReaperRegistry(registry, Date.now());
 }
 
@@ -580,44 +577,45 @@ function boundedPoll(controller: Pick<AccountMigrationController, "poll">, role:
 const INVENTORY_CACHE_LIMIT = 4_096;
 const inventoryDigest = (input: string) => createHash("sha256").update(input).digest("base64url");
 
-function pagedInventoryPoll(registry: AgentRegistry): () => Promise<void> {
+export function pagedInventoryPoll(registry: AgentRegistry,
+  onTranscriptRead?: (pathname: string, complete: boolean) => void): () => Promise<void> {
   const acknowledged = new Map<string, { file: string; context: string }>();
   let contextCursor = 0;
   let revision: string | null = null;
   return async () => {
-    const { files, complete } = await accountControllerScan();
-    if (!complete) return;
     const routing = registry.engineRoutingSnapshot();
     const nextRevision = JSON.stringify([accountsCollectionRevision(), routing.claude.activeAccountId, routing.codex.activeAccountId]);
     if (revision !== nextRevision) acknowledged.clear();
     revision = nextRevision;
-    const count = files.length;
-    const checkFrom = count ? contextCursor % count : 0;
+    const startedAt = Date.now();
+    let index = 0;
+    let checkFrom = 0;
     const contextOf = (file: ControllerScan["files"][number], engine: "codex" | "claude") => {
       const { conversation, ...facts } = registry.inventoryPathFacts(engine, file.path, file.parent);
       return inventoryDigest(JSON.stringify([facts, conversation?.id, conversation?.turn,
         conversation?.generations.at(-1)?.id, conversation?.generations.at(-1)?.host]));
     };
-    for (let offset = 0; offset < count; offset += INVENTORY_PAGE_SIZE) {
+    for await (const { rows, count } of inventoryCatalogPages()) {
+      checkFrom = contextCursor % count;
       const work = [];
-      for (let index = offset; index < Math.min(offset + INVENTORY_PAGE_SIZE, count); index++) {
-        const file = files[index]!;
+      for (const { file, firstNativePath } of rows) {
+        const checkContext = (index++ - checkFrom + count) % count < INVENTORY_PAGE_SIZE;
         const engine = file.engine;
         if (engine !== "claude" && engine !== "codex") continue;
         const key = inventoryDigest(file.path);
-        const signature = inventoryDigest(inventoryFileSignature(file));
+        const signature = inventoryDigest(JSON.stringify([firstNativePath, inventoryFileSignature(file)]));
         const prior = acknowledged.get(key);
-        const checkContext = (index - checkFrom + count) % count < INVENTORY_PAGE_SIZE;
         if (prior?.file === signature && !checkContext) continue;
         const context = contextOf(file, engine);
         if (prior?.file === signature && prior.context === context) continue;
-        work.push({ file, engine, key, signature, context });
+        work.push({ file, firstNativePath, engine, key, signature, context });
       }
       if (work.length === 0) continue;
       const completeReads = new Set<string>();
       await reconcilePagedMigrationInventory(registry, work.map(row => row.file), (pathname, complete) => {
         if (complete) completeReads.add(pathname);
-      });
+        onTranscriptRead?.(pathname, complete);
+      }, new Set(work.filter(row => row.firstNativePath).map(row => row.file.path)), startedAt);
       for (const { file, engine, key, signature, context } of work) {
         acknowledged.delete(key);
         // A concurrent write or a newly admitted identity is reconsidered.
@@ -634,6 +632,7 @@ function pagedInventoryPoll(registry: AgentRegistry): () => Promise<void> {
 function catalogMaintenancePoll(registry: AgentRegistry): () => Promise<void> {
   let catalogDigest: string | null = null;
   return async () => {
+    await reconcileInventoryCatalogRepairs(registry);
     const { files, complete } = await accountControllerScan();
     if (!complete) return;
     await reconcileAccountMigrationCycle(registry, null);
@@ -646,7 +645,6 @@ function catalogMaintenancePoll(registry: AgentRegistry): () => Promise<void> {
     for (const file of files) hash.update(inventoryFileSignature(file));
     const next = hash.digest("base64url");
     await reconcileFileControllers(files, { inventoryChanged: next !== catalogDigest });
-    await reconcileInventoryCatalogRepairs(registry, files);
     catalogDigest = next;
   };
 }

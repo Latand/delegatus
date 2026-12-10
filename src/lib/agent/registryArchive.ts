@@ -211,6 +211,17 @@ export function archiveCandidates(db: Database, limit: number): ArchiveCandidate
   return db.query<ArchiveCandidate, [number]>(ARCHIVE_CANDIDATES).all(limit);
 }
 
+/** Cap the candidates from each disjoint collection before the final merge.
+ * The maintenance sidecar cannot keep a temporary index of all hot keys. */
+export function boundedArchiveCandidates(db: Database, limit: number): ArchiveCandidate[] {
+  const branches = ARCHIVE_CANDIDATE_BRANCHES.map(predicate => `
+    SELECT * FROM (SELECT collection,row_key,row_order FROM registry_hot_rows r
+      WHERE ${predicate} ORDER BY row_order,row_key LIMIT ?1)`);
+  return db.query<ArchiveCandidate, [number]>(`SELECT collection,row_key FROM (
+    ${branches.join(" UNION ALL ")}
+  ) ORDER BY row_order,collection,row_key LIMIT ?1`).all(limit);
+}
+
 /** Move only terminal evidence. Unknown or outstanding work stays hot; keyed
  * readers still see every row through registry_records. The pass is bounded
  * and is invoked by the existing hygiene owner, never by opening a reader.

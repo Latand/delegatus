@@ -129,24 +129,28 @@ settled, and an unsettled one keeps requiring a verified backup.
 
 ### Account worker recovery
 
-- The inventory worker reads the Viewer's last complete transcript catalog.
-  It reads SQLite registry evidence by transcript path, including a receipt for
-  an untracked path and the latest delivery time across former conversation
-  IDs. It writes up to 32 observations per transaction. Acknowledgements hold
-  digests for up to 4,096 paths. Eviction or restart rechecks the transcript
-  against the same durable turn and ownership facts.
+- The scanner publishes a line-delimited inventory catalog from its completed
+  scan. One open descriptor gives the inventory worker the same order across
+  pages, even when the scanner publishes again. The first path for a native
+  session travels with each page. The worker writes up to 32 observations per
+  transaction. It reads current archive mappings for delivered timestamps and
+  walks alias and lineage links without keeping the visited rows. Eviction
+  from the 4,096-path acknowledgement cache or a restart rechecks durable
+  turn and ownership facts.
 - The catalog worker handles file and task reconciliation, handoff ownership,
-  compatibility routing and the periodic migration cycle. It also owns
-  provider-fork and ambiguous-owner repairs and correlation of recent Codex
-  launches awaiting paths. Those repairs use the complete catalog and may
-  still require a corpus-wide registry write. The next pass reloads the
-  durable inputs. A fork that was adopted before an interruption remains
-  eligible for board placement repair.
+  compatibility routing and the periodic migration cycle. Its first step
+  scans catalog pages for provider forks. A fork repair finds its source by
+  native identity and rewrites a provisional owner's references in bounded
+  batches within one atomic commit. The resulting fork marker lets a later
+  process finish board placement. Path-pending correlation requires a
+  complete candidate set within its admission bound. Conflicting ownership
+  evidence leaves the affected path eligible for a later pass.
 - The reaper worker handles login transitions, headless cleanup, report
   publication and registry hygiene. Cleanup reobserves current processes and
-  the reaper writes authorship evidence and reports durably. The report is
-  committed before the potentially corpus-wide registry hygiene pass, which
-  retries from launch and delivery rows after a restart.
+  the reaper writes authorship evidence and reports durably. It publishes the
+  report early, reads authorship evidence by catalog page and selects pending
+  hygiene from registry keys. A stopped migration's durable sweep marker and
+  the outstanding launch and delivery rows supply restart work.
 - The quota worker runs on its own timer and stores observations and probe
   outcomes in the existing ledgers. The serving Viewer owns request-driven
   delivery and structured-host retirement.

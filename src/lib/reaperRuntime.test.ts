@@ -1,4 +1,5 @@
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import { setBoardFileForTests } from "@/lib/board/store";
 import type { Flow } from "@/lib/flows/types";
 import type { FileEntry } from "@/lib/types";
@@ -15,8 +17,10 @@ import { readReaperStateDocument } from "@/lib/reaperState";
 
 import {
   killHeadlessReviewerIfMatches,
+  publishPagedReaperReport,
   publishReaperReport,
   readReaperReport,
+  reconcileReaperRegistry,
   runReaperCycle,
   terminalizeStaleUndeliverableHeldDeliveries,
 } from "./reaperRuntime";
@@ -76,6 +80,59 @@ test("the maintenance report is durable without a whole-registry read", async ()
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("a fresh reaper report and queued hygiene survive reopening on a large registry", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paged-reaper-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  const filename = path.join(directory, "agent-registry.json");
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  setSystemTime(new Date(now - 30 * 60_000));
+  const history = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.15));
+  const open = () => new AgentRegistry(filename, undefined, undefined, {
+    sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+    onSqliteSnapshotLoad: () => { throw new Error("whole registry load"); },
+  });
+  let registry: AgentRegistry | undefined = open();
+  const key = { engine: "codex" as const, sessionId: "archive-reaper-fixture" };
+  const actuation = { runtimeClient: () => null, loadFlows: () => [] };
+  const worker = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
+  try {
+    const launch = registry.beginSpawnRequest({ engine: "codex", cwd: directory, accountId: "fixture",
+      transport: "tmux", launchProfile: emptyLaunchProfile({ cwd: directory }) });
+    registry.upsert({ key, artifactPath: path.join(directory, "archivable.jsonl"), cwd: directory,
+      accountId: "fixture", status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    const db = new Database(history.filename);
+    try { db.run("UPDATE registry_rows SET row_order=-1 WHERE collection='entries' AND row_key=?", [`codex:${key.sessionId}`]); }
+    finally { db.close(); }
+    expect(await publishPagedReaperReport(registry, now, actuation)).toEqual(readReaperReport());
+    // The process ends after reporting and before it can claim either cleanup.
+    registry.close();
+    registry = undefined;
+    process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
+    const reopened = open();
+    try {
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now).toISOString());
+      const noBulk = spyOn(reopened, "prepareReadOnlySnapshot").mockImplementation(() => { throw new Error("whole registry preparation"); });
+      try {
+        await publishPagedReaperReport(reopened, now + 60_000, actuation);
+        await reconcileReaperRegistry(reopened, now + 60_000, actuation);
+      } finally { noBulk.mockRestore(); }
+      expect(reopened.spawnReceipt(launch.receipt.launchId)?.state).toBe("failed");
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now + 60_000).toISOString());
+    } finally { reopened.close(); }
+    const proof = new Database(history.filename, { readonly: true });
+    try {
+      expect(proof.query("SELECT row_key FROM registry_cold WHERE collection='entries' AND row_key=?").get(`codex:${key.sessionId}`))
+        .toEqual({ row_key: `codex:${key.sessionId}` });
+    } finally { proof.close(); }
+  } finally {
+    if (worker === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
+    else process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = worker;
+    registry?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("runtime cycle enters active mode only for the exact opt-in flag", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-active-"));

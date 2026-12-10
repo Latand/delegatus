@@ -31,12 +31,15 @@ import { procBackend } from "@/lib/proc";
 import { listFiles } from "@/lib/scanner";
 import { recordTranscriptComposerRelease, transcriptTurnResult, type TranscriptTurnResult } from "@/lib/scanner/activity";
 import { nativeCodexForkSourceThreadId } from "@/lib/scanner/codexNative";
+import { INVENTORY_PAGE_SIZE, inventoryCatalogPages, inventoryCatalogRows } from "@/lib/scanner/inventoryCatalog";
 import { writingHolders } from "@/lib/scanner/process";
 import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
 import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+
+export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 
 import { ADVANCEMENT_LEASE_MS, HELD_DRAIN_PASS_BUDGET_MS, requestAccountMigrationTick } from "./controllerSignal";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -348,7 +351,7 @@ function observationUnchanged(
   return deliveredAt === null || deliveredAt < observedAt;
 }
 
-type InventoryPathFacts = Omit<ReturnType<AgentRegistry["inventoryPathFacts"]>, "pendingArtifactReceipt">;
+type InventoryPathFacts = Omit<ReturnType<AgentRegistry["inventoryPathFacts"]>, "pendingArtifactReceipt" | "accountId">;
 
 async function inventory(
   files: FileEntry[],
@@ -389,16 +392,18 @@ async function inventory(
     const engine = engineOf(entry);
     if (!engine) return;
     const existingInSnapshot = conversationByPath.get(entry.path) ?? null;
-    const facts: InventoryPathFacts = snapshot ? {
+    const keyed = snapshot ? null : registry.inventoryPathFacts(engine, entry.path, entry.parent);
+    const facts: InventoryPathFacts = keyed ?? {
       conversation: existingInSnapshot,
       profile: launchProfileByPath.get(entry.path),
       parentId: entry.parent ? conversationByPath.get(entry.parent)?.id ?? null : null,
       hosted: hostedPaths!.has(entry.path),
-      terminalHost: terminalRegisteredHost(snapshot, engine, existingInSnapshot, entry.path),
+      terminalHost: terminalRegisteredHost(snapshot!, engine, existingInSnapshot, entry.path),
       lastDeliveredAt: existingInSnapshot ? deliveredAt!.get(existingInSnapshot.id) ?? null : null,
-    } : registry.inventoryPathFacts(engine, entry.path, entry.parent);
+    };
     const { conversation: existing, profile: currentProfile, parentId, hosted: hostedPath } = facts;
-    const owner = accountManager.resolveTranscriptOwner(engine, entry.path, snapshot ? undefined : registry);
+    const owner = accountManager.resolveTranscriptOwner(engine, entry.path,
+      keyed ? { transcriptAccountId: () => keyed.accountId } : undefined);
     const mtimeMs = entry.mtime * 1000;
     const observedTurn = transcriptTurnResult(entry.path, entry.size, mtimeMs, engine);
     onTranscriptRead?.(entry.path, observedTurn.complete);
@@ -594,32 +599,42 @@ export async function reconcileMigrationInventory(
   return snapshot;
 }
 
-export const INVENTORY_PAGE_SIZE = 32;
-
 /** Reuse the legacy observation rules with one path's facts at a time.
     No registry snapshot or cold-key index survives a page boundary. */
 export async function reconcilePagedMigrationInventory(
   registry: AgentRegistry,
   files: FileEntry[],
   onTranscriptRead?: (pathname: string, complete: boolean) => void,
+  firstNativePaths?: ReadonlySet<string>,
+  startedAt = Date.now(),
 ): Promise<void> {
-  const startedAt = Date.now();
+  const first = firstNativePaths ?? new Set([...inventoryCatalogRows(files)]
+    .filter(row => row.firstNativePath).map(row => row.file.path));
   for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
     const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
     if (!observations.length) continue;
     await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
-      registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true }));
+      registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true, firstNativePaths: first }));
     await yieldToRuntime();
   }
 }
 
-/** The catalog worker keeps the old atomic correlation/alias merge for work
-    whose result would change if it were considered a page at a time. */
-export async function reconcileInventoryCatalogRepairs(registry: AgentRegistry, files: FileEntry[]): Promise<void> {
+/** Provider history commits per artifact. Path-pending correlation still
+    waits for all its witnesses, within a bounded admission. */
+export async function reconcileInventoryCatalogRepairs(registry: AgentRegistry, files?: FileEntry[]): Promise<void> {
+  async function* pages() {
+    if (files) {
+      for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) yield files.slice(offset, offset + INVENTORY_PAGE_SIZE);
+      return;
+    }
+    for await (const { rows } of inventoryCatalogPages()) yield rows.map(row => row.file);
+  }
   const pendingStamp = registry.inventoryPathPendingStamp();
+  const startedAt = Date.now();
   const candidates: FileEntry[] = [];
-  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
-    const page = files.slice(offset, offset + INVENTORY_PAGE_SIZE).flatMap(file => {
+  let pendingOverflow = false;
+  for await (const batch of pages()) {
+    const page = batch.flatMap(file => {
       const engine = engineOf(file);
       if (!engine) return [];
       const forkSourceThreadId = engine === "codex" && file.nativeForkSourceThreadId === undefined
@@ -630,29 +645,29 @@ export async function reconcileInventoryCatalogRepairs(registry: AgentRegistry, 
           size: file.size, mtimeMs: file.mtime * 1000,
         }) : null }];
     });
-    candidates.push(...registry.inventoryCatalogCandidates(page).map(row => row.file));
+    for (const row of registry.inventoryCatalogCandidates(page)) {
+      if (row.forkSourceThreadId) {
+        await registry.deliveryWriteOrBusy({ label: "inventory.provider-fork" }, () =>
+          registry.repairInventoryProviderFork({ ...row, observedAt: new Date(Math.max(startedAt, Math.ceil(row.file.mtime * 1000))).toISOString() }));
+        continue;
+      }
+      if (candidates.length < INVENTORY_PAGE_SIZE) candidates.push(row.file);
+      else pendingOverflow = true;
+    }
+    // Board writes are replayed from the marker after an interrupted pass.
+    for (const row of page) {
+      if (!row.forkSourceThreadId) continue;
+      const owner = registry.inventoryAdoptedFork(row.path);
+      if (owner) await repairAdoptedForkBoardPlacements([owner], remapDurableBoardPaths);
+    }
     await yieldToRuntime();
   }
-  if (candidates.length) {
-    const observations = await inventory(candidates, registry, null);
-    await registry.deliveryWriteOrBusy({ label: "inventory.catalog-repair" }, () => {
-      // Reusing a partial candidate set after a new pending launch appeared
-      // could make a previously ambiguous match look unique.
-      if (registry.inventoryPathPendingStamp() !== pendingStamp) return;
-      registry.reconcileConversations(observations, { snapshot: false });
-    });
-  }
-  // Retry board placement even when the previous process committed an
-  // adoption and exited before it could remap the board.
-  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
-    const owners = new Map<ViewerConversationId, RegistryConversation>();
-    for (const file of files.slice(offset, offset + INVENTORY_PAGE_SIZE)) {
-      if (file.engine !== "codex" || file.nativeForkSourceThreadId === null) continue;
-      const owner = registry.conversationForPath(file.path, { skipColdKeyInitialization: true });
-      if (owner?.providerForkPaths.length) owners.set(owner.id, owner);
-    }
-    if (owners.size) await repairAdoptedForkBoardPlacements([...owners.values()], remapDurableBoardPaths);
-  }
+  if (!candidates.length || pendingOverflow) return;
+  const observations = await inventory(candidates, registry, null);
+  await registry.deliveryWriteOrBusy({ label: "inventory.catalog-repair" }, () => {
+    if (registry.inventoryPathPendingStamp() !== pendingStamp) return;
+    registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true, correlatePending: true });
+  });
 }
 
 function previewFromSnapshot(engine: MigrationEngine, targetId: string, registry: AgentRegistry): MigrationPreview {

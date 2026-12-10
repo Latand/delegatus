@@ -16,6 +16,7 @@ import { QUESTION_CACHE_NAME } from "@/lib/scanner/questions";
 import { FileScanIncompleteError, isFileScanIncompleteError } from "@/lib/scanner/incompleteScan";
 import { coordinatedFileScan, resetFileScanCoordinatorForTests, runFileCatalogScan } from "@/lib/scanner/scanCoordinator";
 import { catalogMembershipMatchesOpenCode } from "@/lib/scanner/catalogMembership";
+import { publishInventoryCatalog } from "@/lib/scanner/inventoryCatalog";
 import type { Engine, FileEntry, PendingQuestion, TranscriptEngine } from "@/lib/types";
 import type { TurnState } from "@/lib/accounts/migration/contracts";
 
@@ -400,6 +401,7 @@ function persistFileScanSnapshot(snapshot: FileScanSnapshot, scanned: PersistedF
     target = filename;
     fs.renameSync(temporary, filename);
     fsyncPath(path.dirname(filename));
+    if (snapshot.complete) publishInventoryCatalog(snapshot.files);
   } catch (error) {
     if (temporary !== undefined) {
       try {
