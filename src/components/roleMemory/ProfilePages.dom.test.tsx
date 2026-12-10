@@ -397,6 +397,59 @@ test("a held-back rule that changed since it was read is read again and nothing 
   });
 });
 
+test("a tick holds the text that was read: a rule whose text changed while it was ticked needs a fresh tick before anything is sent", () => {
+  let text = 1;
+  const item = () => ({ id: "r_one", reason: "privacy_hint", rule: `Text ${text}.`, why: "Why.", scope: "machine", review: `seen-${text}`, acknowledged: false }) as RuleListPage["items"][number];
+  const held = { heldBack: [{ id: "r_one", reason: "privacy_hint" as const }], heldBackCount: 1 };
+  return withWindow({
+    panel: local(held),
+    act: (action) => action.action === "acknowledge" ? local({ ...held, dirty: true }) : local({ commitCount: 4, base: "d".repeat(40) }),
+    list: () => ({ items: [item()], nextCursor: null }),
+  }, async ({ $, press, poll, server, posts, text: shown }) => {
+    await press(OPEN); await press('[data-profile-go="held"]');
+    await press('[data-profile-tick="r_one"]');
+    expect(($('[data-profile-tick="r_one"]') as HTMLInputElement).checked).toBe(true);
+    /* The rule's text changes, and another window records an unrelated rule, which moves the head. */
+    text = 2;
+    server.panel = local({ ...held, commitCount: 3, base: "c".repeat(40) });
+    await poll();
+    expect(shown()).toContain("Text 2.");
+    expect(($('[data-profile-tick="r_one"]') as HTMLInputElement).checked).toBe(false);
+    expect(($("[data-profile-primary]") as HTMLButtonElement).disabled).toBe(true);
+    await press("[data-profile-primary]");
+    expect(posts).toEqual([]);
+    await press('[data-profile-tick="r_one"]');
+    await press("[data-profile-primary]");
+    expect(posts).toEqual([{ action: "acknowledge", id: "r_one", review: "seen-2" }, { action: "record" }]);
+  });
+});
+
+test("a rule stopped in another window joins the open list of left-out rules without a new commit", () => {
+  let excluded = ["r_one"];
+  return withWindow({
+    panel: local({ excluded }),
+    act: (action) => {
+      if (action.action !== "exclude") throw new Error("unexpected action");
+      excluded = action.excluded ? [...excluded, action.id].sort() : excluded.filter((id) => id !== action.id);
+      return local({ excluded, dirty: true });
+    },
+    list: () => ({ items: excluded.map((id) => ({ id, reason: "excluded", rule: `Rule ${id}.`, why: null, scope: "machine" })) as RuleListPage["items"], nextCursor: null }),
+  }, async ({ $, press, poll, server, posts, text }) => {
+    await press(OPEN); await press('[data-profile-go="excluded"]');
+    expect($('[data-profile-rule="r_two"]')).toBeNull();
+    /* Another window stops a second rule and records nothing: the commit stays where it was. */
+    excluded = ["r_one", "r_two"];
+    server.panel = local({ excluded, dirty: true });
+    await poll();
+    expect(text()).toContain("Rule r_two.");
+    await press('[data-profile-sync-again="r_two"]');
+    expect(posts).toEqual([{ action: "exclude", id: "r_two", excluded: false }]);
+    /* A rule synced again from here stays on the page and says so. */
+    expect($('[data-profile-rule="r_two"]')!.textContent).toContain(en("profilePage.excluded.back"));
+    expect($('[data-profile-sync-again="r_one"]')).not.toBeNull();
+  });
+});
+
 test("the profile is saved as one file, and a refused export saves nothing", () => {
   const saved: { name: string; href: string }[] = [];
   let refuse = true;

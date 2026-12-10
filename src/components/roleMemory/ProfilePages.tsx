@@ -349,6 +349,20 @@ function ListState({ list, mobile }: { list: { items: unknown[] | null; more: bo
   return list.more ? <div className={mobile ? "px-3" : "px-4"}><button type="button" data-profile-more="" disabled={list.busy} onClick={list.loadMore} className={TEXT_ACTION}>{t("profilePage.list.more")}</button></div> : null;
 }
 
+/** The panel's poll names every row a list holds. A row the open list lacks within what it has read was added from another
+    window without a new commit, so the list reads again from its first page, once for each set of missing rows. */
+function useNamedRows(list: { items: { id: string }[] | null; more: boolean; busy: boolean; reload: () => void }, ids: readonly string[]) {
+  const shown = new Set(list.items?.map((item) => item.id));
+  const last = list.items?.at(-1)?.id;
+  const missing = list.items && !list.busy ? ids.filter((id) => !shown.has(id) && (!list.more || (last !== undefined && id < last))).join(" ") : "";
+  const asked = useRef("");
+  const { reload } = list;
+  useEffect(() => {
+    if (!missing) asked.current = "";
+    else if (missing !== asked.current) { asked.current = missing; reload(); }
+  }, [missing, reload]);
+}
+
 /* The oldest commit of the whole history is the one that created the profile. */
 const createdBy = (history: HistoryState) => history.more ? null : history.items?.at(-1)?.commit ?? null;
 
@@ -401,6 +415,7 @@ function RuleText({ rule, why, scope, children, mobile }: { rule: string | null;
 function ExcludedPage({ profile, project, projectNames, name, back, mobile, held }: Named & { held: LocalProfile }) {
   const { t } = useLocale();
   const list = useProfileList("rules?kind=excluded", true, held.base ?? "");
+  useNamedRows(list, held.excluded);
   const { send, forget, sending, refusal } = profile;
   useEffect(() => forget, [forget]);
   return <Page id="excluded" mobile={mobile} back={name} onBack={back} title={t("profilePage.excluded")} explain={t("profilePage.excluded.text")}
@@ -424,18 +439,20 @@ const readable = (held: LocalProfile) => { const stopped = new Set(held.excluded
 function HeldPage({ profile, project, projectNames, name, back, home, mobile, held }: Named & { held: LocalProfile }) {
   const { t } = useLocale();
   const list = useProfileList("rules?kind=heldBack", true, held.base ?? "");
-  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
+  useNamedRows(list, held.heldBack.map((item) => item.id));
+  /* A tick holds the text that was read: a rule whose text changed since then is unticked until it is read and ticked again. */
+  const [ticked, setTicked] = useState<ReadonlyMap<string, string>>(new Map());
   const { send, forget, sending, refusal } = profile;
   const { reload } = list;
   useEffect(() => forget, [forget]);
   const stopped = new Set(held.excluded);
   const privacy = list.items?.filter((item) => item.reason === "privacy_hint") ?? [];
   const bound = list.items?.filter((item) => item.reason !== "privacy_hint") ?? [];
-  const chosen = privacy.filter((item) => ticked.has(item.id) && !stopped.has(item.id) && item.review && !item.acknowledged);
+  const chosen = privacy.filter((item) => !!item.review && ticked.get(item.id) === item.review && !stopped.has(item.id) && !item.acknowledged);
   const add = async () => {
     for (const item of chosen) {
       /* The text changed after it was read: read it again before it can be ticked. */
-      if (!await send({ action: "acknowledge", id: item.id, review: item.review! })) { setTicked(new Set()); reload(); return; }
+      if (!await send({ action: "acknowledge", id: item.id, review: ticked.get(item.id)! })) { setTicked(new Map()); reload(); return; }
     }
     await send({ action: "record" });
     home();
@@ -459,7 +476,7 @@ function HeldPage({ profile, project, projectNames, name, back, home, mobile, he
         </span>;
         return <li key={item.id} data-profile-rule={item.id}>
           {tick ? <label className={`flex items-start gap-2 hover:bg-sunken ${mobile ? "min-h-11 px-4 py-2.5" : "px-5 py-2"}`}>
-            <input type="checkbox" data-profile-tick={item.id} checked={ticked.has(item.id)} disabled={sending !== null} onChange={(event) => setTicked((before) => { const next = new Set(before); if (event.target.checked) next.add(item.id); else next.delete(item.id); return next; })}
+            <input type="checkbox" data-profile-tick={item.id} checked={ticked.get(item.id) === item.review} disabled={sending !== null} onChange={(event) => setTicked((before) => { const next = new Map(before); if (event.target.checked) next.set(item.id, item.review!); else next.delete(item.id); return next; })}
               className={`${MARK} !mt-0 grid place-content-center rounded-[4px] checked:border-accent checked:bg-accent after:-mt-0.5 after:h-2 after:w-1 after:rotate-45 after:border-b-2 after:border-r-2 after:border-transparent after:content-[''] checked:after:border-card`} />
             {words}
           </label> : <div className={mobile ? "px-4 py-2.5" : "px-5 py-2"}>
