@@ -55,7 +55,7 @@ export class ProfileRepository {
   /** SQLite records the commit and its parent before moving the ref. A later
       reader can finish this exact move after a process exit. A stale reader
       cannot move a newer head backwards. */
-  async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null) {
+  async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null, legacyReplay?: { assertCurrent: () => void }) {
     if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
     const head = await this.head();
     if (head === base) return;
@@ -63,6 +63,12 @@ export class ProfileRepository {
     try {
       const pack = acceptedPack();
       if (pack) await this.git(["unpack-objects"], pack);
+      if (legacyReplay) {
+        // The binding did not name the target, so verify the ancestry of the pack's commit.
+        const ancestry = await this.git(["rev-list", "--parents", "-n", "1", base]);
+        if (ancestry !== (parent === null ? base : base + " " + parent)) throw new ProfileError("profile_changed", 409);
+        legacyReplay.assertCurrent();
+      }
       await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]);
     } catch (error) { if (await this.head() !== base) throw error; }
   }

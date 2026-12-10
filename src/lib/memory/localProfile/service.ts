@@ -312,12 +312,22 @@ async function committed() {
   const repo = new ProfileRepository(row.profileId);
   if (!row.localHead) {
     if (!row.lastMerge || !row.commitCount) throw new ProfileError("no_commit", 409);
-    // Older merge rows kept only the shared base. The accepted local export
-    // is still identifiable by its pack and ref, without moving either ref.
-    const pack = (await bindings())?.get("pack");
-    const head = await repo.head();
-    if (!objectId.test(head) || pack?.kind !== "pack" || head !== pack.base) throw new ProfileError("profile_changed", 409);
-    return { repo, head };
+    // Older merge rows kept only the shared base. The accepted pack identifies
+    // the local commit, and the binding still records its expected Git parent.
+    const store = await bindings();
+    const assertCurrent = () => {
+      if (bindingRow(store)?.generation !== row.generation) throw new ProfileError("profile_changed", 409);
+    };
+    assertCurrent();
+    const pack = store?.get("pack");
+    if (pack?.kind !== "pack" || !objectId.test(pack.base)) throw new ProfileError("profile_changed", 409);
+    const otherHead = await repo.settle(pack.base, row.parent, () => {
+      assertCurrent();
+      return Buffer.from(pack.data, "base64");
+    }, { assertCurrent });
+    assertCurrent();
+    if (otherHead !== undefined) throw new ProfileError("profile_changed", 409);
+    return { repo, head: pack.base };
   }
   const settled = await settle(repo, row);
   return { repo, head: settled.localHead! };

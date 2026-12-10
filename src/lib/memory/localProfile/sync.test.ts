@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { sqliteRuntimeVersion } from "@/lib/state/schemaCompatibility";
 import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
@@ -11,8 +12,9 @@ import { learnedRulesForLaunchProfile } from "../roleLaunch";
 import { readRoleMemoryPanel } from "../rolePanel";
 import { citedRuleForOperator, deleteRule, leaveSeatLessons, lessonKnownValuesFile, projectView, refreshLessonKnownValues, revertRule, roleMemoryCollection } from "../roleStore";
 import { ruleWordingHash, storedProfileReviewTexts } from "../roleViewSource";
-import type { ProfileRule } from "./format";
+import { PROFILE_REF, type ProfileRule } from "./format";
 import { example, inProfileInstall, now, seed } from "./install.fixture";
+import { ProfileRepository } from "./repository";
 import { bindings, createProfile, exportProfile, getBinding, profileHistory, profilePanel, recordChanges, setExclusion } from "./service";
 import { applyProfileMerge, confirmProfilePush, previewProfileMerge, profileConflicts, resolveProfileConflict } from "./sync";
 
@@ -43,7 +45,7 @@ async function reviewed(base: ReturnType<typeof snapshot>, remote: ReturnType<ty
 
 // Mutate a real writer's JSON. Compare both collections while the damaged
 // bytes are still present, then restore the fixture for the next independent case.
-async function withDamagedRow(key: string, field: string, value: unknown, check: () => Promise<void>) {
+async function withDamagedRow(key: string, field: string, value: unknown, check: (db: Database) => Promise<void>) {
   const store = (await bindings())!;
   const db = new Database(store.filename);
   try {
@@ -57,7 +59,7 @@ async function withDamagedRow(key: string, field: string, value: unknown, check:
     const rows = db.query("SELECT collection, row_key, value_json FROM state_rows WHERE collection IN ('role_memory', 'memory_profile_sync') ORDER BY collection, row_key");
     const before = rows.all();
     const revisions = [store.revision(), roleMemoryCollection()!.revision()];
-    await check();
+    await check(db);
     expect(rows.all()).toEqual(before);
     expect([store.revision(), roleMemoryCollection()!.revision()]).toEqual(revisions);
     db.query(update + "?" + match).run(saved.value_json, key);
@@ -91,6 +93,83 @@ test.each([false, true])("a merged base leaves local Git history readable, legac
   };
   if (legacy) await withDamagedRow("binding", "$.localHead", undefined, readHistory);
   else await readHistory();
+}));
+
+async function interruptedLegacyMerge() {
+  const base = await start();
+  const changed = { ...original, why: "The second tray has a square mark." };
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put(changed));
+  // Stop the real writer after it has saved the binding and pack, before any
+  // objects from the accepted commit have reached the local repository.
+  const interrupted = spyOn(ProfileRepository.prototype, "settle").mockRejectedValueOnce(new Error("interrupted"));
+  try { await expect(recordChanges()).rejects.toThrow("interrupted"); }
+  finally { interrupted.mockRestore(); }
+  const accepted = await getBinding();
+  const head = accepted.localHead!;
+  expect(head).not.toBe(base.ref);
+  expect(accepted.parent).toBe(base.ref);
+  const local = snapshot(head, changed);
+  const shared = snapshot(ref(2), changed);
+  const { record } = await applyProfileMerge({ base: local, remote: shared });
+  expect(record).toMatchObject({ scopes: [], automatic: [], conflicts: [] });
+  const repo = new ProfileRepository(accepted.profileId);
+  const git = (...args: string[]) => execFileSync("git", ["--git-dir", repo.directory, ...args], { encoding: "utf8" }).trim();
+  expect(git("rev-parse", PROFILE_REF)).toBe(base.ref);
+  expect(git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n")).not.toContain(head);
+  return { base: base.ref, head, shared: shared.ref, git };
+}
+
+test.each(["history", "bundle"])("a legacy merge replays an interrupted local commit through %s", first => inProfileInstall(async root => {
+  const { base, head, shared, git } = await interruptedLegacyMerge();
+  const readBundle = async () => {
+    const file = path.join(root, "recovered.bundle");
+    fs.writeFileSync(file, Buffer.from(await (await exportProfile()).arrayBuffer()));
+    expect(git("bundle", "list-heads", file, PROFILE_REF)).toBe(head + " " + PROFILE_REF);
+  };
+  const readHistory = async () => {
+    expect((await profileHistory(null)).commits.map(commit => commit.commit)).toEqual([head, base]);
+  };
+  await withDamagedRow("binding", "$.localHead", undefined, async () => {
+    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent: base });
+    await (first === "history" ? readHistory() : readBundle());
+    expect(git("rev-parse", PROFILE_REF)).toBe(head);
+    await readHistory();
+    await readBundle();
+    expect(await getBinding()).toMatchObject({ base: shared, localHead: null, parent: base });
+  });
+}));
+
+test("legacy replay refuses a different ref and a pack with a different parent", () => inProfileInstall(async () => {
+  const { base, git } = await interruptedLegacyMerge();
+  git("update-ref", "-d", PROFILE_REF, base);
+  await withDamagedRow("binding", "$.localHead", undefined, async () => {
+    await expect(profileHistory(null)).rejects.toThrow("profile_changed");
+    await withDamagedRow("binding", "$.parent", null, async () => {
+      await expect(exportProfile()).rejects.toThrow("profile_changed");
+      expect(git("for-each-ref", "--format=%(objectname)", PROFILE_REF)).toBe("");
+    });
+  });
+}));
+
+test("legacy replay refuses a generation changed during the Git read", () => inProfileInstall(async () => {
+  const { base, git } = await interruptedLegacyMerge();
+  const { generation } = await getBinding();
+  await withDamagedRow("binding", "$.localHead", undefined, async db => {
+    const change = db.query("UPDATE state_rows SET value_json = json_set(value_json, '$.generation', ?) WHERE collection = 'memory_profile_sync' AND row_key = 'binding'");
+    const readHead = ProfileRepository.prototype.head;
+    const race = spyOn(ProfileRepository.prototype, "head").mockImplementationOnce(async function (this: ProfileRepository) {
+      const head = await readHead.call(this);
+      change.run("fixture-new-generation");
+      return head;
+    });
+    try {
+      await expect(profileHistory(null)).rejects.toThrow("profile_changed");
+      expect(git("rev-parse", PROFILE_REF)).toBe(base);
+    } finally {
+      race.mockRestore();
+      change.run(generation);
+    }
+  });
 }));
 
 test("a local binding with an unrecognized merge field stops before planning", () => inProfileInstall(async () => {
