@@ -55,12 +55,13 @@ if (process.versions.bun) {
 
 function withNextBuildHeap(options = "") {
   const fixed = [...options.matchAll(/(?:^|\s)["']?--max[-_]old[-_]space[-_]size(?:=|\s+)["']?(\d+)/g)];
-  const withoutPercent = options.replace(/(?:^|\s)["']?--max[-_]old[-_]space[-_]size[-_]percentage(?:=|\s+)["']?\d+(?=\s|$)/g, " ").trim();
+  const withoutPercent = options.replace(/(?:^|\s)"?--max[-_]old[-_]space[-_]size[-_]percentage(?:=|\s+)"?\d+"?(?=\s|$)/g, " ");
   // Node has already applied NODE_OPTIONS to this process. Its heap limit
   // captures the effective percentage cap, including container memory.
-  const effectiveMiB = Math.ceil(v8.getHeapStatistics().heap_size_limit() / (1024 * 1024));
+  const effectiveMiB = withoutPercent === options ? 0
+    : Math.ceil(v8.getHeapStatistics().heap_size_limit / (1024 * 1024));
   const heap = Math.max(11264, effectiveMiB, ...fixed.map(match => Number(match[1])));
-  return `${withoutPercent} --max-old-space-size=${heap}`.trim();
+  return `${withoutPercent.trim()} --max-old-space-size=${heap}`.trim();
 }
 
 function runNextBuild() {
