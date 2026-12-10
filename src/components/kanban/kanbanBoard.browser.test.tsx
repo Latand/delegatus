@@ -24359,14 +24359,23 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
             await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
             defining = row(first, "[data-answered-amend-comment]");
           }
-          if (state === "change-saved") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-option="q:1"]')); await page.click(row(first, "[data-answered-amend-save]")); await page.waitForSelector(row(first, "[data-answered-current]")); defining = row(first, "[data-answered-current]"); }
+          if (state === "change-saved") {
+            await page.click(row(first, "[data-answered-change]"));
+            await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-option="q:1"]'));
+            await page.click(row(first, "[data-answered-amend-save]"));
+            await page.waitForSelector(row(first, "[data-answered-current]"));
+          }
           if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
           if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
           if (state === "empty") { defining = "[data-decision-answered-empty]"; expected = translate(lang, "decisions.answeredEmpty"); }
           if (state === "owner-only") { defining = '[data-answered-state="owner-only"]'; expected = translate(lang, "decisions.answered.ownerOnly"); }
           if (state === "failed") { defining = '[data-answered-state="failed"] p'; expected = translate(lang, "decisions.answered.failed"); }
           if (state === "long") { defining = "[data-answered-older]"; expected = translate(lang, "decisions.answered.older"); }
-          await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+          // A save must reveal its whole row without help from the driver.
+          if (state !== "change-saved") {
+            await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+          }
           await page.waitForTimeout(300);
           const reading = await page.evaluate((selector) => {
             const region = document.querySelector<HTMLElement>("[data-decision-answered]")!;

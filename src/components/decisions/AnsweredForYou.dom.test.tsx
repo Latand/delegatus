@@ -198,7 +198,10 @@ test("«It's mine» sends one POST with no body and shows whose it is; a refusal
   await until(() => !!rowOf(host, 3).querySelector("[data-answered-mine-saved]"));
   const posts = calls.filter(call => call.method === "POST");
   expect(posts).toEqual([{ url: `/api/legatus/decisions/${id(3)}/mine`, method: "POST", body: null }]);
-  expect(text(rowOf(host, 3).querySelector("[data-answered-mine-saved]"))).toBe(`Yours · ${when("2026-11-30T08:15:00.000Z")}`);
+  const adoptedRow = rowOf(host, 3);
+  const stamp = adoptedRow.querySelector("[data-answered-mine-saved]");
+  expect(text(stamp)).toBe(`Yours · ${when("2026-11-30T08:15:00.000Z")}`);
+  expect(stamp?.parentElement).toBe(adoptedRow);
   expect(rowOf(host, 3).querySelector("[data-answered-mine]")).toBeNull();
   /* The author stays Legatus. */
   expect(rowOf(host, 3).querySelector('[data-author-badge="legatus"]')).not.toBeNull();

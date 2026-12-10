@@ -1,7 +1,7 @@
 "use client";
 
 import { LoaderCircle, Timer } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { appendComposerDraft } from "@/components/ConversationComposer";
 import { DecisionQuestions, selectPrototypeAnswer } from "@/components/prototypeReview/DecisionQuestions";
@@ -103,6 +103,21 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
   const [pending, setPending] = useState<string | null>(null);
   const [amend, setAmend] = useState<Amend | null>(null);
   const sequence = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const savedReviewId = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const reviewId = savedReviewId.current;
+    if (amend || !list || !reviewId) return;
+    savedReviewId.current = null;
+    const row = list.querySelector(`[data-answered-row="${window.CSS.escape(reviewId)}"]`);
+    if (!row) return;
+    const bounds = list.getBoundingClientRect();
+    const { top, bottom } = row.getBoundingClientRect();
+    // Align the collapsed row inside the list, below the tabs.
+    if (top < bounds.top || bottom > bounds.bottom) list.scrollTop += top - bounds.top;
+  }, [amend]);
 
   /* The first page again; older pages already shown stay under it. */
   const refresh = useCallback(async () => {
@@ -219,6 +234,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
         const refusal = await response.json().catch(() => null) as { error?: string } | null;
         throw new Error(refusal?.error ?? String(response.status));
       }
+      savedReviewId.current = held.reviewId;
       setAmend(null);
       /* The row shows the change at once, wherever it sits: a refresh re-reads the first page only. */
       const current = currentOf(held.questions, held.answers, new Date(clock()).toISOString());
@@ -276,13 +292,14 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
                     <span>{t(row.afterDeadline ? "decisions.answered.chosenAfterDeadline" : "decisions.answered.chosen", { labels: labels(t, row.chosen) })}</span>
                   </p>
                   <span className="flex shrink-0 items-center gap-1">
-                    {row.current ? null : row.mine
-                      ? <span data-answered-mine-saved="" className="text-label text-muted">{t("decisions.answered.mineSaved", { time: answeredWhen(row.mine.at, locale, clock()) })}</span>
-                      : <button type="button" data-answered-mine="" className={QUIET} disabled={pending === row.reviewId} onClick={() => void mine(row)}>{t("decisions.answered.mine")}</button>}
+                    {!row.current && !row.mine ? <button type="button" data-answered-mine="" className={QUIET} disabled={pending === row.reviewId} onClick={() => void mine(row)}>{t("decisions.answered.mine")}</button> : null}
                     <button type="button" data-answered-change="" aria-expanded={!!editing} className={QUIET} disabled={editing?.state === "opening" || editing?.state === "saving"}
                       onClick={() => void change(row)}>{t("decisions.answered.change")}</button>
                   </span>
                 </div>
+                {!row.current && row.mine ? (
+                  <p data-answered-mine-saved="" className="m-0 text-label text-muted">{t("decisions.answered.mineSaved", { time: answeredWhen(row.mine.at, locale, clock()) })}</p>
+                ) : null}
                 {row.current ? (
                   <p data-answered-current={row.current.author} className="m-0 text-ui text-primary [overflow-wrap:anywhere]">
                     {t(row.current.author === "operator" ? "decisions.answered.changed" : "decisions.answered.changedByMember", { time: answeredWhen(row.current.at, locale, clock()), labels: labels(t, row.current.chosen) })}
@@ -330,7 +347,7 @@ export function AnsweredForYou({ touch = false, chat = null, initial, clock = Da
     );
   }
   return (
-    <div role="region" aria-label={t("decisions.answeredTab")} data-decision-answered="" className={frame}>
+    <div ref={listRef} role="region" aria-label={t("decisions.answeredTab")} data-decision-answered="" className={frame}>
       {status ? <p role="status" data-answered-status="" className="m-0 px-1 py-1 text-ui text-secondary">{status}</p> : null}
       {body}
     </div>
