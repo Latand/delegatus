@@ -319,6 +319,7 @@ export function seatTickWakeMessage(input: {
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
   taskPage?: import("./types").SeatTickTaskPage;
+  requestPage?: import("./types").SeatTickRequestPage;
   lanePage?: import("./types").SeatTickLanePage;
   formPage?: import("./types").SeatTickFormPage;
   /** The project's own monitor prompt (#1280), or nothing. */
@@ -335,7 +336,7 @@ export function seatTickWakeMessage(input: {
   /** The machine's RAM, swap and tmpfs /tmp line; reserved like the worker limit. */
   machine?: string;
 }, reservedAgendaItem?: SeatTickItem): string {
-  const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
+  const added = [...(input.requestPage?.lines.length ? ["", ...input.requestPage.lines] : []), ...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
   const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,

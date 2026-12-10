@@ -3137,3 +3137,102 @@ test.each(["wake", "proactive"] as const)("decision form delivery retains the fr
       wakeResponse: { clientMessageId: "form-wake", boundMs: 20 * MINUTE } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+describe("operator requests in the wake", () => {
+  const HOUR = 60 * MINUTE;
+  const DAY = 24 * HOUR;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const requested = (id: string, days = 3, over: Partial<SeatTickTaskInput> = {}) => card({
+    id, title: `Finish ${id}`, status: "inbox", accepted: true, updatedAt: iso(NOW - days * DAY),
+    operatorRequest: { askedAt: iso(NOW - days * DAY), via: "legatus" },
+    ageing: { state: "aged", movedAt: iso(NOW - days * DAY), choice: null },
+    ...over,
+  });
+  const wakeOf = (over: Partial<SeatTickCheckInput>) => {
+    const decision = seatTickDecision(input(over));
+    if (decision.verdict.kind !== "wake") throw new Error(`expected a wake, got ${decision.verdict.kind}`);
+    return { state: decision.state, verdict: decision.verdict };
+  };
+  const requestRows = (verdict: SeatTickVerdict) => verdict.kind === "wake" ? verdict.requestPage?.rows.map(row => row.item.id) ?? [] : [];
+
+  test("is due with the task page and adds no wake inside the interval", () => {
+    const tasks = [requested("request-one")];
+    const inside = stateWith({ lastWakeAt: iso(NOW - 5 * MINUTE), lastTaskWakeAt: iso(NOW - 5 * MINUTE) });
+    expect(reasonsOf(seatTickDecision(input({ tasks, state: inside })).verdict)).toEqual([]);
+    const due = stateWith({ lastWakeAt: iso(NOW - 61 * MINUTE), lastTaskWakeAt: iso(NOW - 61 * MINUTE) });
+    const { verdict } = wakeOf({ tasks, state: due });
+    expect(reasonsOf(verdict)).toEqual(["operator-request"]);
+    expect(requestRows(verdict)).toEqual(["request-one"]);
+  });
+
+  test("rows past the page wait for the next interval, not the next check", () => {
+    const tasks = Array.from({ length: 11 }, (_, index) => requested(`request-${String(index).padStart(2, "0")}`, 20 - index));
+    const first = wakeOf({ tasks });
+    const named = requestRows(first.verdict);
+    expect(named.length).toBeGreaterThan(0);
+    expect(named.length).toBeLessThanOrEqual(8);
+    expect(named).toEqual(tasks.slice(0, named.length).map(task => task.id));
+    const landed = seatTickWakeCommit(first.state, plan(first.verdict, "fp-1", 0), NOW);
+    expect(requestRows(seatTickDecision(input({ tasks, state: landed, now: NOW + 5 * MINUTE })).verdict)).toEqual([]);
+    const next = requestRows(wakeOf({ tasks, state: landed, now: NOW + 61 * MINUTE }).verdict);
+    expect(next[0]).toBe(tasks[named.length]!.id);
+    expect(next.some(id => named.includes(id))).toBe(false);
+  });
+
+  test("a row is credited only by a landed wake that carried it, and returns a day later", () => {
+    const tasks = [requested("request-one")];
+    const first = wakeOf({ tasks });
+    expect(requestRows(wakeOf({ tasks, state: first.state }).verdict)).toEqual(["request-one"]);
+
+    const commit = plan(first.verdict, "fp-1", 0);
+    const cropped = seatTickWakeCommit({ ...first.state, outstandingWake: { clientMessageId: "cropped-request", conversationId: CONVERSATION,
+      seatEpoch: 7, operationId: null, text: "The agenda was cropped", commit } }, commit, NOW);
+    expect(requestRows(wakeOf({ tasks, state: cropped, now: NOW + 90 * MINUTE }).verdict)).toEqual(["request-one"]);
+
+    const landed = seatTickWakeCommit(first.state, commit, NOW);
+    expect(landed.itemsShown!.some(version => version.startsWith("reminder:operator-request:"))).toBe(true);
+    expect(requestRows(seatTickDecision(input({ tasks, state: landed, now: NOW + 23 * HOUR })).verdict)).toEqual([]);
+    const returned = wakeOf({ tasks, state: landed, now: NOW + DAY });
+    expect(requestRows(returned.verdict)).toEqual(["request-one"]);
+    expect(reasonsOf(returned.verdict)).toContain("operator-request");
+  });
+
+  test("a task the section names leaves the task page, which is unchanged for every other task", () => {
+    const other = [
+      card({ id: "overdue-other", status: "inbox", accepted: true, createdAt: iso(NOW - 9 * DAY), dueAt: iso(NOW - DAY) }),
+      card({ id: "waiting-other", status: "inbox", accepted: true, updatedAt: iso(NOW - 4 * DAY), hold: { kind: "external", note: "upstream release", since: iso(NOW - 4 * DAY), by: "agent" } }),
+    ];
+    const marked = [
+      requested("request-overdue", 3, { createdAt: iso(NOW - 9 * DAY), dueAt: iso(NOW - DAY) }),
+      requested("request-unstarted"),
+      requested("request-held", 4, { hold: { kind: "worker", note: "after the merge", since: iso(NOW - 4 * DAY), by: "agent" } }),
+    ];
+    const overdue = (tasks: SeatTickTaskInput[]) => tasks.filter(task => task.dueAt);
+    const without = wakeOf({ tasks: other, overdueTasks: overdue(other) }).verdict;
+    const both = wakeOf({ tasks: [...marked, ...other], overdueTasks: overdue([...marked, ...other]) }).verdict;
+    expect(requestRows(both).sort()).toEqual(marked.map(task => task.id).sort());
+    expect(both.taskPage!.rows.map(row => row.item.id)).toEqual(without.taskPage!.rows.map(row => row.item.id));
+    expect(both.taskPage!.lines).toEqual(without.taskPage!.lines);
+    expect(without.requestPage).toBeUndefined();
+    expect(reasonsOf(without)).not.toContain("operator-request");
+  });
+
+  test("a queued, asked or moving request raises nothing and stays on the task page", () => {
+    for (const state of ["queued", "asked", "moving"] as const) {
+      const tasks = [requested("request-one", 3, { ageing: { state, movedAt: iso(NOW - 3 * DAY), choice: null } })];
+      const { verdict } = wakeOf({ tasks });
+      expect(verdict.requestPage).toBeUndefined();
+      expect(verdict.taskPage!.rows.map(row => row.item.id)).toEqual(["request-one"]);
+    }
+  });
+
+  test("a seat decision form naming the task counts only when the form source was read", () => {
+    const tasks = [requested("1a2b3c4d-fixture-task")];
+    const form = { id: "prototype:seat", kind: "prototype" as const, title: "Start 1a2b3c4d now?", line: "Choose", since: iso(NOW - DAY),
+      taskId: null, subject: { reviewId: "pr_seat" }, target: null, stale: false, evidence: [] };
+    const decisionForms = { rows: [form], count: 1 };
+    expect(wakeOf({ tasks, decisionForms, workerAsksObserved: true }).verdict.requestPage).toBeUndefined();
+    const unread = wakeOf({ tasks, workerAsksObserved: false }).verdict.requestPage!;
+    expect(unread.rows[0]!.line).toContain("| form source not read |");
+  });
+});

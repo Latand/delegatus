@@ -217,12 +217,13 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
 const singleLine = (text: string, max: number) => redactMonitorText(text).replace(/\s+/g, " ").slice(0, max);
 const taskKey = (id: string, kind: "task" | "waiting") => `${PREFIX}${kind}:${createHash("sha256").update(id).digest("hex")}`;
 
-/** The delivered reminder ledger is the page cursor. No selection earns credit. */
-export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly SeatTickTaskInput[] = []): SeatTickTaskPage | undefined {
+/** The delivered reminder ledger is the page cursor. No selection earns credit.
+    `named` are the tasks this wake's Operator requests section already lists. */
+export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly SeatTickTaskInput[] = [], named: ReadonlySet<string> = new Set()): SeatTickTaskPage | undefined {
   const fresh = { ...input, state: { ...input.state, itemsShown: [] } };
-  const all = seatTickReminders(fresh).filter(item => item.kind === "task");
+  const all = seatTickReminders(fresh).filter(item => item.kind === "task" && !named.has(item.id));
   const tasks = new Map([...input.tasks, ...(input.overdueTasks ?? [])].map(task => [task.id, task]));
-  const used = new Set(all.map(item => item.id));
+  const used = new Set([...all.map(item => item.id), ...named]);
   for (const task of legacy) {
     if (used.has(task.id) || task.status === "blocked" || task.hold) continue;
     used.add(task.id);
@@ -237,7 +238,7 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
   const cursor = waitingSweep(input.state.itemsShown ?? [])?.cursor;
   const ordered = cursor ? [...waiting.filter(task => compareWaiting(position(task), cursor) > 0), ...waiting.filter(task => compareWaiting(position(task), cursor) <= 0)] : waiting;
   for (const task of ordered) all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title, itemVersion: `${taskKey(task.id, "waiting")}@${input.now}` });
-  const knownOverdue = [...tasks.values()].filter(task => taskIsOverdue(task, input.now));
+  const knownOverdue = [...tasks.values()].filter(task => !named.has(task.id) && taskIsOverdue(task, input.now));
   if (!all.length && !knownOverdue.length) return undefined;
   const shown = new Set((input.state.itemsShown ?? []).filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));
   const lastShown = new Map((input.state.itemsShown ?? []).map(version => [version.split("@")[0]!, Number(version.split("@")[1])]));

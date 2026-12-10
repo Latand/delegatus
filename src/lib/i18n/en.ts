@@ -6747,6 +6747,7 @@ export const en = {
   "seatTick.reason.autonomyEnded": "Autonomy end report",
   "seatTick.reason.unstartedTask": "unstarted task",
   "seatTick.reason.overdueTask": "overdue task",
+  "seatTick.reason.operatorRequest": "your request has not moved",
   "seatTick.reason.interval": "interval",
   "seatTick.reason.childTerminal": "finished worker",
   "seatTick.reason.ownLaneSettled": "your lane settled",

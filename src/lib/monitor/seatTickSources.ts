@@ -112,6 +112,7 @@ import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
 import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
+import { withOperatorRequests } from "./operatorRequests";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
 import type { BoardTask } from "@/lib/tasks/types";
 
@@ -3035,13 +3036,13 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
   const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(sourceTasks, input.project).filter(task => !taskMonitorRef(task)), hotLanes));
   const taskEvidence = performanceSpans.sync("seat-tick.project", () => board.map(task => taskEvidenceFor(sourceById.get(task.id) ?? task, task.pipelineIds)), board.length);
   const linked = board.some((task) => task.machine) ? linkedContext() : null;
-  const tasks: SeatTickTaskInput[] = board.map((task, index) => ({
+  const tasks: SeatTickTaskInput[] = withOperatorRequests(board.map((task, index) => ({
     id: task.id, title: taskEvidence[index]!.title, status: task.status, owned: task.chosen === true ? openTasks.has(task.id) : taskEvidence[index]!.owner !== null,
     updatedAt: task.updatedAt ?? null, dueAt: task.dueAt,
     priority: task.priority, createdAt: task.createdAt, dueHistory: task.dueHistory,
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  }));
+  })), sourceById, hotLanes, now);
   const ownLanes = performanceSpans.sync("seat-tick.project", () => ownSettledLanes(
     input.project, input.seat, input.state.announcedLanes ?? [], projectRows(hotLanes, input.project), !!seatTickCatchUp({ ...input, now, settings })), hotLanes.length);
   const openIds = openSeatPipelineIds(hotLanes);
@@ -3141,8 +3142,12 @@ function reuseSeatTickProjection(input: SeatTickCheckInput, sources: SeatTickSou
   const fingerprintStable = pipelines === cache.pipelines && input.children === cache.children
     && input.pullRequests === cache.pullRequests && input.pullRequestsUnavailable === cache.pullRequestsUnavailable
     && input.settledDeploys === cache.settledDeploys && input.settledMaintenance === cache.settledMaintenance;
+  /* An operator request ages with the clock while its row stands still. */
+  const tasks = cache.tasks.some(task => task.operatorRequest)
+    ? withOperatorRequests(cache.tasks, new Map(projectRows(cache.tasksSource, input.project).map(task => [task.id, task] as const)), cache.pipelinesSource, now)
+    : cache.tasks;
   const refreshed: SeatTickCheckInput = {
-    ...input, now, pipelines, tasks: cache.tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
+    ...input, now, pipelines, tasks, ownLanes: cache.ownLanes, events: linked, signals, settings,
     instructionReview: instructionReviewFor(input.project, now, settings, cache.pipelinesSource, cache.tasksSource, input.seat),
     overdueTasks: overdueTaskInputs(sources, input.project, now, cache.openTasks, input.state.itemsShown ?? [], cache.tasksSource),
     changeFingerprint: fingerprintStable ? cache.fingerprint : seatTickFingerprint(pipelines, cache.tasks, input.children,
@@ -3624,7 +3629,7 @@ async function gatherSeatTickInputWork(
   const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(hotTasks, canonical).filter(task => !taskMonitorRef(task)), hotLanes));
   const taskEvidence = performanceSpans.sync("seat-tick.project", () => board.map(task => taskEvidenceFor(sourceById.get(task.id) ?? task, task.pipelineIds)), board.length);
   const linked = board.some((task) => task.machine) ? linkedContext() : null;
-  const tasks: SeatTickTaskInput[] = board.map((task, index) => ({
+  const tasks: SeatTickTaskInput[] = withOperatorRequests(board.map((task, index) => ({
     id: task.id,
     title: taskEvidence[index]!.title,
     status: task.status,
@@ -3634,7 +3639,7 @@ async function gatherSeatTickInputWork(
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
     /* The guard is the guarantee; this only saves wakes (M.4). */
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
-  }));
+  })), sourceById, hotLanes, now);
 
   const announcedLanes = retainedLaneAnnouncements(state.announcedLanes ?? [], projectRows(hotLanes, canonical), canonical, seat, now, policy.backlogAfterMs);
   const ownLanes = performanceSpans.sync("seat-tick.project",

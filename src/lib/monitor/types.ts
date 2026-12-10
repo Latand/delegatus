@@ -200,6 +200,9 @@ export type SeatTickWakeReasonKind =
   /** A board task eligible to start. */
   | "unstarted-task"
   | "overdue-task"
+  /** A request of the operator's has not moved for over 48 hours and the seat
+      has recorded no choice (docs/design/operator-requests-not-forgotten.md). */
+  | "operator-request"
   /** The wake interval elapsed while work is open — "roughly hourly". */
   | "interval"
   /** A standalone child the seat spawned reached a terminal outcome nobody has
@@ -244,6 +247,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "autonomy-ended",
   "unstarted-task",
   "overdue-task",
+  "operator-request",
   "interval",
   "child-terminal",
   "own-lane-settled",
@@ -269,7 +273,7 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
-  reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
+  reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped" | "operator-request";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */
   mergeEventSeq?: number;
@@ -379,6 +383,8 @@ export type SeatTickVerdict =
     /** Every lane the board routes to the seat, independent of detail credit. */
     seatOwnedLanes?: SeatTickSeatOwnedLane[];
     taskPage?: SeatTickTaskPage;
+    /** The operator's aged requests, ahead of the task page. */
+    requestPage?: SeatTickRequestPage;
     /** Stopped lanes due for their daily re-raise, with age and reason. */
     lanePage?: SeatTickLanePage;
     formPage?: SeatTickFormPage;
@@ -655,6 +661,22 @@ export interface SeatTickTaskPage {
   due: number;
 }
 
+/** The same bounded page for the operator's aged requests; `aged` counts all of
+    them, the ones on this page and the ones it leaves for later. */
+export type SeatTickRequestPage = SeatTickTaskPage & { aged: number };
+
+/** Where one open operator request stands
+    (docs/design/operator-requests-not-forgotten.md §3.4). */
+export interface SeatTickRequestAgeing {
+  state: "moving" | "aged" | "queued" | "asked";
+  /** The last movement; never before the ask. */
+  movedAt: string;
+  /** What stops the alarm while it holds. */
+  choice: { kind: "queued"; until: string } | { kind: "asked"; since: string | null } | null;
+  /** A week since the ask with no lane: a dated hold no longer counts. */
+  escalated?: true;
+}
+
 /** The same bounded page, for stopped lanes. */
 export type SeatTickLanePage = SeatTickTaskPage;
 
@@ -668,6 +690,10 @@ export interface SeatTickStoppedLane {
 }
 
 export interface SeatTickTaskInput {
+  /** The operator's mark in force, without their words. */
+  operatorRequest?: Pick<import("@/lib/tasks/types").TaskOperatorRequest, "askedAt" | "via">;
+  /** Present on a marked task that is not done. */
+  ageing?: SeatTickRequestAgeing;
   /** Read-only selection credit; a landing alone advances the overdue sweep. */
   overdueSweep?: string;
   dueAt?: string;

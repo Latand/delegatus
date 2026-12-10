@@ -1,0 +1,178 @@
+/**
+ * The ageing of the operator's own requests
+ * (docs/design/operator-requests-not-forgotten.md §3, §4.1). Pure over rows the
+ * seat tick already holds: it reads no store.
+ *
+ * Movement is work: a lane created, a stage attempt started or finished, a
+ * merge, a delivery to an assigned agent, an answered form. Edits of the card
+ * never count, so a request cannot be silenced by touching it.
+ */
+import { createHash } from "node:crypto";
+
+import type { NeedsYouRow } from "@/lib/attention/needsYouRead";
+import type { Pipeline } from "@/lib/pipelines/types";
+import { activeOperatorRequest } from "@/lib/tasks/operatorRequest";
+import type { BoardTask, TaskAssignment } from "@/lib/tasks/types";
+
+import { redactMonitorText } from "./redact";
+import { recentReminderVersion } from "./seatTickReminders";
+import type { SeatTickCheckInput, SeatTickRequestAgeing, SeatTickRequestPage, SeatTickTaskInput } from "./types";
+
+/** Longer than this without movement, and with no choice recorded, is aged. */
+export const OPERATOR_REQUEST_AGED_AFTER_MS = 48 * 3_600_000;
+/** The longest one dated hold counts, and the age of an ask with no lane after
+    which a date no longer counts at all (decision D3). */
+export const OPERATOR_REQUEST_QUEUE_LIMIT_MS = 7 * 24 * 3_600_000;
+
+const PAGE_ROWS = 8;
+const PAGE_CHARS = 1_200;
+const DAY_MS = 24 * 3_600_000;
+
+export type OperatorRequestTask = Pick<BoardTask, "id" | "status" | "operatorRequest" | "hold" | "assignments" | "prototypeReviews">
+  & { pipelineIds?: readonly string[] };
+
+/** A delivery carried work to an agent. A `linked` row records one only when a
+    launch made it; plain membership and a failed launch carried nothing. */
+function delivered(assignment: TaskAssignment): boolean {
+  return assignment.state === "delivered" || assignment.state === "spawning" || assignment.state === "handoff"
+    || (assignment.state === "linked" && !!assignment.launchId);
+}
+
+function movement(task: OperatorRequestTask, lanes: readonly Pipeline[], askedAt: string): number {
+  let latest = Date.parse(askedAt);
+  const moved = (stamp: string | null | undefined) => {
+    const at = stamp ? Date.parse(stamp) : Number.NaN;
+    if (at > latest) latest = at;
+  };
+  for (const lane of lanes) {
+    moved(lane.createdAt);
+    for (const run of lane.runs) for (const attempt of run.attempts) {
+      moved(attempt.startedAt);
+      moved(attempt.completedAt);
+    }
+    moved(lane.merge?.mergedAt);
+  }
+  for (const assignment of task.assignments) if (delivered(assignment)) moved(assignment.at);
+  /* A person or Legatus answered; an answer with no author is the operator's. */
+  for (const round of task.prototypeReviews ?? []) {
+    if (round.decision && round.decision.decidedBy?.kind !== "agent") moved(round.decision.at);
+  }
+  return latest;
+}
+
+/** A waiting seat decision form that names the task, by its id or the short id
+    the board shows. A form already answered waits on nobody. */
+function seatFormNaming(taskId: string, forms: readonly NeedsYouRow[]): NeedsYouRow | undefined {
+  const names = taskId.length > 8 ? new RegExp(`(?<![0-9a-zA-Z])${taskId.slice(0, 8).replace(/[^0-9a-zA-Z_-]/g, "")}(?![0-9a-zA-Z])`) : null;
+  return forms.find(row => row.kind === "prototype"
+    && !row.evidence.some(fact => typeof fact !== "string" && fact.code === "undelivered")
+    && (row.taskId === taskId || row.taskId === null
+      && [row.title, row.line, row.question ?? "", ...(row.options ?? [])].some(text => text.includes(taskId) || !!names?.test(text))));
+}
+
+function askedByForm(ageing: SeatTickRequestAgeing, taskId: string, forms: readonly NeedsYouRow[] | null): SeatTickRequestAgeing {
+  if (!forms || ageing.state === "asked") return ageing;
+  const form = seatFormNaming(taskId, forms);
+  return form ? { ...ageing, state: "asked", choice: { kind: "asked", since: form.since } } : ageing;
+}
+
+/**
+ * Where one marked, open request stands. Null for a task with no mark in force
+ * and for a done one. `forms` is null when the check did not read its form
+ * source; then only a round on the task row counts as asked.
+ */
+export function operatorRequestAgeing(
+  task: OperatorRequestTask,
+  lanes: readonly Pipeline[],
+  forms: readonly NeedsYouRow[] | null,
+  now: number,
+): SeatTickRequestAgeing | null {
+  const mark = activeOperatorRequest(task);
+  if (!mark || task.status === "done") return null;
+  const linked = lanes.filter(lane => lane.taskIds?.includes(task.id) || task.pipelineIds?.includes(lane.id));
+  const movedAt = movement(task, linked, mark.askedAt);
+  const escalated = linked.length === 0 && now - Date.parse(mark.askedAt) >= OPERATOR_REQUEST_QUEUE_LIMIT_MS;
+  const round = task.prototypeReviews?.at(-1);
+  const hold = task.hold;
+  const until = hold && (hold.kind === "postponed" || hold.kind === "limit") && hold.until
+    ? Math.min(Date.parse(hold.until), Date.parse(hold.since) + OPERATOR_REQUEST_QUEUE_LIMIT_MS) : Number.NaN;
+  const choice: SeatTickRequestAgeing["choice"] = round && !round.decision ? { kind: "asked", since: round.createdAt }
+    : !escalated && until > now ? { kind: "queued", until: new Date(until).toISOString() }
+    : null;
+  return askedByForm({
+    state: choice ? choice.kind : now - movedAt > OPERATOR_REQUEST_AGED_AFTER_MS ? "aged" : "moving",
+    movedAt: new Date(movedAt).toISOString(),
+    choice,
+    ...(escalated ? { escalated: true as const } : {}),
+  }, task.id, forms);
+}
+
+/**
+ * Fills the mark and its ageing on a check's task rows, from the stored rows
+ * and the lanes the check already loaded. A board with no marked task gets its
+ * own array back.
+ */
+export function withOperatorRequests(
+  tasks: SeatTickTaskInput[],
+  rows: ReadonlyMap<string, BoardTask>,
+  lanes: readonly Pipeline[],
+  now: number,
+): SeatTickTaskInput[] {
+  const lanesByTask = new Map<string, Pipeline[]>();
+  for (const task of tasks) {
+    const row = rows.get(task.id);
+    if (row && activeOperatorRequest(row)) lanesByTask.set(task.id, []);
+  }
+  if (!lanesByTask.size && !tasks.some(task => task.operatorRequest)) return tasks;
+  for (const lane of lanes) for (const id of lane.taskIds ?? []) lanesByTask.get(id)?.push(lane);
+  return tasks.map(task => {
+    const linked = lanesByTask.get(task.id);
+    if (!linked && !task.operatorRequest) return task;
+    const { operatorRequest: _mark, ageing: _ageing, ...base } = task;
+    const row = linked ? rows.get(task.id)! : null;
+    if (!row) return base;
+    const mark = activeOperatorRequest(row)!;
+    const ageing = operatorRequestAgeing(row, linked!, null, now);
+    return { ...base, operatorRequest: { askedAt: mark.askedAt, via: mark.via }, ...(ageing ? { ageing } : {}) };
+  });
+}
+
+const singleLine = (text: string, max: number) => redactMonitorText(text).replace(/\s+/g, " ").slice(0, max);
+
+/**
+ * The wake's Operator requests section: the aged requests no wake named in the
+ * last 24 hours, oldest movement first. The delivered reminder ledger is its
+ * cursor, so only a landed wake credits a row. The operator's words are not on
+ * the check input and never reach this text.
+ */
+export function seatTickRequestPage(input: SeatTickCheckInput): SeatTickRequestPage | undefined {
+  const forms = input.workerAsksObserved !== false && input.decisionForms ? input.decisionForms.rows : null;
+  const marked = input.tasks.flatMap(task => task.ageing && task.operatorRequest
+    ? [{ task, mark: task.operatorRequest, ageing: askedByForm(task.ageing, task.id, forms) }] : []);
+  const aged = marked.filter(entry => entry.ageing.state === "aged")
+    .sort((a, b) => Date.parse(a.ageing.movedAt) - Date.parse(b.ageing.movedAt) || a.task.id.localeCompare(b.task.id));
+  if (!aged.length) return undefined;
+  const shown = new Set((input.state.itemsShown ?? []).filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));
+  const key = (id: string) => `reminder:operator-request:${createHash("sha256").update(id).digest("hex")}`;
+  const due = aged.filter(entry => !shown.has(key(entry.task.id)));
+  const rows: SeatTickRequestPage["rows"] = [];
+  let length = 0;
+  for (const { task, mark, ageing } of due) {
+    const hold = task.hold;
+    const holdText = !hold ? "none"
+      : `${hold.kind}, ${hold.until ? `until ${hold.until.slice(0, 10)}` : "no date"}${hold.note.trim() ? `: ${singleLine(hold.note, 60)}` : ""}`;
+    const line = [`- ${task.id}`, `asked ${mark.askedAt.slice(0, 10)} via ${mark.via}`,
+      `no movement ${Math.floor((input.now - Date.parse(ageing.movedAt)) / DAY_MS)}d`, task.status, `hold: ${holdText}`,
+      ...(ageing.escalated ? ["a date no longer counts"] : []),
+      ...(forms ? [] : ["form source not read"]),
+      singleLine(task.title, 60)].join(" | ");
+    if (rows.length === PAGE_ROWS || length + line.length + 1 > PAGE_CHARS) break;
+    rows.push({ line, item: { kind: "task", reminderKind: "operator-request", id: task.id, label: task.title,
+      occurredAt: ageing.movedAt, itemVersion: `${key(task.id)}@${input.now}` } });
+    length += line.length + 1;
+  }
+  if (!rows.length) return undefined;
+  const count = (state: SeatTickRequestAgeing["state"]) => marked.filter(entry => entry.ageing.state === state).length;
+  const header = `Operator requests: ${aged.length} without movement over 48 h and no choice, ${count("queued")} queued, ${count("asked")} waiting for the operator, ${count("moving")} moving. This page: ${rows.length}. For each row: queue it (postponed hold with until, at most 7 days), close it with a note, or ask the operator in a form (publish_prototype_review with taskId).`;
+  return { lines: [header, ...rows.map(row => row.line)], rows, due: due.length, aged: aged.length };
+}

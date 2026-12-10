@@ -2,6 +2,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
+import { seatTickRequestPage } from "./operatorRequests";
 import { seatTickTaskPage } from "./seatTickReminders";
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
@@ -1343,7 +1344,10 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const backlog = input.tasks.filter(task => !task.accepted && !task.hold && task.status === "assigned" && !task.owned && !task.runsOn).length - unstarted.filter(task => task.status === "assigned").length;
   const intervalDue = seatTickWakeDue(input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
   const taskPageDue = seatTickWakeDue(input.state.lastTaskWakeAt ?? input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
-  const taskPage = taskPageDue ? seatTickTaskPage(input, unstarted) : undefined;
+  /* The operator's aged requests come first and leave the task page, so none
+     is listed twice. They share its interval and add no wake of their own. */
+  const requestPage = taskPageDue ? seatTickRequestPage(input) : undefined;
+  const taskPage = taskPageDue ? seatTickTaskPage(input, unstarted, new Set(requestPage?.rows.map(row => row.item.id))) : undefined;
   const openWork = hasOpenWork(input) || seatOwnedLanes.length > 0 || (taskPage?.due ?? 0) > 0;
   /* The bound shortens while the seat's own children are moving (#1881): a
      child that settled or stalled since the last wake is due at the next
@@ -1506,6 +1510,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
     candidates.push({ kind: "stopped-lane", detail: due ? `${due} stopped lane(s) due for review; see Stopped lanes` : "stopped lanes have stood more than a day" });
   }
   if (taskPageDue) {
+    if (requestPage) candidates.push({ kind: "operator-request", detail: `${requestPage.aged} operator request(s) without movement over 48 h; see Operator requests` });
     if (reminders.some(item => item.reminderKind === "overdue")) candidates.push({ kind: "overdue-task", detail: "overdue board work" });
     if (unstarted.length > 0 || reminders.some(item => item.reminderKind === "task")) {
       /* The excluded count travels with the reason so a seat reading "2" beside
@@ -1586,12 +1591,13 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
       default: return false;
     }
   });
-  const versionedReasons = new Set<SeatTickWakeReasonKind>(["unmerged-pr", "unstarted-task", "overdue-task", "own-lane-settled", "stalled", "stopped-lane", "interval", "permission-request", "worker-ask", "disk-pressure", "disk-cleaner", "release-settled", "release-blocked", "maintenance-settled"]);
+  const versionedReasons = new Set<SeatTickWakeReasonKind>(["unmerged-pr", "unstarted-task", "overdue-task", "operator-request", "own-lane-settled", "stalled", "stopped-lane", "interval", "permission-request", "worker-ask", "disk-pressure", "disk-cleaner", "release-settled", "release-blocked", "maintenance-settled"]);
   const cards: SeatTickCard[] = [];
   const reasons: SeatTickWakeReason[] = [];
   let guardHeld = 0;
   for (const reason of candidates) {
-    const pending = reason.kind === "overdue-task" || reason.kind === "unstarted-task"
+    const pending = reason.kind === "operator-request" ? (requestPage?.rows ?? []).map(row => row.item)
+      : reason.kind === "overdue-task" || reason.kind === "unstarted-task"
       ? (taskPage?.rows ?? []).map(row => row.item).filter(item => reason.kind === "overdue-task" ? item.reminderKind === "overdue" : item.reminderKind === "task")
       : reason.kind === "stopped-lane" ? [...forReason(reason.kind), ...(stoppedLanes.page?.rows ?? []).map(row => row.item)]
       : reason.kind === "interval" ? [...forReason(reason.kind), ...(taskPage?.rows ?? []).map(row => row.item)] : forReason(reason.kind);
@@ -1715,6 +1721,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
         reasons,
         items,
         ...(taskPage ? { taskPage } : {}),
+        ...(requestPage ? { requestPage } : {}),
         ...(stoppedLanes.page ? { lanePage: stoppedLanes.page } : {}),
         formPage: seatTickFormPage(input),
         ...(seatOwnedLanes.length ? { seatOwnedLanes } : {}),
@@ -2349,9 +2356,9 @@ export function seatTickWakeCommitPlan(
   const carries = (line: string) => carriedLines === null || (!line.includes("\n") ? carriedLines.has(line) : framed!.includes(`\n${line}\n`));
   const formPage = verdict.formPage ? { lines: verdict.formPage.lines.map(redactMonitorText),
     rows: verdict.formPage.rows.filter(row => carries(redactMonitorText(row.line))).map(row => ({ ...row, line: redactMonitorText(row.line) })) } : undefined;
-  /* Task and stopped-lane rows are credited the same way: only a row the sent
-     text carries. */
-  const pageRows = verdict.kind === "wake" ? [...(verdict.taskPage?.rows ?? []), ...(verdict.lanePage?.rows ?? [])]
+  /* Task, operator-request and stopped-lane rows are credited the same way:
+     only a row the sent text carries. */
+  const pageRows = verdict.kind === "wake" ? [...(verdict.requestPage?.rows ?? []), ...(verdict.taskPage?.rows ?? []), ...(verdict.lanePage?.rows ?? [])]
     .filter(row => carries(redactMonitorText(row.line))) : [];
   if (verdict.kind === "proactive") return { ...response, proposal: true, reasons: [], fingerprint, eventsThrough, children: [], announcedLanes: [], announcedDeploys: [], announcedMaintenance: [], shownChildren: [], ...note, ...(formPage ? { formPage } : {}), ...(context.wakeIntervalMs ? { wakeIntervalMs: context.wakeIntervalMs } : {}) };
   const items = verdict.items.filter(item => carries(redactMonitorText(item.manifestLine ?? seatTickBullet(item))));
@@ -2517,7 +2524,7 @@ export function seatTickWakeCommit(
   const carried = commit.reasons;
   const agendaVersions = visibleAgendaVersions(state, commit);
   // A mixed wake spends the task interval only when a task row reached the seat.
-  const deliveredTaskPage = agendaVersions.some(version => /^reminder:(task|overdue|waiting):/.test(version));
+  const deliveredTaskPage = agendaVersions.some(version => /^reminder:(task|overdue|waiting|operator-request):/.test(version));
   /* A wake that changed nothing, counted the same way the guard reads it — an
      hour whose pull-request half was unreadable is an hour that showed no
      movement, so it accrues rather than resetting (#1298). A blind source
