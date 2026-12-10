@@ -36913,6 +36913,70 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 const panel = await box(conversation);
                 expect(message.left >= panel.left && message.right <= panel.right && message.top >= panel.top && message.bottom <= panel.bottom,
                   `${label(state)} the entire first message inside the active reader`).toBe(true);
+                const visibility = await row.evaluate((messageRow, probeClipping) => {
+                  const feed = messageRow.closest<HTMLElement>("[data-log-feed-scroller]");
+                  const bubble = messageRow.querySelector("[data-user-bubble]");
+                  if (!feed || !bubble) throw new Error("First message must have a bubble in the conversation feed");
+
+                  // Text ranges include wrapped lines and the attachment caption inside the bubble.
+                  const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+                  const ranges: Range[] = [];
+                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    if (!node.textContent?.trim()) continue;
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    ranges.push(range);
+                  }
+                  const measure = () => {
+                    const feedBox = feed.getBoundingClientRect();
+                    const left = feedBox.left + feed.clientLeft;
+                    const top = feedBox.top + feed.clientTop;
+                    const visible = {
+                      left: Math.max(0, left), top: Math.max(0, top),
+                      right: Math.min(document.documentElement.clientWidth, left + feed.clientWidth),
+                      bottom: Math.min(document.documentElement.clientHeight, top + feed.clientHeight),
+                    };
+                    const lines = ranges.flatMap((range) => {
+                      const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+                      if (!rects.length || !range.startContainer.parentElement?.checkVisibility({ visibilityProperty: true })) {
+                        throw new Error(`Missing rendered text: ${range.toString()}`);
+                      }
+                      return rects.map(({ left, top, right, bottom }) => ({ left, top, right, bottom }));
+                    });
+                    const clipped = lines.filter((line) => line.left < visible.left || line.right > visible.right
+                      || line.top < visible.top || line.bottom > visible.bottom);
+                    return { visible, lines, clipped };
+                  };
+                  const receipt = measure();
+                  let probe = null;
+                  if (probeClipping && receipt.lines.length && !receipt.clipped.length) {
+                    // The receipt can have a short transcript. Give it room to scroll and restore it
+                    // in the same browser turn, before taking the receipt screenshot.
+                    const scrollTop = feed.scrollTop;
+                    const paddingBottom = feed.style.paddingBottom;
+                    try {
+                      feed.style.paddingBottom = `${feed.clientHeight}px`;
+                      const { visible, lines: [firstLine] } = measure();
+                      const lineMidpoint = (firstLine!.top + firstLine!.bottom) / 2;
+                      feed.scrollTo({ top: feed.scrollTop + lineMidpoint - visible.top, behavior: "instant" });
+                      const scrolled = measure();
+                      const line = scrolled.lines[0]!;
+                      probe = {
+                        partiallyVisible: line.top < scrolled.visible.top && line.bottom > scrolled.visible.top,
+                        detected: scrolled.clipped.includes(line),
+                      };
+                    } finally {
+                      feed.style.paddingBottom = paddingBottom;
+                      feed.scrollTo({ top: scrollTop, behavior: "instant" });
+                    }
+                  }
+                  return { visible: receipt.visible, lineCount: receipt.lines.length, clipped: receipt.clipped, probe };
+                }, state === "task-card-receipt");
+                expect(visibility.lineCount, `${label(state)} rendered first-message text`).toBeGreaterThan(0);
+                expect(visibility.clipped, `${label(state)} first-message text outside ${JSON.stringify(visibility.visible)}`).toEqual([]);
+                if (state === "task-card-receipt") {
+                  expect(visibility.probe, `${label(state)} a partially scrolled line is clipped`).toEqual({ partiallyVisible: true, detected: true });
+                }
               }
               const account = await accountShown(text);
               await shoot(state);
