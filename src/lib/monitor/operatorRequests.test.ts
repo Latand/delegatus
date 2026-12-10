@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
-import type { NeedsYouRow } from "@/lib/attention/needsYouRead";
+import { needsYouAnswer, type NeedsYouRow } from "@/lib/attention/needsYouRead";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { seatRoundNotice } from "@/lib/prototypeReview/model";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import { patchTask } from "@/lib/tasks/commands";
 import type { BoardTask, TaskAssignment, TaskHold } from "@/lib/tasks/types";
@@ -61,6 +62,7 @@ describe("movement", () => {
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "operator" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later, { kind: "legatus", conversationId: "conversation_legatus" }) })] }), []],
       [task({ prototypeReviews: [round({ decision: answer(later) })] }), []],
+      [task({ prototypeReviews: [round({ decision: { ...answer(later, { kind: "member", memberId: "member-owner" }), byOwner: true } })] }), []],
     ];
     for (const [row, lanes] of sources) expect(movedAt(row, lanes)).toBe(iso(later));
   });
@@ -151,20 +153,26 @@ describe("states", () => {
 });
 
 describe("a decision form that asks about the task", () => {
-  const form = (over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
-    id: "prototype:seat", kind: "prototype", title: "Which first", line: "Choose one", since: iso(ASKED + DAY), taskId: null,
-    subject: { reviewId: "pr_seat" }, target: null, stale: false, evidence: [], ...over,
-  });
   const now = ASKED + 3 * DAY;
+  /* A seat's question as production hands it to the tick: its notice, then the panel's row. */
+  const seatForm = (over: Partial<PrototypeReviewRound> = {}): NeedsYouRow => needsYouAnswer(
+    { files: [], pipelines: [], tasks: [], seatDecisions: [seatRoundNotice(round({ taskId: null, createdAt: iso(ASKED + DAY), ...over }))] },
+    null, now / 1000, "viewer", { tasks: [], pipelines: [], dismissals: [], reports: null, admissions: [], unavailable: [] },
+    { kinds: ["prototype"], full: true }).rows[0]!;
+  const question = (text: string, label = "Yes") => [{ id: "go", text, options: [{ label }] }];
 
-  test("counts as asked when the form source was read", () => {
-    for (const named of [form({ question: `Task ${ID}: start now?` }), form({ title: "Start 1a2b3c4d now?" }), form({ options: ["Keep 1a2b3c4d waiting"] })]) {
-      expect(operatorRequestAgeing(task(), [], [named], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + DAY) } });
-    }
+  test("counts as asked when the form source was read, wherever the form names the task", () => {
+    for (const named of [
+      seatForm({ title: "Start 1a2b3c4d now?" }),
+      seatForm({ questions: question(`Task ${ID}: start now?`) }),
+      seatForm({ questions: question("Start it now?", "Keep 1a2b3c4d waiting") }),
+      seatForm({ variants: [{ number: 1, name: "Now", description: "Starts 1A2B3C4D today", frames: [], videos: [] }] }),
+    ]) expect(operatorRequestAgeing(task(), [], [named], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + DAY) } });
   });
 
   test("an undecided round counts only while the read form source lists it as waiting", () => {
-    const waiting = form({ id: "prototype:task", taskId: ID, since: iso(ASKED + HOUR) });
+    const waiting: NeedsYouRow = { id: "prototype:task", kind: "prototype", title: "Which first", line: "Choose one", since: iso(ASKED + HOUR),
+      taskId: ID, subject: { reviewId: "pr_task" }, target: null, stale: false, evidence: [] };
     const row = task({ prototypeReviews: [round()] });
     expect(operatorRequestAgeing(row, [], [waiting], now)).toMatchObject({ state: "asked", choice: { since: iso(ASKED + HOUR) } });
     expect(operatorRequestAgeing(row, [], [], now)).toMatchObject({ state: "aged", choice: null });
@@ -175,11 +183,12 @@ describe("a decision form that asks about the task", () => {
 
   test("counts for nothing when unread, answered, of another kind or naming another task", () => {
     expect(operatorRequestAgeing(task(), [], null, now)!.state).toBe("aged");
+    const naming = seatForm({ title: "Start 1a2b3c4d now?" });
     for (const other of [
-      form({ title: "Start 11112222 now?" }),
-      form({ title: "Start a1a2b3c4d now?" }),
-      form({ kind: "ask", title: "Start 1a2b3c4d now?" }),
-      form({ title: "Start 1a2b3c4d now?", evidence: [{ code: "undelivered", stale: false, at: null, detail: "answered", source: "delivery" }] }),
+      seatForm({ title: "Start 11112222 now?" }),
+      seatForm({ title: "Start a1a2b3c4d now?" }),
+      { ...naming, kind: "ask" as const },
+      { ...naming, evidence: [{ code: "undelivered", stale: false, at: null, detail: "answered", source: "delivery" }] },
     ]) expect(operatorRequestAgeing(task(), [], [other], now)!.state).toBe("aged");
   });
 });

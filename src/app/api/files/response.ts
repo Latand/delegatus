@@ -48,6 +48,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { workLinksForBoard } from "@/lib/forge/resolve";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { projectSupersededTaskHandoffs } from "@/lib/tasks/supersedence";
+import { withoutOperatorQuote } from "@/lib/tasks/operatorRequest";
 import { reportRunIdFromAttemptId, TELEGRAM_REPORT_PROJECT } from "@/lib/telegram/reportLineage";
 import { projectRateLimitReadModel } from "@/lib/rateLimit";
 import { readAuthorshipEvidence } from "@/lib/reaperAuthorship";
@@ -1069,9 +1070,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
        project fence, so a caller that presents a capability gets the tasks
        without them; the route keeps that answer in a scope of its own. */
     ...(agentRead
-      ? { tasks: withoutPrototypeReviews(boardTasks) }
+      ? { tasks: withoutPrototypeReviews(boardTasks).map(withoutOperatorQuote) }
       /* The notices hold the forms this installation answers, as the decisions read does. */
-      : { tasks: summarizedTasks, prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
+      : { tasks: summarizedTasks.map(withoutOperatorQuote), prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
     ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */

@@ -451,7 +451,8 @@ test("the operator requests section precedes the task page, stays bounded and ne
   expect(header).toStartWith("Operator requests: 12 without movement over 48 h and no choice, 0 queued, 0 waiting for the operator, 0 moving.");
   expect(lines.length).toBeGreaterThan(0);
   expect(lines.length).toBeLessThanOrEqual(8);
-  expect(lines.join("\n").length).toBeLessThanOrEqual(1_200);
+  /* The bound covers the whole section, its header included. */
+  expect(requestPage.lines.join("\n").length).toBeLessThanOrEqual(1_200);
   expect(requestPage.rows.map(row => row.item.id)).toEqual(tasks.slice(0, lines.length).map(task => task.id));
   expect(lines[0]).toStartWith(`- ${tasks[0]!.id} | asked 2026-10-05 via seat-chat | no movement 20d | inbox | hold: worker, no date: after the merge | a date no longer counts | Request 0`);
   expect(lines[1]).toContain("| hold: postponed, until 2026-10-24: next window |");

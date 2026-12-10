@@ -307,7 +307,8 @@ interface TaskOperatorRequest {
   lastAskedAt?: string;
   via: "board" | "telegram-dm" | "owner-relay" | "seat-chat" | "legatus";
   /** The operator's words, at most 280 characters, redacted on write.
-      Read by get_task only; never rendered into wakes, reports or Telegram. */
+      Read by get_task only; the board feed, lists and write answers omit it,
+      and it is never rendered into wakes, reports or Telegram. */
   quote: string | null;
   markedBy: { kind: "server" } | { kind: "operator" } | { kind: "seat" | "legatus"; conversationId: string };
   markedAt: string;
@@ -328,8 +329,9 @@ interface TaskOperatorRequest {
 2. `dmTask.ts:426` (Telegram DM to the relay). `via: "telegram-dm"`,
    `askedAt` = the DM's time. Only the owner's DM is stamped; a trusted
    requester's card, granted for one project, carries no mark.
-3. `create_task` from a verified owner relay (`bindings.ts:2621`). `via:
-   "owner-relay"`.
+3. `create_task` from a verified owner relay of the owner's tier
+   (`bindings.ts:2621`). `via: "owner-relay"`. A trusted requester's relay
+   marks nothing.
 
 **Declared** through `create_task` and `update_task` with
 `operatorRequest: { askedAt, quote, via? }`:
@@ -376,7 +378,7 @@ One pure function, `operatorRequestAgeing(task, lanes, forms, now)` in a new
 | a stage attempt started or finished | `runs[].attempts[].startedAt`, `.completedAt` | the same stamps as the board report's `movedAt` (`boardReportRun.ts:182-184`) and `laneMovedAt` (`src/lib/pipelines/laneMovement.ts:13-25`) |
 | a merge | `lane.merge.mergedAt` | delivered |
 | a delivery to an assigned agent | `task.assignments[].at` | a launch or message carried the work |
-| an answered form on the task | `prototypeReviews[].decision.at` with `decidedBy` operator or Legatus (`src/lib/prototypeReview/types.ts:81-83`) | someone with the operator's authority moved it |
+| an answered form on the task | `prototypeReviews[].decision.at` with `decidedBy` operator or Legatus, or `byOwner` on a team owner's answer recorded as a member (`src/lib/prototypeReview/types.ts`) | someone with the operator's authority moved it |
 
 | Does not count | Why |
 |---|---|
@@ -411,9 +413,13 @@ silence an ordinary task for ever (`taskHasBlocker`,
 `operator` hold without a form is the clearest case: the seat thinks the
 operator owes a move and has not asked.
 
-A seat decision form (`seat-decisions` rows) counts when it names the task's
-id and the tick's form source was read in this check
-(`seatTickFormPage`, `src/lib/monitor/seatTickForms.ts:5-29`). The same read
+A seat decision form (`seat-decisions` rows) counts when its title, a
+question, an option or a variant names the task's id (whole or its first eight
+characters; the form's notice carries those ids) and the tick's form source was
+read in this check (`seatTickFormPage`,
+`src/lib/monitor/seatTickForms.ts:5-29`). A read served from a board body kept
+from an earlier build counts as not read. A form published after the read waits
+for the next check. The same read
 decides a round on the task: it counts while that source lists a waiting row
 for the task, so a withdrawn round stops counting. When that source
 was skipped, as in both wakes read on 2026-12-09, only the round on the task
@@ -465,8 +471,9 @@ Operator requests: 3 without movement over 48 h (no choice recorded), 2 queued, 
 - …
 ```
 
-- At most 8 rows and 1,200 characters, oldest movement first; the header
-  counts every state.
+- At most 8 rows, and 1,200 characters for the whole section with its header;
+  the header counts every state. A request no wake has named comes first,
+  oldest movement first, then the one named longest ago.
 - A wake reason `operator-request` ("3 operator requests without movement
   over 48 h") is added to `SeatTickWakeReasonKind` and its list
   (`src/lib/monitor/types.ts:184-262`) and to the versioned reasons
@@ -699,7 +706,8 @@ Acceptance criteria:
   `askedAt` equal to the DM's time; a replay of the same DM yields one task with
   one marker. A trusted requester's DM task carries none.
 - **A1.4** A `create_task` from a verified owner relay carries
-  `via: "owner-relay"`; the same call from an ordinary agent carries none.
+  `via: "owner-relay"`; the same call from a trusted requester's relay or an
+  ordinary agent carries none.
 - **A1.5** Declarations follow the caller table. The seat and Legatus are
   refused without a quote. Every other caller is refused with
   `TASK_INVALID_FIELD` on `operatorRequest`, and the task is unchanged.
@@ -714,7 +722,7 @@ Acceptance criteria:
   later move out of `done` keeps the marker.
 - **A1.9** `list_tasks operatorRequest:true` returns exactly the marked,
   uncleared tasks; its compact rows show `askedAt` and `via` and no quote;
-  `get_task` returns the whole record.
+  the board feed omits the quote; `get_task` returns the whole record.
 - **A1.10** The field never appears on the linked-board wire
   (`src/lib/links/taskWire.ts:3`), and no writer of §9.5 can set or clear it,
   because a call without a caller rule refuses the field.
@@ -770,8 +778,8 @@ Acceptance criteria:
   reopen is no movement, so a request whose last movement is older than 48
   hours is aged on the next check.
 - **A2.6** The seat's wake carries the section of §4.1 before the Tasks page: a
-  header counting every state, then at most 8 rows and 1,200 characters, oldest
-  movement first. Each row gives the id, the ask's date and `via`, the days
+  header counting every state, then at most 8 rows, 1,200 characters with the
+  header, in the order of §4.1. Each row gives the id, the ask's date and `via`, the days
   without movement, the status, the hold with its date or "no date", and the
   title. It never carries the quote.
 - **A2.7** The reason `operator-request` is raised only when the Tasks page is
@@ -906,8 +914,9 @@ its classes, and the new sections are omitted when nothing is marked.
 - **Duplicates.** When the seat merges a duplicate into another task, it marks
   the survivor with the original `askedAt`; the closure note names the survivor
   and the digest shows it.
-- **Volume at rollout.** About 46 aged rows on this board: 8 a wake, all named
-  within the first day of hourly wakes, then daily while unchosen.
+- **Volume at rollout.** About 46 aged rows on this board: the 1,200-character
+  section holds about 4 a wake, so hourly wakes name all within the first day,
+  and daily wakes take about twelve days a round.
 - **No Legatus seat.** The operator gets nothing until one exists; accepted
   with D1, whose reversal path covers it.
 

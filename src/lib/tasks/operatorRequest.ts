@@ -31,6 +31,12 @@ export function activeOperatorRequest(task: Pick<BoardTask, "operatorRequest">):
   return task.operatorRequest && !task.operatorRequest.cleared ? task.operatorRequest : null;
 }
 
+/** The operator's words are read by `get_task` only: the board feed, lists and
+    write answers carry the mark without them. */
+export function withoutOperatorQuote<T extends Pick<BoardTask, "operatorRequest">>(task: T): T {
+  return task.operatorRequest?.quote ? { ...task, operatorRequest: { ...task.operatorRequest, quote: null } } : task;
+}
+
 /** A source time ahead of this machine's clock is read as now. */
 export function stampedOperatorRequest(stamp: { via: TaskOperatorRequestVia; askedAt?: string }, now: string): TaskOperatorRequest {
   const asked = stamp.askedAt ? Date.parse(stamp.askedAt) : NaN;

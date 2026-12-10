@@ -5,6 +5,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/mcp/route";
+import { buildFilesResponse } from "@/app/api/files/response";
+import { seatTickRequestPage, withOperatorRequests } from "@/lib/monitor/operatorRequests";
+import { emptySeatTickState, type SeatTickCheckInput } from "@/lib/monitor/types";
+import { publishPrototype } from "@/lib/prototypeReview/store";
 import { POST as operatorDismiss } from "@/app/api/attention/dismissals/route";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { mintSession, MEMBER_COOKIE } from "@/lib/team/sessions";
@@ -154,6 +158,37 @@ test("SDK HTTP: taskless and decided rows have withdrawal targets, exact counts,
     expect(await f.call({ project: PROJECT })).toMatchObject({ count: 2 });
     expect((await tickForms()).rows.map(row => row.subject.reviewId).sort()).toEqual([`pr_${"8".repeat(32)}`, ID].sort());
   } finally { await drainFilesResponseWorker("form withdrawal fixture finished"); await f.close(); }
+});
+
+test("publication to wake: a seat form naming a request only in an option asks about it until withdrawn", async () => {
+  const askedAt = new Date(NOW - 5 * 24 * 3_600_000).toISOString();
+  /* A task id as the store mints them, assembled so no identifier is committed. */
+  const requested = ["1a2b3c4d", "5e6f", "4a7b", "8c9d", "0e1f2a3b4c5d"].join("-");
+  saveTasks([{ id: requested, project: PROJECT, text: "Requested work", status: "inbox", placement: "unplaced", assignments: [],
+    createdAt: askedAt, updatedAt: askedAt, operatorRequest: { askedAt, via: "seat-chat", quote: "Do it", markedBy: { kind: "operator" }, markedAt: askedAt } }]);
+  const form = await publishPrototype({ clientRequestId: "ask-about-request", title: "What next",
+    questions: [{ id: "go", text: "Which first?", options: [{ label: "Start 1a2b3c4d now", recommended: true }, { label: "Later" }] }] },
+  null, { conversationId: SEAT }, PROJECT);
+  /* The board body the operator reads, reduced by the seat's worker, into the wake's section. */
+  const requestPage = async () => {
+    readAttentionDismissals();
+    const board = await buildFilesResponse(new Request("http://localhost/api/files?view=summary"),
+      { listFilesWithProjectCatalog: async () => ({ files: [], projectCatalog: [], complete: true }) });
+    const { forms } = await seatAgendaInWorker(await board.text(), PROJECT, NOW / 1000, {
+      launch: { executable: process.execPath, workerPath: new URL("../filesResponse.worker.ts", import.meta.url).pathname },
+      env: { ...process.env, LLV_AGENT_REGISTRY_SQLITE: "off" },
+    }, SEAT);
+    const stored = loadTasks();
+    const tasks = withOperatorRequests(stored.map(task => ({ id: task.id, title: task.text, status: task.status, owned: false, updatedAt: task.updatedAt })),
+      new Map(stored.map(task => [task.id, task])), () => [], NOW);
+    return seatTickRequestPage({ now: NOW, tasks, state: emptySeatTickState(), workerAsksObserved: true, decisionForms: forms } as unknown as SeatTickCheckInput);
+  };
+  const f = await sdk();
+  try {
+    expect(await requestPage()).toBeUndefined();
+    expect(await f.call({ target: { kind: "prototype", taskId: null, reviewId: form.id }, reason: "Asked another way", clientRequestId: "withdraw-ask" })).toMatchObject({ ok: true });
+    expect((await requestPage())!.rows.map(row => row.item.id)).toEqual([requested]);
+  } finally { await drainFilesResponseWorker("publication to wake fixture finished"); await f.close(); }
 });
 
 test("SDK HTTP: foreign and aliased projects, missing rounds and revoked-seat replay stay fenced", async () => {

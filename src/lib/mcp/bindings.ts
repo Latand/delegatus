@@ -1,6 +1,6 @@
 import { legatusMessageReceipt, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { currentLegatusSeat, legatusSeatForProject, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { activeOperatorRequest, type OperatorRequestRule } from "@/lib/tasks/operatorRequest";
+import { activeOperatorRequest, withoutOperatorQuote, type OperatorRequestRule } from "@/lib/tasks/operatorRequest";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -62,7 +62,7 @@ import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
 import { spokenProjectMatches } from "@/lib/externalRelay/spokenProjects";
-import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRunRecord, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
@@ -2617,13 +2617,6 @@ function operatorRequestRuleOf(dependencies: ViewerMcpDomainDependencies): Opera
   };
 }
 
-/** The quote is read by `get_task` only; lists and write answers leave it out. */
-function withoutRequestQuote<T extends { operatorRequest?: BoardTask["operatorRequest"] }>(task: T): T {
-  if (!task.operatorRequest) return task;
-  const { quote: _quote, ...mark } = task.operatorRequest;
-  return { ...task, operatorRequest: { ...mark, quote: null } };
-}
-
 async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
   /* A new task runs on the machine that creates it (M.4); "here" is the only
      machine a create names. */
@@ -2650,7 +2643,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
       : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
     let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies),
       operatorRequestRule: operatorRequestRuleOf(dependencies),
-      operatorRequestStamp: (project: string) => ownerRelayCaller(dependencies, project) ? { via: "owner-relay" as const } : null } : {}) });
+      operatorRequestStamp: (project: string) => ownerTierRelayCaller(dependencies, project) ? { via: "owner-relay" as const } : null } : {}) });
     // Publish the new owner task and its seat-tick eligibility atomically.
     // Replays and matched findings retain the task's existing status.
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
@@ -2709,7 +2702,7 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const byId = new Map(result.tasks.map((task) => [task.id, task] as const));
   return { ...taskTextLanguageWarnings(text, dependencies), refined: result.refined, changedFields: [...new Set(Object.values(changes).flat())], changedFieldsByTask: changes, tasks: result.refined.map((entry) => {
     const task = byId.get(entry.taskId)!;
-    return fullAnswer(args) ? withoutRequestQuote(taskWithoutPrototypeDetails(task)) : compactTask(task);
+    return fullAnswer(args) ? withoutOperatorQuote(taskWithoutPrototypeDetails(task)) : compactTask(task);
   }), omittedRecordCount: fullAnswer(args) ? 0 : result.refined.length, ...answerHint(args, "get_task(taskId) or update_task with full:true returns the full task.") };
 }
 
@@ -7370,7 +7363,7 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
       : dependencies.pipelineSelectionSource?.() ?? null;
   const number = pullRequestQuery(scope.query);
   const project = (source: Omit<TaskPipelineReadModel, "pipelineIds"> & { pipelineIds?: string[] }) => {
-    const task = withoutRequestQuote(projectReadText(source, context));
+    const task = withoutOperatorQuote(projectReadText(source, context));
     return args.full === true ? withOwnership(task) : args.compact === false ? withOwnership(listTaskRow(task)) : compactTask(task);
   };
   let linksOmitted = false;
@@ -9273,6 +9266,13 @@ function ownerRelayCaller(dependencies: ViewerMcpDomainDependencies, project?: s
   const caller = attributionOf(dependencies);
   if (caller.kind !== "agent" || caller.via || !caller.conversationId) return false;
   return project === undefined ? liveOwnerRelayConversation(caller.conversationId) : ownerRelayProjectMatches(caller.conversationId, project);
+}
+
+/** The owner's own ask: a live relay of the owner's tier. A trusted
+    requester's relay acts for one project and is no operator request. */
+function ownerTierRelayCaller(dependencies: ViewerMcpDomainDependencies, project: string): boolean {
+  const { conversationId } = attributionOf(dependencies);
+  return ownerRelayCaller(dependencies, project) && !!conversationId && liveOwnerRelayRunRecord(conversationId) !== null;
 }
 
 /** Seats, the gateway and live owner relay agents can message a seat.

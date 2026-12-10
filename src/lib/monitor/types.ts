@@ -648,7 +648,9 @@ export interface SeatTickOwnLaneInput {
 export interface SeatTickAgendaInput {
   asks: readonly SeatTickWorkerAskInput[];
   pauseWaitingTasks?: Readonly<Record<string, readonly string[]>>;
-  forms: { rows: import("@/lib/attention/needsYouRead").NeedsYouRow[]; count: number; routedToSeat?: number };
+  forms: { rows: import("@/lib/attention/needsYouRead").NeedsYouRow[]; count: number; routedToSeat?: number;
+    /** The board body these rows came from was kept from an earlier build. */
+    stale?: true };
 }
 export interface SeatTickFormPage {
   lines: string[];

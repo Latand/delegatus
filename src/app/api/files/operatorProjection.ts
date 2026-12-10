@@ -858,26 +858,34 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
 }
 
 /** The operator's summary representation, sharing the poll's scan and cache.
-    Internal reads neither mark presence nor run the board migration. */
-async function operatorBoardBody(signal?: AbortSignal): Promise<string> {
+    Internal reads neither mark presence nor run the board migration. `stale`
+    says the body was kept from an earlier build. */
+async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; stale: boolean }> {
   signal?.throwIfAborted();
   const request = new Request("http://localhost/api/files?view=summary");
   const scan = await cachedFileScan(undefined, undefined, Date.now(), undefined, undefined, { copySnapshot: false });
   signal?.throwIfAborted();
   const scope = projectionScopeKey(undefined, true, false);
   const cached = projectionCache().get(scope)?.representation;
-  const projected = filesystemExhausted() && cached ? { representation: cached } : await projectionFor(scope, projectionKey(projectionBaseKey(scan, undefined)), request, scan, true);
-  return projected.representation.body;
+  const projected: ProjectionResult = filesystemExhausted() && cached ? { representation: cached, cacheStatus: "stale" }
+    : await projectionFor(scope, projectionKey(projectionBaseKey(scan, undefined)), request, scan, true);
+  /* A build that ran out of queue or time answers the retained body as a miss,
+     and one that could not write its result keeps it too. */
+  const retained = !!cached && (projected.representation === cached && projected.cacheStatus !== "hit"
+    || !!projectionCacheStore.__llvFilesWorkerWriteFailedSince);
+  return { body: projected.representation.body, stale: projected.cacheStatus === "stale" || retained };
 }
 
 
 export async function operatorBoardRepresentation(signal?: AbortSignal): Promise<import("@/lib/attention/needsYouRead").NeedsYouBody> {
-  const body = await operatorBoardBody(signal);
+  const { body } = await operatorBoardBody(signal);
   signal?.throwIfAborted();
   return JSON.parse(body);
 }
 
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
-  return seatAgendaInWorker(await operatorBoardBody(), project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  const board = await operatorBoardBody();
+  const agenda = await seatAgendaInWorker(board.body, project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  return board.stale ? { ...agenda, forms: { ...agenda.forms, stale: true } } : agenda;
 }

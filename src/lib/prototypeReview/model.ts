@@ -70,10 +70,21 @@ export function prototypeRoundsSuperseded(rounds: ReadonlyArray<{ id: string; de
   }
   return superseded;
 }
+/** A task id, or the eight characters the board shows, as a form's text writes it. */
+const TASK_REFERENCE = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b/gi;
+const TASK_REFERENCES_LIMIT = 100;
+
 /** A seat's own unanswered question as a notice: no task to land on, so it
-    opens in the seat's «Рішення» column (docs/design/operator-decision-forms.md §2.2). */
-export function seatRoundNotice(round: Pick<PrototypeReviewRound, "id" | "project" | "title" | "createdAt" | "questions" | "source">): PrototypeReviewNotice {
+    opens in the seat's «Рішення» column (docs/design/operator-decision-forms.md §2.2).
+    The notice carries the task ids the form's text names and none of the text,
+    so the wake knows which requests the form asks about. */
+export function seatRoundNotice(round: Pick<PrototypeReviewRound, "id" | "project" | "title" | "createdAt" | "questions" | "source"> & Partial<Pick<PrototypeReviewRound, "variants">>): PrototypeReviewNotice {
+  const written = [round.title,
+    ...(round.questions ?? []).flatMap(question => [question.text, ...question.options.map(option => option.label)]),
+    ...(round.variants ?? []).flatMap(variant => [variant.name, variant.description])];
+  const taskRefs = [...new Set(written.flatMap(text => text?.match(TASK_REFERENCE) ?? []).map(ref => ref.toLowerCase()))].slice(0, TASK_REFERENCES_LIMIT);
   return { id: `prototype:${round.id}`, project: round.project, taskId: null, reviewId: round.id, title: round.title,
+    ...(taskRefs.length ? { taskRefs } : {}),
     ...(round.questions?.length ? { asks: "questions" as const } : {}), createdAt: round.createdAt,
     source: round.source, target: { kind: "seat-decision", project: round.project, reviewId: round.id } };
 }

@@ -248,16 +248,33 @@ test("only the project's seat, Legatus and the operator's own session may declar
   }
 });
 
-test("a verified owner relay's create is stamped; an ordinary agent's is not", async () => {
+test("a verified owner relay's create is stamped; a trusted requester's and an ordinary agent's are not", async () => {
   const { externalRelayFile, writeRelayFile } = await import("@/lib/externalRelay/store");
+  const { openRequesterLease, requesterLeaseWriter } = await import("@/lib/externalRelay/requesterLease");
+  const { liveOwnerRelayConversation } = await import("@/lib/externalRelay/ownerAuthority");
   const { procBackend } = await import("@/lib/proc");
-  writeRelayFile(externalRelayFile("relays"), { v: 1, relays: [{ id: "relay", paused: false, owner: { namespace: "telegram", id: "101" }, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] }] });
-  writeRelayFile(externalRelayFile("runs"), { v: 1, runs: [{
-    requestId: "owner-request", relayId: "relay", targetId: "target", conversationId: "conversation_owner_relay",
-    ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid),
-    ownerTurn: { request: { text: "File this", requestText: null } },
-  }] });
-  for (const [conversationId, via] of [["conversation_owner_relay", "owner-relay"], ["conversation_ordinary", undefined]] as const) {
+  const owner = { namespace: "telegram", id: "101" };
+  const trusted = { id: "requester", kind: "requester" as const, key: "u1", project: "details-project", label: "Trusted person", addedAt: "2026-10-01T00:00:00.000Z", source: "board" as const };
+  const deadlineAt = Date.now() + 60_000;
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), "requester-lease-"));
+  const lease = { requestId: "trusted-request", leaseId: "lease", relayId: "relay-trusted", targetId: "target-trusted", runDir, deadlineAt, stallMs: 45_000 };
+  await openRequesterLease(lease);
+  requesterLeaseWriter(lease).acknowledge(Date.now());
+  writeRelayFile(externalRelayFile("relays"), { v: 1, relays: [
+    { id: "relay", paused: false, owner, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] },
+    { id: "relay-trusted", paused: false, owner, targets: [{ id: "target-trusted", enabled: true, project: trusted.project, requesters: { revision: 1, entries: [trusted] } }] },
+  ] });
+  const live = { ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid) };
+  writeRelayFile(externalRelayFile("runs"), { v: 1, runs: [
+    { requestId: "owner-request", relayId: "relay", targetId: "target", conversationId: "conversation_owner_relay", ...live,
+      ownerTurn: { request: { text: "File this", requestText: null } } },
+    { requestId: lease.requestId, leaseId: lease.leaseId, relayId: lease.relayId, targetId: lease.targetId, runDir, conversationId: "conversation_trusted_relay", ...live,
+      ownerTurn: { request: { text: "File this", requestText: null }, leaseDeadlineAt: deadlineAt,
+        entry: { id: trusted.id, kind: trusted.kind, project: trusted.project, label: trusted.label, tier: "requester" } } },
+  ] });
+  /* The trusted requester's turn is live, so only its tier keeps the mark off. */
+  expect(liveOwnerRelayConversation("conversation_trusted_relay")).toBe(true);
+  for (const [conversationId, via] of [["conversation_owner_relay", "owner-relay"], ["conversation_trusted_relay", undefined], ["conversation_ordinary", undefined]] as const) {
     const p = await as({ kind: "agent", conversationId, role: null });
     try {
       const task = (await p.call("create_task", withTaskDue({ project: "details-project", text: `Filed by ${conversationId}` }))).task;

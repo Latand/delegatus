@@ -49,7 +49,9 @@ test("the owner's move from Inbox to Assigned stamps an unmarked task, a member'
   const solo = await move("solo", "assigned");
   expect(solo.operatorRequest).toEqual({ askedAt: moved, via: "board", quote: null, markedBy: { kind: "server" }, markedAt: moved });
   expect(loadTasks().find(task => task.id === "solo")?.operatorRequest).toEqual(solo.operatorRequest);
-  expect((await move("marked", "assigned")).operatorRequest).toEqual(mark);
+  /* The answer the board merges leaves the words out; the stored row keeps them. */
+  expect((await move("marked", "assigned")).operatorRequest).toEqual({ ...mark, quote: null });
+  expect(loadTasks().find(task => task.id === "marked")?.operatorRequest).toEqual(mark);
   expect((await move("held", "assigned")).operatorRequest).toBeUndefined();
 
   const team = teamStore();

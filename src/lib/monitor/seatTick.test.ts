@@ -3179,6 +3179,21 @@ describe("operator requests in the wake", () => {
     expect(next.some(id => named.includes(id))).toBe(false);
   });
 
+  test("daily wakes reach every request in turn", () => {
+    const tasks = Array.from({ length: 20 }, (_, index) => requested(`request-${String(index).padStart(2, "0")}`, 40 - index));
+    const settings = { ...input().settings, wakeIntervalMs: DAY };
+    let state = stateWith({});
+    const seen: string[] = [];
+    for (let day = 0; day < 12; day += 1) {
+      const now = NOW + day * DAY;
+      const wake = wakeOf({ tasks, state, now, settings });
+      seen.push(...requestRows(wake.verdict));
+      state = seatTickWakeCommit(wake.state, plan(wake.verdict, `fp-${day}`, 0), now);
+    }
+    const ids = tasks.map(task => task.id);
+    expect(seen.slice(0, 2 * ids.length)).toEqual([...ids, ...ids]);
+  });
+
   test("a row is credited only by a landed wake that carried it, and returns a day later", () => {
     const tasks = [requested("request-one")];
     const first = wakeOf({ tasks });
@@ -3228,12 +3243,15 @@ describe("operator requests in the wake", () => {
 
   test("a seat decision form naming the task counts only when the form source was read", () => {
     const tasks = [requested("1a2b3c4d-fixture-task")];
-    const form = { id: "prototype:seat", kind: "prototype" as const, title: "Start 1a2b3c4d now?", line: "Choose", since: iso(NOW - DAY),
-      taskId: null, subject: { reviewId: "pr_seat" }, target: null, stale: false, evidence: [] };
+    const form = { id: "prototype:seat", kind: "prototype" as const, title: "Start it now?", line: "Choose", since: iso(NOW - DAY),
+      taskId: null, taskRefs: ["1a2b3c4d"], subject: { reviewId: "pr_seat" }, target: null, stale: false, evidence: [] };
     const decisionForms = { rows: [form], count: 1 };
     expect(wakeOf({ tasks, decisionForms, workerAsksObserved: true }).verdict.requestPage).toBeUndefined();
     const unread = wakeOf({ tasks, workerAsksObserved: false }).verdict.requestPage!;
     expect(unread.rows[0]!.line).toContain("| form source not read |");
+    /* Rows kept from an earlier build of the board prove nothing. */
+    const stale = wakeOf({ tasks, decisionForms: { ...decisionForms, stale: true }, workerAsksObserved: true }).verdict.requestPage!;
+    expect(stale.rows[0]!.line).toContain("| form source not read |");
   });
 
   test("a round on the task row counts as asked only while the read form source lists it as waiting", () => {
