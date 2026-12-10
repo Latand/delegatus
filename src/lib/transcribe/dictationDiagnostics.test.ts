@@ -31,8 +31,9 @@ test("the real client writer's snapshots pass the persisted reader schema", () =
 });
 
 test("snapshots written before reconnects existed, and a 48 kHz full buffer, still pass the reader", () => {
-  const legacy: Record<string, unknown> = trace(); delete legacy.reconnects;
-  expect(dictationTraceSchema.parse(legacy)).toEqual({ ...legacy, reconnects: 0 });
+  const current = trace();
+  const legacy: Record<string, unknown> = { ...current }; delete legacy.reconnects;
+  expect(dictationTraceSchema.parse(legacy)).toEqual({ ...current, reconnects: 0 });
   const full = dictationBufferSamples(48_000);
   const limited = { ...trace(), sampleRate: 48_000, bufferedSamples: full, peakBufferedSamples: full, reconnects: 14, outcome: "reconnect-limit" as const };
   expect(dictationTraceSchema.parse(limited)).toEqual(limited);
