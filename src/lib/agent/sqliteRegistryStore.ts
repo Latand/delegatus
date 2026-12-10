@@ -1205,6 +1205,15 @@ const conversationPathSql = (records: string) => `SELECT conversation_id FROM (
   SELECT p.conversation_id, (SELECT r.row_order FROM ${records} r WHERE r.collection='conversations' AND r.row_key=p.conversation_id) AS row_order
   FROM registry_conversation_paths p WHERE p.path=?) WHERE row_order IS NOT NULL ORDER BY row_order`;
 
+const inventoryConversationIdentities = `WITH RECURSIVE identities(id) AS (
+  SELECT ?1 WHERE NOT EXISTS (
+    SELECT 1 FROM registry_rows WHERE collection='conversationAliases' AND row_key=?1
+  )
+  UNION
+  SELECT a.row_key FROM identities i JOIN registry_rows a
+    ON a.collection='conversationAliases' AND json_extract(a.value_json,'$')=i.id
+)`;
+
 /** Stored bytes of archived rows a store keeps normalized between passes.
     Retained conversations, entries, receipts and deliveries of a long-running
     installation fit; operation owners, the largest payloads, stay per commit. */
@@ -5326,6 +5335,144 @@ export class SqliteAgentRegistryStore {
       if (hit) return hit.row_key;
     }
     return undefined;
+  }
+
+  /** Called within the inventory reader's transaction. Retain one timestamp
+   * while visiting delivered evidence, including deliveries to former IDs. */
+  inventoryLastDeliveredAt(conversationId: string): number | null {
+    const statement = this.db.prepare<{ delivered_at: string | null }, [string]>(`
+      ${inventoryConversationIdentities}
+      SELECT json_extract(d.value_json,'$.deliveredAt') AS delivered_at
+      FROM identities i JOIN registry_rows d
+        ON d.collection='heldDeliveries' AND json_extract(d.value_json,'$.conversationId')=i.id
+        AND json_extract(d.value_json,'$.state')='delivered'
+    `);
+    try {
+      let latest: number | null = null;
+      for (const row of statement.iterate(conversationId)) {
+        const time = row.delivered_at ? Date.parse(row.delivered_at) : NaN;
+        if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
+      }
+      return latest;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathOwner(path: string): string | undefined {
+    return this.db.query<{ conversation_id: string }, [string]>(
+      `${conversationPathSql(this.recordsSource)} LIMIT 1`).get(path)?.conversation_id;
+  }
+
+  inventoryPathIsAmbiguous(path: string): boolean {
+    return this.db.query<{ conversation_id: string }, [string]>(
+      `${conversationPathSql(this.recordsSource)} LIMIT 1 OFFSET 1`).get(path) !== null;
+  }
+
+  inventoryNativeOwnerIsAmbiguous(entryKey: string): boolean {
+    return this.db.query<{ conversation_id: string }, [string]>(
+      `${conversationEntryKeySql(this.recordsSource)} LIMIT 1 OFFSET 1`).get(entryKey) !== null;
+  }
+
+  inventoryAwaitsResume(conversationId: string): boolean {
+    return this.db.query(`
+      ${inventoryConversationIdentities}
+      SELECT 1 FROM identities i JOIN registry_rows r
+        ON r.collection='receipts' AND json_extract(r.value_json,'$.conversationId')=i.id
+      WHERE json_extract(r.value_json,'$.purpose')='resume-successor'
+        AND json_extract(r.value_json,'$.state') IS NOT 'failed'
+        AND (json_extract(r.value_json,'$.state') IS NOT 'completed'
+          OR json_type(r.value_json,'$.resumeSourcePath') IS NOT 'text'
+          OR json_extract(r.value_json,'$.artifactPath')=json_extract(r.value_json,'$.resumeSourcePath'))
+      LIMIT 1
+    `).get(conversationId) !== null;
+  }
+
+  inventoryMigrationReceipt(path: string, engine: string): string | undefined {
+    return this.db.query<{ row_key: string }, [string, string]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.purpose')='migration-successor'
+        AND json_extract(value_json,'$.state') IS NOT 'failed'
+        AND json_extract(value_json,'$.state') IS NOT 'conflicted'
+      ORDER BY row_order LIMIT 1
+    `).get(path, engine)?.row_key;
+  }
+
+  inventoryPendingArtifactReceipts(path: string, engine: string, limit: number): string[] {
+    return this.db.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.transport')='structured'
+        AND json_extract(value_json,'$.artifactLifecycle') IS NOT 'materialized'
+      ORDER BY row_order LIMIT ?
+    `).all(path, engine, limit).map(row => row.row_key);
+  }
+
+  inventoryHasActiveHost(path: string): boolean {
+    const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json">, [string]>(`
+      SELECT row_key,value_json FROM registry_rows WHERE collection='entries'
+        AND json_extract(value_json,'$.artifactPath')=?
+        AND json_extract(value_json,'$.status') IN ('starting','live','idle','handoff')
+    `);
+    try {
+      for (const row of statement.iterate(path)) {
+        this.onRowPayloadRead?.("entries", 1);
+        this.onRowPayloadParse?.("entries", 1);
+        const entry = this.normalizePartial({ version: 2, receipts: {},
+          entries: { [row.row_key]: parseSqliteJson(row.value_json, this.db) } }).entries[row.row_key];
+        if (entry && ["starting", "live", "idle", "handoff"].includes(entry.status)
+          && (entry.host !== null || entry.structuredHost !== null)) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  *inventoryStopSweeps(engine: string): IterableIterator<RegistryFile["migrationIntents"][string]> {
+    const statement = this.db.prepare<Pick<StoredRow, "value_json">, [string]>(`
+      SELECT value_json FROM registry_rows WHERE collection='migrationIntents'
+        AND json_extract(value_json,'$.state')='stopped'
+        AND json_extract(value_json,'$.engine')=?
+        AND json_type(value_json,'$.stopSweep.optOut')='true'
+      ORDER BY row_order
+    `);
+    try {
+      for (const row of statement.iterate(engine)) {
+        yield parseSqliteJson(row.value_json, this.db) as RegistryFile["migrationIntents"][string];
+      }
+    } finally { statement.finalize(); }
+  }
+
+  inventoryHasRecentPathPending(observedAt: number, windowMs: number): boolean {
+    const statement = this.db.prepare<{ started_at: string | null }, []>(`
+      SELECT json_extract(value_json,'$.pathCorrelation.startedAt') AS started_at
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+    `);
+    try {
+      for (const row of statement.iterate()) {
+        const startedAt = row.started_at ? Date.parse(row.started_at) : NaN;
+        if (observedAt >= startedAt - 1_000 && observedAt <= startedAt + windowMs) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathPendingStamp(): string {
+    const statement = this.db.prepare<{ input: string }, []>(`
+      SELECT json_array(row_key, json_extract(value_json,'$.accountId'),
+        json_extract(value_json,'$.pathCorrelation')) AS input
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+      ORDER BY row_key
+    `);
+    const digest = crypto.createHash("sha256");
+    try {
+      for (const row of statement.iterate()) digest.update(row.input);
+      return digest.digest("hex");
+    } finally { statement.finalize(); }
   }
 
   /** A bounded indexed selection used where even counting retained rows must

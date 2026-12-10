@@ -74,6 +74,8 @@ priority class.
 | Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
 | File scanner | ended above 3 GiB | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
+| Account catalog and reaper | separate workers, each ended above 1.5 GiB and restarted after 15 min | a poll past 30 min restarts its worker |
+| Account quota | ended above 1.5 GiB, restarted after 1 s | per-engine probe deadline |
 | Release retention | ended above 768 MiB | 2 min per pass |
 
 The memory of a process includes its children (Git, the allocation worker). The
@@ -124,6 +126,33 @@ candidate is walked, and the back-off applies.
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had
 settled, and an unsettled one keeps requiring a verified backup.
+
+### Account worker recovery
+
+- The inventory worker reads the Viewer's last complete transcript catalog.
+  It reads SQLite registry evidence by transcript path, including a receipt for
+  an untracked path and the latest delivery time across former conversation
+  IDs. It writes up to 32 observations per transaction. Acknowledgements hold
+  digests for up to 4,096 paths. Eviction or restart rechecks the transcript
+  against the same durable turn and ownership facts.
+- The catalog worker handles file and task reconciliation, handoff ownership,
+  compatibility routing and the periodic migration cycle. It also owns
+  provider-fork and ambiguous-owner repairs and correlation of recent Codex
+  launches awaiting paths. Those repairs use the complete catalog and may
+  still require a corpus-wide registry write. The next pass reloads the
+  durable inputs. A fork that was adopted before an interruption remains
+  eligible for board placement repair.
+- The reaper worker handles login transitions, headless cleanup, report
+  publication and registry hygiene. Cleanup reobserves current processes and
+  the reaper writes authorship evidence and reports durably. The report is
+  committed before the potentially corpus-wide registry hygiene pass, which
+  retries from launch and delivery rows after a restart.
+- The quota worker runs on its own timer and stores observations and probe
+  outcomes in the existing ledgers. The serving Viewer owns request-driven
+  delivery and structured-host retirement.
+
+Deployments explicitly configured to use a legacy JSON registry use the catalog
+worker for the compatibility pass, including inventory and cleanup.
 
 ## The idle disk probe
 

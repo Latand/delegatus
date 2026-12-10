@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 
 import type { FileEntry } from "@/lib/types";
 
@@ -20,7 +20,10 @@ process.env.CODEX_HOME = path.join(home, ".codex");
 process.env.CLAUDE_CONFIG_DIR = path.join(home, ".claude");
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
-const { reconcileMigrationInventory } = await import("./coordinator");
+const { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } = await import("@/lib/agent/registryPerformanceDataset");
+const { emptyLaunchProfile } = await import("./contracts");
+const { INVENTORY_PAGE_SIZE, reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
+  reconcilePagedMigrationInventory } = await import("./coordinator");
 
 const sandboxes: string[] = [];
 
@@ -44,14 +47,14 @@ function record(type: string, payload: Record<string, unknown>, timestamp: strin
 }
 
 /** A finished Codex turn: the transcript's tail says the composer is free. */
-function finishedRollout(pathname: string) {
+function finishedRollout(pathname: string, mtime = Date.now() - 10 * 60_000) {
   fs.writeFileSync(pathname, [
     record("session_meta", { id: SESSION_ID, cwd: path.dirname(pathname), timestamp: "2026-09-22T10:00:00.000Z" }, "2026-09-22T10:00:00.000Z"),
     record("event_msg", { type: "task_started" }, "2026-09-22T10:00:01.000Z"),
     record("event_msg", { type: "agent_message", message: "done" }, "2026-09-22T10:00:02.000Z"),
     record("event_msg", { type: "task_complete" }, "2026-09-22T10:00:03.000Z"),
   ].join(""));
-  const past = new Date(Date.now() - 10 * 60_000);
+  const past = new Date(mtime);
   fs.utimesSync(pathname, past, past);
 }
 
@@ -93,6 +96,100 @@ function fixture() {
   finishedRollout(transcript);
   return { registry, transcript };
 }
+
+test("a cold inventory pass reads a bounded working set over retained registry history", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paged-inventory-"));
+  sandboxes.push(root);
+  const history = buildRegistryPerformanceDataset(root, scaledRegistryPerformanceShape(0.15));
+  expect(history.rows).toBeGreaterThan(7_000);
+  expect(history.coldRows).toBeGreaterThan(1_000);
+  const files = Array.from({ length: 2 * INVENTORY_PAGE_SIZE + 1 }, (_, index) => {
+    // Unknown paths used to force the full registry fallback.
+    const pathname = path.join(root, `transcript-${index}.jsonl`);
+    finishedRollout(pathname, Date.parse("2026-09-22T10:00:04.000Z"));
+    return entry(pathname, { engine: "claude", fmt: "claude" });
+  });
+  const run = async () => {
+    let rowsRead = 0;
+    let largestRead = 0;
+    let snapshots = 0;
+    const registry = new AgentRegistry(path.join(root, "agent-registry.json"), undefined, undefined, {
+      sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+      onSqliteSnapshotLoad: () => { snapshots++; },
+      onSqliteRowPayloadRead: (_, count) => { rowsRead += count; largestRead = Math.max(largestRead, count); },
+    });
+    const full = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw new Error("whole registry read"); });
+    const writer = spyOn(registry, "reconcileConversations");
+    try {
+      await reconcilePagedMigrationInventory(registry, files);
+      expect(writer.mock.calls.map(([page]) => page.length)).toEqual([INVENTORY_PAGE_SIZE, INVENTORY_PAGE_SIZE, 1]);
+      expect(snapshots).toBe(0);
+      expect(largestRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
+      expect(rowsRead).toBeLessThan(files.length * 20);
+      return files.map(file => registry.inventoryPathFacts("claude", file.path, null).conversation?.id);
+    } finally { full.mockRestore(); writer.mockRestore(); registry.close(); }
+  };
+  const first = await run();
+  expect(first.every(Boolean)).toBe(true);
+  expect(new Set(first).size).toBe(files.length);
+  expect(await run()).toEqual(first);
+}, 60_000);
+
+test("paged inventory produces the same observations and rows as whole-snapshot inventory", async () => {
+  const { registry: whole, transcript } = fixture();
+  const root = path.dirname(transcript);
+  const paged = new AgentRegistry(path.join(root, "paged.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-22T11:00:00.000Z"));
+  try {
+    const child = path.join(root, "child.jsonl");
+    const mtime = new Date("2026-09-22T10:00:04.000Z");
+    fs.utimesSync(transcript, mtime, mtime);
+    finishedRollout(child);
+    const files = [entry(transcript), entry(child, { parent: transcript, title: "Child transcript" })];
+    for (const registry of [whole, paged]) {
+      // This launch has a receipt and path, but no materialized conversation.
+      registry.beginSpawnRequest({ engine: "codex", cwd: root, accountId: "test-account",
+        expectedArtifactPath: transcript,
+        launchProfile: emptyLaunchProfile({ cwd: root, model: "receipt-model", title: "Receipt profile" }),
+      });
+    }
+    const wholeWriter = spyOn(whole, "reconcileConversations");
+    const pagedWriter = spyOn(paged, "reconcileConversations");
+    try {
+      await reconcileMigrationInventory(whole, files, { readOnlySnapshot: true, deferBoardRepair: true });
+      await reconcilePagedMigrationInventory(paged, files);
+      expect(pagedWriter.mock.calls.flatMap(([observations]) => observations))
+        .toEqual(wholeWriter.mock.calls.flatMap(([observations]) => observations));
+      for (const registry of [whole, paged]) {
+        const snapshot = registry.readOnlySnapshot();
+        const parent = Object.values(snapshot.conversations).find(row => row.generations.at(-1)?.path === transcript)!;
+        const descendant = Object.values(snapshot.conversations).find(row => row.generations.at(-1)?.path === child)!;
+        expect(parent.generations.at(-1)?.launchProfile.model).toBe("receipt-model");
+        expect(snapshot.lineageEdges[descendant.id]?.parentConversationId).toBe(parent.id);
+      }
+    } finally { wholeWriter.mockRestore(); pagedWriter.mockRestore(); }
+  } finally { clock.mockRestore(); paged.close(); whole.close(); }
+});
+
+test("catalog repair adopts a provider fork after reopening the registry", async () => {
+  const { registry, transcript: source } = fixture();
+  const forkId = ["019900ab", "0000", "7000", "8000", "000000001990"].join("-");
+  const fork = path.join(path.dirname(source), `rollout-2026-09-22T10-00-00-${forkId}.jsonl`);
+  finishedRollout(fork);
+  const files = [entry(fork, { nativeForkSourceThreadId: SESSION_ID }), entry(source)];
+  try {
+    await reconcilePagedMigrationInventory(registry, files);
+    expect(registry.conversationForPath(source)?.id).toBeDefined();
+    expect(registry.conversationForPath(fork)).toBeNull();
+  } finally { registry.close(); }
+  const restarted = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    await reconcileInventoryCatalogRepairs(restarted, files);
+    const owner = restarted.conversationForPath(source);
+    expect(owner?.providerForkPaths).toEqual([fork]);
+    expect(restarted.conversationForPath(fork)?.id).toBe(owner?.id);
+  } finally { restarted.close(); }
+});
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 

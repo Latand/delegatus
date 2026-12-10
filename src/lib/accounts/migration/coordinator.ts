@@ -337,7 +337,7 @@ function observationUnchanged(
   existing: RegistryConversation | null,
   turn: ConversationObservation["turn"],
   mtimeMs: number,
-  deliveredAt: Map<ViewerConversationId, number>,
+  deliveredAt: number | null,
 ): existing is RegistryConversation & { turn: { observedAt: string } } {
   if (!existing?.turn.observedAt) return false;
   const observedAt = Date.parse(existing.turn.observedAt);
@@ -345,22 +345,23 @@ function observationUnchanged(
   if (existing.turn.state !== turn.state
     || existing.turn.source !== turn.source
     || existing.turn.terminalAt !== turn.terminalAt) return false;
-  const delivered = deliveredAt.get(existing.id);
-  return delivered === undefined || delivered < observedAt;
+  return deliveredAt === null || deliveredAt < observedAt;
 }
+
+type InventoryPathFacts = Omit<ReturnType<AgentRegistry["inventoryPathFacts"]>, "pendingArtifactReceipt">;
 
 async function inventory(
   files: FileEntry[],
   registry: AgentRegistry,
-  snapshot = registry.readOnlySnapshot(),
+  snapshot: RegistryFile | null,
   onTranscriptRead?: (pathname: string, complete: boolean) => void,
+  inventoryStartedAt = Date.now(),
 ): Promise<ConversationObservation[]> {
-  const inventoryStartedAt = Date.now();
   const conversationByPath = new Map<string, RegistryConversation>();
   const launchProfileByPath = new Map<string, RegistryConversation["generations"][number]["launchProfile"]>();
-  const hostedPaths = activeRegisteredHostPaths(snapshot);
-  const deliveredAt = latestDeliveredAt(snapshot);
-  await forEachCooperatively(Object.values(snapshot.conversations), (conversation) => {
+  const hostedPaths = snapshot && activeRegisteredHostPaths(snapshot);
+  const deliveredAt = snapshot && latestDeliveredAt(snapshot);
+  await forEachCooperatively(snapshot ? Object.values(snapshot.conversations) : [], (conversation) => {
     for (const generation of conversation.generations) {
       if (!conversationByPath.has(generation.path)) conversationByPath.set(generation.path, conversation);
       if (!launchProfileByPath.has(generation.path)) launchProfileByPath.set(generation.path, generation.launchProfile);
@@ -371,7 +372,7 @@ async function inventory(
       if (current && !launchProfileByPath.has(pathname)) launchProfileByPath.set(pathname, current.launchProfile);
     }
   });
-  await forEachCooperatively(Object.values(snapshot.receipts), (receipt) => {
+  await forEachCooperatively(snapshot ? Object.values(snapshot.receipts) : [], (receipt) => {
     if (receipt.artifactPath && !launchProfileByPath.has(receipt.artifactPath)) {
       launchProfileByPath.set(receipt.artifactPath, receipt.launchProfile);
     }
@@ -387,19 +388,26 @@ async function inventory(
   await forEachCooperatively(files, (entry) => {
     const engine = engineOf(entry);
     if (!engine) return;
-    const existing = conversationByPath.get(entry.path) ?? null;
-    const parentConversation = entry.parent ? conversationByPath.get(entry.parent) ?? null : null;
-    const owner = accountManager.resolveTranscriptOwner(engine, entry.path);
+    const existingInSnapshot = conversationByPath.get(entry.path) ?? null;
+    const facts: InventoryPathFacts = snapshot ? {
+      conversation: existingInSnapshot,
+      profile: launchProfileByPath.get(entry.path),
+      parentId: entry.parent ? conversationByPath.get(entry.parent)?.id ?? null : null,
+      hosted: hostedPaths!.has(entry.path),
+      terminalHost: terminalRegisteredHost(snapshot, engine, existingInSnapshot, entry.path),
+      lastDeliveredAt: existingInSnapshot ? deliveredAt!.get(existingInSnapshot.id) ?? null : null,
+    } : registry.inventoryPathFacts(engine, entry.path, entry.parent);
+    const { conversation: existing, profile: currentProfile, parentId, hosted: hostedPath } = facts;
+    const owner = accountManager.resolveTranscriptOwner(engine, entry.path, snapshot ? undefined : registry);
     const mtimeMs = entry.mtime * 1000;
     const observedTurn = transcriptTurnResult(entry.path, entry.size, mtimeMs, engine);
     onTranscriptRead?.(entry.path, observedTurn.complete);
-    const hostedPath = hostedPaths.has(entry.path);
     const parsed = observedTurn.complete ? hostFencedTurn(observedTurn, hostedPath) : null;
     const releasedDeadTurn = deadStalledTurn(
       entry,
       existing,
       hostedPath,
-      terminalRegisteredHost(snapshot, engine, existing, entry.path),
+      facts.terminalHost,
     );
     if (observedTurn.complete && entry.derivationComplete !== false && (
       entry.activityReason === "pane_at_composer"
@@ -409,8 +417,6 @@ async function inventory(
       recordTranscriptComposerRelease(entry.path, entry.size, mtimeMs, engine);
     }
     const turn = projectedInventoryTurn(entry, parsed, existing, releasedDeadTurn);
-    const currentProfile = launchProfileByPath.get(entry.path)
-      ?? existing?.generations.find((generation) => generation.path === entry.path)?.launchProfile;
     const transcriptIdentity = { size: entry.size, mtimeMs };
     observations.push({
       engine,
@@ -426,7 +432,7 @@ async function inventory(
         sandbox: currentProfile?.sandbox ?? null,
         title: durableSemanticTitle(entry.title) ?? durableSemanticTitle(currentProfile?.title),
         project: entry.project || currentProfile?.project || null,
-        parentConversationId: parentConversation?.id ?? currentProfile?.parentConversationId ?? null,
+        parentConversationId: parentId ?? currentProfile?.parentConversationId ?? null,
         role: configuredRoot && existing?.id === configuredRoot ? "root" : currentProfile?.role ?? "worker",
         goal: entry.goal ?? currentProfile?.goal ?? null,
         plan: entry.plan ?? currentProfile?.plan ?? null,
@@ -454,7 +460,7 @@ async function inventory(
       startedAt: entry.sessionStartedAt ?? headSessionStartedAt(entry.path, transcriptIdentity),
       observedAt: !observedTurn.complete && existing?.turn.observedAt
         ? existing.turn.observedAt
-        : observationUnchanged(existing, turn, mtimeMs, deliveredAt)
+        : observationUnchanged(existing, turn, mtimeMs, facts.lastDeliveredAt)
           ? existing.turn.observedAt
           // ISO stamps must still cover the file's fractional millisecond mtime.
           : new Date(Math.max(Math.ceil(mtimeMs), inventoryStartedAt)).toISOString(),
@@ -586,6 +592,67 @@ export async function reconcileMigrationInventory(
     );
   }
   return snapshot;
+}
+
+export const INVENTORY_PAGE_SIZE = 32;
+
+/** Reuse the legacy observation rules with one path's facts at a time.
+    No registry snapshot or cold-key index survives a page boundary. */
+export async function reconcilePagedMigrationInventory(
+  registry: AgentRegistry,
+  files: FileEntry[],
+  onTranscriptRead?: (pathname: string, complete: boolean) => void,
+): Promise<void> {
+  const startedAt = Date.now();
+  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
+    const observations = await inventory(files.slice(offset, offset + INVENTORY_PAGE_SIZE), registry, null, onTranscriptRead, startedAt);
+    if (!observations.length) continue;
+    await registry.deliveryWriteOrBusy({ label: "inventory.reconcile" }, () =>
+      registry.reconcileConversations(observations, { snapshot: false, inventoryPage: true }));
+    await yieldToRuntime();
+  }
+}
+
+/** The catalog worker keeps the old atomic correlation/alias merge for work
+    whose result would change if it were considered a page at a time. */
+export async function reconcileInventoryCatalogRepairs(registry: AgentRegistry, files: FileEntry[]): Promise<void> {
+  const pendingStamp = registry.inventoryPathPendingStamp();
+  const candidates: FileEntry[] = [];
+  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
+    const page = files.slice(offset, offset + INVENTORY_PAGE_SIZE).flatMap(file => {
+      const engine = engineOf(file);
+      if (!engine) return [];
+      const forkSourceThreadId = engine === "codex" && file.nativeForkSourceThreadId === undefined
+        ? nativeCodexForkSourceThreadId(file.path, file.size, file.mtime * 1000)
+        : file.nativeForkSourceThreadId;
+      return [{ file, engine, path: file.path, parentArtifactPath: file.parent, forkSourceThreadId,
+        startedAt: engine === "codex" ? file.sessionStartedAt ?? headSessionStartedAt(file.path, {
+          size: file.size, mtimeMs: file.mtime * 1000,
+        }) : null }];
+    });
+    candidates.push(...registry.inventoryCatalogCandidates(page).map(row => row.file));
+    await yieldToRuntime();
+  }
+  if (candidates.length) {
+    const observations = await inventory(candidates, registry, null);
+    await registry.deliveryWriteOrBusy({ label: "inventory.catalog-repair" }, () => {
+      // Reusing a partial candidate set after a new pending launch appeared
+      // could make a previously ambiguous match look unique.
+      if (registry.inventoryPathPendingStamp() !== pendingStamp) return;
+      registry.reconcileConversations(observations, { snapshot: false });
+    });
+  }
+  // Retry board placement even when the previous process committed an
+  // adoption and exited before it could remap the board.
+  for (let offset = 0; offset < files.length; offset += INVENTORY_PAGE_SIZE) {
+    const owners = new Map<ViewerConversationId, RegistryConversation>();
+    for (const file of files.slice(offset, offset + INVENTORY_PAGE_SIZE)) {
+      if (file.engine !== "codex" || file.nativeForkSourceThreadId === null) continue;
+      const owner = registry.conversationForPath(file.path, { skipColdKeyInitialization: true });
+      if (owner?.providerForkPaths.length) owners.set(owner.id, owner);
+    }
+    if (owners.size) await repairAdoptedForkBoardPlacements([...owners.values()], remapDurableBoardPaths);
+  }
 }
 
 function previewFromSnapshot(engine: MigrationEngine, targetId: string, registry: AgentRegistry): MigrationPreview {

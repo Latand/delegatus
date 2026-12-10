@@ -53,14 +53,6 @@ const REPORT_FILE = () => statePath("reaper-report.json");
 const JOURNAL_FILE = () => statePath("reaper-journal.ndjson");
 const ROTATE_BYTES = 4 * 1024 * 1024;
 
-function hasViewerWorkerLaunchPrompt(snapshot: ReturnType<AgentRegistry["snapshot"]>, pathname: string): boolean {
-  return registryRowsMatching(snapshot, "receipts", "artifactPath", pathname).some((receipt) =>
-    receipt.purpose === "launch"
-    && receipt.artifactPath === pathname
-    && receipt.launchProfile.role === "worker"
-    && receipt.state === "completed");
-}
-
 function viewerFlowMessageAllowance(flows: Flow[], pathname: string): number {
   let count = 0;
   for (const flow of flows) {
@@ -121,7 +113,7 @@ function viewerNativeSubagentAllowance(file: FileEntry | undefined): number {
 }
 
 async function authorshipEvidence(
-  snapshot: ReturnType<AgentRegistry["snapshot"]>,
+  registry: AgentRegistry,
   flows: Flow[],
   files: FileEntry[],
   prior: ReaperEvidence,
@@ -172,7 +164,7 @@ async function authorshipEvidence(
   const authorshipReadBudget = { remaining: AUTHORSHIP_CYCLE_BUDGET_BYTES };
   await forEachCooperatively([...targets], async ([pathname, engine]) => {
     if (userAuthoredPaths.has(pathname) || unverifiedPaths.has(pathname)) return;
-    const viewerMessageAllowance = (hasViewerWorkerLaunchPrompt(snapshot, pathname) ? 1 : 0)
+    const viewerMessageAllowance = (registry.hasViewerWorkerLaunchPrompt(pathname) ? 1 : 0)
       + viewerFlowMessageAllowance(flows, pathname)
       + viewerReviewerLaunchAllowance(flows, pathname)
       + viewerNativeSubagentAllowance(fileByPath.get(pathname));
@@ -233,7 +225,7 @@ async function makeInput(
 ): Promise<ReaperInput> {
   const flows = (overrides.loadFlows ?? loadFlows)();
   const prior = cycleEvidence(cycle);
-  const authorship = await authorshipEvidence(registry.readOnlySnapshot(), flows, files, prior);
+  const authorship = await authorshipEvidence(registry, flows, files, prior);
   /* Only what changed is written: a path newly proven owner-authored, and a
      clean stamp that moved. A cycle that proves nothing new writes nothing. */
   const authored = [...authorship.userAuthoredPaths].filter((pathname) => !prior.authored(pathname));
@@ -574,14 +566,22 @@ export async function terminalizeStaleUndeliverableHeldDeliveries(
   return [...terminalized];
 }
 
-export async function runReaperCycle(options: {
+type ReaperCycleOptions = {
   registry?: AgentRegistry;
   files: FileEntry[];
   now?: number;
   actuation?: ReaperActuationOverrides;
-}): Promise<ReaperReport> {
-  const registry = options.registry ?? agentRegistry();
-  const now = options.now ?? Date.now();
+};
+
+/** Recovered pending work comes from durable launch/delivery rows every pass. */
+export async function reconcileReaperRegistry(registry: AgentRegistry, now: number, actuation?: ReaperActuationOverrides): Promise<void> {
+  try {
+    if (registry.usesPagedInventory()) {
+      await registry.deliveryWrite({ label: "registry.pending-supersedence" }, () => registry.reconcilePendingSupersedence());
+    }
+  } catch (error) {
+    console.error("[reaper] pending supersedence reconciliation failed", error);
+  }
   /* Stale undeliverable held-delivery convergence (#652): a delivery-uncertain
      attempt whose owning migration has settled and whose conversation has no
      live host/receipt can never resolve, yet it keeps counting as an owed turn
@@ -627,8 +627,8 @@ export async function runReaperCycle(options: {
       // A starting entry is never archived, so the liveness rows hold every one.
       || registryLivenessRows(registry.readOnlySnapshot()).entries.some(entry => entry.status === "starting");
     if (hasSpawnWork) {
-      const runtimeClientForSpawns = (options.actuation?.runtimeClient ?? runtimeHostClient)();
-      await (options.actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
+      const runtimeClientForSpawns = (actuation?.runtimeClient ?? runtimeHostClient)();
+      await (actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
         // The sidecar never activates the serving release, including after a
         // restart. Its pending launches still converge without owner backfill.
         repairFailures: !inventorySidecar,
@@ -642,6 +642,12 @@ export async function runReaperCycle(options: {
   } catch (error) {
     console.error("[reaper] registry archive convergence failed",error);
   }
+}
+
+/** Authorship evidence, the actuation journal and the last report are durable. */
+export async function publishReaperReport(options: ReaperCycleOptions): Promise<ReaperReport> {
+  const registry = options.registry ?? agentRegistry();
+  const now = options.now ?? Date.now();
   const cycle: CycleEvidence = { authored: new Set(), scanned: new Map() };
   const report = evaluateReaper(await makeInput(registry, options.files, cycle, now, options.actuation));
   const completed = await runEvaluatedReaper(report, {
@@ -650,6 +656,13 @@ export async function runReaperCycle(options: {
   });
   writeJsonDurably(REPORT_FILE(), completed);
   return completed;
+}
+
+export async function runReaperCycle(options: ReaperCycleOptions): Promise<ReaperReport> {
+  const registry = options.registry ?? agentRegistry();
+  const now = options.now ?? Date.now();
+  await reconcileReaperRegistry(registry, now, options.actuation);
+  return publishReaperReport({ ...options, registry, now });
 }
 
 export function readReaperReport(): ReaperReport | null {

@@ -15,6 +15,7 @@ import { readReaperStateDocument } from "@/lib/reaperState";
 
 import {
   killHeadlessReviewerIfMatches,
+  publishReaperReport,
   readReaperReport,
   runReaperCycle,
   terminalizeStaleUndeliverableHeldDeliveries,
@@ -43,6 +44,34 @@ test("runtime cycle persists an API report in dry-run mode by default", async ()
 
     expect(report).toMatchObject({ mode: "dry-run", configFlag: "LLV_REAPER_ENABLED", eligibleCount: 0, agents: [] });
     expect(readReaperReport()).toEqual(report);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the maintenance report is durable without a whole-registry read", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-keyed-reaper-report-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  const filename = path.join(directory, "agent-registry.json");
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  const transcript = path.join(directory, "quiet.jsonl");
+  fs.writeFileSync(transcript, JSON.stringify({
+    type: "event_msg", payload: { type: "user_message", message: "Owner message" },
+  }) + "\n");
+  const files = [runtimeFile(transcript, now / 1000 - 3600)];
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const full = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw new Error("whole registry read"); });
+  try {
+    const report = await publishReaperReport({ registry, files, now, actuation: { loadFlows: () => [] } })
+      .finally(() => { full.mockRestore(); registry.close(); });
+    expect(readReaperReport()).toEqual(report);
+    const restarted = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      expect(readReaperReport()).toEqual(report);
+      await publishReaperReport({ registry: restarted, files, now: now + 60_000, actuation: { loadFlows: () => [] } });
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now + 60_000).toISOString());
+    } finally { restarted.close(); }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

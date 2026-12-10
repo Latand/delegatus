@@ -1403,6 +1403,39 @@ function providerForkObservation(observation: ConversationObservation): boolean 
     && (observation.forkIntent ?? "provider-history") === "provider-history";
 }
 
+/** Global merges and the matching of ambiguous path-pending launches need
+    the complete scan. A paged writer must leave those decisions to the
+    catalog reconciler, including when a peer introduced new work. */
+type InventoryCandidate = Pick<ConversationObservation, "engine" | "path" | "forkSourceThreadId" | "startedAt" | "parentArtifactPath">;
+const INVENTORY_PENDING_RECEIPTS_PER_PATH = 4;
+
+function inventoryNeedsCatalog(file: RegistryFile, observation: InventoryCandidate, store: SqliteAgentRegistryStore,
+  pathPending: boolean): boolean {
+  const nativeId = sessionKeyFromTranscript(observation.engine, observation.path)?.sessionId;
+  const pendingReceipts = store.inventoryPendingArtifactReceipts(
+    observation.path, observation.engine, INVENTORY_PENDING_RECEIPTS_PER_PATH + 1,
+  );
+  if (store.inventoryPathIsAmbiguous(observation.path)
+    || (observation.parentArtifactPath && store.inventoryPathIsAmbiguous(observation.parentArtifactPath))
+    || pendingReceipts.length > INVENTORY_PENDING_RECEIPTS_PER_PATH
+    || (nativeId && store.inventoryNativeOwnerIsAmbiguous(`${observation.engine}:${nativeId}`))) return true;
+  const exact = registryConversationsForPath(file, observation.path)
+    .filter(row => row.engine === observation.engine);
+  if (providerForkObservation(observation) && !exact.some(row => row.providerForkPaths.includes(observation.path))) return true;
+  if (observation.engine === "codex" && pathPending && observation.startedAt
+    && !exact.some(row => !scannerAllocatedProvisionalOwner(row, observation.path))
+    && store.inventoryHasRecentPathPending(Date.parse(observation.startedAt), PATH_CORRELATION_WINDOW_MS)) return true;
+  const provisional = exact.filter(row => scannerAllocatedProvisionalOwner(row, observation.path));
+  if (!provisional.length) return false;
+  if (!nativeId) return false;
+  return registryConversationsForEntryKey(file, `${observation.engine}:${nativeId}`)
+    .some(row => row.id !== provisional[0]!.id);
+}
+
+function inventoryHasPathPending(file: RegistryFile): boolean {
+  return registryCollectionPage(file, "receipts", "", 1, { field: "state", value: "path-pending" }).length > 0;
+}
+
 function correlatePathPendingReceipts(file: RegistryFile, observations: ConversationObservation[], keyed = false): Map<string, string> {
   type PendingReceipt = { launchId: string; cwd: string; accountId: string | null; expectedStart: number };
   type PendingObservation = { path: string; cwd: string; accountId: string | null; observedStart: number };
@@ -1776,7 +1809,7 @@ function pendingStopSweeps(file: RegistryFile, engine: AgentEngine): MigrationIn
  */
 function standingMigrationOptOut(
   conversation: RegistryConversation,
-  sweeps: readonly MigrationIntent[],
+  sweeps: Iterable<MigrationIntent>,
 ): RegistryConversation["migrationOptOut"] {
   let standing = conversation.migrationOptOut;
   for (const intent of sweeps) {
@@ -1795,8 +1828,11 @@ function standingMigrationOptOut(
  * decided over it. With no stop writing there is nothing to be placed behind,
  * and the conversation is stored without a place.
  */
-function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<RegistryConversation, "stopsSettledThrough"> {
-  return pendingStopSweeps(file, engine).length ? { stopsSettledThrough: file.conversationRevision[engine] } : {};
+function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, engine)): Pick<RegistryConversation, "stopsSettledThrough"> {
+  const iterator = sweeps[Symbol.iterator]();
+  try { return iterator.next().done ? {} : { stopsSettledThrough: file.conversationRevision[engine] }; }
+  finally { iterator.return?.(); }
 }
 
 /**
@@ -1809,10 +1845,18 @@ function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<Regis
  * placed behind every stop there is ({@link stopSweepCovers}). One
  * conversation, read by key.
  */
-function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation): void {
-  const sweeps = pendingStopSweeps(file, conversation.engine);
-  if (!sweeps.length) return;
-  conversation.migrationOptOut = standingMigrationOptOut(conversation, sweeps);
+function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, conversation.engine)): void {
+  let hasSweep = false;
+  const observed = function* () {
+    for (const sweep of sweeps) {
+      hasSweep = true;
+      yield sweep;
+    }
+  };
+  const standing = standingMigrationOptOut(conversation, observed());
+  if (!hasSweep) return;
+  conversation.migrationOptOut = standing;
   conversation.stopsSettledThrough = file.conversationRevision[conversation.engine];
 }
 
@@ -6901,6 +6945,7 @@ export class AgentRegistry {
 
   private mutate<T>(fn: (file: RegistryFile) => T, options: {
     deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
     skipColdKeyInitialization?: boolean;
     spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
   } = {}): T {
@@ -6919,6 +6964,7 @@ export class AgentRegistry {
 
   private mutateStorage<T>(fn: (file: RegistryFile) => T, options: {
     deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
     skipColdKeyInitialization?: boolean;
     spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
   }): T {
@@ -6930,7 +6976,7 @@ export class AgentRegistry {
       const result = fn(file);
       // Delivery-only transitions cannot change the host eligibility used by
       // supersedence. Host mutations still settle every staged edge atomically.
-      if (!options.deliveryOnly) commitPendingSupersedenceInFile(file);
+      if (!options.deliveryOnly && !options.deferPendingSupersedence) commitPendingSupersedenceInFile(file);
       return result;
     };
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
@@ -7388,6 +7434,43 @@ export class AgentRegistry {
       receipts. It must not hydrate unrelated retained history. */
   activityConversationSnapshot(artifactPath: string): RegistryFile {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
+  }
+
+  /** The inventory sidecar can write pages without maintaining a JSON mirror
+      only when the authoritative store is SQLite. */
+  usesPagedInventory(): boolean {
+    return this.sqliteMode === "sqlite";
+  }
+
+  /** One path's inventory facts from the same read transaction. In particular,
+      an unknown path can still have a receipt and a registered host. */
+  inventoryPathFacts(engine: MigrationEngine, artifactPath: string, parentPath: string | null) {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new Error("paged inventory requires the SQLite registry");
+    return this.readKeyed(file => {
+      const owner = store.inventoryPathOwner(artifactPath);
+      const conversation = owner ? file.conversations[owner] ?? null : null;
+      const generation = conversation?.generations.at(-1);
+      const entry = generation?.path === artifactPath ? file.entries[`${engine}:${generation.id}`] : undefined;
+      const parent = parentPath ? store.inventoryPathOwner(parentPath) : undefined;
+      const profile = conversation?.generations.find(row => row.path === artifactPath)?.launchProfile
+        ?? (conversation?.continuityPaths.includes(artifactPath) ? generation?.launchProfile : undefined);
+      const receipt = profile ? undefined : registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath },
+      ], 1)[0];
+      return {
+        conversation,
+        parentId: parent ? file.conversations[parent]?.id ?? null : null,
+        profile: profile ?? (receipt ? file.receipts[receipt]?.launchProfile : undefined),
+        hosted: store.inventoryHasActiveHost(artifactPath),
+        pendingArtifactReceipt: store.inventoryPendingArtifactReceipts(artifactPath, engine, 1)[0] ?? null,
+        terminalHost: entry?.artifactPath === artifactPath
+          && (entry.status === "dead" || entry.status === "unhosted")
+          && entry.host === null && (entry.structuredHost?.process ?? null) === null
+          && entry.claimOwner === null && entry.pendingAction === null,
+        lastDeliveredAt: conversation ? store.inventoryLastDeliveredAt(conversation.id) : null,
+      };
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Liveness needs every generation and artifact-path owner for one
@@ -11422,9 +11505,18 @@ export class AgentRegistry {
   /** One inventory transaction owns identity allocation, launch-profile
       backfill, account provenance, and authoritative turn observations. */
   reconcileConversations(observations: ConversationObservation[]): RegistryFile;
-  reconcileConversations(observations: ConversationObservation[], options: { snapshot: false }): void;
-  reconcileConversations(observations: ConversationObservation[], options?: { snapshot: false }): RegistryFile | void {
+  reconcileConversations(observations: ConversationObservation[], options: { snapshot: false; inventoryPage?: true }): void;
+  reconcileConversations(observations: ConversationObservation[], options?: { snapshot: false; inventoryPage?: true }): RegistryFile | void {
     return this.mutate((file) => {
+      const store = options?.inventoryPage ? this.sqliteStore : null;
+      if (options?.inventoryPage) {
+        if (!store || !this.usesPagedInventory() || !registryHasPathIndex(file) || !registryHasEntryKeyIndex(file)) {
+          throw new RegistryReadError("paged inventory requires the indexed SQLite registry");
+        }
+        const pathPending = inventoryHasPathPending(file);
+        observations = observations.filter(observation => !inventoryNeedsCatalog(file, observation, store, pathPending));
+        if (!observations.length) return;
+      }
       const scopeChanged = new Set<AgentEngine>();
       const firstPathByNativeSession = new Map<string, string>();
       /* Over a store with path and generation identity indexes, each
@@ -11434,8 +11526,8 @@ export class AgentRegistry {
          Provider-fork grouping still walks the collection, so a batch that
          carries a fork takes the complete index. */
       const keyed = registryHasPathIndex(file) && registryHasEntryKeyIndex(file)
-        && !observations.some(providerForkObservation);
-      const pathPendingLaunches = correlatePathPendingReceipts(file, observations, keyed);
+        && (options?.inventoryPage || !observations.some(providerForkObservation));
+      const pathPendingLaunches = options?.inventoryPage ? new Map<string, string>() : correlatePathPendingReceipts(file, observations, keyed);
       const conversationsByPath = new Map<string, RegistryConversation[]>();
       const conversationsByNativeSession = new Map<string, RegistryConversation[]>();
       const pathOwnersOf = (pathname: string): RegistryConversation[] => keyed
@@ -11444,6 +11536,8 @@ export class AgentRegistry {
       const nativeOwnersOf = (nativeSessionId: string): RegistryConversation[] => keyed
         ? registryConversationsForEntryKey(file, nativeSessionId)
         : conversationsByNativeSession.get(nativeSessionId) ?? [];
+      const preferredOwner = (rows: RegistryConversation[]) => options?.inventoryPage
+        ? (rows.length === 1 ? rows[0]! : null) : preferredConversationOwner(file, rows);
       const indexConversation = (conversation: RegistryConversation) => {
         if (keyed) return;
         for (const generation of conversation.generations) {
@@ -11464,7 +11558,7 @@ export class AgentRegistry {
       /* Provider-fork history is grouped before identity allocation (#708):
          once the fork is a continuity path of its source conversation, the
          path index below finds an owner and no lookalike root is minted. */
-      if (adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
+      if (!options?.inventoryPage && adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
       const resumeReceiptsByConversation = new Map<ViewerConversationId, SpawnReceipt[]>();
       const resumeReceiptsOf = (conversationId: ViewerConversationId): SpawnReceipt[] => keyed
         ? registryRowsMatching(file, "receipts", "conversationId", conversationIdsResolvingTo(file, conversationId))
@@ -11483,10 +11577,15 @@ export class AgentRegistry {
       };
       refreshResumeReceiptIndex();
       const migrationReceiptByPath = new Map<string, SpawnReceipt>();
-      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
+      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => {
+        if (store) {
+          const key = store.inventoryMigrationReceipt(pathname, engine);
+          return key ? file.receipts[key] : undefined;
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
           && receipt.purpose === "migration-successor" && receipt.state !== "failed" && receipt.state !== "conflicted")
-        : migrationReceiptByPath.get(`${engine}:${pathname}`);
+          : migrationReceiptByPath.get(`${engine}:${pathname}`);
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         const receiptPath = receipt.artifactPath ? `${receipt.engine}:${receipt.artifactPath}` : null;
         if (receiptPath && receipt.purpose === "migration-successor"
@@ -11496,10 +11595,15 @@ export class AgentRegistry {
         }
       }
       const pendingStructuredReceiptsByPath = new Map<string, SpawnReceipt[]>();
-      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
+      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => {
+        if (store) {
+          return store.inventoryPendingArtifactReceipts(pathname, engine, INVENTORY_PENDING_RECEIPTS_PER_PATH)
+            .flatMap(key => file.receipts[key]?.artifactLifecycle === "pending" ? [file.receipts[key]!] : []);
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
           && receipt.transport === "structured" && receipt.artifactLifecycle === "pending")
-        : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+          : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         if (receipt.transport !== "structured" || receipt.artifactLifecycle !== "pending" || !receipt.artifactPath) continue;
         const pathKey = `${receipt.engine}:${receipt.artifactPath}`;
@@ -11537,10 +11641,11 @@ export class AgentRegistry {
           file.conversations[candidate.id] === candidate
           && candidate.engine === observation.engine
           && conversationOwnsPath(candidate, observation.path));
-        let exactOwner = preferredConversationOwner(file, exactOwners);
+        if (options?.inventoryPage && exactOwners.length > 1) continue;
+        let exactOwner = preferredOwner(exactOwners);
         if (exactOwner) {
           let ownerAdopted = false;
-          for (const duplicate of exactOwners) {
+          for (const duplicate of options?.inventoryPage ? [] : exactOwners) {
             if (duplicate.id !== exactOwner.id && scannerAllocatedProvisionalOwner(duplicate, observation.path)) {
               ownerAdopted = adoptProvisionalOwner(file, duplicate, exactOwner, observation.path) || ownerAdopted;
             }
@@ -11550,15 +11655,18 @@ export class AgentRegistry {
         const nativeSessionId = nativeId ? `${observation.engine}:${nativeId}` : null;
         const firstObservedPath = nativeSessionId ? firstPathByNativeSession.get(nativeSessionId) : undefined;
         if (nativeSessionId && firstObservedPath === undefined) firstPathByNativeSession.set(nativeSessionId, observation.path);
-        const nativeOwner = nativeId ? preferredConversationOwner(file, nativeOwnersOf(`${observation.engine}:${nativeId}`)
+        const nativeOwners = nativeId ? nativeOwnersOf(`${observation.engine}:${nativeId}`)
           .filter((candidate) => file.conversations[candidate.id] === candidate
-            && candidate.generations.some((generation) => generation.id === nativeId))) : null;
+            && candidate.generations.some((generation) => generation.id === nativeId)) : [];
+        if (options?.inventoryPage && nativeOwners.length > 1) continue;
+        const nativeOwner = preferredOwner(nativeOwners);
         const resumeInventoryFenced = nativeOwner !== null
           && !resumeCanRebaseMigration(nativeOwner.migration)
-          && resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor);
+          && (store ? store.inventoryAwaitsResume(nativeOwner.id)
+            : resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor));
         let conversation = exactOwner ?? nativeOwner ?? null;
         let adoptedSuccessorPath = false;
-        if (!resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
+        if (!options?.inventoryPage && !resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
           && adoptProvisionalOwner(file, exactOwner, nativeOwner, observation.path)) {
           exactOwner = nativeOwner;
           conversation = nativeOwner;
@@ -11639,7 +11747,7 @@ export class AgentRegistry {
             delegationDepth: null,
             turn: { ...observation.turn, observedAt: observation.observedAt },
             deliveryEvidenceTracked: true,
-            ...stopsPassedAtBirth(file, observation.engine),
+            ...stopsPassedAtBirth(file, observation.engine, store?.inventoryStopSweeps(observation.engine)),
             createdAt,
             updatedAt: createdAt,
           };
@@ -11663,7 +11771,9 @@ export class AgentRegistry {
           // this whole custody interval, even if inventory later returns to it.
           generation.quotaCustody = { ...generation.quotaCustody, endedAt: observation.observedAt };
         }
-        if (observedAccountId !== generation.accountId) settleStopOptOuts(file, conversation);
+        if (observedAccountId !== generation.accountId) {
+          settleStopOptOuts(file, conversation, store?.inventoryStopSweeps(conversation.engine));
+        }
         generation.accountId = observedAccountId;
         generation.launchProfile = {
           ...generation.launchProfile,
@@ -11706,7 +11816,7 @@ export class AgentRegistry {
          atomically. Authoritative viewer-spawn edges are preserved; self-edges
          and cycles are refused. */
       const ownerForPath = (pathname: string, engine: AgentEngine): RegistryConversation | null =>
-        preferredConversationOwner(file, pathOwnersOf(pathname).filter((candidate) =>
+        preferredOwner(pathOwnersOf(pathname).filter((candidate) =>
           file.conversations[candidate.id] === candidate
           && candidate.engine === engine
           && conversationOwnsPath(candidate, pathname)));
@@ -11746,7 +11856,28 @@ export class AgentRegistry {
         file.engineRouting[engine].revision += 1;
       }
       return options?.snapshot === false ? undefined : clone(file);
-    });
+    }, { skipColdKeyInitialization: options?.inventoryPage, deferPendingSupersedence: options?.inventoryPage });
+  }
+
+  /** Inventory pages leave this corpus-wide repair to registry maintenance.
+      The ordinary host mutations still settle their edges atomically. */
+  reconcilePendingSupersedence(): void {
+    this.mutate(commitPendingSupersedenceInFile, { deferPendingSupersedence: true, skipColdKeyInitialization: true });
+  }
+
+  inventoryCatalogCandidates<T extends InventoryCandidate>(observations: readonly T[]): T[] {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair selection requires the SQLite registry");
+    return this.readKeyed(file => {
+      const pathPending = inventoryHasPathPending(file);
+      return observations.filter(observation => inventoryNeedsCatalog(file, observation, store, pathPending));
+    }, { skipColdKeyInitialization: true });
+  }
+
+  inventoryPathPendingStamp(): string {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair stamp requires the SQLite registry");
+    return store.inventoryPathPendingStamp();
   }
 
   conversationForPath(artifactPath: string, options?: { skipColdKeyInitialization?: boolean }): RegistryConversation | null {
@@ -11915,10 +12046,11 @@ export class AgentRegistry {
           if (current?.accountId) return current.accountId;
         }
       }
-      const receipt = registryRowsMatching(file, "receipts", "artifactPath", artifactPath)
-        .find((item) => item.engine === engine);
-      return receipt?.accountId ?? null;
-    });
+      const key = registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath }, { field: "engine", value: engine },
+      ], 1)[0];
+      return key ? file.receipts[key]?.accountId ?? null : null;
+    }, { skipColdKeyInitialization: true });
   }
 
   updateConversationLaunchProfile(
@@ -12252,7 +12384,13 @@ export class AgentRegistry {
 
   /** Both compatibility routes from one read transaction. */
   engineRoutingSnapshot(): RegistryFile["engineRouting"] {
-    return this.readKeyed(file => clone(file.engineRouting));
+    return this.readKeyed(file => clone(file.engineRouting), { skipColdKeyInitialization: true });
+  }
+
+  hasViewerWorkerLaunchPrompt(path: string): boolean {
+    return this.readKeyed(file => registryRowsMatching(file, "receipts", "artifactPath", path).some(receipt =>
+      receipt.purpose === "launch" && receipt.launchProfile.role === "worker" && receipt.state === "completed"),
+    { skipColdKeyInitialization: true });
   }
 
   migrationScope(engine: MigrationEngine, targetId: string): MigrationScopeCounts {

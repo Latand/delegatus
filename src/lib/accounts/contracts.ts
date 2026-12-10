@@ -140,7 +140,8 @@ export interface AccountManager {
   resolveHeadlessSpawn(engine: AccountEngineName, requestedId: string | null, excludedIds: string[], project: string | null, model?: string | null, unavailableIds?: string[]): HeadlessSpawnAvailability;
   /** The one seam every project-owned launch resolves its account through. */
   resolveProjectSpawn(engine: AccountEngineName, request: ProjectSpawnRequest): ProjectSpawnResolution;
-  resolveTranscriptOwner(engine: AccountEngineName, transcript: string): AccountContext | null;
+  resolveTranscriptOwner(engine: AccountEngineName, transcript: string,
+    registry?: { transcriptAccountId(engine: AccountEngineName, transcript: string): string | null }): AccountContext | null;
 }
 
 export function unavailableLimits(): AccountSummary["limits"] {
