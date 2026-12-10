@@ -1,4 +1,5 @@
 import type { ProfileLanguage } from "./contract";
+import { isDeepStrictEqual } from "node:util";
 import descriptor from "../../../../bin/memory-profile-format.json";
 import { SWARM_ROLE_IDS } from "../swarmPack";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS } from "../roleTypes";
@@ -51,6 +52,21 @@ export function parseManifest(text: string) {
     projects[key] = { name: item.name, kind: item.kind };
   }
   return manifest(data.name, data.language, projects);
+}
+
+/** Reconcile independently changed fields and project entries, including removals. */
+export function mergeManifests(base: ReturnType<typeof parseManifest>, local: typeof base, remote: typeof base) {
+  function entry<T>(prior: T, here: T, there: T): T {
+    if (isDeepStrictEqual(here, prior) || isDeepStrictEqual(here, there)) return there;
+    if (isDeepStrictEqual(there, prior)) return here;
+    throw new ProfileError("profile_merge_required", 503);
+  }
+  const projects: ProjectNames = {};
+  for (const key of [...new Set([...Object.keys(local.projects), ...Object.keys(remote.projects)])].sort()) {
+    const value = entry(base.projects[key], local.projects[key], remote.projects[key]);
+    if (value) projects[key] = value;
+  }
+  return manifest(entry(base.name, local.name, remote.name), entry(base.language, local.language, remote.language), projects);
 }
 
 /** Unsupported, personal and shipped scopes have no projection path. */

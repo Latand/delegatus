@@ -3,5 +3,6 @@
   "publicationCheckpoints": 1,
   "publicationCpuAdmission": 1,
   "publicationQueueResume": 1,
-  "publicationQueueRegistration": 1
+  "publicationQueueRegistration": 1,
+  "publicationPrivacyAdmission": 1
 }

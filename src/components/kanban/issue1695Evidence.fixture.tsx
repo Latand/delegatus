@@ -62,7 +62,7 @@ import { reconnectEvidence } from "@/components/voiceCompanion/reconnectEvidence
 import { cancelArrivalPulse, startArrivalPulse } from "@/components/attention/arrivalPulse";
 import { focusHandoffBus } from "@/components/attention/focusHandoffBus";
 import { runFocusTransaction } from "@/components/attention/navigate";
-import { asksYouFixtureLines, asksYouFixtureSetting, reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
+import { reportLogFixturePage } from "@/components/orchestrator/reportLog/reportLogEvidence.fixture";
 import { writeProfile } from "@/components/runtimeProfile";
 import { Viewer } from "@/components/Viewer";
 import { orchestratorLinks } from "./orchestratorArrows";
@@ -533,7 +533,6 @@ const REPORT_AUTHOR_LONG_ROLE = new URLSearchParams(location.search).get("report
    log carries that ask and an older one. Every other scene answers the switch
    off. */
 const ASKS_YOU = SCENARIO === "asks-you";
-const ASKS_YOU_SETTING = { enabled: ASKS_YOU };
 /* The seat's header at its fullest: a mandate a version behind the default,
    so the stale chip draws, a designated incumbent with its effort, account and
    a context past the rotation line, twenty previous seats and a running host
@@ -3983,8 +3982,11 @@ if (PROTO) {
    frames, a taskless round with no review window to open them in. `&decisions=long`
    gives the first seat question a ninety-character title and a long recommended option. */
 const DECISIONS = params.get("decisions");
+/* `&decisions=secrets-long` is the same board with two more requests whose names are long: a file with a
+   54-character name, and a 57-character variable written to the short file `.env`. */
+const SECRETS = DECISIONS === "secrets" || DECISIONS === "secrets-long";
 let secretRequests: import("@/lib/secretRequests/view").SecretRequestView[] = [];
-if (DECISIONS === "secrets") {
+if (SECRETS) {
   const common = {
     project: PROJECT, state: "pending", expiresAt: Date.parse(iso(-55 * MIN)), format: "token", minLength: 12,
     requester: { title: L("Integration stage", "Етап налаштування інтеграції"), engine: "codex", role: "stage",
@@ -3998,6 +4000,12 @@ if (DECISIONS === "secrets") {
       destination: { kind: "file", path: "/workspace/atlas/integrations/report-service/local/report-token.txt", effect: "file-create", git: "ignored" } },
     { ...common, id: `sr_${"2".repeat(32)}`, createdAt: Date.parse(iso(20)), destinationRevision: "b".repeat(64),
       destination: { kind: "env", path: "/workspace/atlas/integrations/report-service/.env", key: "REPORT_SERVICE_TOKEN", effect: "env-add", git: "ignored" } },
+    ...(DECISIONS === "secrets-long" ? [
+      { ...common, id: `sr_${"3".repeat(32)}`, createdAt: Date.parse(iso(30)), destinationRevision: "d".repeat(64),
+        destination: { kind: "file", path: "/workspace/atlas/integrations/report-service/local/remote-desktop-gateway-service-account-credentials.txt", effect: "file-create", git: "ignored" } },
+      { ...common, id: `sr_${"4".repeat(32)}`, createdAt: Date.parse(iso(40)), destinationRevision: "e".repeat(64),
+        destination: { kind: "env", path: "/workspace/atlas/integrations/report-service/.env", key: "REMOTE_DESKTOP_GATEWAY_SERVICE_ACCOUNT_PASSWORD_PRODUCTION", effect: "env-add", git: "ignored" } },
+    ] as const : []),
   ];
   window.addEventListener("fixture-secret-closed", (event) => {
     secretRequests = secretRequests.filter(({ id }) => id !== (event as CustomEvent<string>).detail);
@@ -4033,7 +4041,7 @@ if (DECISIONS) {
       { id: "variant", text: L("Which variant do we build?", "Який варіант будуємо?"), options: [{ label: L("1 — List by project", "1 — Список за проєктами"), recommended: true }, { label: L("2 — Summary and «Show»", "2 — Підсумок і «Показати»") }] },
       { id: "phone", text: L("On the phone: a bottom sheet or a centred window?", "На телефоні: шторка знизу чи вікно по центру?"), options: [{ label: L("Bottom sheet", "Шторка знизу"), recommended: true }, { label: L("Centred window", "Вікно по центру") }] },
     ] }];
-  if (DECISIONS === "secrets") {
+  if (SECRETS) {
     seatRounds.splice(1);
     delete protoRounds["t-search"];
   }
@@ -4402,7 +4410,7 @@ const workerAnswer = (project: string | null) => ({
   project: project ? { key: project, value: workerProject, effective: workerProject ?? workerMachine, source: workerSource() } : null,
   running: { here: project ? workerRunning : null, machine: WORKER_SCENE ? 19 : 0 },
 });
-const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/memory/settings", "/api/memory/source", "/api/asks-you/key", "/api/team", "/api/stop-all"];
+const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/memory/settings", "/api/memory/source", "/api/team", "/api/stop-all"];
 /* Team workspaces (docs/design/workspaces.md §13.9): `?scenario=workspaces` is the Viewer over the rail's
    projects (`&rail=1`) on a team install; `workspaces-team` and `workspaces-page` mount the Team page's
    Workspaces tab and one workspace's page. `&member=1` signs the member in, `&ws=client|research|long|all`
@@ -4719,14 +4727,20 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks", "/api/board/work-time"].includes(url.pathname)) return serverFetch(input, init);
 
+  /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
+  if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
-  if (DECISIONS === "secrets" && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
+  if (SECRETS && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   // #4273's rendered driver owns the board window, the seat reads and the
   // transcript feed, so its loading/opened/missing states come from its response map.
-  if (SCENARIO === "seat-head" && params.get("seat-driver") === "1"
-    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat"))) {
+  // `seat-driver=host-gone` hands the gone-host replacement case the same reads, plus the
+  // runtime snapshot that confirms the host gone and the rotate route whose requests it counts.
+  const seatDriver = SCENARIO === "seat-head" ? params.get("seat-driver") : null;
+  if ((seatDriver === "1" || seatDriver === "host-gone")
+    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat")
+      || (seatDriver === "host-gone" && ["/api/orchestrator/rotate", "/api/runtime/snapshot"].includes(url.pathname)))) {
     return serverFetch(url.pathname + url.search, init);
   }
   if (FIRST_RUN) {
@@ -4770,6 +4784,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     let project = url.searchParams.get("project");
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body));
+      document.documentElement.dataset.workerConfirmation = JSON.stringify(body);
       if (body.project) { project = body.project; workerProject = body.value; }
       else workerMachine = body.value ?? 3;
     }
@@ -4830,7 +4845,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   if (SCENARIO === "service-tier" && url.pathname === "/api/roles") return json({ roles: ROLE_DEFAULTS.map(role => ({ ...role, promptPreview: role.promptScaffold, config: { ...role.config, ...(role.id === "reviewer" ? { serviceTier: "ultrafast" } : {}) }, shipped: { config: role.config } })) });
-  if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings", "/api/asks-you/key", "/api/asks-you"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
+  if (SCENARIO === "memory-settings" && ["/api/telemetry", "/api/memory/settings"].includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (HEADER_MENU && HEADER_ROUTES.includes(url.pathname)) return serverFetch(url.pathname + url.search, init);
   /* The installation's memory source (memory-source-switch.md §3.4): not chosen, unless the driver answers it under `&header=1`. */
   if (url.pathname === "/api/memory/source") return json({ choice: null, phase: null });
@@ -4839,7 +4854,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (SCENARIO === "keys" && url.pathname === "/api/transcribe/backend") return serverFetch(url.pathname + url.search, init);
   /* What the OpenAI key serves (docs/design/openai-key-services.md): `&openai=1` hands the provider routes to the driver's real handlers. */
   if (SCENARIO === "keys" && new URLSearchParams(location.search).has("openai")
-    && (url.pathname === "/api/openai-services" || url.pathname === "/api/voice-companion/settings" || url.pathname === "/api/asks-you")) return serverFetch(url.pathname + url.search, init);
+    && (url.pathname === "/api/openai-services" || url.pathname === "/api/voice-companion/settings")) return serverFetch(url.pathname + url.search, init);
   /* Role memory (docs/design/role-memory.md §3.1): `&rolememory=1` hands the rules window and the card's lesson line to the driver's real routes. */
   if (ROLE_MEMORY && url.pathname.startsWith("/api/role-memory")) return serverFetch(url.pathname + url.search, init);
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
@@ -4884,7 +4899,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     const review = url.searchParams.get("review");
     const round = review ? [...seatRounds, ...Object.values(protoRounds).flat()].find((entry) => entry.id === review) ?? null : undefined;
-    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(DECISIONS === "secrets" ? { secretRequests } : {}),
+    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(SECRETS ? { secretRequests } : {}),
       ...(round === undefined ? {} : { round }) });
   }
   if (url.pathname === "/api/prototype-reviews/telegram" && init?.method === "POST") {
@@ -5109,7 +5124,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.stringify({ ...scoped, ...retiredBoard,
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
-      ...(DECISIONS === "secrets" ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
+      ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
       const required = headers.get("x-llv-files-generation");
@@ -5223,24 +5238,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     /* A seat created a moment ago (the walk's scene) has filed nothing yet. */
     const page = reportLogFixturePage(url, {
       project: PROJECT, github: "acme/atlas", enabled: BRIDGE_SETTING.enabled, knownCards: known, empty: REPORTS_EMPTY || ORCH_WALK,
-      asks: ASKS_YOU ? asksYouFixtureLines(now * 1_000, [
-        { conversationId: exportExplore.conversationId!, path: exportExplore.path, role: "architect", title: exportExplore.title, gist: EXPORT_ASK_GIST, minutesAgo: 7 },
-        { conversationId: searchImpl1.conversationId!, path: searchImpl1.path, role: "builder", title: searchImpl1.title, gist: "Лишити старий індекс ще на добу чи прибрати його одразу після перемикання?", minutesAgo: 170 },
-      ]) : [],
     });
     if (REPORT_AUTHOR_LONG_ROLE && page.entries[0]) {
       page.entries[0].author = { kind: "agent", conversationId: searchImpl1.conversationId!, role: "LongCustomRole".repeat(12) };
     }
     return json(page);
-  }
-  /* "Asks you": the installation's switch and this month's spend. */
-  if (url.pathname === "/api/asks-you") {
-    if (method === "PUT") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { enabled?: unknown };
-      evidence.settingWrites.push({ asksYou: body.enabled });
-      if (typeof body.enabled === "boolean") ASKS_YOU_SETTING.enabled = body.enabled;
-    }
-    return json({ ok: true, ...asksYouFixtureSetting(ASKS_YOU_SETTING.enabled) });
   }
   if (url.pathname === "/api/tasks" && method === "GET") launchAdvance();
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks: OVERVIEW_EMPTY || ORCH_FIRST || (FM_SEAT && !fm.confirmed) || ORCH_WALK ? [] : tasks });

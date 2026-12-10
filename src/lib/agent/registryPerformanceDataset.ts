@@ -125,6 +125,8 @@ export interface RegistryPerformanceDataset {
   /** Delivery ids whose evidence a release must never archive or rewrite. */
   pendingDeliveryIds: string[];
   uncertainDeliveryIds: string[];
+  /** Open deliveries addressed to a synthetic worker that stays live. */
+  livingRecipientDeliveryIds: string[];
   /** Grant-bearing rows a writer touches, with their expected effective lists. */
   grantSubjects: Array<{ collection: "entries" | "receipts"; key: string; servers: string[] }>;
   /** Operation ids of cold and hot deliveries, for keyed lookups. */
@@ -141,6 +143,8 @@ export interface RegistryPerformanceDatasetOptions {
   /** Where the transcripts go: a Codex sessions directory in a sandboxed home.
       Without one every path is invented and nothing is written. */
   sessionsRoot?: string;
+  /** Address two held and two uncertain deliveries to the newest worker. */
+  openDeliveriesToWorker?: boolean;
 }
 
 const ROOT_GRANT = ["viewer", "telegram"];
@@ -359,6 +363,9 @@ export function buildRegistryPerformanceDataset(
   const ownerTemplate = source.deliveryOperationOwners[heldTemplate.command.operationId]!;
   const pendingDeliveryIds: string[] = [];
   const uncertainDeliveryIds: string[] = [];
+  const livingRecipientDeliveryIds = new Set<string>();
+  // The worker-kill control takes the oldest worker. Use the newest one here.
+  const livingIndex = options.openDeliveriesToWorker ? workerIndexes.values().next().value : undefined;
   const coldOperationIds: string[] = [];
   const hotOperationIds: string[] = [];
   const spawnMessages = Math.min(shape.spawnMessages ?? 0, shape.receipts, shape.heldDeliveries);
@@ -370,28 +377,47 @@ export function buildRegistryPerformanceDataset(
     const fromEnd = shape.heldDeliveries - index;
     const state = fromEnd <= shape.uncertainDeliveries ? "delivery-uncertain"
       : fromEnd <= shape.uncertainDeliveries + shape.pendingDeliveries ? "held" : "delivered";
+    const livingRecipient = livingIndex !== undefined && (state === "held" && pendingDeliveryIds.length < 2
+      || state === "delivery-uncertain" && uncertainDeliveryIds.length < 2);
+    const target = conversationId(livingRecipient ? livingIndex : index % count);
+    if (livingRecipient) livingRecipientDeliveryIds.add(key);
     if (state === "delivery-uncertain") uncertainDeliveryIds.push(key);
     else if (state === "held") pendingDeliveryIds.push(key);
     (state === "delivered" ? coldOperationIds : hotOperationIds).push(operationId);
     file.heldDeliveries[key] = {
       ...structuredClone(heldTemplate),
       id: key,
-      conversationId: conversationId(index % count),
+      conversationId: target,
       command: { ...structuredClone(heldTemplate.command), operationId },
       ...(index < spawnMessages ? { clientMessageId: `spawn_performance-launch-${index}` } : {}),
+      ...(livingRecipient ? {
+        runtimeConversationId: target,
+        generationId: state === "held" ? null : uuid(livingIndex),
+        assignedAt: state === "held" ? null : heldTemplate.assignedAt,
+        clientMessageId: key,
+        admissionSeq: livingRecipientDeliveryIds.size,
+      } : {}),
       text: "synthetic delivery text ".repeat(40),
       state,
     };
   }
   for (let index = 0; index < shape.deliveryOperationOwners; index++) {
     const key = operationIdOf(index);
+    const deliveryId = `performance-delivery-${index}`;
+    const reservation = file.heldDeliveries[deliveryId];
     const delivered = index < shape.heldDeliveries - shape.pendingDeliveries - shape.uncertainDeliveries
       || index >= shape.heldDeliveries;
     file.deliveryOperationOwners[key] = {
       ...structuredClone(ownerTemplate),
       command: { ...structuredClone(ownerTemplate.command), operationId: key },
-      conversationId: conversationId(index % count),
-      deliveryId: `performance-delivery-${index}`,
+      conversationId: reservation?.conversationId ?? conversationId(index % count),
+      ...(livingRecipientDeliveryIds.has(deliveryId) && reservation ? {
+        runtimeConversationId: reservation.runtimeConversationId,
+        targetGenerationId: reservation.generationId,
+        clientMessageId: reservation.clientMessageId,
+        admissionSeq: reservation.admissionSeq,
+      } : {}),
+      deliveryId,
       /* A settled owner carries the instant it settled, as settlement writes
          it: retained history ended long before the run. */
       ...(delivered
@@ -515,6 +541,7 @@ export function buildRegistryPerformanceDataset(
       workers,
       pendingDeliveryIds,
       uncertainDeliveryIds,
+      livingRecipientDeliveryIds: [...livingRecipientDeliveryIds],
       grantSubjects,
       coldOperationIds,
       hotOperationIds,

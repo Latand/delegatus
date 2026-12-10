@@ -78,8 +78,8 @@ pipeline a "lane".
 Each stage has a role, such as builder, reviewer, verifier, architect or
 visual critic. The role sets the engine, model and effort the stage runs on,
 and whether it may change the repository. Which engine and model each role
-uses is set in the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Roles: engine and
-model**.
+uses is set in the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Agent
+mapping**.
 
 Each stage ends with a verdict:
 

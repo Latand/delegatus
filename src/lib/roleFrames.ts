@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ROLE_IDS, type RoleId } from "@/lib/roles/types";
 
 /*
@@ -82,12 +83,28 @@ export function roleFromWord(word: string | null | undefined): RoleId | null {
   return null;
 }
 
+/** The role a seat plays: Legatus's own seat is Legatus, every project's seat
+    is its orchestrator. The one place that tells them apart, by the seat's
+    project; a surface that does not know the project names the orchestrator. */
+export type SeatRole = Extract<FrameRole, "orchestrator" | "legatus">;
+export function seatRole(project: string | null | undefined): SeatRole {
+  return project && isLegatusProject(project) ? "legatus" : "orchestrator";
+}
+
+/** A seat's name in the interface: «Legatus» for Legatus's seat, «Orchestrator» for a project's. */
+export function seatTitleKey(project: string | null | undefined): "legatus.title" | "orchPanel.title" {
+  return seatRole(project) === "legatus" ? "legatus.title" : "orchPanel.title";
+}
+
 export interface FrameRoleInput {
   /** The conversation holds the project's orchestrator seat. */
   seat?: boolean;
+  /** The seat's project, when the surface knows it and the file does not carry it. */
+  project?: string | null;
   /** The pipeline stage the conversation is an attempt of, when it is one. */
   stage?: { kind?: string; role?: { roleId?: string | null } | null } | null;
   file?: {
+    project?: string | null;
     seat?: boolean | null;
     flow?: { flowRole?: string | null } | null;
     durableLineage?: {
@@ -101,7 +118,8 @@ export interface FrameRoleInput {
  * Which role's frame a conversation wears. In order:
  *
  *  1. the orchestrator seat designation (the panel, or a file the registry
- *     marks as a live seat host);
+ *     marks as a live seat host): `legatus` when the seat's project is
+ *     Legatus's own (`seatRole`), `orchestrator` otherwise;
  *  2. a review-loop side: the reviewer rounds of a loop are reviewers and its
  *     implementer is the builder, whatever the stage's role preset says —
  *     one review-loop stage holds both;
@@ -112,10 +130,11 @@ export interface FrameRoleInput {
  *     unknown role word, a subagent.
  */
 export function conversationFrameRole(input: FrameRoleInput): FrameRole {
-  if (input.seat || input.file?.seat) return "orchestrator";
+  const project = input.project ?? input.file?.project ?? null;
+  if (input.seat || input.file?.seat) return seatRole(project);
   const lineage = input.file?.durableLineage ?? null;
   const memberships = lineage?.memberships ?? [];
-  if (memberships.some((membership) => membership.kind === "orchestrator")) return "orchestrator";
+  if (memberships.some((membership) => membership.kind === "orchestrator")) return seatRole(project);
   const loopSide = roleFromWord(input.file?.flow?.flowRole)
     ?? roleFromWord(memberships.find((membership) => membership.kind === "flow")?.role);
   if (loopSide) return loopSide;

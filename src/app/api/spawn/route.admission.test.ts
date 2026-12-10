@@ -399,6 +399,7 @@ test("spawn admission grants only fresh deployers with a verified launcher, proj
       { name: "root", launcher: operatorLauncher, granted: true },
       { name: "direct", capability: worker.capability },
       { name: "forged", launcher: seatLauncher, capability: worker.capability },
+      { name: "update-panel-body", launcher: { kind: "update-panel", updateId: "failed-deployment" } },
       { name: "deputy", launcher: { kind: "seat", conversationId: deputy.conversationId } },
       { name: "wrong-seat", launcher: { kind: "seat", conversationId: worker.conversationId } },
       { name: "wrong-root", launcher: { kind: "operator-session", conversationId: worker.conversationId } },
@@ -430,6 +431,24 @@ test("spawn admission grants only fresh deployers with a verified launcher, proj
       } else {
         expect(receipt, scenario.name).toHaveProperty("deployGrant", null);
       }
+    }
+
+    const grantedBy = { kind: "update-panel", updateId: "failed-deployment" } as const;
+    for (const [name, target, expected] of [["approved", sha, 202], ["unapproved", "b".repeat(40), 409]] as const) {
+      const request = agentRequest(controlCapability, {
+        cwd, engine: "codex", ["prompt"]: "Recover the approved update", clientAttemptId: `update-agent-fixture-${name}`,
+        role: "deployer", roleParams: { sha: target, mode: "deploy" }, confirm: "deploy", project,
+      });
+      request.headers.set("sec-fetch-site", "same-origin");
+      request.headers.set("origin", "http://127.0.0.1:8898");
+      for (const [header, value] of Object.entries(internalServiceHeaders("orchestrator"))) request.headers.set(header, value);
+      const response = await POST.withDependencies(request, { ...dependencies(cwd),
+        deployerGrant: () => ({ project, revision: sha.toLowerCase(), grantedBy }),
+      });
+      expect(response.status).toBe(expected);
+      const receipt = store.spawnReceiptForClientAttempt(`update-agent-fixture-${name}`);
+      if (expected === 202) expect(receipt?.deployGrant).toMatchObject({ project, revision: sha.toLowerCase(), grantedBy });
+      else expect(receipt).toBeNull();
     }
   } finally {
     if (previous === undefined) delete process.env.LLV_VIEWER_CANONICAL_REMOTE;

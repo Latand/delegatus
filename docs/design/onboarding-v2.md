@@ -243,8 +243,13 @@ The words "this computer" are true only in a browser on the computer that
 runs Delegatus. In a browser on another device the same sentences say "the
 computer running Delegatus": the welcome's list heading, the first line of
 what follows, and Antigravity's terminal instruction. A phone is always
-another device. The signal is the one the plan step's "browser on another
-device" state reads (section 6.3).
+another device. The signal is the page's own address: "this computer" holds
+when the page was reached at a loopback host on a screen that is not a phone
+(`useOnHost` in `src/components/onboarding/ProgramRowParts.tsx`). The plan
+step has no "browser on another device" state any more: since 2026-12-02 the
+ChatGPT plan route no longer reads Host, and a browser on another computer
+finishes the sign-in by pasting an address (`docs/design/sign-in-with-chatgpt.md`
+§8.4), so nothing on the server tells the welcome where the browser runs.
 "Agents" leaves the later list because Roles is now a numbered step; the same
 table stays in the menu under "Agent mapping". Telegram keeps its place before
 Orchestrator when a bot is connected.
@@ -492,9 +497,12 @@ in, and writes the adjustment when the person presses Continue.
 
 1. Its shipped engine is signed in: the row keeps its shipped runtime.
 2. Otherwise it moves to the first signed-in engine it may run on, in the
-   order Claude, Codex, Antigravity, with the model and effort that
+   order Claude, then Codex, with the model and effort that
    `equivalentConfig` (`src/lib/roles/equivalents.ts:136`) already defines for
-   that pair.
+   that pair. Antigravity (Gemini) is never a landing of the rule: a role runs
+   there only after the person confirms that row (2026-12-09, the operator's
+   rule after a builder row reached Gemini unasked). The confirmation names the
+   rows and Gemini, and the server refuses the write without it.
 3. A row locked to an engine that is missing stays where it is and says what
    it needs. The visual critic is locked to Claude
    (`src/lib/roles/locks.ts`); the orchestrator runs on Claude or Codex only.
@@ -506,7 +514,7 @@ What that gives:
 | Claude and Codex (with or without Antigravity) | every row on its shipped runtime |
 | Claude only | the 10 Codex rows move to their Claude equivalents |
 | Codex only | 8 Claude rows move to Codex; the visual critic stays on Claude and reads "needs Claude" |
-| Antigravity only | 17 rows move to Antigravity; the visual critic and the orchestrator stay and say what they need |
+| Antigravity only | nothing moves; every row whose engine is out stays and says what it needs |
 | Nothing | the shipped table, with one sentence saying nothing is signed in |
 
 Several accounts of one engine do not change the mapping: which account a role
@@ -547,7 +555,7 @@ statement about OpenAI are in
 | Route | What it needs | What it serves | Who pays |
 |---|---|---|---|
 | The Codex account's own ChatGPT sign-in | a Codex account signed in with ChatGPT | Codex agents; a whole Voice Delegatus call on the `codex` backend; recorded dictation on the `chatgpt` backend | the subscription, on every paid tier |
-| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on the computer that runs Delegatus; Delegatus's own grant | the text delegation turns of a call the owner starts on the API voice backend (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
+| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on any computer (from another one, the person pastes the address of the page reached after sign-in); Delegatus's own grant, separate from the Codex accounts | the text delegation turns of a call the owner starts on the API voice backend (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
 | A key of an API project linked to the plan's API credits | Pro or Business, at least seven days old; the subscriber claims the credits and creates the key | read aloud, Asks you, Memory in chats, Learned rules, live dictation, the audio of the API voice backend | the plan's monthly credits (Pro: 100, 200 or 500 dollars by tier) until they are spent, then the organization's own billing |
 | Any other OpenAI API key | a key pasted by the person | the same six uses | the person's API balance |
 
@@ -708,7 +716,7 @@ and tested by the slice that builds the step (section 12, slice 5).
 | Connected (slice 6) | the one-time line "You're using your ChatGPT plan" with "Got it", and "Manage usage" |
 | The plan's limit is reached (slice 6) | the limit in words and "Manage usage" as the filled button, as OpenAI's guidelines for this sign-in ask |
 | No ChatGPT subscription | the step is under "Later, any time"; the plan group waits and offers "Go to accounts"; the key block and its group work |
-| Browser on another device (slice 6) | "Open Delegatus in a browser on the computer that runs it to sign in with ChatGPT." The key field and every switch work from anywhere |
+| Browser on another device (slice 6) | Sign-in runs as on the host; after it, the person copies the address of the error page the tab shows and pastes it into the field the sign-in row offers (`docs/design/sign-in-with-chatgpt.md` §8.4). The key field and every switch work from anywhere |
 | The plan sign-in absent or off in this build | everything except item 3 of section 6.3; this is the step as slices 1 to 5 ship it |
 
 The step is skippable like every other: "Skip for now" is its footer button
@@ -1194,8 +1202,9 @@ step to the list and touches none of the files that pull request rewrites.
     Claude Code, Codex or Antigravity has a signed-in account, and the
     visited step's warning mark in the list follows the same rule.
   - *This computer.* True when the page was reached at a loopback address on
-    a screen that is not a phone, the signal `/api/chatgpt-plan` already
-    reads; otherwise the sentence names the computer running Delegatus. The
+    a screen that is not a phone (`useOnHost`, read in the browser; the
+    ChatGPT plan route stopped reading Host on 2026-12-02); otherwise the
+    sentence names the computer running Delegatus. The
     welcome's list heading, the sentence over the commands to paste, and the
     Antigravity and Copilot sentences all follow that one rule, so a frame
     names the computer one way.
@@ -1516,7 +1525,8 @@ step to the list and touches none of the files that pull request rewrites.
     `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
     are replaced by the same facts on the Roles step and one case that the
     orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
-    the banner with Antigravity alone. A row sent back to its shipped
+    the banner withheld with Antigravity alone, and the confirmation before a
+    row moves onto Antigravity. A row sent back to its shipped
     engine keeps its memory cap, in both files.
   - *Cases past Accounts with one engine signed in*, in
     `OnboardingDialog.dom.test.tsx`. The file's default catalog
@@ -1596,14 +1606,14 @@ step to the list and touches none of the files that pull request rewrites.
   component that the Keys row and the step both draw; `ChatGptPlanStep.tsx`;
   the two language files. `/api/chatgpt-plan` is used as it is.
 - **Every state of that lane has a place.** `PlanState`
-  (`src/lib/chatgptPlan/public.ts:4`) has twelve members:
+  (`src/lib/chatgptPlan/public.ts`) has eleven members since sign-in works
+  without a setting (`docs/design/sign-in-with-chatgpt.md` §8.2):
 
   | Members | In the step |
   |---|---|
-  | `off_staging`, `off_unconfigured`, `off_unsupported_platform` | item 3 is absent |
-  | `remote_browser` | the sentence about a browser on the host |
+  | `off`, `off_staging`, `off_unsupported_platform` | item 3 is absent |
   | `not_connected`, `plan_disabled`, `reconnect_required` | the button, with that lane's sentence for the state |
-  | `connecting` | "Finish signing in in the browser tab." and Cancel |
+  | `connecting` | "Finish signing in in the browser tab." and Cancel; with `awaitingCallback`, the address field for a browser on another computer |
   | `connected` | the one-time line, "Got it", "Manage usage" |
   | `plan_limit` | the limit in words, "Manage usage" filled |
   | `retry_later`, `error` | the button and the reason in words |

@@ -23,8 +23,15 @@ import { releaseControllerForSources } from "@/lib/release/production";
 import type { ReleaseController } from "@/lib/release/run";
 import { runSeatAutoRotation, type SeatAutoRotationPorts } from "./seatAutoRotation";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
-import type { SeatCommandResult } from "@/lib/orchestrator/seatCommand";
-import { recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRevivalBackoffMs, hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS, type SeatHostRecovery, type SeatHostRecoveryPorts } from "./seatHostRecovery";
+import type { executeOrchestratorRotation, SeatCommandResult } from "@/lib/orchestrator/seatCommand";
+import {
+  recoverFailedSeatDeliveries, seatHostRecoveryKey, seatHostRecoveryCard, seatHostRecoveryLossReason, seatHostRevivalBackoffMs,
+  hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
+  type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
+} from "./seatHostRecovery";
+import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
+import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
 import { openSeatAuthIncident } from "./seatAuthIncident";
 import { curationForSweep, productionCurationController, type CurationController } from "@/lib/memory/curation/run";
@@ -40,8 +47,8 @@ import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { deliverConversationMessage, type DeliveryOutcome } from "@/lib/delivery";
-import { canonicalOrchestratorProject, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
-import { recordSeatProjectSuccessions } from "@/lib/orchestrator/seatProjectIdentity";
+import { canonicalOrchestratorProject, orchestratorSeatFor, type StillbornSeatRollback } from "@/lib/orchestrator/seats";
+import { recordSeatProjectSuccessions, resolveSeatProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, runtimeIdempotencyKeyAdmissible } from "@/lib/runtime/contracts";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { createTask, patchTask } from "@/lib/tasks/commands";
@@ -98,6 +105,7 @@ import {
 } from "./seatTickRefusal";
 import { SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickRefusalRun } from "./types";
 import type {
+  SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
   SeatTickOutstandingWake,
@@ -502,7 +510,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       placement: "unplaced",
       // New facts have independent receipts even while a completed fact's receipt remains.
       clientRequestId: monitorClientRequestId(`${card.ref}:${project}:${cardFact(card)}`),
-    }, state.recentCreates);
+    }, state.recentCreates, { allowBoardOverflow: card.ref === "seat-recovery-blocked" });
     if (!created.ok) return { state: absorbed ? state : undefined, result: false };
     if (created.replay) return unchanged;
     return { state: { tasks: created.tasks, recentCreates: created.recentCreates }, result: true };
@@ -1276,7 +1284,7 @@ async function reconcileOutstandingWake(context: {
        still the one it was prepared for. A row that moved on belongs to the
        controller that moved it; a seat that moved is the next check's to
        release. */
-    if (context.refreshWake && state.accounting && !wake.dispatch?.legacy) {
+    if (context.refreshWake && state.accounting) {
       const payload = await context.refreshWake(state, wake);
       const accounting = tickAccounting(state.accounting.filename, context.project);
       const fresh = accounting.readState();
@@ -1498,6 +1506,16 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
   return guardedSeatTickPort(new SeatTickAccounting(filename, project), "accounting");
 }
 
+/** The quota path's rotation port. This controller already loads the seat
+ * command module lazily; the quota module, which the runtime delivery
+ * controller imports, must not reference it at all. */
+const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
+  (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
+const reconcileQuotaPendingRotation = async (project: string) =>
+  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project);
+const SEAT_QUOTA_CARD = "seat-quota-recovery";
+const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
+
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
 // Bind the admitted token across awaits before transport as well as inside it.
@@ -1550,6 +1568,8 @@ async function runSeatTickCheckWithJournal(
       work.source("liveness", () => target.liveness(...args), []);
     if (key === "workerAsks" && target.workerAsks) return (...args: Parameters<NonNullable<SeatTickSources["workerAsks"]>>) =>
       work.source("workerAsks", () => target.workerAsks!(...args), null);
+    if (key === "capacityGovernor" && target.capacityGovernor) return (...args: Parameters<NonNullable<SeatTickSources["capacityGovernor"]>>) =>
+      work.source("capacityGovernor", () => target.capacityGovernor!(...args), undefined);
     if (key === "recordRuleReports" && target.recordRuleReports) return (project: string, at: string) =>
       work.source("recordRuleReports", () => target.recordRuleReports!(project, at), undefined);
     if (key === "prepareRead" && target.prepareRead) return async () => {
@@ -1802,8 +1822,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     }) };
   const text = payload.text;
   if (renderedVerdict.kind === "wake") {
+    renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
-      renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
       renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true,
         after: seatTickCatchUpItemCursor(payload.items.at(-1)!) };
     }
@@ -1900,6 +1920,8 @@ async function check(
     /* Who stopped the lost host, when anyone did: the current exit receipt, or
        the one the registry retained after reclaiming it. */
     let stop: string | null = null;
+    /* When the host's own receipts say it went away: its exit, else the stop that preceded it. */
+    let lostAt: string | null = null;
     try {
       await yieldToRuntime();
       const rows = await sources.liveness({ conversationId: seat.conversationId, stallAfterMs: policy.stallAfterMs, limit: 1 });
@@ -1909,14 +1931,32 @@ async function check(
         && (row.reason === "host_gone_turn_settled" || row.reason === "host_gone_turn_open");
       live = row?.host?.state === "alive";
       if (row) detail = `${row.host?.state ?? "unknown"}/${row.reason}`;
-      if (deadHost) stop = (row?.hostExit ?? row?.previousHostExit)?.stop?.path ?? null;
+      if (deadHost) {
+        const exit = row?.hostExit ?? row?.previousHostExit;
+        stop = exit?.stop?.path ?? null;
+        const receipts = [exit?.exit?.at, exit?.stop?.at].filter((at): at is string => typeof at === "string" && Number.isFinite(Date.parse(at)));
+        lostAt = receipts.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+        if (stop === ORPHANED_HOST_REAP) {
+          // A stop receipt by itself only proves the native root exited. The
+          // reaper records domain retirement after checking the namespace init.
+          deadHost = false;
+          const registry = sources.registry();
+          const conversation = registry.conversation(seat.conversationId as never);
+          const generation = conversation?.generations.at(-1);
+          const domain = generation && conversation ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id })
+            ?.structuredHost?.signalDomain : undefined;
+          deadHost = row?.verified === true && row.reason === "host_gone_turn_settled" && domain?.retired === true
+            && !!exit?.process.bootEpoch && sameRecordedProcessIdentity(domain.native, exit.process);
+          if (!deadHost) detail = "orphan reap lacks verified retirement evidence for this host";
+        }
+      }
     } catch { detail = "host evidence unreadable"; }
     const current = () => {
       const active = sources.seatFor(canonical).active;
       return !!active && active.conversationId === seat.conversationId && active.seatEpoch === seat.seatEpoch
         && observed !== null && recoveryIdentity(seat.conversationId)?.identity === observed.identity;
     };
-    return { deadHost, live, detail, stop, current };
+    return { deadHost, live, detail, stop, lostAt, current, retirementUnverified: stop === ORPHANED_HOST_REAP && !deadHost };
   };
   let openingReachability: { conversationId: string; seatEpoch: number; observation: Awaited<ReturnType<typeof hostReachabilityFor>> } | null = null;
   let admissionDetail: string | null = null;
@@ -1925,10 +1965,15 @@ async function check(
     let identity = observed?.identity ?? null;
     let deadHost = false;
     let hostVerdict = "MCP available";
+    const openingObservation = openingReachability?.conversationId === seat.conversationId
+      && openingReachability.seatEpoch === seat.seatEpoch ? openingReachability.observation : null;
+    if (openingObservation?.retirementUnverified) {
+      admissionDetail = openingObservation.detail;
+      return null;
+    }
     if (requireDeadHost || mcpHealthFor(seat, sources.now()).status === "dead") {
       // A failed revival needs new evidence about the host it just attempted.
-      const reachability = !requireDeadHost && openingReachability?.conversationId === seat.conversationId && openingReachability.seatEpoch === seat.seatEpoch
-        ? openingReachability.observation : await hostReachabilityFor(seat, observed);
+      const reachability = (!requireDeadHost && openingObservation) || await hostReachabilityFor(seat, observed);
       deadHost = reachability.deadHost && reachability.current();
       hostVerdict = reachability.detail;
     }
@@ -1967,10 +2012,20 @@ async function check(
   };
   let retryAdmission: Awaited<ReturnType<typeof admissionFor>> = null;
   let recoveryDetail: string | null = null;
+  let orphanRevivalOwnsTick = false;
+  let projectNameForAlarm: string | undefined;
+  const alarmProjectName = () => projectNameForAlarm ??= seatAlarmProjectName(canonical, () => resolveSeatProject(canonical, undefined, undefined,
+    { reconcileExistingSeats: false, includeActiveSeats: false }).displayName);
+  /** The words a failed-revival card uses for this seat: its role, project and first-loss time. */
+  const revivalCardContext = (record: SeatHostRecovery) => {
+    const alarm = readState(canonical).hostRecoveryAlarm;
+    const same = alarm?.conversationId === record.conversationId && alarm.seatEpoch === record.seatEpoch;
+    return { project: canonical, projectName: alarmProjectName(), lostAt: same ? alarm?.lostAt ?? alarm?.since : undefined };
+  };
   /** Closes the open card of a host-loss revival that failed or whose hosts
       keep getting lost. True when the board took the resolution. */
   const closeHostLossNotice = (record: SeatHostRecovery, at: string): boolean => {
-    try { return ensureCard(canonical, { ...seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk"), state: "resolved" }, at); }
+    try { return ensureCard(canonical, { ...seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), state: "resolved" }, at); }
     catch { return false; /* A stale open notice is closed by hand or by the next settlement. */ }
   };
   const persistRecovery = async (record: SeatHostRecovery) => {
@@ -1988,7 +2043,7 @@ async function check(
   const tellRecovery = async (record: SeatHostRecovery) => {
     if (record.told) return;
     try {
-      if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk"), record.at))
+      if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), record.at))
         await persistRecovery({ ...record, told: true });
     } catch { /* The durable notice is retried by the next ordinary check. */ }
   };
@@ -2103,8 +2158,17 @@ async function check(
       return;
     }
     const previous = readState(canonical).hostRecovery;
-    // A rotation that is still settling owns this epoch's recovery.
-    if (previous?.state === "pending" && previous.seatEpoch === seat.seatEpoch) return;
+    const orphanReaped = reachability.stop === ORPHANED_HOST_REAP;
+    // Host-only recovery can displace an undispatched nudge after the orphan
+    // reaper verified host loss. An attempted send retains its original owner.
+    const undispatchedNudge = orphanReaped && previous?.incoming?.phase === "nudge" && !previous.incoming.dispatchPhase;
+    if (previous?.state === "pending" && previous.seatEpoch === seat.seatEpoch && !undispatchedNudge) return;
+    const stillDesignated = () => {
+      const { active, pending } = sources.seatFor(canonical);
+      return !pending && active?.seatEpoch === seat.seatEpoch && active.conversationId === seat.conversationId;
+    };
+    if (!stillDesignated() || !reachability.current()) return;
+    orphanRevivalOwnsTick = orphanReaped;
     const id = seatHostRecoveryKey(canonical, seat.seatEpoch, `host-loss:${seat.conversationId}`);
     const now = sources.now();
     const same = previous?.id === id ? previous : null;
@@ -2123,9 +2187,7 @@ async function check(
       assertSeatTickWork();
       assertTraffic();
       if (activeDrain()) throw new DeliveryAdmissionRefusedError("AUTO_UPDATE_DRAIN");
-      const active = sources.seatFor(canonical).active;
-      if (!active || active.seatEpoch !== seat.seatEpoch || active.conversationId !== seat.conversationId)
-        throw new DeliveryAdmissionRefusedError("seat-rotated");
+      if (!stillDesignated()) throw new DeliveryAdmissionRefusedError("seat-rotated");
       if (seatRequestControlled(canonical, seat, new Date(now).toISOString())) throw new DeliveryAdmissionRefusedError("seat-controlled");
     };
     let state: "revived" | "unrevived" | "unstable";
@@ -2154,6 +2216,7 @@ async function check(
       state = "unrevived";
       detail = error instanceof Error ? error.message : "host revival failed";
     }
+    if (!stillDesignated()) return;
     const at = new Date(sources.now()).toISOString();
     const record: SeatHostRecovery = { id, conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, at, state,
       detail: redactMonitorText(detail).slice(0, 500), told: false, attempts, ...(lost ? { lost } : {}),
@@ -2163,6 +2226,81 @@ async function check(
     // Later admission in this check must observe the host it just started.
     if (state !== "unrevived") openingReachability = null;
     recoveryDetail = `seat host revival: ${state} (attempt ${attempts}); ${record.detail}`;
+  };
+  // Alert at the first check with a recovery fence. Incoming recovery's
+  // failure-streak timer governs dispatch, so a series of unconfirmed
+  // deliveries can never be required to satisfy it before alerting.
+  const reconcileHostRecoveryAlarm = async (
+    seat: { conversationId?: string | null; seatEpoch: number } | null,
+    reachability: Awaited<ReturnType<typeof hostReachabilityFor>> | null,
+  ) => {
+    await seatTickMutation("hostRecoveryAlarm", () => {
+      const active = sources.seatFor(canonical).active;
+      if (active?.conversationId !== seat?.conversationId || active?.seatEpoch !== seat?.seatEpoch) return;
+      const fresh = readState(canonical);
+      const prior = fresh.hostRecoveryAlarm;
+      const sameSeat = prior && active && prior.conversationId === active.conversationId && prior.seatEpoch === active.seatEpoch;
+      const recovery = fresh.hostRecovery;
+      const sameRecovery = !!active && recovery?.conversationId === active.conversationId && recovery.seatEpoch === active.seatEpoch;
+      /* The registry identity behind `current()` is read only when this check
+         has something to decide from it: an unverified retirement, an alarm
+         already standing, or a failed revival. A healthy check reads nothing more. */
+      const needsProbe = !!reachability && (reachability.retirementUnverified || !!prior || (sameRecovery && recovery?.state === "unrevived"));
+      const currentProbe = needsProbe && reachability?.current() ? reachability : null;
+      let reason: SeatHostRecoveryAlarm["reason"] | undefined;
+      if (active?.conversationId) {
+        if (currentProbe?.retirementUnverified) reason = "orphan-retirement";
+        else if (!currentProbe?.live && sameRecovery && recovery?.state === "unrevived") reason = "host-claim";
+        else if ((sources.registry().incomingDeliveryHealth?.(active.conversationId)?.uncertain ?? 0) > 0)
+          reason = "unverified-delivery";
+        else if (sameSeat && prior?.reason === "orphan-retirement" && !currentProbe?.live && !currentProbe?.deadHost)
+          reason = prior.reason;
+      }
+      const at = new Date(sources.now()).toISOString();
+      /* A loss that already ended in a confirmed recovery is over: a new one
+         starts its own first-loss time instead of inheriting the old one. */
+      const episode = sameSeat && !prior?.recoveredAt ? prior : undefined;
+      const lossTimes = reason && seatHostRecoveryLossReason(reason) ? (() => {
+        const receipt = currentProbe?.lostAt && Date.parse(currentProbe.lostAt) < Date.parse(at) ? currentProbe.lostAt : at;
+        return { lostAt: episode?.lostAt ?? receipt, lastLostAt: at };
+      })() : null;
+      /* Recovered only on this check's own evidence: an identity-matched live
+         host after a recorded loss, with no revival record still open or
+         awaiting its settle window. */
+      const settled = !sameRecovery || (!!recovery && !hostLossNoticeOpen(recovery.state)
+        && (recovery.state !== "revived" || !recovery.attempts || !!recovery.confirmedAt));
+      const recoveredAt = reason === "unverified-delivery" && sameSeat && prior?.lostAt
+        ? prior.recoveredAt ?? (currentProbe?.live === true && !currentProbe.retirementUnverified && settled ? at : undefined) : undefined;
+      const alarm: SeatHostRecoveryAlarm | undefined = reason && active?.conversationId ? { conversationId: active.conversationId,
+        seatEpoch: active.seatEpoch, reason, since: (sameSeat ? prior?.since : undefined) ?? at,
+        ...(lossTimes ?? (sameSeat && prior?.lostAt ? { lostAt: prior.lostAt, ...(prior.lastLostAt ? { lastLostAt: prior.lastLostAt } : {}) } : {})),
+        ...(recoveredAt ? { recoveredAt } : {}) } : undefined;
+      const publishCard = (notice: SeatHostRecoveryAlarm, state: "open" | "resolved") => ensureCard(canonical, {
+        ref: "seat-recovery-blocked", kind: "host-recovery", state,
+        detail: seatRecoveryAlarmBoardText(notice, canonical, alarmProjectName(), sources.now()),
+        record: `${notice.since} ${notice.reason} (seat epoch ${notice.seatEpoch})`,
+      }, at);
+      // A claim failure normally has its own host-loss card. Use the alarm
+      // card when that write was refused, including on a full project board.
+      const sameAlarm = sameSeat && prior?.reason === alarm?.reason;
+      if (!legatus && alarm && (alarm.reason !== "host-claim" || !recovery?.told))
+        alarm.card = sameAlarm && prior?.card === "open" ? "open" : "owed";
+      if (prior?.card && !alarm?.card && !publishCard(prior, "resolved")) return;
+      const identity = (row?: SeatHostRecoveryAlarm) => JSON.stringify(row ? [row.conversationId, row.seatEpoch, row.reason, row.since,
+        row.card ?? null, row.lostAt ?? null, row.lastLostAt ?? null, row.recoveredAt ?? null] : null);
+      if ((alarm || prior) && identity(alarm) !== identity(prior))
+        writeState(canonical, { ...fresh, hostRecoveryAlarm: alarm });
+      if (alarm?.card === "owed" && publishCard(alarm, "open")) {
+        const latest = readState(canonical);
+        const held = latest.hostRecoveryAlarm;
+        if (held?.card === "owed" && held.since === alarm.since && held.reason === alarm.reason
+          && held.conversationId === alarm.conversationId && held.seatEpoch === alarm.seatEpoch)
+          writeState(canonical, { ...latest, hostRecoveryAlarm: { ...held, card: "open" } });
+      }
+    }).catch(error => {
+      assertSeatTickWork();
+      console.error("[seat tick] host recovery alarm write deferred", error instanceof Error ? error.name : "unknown");
+    });
   };
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
@@ -2425,8 +2563,11 @@ async function check(
   // still proceeds below. An incremental verification is a visible hold.
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical); }
-  catch { quotaHeld = true; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
+  let quotaReason: SeatQuotaWaitReason = "capacity";
+  const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+  catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
 
@@ -2436,7 +2577,13 @@ async function check(
      the gather pages from and starts the hourly bound, and a rotation means
      taking the payload back out of the queue the row carried it across the
      rotation for. */
-  if (legatus && sources.seatFor(canonical).active?.conversationId) {
+  const governorSeat = legatus ? sources.seatFor(canonical).active : null;
+  if (governorSeat?.conversationId) {
+    try { await sources.capacityGovernor?.(canonical, governorSeat.conversationId, governorSeat.seatEpoch); }
+    catch (error) {
+      assertSeatTickWork();
+      console.error("[seat tick] capacity governor deferred", redactMonitorText(error instanceof Error ? error.message : "unknown error"));
+    }
     await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
   }
   const opening = sources.now();
@@ -2476,12 +2623,15 @@ async function check(
       opened = seatTickStateForEpoch(readState(canonical), openingSeat.seatEpoch);
     }
     if (reachability.deadHost && reachability.current() && !quotaHeld && !activeDrain()) {
+      await reconcileHostRecoveryAlarm(openingSeat, reachability);
       await reviveSeveredSeat({ ...openingSeat, conversationId: openingSeat.conversationId }, reachability);
       opened = seatTickStateForEpoch(readState(canonical), openingSeat.seatEpoch);
     }
     // Later writes start from this row, so it carries what settlement stored.
     if (await settleHostLoss(openingSeat, reachability)) opened = seatTickStateForEpoch(readState(canonical), openingSeat.seatEpoch);
   } else if (await settleHostLoss(null, null)) opened = seatTickStateForEpoch(readState(canonical), null);
+  await reconcileHostRecoveryAlarm(openingSeat, openingReachability?.observation ?? null);
+  opened = seatTickStateForEpoch(readState(canonical), openingSeat?.seatEpoch ?? null);
   /* Whether the project came into this check with anything its card could be
      describing — so a check that finds it all gone closes the card, and a
      project that never had one asks nothing of the board. The refusal run is
@@ -2564,23 +2714,71 @@ async function check(
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
 
+  const quotaCard = (open: boolean, detail: string, at: string) => {
+    if (legatus) return;
+    const state = readState(canonical);
+    if (!open && state.quotaAlarmPending === false) return;
+    // Record the obligation before the board write so an interruption or a
+    // refused close can be reconciled on the next tick.
+    const card = { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail } as const;
+    if (!open && state.quotaAlarmPending === undefined
+      && !standingSeatTickCard(loadTasksForList(statePath("tasks.json")), canonical, card)) {
+      writeState(canonical, { ...state, quotaAlarmPending: false });
+      return true;
+    }
+    if (!state.quotaAlarmPending) writeState(canonical, { ...state, quotaAlarmPending: true });
+    const updated = ensureCard(canonical, card, at);
+    if (open || !updated) return false;
+    writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
+    return true;
+  };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
-    const detail = `Seat quota recovery retains the unanswered request. ${quotaDiagnostic ?? quota?.reason ?? "Capacity or control evidence pending"}; provider reset ${quota?.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}`;
-    ensureCard(canonical, { ref: "seat-quota-recovery", kind: "host-recovery", state: "open", detail }, new Date(sources.now()).toISOString());
-    const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
-      seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
+    const active = sources.seatFor(canonical).active;
+    const replaced = quotaIncumbent && active?.path && active.seatEpoch !== quotaIncumbent.seatEpoch;
+    const owed = (quota?.state === "owed" || quota?.state === "submitted") && quota.seat.seatEpoch === active?.seatEpoch;
+    const detail = replaced ? "Seat changed during quota recovery. Pending input follows the normal seat handoff."
+      : [SEAT_QUOTA_WAIT, quotaDiagnostic ?? (owed ? quota.reason : "Capacity or control evidence pending."),
+        owed ? `The unanswered request is retained. Provider reset ${quota.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}.` : null].filter(Boolean).join(" ");
+    const at = new Date(sources.now()).toISOString();
+    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at));
+    if (legatus) await seatTickMutation("quota alarm", () => {
+      const state = readState(canonical);
+      const current = sources.seatFor(canonical).active;
+      if (current?.seatEpoch !== active?.seatEpoch) return;
+      const quotaAlarm = !replaced && active?.conversationId ? { seatEpoch: active.seatEpoch, reason: quotaReason } : undefined;
+      if (state.quotaAlarm?.seatEpoch !== quotaAlarm?.seatEpoch || state.quotaAlarm?.reason !== quotaAlarm?.reason) {
+        writeState(canonical, { ...state, quotaAlarm, lastCheckAt: at });
+      }
+    });
+    const record: SeatTickRunRecord = { schemaVersion: 1, at, project: canonical,
+      seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
     appendRecord(record); return record;
   }
+  if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
+    await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
+    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending };
+  }
+  if (sources.recoverQuota && legatus && readState(canonical).quotaAlarm) {
+    await seatTickMutation("quota alarm", () => writeState(canonical, { ...readState(canonical), quotaAlarm: undefined }));
+    settled = { ...settled, quotaAlarm: undefined };
+  }
 
   let incomingRecoveryRecord: SeatHostRecovery | undefined;
-  const failedDeliveryRecovery = await recoverFailedSeatDeliveries({ project: canonical, sources,
+  // Keep the host-only attempt and its backoff when a reaped host cannot yet
+  // be resumed. Original delivery receipts keep their own settlement fences.
+  const activeForRecovery = sources.seatFor(canonical).active;
+  const missingRetirement = openingReachability?.observation.retirementUnverified
+    && openingReachability.conversationId === activeForRecovery?.conversationId
+    && openingReachability.seatEpoch === activeForRecovery?.seatEpoch ? openingReachability.observation.detail : null;
+  const failedDeliveryRecovery = missingRetirement ?? (orphanRevivalOwnsTick && openingReachability && recoveryDetail
+    ? recoveryDetail : await recoverFailedSeatDeliveries({ project: canonical, sources,
     read: () => readState(canonical), persist: async record => {
       await persistRecovery(record); incomingRecoveryRecord = record;
     }, tell: tellRecovery,
     deliver: deliverWake, ports: dependencies.seatRecovery ?? {},
-    rotate: (target, detail, guard) => rotateLostSeat(target, null, detail, guard) });
+    rotate: (target, detail, guard) => rotateLostSeat(target, null, detail, guard) }));
   if (failedDeliveryRecovery) {
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,

@@ -3,6 +3,7 @@ import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssocia
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { PrototypeDecision, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeReviewRound, PrototypeReviewSummary, PrototypeReviewNotice, PrototypeRoundView, PrototypeMedia, PrototypeReviewReplica } from "./types";
+import { safeTelegramPost } from "./telegramPostFailure";
 
 /** How long a decision's message may keep failing to reach the seat before it
     asks for the operator's attention. A deploy or a seat's rotation passes
@@ -22,7 +23,7 @@ export function prototypeRoundMetadata(round: PrototypeReviewRound): PrototypeRo
   const { publicationKey: _key, inputDigest: _digest, critic: _critic, nativeAssociation: _association, decision, variants, ...publicRound } = round;
   void _critic; void _association;
   const media = (item: PrototypeMedia) => ({ ...item, available: false, url: null });
-  return { ...publicRound, ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
+  return { ...publicRound, ...(publicRound.telegramPost ? { telegramPost: safeTelegramPost(publicRound.telegramPost) } : {}), ...(_association ? { nativeAssociationState: !decision ? "pending" as const : nativeAssociationDecisionApproves(decision) ? "approved" as const : "refused" as const } : {}), variants: variants.map(v => ({ ...v,
     frames: v.frames.map(({ image, original, ...frame }) => ({ ...frame, image: media(image), ...(original ? { original: media(original) } : {}) })),
     videos: v.videos.map(video => ({ ...video, media: media(video.media) })) })),
     ...(decision ? { decision: { chosen: decision.chosen, ...(decision.originalReply !== undefined ? { originalReply: decision.originalReply } : {}),
@@ -92,7 +93,9 @@ export function prototypeReviewNotices(tasks: readonly BoardTask[], seatOrNow: r
     const failures: PrototypeReviewNotice[] = undelivered.map(round => ({ id: `prototype-delivery:${round.reviewId}`, project: task.project,
       taskId: task.id, reviewId: round.reviewId, title: firstLineTitle(task.text), roundTitle: round.title,
       undelivered: true, createdAt: round.at, target: { kind: "prototype-review", taskId: task.id, reviewId: round.reviewId } }));
-    if (!summary || !reviewId || !prototypeWaitsOnOperator(summary, task)) return failures;
+    /* A round another installation answers is a form there, never here: the
+       decisions read (`operatorDecisions`) leaves it out, so no count may hold it. */
+    if (!summary || !reviewId || summary.elsewhere || !prototypeWaitsOnOperator(summary, task)) return failures;
     /* The notice names the task the jump lands on; the waiting round's own title, which may be older than the latest, rides second. */
     const waiting = (task.prototypeReviews ?? task.prototypeReviewReplica?.rounds ?? []).find(round => round.id === reviewId);
     const roundTitle = waiting?.title ?? (reviewId === summary.latestReviewId ? summary.title : undefined);

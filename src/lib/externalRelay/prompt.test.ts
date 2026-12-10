@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { answerPrompt, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
 import { richRequest } from "./rich.fixture";
@@ -8,6 +8,7 @@ import { setRelaySwitch } from "./switches";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 import { MAX_STRUCTURED_TEXT_BYTES, StructuredEnvelopeTooLargeError } from "@/lib/runtime/structuredContent";
+import { relayClock, relayLocalTime } from "./relayClock";
 
 type OwnerPromptMessage = Omit<ExternalRelayRequest["input"]["conversation"][number], "text"> & {
   text?: string;
@@ -201,7 +202,17 @@ test("no tool index, no hand-off: requester alone adds only its own section", ()
 function section(prompt: string, name: string): unknown {
   const value = prompt.match(new RegExp(`<${name}>\\n([\\s\\S]*?)\\n</${name}>`))?.[1];
   expect(value).toBeDefined();
-  return JSON.parse(value!);
+  const parsed = JSON.parse(value!);
+  if (name !== "conversation") return parsed;
+  // Each row carries its local time right after the UTC sent_at (relayClock.test.ts covers the zone and offsets);
+  // the comparisons below are about the stored fields, so the derived one is checked here and set aside.
+  return (parsed as Record<string, unknown>[]).map(rendered => {
+    const { sent_at_local, ...row } = rendered;
+    const keys = Object.keys(rendered);
+    expect(sent_at_local).toBe(relayLocalTime(row.sent_at, relayClock()));
+    expect(keys.indexOf("sent_at_local")).toBe(keys.indexOf("sent_at") + 1);
+    return row;
+  });
 }
 
 test("sticker metadata reaches each conversation prompt alongside verbatim authored text", async () => {
@@ -492,4 +503,19 @@ test("owner continuation retains negotiated formatting beside service-tool guida
   expect(refreshed.prompt).toContain(JSON.stringify(request.input.format));
   expect(refreshed.prompt).toContain("relay_answer");
   expect(refreshed.prompt).toContain("relay_service_tools");
+});
+
+test("a progress line is requested only where the runner shows it as a note", () => {
+  const notes = requestSchema.parse(sampleRequest);
+  const none = requestSchema.parse({ ...sampleRequest, answer: { ...sampleRequest.answer, progress: "none" } });
+  const round = { results: [], callsLeft: 8, final: false };
+  // Each prompt reads the wall clock; hold it so the comparisons below are about the progress line alone.
+  setSystemTime(new Date("2026-01-20T13:45:10.400Z"));
+  try {
+    // Progress steps never show the agent's text, so a notes request asks for nothing more.
+    expect(answerPrompt(notes, "claude")).toBe(answerPrompt(none, "claude"));
+    expect(toolRoundPrompt(notes, 1, round, "codex")).toBe(toolRoundPrompt(none, 1, round, "codex"));
+    expect(answerPrompt(notes, "claude", { progressNote: true })).not.toBe(answerPrompt(notes, "claude"));
+    expect(toolRoundPrompt(notes, 1, { ...round, progressNote: true }, "codex")).not.toBe(toolRoundPrompt(notes, 1, round, "codex"));
+  } finally { setSystemTime(); }
 });

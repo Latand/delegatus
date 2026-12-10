@@ -11,25 +11,37 @@ export function terminalReviewBudgetSpent(attempt: PipelineStageAttempt | null, 
     && !(allowBlockedRetry && attempt.verdict.blocked === true));
 }
 
-/** A current failed terminal re-check can receive a guarded grant. Derive
-    legacy parks from durable attempts, as continue-review does, and ignore
-    retained metadata belonging to an older park or a different head. */
-export function terminalReviewContinuationAvailable(pipeline: Pipeline): boolean {
-  if (pipeline.state !== "needs_decision" || !pipeline.cursor) return false;
+/** Recover the last fix and its failed re-check from durable attempts. */
+export function terminalReviewPendingFromAttempt(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+): NonNullable<Pipeline["reviewPending"]> | null {
+  const activation = attempt.activatedBy;
+  if (!stage.onFail || stage.next !== null || !attempt.completedAt
+    || !terminalReviewBudgetSpent(attempt) || attempt.verdict?.blocked === true
+    || activation?.edge !== "pass" || !attempt.verdict) return null;
+  const fix = ownAttempt(pipeline, activation.stageId, activation.attempt);
+  if (fix?.state !== "passed") return null;
+  const reviewedHead = attempt.reviewHeadSha ?? attempt.reviewedHead ?? pipeline.lastPassedCommit;
+  return {
+    terminalRecheck: true, stageId: stage.id, attempt: attempt.n,
+    fixStageId: activation.stageId, fixAttempt: fix.n,
+    reviewedHead, currentHead: pipeline.lastPassedCommit, verdict: attempt.verdict.status,
+    findings: attempt.verdict.findings?.length ?? 0, at: attempt.completedAt,
+  };
+}
+
+/** Only the current legacy park can accept its retained head. */
+export function terminalReviewPark(pipeline: Pipeline): NonNullable<Pipeline["reviewPending"]> | null {
+  if (pipeline.state !== "needs_decision" || !pipeline.cursor) return null;
   const stage = pipeline.stages.find((entry) => entry.id === pipeline.cursor!.stageId);
   const attempt = stage ? latestAttempt(pipeline, stage.id) : null;
-  const activation = attempt?.activatedBy;
-  if (!stage?.onFail || stage.next !== null || !attempt?.completedAt
-    || !terminalReviewBudgetSpent(attempt) || attempt.verdict?.blocked === true
-    || activation?.edge !== "pass") return false;
-  const fix = pipeline.runs.find((run) => run.stageId === activation.stageId)?.attempts
-    .find((entry) => entry.n === activation.attempt && !entry.historical);
-  if (fix?.state !== "passed") return false;
+  const current = stage && attempt ? terminalReviewPendingFromAttempt(pipeline, stage, attempt) : null;
+  if (!current) return null;
   const pending = pipeline.reviewPending;
-  return !pending || (pending.terminalRecheck === true
-    && pending.stageId === stage.id && pending.attempt === attempt.n
-    && pending.fixStageId === activation.stageId && pending.fixAttempt === activation.attempt
-    && pending.currentHead === pipeline.lastPassedCommit);
+  if (!pending) return current.reviewedHead === current.currentHead ? current : null;
+  return pending.terminalRecheck && pending.stageId === current.stageId && pending.attempt === current.attempt
+    && pending.fixStageId === current.fixStageId && pending.fixAttempt === current.fixAttempt
+    && pending.currentHead === current.currentHead ? pending : null;
 }
 
 /** What the record says when a spent fail edge handed its last findings on
@@ -85,8 +97,7 @@ export function failEdgeExhaustion(edge: PipelineFailEdge): PipelineFailEdgeExha
   return edge.onExhausted ?? "advance";
 }
 
-/** Freeze the visual review default whenever a new edge is composed or edited.
- * Existing explicit policies, including terminal re-checks, remain authoritative. */
+/** Freeze the visual review default whenever a new edge is composed or edited. */
 export function defaultStageFailEdge(stage: Pick<PipelineStage, "effectiveRole">, edge: PipelineFailEdge | null | undefined): PipelineFailEdge | null {
   if (!edge) return null;
   return stage.effectiveRole.roleId === "visual-critic" && edge.onExhausted === undefined
@@ -107,8 +118,8 @@ export function failEdgeBudgetSpent(pipeline: Pipeline, stage: PipelineStage): b
 
 /** A spent advance handoff is scoped to the current gate entry. A fix from
     another gate may return through this gate and needs its own handoff (#2247).
-    The round count remains cumulative; a terminal advance gate re-checks
-    its final fix once. Old records without this boundary keep their existing rule. */
+    The round count remains cumulative. Old records without this boundary
+    keep their existing rule. */
 export function advanceFailEdgeBudgetSpent(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
   let firstAttempt = attempt.n;
   let activation = attempt.activatedBy;
@@ -167,6 +178,52 @@ export type PipelineCompletedUnreviewed = {
   findings: number;
 };
 
+function ownAttempt(pipeline: Pick<Pipeline, "runs">, stageId: string, n: number) {
+  return pipeline.runs.find((run) => run.stageId === stageId)?.attempts.find((a) => !a.historical && a.n === n);
+}
+
+/** Follow the spent terminal handoff through repairs of its fix. A retained
+    re-check discharges the original handoff when replaying older records. */
+export function terminalAdvanceHandoff(
+  pipeline: Pick<Pipeline, "stages" | "runs">, stageId: string, attempt: PipelineStageAttempt,
+): { source: PipelineStage; attempt: PipelineStageAttempt | null } | null {
+  let current: PipelineStageAttempt | undefined = attempt;
+  const checked = new Set<string>();
+  const visited = new Set<string>();
+  while (current?.activatedBy) {
+    const activation: NonNullable<PipelineStageAttempt["activatedBy"]> = current.activatedBy;
+    if (activation.budgetRecheck) checked.add(stageId);
+    const key = `${activation.stageId}:${activation.attempt}`;
+    if (visited.has(key)) break;
+    visited.add(key);
+    stageId = activation.stageId;
+    current = ownAttempt(pipeline, stageId, activation.attempt);
+    const source = pipeline.stages.find(candidate => candidate.id === stageId);
+    if (activation.edge === "fail" && activation.budgetSpent && source?.next === null
+      && source.onFail && failEdgeExhaustion(source.onFail) === "advance" && !checked.has(stageId)) {
+      return { source, attempt: current ?? null };
+    }
+  }
+  return null;
+}
+
+export function passedBudgetFix(
+  pipeline: Pick<Pipeline, "stages" | "runs">, stage: PipelineStage, review: PipelineStageAttempt,
+): PipelineStageAttempt | undefined {
+  if (!review.budgetSpent || !stage.onFail || failEdgeExhaustion(stage.onFail) === "park") return;
+  const fix = pipeline.runs.find(run => run.stageId === stage.onFail!.to)?.attempts.find(attempt => !attempt.historical
+    && attempt.state === "passed" && attempt.activatedBy?.edge === "fail" && attempt.activatedBy.budgetSpent === true
+    && attempt.activatedBy.stageId === stage.id && attempt.activatedBy.attempt === review.n);
+  if (fix || stage.next !== null || failEdgeExhaustion(stage.onFail) !== "advance") return fix;
+  // A repair of the final fix may be the attempt that actually settled it.
+  for (const run of pipeline.runs) {
+    const attempt = run.attempts.filter(candidate => !candidate.historical).at(-1);
+    if (attempt?.state !== "passed") continue;
+    const handoff = terminalAdvanceHandoff(pipeline, run.stageId, attempt);
+    if (handoff?.source.id === stage.id && handoff.attempt?.n === review.n) return attempt;
+  }
+}
+
 /**
  * Read from the record alone: a completed lane whose review stage's latest own
  * attempt handed its findings along a spent fail edge (`budgetSpent`), and
@@ -181,15 +238,8 @@ export function pipelineCompletedUnreviewed(pipeline: Pick<Pipeline, "state" | "
   for (const stage of pipeline.stages) {
     if (!stage.onFail) continue;
     const review = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
-    if (!review?.budgetSpent) continue;
-    const fix = pipeline.runs
-      .find((run) => run.stageId === stage.onFail!.to)
-      ?.attempts.find((attempt) => !attempt.historical
-        && attempt.state === "passed"
-        && attempt.activatedBy?.edge === "fail"
-        && attempt.activatedBy.budgetSpent === true
-        && attempt.activatedBy.stageId === stage.id
-        && attempt.activatedBy.attempt === review.n);
+    if (!review) continue;
+    const fix = passedBudgetFix(pipeline, stage, review);
     if (!fix) continue;
     const order = fix.completedAt ?? "";
     if (latest && latest.order > order) continue;

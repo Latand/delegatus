@@ -3,7 +3,8 @@ import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import { hasLocalPipelineController } from "./controllerSignal";
 
-export const PIPELINE_REMOTE_ACTIONS = ["skip-stage", "retry-stage", "takeover"] as const;
+export const EXACT_SKIP_CAPABILITY = "skip-stage-accepted-sha";
+export const PIPELINE_REMOTE_ACTIONS = ["skip-stage", EXACT_SKIP_CAPABILITY, "retry-stage", "takeover"] as const;
 
 /** A separate MCP process must read what the serving Viewer implements.
  * A legacy, stale or dead controller never authorizes a deferred action. */

@@ -15,6 +15,8 @@
 
 import type { Database } from "bun:sqlite";
 
+import type { RegistryFile } from "@/lib/agent/registry";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import {
   SEND_LOST_REASON,
   SEND_UNRECORDED_REASON,
@@ -45,15 +47,28 @@ const OPEN_DELIVERY_STATES: ReadonlySet<string> = new Set(["held", "assigned", "
  * stay under the byte-identical comparison.
  */
 export function deadRecipientDeliveryIds(db: Database, ids: readonly string[]): Set<string> {
-  const query = db.query<{ dead: number }, [string]>(`SELECT EXISTS (
-      SELECT 1 FROM registry_records d
-        JOIN registry_records c ON c.collection='conversations' AND c.row_key=json_extract(d.value_json,'$.conversationId')
-        JOIN registry_records e ON e.collection='entries'
-          AND e.row_key=json_extract(c.value_json,'$.engine') || ':' || json_extract(c.value_json,'$.generations[#-1].id')
-      WHERE d.collection='heldDeliveries' AND d.row_key=?
-        AND json_extract(e.value_json,'$.status')='dead'
-        AND json_extract(e.value_json,'$.structuredHost.process') IS NULL) AS dead`);
-  return new Set(ids.filter((id) => query.get(id)?.dead === 1));
+  // The census runs on the previous release's schema. Joining its compound
+  // registry_records view can scan cold history on a miss for a live recipient.
+  const query = db.query<{ value_json: string }, [string, string]>(`
+    SELECT value_json FROM registry_hot_rows WHERE collection=?1 AND row_key=?2
+    UNION ALL
+    SELECT a.value_json FROM registry_cold c CROSS JOIN registry_archive a ON a.id=c.archive_id
+    WHERE c.collection=?1 AND c.row_key=?2`);
+  const read = <C extends "heldDeliveries" | "conversations" | "entries">(
+    collection: C, key: string,
+  ): RegistryFile[C][string] | undefined => {
+    const row = query.get(collection, key);
+    return row ? JSON.parse(row.value_json) as RegistryFile[C][string] : undefined;
+  };
+  return new Set(ids.filter((id) => {
+    const delivery = read("heldDeliveries", id);
+    if (!delivery) return false;
+    const conversation = read("conversations", delivery.conversationId);
+    const generation = conversation?.generations.at(-1);
+    if (!conversation || !generation) return false;
+    const entry = read("entries", sessionKeyId({ engine: conversation.engine, sessionId: generation.id }));
+    return entry?.status === "dead" && entry.structuredHost?.process == null;
+  }));
 }
 
 /** Settlement's terminal write on an open delivery, and no other change. */

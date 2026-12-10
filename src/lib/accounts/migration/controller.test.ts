@@ -11,7 +11,7 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
 import { QuotaController, type QuotaProbePort } from "./quotaController";
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-controller-"));
-const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, reconcileAccountMigrationCycle,
+const { AccountMigrationController, createMigrationDeliveryPort, pollAccountMigrationInventory, pollAccountQuota, reconcileAccountMigrationCycle,
   startAccountMigrationController } = await import("./controller");
 
 afterAll(() => {
@@ -90,6 +90,127 @@ test("production inventory scheduler leaves a full idle minute after a slow scan
   }
 });
 
+test("the quota poll runs during a stalled inventory scan and coalesces overlapping passes", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-scheduler.json"));
+  const scanStarted = Promise.withResolvers<void>();
+  const finishScan = Promise.withResolvers<void>();
+  const inventory = new AccountMigrationController(registry, null, null, { scan: async () => {
+    scanStarted.resolve();
+    await finishScan.promise;
+    return { files: [], projectCatalog: [], complete: false };
+  } });
+  const scanning = inventory.poll();
+  await scanStarted.promise;
+  const finishProbe = Promise.withResolvers<void>();
+  const probed: string[] = [];
+  let scheduled: (() => void) | undefined;
+  const stop = pollAccountQuota(registry, { tick: async engine => {
+    probed.push(engine);
+    await finishProbe.promise;
+  } }, run => {
+    scheduled = run;
+    return () => { scheduled = undefined; };
+  });
+  try {
+    scheduled!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(probed).toEqual(["claude", "codex", "copilot", "antigravity"]);
+    scheduled!();
+    await Promise.resolve();
+    expect(probed).toHaveLength(4);
+  } finally {
+    stop();
+    finishProbe.resolve();
+    finishScan.resolve();
+    await scanning;
+    registry.close();
+  }
+});
+
+test("quota observations keep advancing for Claude and Codex while inventory is stopped", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-survives-inventory.json"));
+  const inventoryStarted = Promise.withResolvers<void>();
+  const inventoryRelease = Promise.withResolvers<void>();
+  const inventory = new AccountMigrationController(registry, null, null, { scan: async () => {
+    inventoryStarted.resolve();
+    await inventoryRelease.promise;
+    return { files: [], projectCatalog: [], complete: false };
+  } });
+  const inventoryPass = inventory.poll();
+  await inventoryStarted.promise;
+  const accounts = {
+    claude: { id: "claude-fixture", kind: "managed", authPresent: true },
+    codex: { id: "codex-fixture", kind: "managed", authPresent: true },
+  };
+  let sampledAt = Date.parse("2026-07-12T10:00:00Z");
+  const quotaProbe: QuotaProbePort = {
+    list: engine => engine === "claude" || engine === "codex" ? [accounts[engine] as never] : [],
+    active: engine => engine === "claude" || engine === "codex" ? accounts[engine].id : "",
+    credentialIdentity: () => "stable-fixture",
+    async probe(engine, account, now) {
+      return { engine, accountId: account.id, authenticated: true, authCheckedAt: now,
+        limits: { session: { usedPercent: 20, resetsAt: null } },
+        provenance: { source: "live", reason: null, staleSince: null }, observedAt: now } as never;
+    },
+  };
+  const quota = new QuotaController(registry, quotaProbe, "quota-progress", () => sampledAt);
+  const committed = new Map<string, Set<string>>();
+  const bothCommitted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const realCommit = registry.recordQuotaEvaluation.bind(registry);
+  const capture = spyOn(registry, "recordQuotaEvaluation").mockImplementation(input => {
+    const result = realCommit(input);
+    let engines = committed.get(input.now);
+    if (!engines) committed.set(input.now, engines = new Set());
+    engines.add(input.engine);
+    if (engines.has("claude") && engines.has("codex")) bothCommitted[committed.size - 1]?.resolve();
+    return result;
+  });
+  let scheduled: (() => void) | undefined;
+  const stop = pollAccountQuota(registry, quota, run => {
+    scheduled = run;
+    return () => { scheduled = undefined; };
+  });
+  try {
+    for (const committedPass of bothCommitted) {
+      scheduled!();
+      await committedPass.promise;
+      for (const engine of ["claude", "codex"] as const) {
+        expect(registry.quotaObservations(engine)[0]?.observedAt).toBe(new Date(sampledAt).toISOString());
+      }
+      // Completion of the scheduler's original work releases the engine owner.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      sampledAt += 1_000;
+    }
+  } finally {
+    capture.mockRestore(); stop(); inventoryRelease.resolve(); await inventoryPass; registry.close();
+  }
+});
+
+test("quota worker reaches its timer without preparing a full registry snapshot", async () => {
+  const registry = new AgentRegistry(path.join(stateDir, "quota-startup-keyed.json"));
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const previousStop = globals.__llvAccountQuotaStopPolling;
+  const previousWorker = process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
+  const prepare = spyOn(registry, "prepareReadOnlySnapshot");
+  setAgentRegistryForTests(registry);
+  try {
+    delete globals.__llvAccountQuotaStopPolling;
+    process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = "1";
+    await startAccountMigrationController();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(typeof globals.__llvAccountQuotaStopPolling).toBe("function");
+  } finally {
+    (globals.__llvAccountQuotaStopPolling as (() => void) | undefined)?.();
+    if (previousStop === undefined) delete globals.__llvAccountQuotaStopPolling;
+    else globals.__llvAccountQuotaStopPolling = previousStop;
+    if (previousWorker === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER;
+    else process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER = previousWorker;
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
+
 test("historical failures and orphaned applying rows perform no conversation or delivery reads per migration tick", async () => {
   const registry = new AgentRegistry(path.join(stateDir, "quiet-history.json"), undefined, undefined, { sqliteMode: "sqlite" });
   try {
@@ -149,7 +270,7 @@ test("controller migration cycle reconciles and ticks all durable quota policy g
 
   await reconcileAccountMigrationCycle(registry, quota as never, provider, { async deliver() { return "delivered"; } });
 
-  expect(ticks.sort()).toEqual(["claude", "codex", "copilot"]);
+  expect(ticks.sort()).toEqual(["antigravity", "claude", "codex", "copilot"]);
   expect(registry.conversation(conversation.id)?.migration?.phase).toBe("committed");
 }, 20_000);
 
