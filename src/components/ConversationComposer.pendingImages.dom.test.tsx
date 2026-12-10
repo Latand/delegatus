@@ -244,6 +244,7 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     /* Legacy success starts payload settlement without awaiting it. Wait until
        its durable tombstone and payload release finish before afterEach restores
        IndexedDB globals for the next fixture. */
+    await untilPayloadSettled(sentKeys[0]!);
     await untilPayloadSettled(sentKeys[1]!);
   } finally {
     flushSync(() => root.unmount());

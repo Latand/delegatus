@@ -149,10 +149,16 @@ export function installComposerStorageForTests(): ComposerStorageForTests {
   const databases = new Map<string, DatabaseData>();
   const connections = new Set<MemoryDatabase>();
   const chains = new Map<string, Promise<unknown>>();
+  let active = true;
   const factory = {
     open(name: string): MemoryRequest {
       const request = new MemoryRequest();
       queueMicrotask(() => {
+        if (!active) {
+          request.error = new DOMException("Database fixture has been uninstalled", "InvalidStateError");
+          request.onerror?.({});
+          return;
+        }
         let data = databases.get(name);
         const created = !data;
         if (!data) {
@@ -189,6 +195,9 @@ export function installComposerStorageForTests(): ComposerStorageForTests {
       chains.clear();
     },
     uninstall() {
+      // Fence requests queued by ComposerPayloadStore before closing the
+      // handles that have already reached onsuccess.
+      active = false;
       // Each open gets its own connection, so every store's version-change
       // callback can clear its cached handle before the next fixture installs.
       for (const connection of connections) {

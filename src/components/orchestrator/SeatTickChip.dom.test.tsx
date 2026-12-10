@@ -173,6 +173,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 const roots = new Set<Root>();
 let previousTimeZone: string | undefined;
+let previousEffectiveTimeZone: string;
+let maintenanceClockPinned = false;
+let maintenanceTimeZoneChanged = false;
 
 /** Unmount and deregister, so a root is torn down exactly once and never
     after the DOM under it has been cleared. */
@@ -183,6 +186,9 @@ function unmount(root: Root): void {
 
 beforeEach(() => {
   previousTimeZone = process.env.TZ;
+  previousEffectiveTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  maintenanceClockPinned = false;
+  maintenanceTimeZoneChanged = false;
   resetSeatTickSettingsCacheForTests();
   resetMaintainerRoleCacheForTests();
   maintainerConfig = { engine: "codex", model: "gpt-6.1-sol", effort: "medium" };
@@ -199,9 +205,13 @@ beforeEach(() => {
   putHandler = null;
 });
 afterEach(() => {
-  setSystemTime();
-  if (previousTimeZone === undefined) delete process.env.TZ;
-  else process.env.TZ = previousTimeZone;
+  if (maintenanceClockPinned) {
+    setSystemTime();
+    if (maintenanceTimeZoneChanged) {
+      if (previousTimeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTimeZone;
+    }
+  }
   for (const root of [...roots]) unmount(root);
   dom.document.body.replaceChildren();
 });
@@ -711,8 +721,12 @@ function choose(element: HTMLSelectElement, value: string): void {
 type MaintenanceBlock = NonNullable<SeatTickSettingsAnswer["maintenance"]>;
 function pinMaintenanceClock(): void {
   // These cases expect times for runs that start and end on the same local day.
-  process.env.TZ = "UTC";
+  if (previousEffectiveTimeZone !== "UTC") {
+    process.env.TZ = "UTC";
+    maintenanceTimeZoneChanged = true;
+  }
   setSystemTime(new Date("2026-11-12T12:00:00Z"));
+  maintenanceClockPinned = true;
 }
 
 function withMaintenance(overrides: Partial<MaintenanceBlock>, base: SeatTickSettingsAnswer = record()): SeatTickSettingsAnswer {

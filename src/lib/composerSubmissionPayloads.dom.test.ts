@@ -109,6 +109,27 @@ test("each store connection reopens on the next fixture after uninstall", async 
   }
 });
 
+test("an open queued before fixture retirement cannot keep or read the old database", async () => {
+  const firstFixture = installComposerStorageForTests();
+  const seeded = new ComposerPayloadStore({ databaseName: "queued-composer-fixture" });
+  const pending = new ComposerPayloadStore({ databaseName: "queued-composer-fixture" });
+  const identity = { conversationId: "queued-open", key: "same-database" };
+  await seeded.retain(identity, { payload: "old fixture" });
+
+  const oldRead = pending.read(identity);
+  firstFixture.uninstall();
+  const nextFixture = installComposerStorageForTests();
+  try {
+    await expect(oldRead).rejects.toThrow("Database fixture has been uninstalled");
+    expect(await pending.read(identity)).toBeNull();
+    await pending.retain(identity, { payload: "new fixture" });
+    expect(await pending.read(identity)).toMatchObject({ payload: { payload: "new fixture" } });
+  } finally {
+    nextFixture.uninstall();
+    firstFixture.uninstall();
+  }
+});
+
 
 test("a completed upload reference survives recovery and cannot be omitted from the sealed command", async () => {
   const payloads = new ComposerSubmissionPayloads("llv-composer-streamed-upload");
