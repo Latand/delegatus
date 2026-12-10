@@ -1,5 +1,5 @@
 import { expect, test, fs, path, spawn, realExec, realWorktreeLane, stopFixtureProcess, harness, idleStageHostFixture, attachIdleStageHost, defaultPipelinePorts,
-  patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
+  patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, projectPipelineEvents, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
 import { syntheticNoOpRecord, queueOperationRecords } from "@/lib/accounts/migration/fixtures/claudeRecoveryTail";
 import type { PipelinePorts } from "./engine";
 import { driveRuntimeSwitch, switchOperationKey } from "./runtimeSwitch";
@@ -1032,5 +1032,74 @@ test.each(["no input", "plain", "queued", "undated"] as const)("large restore hi
     await tickPipelines([], r.ports);
     expect(r.sends).toHaveLength(shape === "no input" ? 1 : 0);
     if (shape !== "no input") expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.acceptedAt).toBeUndefined();
+  } finally { await r.f.end(); }
+});
+
+function seedOpenHarnessWait(r: Awaited<ReturnType<typeof restoredStage>>) {
+  const lane = loadPipelines()[0]!;
+  const attempt = lane.runs[0]!.attempts[0]!;
+  const openedAt = new Date(Date.parse(r.cutAt) - 30_000).toISOString();
+  const until = new Date(Date.parse(r.cutAt) + 60 * 60_000).toISOString();
+  attempt.backgroundWait = {
+    openedAt, since: openedAt, until, silentSince: Date.parse(openedAt),
+    tasks: [{ id: "background-command", kind: "command" }],
+  };
+  savePipelines([lane]);
+  r.ports.conversationGeneration = () => ({
+    ...attempt.effectiveRole, model: attempt.effectiveRole.model ?? null, effort: attempt.effectiveRole.effort ?? null,
+    serviceTier: attempt.effectiveRole.serviceTier ?? null, accountId: attempt.accountId ?? null,
+    sessionId: attempt.sessionId!, agentPath: attempt.agentPath,
+  });
+  return until;
+}
+
+test("restore delivery for an open wait reuses its key after five minutes of refusals", async () => {
+  const r = await restoredStage();
+  try {
+    const until = seedOpenHarnessWait(r);
+    const keys: string[] = [];
+    let accepting = false;
+    r.ports.firstScanCompletedAt = r.cutAt;
+    r.ports.resumeSeveredTurn = async input => {
+      if (!await input.continuationAllowed?.()) return false;
+      keys.push(input.clientMessageId);
+      if (!accepting) input.onRefused?.("restore writer is starting");
+      return accepting;
+    };
+    await tickPipelines([], r.ports);
+    r.advance(WAIT);
+    await tickPipelines([], r.ports);
+    r.advance(2 * 60_000);
+    expect(loadPipelines()[0]!.state).toBe("running");
+    accepting = true;
+    await tickPipelines([], r.ports);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(1);
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(lane.runs[0]!.attempts[0]!.restoreContinuation).toMatchObject({
+      waitUntil: until, acceptedAt: r.ports.now(), count: 1,
+      attempts: [
+        { at: r.cutAt, scanCompletedAt: r.cutAt, refusal: "restore writer is starting" },
+        { scanCompletedAt: r.cutAt, refusal: "restore writer is starting" },
+        { at: r.ports.now(), scanCompletedAt: r.cutAt },
+      ],
+    });
+    expect(projectPipelineEvents([lane]).some(event => event.type === "stage_blocked")).toBe(false);
+  } finally { await r.f.end(); }
+});
+
+test("a confirmed host exit parks a restart wait without sending to a dead generation", async () => {
+  const r = await restoredStage();
+  try {
+    seedOpenHarnessWait(r);
+    r.ports.conversationHostProcess = async () => ({ state: "gone", pid: null });
+    await tickPipelines([], r.ports);
+    expect(r.sends).toEqual([]);
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.runs[0]!.attempts[0]!.error).toContain("stage host died");
+    expect(projectPipelineEvents([lane]).filter(event => event.type === "stage_blocked")).toHaveLength(0);
+    expect(projectPipelineEvents([lane]).filter(event => event.type === "stage_failed")).toHaveLength(1);
   } finally { await r.f.end(); }
 });

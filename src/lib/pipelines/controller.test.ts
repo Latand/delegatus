@@ -83,6 +83,26 @@ test("an incomplete catalog stays quiet under the CLI and still reports actual f
   }
 });
 
+test("pipeline passes observe the controller's first completed scan time", async () => {
+  let now = 0;
+  let complete = false;
+  const observed: (string | null)[] = [];
+  const controller = new FlowPipelineController({
+    now: () => now,
+    scan: async () => ({ files: [], complete }),
+    tickPipelines: async (_entries, scanCompletedAt) => { observed.push(scanCompletedAt); return { changed: false }; },
+  }, { maxPasses: 1 });
+  await controller.tick();
+  complete = true;
+  now = 1_000;
+  await controller.tick();
+  now = 2_000;
+  await controller.tick();
+  now = 3_000;
+  await controller.tick();
+  expect(observed).toEqual([null, null, new Date(1_000).toISOString(), new Date(1_000).toISOString()]);
+});
+
 test("a scan failure preserves its incomplete episode and cannot announce completion", async () => {
   const previous = process.env.LLV_QUIET_DIAGNOSTICS;
   delete process.env.LLV_QUIET_DIAGNOSTICS;
