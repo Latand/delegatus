@@ -3450,6 +3450,20 @@ function strandedSeatFixture() {
     automaticReplacement: { conversationId: old.id, seatEpoch: activated.seat.seatEpoch } };
 }
 
+test("the seat store keeps a provisional replacement fence through its own reader", () => {
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "provisional-incumbent",
+    mode: "existing", engine: "claude", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "provisional-incumbent",
+    conversationId: OLD_ID, path: "/tmp/incumbent.jsonl", now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const fence = { conversationId: OLD_ID, seatEpoch: activated.seat.seatEpoch, recheckCapacity: true as const,
+    capacityPolicy: "headroom" as const, provisional: true as const };
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "seat-auth-provisional",
+    mode: "spawn", engine: "claude", model: "opus", automaticReplacement: fence, now: AT });
+  expect(orchestratorSeatFor("proj-a").pending?.intent.automaticReplacement).toEqual(fence);
+  expect(readOrchestratorSeatFile().pending["proj-a"]?.intent.automaticReplacement).toEqual(fence);
+});
+
 test("a reserved seat launch is stranded only while nothing holds its dispatch, and retirement yields to a claimant", () => {
   const { registry, reserve } = strandedSeatFixture();
   try {
