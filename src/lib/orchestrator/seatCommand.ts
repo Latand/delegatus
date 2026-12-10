@@ -48,7 +48,8 @@ import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { automaticReplacementHold } from "./seatTurnFence";
-import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON } from "./seatRecords";
+import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON, type SeatTransitionBlocker } from "./seatRecords";
+export type { SeatTransitionBlocker } from "./seatRecords";
 import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck } from "@/lib/monitor/seatQuotaRecovery";
 
 import {
@@ -565,14 +566,34 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
   };
 }
 
-function inProgressSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
+export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatTransitionBlocker {
+  const settlement = seat.intent.mode === "spawn"
+    ? dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId: seat.intent.clientRequestId })
+    : { kind: "unknown" as const };
+  const after = (ms: number) => {
+    const at = Date.parse(seat.designatedAt) + ms;
+    return Number.isFinite(at) ? new Date(at).toISOString() : null;
+  };
+  const [state, clearsAt]: [SeatTransitionBlocker["state"], string | null] = settlement.kind === "settled"
+    ? settlement.stranded ? ["stranded", after(STRANDED_LAUNCH_GRACE_MS)] : ["launching", null]
+    : settlement.kind === "unreserved" ? ["unadmitted", after(READ_FAILURE_GRACE_MS)]
+      : settlement.kind === "failed" ? ["failing", after(READ_FAILURE_GRACE_MS)]
+        : ["unknown", null];
+  return { clientRequestId: seat.intent.clientRequestId, launchId: seat.intent.launchId, designatedAt: seat.designatedAt,
+    automatic: !!seat.intent.automaticReplacement, state, clearsAt };
+}
+
+function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
+  const blockedBy = seatTransitionBlocker(seat, dependencies);
   return {
     status: 409,
     body: {
-      error: "an orchestrator seat transition is already in progress for this project",
+      error: `an orchestrator seat transition is already in progress for this project (${blockedBy.state}`
+        + `${blockedBy.clearsAt ? `; it is retired after ${blockedBy.clearsAt}` : "; it clears when its launch settles"})`,
       code: "seat_intent_in_progress",
       admission: "refused",
       seat,
+      blockedBy,
     },
   };
 }
@@ -1389,7 +1410,7 @@ async function runOrchestratorSeatRequest(
       if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
       return replayedSeatResponse(repaired);
     }
-    if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat);
+    if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat, dependencies);
 
     /* The durable intent owns the target on replay. A retried request may carry
        a different conversation id after a caller restart; following it would
@@ -1521,7 +1542,7 @@ async function runOrchestratorSeatRequest(
     if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
     return replayedSeatResponse(repaired);
   }
-  if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat);
+  if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat, dependencies);
   if (begun.kind === "replay" && begun.seat.runtimeIdentityFrozen !== true) {
     const error = "legacy pending orchestrator runtime identity is unavailable; retry the designation with a new clientRequestId";
     const terminalized = failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());

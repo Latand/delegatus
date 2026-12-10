@@ -1,5 +1,7 @@
 "use client";
 
+import { SeatBlockedNotice } from "@/components/orchestrator/SeatBlockedNotice";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { useOpenDecisionCount } from "@/components/decisions/DecisionColumn";
 import { EngineMark } from "@/components/EngineMark";
 import { Bot, ChevronRight, CornerDownRight, LoaderCircle, LogIn, Pencil, RefreshCw, RotateCcw, TriangleAlert } from "lucide-react";
@@ -629,7 +631,7 @@ function SeatDraftSheet({
           <>
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
               {state.kind === "intent-error" ? (
-                <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} />
+                <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate={false} blockedBy={state.blockedBy} />
               ) : state.kind === "draft" && state.vacated ? (
                 <p className="shrink-0 text-ui leading-4 text-muted">
                   {t("orchPanel.draftHintVacated", { project: projectName })}
@@ -818,7 +820,7 @@ function RotateDraft({
             the vacancy stated above it — until it says where it landed. */}
         {vacated ? <Note tone="quiet">{t("orchPanel.rotateVacated")}</Note> : null}
         {errored ? (
-          <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate />
+          <IntentError project={project} error={state.error} retry={state.retry} failedAt={state.failedAt ?? state.designatedAt} rotate blockedBy={state.blockedBy} />
         ) : (
           /* The heading is the sheet's own header (the prototype titles the
              sheet by its mode); what the body owes is the sentence that says
@@ -1433,9 +1435,10 @@ function MandateView({ seat }: { seat: OrchestratorSeat }) {
 /** A failed designation — or a failed ROTATION, which says something different:
     the incumbent is still running, and «nothing is running» would be a lie
     exactly when the operator is deciding whether to try again. */
-function IntentError({ project, error, retry, rotate, failedAt }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string }) {
+function IntentError({ project, error, retry, rotate, failedAt, blockedBy }: { project: string; error: string; retry: "fresh" | "same"; rotate: boolean; failedAt?: string; blockedBy?: SeatTransitionBlocker }) {
   const { t } = useSeatLocale(project);
   const failureCopy = seatFailureCopy(error, retry);
+  if (blockedBy) return <SeatBlockedNotice blocker={blockedBy} t={t} />;
   return (
     <div className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5" role="alert" data-orchestrator-intent-error>
       <p className="flex items-center gap-1.5 text-ui font-semibold text-danger">

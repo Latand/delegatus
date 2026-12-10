@@ -35,6 +35,7 @@ import { RoleFrameMark } from "../RoleFrameMark";
 import { ProcessStatusControls } from "../TaskHeader";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, useOrchestratorDraftReveal, usePendingSeatConfirm } from "./draftPrefill";
 import { FailureTime } from "./FailureTime";
+import { SeatBlockedNotice } from "./SeatBlockedNotice";
 import { IncumbentHeader } from "./IncumbentHeader";
 import { SeatRecoveryAlarm } from "./SeatRecoveryAlarm";
 import { takeSeatReplaceRequest, useSeatReplaceRequest } from "./seatReplaceRequest";
@@ -1191,7 +1192,11 @@ function OrchestratorDraft({
           heading, the text, the Runs on row, the rules and the footer start on
           the edge the seat head's avatar starts on. */}
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-        {errored ? (
+        {errored && state.blockedBy ? (
+          /* Refused because another request's intent holds the seat: say what
+             holds it and what clears it, never a silent draft. */
+          <SeatBlockedNotice blocker={state.blockedBy} t={t} />
+        ) : errored ? (
           <div
             className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5"
             role="alert"

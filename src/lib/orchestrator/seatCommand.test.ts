@@ -3469,7 +3469,10 @@ test("a stranded automatic replacement holds the project only for its bound, the
       expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch };
 
     const early = await executeOrchestratorRotation(rotation, deps);
-    expect(early).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress" } });
+    // The refusal names what holds the seat and when it is retired by itself.
+    expect(early).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress", blockedBy: {
+      clientRequestId: key, designatedAt: AT, automatic: true, state: "stranded", clearsAt: "2026-07-29T00:02:00.000Z",
+    } } });
     expect(recorded.spawns).toEqual([]);
     expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
     expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });

@@ -495,6 +495,18 @@ describe("the rotate draft renders the same two states the create draft does (#9
       .toMatchObject({ kind: "intent-error", retry: "same" });
   });
 
+  test("a refusal by another request's pending intent shows while that intent holds the seat, and retires with it", () => {
+    const holder = "seat-autorotate-held";
+    const blockedBy = { clientRequestId: holder, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z" };
+    const failure = { kind: "terminal" as const, error: "in progress", clientRequestId: "req-66666666", blockedBy };
+    const pending = seat({ state: "pending", conversationId: null, intent: { clientRequestId: holder, mode: "spawn", launchId: "launch-held", error: null } });
+    expect(deriveRotateDraftState({ status: status({ seat: seat(), pending }), submitFailure: failure }))
+      .toEqual({ kind: "intent-error", error: "in progress", retry: "fresh", designatedAt: pending.designatedAt, blockedBy });
+    expect(deriveRotateDraftState({ status: status({ seat: seat() }), submitFailure: failure }))
+      .toEqual({ kind: "draft", vacated: false });
+  });
+
   test("once the read shows where that rotation landed, the banner retires with it", () => {
     const key = "req-88888888";
     const successor = seat({ conversationId: "conversation_successor", intent: { clientRequestId: key, mode: "spawn", launchId: "launch-2", error: null } });
@@ -567,6 +579,18 @@ describe("confirm outcomes decide whether the next attempt reuses its key", () =
 
   test("an in-flight transition owned by another request is neither — the poll reports it", () => {
     expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress" }, key)).toBeNull();
+  });
+
+  test("a seat held by another request's intent is a refusal that names it; this key's own is not", () => {
+    const blockedBy = { clientRequestId: "seat-autorotate-held", launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z" };
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy }, key))
+      .toEqual({ kind: "terminal", error: "in progress", clientRequestId: key, blockedBy });
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, clientRequestId: key } }, key)).toBeNull();
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { state: "stranded" } }, key)).toBeNull();
+    // An unknown state or an unreadable time still names the holder, with nothing invented.
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, state: "later", clearsAt: "soon" } }, key))
+      .toMatchObject({ blockedBy: { clientRequestId: "seat-autorotate-held", state: "unknown", clearsAt: null } });
   });
 
   test("a 5xx leaves worker existence unknown, so the retry replays the same key", () => {

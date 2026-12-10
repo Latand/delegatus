@@ -1778,6 +1778,56 @@ test("a rotation the server refused surfaces in the panel with retry, and the re
   expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
 });
 
+test("a rotation refused by another request's pending intent names what holds the seat and what clears it, ids in the tooltip", async () => {
+  /* The operator pressed Replace about ten times behind a stuck automatic
+     replacement and saw nothing: the 409 was dropped as «the poll reports it». */
+  const holder = {
+    ...pendingSeat(null),
+    designatedAt: "2026-12-10T13:21:00.000Z",
+    intent: { clientRequestId: "seat-autorotate-held", mode: "spawn", launchId: "launch-held", error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } },
+  };
+  const blockedBy = { clientRequestId: "seat-autorotate-held", launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+    automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z" };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 409, body: { error: "an orchestrator seat transition is already in progress for this project (stranded)",
+    code: "seat_intent_in_progress", admission: "refused", seat: holder, blockedBy } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+
+  expect(rotatePosts).toHaveLength(1);
+  const notice = host.querySelector('[data-orchestrator-blocked="stranded"]');
+  expect(notice?.getAttribute("role")).toBe("alert");
+  // Status first, then the reason, then what clears it.
+  expect(notice!.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.blockedTitle"));
+  const reason = notice!.querySelector("[data-orchestrator-blocked-reason]")!;
+  expect(reason.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
+  expect(reason.textContent).toStartWith("An automatic replacement started at ");
+  const clears = notice!.querySelector("[data-orchestrator-blocked-clears]")!.textContent ?? "";
+  expect(clears).toStartWith("It is retired automatically at ");
+  expect(clears).toContain("Press again after that");
+  // The ids stay out of the text and in the tooltip.
+  expect(notice!.textContent).not.toContain("seat-autorotate-held");
+  expect(notice!.textContent).not.toContain("already in progress");
+  expect(reason.getAttribute("title")).toBe(translate("en", "orchPanel.blockedIds", { request: "seat-autorotate-held", launch: "launch-held" }));
+  // The incumbent keeps the seat and its conversation stays on screen.
+  expect(panelState(host)).toBe("live");
+  expect(incumbentRow(host)).not.toBeNull();
+
+  /* Nothing was recorded for the refused key, so the next press is a new request. */
+  rotateResponses = [{ status: 202, body: { ok: true, conversationId: "conversation_successor", launchId: "launch-b", seat: activeSeat({ conversationId: "conversation_successor" }) } }];
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(rotatePosts).toHaveLength(2);
+  expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
+});
+
 test("a durable terminal error on a pending rotation is never hidden — it renders over the incumbent, with retry", async () => {
   seatStatus = {
     seat: activeSeat(),

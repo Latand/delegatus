@@ -23,6 +23,18 @@ export const ORCHESTRATOR_SEAT_HISTORY_CAP = 50;
     fresh key. */
 export const SEAT_LAUNCH_UNADMITTED_REASON = "spawn attempt was never admitted; pending intent retired after launch grace";
 export const SEAT_LAUNCH_STRANDED_REASON = "seat launch reservation was never dispatched; pending intent retired after launch grace";
+/** What holds a project's seat transitions, said so a refused caller can name
+    it and what clears it. `clearsAt` is when the next request or seat check
+    retires the intent by itself; null means it clears when its launch settles. */
+export interface SeatTransitionBlocker {
+  clientRequestId: string;
+  launchId: string | null;
+  designatedAt: string;
+  automatic: boolean;
+  state: "stranded" | "launching" | "unadmitted" | "failing" | "unknown";
+  clearsAt: string | null;
+}
+
 export function seatLaunchNeverDispatched(error: string | null | undefined): boolean {
   return error === SEAT_LAUNCH_UNADMITTED_REASON || error === SEAT_LAUNCH_STRANDED_REASON;
 }

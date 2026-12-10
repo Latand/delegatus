@@ -5,6 +5,7 @@ import { currentConversationFile, isArchivedPredecessor } from "@/lib/accounts/i
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
@@ -328,7 +329,13 @@ function seatOf(value: unknown): OrchestratorSeat | null {
  * ambiguous failure whose key the server later reports as landed is history,
  * and must stop riding along as a banner over the conversation it created.
  */
-export type SeatSubmitFailure = { kind: "terminal" | "ambiguous"; error: string; clientRequestId: string };
+export type SeatSubmitFailure = {
+  kind: "terminal" | "ambiguous";
+  error: string;
+  clientRequestId: string;
+  /** Another request's pending intent refused this one: what it is and what clears it. */
+  blockedBy?: SeatTransitionBlocker;
+};
 
 /** A rotation ADVISORY and nothing more (`@/lib/orchestrator/health`): reaching
     the threshold changes what the panel says, never what it does. Slice B reads
@@ -700,7 +707,7 @@ export type OrchestratorPanelState =
       carries a way through instead of spinning forever. */
   | { kind: "creating"; launchId: string | null; clientRequestId: string | null; designatedAt: string }
   /** A durable terminal error on the pending intent, with retry. */
-  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string }
+  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string; blockedBy?: SeatTransitionBlocker }
   | OrchestratorLiveState;
 
 export function deriveOrchestratorPanelState(input: {
@@ -790,7 +797,8 @@ export function deriveOrchestratorPanelState(input: {
     return { kind: "intent-error", error: pendingError, retry: "fresh", designatedAt, ...(failureTime ? { failedAt: failureTime } : {}) };
   }
   if (clientError) {
-    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt };
+    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt,
+      ...(clientError.blockedBy ? { blockedBy: clientError.blockedBy } : {}) };
   }
   if (pending) {
     return {
@@ -864,9 +872,12 @@ export function orchestratorQuietBannerEligible(
 function unsettledClientError(
   status: OrchestratorSeatStatus | null,
   failure: SeatSubmitFailure | null,
-): { error: string; retry: "fresh" | "same" } | null {
+): { error: string; retry: "fresh" | "same"; blockedBy?: SeatTransitionBlocker } | null {
   if (!failure || seatRequestSettled(status, failure.clientRequestId)) return null;
-  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh" };
+  /* A refusal by another request's intent lasts only while that intent holds. */
+  if (failure.blockedBy && status && status.pending?.intent.clientRequestId !== failure.blockedBy.clientRequestId) return null;
+  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh",
+    ...(failure.blockedBy ? { blockedBy: failure.blockedBy } : {}) };
 }
 
 /**
@@ -1086,15 +1097,40 @@ export function newSeatRequestId(): string {
 }
 
 /** How a confirm response that is not a success classifies. A 409 «already in
-    progress» is neither: the transition another request owns will settle on its
-    own, and the seat poll is what reports it. */
+    progress» for this very key is this submission still settling, and the seat
+    poll reports it. Held by ANOTHER request's intent, it is a refusal the
+    operator must see with what holds the seat and what clears it: pressed ten
+    times in silence, it looked like a button that does nothing. Nothing was
+    recorded for this key, so the next attempt takes a fresh one. */
+const BLOCKER_STATES: readonly SeatTransitionBlocker["state"][] = ["stranded", "launching", "unadmitted", "failing", "unknown"];
+
+/** The route's `blockedBy`, read defensively: anything malformed names nothing. */
+export function seatTransitionBlockerOf(raw: unknown): SeatTransitionBlocker | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.clientRequestId !== "string" || !value.clientRequestId) return null;
+  const state = BLOCKER_STATES.find(candidate => candidate === value.state) ?? "unknown";
+  return {
+    clientRequestId: value.clientRequestId,
+    launchId: typeof value.launchId === "string" ? value.launchId : null,
+    designatedAt: typeof value.designatedAt === "string" ? value.designatedAt : "",
+    automatic: value.automatic === true,
+    state,
+    clearsAt: typeof value.clearsAt === "string" && Number.isFinite(Date.parse(value.clearsAt)) ? value.clearsAt : null,
+  };
+}
+
 export function classifySeatFailure(
   status: number,
-  body: { error?: unknown; code?: unknown } | null,
+  body: { error?: unknown; code?: unknown; blockedBy?: unknown } | null,
   clientRequestId: string,
 ): SeatSubmitFailure | null {
   const error = typeof body?.error === "string" && body.error ? body.error : `the seat route answered HTTP ${status}`;
-  if (status === 409 && body?.code === "seat_intent_in_progress") return null;
+  if (status === 409 && body?.code === "seat_intent_in_progress") {
+    const blockedBy = seatTransitionBlockerOf(body.blockedBy);
+    return blockedBy && blockedBy.clientRequestId !== clientRequestId
+      ? { kind: "terminal", error, clientRequestId, blockedBy } : null;
+  }
   /* Every 4xx is a refusal the server recorded (or never started): editing and
      retrying is safe, and must carry a fresh key so the corrected mandate is
      the one delivered. A 5xx or a thrown fetch leaves worker existence unknown. */
