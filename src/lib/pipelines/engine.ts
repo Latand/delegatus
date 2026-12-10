@@ -3,6 +3,8 @@ import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type Brie
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
+import { closeStageCheckRows, openNewStageCheckRows, openStageCheckRows, readStageCheckRuns,
+  recordedBackgroundWait, recordedCheckState } from "./stageRecordedChecks";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -3983,6 +3985,8 @@ async function settleOnRecordedReport(
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
+  if (attempt.report.verdict.status !== "needs_decision" && active !== false
+    && await holdForRecordedChecks(pipeline, attempt, ports, persist)) return true;
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
   if (!parsed) return false;
@@ -7532,6 +7536,7 @@ async function settleStageVerdict(
   ports: PipelinePorts,
   persist: () => void | Promise<void>,
 ): Promise<void> {
+  closeStageCheckRows(attempt, ports.now(), "reported");
   if (!("failureReason" in parsed) && parsed.verdict.status === "pass" && attempt.launchId
     && recordedReportReceipts(attempt.launchId).some(row => !row.exclusion && (row.pending || !row.complete))) {
     attempt.state = "needs_decision";
@@ -8185,6 +8190,7 @@ async function startReplacementAttempt(
   ports: PipelinePorts,
   lost: { hostEnded?: string | null; orphanStopped?: boolean } = {},
 ): Promise<void> {
+  closeStageCheckRows(attempt, ports.now(), "superseded");
   attempt.state = "failed";
   attempt.completedAt = ports.now();
   const why = cause === "host-lost" ? ` (${lost.hostEnded ?? hostExitText(null)})` : "";
@@ -8703,6 +8709,47 @@ async function requestStageVerdictOnce(
   pipeline.stateDetail = VERDICT_REQUEST_DETAIL;
   await persist();
   return "asked";
+}
+
+async function holdForRecordedChecks(
+  pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts, persist: () => void | Promise<void>,
+): Promise<boolean> {
+  const runs = await readStageCheckRuns(pipeline.id, attempt);
+  const now = ports.now();
+  const previous = attempt.backgroundWait;
+  openNewStageCheckRows(attempt, runs, now);
+  const open = openStageCheckRows(attempt);
+  if (!open.length) return false;
+  const byId = new Map(runs.map(run => [run.runId, run]));
+  for (const row of open) {
+    const observed = byId.get(row.runId);
+    const run = observed?.identity === row.identity ? observed : undefined;
+    if (run?.kind === "expired" || unixMs(now) >= unixMs(row.until)) {
+      closeStageCheckRows(attempt, now, "parked");
+      await park(pipeline, `recorded check ${row.runId} exceeded its deadline and cleanup bound; inspect its original receipt and log`, attempt);
+      await persist();
+      return true;
+    }
+    if (run?.kind === "finished" || run?.kind === "interrupted") {
+      row.settledAt = now;
+      row.outcome = run.kind === "interrupted" ? "interrupted" : "reported";
+    }
+  }
+  const wait = recordedBackgroundWait(openStageCheckRows(attempt));
+  if (!wait) {
+    if (previous?.tasks.some(task => task.kind === "recorded")) delete attempt.backgroundWait;
+    if (pipeline.stateDetail?.startsWith("waiting: recorded check ")) pipeline.stateDetail = null;
+    await persist();
+    return false;
+  }
+  const first = wait.tasks[0]!;
+  const detail = `waiting: recorded check ${first.id} ${recordedCheckState(byId.get(first.id))}; parks at ${wait.until}`;
+  attempt.backgroundWait = wait;
+  if (pipeline.stateDetail !== detail || JSON.stringify(previous) !== JSON.stringify(wait)) {
+    pipeline.stateDetail = detail;
+    await persist();
+  }
+  return true;
 }
 
 /**
@@ -11987,6 +12034,8 @@ async function tickRunStage(
   const backgroundTurnOwed = durable?.backgroundReportedAt
     && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt
     && structuredActive !== true && paneActive !== true;
+  if (!hostGone && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
+    && await holdForRecordedChecks(pipeline, attempt, ports, persist)) return;
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
@@ -19291,6 +19340,7 @@ async function applyPipelinePatch(
         // Keep this park provisional until the final retry decision. A cut
         // can still arrive during receipt reconciliation or the host check.
         await retireStageGitGuard(attempt.launchId);
+        closeStageCheckRows(attempt, ports.now(), "superseded");
         parkPipelineState(pipeline, "confirmed stalled attempt was stopped for retry", attempt);
       }
       if (pipeline.state !== "needs_decision") return { error: "pipeline does not have a stage awaiting retry"
@@ -19644,6 +19694,7 @@ async function applyPipelinePatch(
           attempt.state = "failed";
           attempt.completedAt ??= ports.now();
         }
+        if (attempt) closeStageCheckRows(attempt, ports.now(), "superseded");
         resetStageForRetry(pipeline, stage);
         if (pipeline.cursor) { pipeline.cursor.admittedAt = ports.now(); pipeline.cursor.repeatReason = req.repeatReason ?? "unknown"; }
         recordHandLaunch(pipeline, actor, ports.now());
@@ -20091,6 +20142,7 @@ async function applyPipelinePatch(
       pipeline.cursor = null;
       pipeline.pausedState = null;
       pipeline.closedAt ??= ports.now();
+      for (const run of pipeline.runs) for (const owner of run.attempts) closeStageCheckRows(owner, pipeline.closedAt, "superseded");
       settleClosedPipelineAttempts(pipeline);
       pipeline.hiddenAt = null;
       pipeline.stateDetail = "closed; teardown pending";
@@ -20349,8 +20401,9 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     || currentAttempt(pipeline, stageId) !== attempt || !attempt.conversationId || !attempt.agentPath
     || !attempt.error) return null;
   let kind: ReportablePark | null = null;
-  if (wait && pipeline.stateDetail === attempt.error) {
-    const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
+  if (wait && pipeline.stateDetail === attempt.error && wait.tasks.every(task => task.kind !== "recorded")) {
+    const step = stepBackgroundWait(wait, wait.tasks.flatMap(task => task.kind === "recorded" ? []
+      : [{ id: task.id, kind: task.kind, startedAt: 0, expiresAt: null }]),
       wait.silentSince, wait.until, "");
     if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
   }
@@ -20608,6 +20661,19 @@ async function backgroundWorkRefusal(target: StageCompletionTarget, ports: Pipel
   };
 }
 
+async function recordedCheckReportRefusal(target: StageCompletionTarget): Promise<StageCompletionResult | null> {
+  const { pipeline, stageId, attempt } = target;
+  const pending = (await readStageCheckRuns(pipeline.id, attempt)).find(run => run.kind === "pending");
+  if (!pending) return null;
+  return {
+    error: `stage ${stageId} cannot report pass or fail while recorded check ${pending.runId} is pending. `
+      + "Wait for its exit or cancel it by sending SIGTERM to its recorder, which writes an exit receipt. Nothing was recorded.",
+    status: 409,
+    code: "STAGE_REPORT_RECORDED_CHECK_RUNNING",
+    slots: [{ pipelineId: pipeline.id, stageId, attempt: attempt.n, state: attempt.state }],
+  };
+}
+
 /** A handoff reservation and its acknowledgement name the same successor.
  * Native continuation changes keep the conversation id, so also fence their
  * immutable switch identity, evidence boundary and runtime generation. */
@@ -20661,6 +20727,8 @@ export async function reportStageCompletion(
   const normalized = normalizeStageCompletion(request);
   if ("error" in normalized) return { error: normalized.error, status: 400, code: normalized.code };
   const preview = previewed.target;
+  const recordedWait = await recordedCheckReportRefusal(preview);
+  if (recordedWait && normalized.verdict.status !== "needs_decision") return recordedWait;
   if (normalized.verdict.status === "pass" && preview.attempt.launchId
     && recordedReportReceipts(preview.attempt.launchId).some(row => !row.exclusion && (row.pending || !row.complete))) return {
     error: "recorded checks await terminal verification; checkpoint needs_decision with the durable custody receipt",
@@ -20674,7 +20742,7 @@ export async function reportStageCompletion(
       launchId: preview.attempt.launchId, runtimeFence: previewRuntimeFence,
       path: previewed.recoveryPath, receipt: recoveryReceipt }
     : null;
-  const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
+  const heldWork = recordedWait ? null : await backgroundWorkRefusal(previewed.recoveryPath
     ? { ...preview, attempt: { ...preview.attempt, agentPath: previewed.recoveryPath } }
     : preview, ports);
   if (heldWork) return heldWork;
@@ -20683,6 +20751,10 @@ export async function reportStageCompletion(
     if ("refusal" in resolved) return resolved.refusal;
     const { pipeline, stageId, attempt } = resolved.target;
     assertWorkspaceExecution(pipeline.project);
+    if (normalized.verdict.status !== "needs_decision") {
+      const currentWait = await recordedCheckReportRefusal(resolved.target);
+      if (currentWait) return currentWait;
+    }
     const reportReceipts = attempt.launchId ? recordedReportReceipts(attempt.launchId) : [];
     if (normalized.verdict.status === "pass"
       && reportReceipts.some(row => !row.exclusion && (row.pending || !row.complete))) return {
@@ -20744,6 +20816,7 @@ export async function reportStageCompletion(
     const replacedPendingSeq = prior?.provenance.state === "pending" ? prior.seq : null;
     const exclusions = reportReceipts.flatMap(row => row.exclusion ? [row.exclusion] : []);
     if (exclusions.length) report.excludedRecordedChecks = exclusions;
+    closeStageCheckRows(attempt, report.at, "reported");
     attempt.report = report;
     const entry: PipelineStageReportEntry = {
       seq,

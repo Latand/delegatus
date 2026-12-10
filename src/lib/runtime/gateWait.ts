@@ -23,23 +23,44 @@ export function logTail(log: string): string {
   } finally { fs.closeSync(fd); }
 }
 
+function readGateMarker(file: string, limit: number): string | null {
+  let fd: number;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit || process.getuid && stat.uid !== process.getuid())
+      throw new Error("invalid gate marker");
+    const buffer = Buffer.alloc(limit + 1);
+    const size = fs.readSync(fd, buffer);
+    if (size > limit) throw new Error("oversized gate marker");
+    return buffer.subarray(0, size).toString("utf8");
+  } finally { fs.closeSync(fd); }
+}
+
+export function readGateExit(log: string): number | null {
+  const result = readGateMarker(path.join(directory(log), "exit"), 4);
+  if (result === null) return null;
+  if (!/^\d+\n$/.test(result) || Number(result) > 255) throw new Error("invalid gate exit record");
+  return Number(result);
+}
+
 export function gateSnapshot(log: string): { state: string; code: number; tail: string } {
   const dir = directory(log);
-  const owner = JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"));
+  const owner = identitySchema.parse(readEnvelope(path.join(dir, "owner.json")));
   const ownerAlive = cpuOwnerStatus(owner) === "alive" && !cpuOwnerExited(owner);
   const tail = logTail(log);
-  if (fs.existsSync(path.join(dir, "exit"))) {
-    const result = fs.readFileSync(path.join(dir, "exit"), "utf8");
-    if (!/^\d+\n$/.test(result) || Number(result) > 255) throw new Error("invalid gate exit record");
-    return { state: `finished exit=${Number(result)}`, code: Number(result), tail };
-  }
+  const code = readGateExit(log);
+  if (code !== null) return { state: `finished exit=${code}`, code, tail };
   if (!ownerAlive) {
     throw new Error("gate recorder ownership unavailable; no exit result recorded");
   }
   if (fs.existsSync(path.join(dir, "running"))) return { state: "running", code: 124, tail };
   const queued = path.join(dir, "queued");
-  const reason = fs.existsSync(queued) ? fs.readFileSync(queued, "utf8")
-    : tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
+  const reason = readGateMarker(queued, TAIL_BYTES) ?? tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
   // A slot-only wait is eligible at the head of the CPU queue; the admission
   // helper prints an ordinal when pressure or another ticket holds it back.
   const position = reason?.match(/\b(\d+)(?:st|nd|rd|th)\b/)?.[1]

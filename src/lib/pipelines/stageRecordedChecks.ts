@@ -1,0 +1,121 @@
+import fs from "node:fs";
+import path from "node:path";
+import { statePath } from "@/lib/configDir";
+import { custodyClock, CUSTODY_CLEANUP_MS, digest, physical } from "@/lib/recordedChecks/wire";
+import { resolveGateRun } from "@/lib/runtime/gateCheckRecord";
+import { gateSnapshot, readGateExit } from "@/lib/runtime/gateWait";
+import { cpuOwnerStatus, cpuOwnerExited } from "@/lib/runtime/signalSandboxContext";
+import { BACKGROUND_TASK_WAIT_LIMIT_MS, type BackgroundWait } from "./backgroundTasks";
+import type { PipelineStageAttempt } from "./types";
+
+type ScratchOwner = { directory: string; identity: string };
+const MAX_DISCOVERED_RUNS = 32;
+
+/** Read the launch index without creating or migrating the retention ledger.
+ * The second registered root is agent configuration, which has its own prefix. */
+function attemptScratch(pipelineId: string, launchId: string): ScratchOwner | null {
+  const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
+  const filename = statePath("attempt-temp.sqlite");
+  if (!sqlite || !fs.existsSync(filename)) return null;
+  const db = new sqlite.Database(filename, { readonly: true });
+  try {
+    const roots = db.query<ScratchOwner, [string, string]>(`SELECT directory, identity FROM roots
+      WHERE launchId=? AND pipelineId=?`).all(launchId, pipelineId)
+      .filter(root => /^llv-(?:read-only-stage|stage)-(?!config-)/.test(path.basename(root.directory)));
+    return roots.length === 1 ? roots[0]! : null;
+  } finally { db.close(); }
+}
+
+export type StageCheckOutcome = "resumed" | "reported" | "parked" | "interrupted" | "superseded";
+export type StageCheckWait = {
+  runId: string;
+  openedAt: string;
+  until: string;
+  identity: string;
+  settledAt?: string;
+  outcome?: StageCheckOutcome;
+};
+
+type GateState =
+  | { kind: "pending" }
+  | { kind: "expired" }
+  | { kind: "finished"; code: number }
+  | { kind: "interrupted" };
+
+export type StageCheckRun = GateState & {
+  runId: string; log: string; relativeLog: string; identity: string; remainingMs: number;
+};
+
+export function openStageCheckRows(attempt: PipelineStageAttempt): StageCheckWait[] {
+  return attempt.stageCheckWaits?.filter(row => !row.settledAt) ?? [];
+}
+
+export function closeStageCheckRows(attempt: PipelineStageAttempt, now: string, outcome: StageCheckOutcome): void {
+  for (const row of openStageCheckRows(attempt)) {
+    row.settledAt = now;
+    row.outcome = outcome;
+  }
+  if (attempt.backgroundWait?.tasks.some(task => task.kind === "recorded")) delete attempt.backgroundWait;
+}
+
+/** Observe the newest records and retain visibility of already-held records
+ * even if newer, short checks pushed them out of the discovery window. */
+export async function readStageCheckRuns(pipelineId: string, attempt: PipelineStageAttempt): Promise<StageCheckRun[]> {
+  if (!attempt.launchId) return [];
+  try {
+    const owner = attemptScratch(pipelineId, attempt.launchId);
+    if (!owner || physical(owner.directory) !== owner.identity) return [];
+    const root = path.join(owner.directory, "tmp");
+    const index = path.join(root, ".gate-runs");
+    physical(index);
+    const files: { id: string; modified: number }[] = [];
+    const directory = await fs.promises.opendir(index);
+    for await (const entry of directory) {
+      if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+      const stat = await fs.promises.lstat(path.join(index, entry.name)).catch(() => null);
+      if (stat?.isFile()) files.push({ id: entry.name.slice(0, -5), modified: stat.mtimeMs });
+    }
+    files.sort((a, b) => b.modified - a.modified || a.id.localeCompare(b.id));
+    const ids = new Set([...files.slice(0, MAX_DISCOVERED_RUNS).map(file => file.id), ...openStageCheckRows(attempt).map(row => row.runId)]);
+    if (physical(owner.directory) !== owner.identity) return [];
+    const runs: StageCheckRun[] = [];
+    for (const runId of ids) {
+      try {
+        const record = resolveGateRun(root, runId);
+        const run = { runId, log: record.log, relativeLog: path.relative(root, record.log), identity: digest(record),
+          remainingMs: record.deadlineUptimeMs + CUSTODY_CLEANUP_MS - custodyClock() };
+        const code = readGateExit(record.log);
+        if (code !== null) runs.push({ ...run, kind: "finished", code });
+        else if (run.remainingMs <= 0) runs.push({ ...run, kind: "expired" });
+        else if (cpuOwnerStatus(record.recorder) === "dead" || cpuOwnerExited(record.recorder)) {
+          // A recorder can finish between the first exit read and the PID check.
+          const lastCode = readGateExit(record.log);
+          runs.push(lastCode === null ? { ...run, kind: "interrupted" } : { ...run, kind: "finished", code: lastCode });
+        } else runs.push({ ...run, kind: "pending" });
+      } catch { /* An unverifiable record cannot open a wait. */ }
+    }
+    return runs;
+  } catch { return []; }
+}
+
+export function openNewStageCheckRows(attempt: PipelineStageAttempt, runs: StageCheckRun[], now: string): void {
+  for (const run of runs) {
+    if (run.kind !== "pending" || attempt.stageCheckWaits?.some(row => row.runId === run.runId && row.outcome !== "superseded")) continue;
+    const until = new Date(Date.parse(now) + Math.min(run.remainingMs, BACKGROUND_TASK_WAIT_LIMIT_MS)).toISOString();
+    (attempt.stageCheckWaits ??= []).push({ runId: run.runId, identity: run.identity, openedAt: now, until });
+  }
+}
+
+export function recordedBackgroundWait(rows: StageCheckWait[]): BackgroundWait | undefined {
+  if (!rows.length) return undefined;
+  const openedAt = rows.reduce((first, row) => row.openedAt < first ? row.openedAt : first, rows[0]!.openedAt);
+  const until = rows.reduce((first, row) => row.until < first ? row.until : first, rows[0]!.until);
+  return { openedAt, since: openedAt, silentSince: null, until, tasks: rows.map(row => ({ id: row.runId, kind: "recorded" })) };
+}
+
+export function recordedCheckState(run: StageCheckRun | undefined): string {
+  if (run?.kind === "pending") {
+    try { return gateSnapshot(run.log).state.split(" reason=")[0]!; } catch { /* Evidence can change during the read. */ }
+  }
+  return "awaiting completion";
+}
