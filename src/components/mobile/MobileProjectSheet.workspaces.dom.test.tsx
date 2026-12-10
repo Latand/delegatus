@@ -179,6 +179,9 @@ test("the system group follows Overview: Legatus with its tick dot and one quest
     .map((row) => row.getAttribute("data-mobile2-project") ?? (row.hasAttribute("data-mobile2-legatus") ? "legatus" : "new-agent"));
   expect(order.slice(0, 3)).toEqual(["__overview__", "legatus", "new-agent"]);
   expect(legatus.textContent).toContain("Legatus");
+  /* Its icon is Legatus's helmet at the row icon's 18 px. */
+  const mark = legatus.querySelector("[data-legatus-mark] img[data-role-avatar]")!;
+  expect([mark.getAttribute("data-role-avatar"), mark.getAttribute("width")]).toEqual(["legatus", "18"]);
   expect(legatus.querySelector("[data-seat-tick-dot]")!.getAttribute("data-seat-tick-dot")).toBe("ok");
   expect(legatus.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 9");
   await click(legatus);
@@ -480,4 +483,18 @@ describe("create a project by name", () => {
     expect(alert.textContent).toBe(expected);
     expect(alert.textContent).not.toContain(serverMessage);
   });
+});
+
+test("projects that share a name say where each one lives on the phone's list (#37)", async () => {
+  const named = (project: string, projectName: string) => ({ ...base, project, projectName, path: `/sessions/${project}.jsonl`, name: `${project}.jsonl`, title: project }) as FileEntry;
+  const body = await render(<MobileProjectSheet
+    {...sheetProps}
+    files={[named("dir-first", "new-chat"), named("dir-second", "new-chat"), named("dir-notes", "Мої нотатки")]}
+    projectCwds={{ "dir-first": "/srv/Codex/2026-07-09/new-chat", "dir-second": "/srv/Codex/2026-07-10/new-chat", "dir-notes": "/srv/Мої нотатки" }}
+    selected="dir-first"
+  />);
+  const row = (project: string) => body.querySelector(`[data-mobile2-project="${project}"]`)!;
+  expect(["dir-first", "dir-second", "dir-notes"].map((project) => row(project).querySelector("[data-mobile2-project-place]")?.textContent ?? null)).toEqual(["2026-07-09", "2026-07-10", null]);
+  expect(row("dir-second").getAttribute("aria-label")).toBe(translate("en", "mobile2.projects.select", { name: "new-chat, 2026-07-10" }));
+  expect(row("dir-notes").getAttribute("aria-label")).toBe(translate("en", "mobile2.projects.select", { name: "Мої нотатки" }));
 });

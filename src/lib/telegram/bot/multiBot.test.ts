@@ -81,6 +81,23 @@ test("assigned bot delivers in the report topic and replays its persisted receip
   expect(count(1)).toBe(1);
 });
 
+test("reassigning a group preserves document credential refusal", async () => {
+  const folder = path.join(root, "handoff");
+  fs.mkdirSync(folder, { recursive: true });
+  const filename = path.join(folder, "report.txt");
+  fs.writeFileSync(filename, ["-----BEGIN ", "PRIVATE KEY-----"].join(""));
+  const input = { conversationId: "conversation_writer", chat: "reports", document: { path: filename } };
+  const send = async (clientRequestId: string) => {
+    const error = await failure(() => service.sendDocument({ ...input, clientRequestId }));
+    expect(error.code).toBe("document_secret");
+    expect(error.extra).toEqual({ secretClass: "private_key", line: 1, location: "raw document bytes" });
+  };
+  await send("first");
+  await service.assignBot(String(group.id), usernames[1]);
+  await send("reassigned");
+  expect(fakes.map(fake => fake.callsOf("sendDocument").length)).toEqual([0, 0]);
+});
+
 test("kicked assigned bot commits refusal before the next bot delivers once", async () => {
   await service.assignBot(String(group.id), usernames[0]);
   fakes[0]!.script("sendMessage", refused(403, "Forbidden: bot was kicked from the supergroup chat"));
@@ -344,7 +361,7 @@ for (const [status, description, code, fallback] of [
 ] as const) {
   test(`explicit refusal ${status}/${code} fallback=${fallback}`, async () => {
     const result = refused(status, description);
-    expect(sendFailure(result as Extract<typeof result, { ok: false }>, store.chat(String(group.id))!).code).toBe(code);
+    expect(sendFailure(result as Extract<typeof result, { ok: false }>).code).toBe(code);
     fakes[0]!.script("sendMessage", result);
     fakes[1]!.script("sendMessage", sent());
     if (fallback) expect((await send("classification")).sentBy?.name).toBe(names[1]);
@@ -501,4 +518,13 @@ test("an ambiguous second bot keeps the first bot's refusal in the answer", asyn
   expect(error.extra.refusals).toMatchObject([{bot:{name:names[0]},code:"forbidden"}]);
   expect([count(0),count(1)]).toEqual([1,1]);
   expect(store.sendRow("text:conversation_writer","fallback-uncertain")?.state).toBe("pending");
+});
+
+test("an assigned sending bot receives the same native mention as the receiving bot", async () => {
+  await service.assignBot(String(group.id), usernames[1]);
+  fakes[1]!.script("sendMessage", sent());
+  await send("sending-mention", "[Person](tg://user?id=7)");
+  expect(fakes[1]!.callsOf("sendMessage")[0]!.params).toMatchObject({ text: "Person",
+    entities: [{ type: "text_mention", offset: 0, length: 6, user: { id: 7 } }] });
+  expect(count(0)).toBe(0);
 });

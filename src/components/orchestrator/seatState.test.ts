@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
+import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import type { FileEntry } from "@/lib/types";
 
@@ -24,6 +25,7 @@ import {
   seatDeputyPaths,
   seatFailureCauseOf,
   seatFailureCopy,
+  seatIncidentShows,
   seatRefsOf,
   seatRequestSettled,
   seatVacated,
@@ -1008,5 +1010,30 @@ describe("rotateMandateView (#2942)", () => {
     expect(uk(rotateMandateView(seatOn(3), ORCHESTRATOR_SYSTEM_PROMPT))).toMatch(new RegExp(`^Мандат v3 → v${current} · рядки: \\+\\d+ −\\d+$`));
     expect(uk(rotateMandateView(seatOn(3), "run it"))).toBe(`Мандат без змін (v3; поточний типовий — v${current})`);
     expect(uk(rotateMandateView(seatOn(null, "a"), "a"))).toBe("Мандат без змін (власні правила)");
+  });
+});
+
+describe("an open incident and a standing loss of response say one word (#4780 with #4822)", () => {
+  const alarm = (overrides: Partial<SeatRecoveryAlarmView> = {}): SeatRecoveryAlarmView => ({
+    kind: "unfinished-session", role: "legatus", projectName: "Legatus", conversationId: "conversation_orchestrator", seatEpoch: 4,
+    since: "2026-08-13T09:30:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+    ...overrides,
+  });
+  const derive = (recoveryAlarm: SeatRecoveryAlarmView | null) => deriveOrchestratorPanelState({
+    ...base, status: status({ seat: seat(), ...(recoveryAlarm ? { recoveryAlarm } : {}) }), file: file(), surface: "live-root", now: NOW,
+  });
+
+  test("a seat that has not responded keeps «unresponsive» under an open incident; the incident's section still says it", () => {
+    for (const kind of ["unfinished-session", "replacement-failed"] as const) {
+      const state = derive(alarm({ kind }));
+      expect(seatBadgeOf(state as Extract<OrchestratorPanelState, { kind: "live" }>)).toBe("unresponsive");
+      expect(seatIncidentShows(state, true)).toBe(false);
+    }
+  });
+
+  test("a well seat, and one recovered with messages left to review, still take the incident's word", () => {
+    expect(seatIncidentShows(derive(null), true)).toBe(true);
+    expect(seatIncidentShows(derive(alarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null })), true)).toBe(true);
+    expect(seatIncidentShows(derive(alarm()), false)).toBe(false);
   });
 });

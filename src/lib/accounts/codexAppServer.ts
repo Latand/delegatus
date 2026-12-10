@@ -347,6 +347,10 @@ export class CodexAppServerClient {
     return () => this.notificationListeners.delete(listener);
   }
 
+  hasRequestField(method: string, field: string): boolean {
+    return this.protocol.hasRequestField(method, field, !this.experimentalApi);
+  }
+
   /** Handles app-server approval and question requests without sacrificing the transport. */
   onRequest(listener: (request: AppServerRequest) => unknown | Promise<unknown>): () => void {
     this.requestListeners.add(listener);

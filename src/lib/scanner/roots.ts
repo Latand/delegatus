@@ -9,6 +9,7 @@ import { copilotSessionRoots, legacyCopilotHome } from "@/lib/accounts/copilot";
 import { antigravityDefaultSessionsDir, antigravitySessionRoots } from "@/lib/accounts/antigravity";
 
 import type { RootKey } from "../types";
+import { isOpenCodeSourcePath, openCodeSessionId } from "./opencodeNative";
 import { DEFAULT_SCHEME_CARDS_PER_PROJECT, DEFAULT_SCHEME_PROJECT_CAP } from "./schemeWindow";
 
 const HOME = os.homedir();
@@ -127,8 +128,9 @@ export function pathAllowed(candidate: string): boolean {
 /** One synchronous album collection can reuse its enumerated root list.
  * Candidate and root realpaths, including relay exclusions, remain live. */
 export function pathAllowedWithRoots(candidate: string, roots?: readonly [RootKey, string][]): boolean {
+  if (openCodeSessionId(candidate) || isOpenCodeSourcePath(candidate)) return false;
   const real = realpathSafe(candidate);
-  if (!real || candidate.split(path.sep).some(isRelayConversationDir) || real.split(path.sep).some(isRelayConversationDir)) return false;
+  if (!real || isOpenCodeSourcePath(real) || candidate.split(path.sep).some(isRelayConversationDir) || real.split(path.sep).some(isRelayConversationDir)) return false;
   const allowedRoots = roots
     ? roots.map(([, root]) => root)
     : scanRootEntries().map(([, root]) => root);

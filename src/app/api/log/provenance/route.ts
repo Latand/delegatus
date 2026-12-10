@@ -7,6 +7,7 @@ import { claudeMessageProvenance, type DeliveredMessageProvenance } from "@/lib/
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { deliveryDedupToken, NATIVE_QUEUE_DELIVERY_KEY } from "@/lib/runtime/deliveryDedup";
 import type { DeliveredMessageOccurrence } from "@/lib/runtime/messageOrigin";
+import { seatSenderRoles } from "@/lib/runtime/seatSenderRole";
 import { submissionIdentities } from "@/lib/runtime/submissionIdentity";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { conversationMessageSenders, messageSenders } from "@/lib/team";
@@ -65,8 +66,12 @@ function workspaceGET(req: NextRequest): NextResponse<MessageProvenanceResponse 
   if (!path || !pathAllowed(path)) {
     return NextResponse.json({ error: "path not allowed" }, { status: 403 });
   }
-  const messages = claudeMessageProvenance(path);
-  const occurrences = deliveredMessageOccurrences(path);
+  /* A seat's message names its seat: Legatus's own reads «Legatus», not «Orchestrator». */
+  const snapshot = () => agentRegistry().readOnlySnapshot();
+  const claude = Object.entries(claudeMessageProvenance(path));
+  const named = seatSenderRoles(claude.map(([, entry]) => entry), snapshot);
+  const messages = Object.fromEntries(claude.map(([id], index) => [id, named[index]!]));
+  const occurrences = seatSenderRoles(deliveredMessageOccurrences(path), snapshot);
   const submissions = submissionIdentities(path);
   const ids = [
     ...Object.values(messages).flatMap((entry) => (entry.submissionId ? [entry.submissionId] : [])),

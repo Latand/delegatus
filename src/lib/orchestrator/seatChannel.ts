@@ -49,7 +49,7 @@ export function seatDeliveryDisposition(operation: { clientMessageId: string | n
     || key.startsWith(keys.voice) || key.startsWith(keys.spawn)) return "owner";
   if (key.startsWith(keys.tick) || key.startsWith(keys.boardReport) || key.startsWith(keys.nudge)
     || key.startsWith(keys.deputy) || key.startsWith(keys.mandate)
-    || isInterruptionObligationId(key) || isInterruptedCodexContinuationId(key)) return "epoch";
+    || key.startsWith("seat-quota-") || isInterruptionObligationId(key) || isInterruptedCodexContinuationId(key)) return "epoch";
   return "channel";
 }
 export const seatRedirectKey = (id: string) => `seat-redirect:${crypto.createHash("sha256").update(id).digest("hex").slice(0, 40)}`;

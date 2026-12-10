@@ -36,7 +36,7 @@ import { cancelRecordedHost } from "@/lib/recordedChecks/service";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
 import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { wakeRecordedChecks } from "@/lib/recordedChecks/signal";
-import { providerRecoveryAttempt, readProviderRecoveryTurnProof } from "@/lib/pipelines/hostRetirement";
+import { providerRecoveryAttempt, readProviderRecoveryTurnProof, stageLaunchMatches } from "@/lib/pipelines/hostRetirement";
 import { handoffQueue } from "./handoffQueueStore";
 import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
@@ -92,7 +92,7 @@ import {
   InterruptionJournalBusyError,
   interruptionStageOf,
   withInterruptionObligationAdmission,
-  type InterruptionObligationStore,
+  type InterruptionObligation, type InterruptionObligationStore,
 } from "./interruptionObligations";
 import { structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
@@ -659,7 +659,7 @@ type RegistrySessionProjection = Pick<RuntimeSession,
 
 /** The one runtime projection a conversation's current durable registry row
     supports while no live host publishes for it. */
-function registrySessionProjection(
+export function registrySessionProjection(
   registry: AgentRegistry,
   conversationId: string,
 ): RegistrySessionProjection | null {
@@ -861,6 +861,34 @@ async function publishHostState(
 /* One guard per registry for the life of the process, so a controller swap
    carries its timers and never answers the same request twice (#2215). */
 const permissionGuards = new WeakMap<AgentRegistry, PermissionRequestGuard>();
+
+/** Settle receipts owned by a stopped launch. Provider recovery carries a
+ * stronger launch fence because a resume successor can be staged on the same
+ * conversation/session key while retirement is yielding. */
+export async function settleKilledStructuredSpawnReceipts(
+  registry: AgentRegistry,
+  client: RuntimeHostClient,
+  conversationId: string,
+  expectedKey: SessionKey,
+  reason: string,
+  originalLaunchId?: string,
+): Promise<void> {
+  for (const receipt of registryRowsMatching(registry.readOnlySnapshot(), "receipts", "conversationId", conversationId)) {
+    if (receipt.transport !== "structured" || receipt.conversationId !== conversationId
+      || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(expectedKey)
+      || (originalLaunchId && receipt.launchId !== originalLaunchId)
+      || receipt.state === "completed" || receipt.state === "conflicted"
+      || (receipt.state === "failed" && receipt.error !== reason)) continue;
+    // The registry and runtime journal settle separately. A retry must finish
+    // the journal write even if the registry already recorded the kill.
+    const failure = await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
+    if (failure.receipt?.state !== "failed" || failure.receipt.error !== reason) continue;
+    const operation = await client.operationStatus(receipt.launchId);
+    if (operation?.receipt.status === "pending" || operation?.receipt.status === "queued" || operation?.receipt.status === "delivering") {
+      await client.transitionOperation(receipt.launchId, "failed", { reason });
+    }
+  }
+}
 
 function productionPermissionGuard(registry: AgentRegistry): PermissionRequestGuard {
   let guard = permissionGuards.get(registry);
@@ -1472,8 +1500,18 @@ export async function bindStructuredDeliveryQueue(
       let recoveryStartedAt: string | null = null;
       let recoveryTurnCurrent: (() => boolean) | null = null;
       let pipelineReader: Awaited<ReturnType<typeof pipelineRetirementReader>> | null = null;
-      const recoveryTarget = () => ({ conversationId, sessionId: expectedKey.sessionId, engine: expectedKey.engine,
-        agentPath: registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)]?.artifactPath ?? null });
+      const recoveryTarget = (snapshot: ReturnType<typeof registry.readOnlySnapshot>) => {
+        const entry = snapshot.entries[sessionKeyId(expectedKey)];
+        const target = { conversationId, sessionId: expectedKey.sessionId, engine: expectedKey.engine,
+          agentPath: entry?.artifactPath ?? null };
+        const launchId = providerRecovery?.launchId;
+        if (!launchId) return target;
+        const conversation = registry.conversation(killConversation);
+        const generation = conversation?.generations.at(-1);
+        return conversation?.id === conversationId && conversation.engine === expectedKey.engine
+          && generation?.id === expectedKey.sessionId && generation.path === target.agentPath
+          && stageLaunchMatches(target, launchId, entry, snapshot.receipts[launchId]) ? { ...target, launchId } : target;
+      };
       const durableAuthority = async (): Promise<boolean> => {
         if (!onlyIfIdle) return true;
         if (!authority || stopped || state.activeQueue !== queue) return false;
@@ -1485,7 +1523,7 @@ export async function bindStructuredDeliveryQueue(
           try {
             const snapshot = registry.readOnlySnapshot();
             const pipeline = findPipelineRecord(providerRecovery.pipelineId);
-            const attempt = providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(),
+            const attempt = providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(snapshot),
               id => resolveConversationAlias(snapshot, id as ViewerConversationId));
             if (!attempt) return false;
             recoveryTurnCurrent = await readProviderRecoveryTurnProof(attempt, providerRecovery);
@@ -1520,7 +1558,7 @@ export async function bindStructuredDeliveryQueue(
           const resolve = (id: string) => resolveConversationAlias(snapshot, id as ViewerConversationId);
           const pipeline = providerRecovery ? findPipelineRecord(providerRecovery.pipelineId) : null;
           const recoveryAttempt = providerRecovery
-            ? providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(), resolve) : null;
+            ? providerRecoveryAttempt(pipeline ? [pipeline] : [], providerRecovery, recoveryTarget(snapshot), resolve) : null;
           if (providerRecovery && (!recoveryAttempt || !recoveryStartedAt || recoveryAttempt.startedAt !== recoveryStartedAt
             || recoveryTurnCurrent?.() !== true)) return false;
           const target: RetirementTarget = {
@@ -1568,20 +1606,7 @@ export async function bindStructuredDeliveryQueue(
       if (!await durableAuthority() || !idleAuthority()) return false;
       const settleKilledLaunches = async () => {
         const reason = "structured launch host was intentionally terminated";
-        for (const receipt of registryRowsMatching(registry.readOnlySnapshot(), "receipts", "conversationId", conversationId)) {
-          if (receipt.transport !== "structured" || receipt.conversationId !== conversationId
-            || !receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(expectedKey)
-            || receipt.state === "completed" || receipt.state === "conflicted"
-            || (receipt.state === "failed" && receipt.error !== reason)) continue;
-          // The registry and runtime journal settle separately. A retry must
-          // finish the journal write even if the registry already recorded kill.
-          const failure = await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
-          if (failure.receipt?.state !== "failed" || failure.receipt.error !== reason) continue;
-          const operation = await client.operationStatus(receipt.launchId);
-          if (operation?.receipt.status === "pending" || operation?.receipt.status === "queued" || operation?.receipt.status === "delivering") {
-            await client.transitionOperation(receipt.launchId, "failed", { reason });
-          }
-        }
+        await settleKilledStructuredSpawnReceipts(registry, client, conversationId, expectedKey, reason, providerRecovery?.launchId);
       };
       const readExplicitEntry = () => {
         const current = registry.conversation(killConversation);
@@ -1615,6 +1640,7 @@ export async function bindStructuredDeliveryQueue(
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
+          if (providerRecovery?.launchId && !idleAuthority()) return false;
           return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
         })
         : false;
@@ -3143,6 +3169,8 @@ export interface DemotionInterruptionOptions {
   /** The deployment boundary this release belongs to; part of each
       obligation's identity. */
   boundary?: string;
+  onCut?: (cut: InterruptionObligation) => void;
+  onCompletedTurn?: (hostKey: string, epoch: number, turnRef: string) => void;
   store?: InterruptionObligationStore;
   /** The active orchestrator seats. Defaults to the durable seat file. */
   seats?: () => readonly Pick<OrchestratorSeat, "project" | "seatEpoch" | "conversationId">[];
@@ -3315,6 +3343,7 @@ export async function recordDemotionInterruption(
            the cut to the stage's controller instead of continuing it. */
         stage: interruptionStageOf(fresh.memberships, conversationId),
       }, { importPending: false });
+      options.onCut?.(obligation);
       if (created) {
         controllerDiagnosticError("[viewer release] recorded an interrupted turn owed one continuation", {
           conversationId, hostKey, turnRef, obligation: obligation.id,
@@ -3524,11 +3553,11 @@ async function settleClaudeWorkBeforeDemotion(
   deadline: number,
   options: DemotionInterruptionOptions,
   assertActive: () => void,
-): Promise<() => boolean> {
+): Promise<{ stands: () => boolean; completedTurn?: string }> {
   const process = ownerRow.structuredHost?.process;
   if (!process) {
     if ((await host.health()).pid !== null) throw new Error(`Claude host ${sessionKeyId(key)} has no recorded process during planned-succession custody`);
-    return () => true;
+    return { stands: () => true };
   }
   let artifactIdentity: string | undefined;
   let waitingFor: string | undefined;
@@ -3563,12 +3592,13 @@ async function settleClaudeWorkBeforeDemotion(
   const events = host.attach(initial.eventCursor)[Symbol.asyncIterator]();
   let next = events.next();
   let lastTerminal = -1;
+  let completedTurn: string | undefined;
   let backgroundAfter: number | null = null;
   const native = new AgentTranscriptCache(1);
   try {
     for (;;) {
       assertClaim();
-      if (processIdentityStatus(process) === "dead") return () => { assertClaim(); return true; };
+      if (processIdentityStatus(process) === "dead") return { stands: () => { assertClaim(); return true; } };
       const current = await host.health();
       assertClaim();
       if (current.pid !== process.pid || current.processStartIdentity !== process.startIdentity) {
@@ -3619,7 +3649,7 @@ async function settleClaudeWorkBeforeDemotion(
           && boundary.turn.value.nativeId === delivered;
         if (work.state === "read" && (work.names.length || !nativeSettled || !nativeDelivered)) backgroundAfter ??= current.eventCursor;
         if (nativeSettled && nativeDelivered && work.state === "read" && work.names.length === 0 && (backgroundAfter === null || lastTerminal > backgroundAfter)
-          && evidenceStands()) return evidenceStands;
+          && evidenceStands()) return { stands: evidenceStands, completedTurn };
       }
       // One pending stream read survives polling ticks. A transcript completion
       // alone cannot release the broker before it delivers the terminal result.
@@ -3638,7 +3668,10 @@ async function settleClaudeWorkBeforeDemotion(
           assertClaim();
           throw new Error(`Claude host ${sessionKeyId(key)} event stream ended during planned-succession custody`);
         }
-        if (event.value.kind === "turn-ended") lastTerminal = event.value.seq;
+        if (event.value.kind === "turn-ended") {
+          lastTerminal = event.value.seq;
+          completedTurn = event.value.status === "completed" ? event.value.turnId : undefined;
+        }
         next = events.next();
       }
     }
@@ -3671,7 +3704,7 @@ export async function releaseClaudeHostForDemotion(
     }
   }
   for (;;) {
-    const custodyStands = registry && rowBefore
+    const custody = registry && rowBefore
       ? await settleClaudeWorkBeforeDemotion(registry, key, host, rowBefore, deadline, options, assertActive) : undefined;
     const current = await host.health();
     assertActive();
@@ -3679,13 +3712,17 @@ export async function releaseClaudeHostForDemotion(
       && current.status !== "dead" && current.status !== "unhosted") {
       throw new Error(`Claude host ${sessionKeyId(key)} has no recorded process during planned-succession custody`);
     }
-    if (registry) await handOverHostForDemotion(registry, key, current, options, () => host.health());
+    let handedOver = false;
+    if (registry) handedOver = await handOverHostForDemotion(registry, key, current, options, () => host.health());
     else if ((current.status === "active" || current.status === "attention")
       && current.pid !== null && current.processStartIdentity !== null) {
       throw new Error(`Claude host ${sessionKeyId(key)} changed before Viewer demotion`);
     }
-    if (custodyStands && !custodyStands()) continue;
+    if (custody && !custody.stands()) continue;
     assertActive();
+    if (!handedOver && custody?.completedTurn && rowBefore && current.status === "idle") {
+      options.onCompletedTurn?.(sessionKeyId(key), rowBefore.claimEpoch, custody.completedTurn);
+    }
     await release();
     return;
   }

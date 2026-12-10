@@ -3,39 +3,50 @@
 (function () {
   "use strict";
 
+  function installScript(url, shell) {
+    return `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL ${url} -o "$installer" && ${shell} "$installer" </dev/null)`;
+  }
+
   const promptHead = [
     "Install Delegatus on this machine and connect yourself to it.",
     "Project: https://github.com/Latand/delegatus",
     "",
-    "1. Run `bun --version`. If Bun is missing or older than 1.4, install it with",
-    "   `curl -fsSL https://bun.com/install | bash`, then use ~/.bun/bin/bun if",
-    "   `bun` is not on PATH yet.",
-    "   For every command below, include ~/.bun/bin and ~/.local/bin on PATH:",
-    "   `export BUN_INSTALL=\"$HOME/.bun\"`",
+    "1. Before installing Bun on Linux, run `command -v unzip`. In Ubuntu or Debian",
+    "   on WSL, if it is missing, ask me to run `sudo apt-get install -y unzip` and",
+    "   enter my password, or use `wsl -d <distro> -u root -- apt-get install -y unzip`",
+    "   from PowerShell with my approval. Substitute the actual distribution name.",
+    "   Set the paths for this and every subsequent shell: `export BUN_INSTALL=\"$HOME/.bun\"`",
     "   `export PATH=\"$HOME/.bun/bin:$HOME/.local/bin:$PATH\"`",
+    "   Run `bun --version`. If it is missing or older than 1.4, install it with",
+    `   \`${installScript("https://bun.com/install", "bash")}\``,
+    "   Run `bun --version` again and check that it succeeds.",
   ];
 
   const cliStep = {
     claude: [
       "2. Run `claude --version`. Claude Desktop requires a separate Claude Code CLI.",
-      "   If the command is missing, install it: `curl -fsSL https://claude.ai/install.sh | bash`",
+      `   If the command is missing, install it: \`${installScript("https://claude.ai/install.sh", "bash")}\``,
       "   Verify `claude --version` again. If it still fails, stop and show the error.",
     ],
     codex: [
       "2. Run `codex --version`. On macOS, if it is missing, check the executable",
       "   at /Applications/Codex.app/Contents/Resources/codex or the same path under ~/Applications.",
       "   If found, add that Resources directory to PATH for this session and verify `codex --version`.",
-      "   Otherwise install the native CLI: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`",
+      `   Otherwise install the native CLI: \`${installScript("https://chatgpt.com/codex/install.sh", "sh")}\``,
       "   Verify `codex --version` again. If it still fails, stop and show the error.",
     ],
   };
 
   const delegatusSteps = [
-    "3. Install the CLI: `bun add -g delegatus-cli`",
+    "3. Run `bun add -g delegatus-cli </dev/null`, then check `delegatus --version`.",
     "4. Ask me whether Delegatus should start by itself whenever I log in.",
-    "   If yes, run `~/.bun/bin/delegatus service install`; it starts Delegatus now",
-    "   and at every login and prints how to remove it. If I say no, or the command",
-    "   refuses, start it in the background so it keeps running after this session:",
+    "   If yes, run `~/.bun/bin/delegatus service install`. On WSL this needs systemd",
+    "   linger and the Windows keepalive task. Without the task, WSL shuts down the",
+    "   distribution when its last client exits and stops the server, even with linger enabled.",
+    "   If setup is incomplete, show me the commands printed by the installer.",
+    "   If I decline start at login, or service install fails on Linux outside WSL",
+    "   or on macOS, start it in the background. On WSL, explain",
+    "   that this lasts only while the distribution stays running:",
     "   `mkdir -p ~/.cache/delegatus && nohup ~/.bun/bin/delegatus --no-open > ~/.cache/delegatus/server.log 2>&1 &`",
     "   Wait up to 60 seconds for http://127.0.0.1:8898/ to answer. If it does",
     "   not, show me the last 30 lines of that log.",
@@ -53,6 +64,11 @@
     "a reboot may be needed and continue after it as the regular Linux user, letting me",
     "finish any first-run account prompt. Once its Linux shell launches, run every step",
     "above inside WSL 2, without asking me to do it by hand.",
+    "For multi-line steps, save a Bash script and run",
+    "`wsl -d <distro> -- bash /mnt/c/.../setup.sh` from PowerShell.",
+    "Check the selected CLI (`claude --version` or `codex --version`) inside WSL.",
+    "Install agents and register MCP there. Ask me to sign in to the agent inside WSL",
+    "and open my next agent session there. Delegatus in WSL cannot use Windows installs.",
   ];
 
   const mcpStep = {

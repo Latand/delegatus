@@ -5,8 +5,8 @@ import { structuredContent } from "@/lib/runtime/structuredContent";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { agentRegistry } from "@/lib/agent/registry";
-import { readAsksYouSettings } from "@/lib/asks/settings";
 import { mutateOperatorAsks, spendMonth } from "@/lib/asks/store";
+import { readMemorySpendCapUsd } from "./spendCap";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { memoryDeliveryEvidence, memoryDeliveryForToken } from "./deliveryEvidence";
@@ -179,7 +179,7 @@ export async function offerForHook(request: Request, input: Record<string, unkno
       candidates: deadline => index.injectionCandidates(recallQuery, project, engine, conversationId, deadline, { cwd, reason: value => { candidateReason = value; } }),
       reserve: ceiling => {
         mutateOperatorAsks(file => {
-          if (file.spend.usd + ceiling > readAsksYouSettings().capUsd) { file.spend.capped++; return; }
+          if (file.spend.usd + ceiling > readMemorySpendCapUsd()) { file.spend.capped++; return; }
           reserved = ceiling; file.spend.usd += ceiling; file.spend.calls++;
         });
         return reserved > 0;

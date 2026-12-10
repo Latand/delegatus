@@ -9,6 +9,7 @@ import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity"
 import { viewerControlOrigin, viewerControlToken, VIEWER_CONTROL_TOKEN_ENV } from "@/lib/mcp/controlEndpoint";
 import { mcpHttpAccessToken, mcpHttpLoopbackBound, MCP_HTTP_ACCESS_HEADER, MCP_HTTP_ACCESS_ENV } from "@/lib/mcp/httpAccess";
 import { stableMcpRuntimeRoot } from "@/runtime-host/mcpRuntimeRelease";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 
 import { viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
 
@@ -113,7 +114,7 @@ export function viewerMcpServerEnv(source: McpEnvironment = process.env, overrid
   for (const [name, value] of Object.entries(normalizedOverrides)) {
     // The launching installation owns these paths. Account registrations can
     // outlive an installation or retain an agent's throw-away config root.
-    if (["LLV_STATE_DIR", "XDG_CONFIG_HOME", "LLV_VIEWER_DEPLOY_TARGET", "LLV_STRUCTURED_HOST"].includes(name)) continue;
+    if (["LLV_STATE_DIR", "XDG_CONFIG_HOME", "LLV_VIEWER_DEPLOY_TARGET", "LLV_STRUCTURED_HOST", MCP_INITIALIZE_DEADLINE_ENV].includes(name)) continue;
     if (name !== "LLV_TOKEN" && name !== VIEWER_CONTROL_TOKEN_ENV) env[name] = value;
   }
   const effective = { ...source, ...env };

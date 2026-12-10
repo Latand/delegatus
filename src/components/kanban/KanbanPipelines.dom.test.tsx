@@ -646,7 +646,7 @@ for (const locale of ["en", "uk"] as const) {
 /* #2072 variant B: the card is the only frame. What the activity line said
    moved: "needs you" to the card's edge and the lane's own state word, the
    working and conversation counts to the footer. */
-test("the card draws no activity line: the footer counts the conversations, and a lane that waits on the operator colours the card's edge", async () => {
+test("the card draws no activity line: the footer counts the conversations, and a parked lane leaves the card's edge plain", async () => {
   const running = mount([searchPipeline()]);
   await tick();
   expect(card(running.host).querySelector(".activity")).toBeNull();
@@ -657,12 +657,12 @@ test("the card draws no activity line: the footer counts the conversations, and 
 
   const parked = mount([{ ...searchPipeline(), state: "needs_decision" } as Pipeline]);
   await tick();
-  expect(card(parked.host).dataset.attention).toBe("needs");
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
+  expect(card(parked.host).dataset.attention).toBeUndefined();
   expect(card(parked.host).querySelector(".pb-head .pstate-word")?.textContent).toBe("needs a decision");
-  /* The state line names why, once; Dismiss is the card's ⋯
-     (docs/design/calm-task-cards-build.md §2.2). */
-  expect(card(parked.host).querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("you");
-  expect(card(parked.host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Needs your answer: /);
+  /* The state line names why, once, in grey. */
+  expect(card(parked.host).querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("waiting");
+  expect(card(parked.host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Lane on hold: /);
   expect(card(parked.host).querySelector("[data-foot-needs], [data-dismiss]")).toBeNull();
 });
 

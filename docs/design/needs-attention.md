@@ -31,6 +31,23 @@ path, and `bun run build` with an isolated config root.
 
 Everything below was read on `main` at the merge of #2107.
 
+> **«Needs you» holds forms only (operator, 2026-12-04).** The operator's one
+> way to interact there is a form that waits for an answer: a delivered
+> decision or prototype round, and an open secret request, which opens into
+> its entry form and has no hide button (`needsYouHolds` in
+> `src/components/attention/attentionQueue.ts`). The header, the column and
+> its tab, the tab title, the rail and the phone's ⚠ count that list. A lane
+> that stopped wakes its project's seat when it parks, a lane the operator
+> created by hand included (`laneRoute` in `src/lib/attention/routing.ts`); a
+> worker's question goes to its seat; a failed launch, an operator's undelivered
+> message and the update decision stay on their own card or dialog. On the
+> board a stopped lane's card says its stop in grey («Lane on hold: …»,
+> `laneState` in `src/components/kanban/cardState.ts`) and asks nothing: its
+> column draws no ⚠, the card offers no «Answer» and no need badge, and the N
+> key and the F filter pass it by; its lane actions stay in the card's ⋯. The
+> stop cards, their hide button and the «Asks you» classifier described below
+> are gone; the sections that describe them record the design as it was built.
+
 ## 1. How "needs you" is decided today
 
 There are two independent authorities and several readers.
@@ -386,11 +403,11 @@ shows the Back chip. The phone gets a notice and never a move:
   `superseded`, each as `{ id, reason, target, raisedBy.role, createdAt }`.
   That includes ones a desktop followed, because presence cannot tell which
   screen the operator is looking at. No new poll is added.
-- **Phone UI.** There is no banner and nothing in flow. The bar's ⚠ badge gets
-  a small accent dot while an unseen notice exists, and the badge shows the dot
-  alone when nothing needs the operator. Its count stays the needs count. The ⚠
-  sheet (`MobileAttentionSheet`) lists notices in a "From your agents" section
-  above the queue: the reason, the target's title, the age and who asked. A tap
+- **Phone UI.** There is no banner and nothing in flow. «Needs you» holds open
+  question forms only (operator, 2026-12-04), so a notice never lights the ⚠
+  badge. While an uncleared notice exists the bar shows a notices button, with
+  a small accent dot while one is unseen; it opens its own "From your agents"
+  sheet (`MobileNoticesSheet`): the reason, the target's title, the age and who asked. A tap
   goes there through the handlers the sheet's rows already use
   (`Viewer.tsx:1190-1203`: `openOverOverview`, `jumpToItem`,
   `mobileNav.push({ kind: "pipeline" })`, plus the task screen). × clears a
@@ -560,6 +577,9 @@ timeout; an unattended conversation still gets an immediate deny, because
 nobody could answer it there.
 
 ## Asks you: an agent that asks in prose
+
+> Retired 2026-12-04: the sweep, the switch and its routes are removed; see the
+> note at the top and `docs/research/attention-classifier.md` §7.
 
 Most agents that need the operator say so in words ("say go and I'll merge")
 and raise no structured signal. `docs/research/attention-classifier.md`

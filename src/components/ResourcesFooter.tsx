@@ -8,6 +8,7 @@ import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
+import { seatKey } from "@/lib/seatWords";
 
 import { X } from "./icons";
 import { LINE_EDGE, MeterLine, type RailFooterDensity } from "./railFooterDensity";
@@ -1001,15 +1002,15 @@ function SessionRow({
           </span>
         ) : null}
         {session.seat === true ? (
-          <label className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold text-muted" title={t("resources.hostSeatTick")}>
+          <label className="flex shrink-0 items-center gap-1 text-[9.5px] font-semibold text-muted" title={t(seatKey(session.project, "resources.hostSeatTick"))}>
             <input
               type="checkbox"
               checked={seatTicked}
               onChange={onToggleSeat}
-              aria-label={t("resources.hostSeatTick")}
+              aria-label={t(seatKey(session.project, "resources.hostSeatTick"))}
               className="h-3 w-3 accent-[var(--color-danger)]"
             />
-            {t("resources.hostSeat")}
+            {t(seatKey(session.project, "resources.hostSeat"))}
           </label>
         ) : structured && (session.seat === null || session.seat === undefined) ? (
           <span

@@ -11,9 +11,9 @@
    `LLV_RUNTIME_HOST_SOCKET` at it.
 
    With `faults`, the Viewers reach the host through a pass-through socket the
-   gate controls, so its own tests can stall the host's answers: a stalled
-   connection is accepted and read and never answered, which is how a host
-   whose event loop is held looks from the Viewer.
+   gate controls, so its own tests can stall calls on reused connections.
+   The proxy reads those requests without answering or closing the client
+   socket, so the Viewer's own RPC deadlines still apply.
 
    Run directly with `--owner <pid>`, this file is that host: it runs
    `main.ts` unchanged in this process and leaves when its owner does, so a
@@ -67,10 +67,10 @@ export interface CandidateRuntimeHost {
   /** The socket the Viewers are given: the fault proxy when there is one. */
   socket: string;
   pid: number;
-  /** Hold every new connection unanswered while on; only with `faults`. */
+  /** Hold the next request on each previously answered connection while on. */
   stall(on: boolean): void;
   holdLoop(ms: number): Promise<void>;
-  /** Connections the proxy held unanswered. */
+  /** Reused connections the proxy held unanswered. */
   stalled(): number;
   exited(): boolean;
   log(): string[];
@@ -169,19 +169,30 @@ export async function startCandidateRuntimeHost(options: {
         open.add(client);
         client.on("error", () => {});
         client.once("close", () => open.delete(client));
-        if (stalling) {
-          /* Read and never answered: the Viewer's own deadline ends it. */
-          stalledCount += 1;
-          client.resume();
-          return;
-        }
         const upstream = net.createConnection(hostSocket);
         open.add(upstream);
-        upstream.on("error", () => client.destroy());
-        upstream.once("close", () => { open.delete(upstream); client.end(); });
+        let answered = false;
+        let held = false;
+        upstream.once("data", () => { answered = true; });
+        upstream.on("error", () => { if (!held) client.destroy(); });
+        upstream.once("close", () => {
+          open.delete(upstream);
+          if (!held) client.end();
+        });
         client.once("close", () => upstream.destroy());
-        client.pipe(upstream);
-        upstream.pipe(client);
+        client.on("data", (chunk) => {
+          if (held) return;
+          if (stalling && answered) {
+            held = true;
+            stalledCount += 1;
+            // Retire the upstream side. The client's real deadline owns its side.
+            upstream.destroy();
+            return;
+          }
+          if (!upstream.write(chunk)) client.pause();
+        });
+        upstream.on("drain", () => client.resume());
+        upstream.pipe(client, { end: false });
       });
       await new Promise<void>((resolve, reject) => { proxy!.once("error", reject); proxy!.listen(proxySocket, resolve); });
     }

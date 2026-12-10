@@ -59,7 +59,9 @@ function displayPath(filename: string): string {
   return filename.startsWith(home + path.sep) ? "$HOME/" + path.relative(home, filename) : filename;
 }
 
+const legatusOpen = `channel='search' AND outcome='opened' AND substr(request_id,1,8)='legatus:' AND substr(request_id,73,1)=':'`;
 const memoryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS memory_legatus_open ON memory_offers(conversation_id, memory_id, substr(request_id,9,64)) WHERE ${legatusOpen}`,
   `CREATE INDEX IF NOT EXISTS memory_entries_source ON memory_entries(engine, sourceKind, sourcePath)`,
   `CREATE INDEX IF NOT EXISTS memory_entries_kind ON memory_entries(engine, kind)`,
   `CREATE INDEX IF NOT EXISTS memory_terminal_pending ON memory_terminal_deliveries(conversation, request, digest)`,
@@ -303,11 +305,15 @@ export class MemoryIndex {
     return page;
   }
 
-  openedLegatusRule(id: string, conversationId: string, hash: string): boolean {
-    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return false;
-    return !!this.database().query(`SELECT 1 FROM memory_offers
-      WHERE memory_id=? AND conversation_id=? AND channel='search' AND outcome='opened'
-        AND request_id GLOB ? LIMIT 1`).get(id, conversationId, `legatus:${hash}:*`);
+  *openedLegatusRuleVersions(conversationId: string, ids: string[]) {
+    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return;
+    // The caller stops at the first proof. Release the native cursor before
+    // another citation binds a different conversation on this connection.
+    const statement = this.database().prepare<{ id: string; hash: string }, [string, string]>(`SELECT DISTINCT memory_id AS id, substr(request_id,9,64) AS hash
+      FROM memory_offers INDEXED BY memory_legatus_open WHERE ${legatusOpen} AND conversation_id=? AND memory_id=?`);
+    try {
+      for (const id of ids) yield* statement.iterate(conversationId, id);
+    } finally { statement.finalize(); }
   }
 
   async open(id: string, requestId: string, conversationId: string | null, project?: string, maxBytes = MEMORY_RESPONSE_BYTES, reader?: "legatus") {

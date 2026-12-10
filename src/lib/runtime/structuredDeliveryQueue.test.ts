@@ -4640,7 +4640,8 @@ test.each(["before-claim", "after-claim", "serialized-control", "after-claim-kil
 
 
 test.each([false, true])("provider recovery authority reaches termination with an owned host: %s", async ownedHost => {
-  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42, controlGeneration: null };
+  const providerRecovery = { pipelineId: "pipeline-fixture", stageId: "builder", attempt: 1, turnTs: 42,
+    controlGeneration: null, launchId: "launch-fixture" };
   const onlyIfIdle = { revision: 4, writerClaim: "owner:1" };
   let pending = true;
   let receiptStatus = "queued";
