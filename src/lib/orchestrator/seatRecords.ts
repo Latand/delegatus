@@ -39,8 +39,12 @@ export interface SeatTransitionBlocker {
   closable: boolean;
 }
 
-export function seatLaunchNeverDispatched(error: string | null | undefined): boolean {
-  return error === SEAT_LAUNCH_UNADMITTED_REASON || error === SEAT_LAUNCH_STRANDED_REASON;
+/** Whether a terminal intent's launch provably never reached a host, read from
+    the guarded retirement outcome the intent recorded, never from its reason
+    text: a person's close reason or a receipt's own error says nothing about
+    custody. */
+export function seatLaunchNeverDispatched(intent: Pick<OrchestratorSeatIntent, "launchRetired">): boolean {
+  return intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded";
 }
 
 export interface OrchestratorSeatIntent {
@@ -55,6 +59,12 @@ export interface OrchestratorSeatIntent {
   error: string | null;
   /** Trusted automatic-rotation fence, retained when the launching request dies. */
   automaticReplacement?: { conversationId: string; seatEpoch: number; quotaAccountId?: string; recheckCapacity?: true; capacityPolicy?: "headroom" | "quota" };
+  /** Set only on a terminal intent whose launch provably never reached a host:
+      `unadmitted` when no reservation was admitted (none existed, or the
+      guarded retirement of an unconsumed one succeeded), `stranded` when the
+      guarded retirement of an undispatched reservation succeeded. Absent for
+      every other terminal outcome, whatever its error text says. */
+  launchRetired?: "unadmitted" | "stranded";
 }
 
 /**
@@ -288,6 +298,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
           ...(intent.automaticReplacement.recheckCapacity === true ? { recheckCapacity: true as const } : {}),
           ...(intent.automaticReplacement.capacityPolicy === "headroom" || intent.automaticReplacement.capacityPolicy === "quota"
             ? { capacityPolicy: intent.automaticReplacement.capacityPolicy } : {}) } } : {}),
+      ...(intent.launchRetired === "unadmitted" || intent.launchRetired === "stranded" ? { launchRetired: intent.launchRetired } : {}),
     },
     designatedAt: seat.designatedAt,
     activatedAt: seat.activatedAt ?? null,

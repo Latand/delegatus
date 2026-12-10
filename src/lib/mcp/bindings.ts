@@ -6814,6 +6814,13 @@ async function rotateOrchestrator(
     handoff: result.handoff ?? null,
     mandateDisposition: result.mandateDisposition ?? null,
     replayed: result.replayed === true,
+    /* An accepted launch that has not seated yet is not a finished rotation:
+       the answer keeps saying so, and a same-key repeat asks the Viewer again. */
+    ...(result.code === "rotation_launch_pending" ? {
+      pending: true, code: "rotation_launch_pending", accepted: result.accepted === true,
+      detail: typeof result.error === "string" ? result.error : null,
+      nextAction: "Repeat this call with the same clientRequestId and arguments to read where the launch settled.",
+    } : {}),
   });
 }
 

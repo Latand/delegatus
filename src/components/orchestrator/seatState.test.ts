@@ -508,7 +508,7 @@ describe("the rotate draft renders the same two states the create draft does (#9
       .toEqual({ kind: "draft", vacated: false });
   });
 
-  test("a pending intent is offered for closing only when closable, current and past its bound", () => {
+  test("a pending intent is offered for closing only when closable, current and past the settle window", () => {
     const holder = "seat-autorotate-held";
     const pending = seat({ state: "pending", conversationId: null, designatedAt: "2026-12-10T13:21:00.000Z",
       intent: { clientRequestId: holder, mode: "spawn", launchId: null, error: null } });
@@ -517,8 +517,10 @@ describe("the rotate draft renders the same two states the create draft does (#9
     const at = (iso: string) => Date.parse(iso);
     const read = (overrides: Partial<typeof blocker> = {}, error: string | null = null) =>
       status({ seat: seat(), pending: { ...pending, intent: { ...pending.intent, error } }, pendingBlocker: { ...blocker, ...overrides } });
-    expect(stuckSeatIntent(read(), at("2026-12-10T13:23:00.000Z"))).toEqual(blocker);
-    expect(stuckSeatIntent(read(), at("2026-12-10T13:22:59.000Z"))).toBeNull();
+    // Reachable inside the server's own two-minute bound, from thirty seconds on.
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:22:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:29.000Z"))).toBeNull();
     expect(stuckSeatIntent(read({ closable: false, state: "launching" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
     expect(stuckSeatIntent(read({ clientRequestId: "another-intent" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
     expect(stuckSeatIntent(read({ seatEpoch: pending.seatEpoch + 1 }), at("2026-12-10T14:00:00.000Z"))).toBeNull();

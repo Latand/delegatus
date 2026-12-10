@@ -1036,9 +1036,11 @@ test.each([
         return { status: 500, body: { ok: false, error: "seat quota rotation account or authority changed before reservation" } };
       }
       if (!first) expect(registry.claimStartingStructuredSpawn(receipt.launchId).claimed).toBe(true);
-      registry.settleSpawn(receipt.launchId, { key: { engine, sessionId: `fixture-${receipt.launchId}` }, artifactPath: successorPath,
-        cwd: root, accountId, launchProfile: receipt.launchProfile, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
-      return { status: 201, body: { ok: true, conversationId: receipt.conversationId, path: successorPath, launchId: receipt.launchId } };
+      // As in production, the route answers 202 and the launch settles in the
+      // background a moment later; the tick that dispatched it seats it.
+      setTimeout(() => registry.settleSpawn(receipt.launchId, { key: { engine, sessionId: `fixture-${receipt.launchId}` }, artifactPath: successorPath,
+        cwd: root, accountId, launchProfile: receipt.launchProfile, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null }), 20);
+      return { status: 202, body: { ok: true, accepted: true, conversationId: receipt.conversationId, launchId: receipt.launchId } };
     };
     const frozenPrompt = Promise.withResolvers<void>();
     const releaseReadiness = Promise.withResolvers<void>();
@@ -1087,6 +1089,9 @@ test.each([
     // quota source; the fixture only gates the first call and supplies the
     // command dependencies. A dropped port fails every rotating scenario.
     const ports = defaultSeatQuotaRecoveryPorts(() => client);
+    // Only the stranded launches settle after their 202; the other fixtures'
+    // reservations never do, so their ticks do not wait on them.
+    if (!stranded) ports.awaitLaunch = async () => {};
     const continuations: { conversationId: string; text: string }[] = [];
     let priorDelivery: string | null = null;
     ports.send = async (request, allowed) => {
@@ -1111,7 +1116,7 @@ test.each([
         await release.promise;
       }
       return rotate(body, commands, actor, admission);
-    }, report, ports, stranded ? key => reconcileOrchestratorSeatLaunch(key, commands) : undefined);
+    }, report, ports, stranded ? (key, admission) => reconcileOrchestratorSeatLaunch(key, commands, admission) : undefined);
     const tick = () => runSeatTickCheck(project, rig.deps);
     if (lateCut) {
       writeIncumbent([...native.slice(0, 1), { type: "assistant", timestamp: iso(cut), message: {
@@ -1177,20 +1182,23 @@ test.each([
       expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
       setSystemTime(NOW + MINUTE);
       await tick();
-      // Inside the bound nothing retires the reservation and nothing launches.
-      expect(strandedCalls).toHaveLength(2);
+      // Inside the bound the tick replays its own key, which re-admits the
+      // target and is refused again; nothing retires the reservation.
+      expect(strandedCalls).toHaveLength(4);
+      expect(strandedCalls.every(call => call.key === strandedKey)).toBe(true);
+      expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "starting", error: null });
       expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
       setSystemTime(NOW + 3 * MINUTE);
       await tick();
       expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "failed", error: SEAT_LAUNCH_STRANDED_REASON });
-      expect(orchestratorSeatFor(project).history.at(-1)).toMatchObject({ reason: "terminal_error",
-        seat: { intent: { clientRequestId: strandedKey, error: SEAT_LAUNCH_STRANDED_REASON } } });
+      expect(orchestratorSeatFor(project).history.find(entry => entry.seat.intent.clientRequestId === strandedKey)).toMatchObject({
+        reason: "terminal_error", seat: { intent: { clientRequestId: strandedKey, error: SEAT_LAUNCH_STRANDED_REASON, launchRetired: "stranded" } } });
       // The same free account is tried again under a fresh key and seats in this tick.
-      expect(strandedCalls).toHaveLength(3);
-      expect(strandedCalls[2]).toMatchObject({ accountId: alternate });
-      expect(strandedCalls[2]!.key).not.toBe(strandedKey);
+      expect(strandedCalls).toHaveLength(5);
+      expect(strandedCalls[4]).toMatchObject({ accountId: alternate });
+      expect(strandedCalls[4]!.key).not.toBe(strandedKey);
       expect(orchestratorSeatFor(project)).toMatchObject({ pending: null, active: { seatEpoch: sourceEpoch + 2,
-        predecessorConversationId: incumbent, intent: { clientRequestId: strandedCalls[2]!.key, error: null } } });
+        predecessorConversationId: incumbent, intent: { clientRequestId: strandedCalls[4]!.key, error: null } } });
       return;
     }
     if (scenario === "busy-at-threshold" || scenario === "stale-spares") {

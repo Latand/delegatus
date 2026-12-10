@@ -85,6 +85,7 @@ import {
   canonicalOrchestratorProject,
   orchestratorRevocations,
   orchestratorSeatFor,
+  orchestratorSeatProjectForKey,
   repairOrchestratorSeatRuntimeIdentity,
   prepareOrchestratorSeatAuthCredentialBaseline,
   seatWorkspaceFromMessage,
@@ -206,10 +207,11 @@ export interface SeatCommandDependencies {
   launchSettlement(input: { launchId: string | null; clientRequestId: string }): LaunchSettlement;
   /** Retire a reservation whose membership prerequisite never committed after
    * its bounded SQLite retry budget is spent. */
-  retireUnconsumedLaunch?(clientRequestId: string, reason: string): Promise<void>;
+  retireUnconsumedLaunch?(clientRequestId: string, reason: string): Promise<boolean | void>;
   /** Fail an admitted reservation that no dispatcher holds, under one
-   * compare-and-set; a replay that claimed it first keeps its launch. */
-  retireStrandedLaunch?(clientRequestId: string, reason: string): Promise<void>;
+   * compare-and-set; a replay that claimed it first keeps its launch. True
+   * when this call retired it. */
+  retireStrandedLaunch?(clientRequestId: string, reason: string): Promise<boolean | void>;
   /** How long a designation queues for the account store; `SEAT_STORE_WAIT_MS`
       when absent. A seam for tests that hold the store past the bound. */
   seatStoreWaitMs?: number;
@@ -272,8 +274,10 @@ export type LaunchSettlement =
   | { kind: "failed"; error: string }
   /** No reservation was admitted for this attempt; safe to retire after its grace. */
   | { kind: "unreserved" }
-  /** No settled receipt to reconcile against — leave the intent alone. */
-  | { kind: "unknown" };
+  /** No settled receipt to reconcile against — leave the intent alone.
+      `admitting`: the reservation exists and its admission may still be
+      committing task membership; it admits or fails by itself. */
+  | { kind: "unknown"; admitting?: boolean };
 
 export type ExistingConversationTarget =
   | {
@@ -444,7 +448,11 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
     const receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
     if (!receipt) return { kind: "unreserved" };
     if (launchId && receipt.launchId !== launchId) return { kind: "unknown" };
-    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) return { kind: "unreserved" };
+    if (receipt.membershipAdmitted === false && receipt.state === "starting" && !receipt.key && !receipt.pane) {
+      /* A live admission is still inside its membership write: it is never
+         retired from here, and it admits or fails by itself. */
+      return registry.spawnReceiptAdmissionLive(receipt) ? { kind: "unknown", admitting: true } : { kind: "unreserved" };
+    }
     if (receipt.rejection || receipt.state === "failed" || receipt.state === "conflicted") {
       return { kind: "failed", error: receipt.error ?? receipt.rejection?.guidance ?? `spawn receipt is terminally ${receipt.state}` };
     }
@@ -463,10 +471,12 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
     };
   },
   retireUnconsumedLaunch: async (clientRequestId, reason) => {
-    (await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireUnconsumedSpawn" }, agentRegistry().retireUnconsumedSpawn.bind(agentRegistry(), clientRequestId, reason)));
+    return await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireUnconsumedSpawn" },
+      () => agentRegistry().retireUnconsumedSpawn(clientRequestId, reason, { fenceLiveAdmission: true }));
   },
   retireStrandedLaunch: async (clientRequestId, reason) => {
-    (await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireStrandedSpawn" }, agentRegistry().retireStrandedSpawn.bind(agentRegistry(), clientRequestId, reason)));
+    return await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireStrandedSpawn" },
+      () => agentRegistry().retireStrandedSpawn(clientRequestId, reason));
   },
   resolvedConversation: (conversationId) => {
     if (!conversationId) return null;
@@ -567,9 +577,9 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
 }
 
 export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatTransitionBlocker {
-  const settlement = seat.intent.mode === "spawn"
+  const settlement: LaunchSettlement = seat.intent.mode === "spawn"
     ? dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId: seat.intent.clientRequestId })
-    : { kind: "unknown" as const };
+    : { kind: "unknown" };
   const after = (ms: number) => {
     const at = Date.parse(seat.designatedAt) + ms;
     return Number.isFinite(at) ? new Date(at).toISOString() : null;
@@ -578,14 +588,21 @@ export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: Seat
     ? settlement.stranded ? ["stranded", after(STRANDED_LAUNCH_GRACE_MS)] : ["launching", null]
     : settlement.kind === "unreserved" ? ["unadmitted", after(READ_FAILURE_GRACE_MS)]
       : settlement.kind === "failed" ? ["failing", after(READ_FAILURE_GRACE_MS)]
-        : ["unknown", null];
+        // An admission still committing its membership is a launch in progress.
+        : settlement.admitting ? ["launching", null] : ["unknown", null];
   return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
     designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state, clearsAt,
     closable: state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
 }
 
 function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
-  const blockedBy = seatTransitionBlocker(seat, dependencies);
+  let blockedBy: SeatTransitionBlocker;
+  try { blockedBy = seatTransitionBlocker(seat, dependencies); }
+  catch {
+    /* Unreadable launch state still answers the refusal, closing nothing. */
+    blockedBy = { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
+      designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state: "unknown", clearsAt: null, closable: false };
+  }
   return {
     status: 409,
     body: {
@@ -662,20 +679,19 @@ async function activate(
     }
     if (capacityTarget) {
       const { eligible, launchId, terminal, affirmative } = capacityTarget(Date.parse(dependencies.now()));
-      const pendingAge = Date.parse(dependencies.now()) - Date.parse(pending?.designatedAt ?? "");
       /* A launch that already ran is ended only on affirmative evidence. A stale
-         window or a moved account revision is unverified: the next settlement
-         reads it again, within a bound that keeps the project unblocked. */
-      const unverifiedExpired = Number.isFinite(pendingAge) && pendingAge >= UNVERIFIED_CAPACITY_GRACE_MS;
+         window or a moved account revision is unverified, however long it
+         lasts: the intent waits and the next settlement reads fresh evidence,
+         so a live successor is never left running without the seat. */
       if (!eligible) {
-        if (!terminal || !affirmative && !unverifiedExpired) {
+        if (!terminal || !affirmative) {
           refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
-            error: "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
+            error: terminal
+              ? "The automatic replacement launch is waiting for verified capacity evidence for its account."
+              : "The automatic replacement launch is still settling; capacity will be checked again at settlement." } };
           return { kind: "missing" } as const;
         }
-        const error = affirmative
-          ? "The automatic replacement account no longer has verified, allowed quota capacity."
-          : "The automatic replacement account's quota capacity stayed unverified past its settlement bound.";
+        const error = "The automatic replacement account no longer has verified, allowed quota capacity.";
         if (launchId) {
           failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), launchId);
         }
@@ -951,11 +967,15 @@ export function reconcileActiveOrchestratorSeat(
 export async function reconcileOrchestratorSeatLaunch(
   project: string,
   dependencies: SeatCommandDependencies = activeSeatCommandDependencies(),
+  /** The automatic rotation that dispatched the pending launch, when it
+      reconciles in the same tick: its replacement fence decides activation,
+      as it does on the request's own synchronous path. */
+  admission?: Pick<SeatLaunchAdmission, "replacementHold">,
 ): Promise<void> {
   const canonical = canonicalOrchestratorProject(project);
   const activeReconciliation = reconcileActiveSeatLaunch(canonical, dependencies);
   if (activeReconciliation instanceof Promise) await activeReconciliation;
-  const reconciliation = reconcilePendingSeatIntent(canonical, dependencies, READ_FAILURE_GRACE_MS);
+  const reconciliation = reconcilePendingSeatIntent(canonical, dependencies, READ_FAILURE_GRACE_MS, undefined, undefined, admission);
   if (reconciliation) await reconciliation;
 }
 
@@ -963,16 +983,18 @@ export async function reconcileOrchestratorSeatLaunch(
     as failed; see {@link reconcileOrchestratorSeatLaunch}. */
 export const READ_FAILURE_GRACE_MS = 15_000;
 
+/** A launch that is accepted, or whose admission is still committing its
+    membership: nothing may record its intent as failed. */
+function launchHeld(settlement: LaunchSettlement): boolean {
+  return settlement.kind === "settled" || settlement.kind === "unknown" && settlement.admitting === true;
+}
+
 /** How long an admitted seat launch may sit with no dispatcher before its
     pending intent is retired. A same-key replay inside the bound claims the
     reservation and dispatches it; after it, a stranded reservation would
     otherwise hold the project's seat transitions forever. */
 export const STRANDED_LAUNCH_GRACE_MS = 2 * 60_000;
 
-/** How long a launch that already ran may wait at activation for verified
-    capacity evidence before it is ended as unverified. Longer than the
-    five-minute freshness window, so one missed account probe never ends it. */
-export const UNVERIFIED_CAPACITY_GRACE_MS = 10 * 60_000;
 
 /**
  * Reconcile a pending spawn intent against the durable settlement of the launch
@@ -991,7 +1013,8 @@ export const UNVERIFIED_CAPACITY_GRACE_MS = 10 * 60_000;
  * keeps two concurrent requests serialized by the pending-intent write.
  */
 function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDependencies, failureGraceMs = 0,
-  retryingSqliteRequestId?: string, replayingRequestId?: string): Promise<unknown> | null {
+  retryingSqliteRequestId?: string, replayingRequestId?: string,
+  admission?: Pick<SeatLaunchAdmission, "replacementHold">): Promise<unknown> | null {
   const pending = orchestratorSeatFor(project).pending;
   if (!pending || pending.intent.mode !== "spawn" || pending.intent.error !== null) return null;
   const settlement = dependencies.launchSettlement({
@@ -1007,11 +1030,13 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     if (!Number.isFinite(age) || age < STRANDED_LAUNCH_GRACE_MS) return null;
     const retire = dependencies.retireStrandedLaunch;
     if (!retire) return null;
-    return retire(pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON).then(() => {
-      const after = dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId: pending.intent.clientRequestId });
-      // A replay that claimed the reservation first keeps its launch.
-      if (after.kind !== "failed") return;
-      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON, dependencies.now());
+    return retire(pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON).then(retired => {
+      /* Only this compare-and-set proves the launch never reached a host. A
+         replay that claimed the reservation first keeps its launch, and if
+         that launch fails later the next read records its own error, as tried. */
+      if (retired !== true) return;
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON, dependencies.now(),
+        undefined, "stranded");
     });
   }
   if (settlement.kind === "settled") {
@@ -1023,7 +1048,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
       launchId: settlement.launchId ?? pending.intent.launchId,
       ...(settlement.engine ? { engine: settlement.engine } : {}),
       ...(settlement.model ? { model: settlement.model } : {}),
-    }, dependencies);
+    }, dependencies, admission);
   }
   if (settlement.kind === "failed") {
     // This invocation still owes its bounded SQLite replay. The spawn layer
@@ -1039,11 +1064,14 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < READ_FAILURE_GRACE_MS) return null;
     if (!dependencies.retireUnconsumedLaunch) return null;
-    return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId,
-      "pending seat launch had no admitted reservation after its grace period").then(() => {
-      if (dependencies.launchSettlement({ launchId: pending.intent.launchId,
+    return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON).then(retired => {
+      /* Retired here, or still no admitted reservation at all: nothing reached
+         a host. A live admission the fence kept, or one that committed its
+         membership meanwhile, is left to settle by itself. */
+      if (retired !== true && dependencies.launchSettlement({ launchId: pending.intent.launchId,
         clientRequestId: pending.intent.clientRequestId }).kind !== "unreserved") return;
-      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON, dependencies.now());
+      failOrchestratorSeatIntent(project, pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON, dependencies.now(),
+        undefined, "unadmitted");
     });
   }
   return null;
@@ -1133,7 +1161,7 @@ async function guardedSeatTransition(
     replay: boolean;
     waitMs?: number;
     launchAccepted?: (clientRequestId: string) => boolean;
-    retireUnconsumedLaunch?: (clientRequestId: string, reason: string) => Promise<void>;
+    retireUnconsumedLaunch?: (clientRequestId: string, reason: string) => Promise<boolean | void>;
   } = { replay: false },
 ): Promise<SeatCommandResult> {
   const deadline = performance.now() + (busy.waitMs ?? SEAT_STORE_WAIT_MS);
@@ -1238,7 +1266,7 @@ export function executeOrchestratorSeatRequest(
   }, {
     replay: true,
     waitMs: dependencies.seatStoreWaitMs,
-    launchAccepted: (clientRequestId) => dependencies.launchSettlement({ launchId: null, clientRequestId }).kind === "settled",
+    launchAccepted: (clientRequestId) => launchHeld(dependencies.launchSettlement({ launchId: null, clientRequestId })),
     retireUnconsumedLaunch: dependencies.retireUnconsumedLaunch,
   });
 }
@@ -1845,21 +1873,37 @@ export async function closeStuckSeatIntent(
     return refuse(409, "stuck_intent_mismatch", "no pending seat intent has that seatEpoch and clientRequestId",
       { pending: pending ? { clientRequestId: pending.intent.clientRequestId, seatEpoch: pending.seatEpoch } : null });
   }
-  const blocker = seatTransitionBlocker(pending, dependencies);
+  /* Launch state that cannot be read is refused the same way as a live
+     launch: nothing proves the intent holds no running work. */
+  const unreadable = (error: unknown) => refuse(409, "stuck_intent_launch_live",
+    "the pending intent's launch state could not be read; nothing was closed, and the same request may be retried",
+    { retryable: true, detail: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300) });
+  const blockerOf = (): SeatTransitionBlocker | null => {
+    try { return seatTransitionBlocker(pending, dependencies); } catch { return null; }
+  };
   const live = () => refuse(409, "stuck_intent_launch_live",
-    "the pending intent's launch is live or unreadable; it seats or fails by itself", { blockedBy: seatTransitionBlocker(pending, dependencies) });
-  if (!blocker.closable) return live();
-  const settlement = () => dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId });
-  if (blocker.state === "stranded") {
-    if (!dependencies.retireStrandedLaunch) return live();
-    await dependencies.retireStrandedLaunch(clientRequestId, reason);
-    if (settlement().kind !== "failed") return live();
-  } else if (blocker.state === "unadmitted") {
-    if (!dependencies.retireUnconsumedLaunch) return live();
-    await dependencies.retireUnconsumedLaunch(clientRequestId, reason);
-    if (settlement().kind === "settled") return live();
-  }
-  const terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason, dependencies.now());
+    "the pending intent's launch is live or unreadable; it seats or fails by itself", { blockedBy: blockerOf() });
+  let launchRetired: OrchestratorSeat["intent"]["launchRetired"];
+  try {
+    const blocker = seatTransitionBlocker(pending, dependencies);
+    if (!blocker.closable) return live();
+    const settlement = () => dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId });
+    if (blocker.state === "stranded") {
+      if (!dependencies.retireStrandedLaunch) return live();
+      /* Only this compare-and-set proves the launch never reached a host. A
+         replay that claimed it in the meantime keeps its launch, unless that
+         launch has failed since. */
+      if (await dependencies.retireStrandedLaunch(clientRequestId, reason) === true) launchRetired = "stranded";
+      else if (settlement().kind !== "failed") return live();
+    } else if (blocker.state === "unadmitted") {
+      if (!dependencies.retireUnconsumedLaunch) return live();
+      const retired = await dependencies.retireUnconsumedLaunch(clientRequestId, reason);
+      const after = settlement();
+      if (retired === true || after.kind === "unreserved") launchRetired = "unadmitted";
+      else if (after.kind !== "failed") return live();
+    }
+  } catch (error) { return unreadable(error); }
+  const terminalized = failOrchestratorSeatIntent(project, clientRequestId, reason, dependencies.now(), undefined, launchRetired);
   if (!terminalized) return refuse(409, "stuck_intent_mismatch", "the pending seat intent changed before it could be closed");
   return { status: 200, body: { ok: true, closed: true, project, seat: terminalized.seat } };
 }
@@ -1928,7 +1972,7 @@ export function executeOrchestratorRotation(
   return guardedSeatTransition(rawBody, "rotation_failed", (retryingSqliteRequestId) => runOrchestratorRotation(rawBody, dependencies, actor, admission, retryingSqliteRequestId), {
     replay: true,
     waitMs: dependencies.seatStoreWaitMs,
-    launchAccepted: (clientRequestId) => dependencies.launchSettlement({ launchId: null, clientRequestId }).kind === "settled",
+    launchAccepted: (clientRequestId) => launchHeld(dependencies.launchSettlement({ launchId: null, clientRequestId })),
     retireUnconsumedLaunch: dependencies.retireUnconsumedLaunch,
   });
 }
@@ -1947,6 +1991,15 @@ async function runOrchestratorRotation(
   const clientRequestId = text(rawBody.clientRequestId);
   if (!CLIENT_REQUEST_ID.test(clientRequestId)) {
     return { status: 400, body: { error: "clientRequestId must be 8-128 URL-safe characters", admission: "refused" } };
+  }
+  /* A key names one rotation of one project. A same-key retry whose project
+     name has come to mean another project since (an alias, a rename) is
+     refused here, so recovering an interrupted call can never rotate a seat
+     the first call never addressed. */
+  const keyProject = orchestratorSeatProjectForKey(clientRequestId);
+  if (keyProject && canonicalOrchestratorProject(keyProject) !== project) {
+    return { status: 409, body: { code: "idempotency_conflict", admission: "refused",
+      error: "this clientRequestId already names a seat change of another project; retry with the project it was first sent for" } };
   }
   /* An accepted launch whose request died may hold the seat this rotation must
      replace, and one that DIED may still be holding it; converge both so the

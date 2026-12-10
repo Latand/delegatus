@@ -1126,14 +1126,20 @@ export function seatTransitionBlockerOf(raw: unknown): SeatTransitionBlocker | n
   };
 }
 
-/** How long a pending intent waits before the panel offers to close it: the
-    same two minutes after which the server retires a launch nobody sent. */
-export const STUCK_SEAT_INTENT_AFTER_MS = 2 * 60_000;
+/** How long a pending intent waits before the panel offers to close it. The
+    seat read retires an unsent launch at two minutes and an unadmitted one at
+    fifteen seconds before it answers, so an offer gated on those bounds would
+    never be seen: from thirty seconds a stranded launch can be closed until
+    the server retires it, and an intent the server cannot retire by itself
+    (a delivery, or a retirement that failed) stays closable for as long as
+    the read still shows it. Earlier than this an ordinary designation is
+    still on its way, so nothing flashes on every seat change. */
+export const STUCK_SEAT_INTENT_AFTER_MS = 30_000;
 
 /**
  * The pending intent the panel offers to close: no live launch holds it, it
- * still blocks the seat, and it has waited past the bound that automatic
- * retirement uses. The blocker must name the intent the read still shows.
+ * still blocks the seat, and it has waited past {@link STUCK_SEAT_INTENT_AFTER_MS}.
+ * The blocker must name the intent the read still shows.
  */
 export function stuckSeatIntent(status: OrchestratorSeatStatus | null, now = Date.now()): SeatTransitionBlocker | null {
   const pending = status?.pending ?? null;

@@ -534,19 +534,22 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
       message: { role: "assistant", content: [{ type: "text", text: "Two lanes wait for review." }] } })}\n`;
     const holderKey = "seat-autorotate-blocked-fixture";
     const holderLaunch = "launch_blocked_seat_fixture";
-    const heldAt = new Date(Date.now() - 60_000).toISOString();
-    const blockedBy = { clientRequestId: holderKey, seatEpoch: 4, launchId: holderLaunch, designatedAt: heldAt, automatic: true,
-      state: "stranded", clearsAt: new Date(Date.now() + 60_000).toISOString(), closable: true };
-    /* The desktop step ages the same intent past its bound: the panel then names it as stuck and offers the close. */
+    /* Ages are taken at each answer, as the seat read does, so a later case is
+       not older than the first. The refusal names an intent ten seconds old,
+       inside the panel's settle window; the desktop step shows the same
+       stranded intent one minute old, which the read still returns before it
+       retires it at two, and the panel then offers the close. */
+    const agedAt = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const blockerAt = (at: string) => ({ clientRequestId: holderKey, seatEpoch: 4, launchId: holderLaunch, designatedAt: at, automatic: true,
+      state: "stranded", clearsAt: new Date(Date.parse(at) + 2 * 60_000).toISOString(), closable: true });
     let phase: "refused" | "stuck" | "closed" = "refused";
-    const stuckAt = new Date(Date.now() - 5 * 60_000).toISOString();
     const closes: Array<Record<string, unknown>> = [];
     const seat = { project, seatEpoch: 3, conversationId: incumbentId, path: incumbentPath, mandate, promptVersion: null,
       predecessorConversationId: null, state: "active", intent: { clientRequestId: "fixture-seat-designation-3", mode: "spawn", launchId: null, error: null },
       designatedAt, activatedAt: designatedAt };
-    const pending = { ...seat, seatEpoch: 4, conversationId: null, path: null, state: "pending", designatedAt: heldAt, activatedAt: null,
+    const pendingAt = (at: string) => ({ ...seat, seatEpoch: 4, conversationId: null, path: null, state: "pending", designatedAt: at, activatedAt: null,
       intent: { clientRequestId: holderKey, mode: "spawn", launchId: holderLaunch, error: null,
-        automaticReplacement: { conversationId: incumbentId, seatEpoch: 3 } } };
+        automaticReplacement: { conversationId: incumbentId, seatEpoch: 3 } } });
     const row = { root: "claude-projects", name: "blocked-seat-fixture.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null,
       size: Buffer.byteLength(transcript), activity: "idle", path: incumbentPath, project, title: mandate,
       mtime: Math.floor(Date.parse(designatedAt) / 1_000) + 60, conversationId: incumbentId };
@@ -562,10 +565,13 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
           return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
         })) });
       },
-      "/api/orchestrator/seat": () => Response.json({ seat,
-        pending: phase === "closed" ? null : phase === "stuck" ? { ...pending, designatedAt: stuckAt } : pending,
-        pendingBlocker: phase === "closed" ? null : phase === "stuck" ? { ...blockedBy, designatedAt: stuckAt, clearsAt: null, state: "unknown" } : blockedBy,
-        exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat": () => {
+        const at = agedAt(phase === "stuck" ? 60_000 : 10_000);
+        return Response.json({ seat,
+        pending: phase === "closed" ? null : pendingAt(at),
+        pendingBlocker: phase === "closed" ? null : blockerAt(at),
+        exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null });
+      },
       "/api/orchestrator/seat/status": () => Response.json({
         project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
         effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
@@ -585,8 +591,9 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
           return Response.json({ ok: true, closed: true, project });
         }
         sent.push(posted);
+        const at = agedAt(10_000);
         return Response.json({ error: "an orchestrator seat transition is already in progress for this project (stranded)",
-          code: "seat_intent_in_progress", admission: "refused", seat: pending, blockedBy }, { status: 409 });
+          code: "seat_intent_in_progress", admission: "refused", seat: pendingAt(at), blockedBy: blockerAt(at) }, { status: 409 });
       },
       "/api/runtime/snapshot": () => Response.json({
         schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
@@ -652,10 +659,10 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
           check(await reason.getAttribute("title") === translate(lang, "orchPanel.blockedIds", { request: holderKey, launch: holderLaunch }),
             `the tooltip reads «${await reason.getAttribute("title")}»`);
           check(!(await words(notice)).includes("already in progress"), "the raw route error is shown");
-          check(await notice.locator("[data-orchestrator-close-stuck]").count() === 0, "a close is offered inside the automatic bound");
+          check(await notice.locator("[data-orchestrator-close-stuck]").count() === 0, "a close is offered inside the settle window");
           await frame("refused");
           if (!phone) {
-            /* The same intent past its bound: the live panel names it as stuck, and the close needs a confirm and a reason. */
+            /* The same intent one minute old: the live panel names it as stuck, and the close needs a confirm and a reason. */
             phase = "stuck";
             await draft.locator("[data-orchestrator-rotate-cancel]").click();
             const stuck = page.locator('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');

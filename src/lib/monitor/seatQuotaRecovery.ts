@@ -16,7 +16,7 @@ import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import type { executeOrchestratorRotation, SeatCommandResult } from "@/lib/orchestrator/seatCommand";
+import type { executeOrchestratorRotation, SeatCommandResult, SeatLaunchAdmission } from "@/lib/orchestrator/seatCommand";
 import { seatLaunchNeverDispatched, type OrchestratorSeat } from "@/lib/orchestrator/seatRecords";
 import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
@@ -79,7 +79,10 @@ export interface SeatQuotaRecoveryPorts {
   delivery?(row: SeatQuotaObligation): "absent" | "pending" | "delivered" | "failed" | "unknown"
     | Promise<"absent" | "pending" | "delivered" | "failed" | "unknown">;
   rotate?: typeof executeOrchestratorRotation;
-  reconcilePendingRotation?(project: string): Promise<void>;
+  reconcilePendingRotation?(project: string, admission?: Pick<SeatLaunchAdmission, "replacementHold">): Promise<void>;
+  /** Wait, bounded by the tick, for the launch a rotation dispatched under
+      this key to settle; {@link awaitQuotaLaunchSettlement} by default. */
+  awaitLaunch?(clientRequestId: string): Promise<void>;
   reportRotationWait?(detail: string, reason: SeatQuotaWaitReason): void;
 }
 
@@ -224,6 +227,30 @@ const quotaRotationPrefix = (row: SeatQuotaObligation) => `quota-rotation-${dige
  * earlier launches provably never reached a host. */
 export const QUOTA_ROTATION_REDISPATCH_LIMIT = 3;
 
+/** The longest one tick waits for a replacement it dispatched to settle. A
+ * structured launch answers 202 and starts in the background; without this
+ * wait the tick ends with the incumbent seated even when the successor is up
+ * a moment later, and a free target seats only at the next tick. */
+export const QUOTA_LAUNCH_SETTLE_WAIT_MS = 45_000;
+const QUOTA_LAUNCH_SETTLE_POLL_MS = 250;
+
+/** Poll the launch receipt under one deadline inside the tick's own budget:
+ * until it names a transcript, ends, or is left with no dispatcher. */
+export async function awaitQuotaLaunchSettlement(clientRequestId: string): Promise<void> {
+  const remaining = seatTickWorkRemainingMs();
+  const budget = Math.max(0, Math.min(QUOTA_LAUNCH_SETTLE_WAIT_MS, remaining === undefined ? QUOTA_LAUNCH_SETTLE_WAIT_MS : remaining - 2_000));
+  const deadline = performance.now() + budget;
+  const signal = seatTickWorkSignal();
+  for (;;) {
+    const registry = agentRegistry();
+    const receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
+    if (!receipt || receipt.artifactPath || receipt.state === "failed" || receipt.state === "conflicted" || receipt.state === "completed"
+      || registry.spawnReceiptDispatchStranded(receipt)) return;
+    if (signal?.aborted || performance.now() >= deadline) return;
+    await new Promise(resolve => setTimeout(resolve, Math.min(QUOTA_LAUNCH_SETTLE_POLL_MS, Math.max(0, deadline - performance.now()))));
+  }
+}
+
 /** Prepare credential reads outside the seat writer. The returned check joins
  * an automatic replacement's receipt to its current account, binding and quota evidence. */
 export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorSeat,
@@ -279,6 +306,15 @@ function continuationKey(row: SeatQuotaObligation): string {
   const origin = row.receiptSeat ?? row.seat;
   return row.seat.conversationId === origin.conversationId
     ? row.id : `seat-quota-${digest([row.id, row.seat.conversationId])}`;
+}
+/** The pending intent is a quota rotation whose admitted reservation lost
+ * its dispatcher before anything started. */
+function ownUndispatchedRotation(project: string): boolean {
+  const key = orchestratorSeatFor(project).pending?.intent.clientRequestId;
+  if (!key || !/^quota-(?:rotation|reserve)-/.test(key)) return false;
+  const registry = agentRegistry();
+  const receipt = registry.spawnReceiptForClientAttempt(key);
+  return !!receipt && registry.spawnReceiptDispatchStranded(receipt);
 }
 function replacementPending(project: string): boolean {
   const slots = orchestratorSeatForOrUnknown(project);
@@ -471,7 +507,7 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     const history = orchestratorSeatFor(project).history;
     let attempt = 0;
     while (attempt < QUOTA_ROTATION_REDISPATCH_LIMIT && history.some(entry => entry.seat.intent.clientRequestId === attemptKey(id, attempt)
-      && seatLaunchNeverDispatched(entry.seat.intent.error))) attempt += 1;
+      && seatLaunchNeverDispatched(entry.seat.intent))) attempt += 1;
     return attemptKey(id, attempt);
   };
   const ownsKey = (id: string, key: string) => Array.from({ length: QUOTA_ROTATION_REDISPATCH_LIMIT + 1 }, (_, attempt) => attemptKey(id, attempt)).includes(key);
@@ -532,7 +568,11 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
   const replacementHold = (phase?: "activation"): SeatCommandResult | null => {
     const authority = orchestratorSeatFor(project);
     const receipt = agentRegistry().spawnReceiptForClientAttempt(clientRequestId);
-    const admitted = phase === "activation" || !!receipt && receipt.membershipAdmitted !== false && receipt.state === "starting";
+    /* A reservation that nothing ever dispatched is about to start from a
+       replay: its target is chosen again, as for a fresh one, before it gains
+       dispatch custody. One that is already dispatching keeps its account. */
+    const undispatched = phase !== "activation" && !!receipt && agentRegistry().spawnReceiptDispatchStranded(receipt);
+    const admitted = phase === "activation" || !!receipt && receipt.membershipAdmitted !== false && receipt.state === "starting" && !undispatched;
     const pending = authority.pending?.intent.clientRequestId;
     if (!sameSeat(ports.seat(project), seat)
       || !admitted && (!current() || pending && pending !== clientRequestId)) {
@@ -576,6 +616,13 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
       if (actual !== target || replacementHold()) throw new StructuredDispatchDeferredError("seat quota rotation account or authority changed before reservation");
     },
   });
+  /* An accepted launch that has not seated yet settles within this tick when
+     it can: wait for its receipt, then reconcile the intent onto it. */
+  if (result.status === 202 && sameSeat(ports.seat(project), seat)
+    && orchestratorSeatFor(project).pending?.intent.clientRequestId === clientRequestId) {
+    await (ports.awaitLaunch ?? awaitQuotaLaunchSettlement)(clientRequestId);
+    if (sameSeat(ports.seat(project), seat)) await ports.reconcilePendingRotation?.(project, { replacementHold });
+  }
   if (!sameSeat(ports.seat(project), seat)) return;
   if (result.body.code === "rotation_turn_unsettled" || result.body.code === "rotation_turn_changed_after_launch") {
     report?.("Waiting for the incumbent turn to finish before replacing the seat.", "turn");
@@ -694,7 +741,10 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   if (replacementPending(project)) {
     await ports.reconcilePendingRotation?.(project);
     if (!sameSeat(ports.seat(project), seat)) return true;
-    if (replacementPending(project)) {
+    /* This recovery's own reservation that nothing dispatched is not another
+       replacement: only a replay of its key can start it, and that replay is
+       the rotation below, which re-admits its target first. */
+    if (replacementPending(project) && !ownUndispatchedRotation(project)) {
       ports.reportRotationWait?.("Another seat replacement is pending.", "pending");
       return true;
     }

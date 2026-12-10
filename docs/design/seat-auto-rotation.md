@@ -31,6 +31,57 @@ When every candidate is exhausted, the existing notices report the hold and
 the incumbent retains the seat. The quota notice includes the earliest known
 candidate reset when available.
 
+## Pending intents that stop progressing
+
+A pending spawn intent blocks every other seat change for its project, so
+each way it can stop progressing has one supported exit.
+
+- **Live admission.** A reservation whose task membership is still being
+  recorded, by an admission running in this process or by a live owner within
+  two minutes of the reservation, is a launch in progress. No read, tick or
+  close retires it; `retireUnconsumedSpawn` refuses it inside the same
+  compare-and-set. It admits or fails by itself.
+- **Never admitted.** With no admitted reservation 15 seconds after the
+  intent began, the next read retires it.
+- **Never dispatched.** An admitted reservation with no dispatcher is
+  stranded. A replay under the intent's own key claims and dispatches it. The
+  spawn route then runs the trusted account and replacement guards again,
+  under the account lock and in the same write as the claim, so a guard that
+  refused after membership cannot be bypassed. Past two minutes, the next
+  read or tick retires it under a compare-and-set that yields to a replay
+  that claimed it first.
+- **Started, capacity unverified.** A launch that already ran ends only on an
+  affirmative capacity refusal or a launch failure. A stale reading or a
+  moved account revision keeps the intent waiting for fresh evidence, so a
+  live successor never runs without the seat.
+
+A retirement that provably left the launch on no host records
+`intent.launchRetired` (`unadmitted` or `stranded`) apart from the error text.
+Quota recovery retries the same account under a fresh key only on that field,
+never on a reason someone wrote.
+
+When the pending intent is the quota recovery's own stranded reservation, the
+tick replays that key instead of reporting another replacement. When a
+rotation answers 202, the tick waits for that launch to settle within its own
+budget (at most 45 seconds) and reconciles it with the rotation's replacement
+fence, so a free target seats in the tick that dispatched it.
+
+The operator, Legatus or the project's own seat can close a pending intent
+with a reason (`rotate_orchestrator` with `closeStuckIntent`, or the seat
+panel's close control). The close is guarded by project, seat epoch and key,
+refused while the launch is live, and answers 409 when the launch state cannot
+be read. The panel offers the close 30 seconds after the intent began. The
+read retires a stranded launch at two minutes, so the close can be used before
+that. An intent the server cannot retire by itself stays closable for as long
+as the read shows it.
+
+`rotate_orchestrator` keeps an accepted, unseated rotation open in its MCP
+receipt (`pending: true`, `code: rotation_launch_pending`). A repeat with the
+same key goes back to the Viewer for the canonical project the first answer
+recorded, as does a repeat after an interrupted or unknown outcome. The
+rotation route refuses a key that already names another project's seat
+change. Refusals and finished rotations stay cached.
+
 ## The requirement
 
 Operator, 2026-10-09 about 02:00 Kyiv, in the orchestrator seat's chat, as the

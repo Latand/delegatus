@@ -1788,10 +1788,10 @@ test("a rotation refused by another request's pending intent names what holds th
     intent: { clientRequestId: "seat-autorotate-held", mode: "spawn", launchId: "launch-held", error: null,
       automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } },
   };
-  const heldAt = new Date(Date.now() - 60_000).toISOString();
+  const heldAt = new Date(Date.now() - 10_000).toISOString();
   holder.designatedAt = heldAt;
   const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 2, launchId: "launch-held", designatedAt: heldAt,
-    automatic: true, state: "stranded", clearsAt: new Date(Date.now() + 60_000).toISOString(), closable: true };
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
   seatStatus = { seat: activeSeat(), pending: holder, exists: true };
   incumbentStatus = incumbent();
   rotateResponses = [{ status: 409, body: { error: "an orchestrator seat transition is already in progress for this project (stranded)",
@@ -1819,7 +1819,7 @@ test("a rotation refused by another request's pending intent names what holds th
   expect(notice!.textContent).not.toContain("seat-autorotate-held");
   expect(notice!.textContent).not.toContain("already in progress");
   expect(reason.getAttribute("title")).toBe(translate("en", "orchPanel.blockedIds", { request: "seat-autorotate-held", launch: "launch-held" }));
-  // Inside the automatic bound nothing is offered for closing.
+  // A change only ten seconds old is not offered for closing yet.
   expect(notice!.querySelector("[data-orchestrator-close-stuck]")).toBeNull();
   // The incumbent keeps the seat and its conversation stays on screen.
   expect(panelState(host)).toBe("live");
@@ -1834,12 +1834,14 @@ test("a rotation refused by another request's pending intent names what holds th
 });
 
 test("a stuck pending intent is named in the live panel and closes only after a confirm, with the reason", async () => {
-  const heldAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  /* The read the seat route really returns: it reconciles first, so a stranded
+     launch is still shown one minute in and is retired by the read at two. */
+  const heldAt = new Date(Date.now() - 60_000).toISOString();
   const holder = { ...pendingSeat(null), seatEpoch: 3, designatedAt: heldAt,
-    intent: { clientRequestId: "seat-autorotate-stuck", mode: "spawn", launchId: null, error: null,
+    intent: { clientRequestId: "seat-autorotate-stuck", mode: "spawn", launchId: "launch-stuck", error: null,
       automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } } };
-  const pendingBlocker = { clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, launchId: null, designatedAt: heldAt,
-    automatic: true, state: "unadmitted", clearsAt: new Date(Date.parse(heldAt) + 15_000).toISOString(), closable: true };
+  const pendingBlocker = { clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, launchId: "launch-stuck", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
   seatStatus = { seat: activeSeat(), pending: holder, exists: true, pendingBlocker };
   incumbentStatus = incumbent();
   rotateResponses = [{ status: 200, body: { ok: true, closed: true, project: "atlas" } }];
@@ -1849,7 +1851,7 @@ test("a stuck pending intent is named in the live panel and closes only after a 
 
   const notice = host.querySelector('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
   expect(notice?.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.stuckTitle"));
-  expect(notice!.querySelector("[data-orchestrator-blocked-reason]")?.textContent).toContain(translate("en", "orchPanel.blocked.unadmitted"));
+  expect(notice!.querySelector("[data-orchestrator-blocked-reason]")?.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
   const open = notice!.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement;
   expect(open.textContent).toBe(translate("en", "orchPanel.stuckClose"));
   flushSync(() => open.click());

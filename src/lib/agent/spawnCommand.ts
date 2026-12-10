@@ -1600,7 +1600,33 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
             /* The durable registry receipt remains available during runtime resynchronization. */
           }
         }
-        const admission = (await registry.deliveryWriteOrBusy({ label: "registry.claimStartingStructuredSpawn" }, registry.claimStartingStructuredSpawn.bind(registry, receipt.launchId)));
+        /* A reservation nothing ever dispatched starts its launch from here, so
+           it passes the same trusted admission a fresh one did: an account or
+           replacement guard that refused after membership committed must not
+           be skipped by the same-key replay that claims the custody it
+           released. The guard and the claim share the account lock. */
+        const current = registry.spawnReceipt(receipt.launchId) ?? receipt;
+        const fromScratch = (candidate: SpawnReceipt) => registry.spawnReceiptDispatchStranded(candidate);
+        const commitReplayAdmission = fromScratch(current)
+          ? await dependencies.prepareAccountAdmission?.(account.accountId) : undefined;
+        const revalidate = () => {
+          const latest = registry.spawnReceipt(receipt.launchId);
+          if (!latest || !fromScratch(latest)) return;
+          if (!fromScratch(current)) throw new AccountAdmissionChangedError();
+          dependencies.assertLaunchReservation?.();
+          if (ranking && (engine === "claude" || engine === "codex")) {
+            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+          }
+          dependencies.assertAccountAdmission?.(account.accountId);
+          commitReplayAdmission?.();
+        };
+        const claimed = await registry.accountMutationWrite("spawn replay dispatch admission",
+          () => registry.claimStartingStructuredSpawn(receipt.launchId), revalidate);
+        if (!claimed.acquired) throw new AccountMutationBusyError();
+        const admission = claimed.value;
         receipt = admission.receipt;
         if (admission.claimed) {
           try { receipt = await persistStructuredPayload(receipt); }

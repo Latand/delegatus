@@ -16,7 +16,7 @@ function clockLabel(at: string | null, locale: string): string | null {
   }).format(timestamp);
 }
 
-/** Closable, and waiting past the bound automatic retirement uses. */
+/** Closable, and waiting past the panel's settle window. */
 function stuckNow(blocker: SeatTransitionBlocker, now = Date.now()): boolean {
   const age = now - Date.parse(blocker.designatedAt);
   return blocker.closable && blocker.seatEpoch !== null && Number.isFinite(age) && age >= STUCK_SEAT_INTENT_AFTER_MS;
@@ -26,8 +26,8 @@ function stuckNow(blocker: SeatTransitionBlocker, now = Date.now()): boolean {
  * A pending seat intent that holds the project's seat: either a seat change
  * it refused (`refused`) or one the panel shows as stuck (`stuck`). Status and
  * reason come first, then what clears it; the ids stay in the tooltip. When
- * no live launch holds the intent and it has waited past the bound, the
- * operator may close it, after a confirm step, with a reason.
+ * no live launch holds the intent and it has waited past the panel's settle
+ * window, the operator may close it, after a confirm step, with a reason.
  */
 export function SeatBlockedNotice({ blocker, t, variant = "refused", project, onClosed }: {
   blocker: SeatTransitionBlocker;
