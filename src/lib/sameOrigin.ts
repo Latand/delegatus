@@ -123,6 +123,67 @@ export function rejectCrossOrigin(req: NextRequest): NextResponse<ApiError> | nu
   return null;
 }
 
+/** Names a link must never carry to another computer: loopback and the unspecified bind addresses. */
+function localOnlyName(name: string): boolean {
+  return name === "localhost" || name.endsWith(".localhost") || name === "::1" || name === "0.0.0.0" || name === "::"
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(name);
+}
+
+/**
+ * The public origin a same-box proxy reports in `X-Forwarded-Host` after it
+ * rewrote Host to loopback, or null. The header is caller-written, so it is
+ * admitted only when it names an authority the operator already declared to
+ * the Host pin above (the configured public origin with its exact port, the
+ * saved public host, the tailnet host or an allowed host). It only chooses
+ * which of those names a link carries; it never authenticates, never selects
+ * a passkey relying party and never makes a request loopback.
+ */
+function forwardedBrowserOrigin(req: Pick<NextRequest, "headers">, https: boolean): string | null {
+  const raw = req.headers.get("x-forwarded-host");
+  // A proxy chain lists several authorities; which one the browser used is unknowable.
+  if (!raw || raw.includes(",")) return null;
+  const authority = raw.trim();
+  const name = hostWithoutPort(authority);
+  if (!name || localOnlyName(name)) return null;
+  let parsed: URL;
+  try { parsed = new URL(`${https ? "https" : "http"}://${authority}`); } catch { return null; }
+  const publicOrigin = configuredPublicOrigin();
+  if (publicOrigin && name === publicOrigin.hostname) {
+    return new URL(`https://${authority}`).host === publicOrigin.host ? publicOrigin.origin : null;
+  }
+  return allowedHostNames().has(name) || isOperatorAllowedHost(name) ? parsed.origin : null;
+}
+
+/**
+ * The origin of the page that sent this request, for every user-facing link a
+ * route answers with (team invites, phone hand-off, report frames). In order:
+ * the configured public HTTPS origin when Host names its authority; the
+ * admitted `X-Forwarded-Host` when a same-box proxy rewrote Host to loopback;
+ * otherwise Host itself. HTTPS comes from the public origin, from
+ * `X-Forwarded-Proto: https` (its first value) or from the request URL, so a
+ * TLS proxy keeps https and a non-default port in either header survives.
+ * Provider callbacks registered with an exact loopback URI (Sign in with
+ * ChatGPT, docs/design/sign-in-with-chatgpt.md §4.3) never use this.
+ */
+export function browserOriginForRequest(req: Pick<NextRequest, "headers"> & { nextUrl?: URL }): string {
+  const publicOrigin = publicOriginForRequest(req);
+  if (publicOrigin) return publicOrigin.origin;
+  const https = req.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim().toLowerCase() === "https"
+    || req.nextUrl?.protocol === "https:";
+  const host = req.headers.get("host") ?? req.nextUrl?.host ?? "";
+  const name = hostWithoutPort(host);
+  if (name && localOnlyName(name)) {
+    const forwarded = forwardedBrowserOrigin(req, https);
+    if (forwarded) return forwarded;
+  }
+  try {
+    if (!name) throw new Error("malformed Host");
+    return new URL(`${https ? "https" : "http"}://${host}`).origin;
+  } catch {
+    return req.nextUrl?.origin ?? "http://127.0.0.1";
+  }
+}
+
 function forbidden(): NextResponse<ApiError> {
   return NextResponse.json({ error: "forbidden: cross-origin request" }, { status: 403 });
 }

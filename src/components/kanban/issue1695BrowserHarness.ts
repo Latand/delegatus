@@ -3019,6 +3019,8 @@ interface SettingsFrame {
   scene: string;
   query?: string;
   section?: string;
+  /** The page is opened at a public name instead of loopback. */
+  remote?: boolean;
   /** The row to press, then what else to do: every step runs through the product's own controls. */
   steps?: (page: Page, phone: boolean) => Promise<unknown>;
   /** The state's defining element, in view at the frame. */
@@ -3059,7 +3061,8 @@ const removeTool = (name: string) => async (page: Page) => {
   await page.waitForFunction(() => document.activeElement?.matches("[data-voice-tools]"), undefined, { timeout: 10_000 });
 };
 
-const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>): SettingsFrame => ({
+const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>, remote = false): SettingsFrame => ({
+  ...(remote ? { remote } : {}),
   surface: "window", name: `chatgpt-plan-${scene}`, scene: "voice-file", query: `chatgptplan=${scene}`, section: "keys",
   steps: async page => {
     const row = page.locator("[data-keys-row='chatgpt-plan']");
@@ -3091,6 +3094,19 @@ const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
   planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  /* Opened at a public address: pressing the button opens no tab. The row says what will happen, with the link, the field and this attempt's tunnel. */
+  planKeys("remote", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-tunnel='53682']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-open]").waitFor();
+    if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
+    for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
+  }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
+  planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-clipboard]").click();
+  }, true),
   planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
     await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
     await row.locator("[data-chatgpt-plan-paste-submit]").click();
@@ -3748,6 +3764,9 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   return { failures: [...new Set(failures)], end: under, scrolls };
 }
 
+/* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
+const REMOTE_ORIGIN = "https://delegatus.example.net";
+
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
   only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
   devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
@@ -3766,12 +3785,17 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
       const job = jobs[next++];
       if (!job) return;
       const { frame, device, lang, theme, key } = job;
-      const url = `${base}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
+      const origin = frame.remote ? REMOTE_ORIGIN : new URL(base).origin;
+      const url = `${origin}${new URL(base).pathname}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
       const context = await browser.newContext({ viewport: SETTINGS_DEVICES[device], colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
       const reading: (typeof readings)[number] = { key, failures: [], end: null, scrolls: false, frames: [] };
       try {
         await context.addInitScript(({ lang, theme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", theme); }, { lang, theme });
         await context.addInitScript(stubVoiceDevicesForSettings);
+        if (frame.remote) await context.route(`${REMOTE_ORIGIN}/**`, async (route) => {
+          const asked = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: `${new URL(base).origin}${asked.pathname}${asked.search}` }) });
+        });
         const page = await context.newPage();
         page.on("pageerror", (error) => reading.failures.push(`page error: ${error.message}`));
         await page.goto(url);
@@ -3826,7 +3850,10 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
   return { readings, failures };
 }
 
+/** `LLV_SETTINGS_WINDOW_ONLY=<substring,…>` reruns a subset of the states. */
 export async function captureChatGPTPlanFrames(phone: boolean) {
+  const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(out);
@@ -3836,8 +3863,8 @@ export async function captureChatGPTPlanFrames(phone: boolean) {
       args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, phone,
-        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), PLAN_FRAMES);
-      expect(readings).toHaveLength(PLAN_FRAMES.length * (phone ? 4 : 8));
+        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), frames);
+      expect(readings).toHaveLength(frames.length * (phone ? 4 : 8));
       expect(failures).toEqual([]);
     } finally { await browser.close(); }
   } finally { sockets.close(); server.stop(); }
