@@ -371,12 +371,14 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     options: RuntimeTransitionOptions & RuntimeWriteOptions = {},
   ): Promise<RuntimeOperationResult> {
     return this.call(options.confirmedDelivery ? "operation-confirm-delivery"
-      : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
+      : options.preserveOnWriterReplacement ? "operation-transition-pristine-recipient"
+        : options.requirePristineAdmission ? "operation-transition-pristine" : "operation-transition", {
       operationId,
       status,
       ...(details ? { details } : {}),
       ...(options.fromStatuses ? { fromStatuses: [...options.fromStatuses] } : {}),
       ...(options.requirePristineAdmission ? { requirePristineAdmission: true } : {}),
+      ...(options.preserveOnWriterReplacement ? { preserveOnWriterReplacement: true } : {}),
       ...(options.retirementClaim ? { retirementClaim: options.retirementClaim } : {}),
       ...(options.awaitProjection ? { awaitProjection: true } : {}),
       ...(options.confirmedDelivery ? { confirmedDelivery: true } : {}),

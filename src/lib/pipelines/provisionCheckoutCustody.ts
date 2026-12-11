@@ -37,6 +37,35 @@ export function provisioningStripe(physical: string): number {
   return createHash("sha256").update(key).digest()[0]!;
 }
 
+/** Run after controller admission is fenced. Native children can retain these
+ * descriptors after the controller exits, independently of any row deadline. */
+export async function assertProvisioningWritersExited(root: string): Promise<void> {
+  for (const kind of ["add", "checkout"] as const) {
+    const directory = path.join(root, "controller-locks", kind);
+    let entries: string[];
+    try { entries = await fs.readdir(directory); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (entries.length > 256) throw new Error("provisioning lock directory is invalid");
+    for (const entry of entries) {
+      if (!/^(0|[1-9]\d{0,2})$/.test(entry) || Number(entry) > 255) {
+        throw new Error("provisioning lock stripe is invalid");
+      }
+      const filename = path.join(directory, entry);
+      const file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error("invalid provisioning lock file");
+        const lock = tryLockFenceExclusive({ fd: file.fd, filename, readOnly: true });
+        if (!lock) throw new Error(`rollback refused while a native provisioning writer holds the ${kind} fence`);
+        lock.release();
+      } finally { await file.close(); }
+    }
+  }
+}
+
 const controlled = new Set<string>();
 
 /** The returned grant is registered before returning to the awaiting caller. */

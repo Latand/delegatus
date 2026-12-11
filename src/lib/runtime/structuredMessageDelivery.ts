@@ -42,6 +42,7 @@ import type { MessageOrigin } from "./messageOrigin";
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, type RuntimeHostClient } from "./client";
 import {
   isStructuredHostKind,
+  LIVE_CONTEXT_NOT_ACKNOWLEDGED,
   RUNTIME_IDEMPOTENCY_KEY_LIMIT,
   runtimeIdempotencyKeyAdmissible,
   type RuntimeOperationReceipt,
@@ -158,7 +159,10 @@ export interface StructuredMessageDependencies {
   enabled?: () => boolean;
   client?: () => RuntimeHostClient | null;
   registry?: () => AgentRegistry;
-  kick?: (freshAdmission?: boolean, conversationId?: string) => void;
+  kick?: (freshAdmission?: boolean, conversationId?: string, operationId?: string) => unknown;
+  /** Resolves only after the operation-scoped queue receives the bound host's
+      injection response. A generic wake callback cannot satisfy this contract. */
+  injectionAck?: (conversationId: string, operationId: string) => Promise<void>;
   requestMigrationTick?: () => void;
   startupFailed?: () => boolean;
   startupRecovered?: () => void;
@@ -267,6 +271,10 @@ async function endReservationForRequest(
 
 function acceptedHeld(operationId: string, target: string | null = null, spawned = false): Extract<StructuredMessageResult, { outcome: "held" }> {
   return { ok: true, structured: true, target, outcome: "held", operationId, ...(spawned ? { spawned: true } : {}) };
+}
+
+function injectionAckUnavailable(operationId: string, error: string): StructuredMessageResult {
+  return { ok: false, structured: true, outcome: "failed", error, status: 503, operationId, transportUncertain: true };
 }
 
 /** A send whose only route was restarting a settled stage attempt's host ends
@@ -938,9 +946,9 @@ function uncertainReservationFailure(reservation: HeldDelivery): StructuredMessa
   };
 }
 
-function requestDeliveryDrain(kick: () => void | Promise<void>): void {
+function requestDeliveryDrain(kick: () => unknown): void {
   try {
-    void Promise.resolve(kick()).catch((error) => {
+    void Promise.resolve().then(kick).catch((error) => {
       spawnDiagnosticError("[structured delivery] drain request failed", error);
     });
   } catch (error) {
@@ -1752,16 +1760,71 @@ export async function enqueueStructuredMessage(
      it before any recovery, rearm or admission note can move its clocks. */
   const queueLeads = (reservation: HeldDelivery) => admissionRecordStanding(progress, reservation.command.operationId,
     record => record.executorId === null && actingOperation(reservation.conversationId) !== reservation.command.operationId).standing === "leave";
+  const requestInjectionAck = async (reservation: HeldDelivery): Promise<void> => {
+    if (dependencies.injectionAck) {
+      await dependencies.injectionAck(reservation.runtimeConversationId, reservation.command.operationId);
+      return;
+    }
+    requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+    throw new Error("operation-scoped injection acknowledgement is unavailable");
+  };
   const liveReplay = async (reservation: HeldDelivery | null): Promise<StructuredMessageResult | null> => {
     if (!reservation || (reservation.state !== "assigned" && reservation.state !== "delivery-uncertain")
       || typeof client.operationStatus !== "function") return null;
     let result: RuntimeOperationResult | null = null;
     try { result = await client.operationStatus(reservation.command.operationId); } catch { /* the queue's standing record still owns its attempt */ }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && ["delivered", "turn-started", "steered"].includes(result.receipt.status)) {
+      return { ok: true, structured: true, target: conversation.id, outcome: "delivered",
+        operationId: result.operationId, receipt: result.receipt };
+    }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+      return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+        status: 409, operationId: result.operationId, receipt: result.receipt };
+    }
     if (!result || result.operationId !== reservation.command.operationId
       || !["queued", "pending", "delivering"].includes(result.receipt.status)) {
+      if (reservation.command.kind === "inject") {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "context injection status is unavailable; writer acknowledgement was not established",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
       if (!queueLeads(reservation)) return null;
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       return acceptedHeld(reservation.command.operationId, conversation.id);
+    }
+    if (reservation.command.kind === "inject") {
+      /* Replays share the original operation. They must wait for its writer
+         decision, and a still-pristine admission can be refused atomically. */
+      let writerAcknowledged = false;
+      try {
+        await requestInjectionAck(reservation);
+        writerAcknowledged = true;
+      }
+      catch { /* Resolve from the journal; a wake failure is not a verdict. */ }
+      try { result = await client.operationStatus(reservation.command.operationId); }
+      catch { result = null; }
+      if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+        return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+          status: 409, operationId: result.operationId, receipt: result.receipt };
+      }
+      if (result && (result.receipt.status === "pending" || result.receipt.status === "queued")) {
+        try {
+          result = await client.transitionOperation(reservation.command.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+        } catch { try { result = await client.operationStatus(reservation.command.operationId); } catch { result = null; } }
+        if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+          return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+            status: 409, operationId: result.operationId, receipt: result.receipt };
+        }
+      }
+      if (!result || (result.receipt.status !== "delivered"
+        && !(result.receipt.status === "delivering" && writerAcknowledged))) {
+        return { ok: false, structured: true, outcome: "failed", error: "context injection awaits writer acknowledgement",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
     }
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
     return { ok: true, structured: true, target: conversation.id,
@@ -1917,7 +1980,9 @@ export async function enqueueStructuredMessage(
         if (reseatReservation) {
           const failure = deliveryFailure(error);
           const settled = await endReservationForRequest(registry, progress, reseatReservation, failure.error);
-          if (!settled.ended) return acceptedHeld(reseatReservation.command.operationId);
+          if (!settled.ended) return request.kind === "inject"
+            ? injectionAckUnavailable(reseatReservation.command.operationId, "context injection refusal awaits the registry writer")
+            : acceptedHeld(reseatReservation.command.operationId);
           return { ...failure, operationId: reseatReservation.command.operationId };
         }
         return refusedBeforeReservation(deliveryFailure(error));
@@ -1980,7 +2045,9 @@ export async function enqueueStructuredMessage(
       const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : "structured host recovery failed"}`;
       if (recoveryReservation && error instanceof StructuredResumeUnpublishedError) {
         const settled = await endReservationForRequest(registry, progress, recoveryReservation, failure);
-        if (!settled.ended) return acceptedHeld(recoveryReservation.command.operationId);
+        if (!settled.ended) return request.kind === "inject"
+          ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+          : acceptedHeld(recoveryReservation.command.operationId);
         return {
           ok: false,
           structured: true,
@@ -1998,6 +2065,8 @@ export async function enqueueStructuredMessage(
         detail: `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
       });
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+      if (request.kind === "inject") return injectionAckUnavailable(recoveryReservation.command.operationId,
+        "context injection is waiting for host recovery; writer acknowledgement was not established");
       return {
         ok: true,
         structured: true,
@@ -2012,7 +2081,9 @@ export async function enqueueStructuredMessage(
       const settled = recoveryReservation
         ? await endReservationForRequest(registry, progress, recoveryReservation, failure)
         : null;
-      if (recoveryReservation && settled && !settled.ended) return acceptedHeld(recoveryReservation.command.operationId);
+      if (recoveryReservation && settled && !settled.ended) return request.kind === "inject"
+        ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+        : acceptedHeld(recoveryReservation.command.operationId);
       return {
         ok: false,
         structured: true,
@@ -2049,7 +2120,9 @@ export async function enqueueStructuredMessage(
   const refuseReservedPayload = async (error: string, status: number): Promise<StructuredMessageResult> => {
     if (recoveryReservation) {
       const settled = await endReservationForRequest(registry, progress, recoveryReservation, error, "checking");
-      if (!settled.ended) return acceptedHeld(recoveryReservation.command.operationId, null, recoveredHost);
+      if (!settled.ended) return request.kind === "inject"
+        ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+        : acceptedHeld(recoveryReservation.command.operationId, null, recoveredHost);
       return { ok: false, structured: true, outcome: "failed", error, status, operationId: recoveryReservation.command.operationId };
     }
     return { ok: false, structured: true, outcome: "failed", error, status };
@@ -2079,7 +2152,9 @@ export async function enqueueStructuredMessage(
       const rearmed = await registry.deliveryWrite({ label: "delivery.rearm", operationId: uncertain.command.operationId },
         () => queueLeads(uncertain) ? null : registry.retryUncertainDelivery(uncertain.id));
       if (!rearmed.acquired) return uncertainReservationFailure(uncertain);
-      if (!rearmed.value) return acceptedHeld(uncertain.command.operationId, conversation.id);
+      if (!rearmed.value) return uncertain.command.kind === "inject"
+        ? injectionAckUnavailable(uncertain.command.operationId, "context injection retry awaits the registry writer")
+        : acceptedHeld(uncertain.command.operationId, conversation.id);
       reservation = rearmed.value;
     }
     if (reservation.state === "held") {
@@ -2097,7 +2172,8 @@ export async function enqueueStructuredMessage(
            held injection with its own reason, or a rollback returns it to
            this thread. Never replayed into the successor's. */
         if (!released.acquired) {
-          return acceptedHeld(injected.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
+          return injectionAckUnavailable(injected.command.operationId,
+            "context injection refusal awaits the registry writer");
         }
         settleRecord(progress, injected.command.operationId, "failed", "injected context cannot be held across an account switch");
         return {
@@ -2287,10 +2363,74 @@ export async function enqueueStructuredMessage(
           : { reason: "conversation-busy", detail: "an earlier delivery on this conversation is still being claimed" });
       (dependencies.requestMigrationTick ?? requestAccountMigrationTick)();
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+      if (assigned.command.kind === "inject") {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "context injection is waiting for the registry writer; writer acknowledgement was not established",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
       return acceptedHeld(reservation.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
     }
-    const result = admitted;
-    const receipt = result.receipt;
+    let result = admitted;
+    let receipt = result.receipt;
+    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
+    /* A context bound to a live turn cannot be reported as accepted from the
+       journal projection alone. The writer may already have observed the turn
+       end while that projection still says running. Wait for this fresh queue
+       pass to reach the writer's pre-write decision and native acknowledgement;
+       if it cannot, remove the still-pristine journal effect and return a
+       refusal so the composer restores its draft and attachments. */
+    let writerAcknowledged = false;
+    if (assigned.command.kind === "inject"
+      && (receipt.status === "pending" || receipt.status === "queued" || receipt.status === "delivering")) {
+      try {
+        if (dependencies.injectionAck) await dependencies.injectionAck(assigned.runtimeConversationId, result.operationId);
+        else {
+          requestDeliveryDrain(kick);
+          throw new Error("operation-scoped injection acknowledgement is unavailable");
+        }
+        writerAcknowledged = true;
+      } catch {
+        // Resolve from the journal below; a failed wake alone proves nothing.
+      }
+      let current: RuntimeOperationResult | null = null;
+      try { current = await client.operationStatus(result.operationId); } catch { /* Keep the original answer unknown. */ }
+      if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "delivered"
+        || (current.receipt.status === "delivering" && writerAcknowledged))) {
+        // `delivering` is returned only after executeInjection has received the
+        // writer's acknowledgement; canonical read-back settles separately.
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "pending" || current.receipt.status === "queued")) {
+        try {
+          current = await client.transitionOperation(result.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+          result = current;
+          receipt = current.receipt;
+        } catch {
+          try { current = await client.operationStatus(result.operationId); } catch { current = null; }
+          if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+            result = current;
+            receipt = current.receipt;
+          } else if (current && (current.receipt.status === "delivered"
+            || (current.receipt.status === "delivering" && writerAcknowledged))) {
+            result = current;
+            receipt = current.receipt;
+          } else {
+            return { ok: false, structured: true, outcome: "failed",
+              error: "current-turn context delivery is awaiting a writer decision", status: 503,
+              operationId: result.operationId, transportUncertain: true };
+          }
+        }
+      } else {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "current-turn context delivery could not be confirmed", status: 503,
+          operationId: result.operationId, transportUncertain: true };
+      }
+    }
     if (receipt.status === "rejected" || receipt.status === "failed" || receipt.status === "uncertain") {
       if (claimedReservationId && receipt.status !== "uncertain") {
         /* Off the loop; refused, the reservation stays `delivery-uncertain`
@@ -2331,9 +2471,10 @@ export async function enqueueStructuredMessage(
     }
     // Only a newly committed pending operation owns an immediate admission
     // wake. Replays and observer kicks retain the listing failure backoff.
-    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
-    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) kick(true, assigned.runtimeConversationId);
-    else kick();
+    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) {
+      const wake = kick(true, assigned.runtimeConversationId);
+      if (assigned.command.kind !== "inject") void Promise.resolve(wake);
+    } else void Promise.resolve(kick());
     const outcome = receipt.status === "delivering" || receipt.status === "delivered" ? receipt.status : "queued";
     return {
       ok: true,

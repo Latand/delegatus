@@ -18,6 +18,7 @@ import { managedNativePreservationArgs } from "../src/runtime-host/managedNative
 import { writeJsonDurably } from "../src/lib/state/durableJson";
 import { redactMonitorText } from "../src/lib/monitor/redact";
 import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
+import { assertProvisioningWritersExited } from "../src/lib/pipelines/provisionCheckoutCustody";
 import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
 
 import type {
@@ -136,6 +137,7 @@ import {
   promotedViewerReadinessPhase,
   viewerDeploymentRegistryBackendMode,
   viewerDeploymentReleaseReady,
+  viewerDeploymentServingActivationReady,
   viewerDeploymentStructuredHostStartup,
   viewerHealthFailureDetail,
   viewerHealthRequestPlan,
@@ -792,6 +794,7 @@ async function probeRoutes(
   endpoint: string,
   expectedAssetsEndpoint?: string,
   reportPhase?: (phase: string) => void,
+  requireServingActivation = false,
 ): Promise<ViewerHealthEvidence> {
   const token = serviceToken(candidate);
   const probeHeaders = probeHeadersFrom(stateDir);
@@ -808,6 +811,8 @@ async function probeRoutes(
   const registryBackendMatches = observedRegistryBackendMode === expectedRegistryBackendMode;
   const releaseReady = expectedAssetsEndpoint === undefined
     || viewerDeploymentReleaseReady(capability.status, capability.text);
+  const servingActivationReady = !requireServingActivation
+    || viewerDeploymentServingActivationReady(capability.status, capability.text);
   const html = authenticated?.status === 200 ? authenticated.text : root.text;
   const paths = referencedAssets(html);
   const assets = await Promise.all(paths.map(async (asset) => ({ path: asset, status: (await fetchStatus(`${endpoint}${asset}`)).status })));
@@ -843,6 +848,7 @@ async function probeRoutes(
     && deploymentCapable
     && registryBackendMatches
     && releaseReady
+    && servingActivationReady
     && expectedAssetsMatch;
   const startup = expectedAssetsEndpoint === undefined ? null : viewerDeploymentStructuredHostStartup(capability.status, capability.text);
   if (startup) {
@@ -864,6 +870,7 @@ async function probeRoutes(
         expectedRegistryBackendMode,
         observedRegistryBackendMode,
         releaseReady,
+        servingActivationReady,
         expectedAssetsMatch,
       }) ?? "Viewer health gate failed",
     }),
@@ -919,6 +926,7 @@ async function verifyViewer(
   reportPhase?: (phase: string) => void,
   restartBudgetMs?: number,
   assertRestored?: () => void,
+  requireServingActivation = false,
 ): Promise<ViewerHealthEvidence> {
   const evidence = await waitForViewerReadiness({
     endpoint,
@@ -929,7 +937,7 @@ async function verifyViewer(
       return state;
     },
     probe: async () => {
-      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase);
+      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase, requireServingActivation);
       assertRestored?.();
       return health;
     },
@@ -1366,12 +1374,13 @@ interface ViewerReleaseSwitchIntent {
 function checkpointFromIntent(value: unknown): HotStateAuthority["checkpoint"] | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Viewer release switch intent is invalid");
-  const checkpoint = value as { acknowledgedAt?: unknown; revisions?: Record<string, unknown> };
+  const checkpoint = value as { acknowledgedAt?: unknown; provisioningStopped?: unknown; revisions?: Record<string, unknown> };
   const revisions = checkpoint.revisions;
   const numbers = revisions
     ? [revisions.flows, revisions.pipelines, revisions.pipelinesArchive, revisions.workflows]
     : [];
   if (typeof checkpoint.acknowledgedAt !== "string"
+    || (checkpoint.provisioningStopped !== undefined && checkpoint.provisioningStopped !== true)
     || numbers.length !== 4
     || numbers.some((revision) => !Number.isInteger(revision) || (revision as number) < 0)) {
     throw new Error("Viewer release switch intent is invalid");
@@ -1678,9 +1687,14 @@ const MISSING_MIRROR_BYTES = 15 * MIRROR_BUDGET_UNIT; // Rounded up from the obs
 function checkpointFenceDeadline(): number {
   const now = performance.now();
   const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
-  const window = Math.min(1, hostActionDeadlineMs() / defaultDeadline)
+  const hostBudget = hostActionDeadlineMs();
+  const window = Math.min(1, hostBudget / defaultDeadline)
     * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS);
-  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
+  if (adapterAction === "rollback") {
+    // Standby readiness can spend its whole budget before fencing starts.
+    return Math.min(now + window, adapterActionStarted + hostBudget - Math.min(FENCE_PUBLICATION_RESERVE_MS, hostBudget / 10));
+  }
+  const started = adapterAction === "promote" ? adapterActionStarted : now;
   return started + window;
 }
 
@@ -1716,6 +1730,68 @@ async function preflightCandidateRollback(): Promise<ViewerReleaseIdentity> {
   return previous;
 }
 
+async function retireProvisioningSource(
+  source: ViewerReleaseIdentity,
+  request: HotStateAuthority,
+  withinFence: (ceilingMs: number, step: string) => number,
+): Promise<void> {
+  const owner = request.activationOwner;
+  if (!owner) throw new Error("the fenced Viewer has no recorded provisioning owner");
+  const fenceStands = () => {
+    const current = readHotStateAuthority(stateDir);
+    return targetMatches(readCurrentRelease(), source)
+      && current?.mode === "fencing" && current.epoch === request.epoch && current.releaseRevision === source.revision
+      && JSON.stringify(current.activationOwner) === JSON.stringify(owner);
+  };
+  await retireFencedManagedViewer(source, owner, {
+    inspect: async container => {
+      const result = await command(["docker", "container", "inspect", "--format",
+        '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
+      return JSON.parse(result) as ManagedContainerIdentity;
+    },
+    stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
+    preserveNativeProcesses: async (owner, id) => {
+      await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
+    },
+    fenceStands,
+    recordBoundary: async container => {
+      const [{ SqliteAgentRegistryStore }, { normalizeRegistry }] = await Promise.all([
+        import("../src/lib/agent/sqliteRegistryStore"), import("../src/lib/agent/registry"),
+      ]);
+      withinFence(Infinity, "managed retirement boundary");
+      const registry = new SqliteAgentRegistryStore(path.join(stateDir, "agent-registry.sqlite"), {
+        readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
+      });
+      try {
+        const evidence = registry.retirementEvidence(`structured-host:${JSON.stringify(owner)}`);
+        writeJsonDurably(path.join(stateDir, "deployments", `retirement-${request.epoch}.json`), {
+          version: 1, at: new Date().toISOString(), epoch: request.epoch, revision: source.revision,
+          activationOwner: owner, container, ...evidence,
+        });
+      } finally { registry.close(); }
+    },
+  });
+  if (!fenceStands() || processIdentityStatus(owner) !== "dead") {
+    throw new Error("the fenced provisioning controller has no verified exit");
+  }
+}
+
+/** An older Viewer can checkpoint SQLite while its inline controller is
+ * awaiting an install. Its activation owner must exit under the same fence. */
+async function requireProvisioningQuiescence(source: ViewerReleaseIdentity, fence: HotStateAuthority): Promise<void> {
+  if (fence.checkpoint?.provisioningStopped === true) return;
+  // Provisioning starts only after activation records this process's identity.
+  // An adapter checkpoint can also cover a release fenced before activation.
+  if (!fence.activationOwner && !fence.activationReadyAt) return;
+  if (fence.activationOwner && processIdentityStatus(fence.activationOwner) === "dead") return;
+  const deadline = checkpointFenceDeadline();
+  await retireProvisioningSource(source, fence, (ceilingMs, step) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error(`hot-state fence deadline exhausted during ${step}`);
+    return Math.min(ceilingMs, remaining);
+  });
+}
+
 async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
@@ -1743,38 +1819,7 @@ async function checkpointHotStateFence(
       if (processIdentityStatus(request.activationOwner) === "dead") break;
       if (candidate && performance.now() - started >= 10_000) {
         reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
-        await retireFencedManagedViewer(candidate, request.activationOwner, {
-          inspect: async container => {
-            const result = await command(["docker", "container", "inspect", "--format",
-              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
-            return JSON.parse(result) as ManagedContainerIdentity;
-          },
-          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
-          preserveNativeProcesses: async (owner, id) => {
-            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
-          },
-          fenceStands: () => {
-            const current = readHotStateAuthority(stateDir);
-            return current?.mode === "fencing" && current.epoch === request.epoch && current.releaseRevision === revision
-              && JSON.stringify(current.activationOwner) === JSON.stringify(request.activationOwner);
-          },
-          recordBoundary: async container => {
-            const [{ SqliteAgentRegistryStore }, { normalizeRegistry }] = await Promise.all([
-              import("../src/lib/agent/sqliteRegistryStore"), import("../src/lib/agent/registry"),
-            ]);
-            withinFence(Infinity, "managed retirement boundary");
-            const registry = new SqliteAgentRegistryStore(path.join(stateDir, "agent-registry.sqlite"), {
-              readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
-            });
-            try {
-              const evidence = registry.retirementEvidence(`structured-host:${JSON.stringify(request.activationOwner)}`);
-              writeJsonDurably(path.join(stateDir, "deployments", `retirement-${request.epoch}.json`), {
-                version: 1, at: new Date().toISOString(), epoch: request.epoch, revision,
-                activationOwner: request.activationOwner, container, ...evidence,
-              });
-            } finally { registry.close(); }
-          },
-        });
+        await retireProvisioningSource(candidate, request, withinFence);
         break;
       }
       if (performance.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
@@ -1925,7 +1970,7 @@ async function promoteTarget(
   // a journal already at "promoting".
   await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
-  const initialAuthority = candidate.artifactEvidence === true ? readHotStateAuthority(stateDir) : null;
+  const initialAuthority = readHotStateAuthority(stateDir);
   const published = !!current && releasesEqual(current, candidate);
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
   if (candidate.artifactEvidence === true && current?.hotStateBackend === HOT_STATE_BACKEND
@@ -1959,10 +2004,10 @@ async function promoteTarget(
   let fence: HotStateAuthority | null = null;
   if (current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision) {
     fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate) : initialAuthority;
-  }
-  if (handoff && current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
-    && (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint)) {
-    throw new Error("the predecessor has no acknowledged host census fence");
+    if (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint) {
+      throw new Error("the predecessor has no acknowledged host census fence");
+    }
+    await requireProvisioningQuiescence(current, fence);
   }
   if (handoff && (!handoff.fenced || (handoff.predecessor === undefined && !published))) {
     if (published) throw new Error("the host census was not fenced before publication");
@@ -1983,7 +2028,7 @@ async function promoteTarget(
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
   const { publication } = switchTarget(candidate, "activate", undefined, fence, phase,
-    handoff ? { previousTarget: current, previousAuthority: fence ?? initialAuthority } : undefined);
+    { previousTarget: current, previousAuthority: fence ?? initialAuthority });
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
      deployment journal keeps it even when the promote finishes between two
@@ -2264,17 +2309,55 @@ async function main(): Promise<unknown> {
     const previous = release(input.previous);
     const previousMcpRuntime = mcpRuntime(input.previousMcpRuntime);
     const candidate = release(input.candidate);
-    reportAdapterPhase(action, "fencing the promoted SQLite release");
     const currentTarget = readCurrentRelease();
-    if (currentTarget && !targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous)) {
+    if (!currentTarget || (!targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous))) {
       throw new Error("rollback target belongs to a different release");
     }
+    const alreadyServing = targetMatches(currentTarget, previous);
+    const verifyRollback = async (assertBoundary: () => void) => {
+      reportAdapterPhase(action, "verifying the rollback Viewer release");
+      const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
+      const evidence = await verifyViewer(previous, previous.endpoint, previous.endpoint, undefined,
+        Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertBoundary, true);
+      assertBoundary();
+      if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
+    };
+    if (!alreadyServing) {
+      // The standby uses the same traffic gate as a forward candidate. A
+      // different port keeps its controllers inactive throughout readiness.
+      if (new URL(currentTarget.endpoint).port === new URL(previous.endpoint).port) {
+        throw new Error("rollback standby shares the serving Viewer port");
+      }
+      const servingAuthority = readHotStateAuthority(stateDir);
+      const assertServing = () => {
+        if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) {
+          throw new Error("rollback target changed during standby readiness");
+        }
+        const current = readHotStateAuthority(stateDir);
+        if (current?.epoch !== servingAuthority?.epoch || current?.releaseRevision !== servingAuthority?.releaseRevision
+          || current?.mode !== servingAuthority?.mode) {
+          throw new Error("rollback authority changed during standby readiness");
+        }
+      };
+      reportAdapterPhase(action, "starting the rollback Viewer release");
+      await startRollbackIncumbent(previous, assertServing);
+      assertServing();
+      await verifyRollback(assertServing);
+      assertServing();
+    }
+    reportAdapterPhase(action, "fencing the promoted SQLite release");
     const currentAuthority = readHotStateAuthority(stateDir);
     const restoredFence = currentAuthority?.mode === "fencing"
       && currentAuthority.releaseRevision === previous.revision && currentAuthority.checkpoint
       && targetMatches(currentTarget, previous)
       ? currentAuthority : null;
     const fence = restoredFence ?? await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
+    if (!alreadyServing && fence?.mode === "fencing") await requireProvisioningQuiescence(currentTarget, fence);
+    // A native writer can outlive both its Viewer and the pre-v1 deferral.
+    // Check the kernel fences while the outgoing controller cannot dispatch.
+    if (!alreadyServing || !authorityMatchesRelease(currentAuthority, previous)) {
+      await assertProvisioningWritersExited(stateDir);
+    }
     const { publication, authority } = switchTarget(
       previous,
       "restore",
@@ -2290,16 +2373,15 @@ async function main(): Promise<unknown> {
       }
       if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(previous)) throw new Error("rollback target changed after restore");
     };
-    assertRestored();
-    reportAdapterPhase(action, "starting the rollback Viewer release");
-    await startRollbackIncumbent(previous, assertRestored);
-    assertRestored();
-    reportAdapterPhase(action, "verifying the rollback Viewer release");
-    const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
-    const evidence = await verifyViewer(previous, previous.endpoint, undefined, undefined,
-      Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertRestored);
-    assertRestored();
-    if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
+    if (alreadyServing) {
+      // Recovery can re-enter with the destination already on the durable
+      // target. A failed boot under its own saved fence needs authority first.
+      assertRestored();
+      reportAdapterPhase(action, "starting the rollback Viewer release");
+      await startRollbackIncumbent(previous, assertRestored);
+      assertRestored();
+      await verifyRollback(assertRestored);
+    }
     return publication;
   }
   if (action === "stage-host-successor") {

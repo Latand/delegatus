@@ -484,6 +484,16 @@ export class ViewerDeploymentCoordinator {
     });
   }
 
+  private retryFencedRollback(status: ViewerDeploymentStatus): void {
+    const retry = setTimeout(() => {
+      const current = this.journal.activeViewerDeployment();
+      if (!current || current.deploymentId !== status.deploymentId || current.phase !== "rolling-back"
+        || current.terminal || !this.owns(current)) return;
+      this.start(current);
+    }, 1_000);
+    retry.unref();
+  }
+
   private async recordCandidateLog(status: ViewerDeploymentStatus): Promise<ViewerDeploymentStatus> {
     if (!status.candidate || status.candidateLog !== undefined || status.candidateLogError !== undefined) return status;
     let update: Pick<ViewerDeploymentStatus, "candidateLog"> | Pick<ViewerDeploymentStatus, "candidateLogError">;
@@ -564,6 +574,16 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "promoting") {
           if (!status.candidate) throw new Error("candidate identity is missing");
+          /* Move the controller to the candidate's runtime-host image before
+             it changes the Viewer target. The predecessor image may contain
+             an adapter that cannot fence provisioning from the release it
+             serves. The successor recovers this same promoting row and runs
+             the promotion through its own adapter. */
+          const handoff = await this.stageDriftedHostSuccessor(status);
+          if (handoff) {
+            this.onHostHandoff?.(handoff);
+            return;
+          }
           const publication = await this.adapter.promote(status.candidate);
           /* #1216: the promote's hot-state hand-over used to leave no trace in
              the runtime-host log at all — the ordered steps and their waits
@@ -683,6 +703,12 @@ export class ViewerDeploymentCoordinator {
         });
         return;
       }
+      if (latest.phase === "rolling-back" && !latest.terminal && this.owns(latest)
+        && message.includes("native provisioning writer holds")) {
+        this.log(`[viewer deployment] ${latest.deploymentId} rollback deferred: ${message}`);
+        this.retryFencedRollback(latest);
+        return;
+      }
       const promotionStarted = latest.phase === "promoting" || latest.phase === "post-promotion-health" || latest.phase === "rolling-back";
       if (promotionStarted && latest.previous && latest.candidate) {
         /* #1077: a failure inside rolling-back is the rollback's own, and the
@@ -704,6 +730,15 @@ export class ViewerDeploymentCoordinator {
           return;
         } catch (rollbackError) {
           const current = this.journal.viewerDeployment(latest.deploymentId);
+          if (current?.phase === "rolling-back" && !current.terminal && this.owns(current)
+            && safeError(rollbackError).includes("native provisioning writer holds")) {
+            /* Keep the durable rollback active while an inherited native
+               writer owns its fence. Startup recovery and this bounded retry
+               both re-enter the adapter, which publishes only after exit. */
+            this.log(`[viewer deployment] ${current.deploymentId} rollback deferred: ${safeError(rollbackError)}`);
+            this.retryFencedRollback(current);
+            return;
+          }
           if (current && !current.terminal && this.owns(current)) await this.recoveryUpdate(current, {
             phase: "failed", terminal: true, error: `${cause}; rollback failed: ${safeError(rollbackError)}`,
           });
