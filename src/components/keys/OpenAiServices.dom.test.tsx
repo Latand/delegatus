@@ -38,6 +38,7 @@ const { MobileNavContext } = await import("@/components/mobile/mobileNav");
 const { OPEN_KEYS_EVENT, serviceSettled, settleKeys } = await import("./openKeys");
 const { invalidateLiveToken, prewarmLiveToken, useDictation } = await import("@/hooks/useDictation");
 const transcribeToken = await import("@/app/api/transcribe/token/route");
+const { OPENAI_LIVE_WS_URL } = await import("@/lib/transcribe/openaiLive");
 const transcribeBackend = await import("@/app/api/transcribe/backend/route");
 const { MicButtonView } = await import("@/components/MicButton");
 const { VoiceStep } = await import("@/components/onboarding/VoiceStep");
@@ -160,7 +161,6 @@ async function route(url: string, call: Call, state: Owned, init?: RequestInit):
     minted.set(value, bearer(init));
     return Response.json({ value, expires_at: Math.floor(Date.now() / 1000) + 120 });
   }
-  if (url === "https://api.openai.com/v1/realtime/calls") return new Response("v=0 answer-fixture");
   if (url.startsWith("https://api.elevenlabs.io/")) {
     const token = ["elevenlabs", "token", String(minted.size + 1)].join("-");
     minted.set(token, ((init?.headers ?? {}) as Record<string, string>)["xi-api-key"] ?? "");
@@ -688,37 +688,24 @@ test("the voice settings dialog lets a held API choice go: its checked Codex is 
 
 /* Built on the page's own events: the hook listens with happy-dom's Event, which a native EventTarget refuses. */
 const Target = dom.EventTarget as unknown as typeof EventTarget;
-class ChannelFixture extends Target {
-  sent: string[] = [];
-  send(data: string) { this.sent.push(data); }
-  close() { this.dispatchEvent(new dom.Event("close") as unknown as Event); }
-  emit(value: unknown) { this.dispatchEvent(new dom.MessageEvent("message", { data: JSON.stringify(value) }) as unknown as Event); }
-}
-/* Set to keep the offer, or the microphone, waiting while the test changes a key or a choice. */
-let offerGate: Promise<void> | null = null;
+/* Set to keep the microphone waiting while the test changes a key or a choice. */
 let micGate: Promise<void> | null = null;
 const gate = () => { let open = () => {}; const shut = new Promise<void>((resolve) => { open = resolve; }); return { shut, open }; };
-class PeerFixture extends Target {
-  static all: PeerFixture[] = [];
-  channel = new ChannelFixture();
-  closed = false;
-  connectionState = "new";
-  constructor() { super(); PeerFixture.all.push(this); }
-  createDataChannel() { return this.channel; }
-  addTrack() {}
-  async createOffer() { await offerGate; return { type: "offer", sdp: "v=0 offer-fixture" }; }
-  async setLocalDescription() {}
-  async setRemoteDescription() { queueMicrotask(() => this.channel.dispatchEvent(new dom.Event("open") as unknown as Event)); }
-  close() { this.closed = true; }
-}
+const SECRET_PROTOCOL = "openai-insecure-api-key.";
 class SocketFixture extends Target {
   static CONNECTING = 0; static OPEN = 1;
-  static urls: string[] = [];
-  static latest: SocketFixture | null = null;
+  static all: SocketFixture[] = [];
+  static get urls() { return SocketFixture.all.map((socket) => socket.url); }
+  static get latest(): SocketFixture | null { return SocketFixture.all.at(-1) ?? null; }
   readyState = 0;
-  constructor(url: string) { super(); SocketFixture.urls.push(url); SocketFixture.latest = this; }
+  constructor(readonly url: string, readonly protocols: string[] = []) {
+    super(); SocketFixture.all.push(this);
+    /* OpenAI's transcription socket opens at once; ElevenLabs' stays connecting, as before. */
+    if (url === OPENAI_LIVE_WS_URL) queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.dispatchEvent(new dom.Event("open") as unknown as Event); } });
+  }
   send() {}
   close() { this.readyState = 3; }
+  emit(value: unknown) { this.dispatchEvent(new dom.MessageEvent("message", { data: JSON.stringify(value) }) as unknown as Event); }
 }
 class AudioFixture {
   sampleRate = 16000;
@@ -743,17 +730,17 @@ const micStream = { getTracks: () => [track], getAudioTracks: () => [track] };
 /* The browser media a press reaches, present for one test only. */
 async function withMic(run: (mic: () => ReturnType<typeof useDictation>) => Promise<void>) {
   const fixtures: Record<string, unknown> = {
-    RTCPeerConnection: PeerFixture, WebSocket: SocketFixture, AudioContext: AudioFixture, MediaRecorder: RecorderFixture,
+    WebSocket: SocketFixture, AudioContext: AudioFixture, MediaRecorder: RecorderFixture,
     requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
   };
   const before = new Map(Object.keys(fixtures).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(fixtures)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   Object.defineProperty(dom.navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => { await micGate; return micStream; } } });
   AudioFixture.processors = [];
-  PeerFixture.all = []; SocketFixture.urls = []; SocketFixture.latest = null; offerGate = null; micGate = null;
+  SocketFixture.all = []; spoken.length = 0; micGate = null;
   const observed: { current?: ReturnType<typeof useDictation> } = {};
   const hold = (hook: ReturnType<typeof useDictation>) => { observed.current = hook; };
-  function Mic() { hold(useDictation({ onError() {}, onUnclaimedText() {}, onLiveCommit() {} })); return null; }
+  function Mic() { hold(useDictation({ onError() {}, onUnclaimedText() {}, onLiveCommit(text) { spoken.push(text); } })); return null; }
   try {
     await mount(<Mic />);
     await run(() => observed.current!);
@@ -772,24 +759,30 @@ async function pressHeld(mic: () => ReturnType<typeof useDictation>) {
   await settle();
   return async (open: () => void) => { await act(async () => { open(); await started; }); await settle(); };
 }
+/* Words a live provider confirmed into the draft while recording. */
+const spoken: string[] = [];
+/* Speaks, stops and answers an open OpenAI socket's last turn; the text is what entered the draft live, or the batch result. */
 const release = async (mic: () => ReturnType<typeof useDictation>) => {
   let text = null as string | null;
   await act(async () => {
     for (const processor of AudioFixture.processors) processor.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(1600).fill(0.25) } });
     const stopped = mic().stop();
-    const peer = PeerFixture.all.at(-1);
-    if (peer && !peer.closed) {
-      peer.channel.emit({ type: "input_audio_buffer.committed", item_id: "item" });
-      peer.channel.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item", transcript: "live speech" });
+    const socket = SocketFixture.latest;
+    if (socket?.url === OPENAI_LIVE_WS_URL && socket.readyState === 1) {
+      socket.emit({ type: "input_audio_buffer.committed", item_id: "item" });
+      socket.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: "item", transcript: "live speech" });
     }
-    text = await stopped;
+    const result = await stopped;
+    text = result === null ? null : [...spoken.splice(0), result].filter(Boolean).join(" ");
   });
   await settle();
   return text;
 };
 /* Each OpenAI session the mic opened, and each ElevenLabs socket, named by the key its token was minted from. */
-const openAiSessions = () => calls.filter((call) => call.url === "https://api.openai.com/v1/realtime/calls").map((call) => minted.get(call.presented ?? "") ?? "unminted");
-const elevenLabsSessions = () => SocketFixture.urls.map((url) => minted.get(new URL(url).searchParams.get("token") ?? "") ?? "unminted");
+const openAiSessions = () => SocketFixture.all.filter((socket) => socket.url === OPENAI_LIVE_WS_URL)
+  .map((socket) => minted.get(socket.protocols.find((protocol) => protocol.startsWith(SECRET_PROTOCOL))?.slice(SECRET_PROTOCOL.length) ?? "") ?? "unminted");
+const elevenLabsSessions = () => SocketFixture.urls.filter((url) => url.startsWith("wss://api.elevenlabs.io/"))
+  .map((url) => minted.get(new URL(url).searchParams.get("token") ?? "") ?? "unminted");
 const prewarm = async () => { await act(async () => { prewarmLiveToken(); }); await settle(); };
 const ELEVENLABS = `sk_${"1".repeat(48)}`;
 const ELEVENLABS_NEXT = `sk_${"5".repeat(48)}`;
@@ -1042,16 +1035,17 @@ test("dictation moved onto OpenAI while the press waits for the microphone: the 
   expect(await release(mic)).toBe("recorded speech");
 }));
 
-test("the key removed while the press prepares its OpenAI offer: the offer never reaches OpenAI", () => withMic(async (mic) => {
+test("the key removed while the press waits for its OpenAI secret: the secret never reaches OpenAI", () => withMic(async (mic) => {
   await onOpenAi();
   serve();
   const keys = await mount(<KeysMenuPage onImport={() => {}} onOpenService={() => {}} />);
-  const offer = gate();
-  offerGate = offer.shut;
+  let letGo = () => {};
+  holdMint = (go) => { letGo = go; };
   const finish = await pressHeld(mic);
-  expect([...minted.values()]).toEqual([OPENAI]);
+  holdMint = null;
   await removeOpenAiKey(keys);
-  await finish(offer.open);
+  await finish(letGo);
+  expect([...minted.values()]).toEqual([OPENAI]);
   expect(openAiSessions()).toEqual([]);
   expect(await release(mic)).toBe("recorded speech");
 }));
@@ -1062,10 +1056,11 @@ test("a dictation already speaking to OpenAI keeps going when the key is removed
   const keys = await mount(<KeysMenuPage onImport={() => {}} onOpenService={() => {}} />);
   await press(mic);
   expect(openAiSessions()).toEqual([OPENAI]);
+  const socket = SocketFixture.latest!;
   await removeOpenAiKey(keys);
-  expect(PeerFixture.all.at(-1)!.closed).toBe(false);
+  expect(socket.readyState).toBe(1);
   expect(await release(mic)).toBe("live speech");
-  expect(PeerFixture.all.at(-1)!.closed).toBe(true);
+  expect(socket.readyState).toBe(3);
 }));
 
 /* ---- The classifiers' own explanations name the provider the next message goes to ---- */

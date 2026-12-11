@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { resolveService } from "@/lib/openaiServices/policy";
-import { TRANSCRIPTION_LANGUAGES } from "@/lib/transcribe/languages";
+import { openAiTranscriptionSession } from "@/lib/transcribe/openaiLive";
 import { SONIOX_SESSION_SECONDS } from "@/lib/transcribe/sonioxLive";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { readElevenLabsApiKey, readSonioxApiKey } from "@/lib/transcribeBackend";
@@ -117,17 +117,17 @@ async function sonioxToken(): Promise<NextResponse<LiveTokenResponse | ApiError>
 
 /* The secret's 120 s expiry only bounds creating the session: OpenAI documents
    that a started session continues after it. A Realtime session lasts up to 60
-   minutes, and it opens after the recording began, so the recording cap ends
-   the recording first. */
+   minutes and opens after the recording began, so the recording cap ends the
+   recording first; a reconnect mints a new secret. The browser spends the
+   secret on the transcription WebSocket (src/lib/transcribe/openaiLive.ts),
+   which carries 24 kHz PCM16 including the audio captured before it opened. */
 async function openAiToken(key: string | null): Promise<NextResponse<LiveTokenResponse | ApiError>> {
   if (!key) return NextResponse.json({ error: "missing OpenAI key" }, { status: 503 });
   try {
     const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ expires_after: { anchor: "created_at", seconds: 120 }, session: { type: "transcription", audio: { input: {
-        transcription: { model: "gpt-live-transcribe", languages: TRANSCRIPTION_LANGUAGES, delay: "low" }, turn_detection: null,
-      } } } }),
+      body: JSON.stringify({ expires_after: { anchor: "created_at", seconds: 120 }, session: openAiTranscriptionSession() }),
     });
     if (!response.ok) throw Error("upstream");
     const body = await response.json();

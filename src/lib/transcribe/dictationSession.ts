@@ -1,5 +1,19 @@
 import { DictationInput } from "./dictationInput";
 import { applySonioxFrame, sonioxLiveInitialState, sonioxStartRequest, SONIOX_FINALIZE_MESSAGE, SONIOX_LIVE_WS_URL } from "./sonioxLive";
+import {
+  openAiAppendFrame,
+  openAiCommitEvent,
+  openAiLiveProtocols,
+  openAiSessionUpdate,
+  openAiTranscriptText,
+  OpenAiTurns,
+  OPENAI_LIVE_SAMPLE_RATE,
+  OPENAI_LIVE_WS_URL,
+  OPENAI_MIN_COMMIT_SAMPLES,
+  PcmResampler,
+  reduceOpenAiTranscript,
+  type OpenAiTranscript,
+} from "./openaiLive";
 import { DICTATION_RETIRE_LIMIT, publishDictationTrace, type DictationRetireReason, type DictationTrace } from "./dictationTrace";
 import {
   DICTATION_BYTES_PER_SAMPLE,
@@ -19,9 +33,30 @@ import type { TranscriptionLanguage } from "./languages";
 export { DICTATION_CONNECT_MS, DICTATION_PROBE_MS, DICTATION_STALL_MS, DICTATION_TOKEN_MS } from "./dictationBuffer";
 export const DICTATION_DRAIN_MS = 8_000;
 export const DICTATION_BATCH_MS = 120_000;
+/** The batch upload that recovers an OpenAI Stop whose live drain did not finish. */
+export const DICTATION_TAIL_BATCH_MS = 20_000;
 /** The buffer at the 16 kHz capture rate: every sample of the retry span, never evicted. */
 export const DICTATION_BUFFER_SAMPLES = dictationBufferSamples(16_000);
 const MAX_SOCKET_BYTES = 256 * 1024;
+/** UTF-16 code units of one OpenAI event accepted before parsing. */
+const MAX_OPENAI_FRAME = 1_048_576;
+/** Item ids of committed turns remembered so a repeated or late event is ignored. */
+const MAX_FLUSHED_ITEMS = 256;
+
+/** The realtime providers whose connection this session owns and can replace. */
+export type DictationLiveProvider = "soniox" | "openai";
+
+/** One OpenAI connection's turn state. Every connection starts at the confirmed seam with fresh state. */
+interface OpenAiStream {
+  resampler: PcmResampler;
+  turns: OpenAiTurns;
+  /** Commits sent and not yet released, in the order sent. `at` is when the commit
+   * was sent; `voiced` says whether the turn held speech. `item` arrives with
+   * `input_audio_buffer.committed`; `text` with the item's completed transcript. */
+  pending: Array<{ through: number; at: number; voiced: boolean; item: string | null; text: string | null }>;
+  heard: OpenAiTranscript;
+  flushed: Set<string>;
+}
 /* Batch segments end in the quietest 100 ms of their last ten seconds. */
 const SEGMENT_SEARCH_SECONDS = 10;
 const SEGMENT_WINDOW_SECONDS = 0.1;
@@ -37,13 +72,15 @@ export interface DictationSessionCallbacks {
   busy(): void;
   /** True while a dropped connection or a failed segment upload is being retried. */
   reconnecting?(active: boolean): void;
-  /** A fresh single-use live token for a reconnect; null when none could be minted. */
-  token?(): Promise<string | null>;
+  /** A fresh single-use live token for this provider for a reconnect; null when none could be minted. */
+  token?(provider: DictationLiveProvider): Promise<string | null>;
   language: TranscriptionLanguage;
 }
 
 /**
  * One owner from microphone grant through live drain or one batch recovery.
+ * The live connection is Soniox or OpenAI; both receive the PCM captured
+ * before their connection opened, so speech before the token is never lost.
  *
  * Audio stays in `chunks` from the last sample the provider confirmed (a live
  * endpoint commit, a pause it finalised or a transcribed batch segment) to the
@@ -68,6 +105,8 @@ export class DictationSession {
   private streamBase = 0;
   private discarded = false;
   private state = sonioxLiveInitialState();
+  private provider: DictationLiveProvider = "soniox";
+  private openAi: OpenAiStream | null = null;
   private ws: WebSocket | null = null;
   private connectTimer: number | null = null;
   private drainTimer: number | null = null;
@@ -92,7 +131,7 @@ export class DictationSession {
   private reconnecting = false;
   /** First send the live connection has not answered yet. */
   private unansweredSince: number | null = null;
-  /** When the finalize probe went to a connection that had stopped answering. */
+  /** When the finalize probe went to a Soniox connection that had stopped answering. */
   private probeAt: number | null = null;
   /** When the current live attempt began opening its socket. */
   private attemptAt = 0;
@@ -131,10 +170,11 @@ export class DictationSession {
 
   get active(): boolean { return !this.stopRequested && !this.ending && !this.ended; }
   useBatch(): void { if (this.active) { this.mode = "batch"; this.trace.path = "batch"; this.trace.provider = "batch"; publishDictationTrace(this.trace); this.maybeSegment(); } }
-  connect(token: string): void {
+  connect(token: string, provider: DictationLiveProvider = "soniox"): void {
     if (!this.active) return;
     this.mode = "live";
-    this.trace.path = "live"; this.trace.provider = "soniox";
+    this.provider = provider;
+    this.trace.path = "live"; this.trace.provider = provider;
     this.open(token);
   }
 
@@ -143,11 +183,18 @@ export class DictationSession {
     this.trace.connectOutcome = "pending";
     this.streamBase = this.baseSample; this.sentSample = this.baseSample; this.sentChunks = 0;
     this.state = sonioxLiveInitialState();
+    const openAi = this.provider === "openai";
+    if (openAi) {
+      this.openAi = { resampler: new PcmResampler(this.ctx.sampleRate, OPENAI_LIVE_SAMPLE_RATE), turns: new OpenAiTurns(this.ctx.sampleRate),
+        pending: [], heard: { items: [] }, flushed: new Set() };
+      // Words the replaced connection heard and never confirmed are recognized again from the resent audio.
+      this.callbacks.partial("");
+    }
     this.unansweredSince = null; this.blockedSince = null; this.probeAt = null; this.socketOpen = false;
     const began = Date.now();
     this.attemptAt = began;
     try {
-      const ws = new WebSocket(SONIOX_LIVE_WS_URL);
+      const ws = openAi ? new WebSocket(OPENAI_LIVE_WS_URL, openAiLiveProtocols(token)) : new WebSocket(SONIOX_LIVE_WS_URL);
       this.ws = ws;
       ws.binaryType = "arraybuffer";
       this.connectTimer = window.setTimeout(() => {
@@ -162,12 +209,14 @@ export class DictationSession {
         this.clearConnect();
         this.socketOpen = true;
         this.trace.connectMs = Date.now() - began; this.trace.connectOutcome = "ok";
-        try { ws.send(JSON.stringify(sonioxStartRequest({ token, sampleRate: this.ctx.sampleRate }))); this.flush(); }
+        // OpenAI's client secret already fixes the session; the update restates its audio format before the first append.
+        try { ws.send(JSON.stringify(openAi ? openAiSessionUpdate() : sonioxStartRequest({ token, sampleRate: this.ctx.sampleRate }))); this.flush(); }
         catch { this.trace.closeReason = "error"; this.lost("send-failed"); }
         publishDictationTrace(this.trace);
       });
       ws.addEventListener("message", event => {
         if (this.ended || this.ws !== ws) return;
+        if (openAi) { this.onOpenAiFrame(event.data); return; }
         this.unansweredSince = null; this.probeAt = null;
         const update = applySonioxFrame(this.state, event.data);
         if (!update) return;
@@ -238,27 +287,32 @@ export class DictationSession {
           return;
         }
         const chunk = this.chunks[this.sentChunks];
-        ws.send(chunk.slice().buffer);
+        const openAi = this.openAi;
+        const pcm = openAi?.resampler.push(chunk);
+        ws.send(pcm ? openAiAppendFrame(pcm) : chunk.slice().buffer);
         this.trace.sentSamples += chunk.length;
         this.sentSample += chunk.length;
         this.sentChunks++;
         progressed = true;
-        this.unansweredSince ??= Date.now();
+        // OpenAI answers a commit, not every append: its stall clock runs from the oldest unreleased commit.
+        if (!openAi) this.unansweredSince ??= Date.now();
+        else if (openAi.turns.push(chunk, pcm!.length) && !this.commitTurn(ws, openAi)) return;
       }
       this.blockedSince = null;
     } catch { this.trace.closeReason = "error"; this.lost("send-failed"); }
   }
 
-  /**
-   * A connection that takes nothing, or answers nothing even when asked, is replaced like a dropped one.
-   * Soniox documents no reply cadence, and it may stay quiet through a pause. So a quiet spell alone
-   * proves nothing: after it the connection is sent `finalize`, which Soniox always answers with a
-   * `<fin>` marker, and only a probe left unanswered for DICTATION_PROBE_MS is a stall.
-   */
+  /** Soniox can stay quiet through a pause, so it gets a finalize probe before retirement.
+   * OpenAI must answer its oldest commit: later turns cannot release audio ahead of it. */
   private checkStall(): void {
     const ws = this.ws;
     if (!ws || this.inputStopped) return;
     const now = Date.now();
+    const head = this.openAi?.pending[0]?.at;
+    if (head !== undefined && now - head >= DICTATION_STALL_MS
+      && (this.blockedSince === null || head <= this.blockedSince)) {
+      this.trace.closeReason = "error"; this.lost("stall", head); return;
+    }
     if (this.blockedSince !== null && now - this.blockedSince >= DICTATION_STALL_MS) {
       this.trace.closeReason = "error"; this.lost("socket-full"); return;
     }
@@ -326,23 +380,107 @@ export class DictationSession {
     this.trace.drainOutcome = "pending";
     this.drainDeadlineAt = Date.now() + DICTATION_DRAIN_MS;
     this.drainTimer = window.setTimeout(() => {
+      this.drainTimer = null;
       this.trace.drainOutcome = "deadline";
+      // OpenAI still holds every unreleased turn from the confirmed seam: one batch upload recovers it.
+      if (this.openAi) { void this.recover(); return; }
       this.finish(null, "tail");
     }, DICTATION_DRAIN_MS);
     publishDictationTrace(this.trace);
-    try { this.ws.send(""); } catch { void this.recover(); }
+    const openAi = this.openAi;
+    if (!openAi) { try { this.ws.send(""); } catch { this.lost("send-failed"); } return; }
+    // The last turn is committed whatever its length; commitTurn pads a short one to OpenAI's minimum.
+    if (openAi.turns.length && !this.commitTurn(this.ws, openAi)) return;
+    this.releaseOpenAi(openAi);
+  }
+
+  /** Commits everything sent since the previous commit; false when the send failed and the connection was retired. */
+  private commitTurn(ws: WebSocket, openAi: OpenAiStream): boolean {
+    try {
+      // Only the Stop tail can be shorter than OpenAI accepts; silence after it lets its words commit.
+      const padding = OPENAI_MIN_COMMIT_SAMPLES - openAi.turns.transmitted;
+      if (padding > 0) ws.send(openAiAppendFrame(new Int16Array(padding)));
+      ws.send(JSON.stringify(openAiCommitEvent()));
+    } catch { this.trace.closeReason = "error"; this.lost("send-failed"); return false; }
+    openAi.pending.push({ through: this.sentSample, at: Date.now(), voiced: openAi.turns.voiced, item: null, text: null });
+    openAi.turns.reset();
+    return true;
+  }
+
+  private onOpenAiFrame(data: unknown): void {
+    const openAi = this.openAi;
+    if (!openAi) return;
+    if (typeof data !== "string" || data.length > MAX_OPENAI_FRAME) { this.trace.closeReason = "error"; this.lost("frame-limit"); return; }
+    let value: unknown;
+    try { value = JSON.parse(data); } catch { return; }
+    if (!value || typeof value !== "object") return;
+    const event = value as { type?: unknown; item_id?: unknown; error?: { code?: unknown } | null };
+    this.answered();
+    const unassigned = () => openAi.pending.find(entry => entry.item === null && entry.text === null);
+    if (event.type === "error") {
+      // A refused commit of silence confirms that turn with no words. A refused turn that held
+      // speech keeps its audio: the connection is replaced and the audio resent from the seam,
+      // or, after Stop, recovered through batch. Any other error replaces the connection too.
+      const entry = event.error?.code === "input_audio_buffer_commit_empty" ? unassigned() : undefined;
+      if (!entry || entry.voiced) { this.trace.closeReason = "error"; this.lost("provider-error"); return; }
+      entry.text = "";
+    } else if (event.type === "conversation.item.input_audio_transcription.failed") {
+      this.trace.closeReason = "error"; this.lost("provider-error"); return;
+    } else if (event.type === "input_audio_buffer.committed") {
+      const entry = typeof event.item_id === "string" ? unassigned() : undefined;
+      if (entry) {
+        entry.item = event.item_id as string;
+        const heard = openAi.heard.items.find(item => item.id === entry.item);
+        if (heard?.complete) entry.text = heard.text;
+      }
+    } else if (typeof event.item_id === "string" && !openAi.flushed.has(event.item_id)) {
+      const before = openAi.heard;
+      openAi.heard = reduceOpenAiTranscript(before, value);
+      if (event.type === "conversation.item.input_audio_transcription.completed" && openAi.heard !== before) {
+        this.trace.finalSegments++;
+        const heard = openAi.heard.items.find(item => item.id === event.item_id)!;
+        const entry = openAi.pending.find(candidate => candidate.item === heard.id);
+        if (entry) entry.text = heard.text;
+      }
+    }
+    this.releaseOpenAi(openAi);
+    if (this.ended) return;
+    this.callbacks.partial(openAiTranscriptText(openAi.heard, openAi.pending.map(entry => entry.item)));
+  }
+
+  /** Releases finished turns strictly in the order they were committed: their words enter the draft and their audio leaves the buffer. */
+  private releaseOpenAi(openAi: OpenAiStream): void {
+    while (openAi.pending.length && openAi.pending[0].text !== null) {
+      const entry = openAi.pending.shift()!;
+      if (entry.item !== null) {
+        const item = entry.item;
+        // Only the released turn leaves the overlay: a later turn heard before this one completed keeps its words.
+        openAi.heard = { items: openAi.heard.items.filter(heard => heard.id !== item) };
+        openAi.flushed.add(item);
+        if (openAi.flushed.size > MAX_FLUSHED_ITEMS) openAi.flushed.delete(openAi.flushed.values().next().value!);
+      }
+      this.confirmed();
+      this.trim(entry.through);
+      const text = entry.text!.trim();
+      if (text) { this.trace.commits++; this.callbacks.commit(text); }
+      publishDictationTrace(this.trace);
+    }
+    // After Stop, the session ends once the last committed turn is released.
+    if (this.drainDeadlineAt !== null && this.inputStopped && !openAi.pending.length && !this.ending && !this.ended) {
+      this.trace.drainOutcome = "ok";
+      this.finish("");
+    }
   }
 
   /** The live connection is gone or unusable: retire it and retry on the budget, keeping every retained sample. */
-  private lost(reason: DictationRetireReason): void {
+  private lost(reason: DictationRetireReason, failedAt = Date.now()): void {
     if (this.ending || this.ended) return;
     if (this.trace.retireReasons.length < DICTATION_RETIRE_LIMIT) this.trace.retireReasons.push(reason);
-    // The failure began when this attempt started, if its socket never opened, or else
-    // when the connection last went quiet or stopped taking audio, not when it was noticed.
-    const now = Date.now();
-    const began = this.socketOpen ? Math.min(now, this.unansweredSince ?? now, this.blockedSince ?? now) : this.attemptAt;
-    // A Stop already draining keeps its deadline and recovers what it has.
+    // A Stop already draining recovers what it has under the provider's tail allowance.
     if (this.inputStopped) { void this.recover(); return; }
+    const began = this.socketOpen
+      ? Math.min(failedAt, this.unansweredSince ?? failedAt, this.blockedSince ?? failedAt)
+      : this.attemptAt;
     this.clearConnect();
     if (this.trace.connectOutcome === "pending") this.trace.connectOutcome = "error";
     const ws = this.ws; this.ws = null;
@@ -352,9 +490,7 @@ export class DictationSession {
     this.retry(() => void this.reconnect(), began);
   }
 
-  /** Schedules `run` after the next backoff, or stops and recovers once the budget is spent.
-   * `began` is when the failing attempt or stall started; the outage counts from there, so the
-   * time it took to notice the failure is spent from the budget and never from the buffer. */
+  /** Charges the budget from the start of the failing attempt or stall. */
   private retry(run: () => void, began = Date.now()): void {
     this.clearRetry();
     const now = Date.now();
@@ -375,7 +511,7 @@ export class DictationSession {
   private async reconnect(): Promise<void> {
     const generation = this.retryGeneration;
     let token: string | null = null;
-    try { token = await this.callbacks.token!(); } catch { token = null; }
+    try { token = await this.callbacks.token!(this.provider); } catch { token = null; }
     if (generation !== this.retryGeneration || !this.active || this.mode !== "live" || this.ws) return;
     if (!token) { this.retry(() => void this.reconnect()); return; }
     this.open(token);
@@ -460,8 +596,10 @@ export class DictationSession {
   private async upload(): Promise<void> {
     if (!this.trace.bufferedSamples) { this.trace.batchOutcome = "ok"; this.finish(""); return; }
     const abort = new AbortController(); this.batchAbort = abort;
-    // A close during live Stop shares the original drain deadline.
-    const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
+    // A Soniox close during live Stop shares the original drain deadline. An OpenAI Stop that
+    // did not drain, by close or by deadline, gets one bounded upload for its unreleased turns.
+    const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS
+      : this.openAi ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
     const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery"); }, allowance);
     try {
       const form = new FormData(); form.append("file", this.wav(), "dictation.wav"); form.append("language", this.callbacks.language);
@@ -520,19 +658,12 @@ export class DictationSession {
     this.callbacks.done(text, this.discarded ? issue : this.exhausted ? (text === null ? "reconnect-lost" : "reconnect")
       : this.limit && text !== null ? "buffer" : issue);
   }
-  /** Retire the early capture when handing ownership to another live provider. */
-  release(observe?: (samples: number) => void): boolean {
+  /** Retire the early capture when handing ownership to ElevenLabs, whose socket captures on its own. */
+  release(): boolean {
     if (!this.active || this.trace.capturedSamples) return false;
     this.ended = true; this.chunks = [];
-    if (observe) this.input.observe(observe);
-    else this.stopObservation();
-    return true;
-  }
-  /** End the counter-only observation retained by a WebRTC handoff. */
-  stopObservation(): void {
-    // A refused handoff leaves the same processor recording the batch clip.
-    if (!this.ended) return;
     this.input.close();
+    return true;
   }
   discard(): void {
     if (this.ended) return;

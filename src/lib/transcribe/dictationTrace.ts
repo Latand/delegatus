@@ -20,7 +20,7 @@ export const DICTATION_RETIRE_REASONS = [
   "frame-limit",
   /** The send buffer stayed full without taking a chunk for the stall limit. */
   "socket-full",
-  /** The connection answered nothing, not even the finalize probe. */
+  /** Soniox left the finalize probe unanswered, or OpenAI withheld its oldest turn. */
   "stall",
 ] as const;
 export type DictationRetireReason = typeof DICTATION_RETIRE_REASONS[number];

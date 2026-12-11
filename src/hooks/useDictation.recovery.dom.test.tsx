@@ -309,7 +309,8 @@ test.each([false, true])("a replayed standalone endpoint recovers the whole next
   expect(traces.at(-1)).toMatchObject({ capturedSamples: 6400, bufferedSamples: 4800, commits: 2, batchOutcome: "ok" });
 });
 
-test.each(["elevenlabs", "openai"])("early PCM stays owned through a delayed %s token", async provider => {
+/* OpenAI and Soniox replay early PCM on their socket; ElevenLabs cannot, so its capture stays on batch. */
+test.each(["elevenlabs"])("early PCM stays owned through a delayed %s token", async provider => {
   mount(); let resolve!: (r: Response) => void; tokenAnswer = () => new Promise(r => { resolve = r; });
   const started = current.start(); await tick(); audio(1600); await advance(5000);
   resolve(Response.json({ provider, token: "fixture" })); await started;
@@ -359,95 +360,6 @@ test("untimed final overflow recovers PCM while retaining the committed draft", 
   expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + 6400);
 });
 
-
-class ReviewChannel extends EventTarget {
-  closed = false;
-  send(_data: string) {}
-  close() { this.closed = true; this.dispatchEvent(new Event("close")); }
-}
-class ReviewPeer extends EventTarget {
-  static all: ReviewPeer[] = [];
-  static barrier = async (_peer: ReviewPeer, _step: string) => {};
-  channel = new ReviewChannel();
-  connectionState = "new";
-  closed = false;
-  constructor() { super(); ReviewPeer.all.push(this); }
-  createDataChannel(_label: string) { return this.channel; }
-  addTrack(_track: unknown, _stream: unknown) {}
-  async createOffer() { await ReviewPeer.barrier(this, "offer-created"); return { type: "offer", sdp: "v=0 review-offer" }; }
-  async setLocalDescription(_value: unknown) { await ReviewPeer.barrier(this, "local-description"); }
-  async setRemoteDescription(_value: unknown) {
-    await ReviewPeer.barrier(this, "remote-description");
-    this.connectionState = "connected";
-    await ReviewPeer.barrier(this, "channel-open");
-    queueMicrotask(() => this.channel.dispatchEvent(new Event("open")));
-  }
-  close() { this.closed = true; }
-}
-test("review: a retired OpenAI offer cannot close the next dictation socket", async () => {
-  mount();
-  const peerBefore = Object.getOwnPropertyDescriptor(globalThis, "RTCPeerConnection");
-  Object.defineProperty(globalThis, "RTCPeerConnection", { configurable: true, value: ReviewPeer });
-  Object.assign(stream, { getAudioTracks: () => [track] });
-  const previousFetch = globalThis.fetch;
-  let answer!: (response: Response) => void;
-  let offered!: () => void;
-  const atOffer = new Promise<void>(resolve => { offered = resolve; });
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
-    if (String(url) === "https://api.openai.com/v1/realtime/calls") {
-      offered(); return new Promise<Response>(resolve => { answer = resolve; });
-    }
-    return previousFetch(url as string, init);
-  }) as typeof fetch;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    const firstStart = current.start(); await atOffer; audio();
-    expect(await current.stop()).toBe("recovered tail");
-    tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
-    await current.start(); const secondSocket = Socket.latest!; secondSocket.open();
-    expect(secondSocket.readyState).toBe(Socket.OPEN);
-    answer(new Response("v=0 review-answer")); await firstStart;
-    secondSocket.emit({ message_type: "committed_transcript", text: "new words" });
-    expect({ state: secondSocket.readyState, commits }).toEqual({ state: Socket.OPEN, commits: ["new words"] });
-  } finally {
-    current.discard(); globalThis.fetch = previousFetch;
-    if (peerBefore) Object.defineProperty(globalThis, "RTCPeerConnection", peerBefore); else Reflect.deleteProperty(globalThis, "RTCPeerConnection");
-  }
-});
-
-test("review: a retired OpenAI offer cannot orphan the next OpenAI recording", async () => {
-  mount();
-  const peerBefore = Object.getOwnPropertyDescriptor(globalThis, "RTCPeerConnection");
-  Object.defineProperty(globalThis, "RTCPeerConnection", { configurable: true, value: ReviewPeer });
-  Object.assign(stream, { getAudioTracks: () => [track] });
-  const previousFetch = globalThis.fetch;
-  let answer!: (response: Response) => void;
-  let offered!: () => void;
-  let calls = 0;
-  const atOffer = new Promise<void>(resolve => { offered = resolve; });
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
-    if (String(url) === "https://api.openai.com/v1/realtime/calls") {
-      if (++calls === 1) { offered(); return new Promise<Response>(resolve => { answer = resolve; }); }
-      return new Response("v=0 second-answer");
-    }
-    return previousFetch(url as string, init);
-  }) as typeof fetch;
-  let secondPeer: ReviewPeer | undefined;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    const firstStart = current.start(); await atOffer; audio();
-    expect(await current.stop()).toBe("recovered tail");
-    await current.start(); secondPeer = ReviewPeer.all.at(-1)!;
-    expect(secondPeer.closed).toBe(false);
-    answer(new Response("v=0 first-answer")); await firstStart;
-    const stopped = current.stop();
-    secondPeer.channel.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "conversation.item.input_audio_transcription.completed", item_id: "second", transcript: "new words" }) }));
-    expect({ result: await stopped, closed: secondPeer.closed }).toEqual({ result: "new words", closed: true });
-  } finally {
-    current.discard(); secondPeer?.close(); globalThis.fetch = previousFetch;
-    if (peerBefore) Object.defineProperty(globalThis, "RTCPeerConnection", peerBefore); else Reflect.deleteProperty(globalThis, "RTCPeerConnection");
-  }
-});
 
 test("review: successful ElevenLabs live reports its actual audio and commit counters", async () => {
   mount(); tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
@@ -506,21 +418,6 @@ test("review: socket backpressure preserves bounded PCM for one batch", async ()
 
 
 
-async function withReviewPeer(run: () => Promise<void>) {
-  const before = Object.getOwnPropertyDescriptor(globalThis, "RTCPeerConnection");
-  Object.defineProperty(globalThis, "RTCPeerConnection", { configurable: true, value: ReviewPeer });
-  ReviewPeer.all = []; track.enabled = true;
-  try { await run(); } finally {
-    current.discard(); ReviewPeer.barrier = async () => {};
-    if (before) Object.defineProperty(globalThis, "RTCPeerConnection", before); else Reflect.deleteProperty(globalThis, "RTCPeerConnection");
-  }
-}
-function completed(peer: ReviewPeer, text = "new words") {
-  peer.channel.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
-    type: "conversation.item.input_audio_transcription.completed", item_id: "second", transcript: text,
-  }) }));
-}
-
 test.each(["close", "error"])("ElevenLabs %s checkpoints preserve live audio and commits", async kind => {
   mount(); tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
   await current.start(); const ws = Socket.latest!;
@@ -543,63 +440,6 @@ test("ElevenLabs connect deadline is explicit and retires late socket callbacks"
   expect(errors).toHaveLength(1); ws.open(); expect(ws.sent).toEqual([]);
 });
 
-test.each(["complete", "drop", "deadline"])("OpenAI handoff retains capture and final counters through %s", mode => withReviewPeer(async () => {
-  mount(); const previousFetch = globalThis.fetch;
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => String(url) === "https://api.openai.com/v1/realtime/calls"
-    ? new Response("v=0 answer") : previousFetch(url as string, init)) as typeof fetch;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    await current.start(); const peer = ReviewPeer.all.at(-1)!; audio();
-    // A completed item is counted once even if the provider repeats its frame.
-    completed(peer); completed(peer);
-    let result: string | null = null;
-    if (mode === "drop") peer.channel.close();
-    else { const stopped = current.stop(); if (mode === "complete") completed(peer); else await advance(10000); result = await stopped; }
-    expect(result).toBe(mode === "complete" ? "new words" : null);
-    expect(traces.at(-1)).toMatchObject({ provider: "openai", capturedSamples: 1600, sentSamples: 1600,
-      finalSegments: 1, commits: 1, connectOutcome: "ok", connectMs: 0,
-      drainOutcome: mode === "complete" ? "ok" : mode === "drop" ? "unused" : "deadline",
-      outcome: mode === "complete" ? "complete" : "incomplete" });
-    expect(peer.closed).toBe(true); expect(peer.channel.closed).toBe(true);
-    const snapshot = traces.at(-1); audio(); completed(peer); expect(traces.at(-1)).toEqual(snapshot);
-  } finally { globalThis.fetch = previousFetch; }
-}));
-
-test.each(["offer-created", "local-description", "offer-response", "answer-body", "remote-description", "channel-open"])(
-  "retiring an OpenAI start at %s preserves the next peer and its own tracks", seam => withReviewPeer(async () => {
-    mount();
-    const previousFetch = globalThis.fetch; const previousMic = mediaDevices.getUserMedia;
-    let release!: () => void; const held = new Promise<void>(r => { release = r; });
-    let entered!: () => void; const atBarrier = new Promise<void>(r => { entered = r; });
-    const pause = async (step: string) => { if (step === seam) { entered(); await held; } };
-    const tracks = [0, 1].map(() => ({ enabled: true, stops: 0, stop() { this.stops++; } }));
-    let mic = 0; let offers = 0;
-    mediaDevices.getUserMedia = (async () => { const t = tracks[mic++]; return { getTracks: () => [t], getAudioTracks: () => [t] }; }) as unknown as typeof previousMic;
-    ReviewPeer.barrier = (peer, step) => peer === ReviewPeer.all[0] ? pause(step) : Promise.resolve();
-    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
-      if (String(url) !== "https://api.openai.com/v1/realtime/calls") return previousFetch(url as string, init);
-      if (++offers > 1) return new Response("v=0 next answer");
-      await pause("offer-response");
-      const response = new Response("v=0 old answer");
-      response.text = async () => { await pause("answer-body"); return "v=0 old answer"; };
-      return response;
-    }) as typeof fetch;
-    try {
-      tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-      const first = current.start(); await atBarrier; const oldPeer = ReviewPeer.all[0]; audio();
-      expect(await current.stop()).toBe("recovered tail"); expect(tracks[0].stops).toBe(1);
-      await current.start(); const next = ReviewPeer.all[1];
-      expect(oldPeer.closed).toBe(true); expect(next.closed).toBe(false); expect(tracks[1].stops).toBe(0);
-      release(); await first; await tick();
-      expect(next.closed).toBe(false); expect(tracks[1].stops).toBe(0);
-      const stopped = current.stop(); completed(next); completed(next);
-      expect(await stopped).toBe("new words"); expect(next.closed).toBe(true); expect(next.channel.closed).toBe(true);
-      expect(tracks[1].stops).toBe(1); expect(unclaimed).toEqual([]);
-    } finally { release(); globalThis.fetch = previousFetch; mediaDevices.getUserMedia = previousMic; }
-  }),
-);
-
-
 test("ElevenLabs queue overflow records its bound and stops explicitly", async () => {
   mount(); tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
   await current.start(); const ws = Socket.latest!; audio(DICTATION_BUFFER_SAMPLES); audio();
@@ -614,43 +454,6 @@ test("ElevenLabs failed send counts captured samples without claiming they were 
   expect(traces.at(-1)).toMatchObject({ capturedSamples: 1600, sentSamples: 0, closeReason: "error", outcome: "incomplete" });
   expect(errors).toHaveLength(1);
 });
-
-test.each(["refused", "deadline"])("OpenAI %s connection checkpoints survive batch recovery", mode => withReviewPeer(async () => {
-  mount(); const previousFetch = globalThis.fetch; let release!: (r: Response) => void;
-  let entered!: () => void; const offered = new Promise<void>(r => { entered = r; });
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
-    if (String(url) !== "https://api.openai.com/v1/realtime/calls") return previousFetch(url as string, init);
-    entered(); return mode === "refused" ? new Response(null, { status: 503 }) : new Promise<Response>(r => { release = r; });
-  }) as typeof fetch;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    const started = current.start(); await offered; audio();
-    if (mode === "deadline") await advance(10000);
-    await started; expect(await current.stop()).toBe("recovered tail");
-    expect(traces.at(-1)).toMatchObject({ capturedSamples: 1600, sentSamples: 0, commits: 1,
-      connectOutcome: mode === "deadline" ? "deadline" : "error", connectMs: mode === "deadline" ? 10000 : 0,
-      batchOutcome: "ok", outcome: "complete" });
-    if (release) { release(new Response("v=0 late answer")); await tick(); }
-    expect(ReviewPeer.all[0].closed).toBe(true);
-  } finally { globalThis.fetch = previousFetch; }
-}));
-
-test("OpenAI unmount stops only its owned peer, microphone and sample observer", () => withReviewPeer(async () => {
-  mount(); const previousFetch = globalThis.fetch; const previousMic = mediaDevices.getUserMedia;
-  const owned = { enabled: true, stops: 0, stop() { this.stops++; } };
-  mediaDevices.getUserMedia = (async () => ({ getTracks: () => [owned], getAudioTracks: () => [owned] })) as unknown as typeof previousMic;
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => String(url) === "https://api.openai.com/v1/realtime/calls"
-    ? new Response("v=0 answer") : previousFetch(url as string, init)) as typeof fetch;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    await current.start(); audio(); const peer = ReviewPeer.all[0];
-    flushSync(() => root!.unmount()); root = undefined;
-    expect(peer.closed).toBe(true); expect(peer.channel.closed).toBe(true); expect(owned.stops).toBe(1);
-    expect(traces.at(-1)).toMatchObject({ capturedSamples: 1600, sentSamples: 1600, outcome: "discarded" });
-    const snapshot = traces.at(-1); audio(); completed(peer); expect(traces.at(-1)).toEqual(snapshot);
-  } finally { globalThis.fetch = previousFetch; mediaDevices.getUserMedia = previousMic; }
-}));
-
 
 test("ElevenLabs queue flushing counts only frames accepted before a failed send", async () => {
   mount(); tokenAnswer = async () => Response.json({ provider: "elevenlabs", token: "fixture" });
@@ -676,22 +479,6 @@ test("a delayed ElevenLabs close records its own code while the next socket keep
   expect(traces.at(-1)!.id).not.toBe(oldId);
 });
 
-
-test.each([false, true])("OpenAI Stop retains one waiter and reports commit send errors (sendError=%s)", sendError => withReviewPeer(async () => {
-  mount(); const previousFetch = globalThis.fetch;
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => String(url) === "https://api.openai.com/v1/realtime/calls"
-    ? new Response("v=0 answer") : previousFetch(url as string, init)) as typeof fetch;
-  try {
-    tokenAnswer = async () => Response.json({ provider: "openai", token: "fixture" });
-    await current.start(); const peer = ReviewPeer.all[0]; audio();
-    if (sendError) peer.channel.send = () => { throw new Error("fixture send failed"); };
-    const first = current.stop(); const second = current.stop();
-    if (!sendError) completed(peer);
-    expect(await Promise.all([first, second])).toEqual([sendError ? null : "new words", null]);
-    expect(errors).toHaveLength(sendError ? 1 : 0);
-    expect(traces.at(-1)).toMatchObject({ drainOutcome: sendError ? "error" : "ok", outcome: sendError ? "incomplete" : "complete" });
-  } finally { globalThis.fetch = previousFetch; }
-}));
 
 test("the microphone begins only after its recorder is ready, including a slow module load", async () => {
   const oldMic = mediaDevices.getUserMedia;
@@ -1062,14 +849,14 @@ test("an hour: a live recording keeps going past two minutes and through a five-
   } finally { restore(); }
 });
 
-test("an hour: a batch recording (an OpenAI token after capture began) keeps transcribing in segments and stops only at the cap", async () => {
+test("an hour: a batch recording (an ElevenLabs token after capture began) keeps transcribing in segments and stops only at the cap", async () => {
   const restore = fakeRecordingClock();
   try {
     mount(); const rate = 1000; AudioFixture.rate = rate;
     let call = 0; batchAnswer = () => Response.json({ text: `part ${++call}` });
     let resolve!: (r: Response) => void; tokenAnswer = () => new Promise(r => { resolve = r; });
     const started = current.start(); await tick();
-    audio(rate, 0.25); resolve(Response.json({ provider: "openai", token: "fixture" })); await started; await tick();
+    audio(rate, 0.25); resolve(Response.json({ provider: "elevenlabs", token: "fixture" })); await started; await tick();
     for (let t = 0; t < CAP_SECONDS; t++) {
       if (t) audio(rate, 0.25);
       if (t === 121) { await settle(); expect(current.phase).toBe("rec"); expect(errors).toEqual([]); expect(uploads.length).toBeGreaterThan(0); }

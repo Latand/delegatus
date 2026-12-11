@@ -8,6 +8,13 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Changed
+
+- **OpenAI dictation shows your words while you speak.** Words spoken before the
+  connection opens are kept, and you can edit your draft while the transcript
+  streams. If OpenAI has yet to finish the last phrase eight seconds after
+  Stop, dictation transcribes the retained audio in a batch.
+
 ## [2.8.0] — 2026-12-10
 
 ### Added

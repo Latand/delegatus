@@ -15,7 +15,7 @@ export const DICTATION_UNCONFIRMED_SECONDS = 60;
 export const DICTATION_TOKEN_MS = 10_000;
 /** Client deadline for a live socket to open. */
 export const DICTATION_CONNECT_MS = 10_000;
-/** A live connection that has taken audio and answered nothing for this long is probed. */
+/** Time before probing a quiet Soniox socket or retiring a stalled OpenAI turn. */
 export const DICTATION_STALL_MS = 15_000;
 /** A probed connection that still answers nothing within this long is stalled and replaced. */
 export const DICTATION_PROBE_MS = 5_000;

@@ -39,7 +39,7 @@ start inside it: 40 seconds for a live reconnect (10 s token, 10 s connect,
 15 s quiet and the 5 s probe) or 30 seconds for a segment upload. The outage
 clock starts when the failing attempt or stall began (the segment upload's
 start, the connection's first unanswered send, or a never-opened attempt's
-start), never when the failure is noticed. Every attempt therefore starts
+start). Every attempt therefore starts
 inside the budget and fails within its own deadline, and the budget runs out
 before the buffer fills. The 60 seconds of unconfirmed live audio is one
 utterance waiting for its endpoint; it is assumed, not enforced. The
@@ -62,19 +62,19 @@ without a frame after audio was sent only triggers a probe: the client sends
 Soniox's documented `{"type":"finalize"}`, which is answered with final tokens
 and a `<fin>` marker. The marker is a control token; it never enters the text
 and never ends a segment. The probe answer also carries `final_audio_proc_ms`,
-so a long pause releases its silence at least every 15 seconds. A stall is a
+so each probe answer can release finalised silence. A stall is a
 probe left unanswered for 5 seconds, or a send buffer that stays above 256 KiB
 without taking a single chunk for 15 seconds. A
 resent backlog that still drains on a slow uplink is kept. Replacement uses
 backoff (1, 2, 4, then every 8 seconds) for up to 90 seconds. Each attempt
 mints a fresh single-use token. Capture continues throughout. The mic chip
-shows **Reconnecting…** and a polite status announces it. A new connection
-starts at the last confirmed point (an endpoint or a finalised pause) and receives every retained sample after
-it once, in order. Its timestamps count from that seam. Unconfirmed finals from
+shows **Reconnecting…** and a polite status announces it. A new Soniox
+connection starts at the last confirmed point (an endpoint or a finalised
+pause) and receives every retained sample after it once, in order. Its timestamps count from that seam. Unconfirmed finals from
 the old connection are dropped and recognized again from the resent audio, so
 the draft has no gap or duplicate. The budget counts failing time since the
 provider last confirmed audio: a frame from a new connection pauses the clock,
-and only a confirmed endpoint, segment or finalised pause starts a new budget. A failure that
+and confirmed audio starts a new budget. A failure that
 repeats on every new connection therefore still runs out, and two outages
 without a commit between them share one budget. Late frames and closes from a
 replaced socket are ignored. Stop during reconnection recovers the retained
@@ -94,7 +94,7 @@ is the code of the client's own `close()`. The client therefore gave up those
 streams itself, and the network did not drop them. Those records cannot say
 which path it was; `retireReasons` now does.
 
-Batch recordings (no live token, or an ElevenLabs or OpenAI token that arrived
+Batch recordings (no live token, or an ElevenLabs token that arrived
 after capture began) upload a segment whenever 60 seconds are retained. The
 segment ends in the middle of the quietest 100 ms of its last ten seconds. The
 transcribed segment enters the draft and its audio is released. A failed
@@ -110,24 +110,49 @@ after the provider confirmed earlier audio is a silent tail and completes
 normally. A segment cut can fall inside a word when the last ten seconds of a
 segment hold no pause.
 
-When an ElevenLabs or OpenAI token arrives after PCM capture has begun, the
-session keeps recording for batch. Those live transports cannot replay the
-early PCM. The handoff checks the buffer again after connection setup; audio
-captured during an OpenAI offer also stays with the batch owner. Retiring that
-connection preserves the microphone tracks. A handoff is admitted only before
-the first captured sample. Pending OpenAI offers are cancelled when their capture
-ends, and an offer checks its recording generation before installing a peer. A late answer can close only the peer that requested it.
+When an ElevenLabs token arrives after PCM capture has begun, the session
+keeps recording for batch, because that transport cannot replay the early PCM.
+A handoff is admitted only before the first captured sample. After handoff,
+ElevenLabs counts PCM samples as frames are captured and passed to its socket,
+including queued frames flushed on open, and records connection time/outcome,
+final events, draft commits and normalized closure.
 
-After handoff, ElevenLabs counts PCM samples as frames are captured and passed
-to its socket, including queued frames flushed on open. OpenAI retains the
-early capture processor solely as a counter, with no PCM retained: captured
-samples are counted while recording, and sent samples count input offered to
-the connected WebRTC peer. WebRTC owns encoding and packetization, so this
-count does not prove delivery to the provider. Both paths record connection
-time/outcome, unique completed OpenAI items or ElevenLabs final events, draft
-commits, normalized closure and applicable deadlines. Counter observation ends
-at Stop, discard, disconnect or unmount. An OpenAI Stop deadline marks the
-result incomplete and keeps recovered text in the draft for review.
+OpenAI uses the same session (`src/lib/transcribe/dictationSession.ts`) and
+shares the bounded buffer, send-buffer stall check, reconnect budget and batch
+recovery. Its connection receives the audio captured before it opened. The
+protocol is in `src/lib/transcribe/openaiLive.ts`. The capture is resampled to
+24 kHz PCM16 per connection, so a replacement socket starts its resampler at
+the seam. Because `gpt-live-transcribe` has no server VAD, the client commits
+a turn after 700 ms of quiet that follows speech, after ten seconds with no
+speech, or after thirty seconds without a pause. A turn is committable once
+2,400 samples at 24 kHz (100 ms) have actually been transmitted since the last
+commit, counted after resampling, because 100 ms of 16 kHz capture can resample
+to 2,399. Each commit records the sample it covers. `input_audio_buffer.committed`
+assigns item ids to commits in the order sent, and a turn is released only when
+it and every earlier turn have their completed transcript: its words enter the
+draft once and its audio leaves the buffer. A completed transcript that arrives
+early waits for the turns before it. Releasing a turn removes only that item
+from the overlay, so a later turn whose deltas arrived first keeps its words;
+the overlay lists acknowledged items in commit order, then items not yet
+acknowledged in arrival order. An `input_audio_buffer_commit_empty` error
+confirms the oldest unassigned turn with no words only when that turn held no
+speech. A refused turn with speech keeps its audio: the connection is replaced
+and the audio resent from the seam, or recovered through batch after Stop. Any
+other error event, a failed item or a frame over 1,048,576 code units replaces
+the connection. Released item ids (the last 256) ignore repeated completions
+and late deltas. OpenAI answers commits rather than appends, so its stall
+clock runs from the oldest unreleased commit: deltas and later completions do
+not reset it, because nothing behind that turn can be released. A socket that
+leaves that turn untranscribed for 15 seconds is replaced, and the time since
+that commit is charged to the reconnect budget, so a socket that keeps
+withholding it ends in batch recovery instead of filling the buffer. A silent
+recording still commits every ten seconds. Stop commits the last turn whatever
+its length, padding a tail under 100 ms with silence to OpenAI's minimum, and
+waits for every pending transcript under the eight-second drain deadline.
+Whether that wait ends at the deadline with the socket still open or with a
+close, the unreleased turns from the confirmed seam are recovered through one
+batch upload with its own 20-second allowance; the recovered text is appended
+once after the typed draft and the turns already released.
 
 Soniox Stop sends end of input and keeps the socket callbacks alive for up to
 eight seconds. Endpoint-final segments enter the draft once; `finished` also

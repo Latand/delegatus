@@ -39,7 +39,7 @@ export class DictationInput {
   private closed = false;
 
   constructor(private ctx: AudioContext, stream: MediaStream, worklet: AudioWorkletNode | null,
-    private samples: (chunk: Int16Array) => void, full: () => void, private failed: () => void) {
+    private readonly samples: (chunk: Int16Array) => void, full: () => void, private failed: () => void) {
     this.source = ctx.createMediaStreamSource(stream);
     if (worklet) {
       const node = worklet;
@@ -60,10 +60,6 @@ export class DictationInput {
     }
     this.source.connect(this.node);
     this.node.connect(ctx.destination);
-  }
-
-  observe(observer: (count: number) => void) {
-    this.samples = samples => observer(samples.length);
   }
 
   drain(done: () => void) {
