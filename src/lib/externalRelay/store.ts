@@ -224,7 +224,7 @@ function ledgerIdentity(filename: string): string {
 function custodyDatabase(file: string, readonly = false): Database {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("Relay custody requires Bun SQLite");
-  return new sqlite.Database(file, { readonly });
+  return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
 }
 
 const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
