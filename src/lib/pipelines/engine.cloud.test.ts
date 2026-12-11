@@ -2,7 +2,7 @@ import { afterAll, expect, test, savePipelines, tickPipelines, patchPipeline, pa
 import { reviewSetupRecipe, setProjectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { afterEach, setSystemTime } from "bun:test";
 import crypto from "node:crypto";
-import { roleMemoryCollection } from "@/lib/memory/roleStore";
+import { projectScope, roleMemoryCollection, roleScope, storedLessonRevision } from "@/lib/memory/roleStore";
 import { runPrivacyWork, shutdownTaskPageWorker, taskPageWorkerDiagnostics } from "@/lib/links/taskPageWorker";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
 import { normalizeStages } from "./engine";
@@ -31,8 +31,8 @@ const privacyRule = "Preserve amber orchard receipts until the owning operation 
 
 const privacyRows = () => taskPageWorkerDiagnostics().privacy?.rows ?? [];
 
-function putPrivacyRule(rule = privacyRule, why = "") {
-  roleMemoryCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "rule", id: "r_cloud_owner", scope: "machine",
+function putPrivacyRule(rule = privacyRule, why = "", scope = "machine") {
+  roleMemoryCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "rule", id: "r_cloud_owner", scope,
     rule, why, state: "active", hints: [], source: { project: "fixture", pipelineId: "fixture", stageId: "review",
       attempt: 1, roleId: "reviewer", fixRound: false, conversationId: "conversation_fixture" },
     createdAt: "2026-11-05T00:00:00Z", changedAt: "2026-11-05T00:00:00Z" }));
@@ -120,7 +120,50 @@ test.each(["codex-cloud", "claude-cloud"] as const)("Cloud privacy ownership sur
   } finally { await restore(); }
 }, 30_000);
 
-for (const runtime of ["codex-cloud", "claude-cloud"] as const) test.each(["initial", "callback"] as const)(
+test.each(["other role", "other project", "quoted lesson", "after dispatch"] as const)(
+  "Cloud submission rechecks lesson writes at the send boundary (%s)", async change => {
+    const restore = privacyTestContext(change);
+    try {
+      const quoted = "Keep the silver archive sealed until the ferry returns";
+      const { h, submits, client } = await fixture({ stages: [{ ...stage, prompt: quoted }] });
+      const submit = client.submit;
+      let rechecked = false;
+      client.submit = async input => {
+        const prompt = await input.preparePrompt!("thread_fixture");
+        expect(prompt).toContain(quoted);
+        const revision = storedLessonRevision();
+        const scope = change === "other role" ? roleScope(lane().project, "builder") : projectScope("other-fixture-project");
+        const jobs = new Set(privacyRows().map(row => row.jobId));
+        if (change !== "after dispatch") {
+          putPrivacyRule(change === "quoted lesson" ? quoted : "Keep a copy of the copper inventory in its cabinet", "", scope);
+          expect(storedLessonRevision()).not.toBe(revision);
+        }
+        input.assertCurrent();
+        try {
+          return await input.dispatchPrompt!(prompt, async () => {
+            const receipt = await submit({ ...input, prompt });
+            if (change === "after dispatch") putPrivacyRule(quoted, "", scope);
+            return receipt;
+          });
+        } finally {
+          rechecked = privacyRows().some(row => row.phase === "settled" && !jobs.has(row.jobId));
+        }
+      };
+      if (change === "quoted lesson") {
+        for (let i = 0; i < 4 && attempt()?.cloud?.phase !== "failed"; i++) await step(h);
+        expect(attempt().cloud?.error).toContain("input privacy changed before dispatch");
+        expect(submits).toHaveLength(0);
+      } else {
+        await submitted(h);
+        expect(submits).toHaveLength(1);
+        expect(submits[0]!.prompt).toContain(quoted);
+      }
+      expect(rechecked).toBe(change !== "after dispatch");
+      expect(h.spawnInputs).toHaveLength(0);
+    } finally { await restore(); }
+  }, 30_000);
+
+for (const runtime of ["codex-cloud", "claude-cloud"] as const) test.each(["initial", "callback", "dispatch"] as const)(
   `Cloud privacy ownership retains preparation failures (${runtime}, %s)`, async failureAt => {
     const restore = privacyTestContext(`${runtime}:${failureAt}`);
     try {
@@ -132,15 +175,20 @@ for (const runtime of ["codex-cloud", "claude-cloud"] as const) test.each(["init
       if (failureAt === "initial") putPrivacyRule("amber".repeat(7_000));
       client.submit = async input => {
         callbacks++;
+        if (failureAt === "dispatch") {
+          const prompt = await input.preparePrompt!("thread_failure");
+          putPrivacyRule("amber".repeat(7_000));
+          return input.dispatchPrompt!(prompt, () => { throw new Error("a refused preparation must stop before dispatch"); });
+        }
         putPrivacyRule("amber".repeat(7_000));
         await input.preparePrompt!("thread_failure");
         throw new Error("a refused preparation must stop before submission");
       };
       for (let i = 0; i < 4 && attempt()?.cloud?.phase !== "failed"; i++) await step(h);
-      expect(callbacks).toBe(failureAt === "callback" ? 1 : 0);
+      expect(callbacks).toBe(failureAt === "initial" ? 0 : 1);
       expect(submits).toHaveLength(0);
       expect(h.spawnInputs).toHaveLength(0);
-      expect(attempt().cloud).toMatchObject({ phase: "failed", failures: 1, submissionUnresolved: failureAt === "callback" });
+      expect(attempt().cloud).toMatchObject({ phase: "failed", failures: 1, submissionUnresolved: failureAt !== "initial" });
       expect(attempt().cloud?.error).toContain("worker-unavailable");
       const observed = privacyRows().filter(row => !before.has(row.jobId));
       expect(observed.some(row => row.phase === "started")).toBe(true);

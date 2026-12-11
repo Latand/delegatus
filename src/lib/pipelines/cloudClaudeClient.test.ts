@@ -656,6 +656,24 @@ test("a hung CLI is ended by its abort as an unknown outcome, with its process g
 
 const submissionJournal = (): ClaudeSubmission => ({ nonce: "a".repeat(32), startedAt: Date.UTC(2026, 10, 1), sent: [] });
 
+test("Claude checks assignment privacy after recording the send intent", async () => {
+  const fake = provider();
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const composed = "Review the accepted scope.";
+  let journal = submissionJournal();
+  await expect(client.submit({ ...submitInput(),
+    preparePrompt: async () => composed,
+    claudeSubmission: journal,
+    checkpointSubmission: async next => { journal = structuredClone(next); },
+    dispatchPrompt: async prompt => {
+      expect(prompt).toBe(composed);
+      expect(journal.sending?.final).toBe(true);
+      throw new Error("Claude Cloud input privacy changed before dispatch");
+    },
+  })).rejects.toThrow("Claude Cloud input privacy changed before dispatch");
+  expect(fake.sent).toEqual(["/model opus", "/effort high"]);
+});
+
 test("a lost run reply is recovered by its persisted nonce and sends one assignment", async () => {
   const fake = provider({ runAnswer: () => {
     const call = fake.calls.find(call => call.path.endsWith("/run"))!;
