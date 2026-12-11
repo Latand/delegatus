@@ -1009,7 +1009,9 @@ export interface DeliveryOperationOwner {
 
       Null on the ordinary row a reservation writes for itself. */
   retryOfOperationId: string | null;
+  /** This owner currently contributes one to the recipient's uncertain count. */
   incomingUncertaintyObserved?: true;
+  incomingUncertaintyAcknowledgement?: DeliveryUncertaintyAcknowledgement;
   incomingHealthOutcome?: "delivered" | "failed" | "unverified";
   terminalState: Extract<HeldDelivery["state"], "delivered" | "failed"> | null;
   /** Kept on the owner rather than only on the reservation, because the
@@ -1033,6 +1035,29 @@ export interface DeliveryOperationOwner {
       delivery-progress-and-drain.md, A2): the composer's Queue-for-Codex
       hand-off. Its `deliveryId` is its own operation id. */
   directAdmission?: "native-queue-add";
+}
+
+export interface DeliveryUncertaintyAcknowledgement {
+  at: string;
+  by: { kind: "operator" | "seat"; conversationId: string | null };
+}
+
+function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUncertaintyAcknowledgement | undefined {
+  if (!value || typeof value !== "object") return;
+  const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
+  if (typeof at !== "string" || !Number.isFinite(Date.parse(at))
+    || (by?.kind !== "operator" && by?.kind !== "seat")
+    || (typeof by.conversationId !== "string" && (by.kind !== "operator" || by.conversationId !== null))) return;
+  return { at, by: { kind: by.kind, conversationId: by.conversationId } };
+}
+
+/** Reconciliation only upgrades a terminal send whose arrival was unknown. */
+export function canReconcileUnconfirmedDelivery(owner: DeliveryOperationOwner): boolean {
+  return owner.incomingUncertaintyObserved === true
+    && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || owner.terminalDisposition === null)
+    && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
+    && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
+    && (owner.command.kind === "send" || owner.command.kind === "steer");
 }
 
 /** What a direct-admission row is about, when no reservation or earlier row
@@ -3853,7 +3878,8 @@ function syncDeliveryOperationOwnerState(
   owner.terminalState = terminalState;
   if (terminalState === null) {
     delete owner.incomingHealthOutcome;
-    if (delivery.state === "delivery-uncertain" && !owner.incomingUncertaintyObserved) recordIncomingDeliveryOwner(file, owner, true);
+    if (delivery.state === "delivery-uncertain" && !owner.incomingUncertaintyObserved
+      && !owner.incomingUncertaintyAcknowledgement) recordIncomingDeliveryOwner(file, owner, true);
     owner.terminalDisposition = null;
     owner.terminalReason = null;
     delete owner.primaryFailure;
@@ -3875,21 +3901,23 @@ function recordIncomingDeliveryOwner(file: RegistryFile, owner: DeliveryOperatio
   const conversation = file.conversations[resolveConversationAlias(file, owner.conversationId)];
   const state = !pendingUncertainty && owner.terminalState === "delivered" ? "delivered"
     : !pendingUncertainty && owner.terminalDisposition === "lost" ? "failed" : "unverified";
+  const counted = state === "unverified" && !owner.incomingUncertaintyAcknowledgement;
   if (conversation) {
     const admissionSeq = owner.admissionSeq ?? file.heldDeliveries[owner.deliveryId]?.admissionSeq;
-    const health = pendingUncertainty && conversation.incomingDeliveryHealth ? { ...conversation.incomingDeliveryHealth }
-      : incomingDeliveryOutcome(conversation.incomingDeliveryHealth, state, now(), owner.terminalReason, admissionSeq);
+    const previous = conversation.incomingDeliveryHealth;
+    const health = pendingUncertainty && previous ? { ...previous }
+      : incomingDeliveryOutcome(previous, state, now(), owner.terminalReason, admissionSeq);
     const operationId = owner.command.operationId;
-    health.lastOperationId = operationId.length <= 200 ? operationId : undefined;
-    if (state === "failed" && (admissionSeq === undefined || conversation.incomingDeliveryHealth?.lastOutcomeAdmissionSeq === undefined
-      || admissionSeq >= conversation.incomingDeliveryHealth.lastOutcomeAdmissionSeq)) health.episodeId = health.failures > 1
-      ? conversation.incomingDeliveryHealth?.episodeId
+    const ordered = admissionSeq === undefined || previous?.lastOutcomeAdmissionSeq === undefined || admissionSeq >= previous.lastOutcomeAdmissionSeq;
+    if (ordered || pendingUncertainty) health.lastOperationId = operationId.length <= 200 ? operationId : undefined;
+    if (state === "failed" && ordered) health.episodeId = health.failures > 1
+      ? previous?.episodeId
       : operationId.length <= 200 ? operationId : `sha256:${crypto.createHash("sha256").update(operationId).digest("hex")}`;
-    health.uncertain = Math.max(0, (health.uncertain ?? 0) + Number(state === "unverified") - Number(owner.incomingUncertaintyObserved === true));
+    health.uncertain = Math.max(0, (health.uncertain ?? 0) + Number(counted) - Number(owner.incomingUncertaintyObserved === true));
     conversation.incomingDeliveryHealth = health;
   }
   if (!pendingUncertainty) owner.incomingHealthOutcome = state;
-  if (state === "unverified") owner.incomingUncertaintyObserved = true;
+  if (counted) owner.incomingUncertaintyObserved = true;
   else delete owner.incomingUncertaintyObserved;
 }
 
@@ -4255,6 +4283,7 @@ function normalizeDeliveryOperationOwners(
         : owner.terminalState === "delivered" || owner.terminalState === "failed"
           ? owner.terminalState
           : terminalDeliveryState(settledDelivery);
+      const acknowledgement = normalizeDeliveryUncertaintyAcknowledgement(owner.incomingUncertaintyAcknowledgement);
       owners[operationId] = {
         conversationId: owner.conversationId as ViewerConversationId,
         runtimeConversationId: typeof owner.runtimeConversationId === "string" && owner.runtimeConversationId.startsWith("conversation_")
@@ -4302,6 +4331,7 @@ function normalizeDeliveryOperationOwners(
           : referencedDelivery?.deliveredAt ?? settledDelivery?.deliveredAt ?? null,
         ...(["delivered", "failed", "unverified"].includes(owner.incomingHealthOutcome ?? "") ? { incomingHealthOutcome: owner.incomingHealthOutcome } : {}),
         ...(owner.incomingUncertaintyObserved === true ? { incomingUncertaintyObserved: true as const } : {}),
+        ...(acknowledgement ? { incomingUncertaintyAcknowledgement: acknowledgement } : {}),
         ...(owner.directAdmission === "native-queue-add" ? { directAdmission: owner.directAdmission } : {}),
         ...(owner.delivery === "interrupt-then-turn-started" ? { delivery: owner.delivery } : {}),
         ...(owner.delivery === "interrupt-then-turn-started" && typeof owner.interruptedTurnId === "string" && owner.interruptedTurnId
@@ -7657,6 +7687,61 @@ export class AgentRegistry {
         return owner?.incomingUncertaintyObserved ? [clone(owner)] : [];
       }).sort((left, right) => (left.admissionSeq ?? 0) - (right.admissionSeq ?? 0) || left.createdAt.localeCompare(right.createdAt));
     }, { skipColdKeyInitialization: true });
+  }
+
+  /** Clear just the reviewed operation. Its transport outcome and replay
+      fences are retained, and any later settlement observes the same mark. */
+  async acknowledgeUnconfirmedDelivery(
+    conversationId: ViewerConversationId,
+    operationId: string,
+    authorize: () => DeliveryUncertaintyAcknowledgement["by"],
+  ): Promise<{ changed: boolean; acknowledgement: DeliveryUncertaintyAcknowledgement } | null> {
+    authorize();
+    return this.deliveryWriteOrBusy({ label: "delivery.acknowledge", operationId }, () => {
+      const by = authorize();
+      return this.mutate(file => {
+        const id = resolveConversationAlias(file, conversationId);
+        const owner = file.deliveryOperationOwners[operationId];
+        if (!owner || resolveConversationAlias(file, owner.conversationId) !== id) return null;
+        if (owner.incomingUncertaintyAcknowledgement) return { changed: false, acknowledgement: clone(owner.incomingUncertaintyAcknowledgement) };
+        const health = file.conversations[id]?.incomingDeliveryHealth;
+        if (!owner.incomingUncertaintyObserved || !health) return null;
+        const acknowledgement = { at: new Date(this.now()).toISOString(), by };
+        owner.incomingUncertaintyAcknowledgement = acknowledgement;
+        delete owner.incomingUncertaintyObserved;
+        file.conversations[id]!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+        return { changed: true, acknowledgement: clone(acknowledgement) };
+      }, { deliveryOnly: true });
+    });
+  }
+
+  /** Project transcript evidence through the normal delivery settlement.
+      The same admission and generation must still own the row under the writer. */
+  async reconcileUnconfirmedDeliveries(
+    conversationId: ViewerConversationId,
+    owners: readonly DeliveryOperationOwner[],
+    proof: { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number },
+  ): Promise<void> {
+    if (!owners.length) return;
+    await this.deliveryWriteOrBusy({ label: "delivery.reconcile-unconfirmed", waitDeadlineAt: proof.waitDeadlineAt }, () => {
+      if (!proof.current()) return;
+      const expected = new Map(owners.map(owner => [owner.command.operationId, owner]));
+      this.recordDeliveryOutcomesForOperations(owners.map(owner => ({
+        conversationId, operationId: owner.command.operationId, state: "delivered", disposition: "delivered",
+      })), (file, id, operationId, delivery) => {
+        const owner = file.deliveryOperationOwners[operationId];
+        const prior = expected.get(operationId);
+        return !!owner && !!prior && canReconcileUnconfirmedDelivery(owner)
+          && resolveConversationAlias(file, owner.conversationId) === id
+          && owner.deliveryId === prior.deliveryId && owner.requestDigest === prior.requestDigest
+          && owner.createdAt === prior.createdAt && owner.settledAt === prior.settledAt
+          && owner.evidenceText === prior.evidenceText && owner.evidenceImageCount === prior.evidenceImageCount
+          && owner.targetGenerationId === proof.generationId
+          && (!delivery || delivery.id === owner.deliveryId && delivery.state === "failed"
+            && (!delivery.generationId || delivery.generationId === proof.generationId))
+          && !!file.conversations[id]?.generations.some(generation => generation.id === proof.generationId && generation.path === proof.path);
+      });
+    });
   }
 
   heldDeliveryById(id: string): HeldDelivery | undefined {
@@ -14422,6 +14507,7 @@ export class AgentRegistry {
       route?: DeliveryRoute | null;
       primaryFailure?: RuntimeDeliveryFailure;
     }[],
+    accepts?: (file: RegistryFile, id: ViewerConversationId, operationId: string, delivery: HeldDelivery | undefined) => boolean,
   ): (HeldDelivery | null)[] {
     return this.mutate((file) => {
       const keyFor = (candidateConversationId: ViewerConversationId, candidateOperationId: string) =>
@@ -14442,6 +14528,7 @@ export class AgentRegistry {
       const settled = outcomes.map((outcome) => {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
         const delivery = deliveries.get(keyFor(canonicalId, outcome.operationId));
+        if (accepts && !accepts(file, canonicalId, outcome.operationId, delivery)) return null;
         const discarded = outcome.state === "failed" && outcome.error === OPERATOR_DISCARDED_DELIVERY_REASON;
         if (!delivery) {
           const owner = file.deliveryOperationOwners[outcome.operationId];
@@ -14454,7 +14541,7 @@ export class AgentRegistry {
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && outcome.state === "delivered" && outcome.disposition === "delivered"
-            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || accepts && owner.terminalDisposition === null)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
             && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) {
             owner.terminalState = "delivered";
@@ -14502,7 +14589,7 @@ export class AgentRegistry {
         compactDeliveryReservations(file, compactConversationId, this.now());
       }
       return settled;
-    });
+    }, { deliveryOnly: !!accepts });
   }
 
   discardDelivery(id: string): void {

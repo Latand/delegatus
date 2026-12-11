@@ -572,6 +572,10 @@ const CHILD_ENV_ALLOWLIST = [
   "LLV_STATE_DIR", "LLV_VIEWER_DEPLOY_TARGET", "LLV_VIEWER_PORT",
 ] as const;
 const DEFAULT_TIMEOUT_MS = 30_000;
+// A queued native send needs the result's member list, which arrives at a
+// turn boundary. Give it the delivery settlement window instead of the
+// short budget for an idle-origin input's replay echo.
+const NATIVE_QUEUED_CONFIRMATION_MS = 10 * 60_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
 const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
@@ -1881,7 +1885,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       } catch (error) { this.nativeUncertain = this.nativePersistenceUncertain = true; waiting.reject(error as Error); throw error; }
       mark("claude-write-end");
       if (startsTurn) this.emit({ kind: "turn-started", turnId: entry.id, accountingAt: new Date().toISOString() });
-      this.armDeliveryConfirmation(entry.id);
+      this.armDeliveryConfirmation(entry.id, startsTurn ? undefined : NATIVE_QUEUED_CONFIRMATION_MS);
       this.notifyStateListeners();
       return { pending: waiting };
     }, true);
@@ -2103,7 +2107,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   /* Legacy queued inputs start their echo budget with their own turn. Native
      inputs retain their write fence when this observation budget expires. */
-  private armDeliveryConfirmation(id: string): void {
+  private armDeliveryConfirmation(id: string, timeoutMs = this.requestTimeoutMs): void {
     const pending = this.pendingDeliveries.get(id);
     if (!pending || pending.timer) return;
     pending.timer = setTimeout(() => {
@@ -2118,7 +2122,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.nativeDeadlineEpoch++;
       }
       pending.reject(new Error("Claude delivery confirmation timed out; outcome is uncertain"));
-    }, this.requestTimeoutMs);
+    }, timeoutMs);
   }
 
   async interrupt(turnRef: string): Promise<void> {

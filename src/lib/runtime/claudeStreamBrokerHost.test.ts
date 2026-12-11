@@ -5886,6 +5886,44 @@ describe("native evidence with admission contained", () => {
     finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
+  test("a native follower stays pending past the replay-echo timeout and settles at the result boundary", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-confirmation-"));
+    const { host, child } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const follower = { id: "follower", text: "fixture follower" };
+    const internals = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs?: number): void };
+    const arm = internals.armDeliveryConfirmation.bind(host);
+    const armed = Promise.withResolvers<{ run: () => void; delay: number }>();
+    const observe = spyOn(internals, "armDeliveryConfirmation").mockImplementation((id, ms) => {
+      if (id !== follower.id) return arm(id, ms);
+      const schedule = globalThis.setTimeout;
+      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0) => {
+        armed.resolve({ run, delay });
+        return schedule(run, 600_000);
+      }) as typeof setTimeout);
+      try { arm(id, ms); } finally { timer.mockRestore(); }
+    });
+    try {
+      const incumbent = host.send({ id: "incumbent", text: "fixture incumbent" });
+      void incumbent.catch(() => {});
+      await until(() => users(child).length === 1);
+      echo(child, users(child)[0]!);
+      await incumbent;
+      const sent = host.send(follower);
+      let outcome: string | null = null;
+      void sent.then(() => { outcome = "delivered"; }, () => { outcome = "uncertain"; });
+      const confirmation = await armed.promise;
+      const elapsed = 3 * 60_000;
+      if (confirmation.delay <= elapsed) confirmation.run();
+      await until(() => users(child).length === 2);
+      expect(confirmation.delay).toBe(10 * 60_000);
+      expect(outcome).toBeNull();
+      result(child, users(child).map(input => input.uuid), 1);
+      expect(await sent).toMatchObject({ turnId: "incumbent" });
+      expect(await host.send(follower)).toMatchObject({ turnId: "incumbent" });
+      expect(users(child)).toHaveLength(2);
+    } finally { observe.mockRestore(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("native admission permits two followers, defers overflow and settles a prefix without phantom turns", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-admission-"));
     const { host, child, ledger, store } = await openNative(directory, options => { options.nativeQueuedSend = true; });

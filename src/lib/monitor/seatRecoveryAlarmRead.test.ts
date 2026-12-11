@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +7,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { translate } from "@/lib/i18n/core";
 
-import { seatUnconfirmedMessages, UNCONFIRMED_ROWS } from "./seatRecoveryAlarmRead";
+import { reconcileSeatUnconfirmedDeliveries, seatRecoveryAlarmView, seatUnconfirmedMessages, UNCONFIRMED_ROWS } from "./seatRecoveryAlarmRead";
 import type { SeatHostRecoveryAlarm } from "./seatHostRecovery";
 
 /*
@@ -25,12 +25,76 @@ function registryFixture(mode: "off" | "sqlite") {
   dirs.push(dir);
   const registry = new AgentRegistry(path.join(dir, "agent-registry.json"), () => false, undefined, { sqliteMode: mode });
   const conversation = registry.ensureConversation("claude", path.join(dir, "seat.jsonl"), "account-a");
-  return { registry, conversationId: conversation.id as ViewerConversationId };
+  return { registry, conversationId: conversation.id as ViewerConversationId, generation: conversation.generations[0]! };
 }
 
 const alarmFor = (conversationId: string, seatEpoch = 3): SeatHostRecoveryAlarm => ({
   conversationId, seatEpoch, reason: "unverified-delivery", since: "2026-12-05T09:00:00.000Z",
   lostAt: "2026-12-05T08:40:00.000Z", recoveredAt: "2026-12-05T09:10:00.000Z",
+});
+
+test.each(["cold", "warm"] as const)("a later copy in the recipient transcript clears the alarm on a %s registry", async (temperature) => {
+  const admittedAt = "2026-12-05T09:00:00.000Z";
+  const laterAt = "2026-12-05T09:03:00.000Z";
+  setSystemTime(new Date(admittedAt));
+  const fixture = registryFixture("sqlite");
+  let { registry } = fixture;
+  const { conversationId, generation } = fixture;
+  const open = spyOn(fs.promises, "open");
+  try {
+    const text = "Review the release.";
+    const original = registry.holdDelivery(conversationId, text, "first-delivery", "text", [], null,
+      { operationId: "first-delivery" });
+    expect(registry.beginDeliveryAttempt(original.id, generation.id)?.state).toBe("delivery-uncertain");
+    registry.recordDeliveryOutcome(original.id, "failed", "confirmation timed out", "unverified");
+    setSystemTime(new Date(laterAt));
+    const other = registry.holdDelivery(conversationId, "Unrelated delivery.", "unrelated-delivery");
+    registry.recordDeliveryOutcome(other.id, "delivered", null, "delivered");
+    const input = () => ({ project: "atlas", state: { hostRecoveryAlarm: alarmFor(conversationId) },
+      seat: { conversationId, seatEpoch: 3 }, registry, projectName: "Atlas", now: Date.parse(laterAt) });
+    const row = (type: string, content: string, timestamp: string, sessionId = generation.id) =>
+      JSON.stringify({ type, sessionId, timestamp, message: { role: type, content } }) + "\n";
+    fs.writeFileSync(generation.path, row("user", text, "2026-12-05T08:59:00.000Z")
+      + row("assistant", text, laterAt) + row("user", text, laterAt, "other-generation")
+      + row("user", text + " Extra words.", laterAt));
+
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    expect(open.mock.calls.filter(([file]) => file === generation.path)).toHaveLength(1);
+
+    const later = registry.holdDelivery(conversationId, text, "later-delivery", "text", [], null, { operationId: "later-delivery" });
+    registry.recordDeliveryOutcome(later.id, "delivered", null, "delivered");
+    fs.appendFileSync(generation.path, row("user", text, laterAt));
+    if (temperature === "cold") {
+      const filename = registry.filename;
+      registry.close();
+      registry = new AgentRegistry(filename, () => false, undefined, { sqliteMode: "sqlite" });
+    } else {
+      // The writer must refuse the cached proof if the transcript is replaced
+      // after the matching user record was read and before it can settle.
+      const reconcile = registry.reconcileUnconfirmedDeliveries.bind(registry);
+      const replace = spyOn(registry, "reconcileUnconfirmedDeliveries").mockImplementation(async (...args) => {
+        fs.writeFileSync(generation.path + ".new", row("assistant", text, laterAt));
+        fs.renameSync(generation.path + ".new", generation.path);
+        await reconcile(...args);
+      });
+      try { await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true); }
+      finally { replace.mockRestore(); }
+      expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
+      fs.appendFileSync(generation.path, row("user", text, laterAt));
+    }
+    expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    expect(seatRecoveryAlarmView(input())).toBeNull();
+    expect(seatUnconfirmedMessages(input())).toBeNull();
+    expect(registry.recentTerminalDeliveryOwners(conversationId).find(owner => owner.command.operationId === "first-delivery"))
+      .toMatchObject({ terminalState: "delivered", terminalDisposition: "delivered" });
+    expect(registry.heldDeliveryById(original.id)).toMatchObject({ state: "delivered", attempts: 1 });
+    expect(registry.incomingDeliveryHealth(conversationId)).toMatchObject({
+      uncertain: 0, lastDeliveredAdmissionSeq: later.admissionSeq, lastOperationId: later.command.operationId,
+    });
+  } finally { open.mockRestore(); registry.close(); setSystemTime(); }
 });
 
 test.each(["off", "sqlite"] as const)("the review lists exactly the unverified deliveries of the designated seat (%s store)", (mode) => {
