@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
+import { selectPullRequestTests } from "./ci-pr-tests";
+import { batchTests } from "./gate-plan";
+import { isolatedEnvironment } from "./local-gate";
 
 /* The job in `bun-runtime.yml` is the answer to "nobody here can reproduce
    that": it runs the runtime verification at the pull request's own commit so
@@ -229,22 +233,107 @@ test("runtime CI requires installed-package MCP and audio smoke after prepack", 
 
 const runtimeGate = workflow.jobs["runtime-gate"];
 
-test("one stable runtime context requires both upstream jobs on every runtime run", () => {
-  expect(runtimeGate.needs).toEqual(["bun-runtime", "native-codex-runtime"]);
+test("one stable runtime context receives the PR selection and both runtime jobs", () => {
+  expect(runtimeGate.needs).toEqual(["bun-runtime", "native-codex-runtime", "pull-request-tests"]);
   expect(runtimeGate.if).toBe(`always() && (${workflow.jobs["bun-runtime"]!.if})`);
   expect(scripts.join("\n").match(/bun scripts\/build-mcp\.ts/g)).toBeNull();
   expect(steps.findIndex(step => step.name === "Build the Viewer")).toBeLessThan(steps.findIndex(step => step.name?.startsWith("Enforce MCP")));
 });
 
 const runtimeVerdicts = ["success", "failure", "cancelled", "skipped", ""];
+function runtimeGateExit(event: string, bun: string, codex: string, selection: string) {
+  return Bun.spawnSync(["bash", "-c", runtimeGate.steps[0]!.run!], {
+    env: { ...process.env, GITHUB_EVENT_NAME: event, BUN_RESULT: bun, CODEX_RESULT: codex, PR_TEST_RESULT: selection },
+  }).exitCode;
+}
+
 test.each(runtimeVerdicts.flatMap(bun => runtimeVerdicts.map(codex => [bun, codex] as const)))(
   "runtime gate verdict for Bun=%j and native Codex=%j", (bun, codex) => {
-    const run = Bun.spawnSync(["bash", "-c", runtimeGate.steps[0]!.run!], {
-      env: { ...process.env, BUN_RESULT: bun, CODEX_RESULT: codex },
-    });
-    expect(run.exitCode).toBe(bun === "success" && codex === "success" ? 0 : 1);
+    for (const selection of runtimeVerdicts) {
+      const runtimesPassed = bun === "success" && codex === "success";
+      expect(runtimeGateExit("pull_request", bun, codex, selection)).toBe(runtimesPassed && selection === "success" ? 0 : 1);
+      expect(runtimeGateExit("push", bun, codex, selection)).toBe(runtimesPassed ? 0 : 1);
+    }
   },
 );
+
+test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distinguishes new, reproducible and incomplete test results", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pr-verdict-"));
+  try {
+    const env = isolatedEnvironment(path.join(scratch, "env"), process.env);
+    Object.assign(env, {
+      GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+      LLV_GATE_TEST_RUNNERS: "4", LLV_GATE_LOCK_DIR: path.join(scratch, "locks"),
+    });
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args],
+      { cwd, env, encoding: "utf8", stdio: "pipe" }).trim();
+    const origin = path.join(scratch, "fixture");
+    const engine = "src/lib/pipelines/engine.ts";
+    const exact = "src/lib/pipelines/engine.test.ts";
+    const sibling = "src/lib/pipelines/engine.cpuAdmissionPolling.test.ts";
+    fs.mkdirSync(path.join(origin, path.dirname(engine)), { recursive: true });
+    fs.mkdirSync(path.join(origin, ".github/workflows"), { recursive: true });
+    for (const name of ["bun-runtime.yml", "platform-tests.yml"]) {
+      const file = path.join(".github/workflows", name);
+      fs.copyFileSync(path.join(repositoryRoot, file), path.join(origin, file));
+    }
+    fs.writeFileSync(path.join(origin, exact), `
+      import { test, expect } from "bun:test";
+      import { admitted } from "./engine";
+      test("engine exposes an admission decision", () => expect(typeof admitted).toBe("boolean"));
+    `);
+    fs.writeFileSync(path.join(origin, sibling), `
+      import { test, expect } from "bun:test";
+      import { admitted, finish } from "./engine";
+      test("known baseline failure", () => expect(false).toBe(true));
+      test("produce a complete observation", () => { if (!finish) process.exit(0); });
+      test("new engine regression", () => expect(admitted).toBe(true));
+    `);
+    git(origin, "init");
+    const commit = (admitted: boolean, label: string, finish = true) => {
+      fs.writeFileSync(path.join(origin, engine), `export const admitted = ${admitted}; export const finish = ${finish}; // ${label}\n`);
+      git(origin, "add", ".");
+      git(origin, "commit", "-m", label);
+      return git(origin, "rev-parse", "HEAD");
+    };
+    const base = commit(true, "baseline");
+    const ready = commit(true, "ready");
+    const regression = commit(false, "regression");
+    const incompleteBase = commit(true, "incomplete baseline", false);
+    const incomplete = commit(true, "incomplete head", false);
+    const samples = [
+      { head: ready, mergeBase: base, expected: 0, evidence: /PRE-EXISTING .*known baseline failure/ },
+      { head: regression, mergeBase: base, expected: 1, evidence: /NEW .*new engine regression/ },
+      { head: incomplete, mergeBase: incompleteBase, expected: 1, evidence: /Incomplete test coverage/ },
+    ];
+    for (const { head, mergeBase, expected, evidence } of samples) {
+      const checkout = fs.mkdtempSync(path.join(scratch, "head-"));
+      git(checkout, "init");
+      git(checkout, "remote", "add", "origin", origin);
+      git(checkout, "fetch", "--depth=1", "origin", head);
+      git(checkout, "checkout", "--detach", head);
+      git(checkout, "fetch", "--depth=1", "origin", mergeBase);
+      const exists = (file: string) => fs.existsSync(path.join(checkout, file));
+      expect(git(checkout, "diff", "--name-only", mergeBase, head)).toBe(engine);
+      expect(batchTests([engine], exists, false)).toEqual([exact]);
+      expect(selectPullRequestTests(checkout, head, mergeBase)).toEqual({ touched: [sibling, exact], linux: [], browsers: [] });
+      const result = Bun.spawnSync([process.execPath, path.join(repositoryRoot, "scripts/ci-pr-tests.ts"), head, mergeBase],
+        { cwd: checkout, env: { ...env, GITHUB_STEP_SUMMARY: undefined }, timeout: 60_000 });
+      const output = result.stdout.toString() + result.stderr.toString();
+      expect(result.exitCode, output).toBe(expected);
+      expect(output).toMatch(evidence);
+      if (head !== incomplete) expect(output).toMatch(/PRE-EXISTING .*known baseline failure/);
+      if (head !== regression) expect(output).not.toMatch(/^NEW /m);
+      expect(runtimeGateExit("pull_request", "success", "success", expected ? "failure" : "success")).toBe(expected);
+      console.log(`PR control ${head}: exact=1 hosted=2, selection exit=${expected}, runtime-gate exit=${expected}`);
+      console.log(output.split("\n").filter(line => /^(?:NEW |PRE-EXISTING |Incomplete test coverage)/.test(line)).join("\n"));
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}, 210_000);
 
 test("parallel runtime controls require both processes to finish successfully", () => {
   const script = scripts.find(script => script.includes("controls_pid="))!;
