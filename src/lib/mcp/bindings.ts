@@ -6783,6 +6783,15 @@ async function rotateOrchestrator(
     );
   }
   const project = canonicalOrchestratorProject(required(args, "project"));
+  if (args.closeStuckIntent !== undefined) {
+    /* Not a rotation: the route closes the named pending intent in the Viewer,
+       the one process that owns the seat store, and decides who may. */
+    const closed = await dispatchControl(control)("/api/orchestrator/rotate", {
+      project,
+      closeStuckIntent: args.closeStuckIntent,
+    }, callerCapabilityHeaders());
+    return redactPayload({ project, closed: closed.closed === true, replayed: closed.replayed === true, seat: closed.seat ?? null });
+  }
   /* The route refreshes an omitted core to the current default and retains
      bounded handoff history. Explicit mandate text overrides that core.
      The legacy keep flag is forwarded for compatibility and ignored there. */
@@ -6805,6 +6814,13 @@ async function rotateOrchestrator(
     handoff: result.handoff ?? null,
     mandateDisposition: result.mandateDisposition ?? null,
     replayed: result.replayed === true,
+    /* An accepted launch that has not seated yet is not a finished rotation:
+       the answer keeps saying so, and a same-key repeat asks the Viewer again. */
+    ...(result.code === "rotation_launch_pending" ? {
+      pending: true, code: "rotation_launch_pending", accepted: result.accepted === true,
+      detail: typeof result.error === "string" ? result.error : null,
+      nextAction: "Repeat this call with the same clientRequestId and arguments to read where the launch settled.",
+    } : {}),
   });
 }
 

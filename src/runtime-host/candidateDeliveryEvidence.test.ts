@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -113,6 +113,25 @@ test("the seeded registry holds open deliveries to dead and to living recipients
   expect(deadIds.size).toBe(20);
   expect(openIds.filter(id => !deadIds.has(id))).toEqual(dataset.livingRecipientDeliveryIds);
   expect(launchIds.length).toBeGreaterThan(0);
+});
+
+test("the pre-upgrade census finds dead recipients without scanning the archive for live recipients", () => {
+  using census = new Database(dataset.filename, { readonly: true });
+  // Shadow the current view with the one the image installs before the census.
+  census.exec(`CREATE TEMP VIEW registry_records AS
+    SELECT collection,row_key,value_json,row_order FROM registry_hot_rows
+    UNION ALL SELECT a.collection,a.row_key,a.value_json,a.row_order
+    FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id`);
+
+  using queries = spyOn(census, "query");
+  expect(deadRecipientDeliveryIds(census, [...openIds, "missing-delivery"])).toEqual(deadIds);
+  for (const [sql] of queries.mock.calls) {
+    const plan = census.prepare<{ detail: string }, string[]>(`EXPLAIN QUERY PLAN ${sql}`);
+    const bindings = Array.from({ length: plan.paramsCount }, () => "");
+    const scans = plan.all(...bindings).map(row => row.detail)
+      .filter(detail => /^SCAN (?:a|c|r)(?: |$)/.test(detail));
+    expect(scans).toEqual([]);
+  }
 });
 
 test("settlement ends exactly the open deliveries whose recipient is dead, and the gate accepts that write", () => {

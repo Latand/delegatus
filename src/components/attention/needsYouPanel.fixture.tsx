@@ -45,6 +45,14 @@
  *   &legatusSurface=      one surface of Legatus alone, beside the project's own:
  *                         `dock` the orchestrator dock, `feed` two messages another
  *                         conversation received, from Legatus and from an orchestrator
+ *   &answered=list|empty|owner-only|failed|long
+ *                         with `legatus=`: what «Answered for you» reads (slice 8):
+ *                         seven decisions Legatus took (two after the deadline,
+ *                         two without a memory line, one citing a retired rule,
+ *                         one changed by the operator, one already the
+ *                         operator's), none, the owner-only refusal,
+ *                         a failed read, or `list` with a long card title and an
+ *                         older page
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -553,6 +561,50 @@ const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, stat
   project, conversationId: null, path: null, engine, model: engine === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5", remote: true,
   machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url, at: (now - ago) * 1_000,
 });
+/* ── &answered= (docs/design/legatus/build-plan.md, slice 8): what «Answered for you» reads. ── */
+const ANSWERED = params.get("answered");
+const answeredId = (n: number) => `pr_${n.toString(16).padStart(32, "0")}`;
+/* The answers «Change» offers on the newest row's form. */
+const answeredOptions = () => [{ label: say("Сьогодні ввечері", "Tonight"), recommended: true }, { label: say("Завтра вранці", "Tomorrow morning") }, { label: say("Після вихідних", "After the weekend") }];
+/* The operator's saved revision, which the log's next read reports as that row's current choice. */
+let answeredChange: { reviewId: string; current: unknown } | null = null;
+function answeredRows() {
+  const legatus = { kind: "legatus", conversationId: "conversation_legatus" };
+  const row = (n: number, ago: number, project: string, taskTitle: string | null, subject: string, labels: string[], over: Record<string, unknown> = {}) => ({
+    id: answeredId(n), reviewId: answeredId(n), at: iso(ago), project, taskId: taskTitle ? `task-answered-${n}` : null, ...(taskTitle ? { taskTitle } : {}),
+    subject, decidedBy: legatus, chosen: [{ questionId: "q", question: subject, labels, recommended: true }], ...over,
+  });
+  const rows = [
+    row(6, 12 * MIN, KEYS.shop, say("Перенести оплату на новий шлюз", "Move checkout to the new gateway"), say("Коли вмикати новий шлюз?", "When should the new gateway go live?"), [say("Сьогодні ввечері", "Tonight")],
+      { afterDeadline: true, decidedBy: { ...legatus, via: "deadline" } }),
+    row(5, 55 * MIN, KEYS.delegatus, null, say("Злити два лейни підряд?", "Merge two lanes in a row?"), [say("Так, по черзі", "Yes, one after the other")],
+      { rule: { id: "r_fixture_1", text: say("Зливати зелені пакети без окремого питання.", "Merge green batches without a separate question."), at: iso(9 * 24 * 60 * MIN), state: "active" } }),
+    row(4, 3 * 60 * MIN, KEYS.bot, say("Відповіді бота в групах", "Bot replies in groups"), say("Де бот відповідає?", "Where does the bot answer?"), [say("Лише в особистих", "Direct messages only")],
+      { current: { author: "operator", at: iso(2 * 60 * MIN), chosen: [{ questionId: "q", labels: [say("Усюди", "Everywhere")] }] },
+        rule: { id: "r_fixture_3", text: say("Бот мовчить у групах без згадки.", "The bot stays quiet in groups unless mentioned."), at: iso(20 * 24 * 60 * MIN), state: "active" } }),
+    row(3, 26 * 60 * MIN, KEYS.shop, say("Нічний деплой", "Night deploy"), say("Тримати нічний деплой?", "Hold the night deploy?"), [say("Тримати", "Hold")],
+      { afterDeadline: true, decidedBy: { ...legatus, via: "deadline" }, chosen: [{ questionId: "q", question: "", labels: [say("Тримати", "Hold")], recommended: false }] }),
+    row(2, 2 * 24 * 60 * MIN, KEYS.delegatus, say("Оновлення залежностей", "Dependency updates"), say("Які поверхні перевіряти?", "Which surfaces to check?"), [say("Комп’ютер", "Desktop"), say("Телефон", "Phone")],
+      { mine: { at: iso(30 * 60 * MIN), by: { kind: "operator" } },
+        rule: { id: "r_fixture_4", text: say("Залежності перевіряти на обох поверхнях.", "Check dependency updates on both surfaces."), at: iso(14 * 24 * 60 * MIN), state: "active" } }),
+    row(1, 4 * 24 * 60 * MIN, KEYS.bot, say("Ротація ключів API для бота та адмін-панелі з новим сховищем секретів", "Rotate the API keys for the bot and the admin panel into the new secret store"),
+      say("Ротувати ключі зараз чи після релізу?", "Rotate the keys now or after the release?"), [say("Після релізу", "After the release")],
+      { rule: { id: "r_fixture_2", text: say("Не чіпати секрети під час релізу.", "Leave secrets alone during a release."), at: iso(40 * 24 * 60 * MIN), state: "archived" } }),
+    row(0, 6 * 24 * 60 * MIN, KEYS.shop, say("Знижки до свят", "Holiday discounts"), say("Яку знижку показати?", "Which discount to show?"), [say("10 %", "10 %")],
+      { rule: { id: "r_fixture_5", text: say("Знижки не вищі за 10 % без власника.", "No discount above 10 % without the owner."), at: iso(30 * 24 * 60 * MIN), state: "active" } }),
+  ];
+  return rows.map((entry) => entry.reviewId === answeredChange?.reviewId ? { ...entry, current: answeredChange.current } : entry);
+}
+function answeredPage(before: string | null): { status: number; body: unknown } {
+  if (ANSWERED === "owner-only") return { status: 403, body: { error: "operator_only", message: "only the operator may read Legatus decisions" } };
+  if (ANSWERED === "failed") return { status: 503, body: { error: "unavailable" } };
+  if (ANSWERED === "empty") return { status: 200, body: { decisions: [], nextBefore: null } };
+  const rows = answeredRows();
+  if (ANSWERED === "long") return before ? { status: 200, body: { decisions: rows.slice(4), nextBefore: null } }
+    : { status: 200, body: { decisions: rows.slice(0, 4), nextBefore: `${rows[3]!.at}/${rows[3]!.reviewId}` } };
+  return { status: 200, body: { decisions: rows, nextBefore: null } };
+}
+
 /* ?legatus=order: eight seats on this machine and one on a linked one, to show the grid's order. Minutes
    between wakes (null: the tick is off) and when each last worked, in minutes ago. Two seats share
    five minutes, three have the tick off, and the remote seat publishes only its activity. */
@@ -940,6 +992,30 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const at = seatDecisions.findIndex((notice) => notice.reviewId === body.reviewId);
     if (at >= 0) seatDecisions.splice(at, 1);
     return json({ project: body.project, decisions: legatusDecisions(body.project), secretRequests });
+  }
+  if (LEGATUS_STATE && url.pathname === "/api/legatus/decisions" && method === "GET") {
+    const page = answeredPage(url.searchParams.get("before"));
+    return json(page.body, page.status);
+  }
+  if (LEGATUS_STATE && /^\/api\/legatus\/decisions\/pr_[0-9a-f]{32}\/mine$/.test(url.pathname) && method === "POST") {
+    return json({ id: url.pathname.split("/")[4], decidedBy: { kind: "legatus", conversationId: "conversation_legatus" }, mine: { at: new Date(now * 1_000).toISOString(), by: { kind: "operator" } } });
+  }
+  /* «Change» in «Answered for you»: the newest decision's form opens under its row; any other has left (a draft in Legatus's chat). */
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "GET" && url.searchParams.get("review")) {
+    const project = url.searchParams.get("project");
+    const subject = say("Коли вмикати новий шлюз?", "When should the new gateway go live?");
+    return json({ project, decisions: [], round: url.searchParams.get("review") !== answeredId(6) ? null : {
+      id: answeredId(6), taskId: "task-answered-6", project, title: subject, variants: [], createdAt: iso(70 * MIN), source: { conversationId: "conversation_legatus" },
+      questions: [{ id: "q", text: subject, other: true, options: answeredOptions() }],
+      decision: { chosen: [], comment: "", at: iso(12 * MIN), answers: [{ questionId: "q", options: [0] }], delivery: { state: "sent", retryable: false } },
+    } });
+  }
+  /* «Save change» there is accepted as the server accepts the operator's revision. */
+  if (LEGATUS_STATE && ANSWERED !== null && url.pathname === "/api/projects/decisions" && method === "POST") {
+    const body = JSON.parse(String(init?.body)) as { reviewId: string; answers: Array<{ questionId: string; options: number[] }> };
+    answeredChange = { reviewId: body.reviewId, current: { author: "operator", at: new Date(now * 1_000).toISOString(),
+      chosen: body.answers.map((answer) => ({ questionId: answer.questionId, labels: answer.options.flatMap((index) => answeredOptions()[index]?.label ?? []) })) } };
+    return json({ project: LEGATUS_KEY, decisions: [] });
   }
   if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
     const all = url.searchParams.get("scope") === "all";
