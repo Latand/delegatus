@@ -62,7 +62,8 @@ export async function POST(req: NextRequest) {
         const authorizeUrl = await session.start(body.action === "enable-plan", guard);
         const denied = writeGate(req);
         if (denied) return denied;
-        return keysJson({ authorizeUrl });
+        // The port lets a remote browser's page show its SSH tunnel before the tab opens.
+        return keysJson({ authorizeUrl, callbackPort: session.oauth.callbackPort });
       }
       case "paste":
         // The answer never carries the address; the page reads the outcome from GET.

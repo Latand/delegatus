@@ -47,14 +47,15 @@ export const PROMOTE_ACTION_TIMEOUT_MS = HAND_OVER_BUDGET_MS
   + LEGACY_MIRROR_MAX_MS
   + 2 * CONTAINER_INSPECTION_TIMEOUT_MS;
 
-/* A rollback ends by waiting for the previous release to answer, and that
+/* A rollback waits for the previous release to answer, and that
    release may be restarting: its supervisor brings it back, it waits out any
    fence and then runs its whole activation before the first response. A restart
    on the Docker install answered after about 50s, and healthy startup has taken
    176s at history scale; 30 attempts over 32s gave up in the middle of it. */
 export const ROLLBACK_READINESS_TIMEOUT_MS = 300_000;
-/** The start, the candidate fence and the publication precede the readiness
-    wait, and the host deadline must outlast all of them. */
+/** The host deadline covers the start, the candidate fence, readiness, the
+    writer fence, the retained-incumbent legacy mirror and publication.
+    Recovery can already have the destination on the target. */
 export const ROLLBACK_ACTION_TIMEOUT_MS = ROLLBACK_READINESS_TIMEOUT_MS + 120_000 + LEGACY_MIRROR_MAX_MS;
 
 /** Hot-state wait phases use the adapter's short plain-text format. */

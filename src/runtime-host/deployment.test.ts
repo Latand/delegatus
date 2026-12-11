@@ -569,6 +569,45 @@ test("issue 1077: a first rollback attempt that fails keeps the reason the candi
   } finally { store.close(); }
 });
 
+test("a fenced rollback stays recoverable until its native writer exits", async () => {
+  const store = journal("rollback-native-fence");
+  const adapter = new FakeDeploymentAdapter();
+  adapter.promotedHealth = { ...healthy(stableEndpointForTest()), ok: false, detail: "promoted serving probe failed" };
+  const rollback = adapter.rollback.bind(adapter);
+  const secondAttempt = Promise.withResolvers<void>();
+  let attempts = 0;
+  let writerExited = false;
+  adapter.rollback = async (...args: Parameters<FakeDeploymentAdapter["rollback"]>) => {
+    attempts += 1;
+    if (!writerExited) {
+      if (attempts === 2) secondAttempt.resolve();
+      throw new Error("rollback refused while a native provisioning writer holds the add fence");
+    }
+    return rollback(...args);
+  };
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  try {
+    const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "rollback-native-fence" });
+    if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+    await secondAttempt.promise;
+    expect(store.viewerDeployment(receipt.deploymentId)).toMatchObject({ phase: "rolling-back", terminal: false });
+    expect(adapter.current.revision).toBe("a".repeat(40));
+    writerExited = true;
+
+    const deadline = Date.now() + 4_000;
+    let recovered: ViewerDeploymentStatus | null = null;
+    while (Date.now() < deadline) {
+      recovered = store.viewerDeployment(receipt.deploymentId);
+      if (recovered?.terminal) break;
+      await Bun.sleep(25);
+    }
+    expect(attempts).toBe(3);
+    expect(recovered).toMatchObject({ phase: "rolled-back", terminal: true });
+    expect(recovered?.previous).toBeDefined();
+    expect(adapter.current.revision).toBe(recovered!.previous!.revision);
+  } finally { store.close(); }
+});
+
 test("a promoted verification deadline enters rollback and frees the deployment lane", async () => {
   const store = journal("startup-deadline");
   const adapter = new FakeDeploymentAdapter();
@@ -596,7 +635,7 @@ test("a promoted verification deadline enters rollback and frees the deployment 
    deployed. /app is not live-mounted, so a same-image restart would boot the
    identical stale generation — the exact-SHA contract must instead stage the
    freshly built candidate image as the successor runtime-host generation. */
-test("issue 1268: the predecessor leaves success non-terminal until the staged runtime-host successor takes over", async () => {
+test("runtime-host successor takes over before the Viewer target is promoted", async () => {
   const store = journal("host-successor");
   const adapter = new FakeDeploymentAdapter();
   const handoffs: Array<Record<string, unknown>> = [];
@@ -606,6 +645,8 @@ test("issue 1268: the predecessor leaves success non-terminal until the staged r
       handoffs.push({
         ...context,
         terminalAtHandoff: store.viewerDeployment(context.deploymentId)?.terminal ?? null,
+        phaseAtHandoff: store.viewerDeployment(context.deploymentId)?.phase ?? null,
+        promotedAtHandoff: adapter.calls.some((call) => call.startsWith("promote:")),
         stagedBeforeHandoff: adapter.calls.some((call) => call.startsWith("stage-host-successor:")),
       });
     },
@@ -616,7 +657,7 @@ test("issue 1268: the predecessor leaves success non-terminal until the staged r
   await coordinator.waitForDeployment(receipt.deploymentId);
 
   const handedOff = store.viewerDeployment(receipt.deploymentId);
-  expect(handedOff).toMatchObject({ phase: "host-handoff", terminal: false });
+  expect(handedOff).toMatchObject({ phase: "promoting", terminal: false });
   /* The staged runtime-host generation IS the deployed candidate: its image
      and revision equal the promoted exact SHA, so the next host boot cannot
      resurrect the stale image. */
@@ -630,6 +671,8 @@ test("issue 1268: the predecessor leaves success non-terminal until the staged r
     successor: handedOff?.candidate,
     previous: { image: "agent-log-viewer:node22", revision: null },
     terminalAtHandoff: false,
+    phaseAtHandoff: "promoting",
+    promotedAtHandoff: false,
     stagedBeforeHandoff: true,
   }]);
   /* The handoff never tears down promoted releases: engine hosts owned by
