@@ -1,4 +1,5 @@
 import { float32ToPcm16 } from "@/lib/audio";
+import { dictationBufferSamples } from "./dictationBuffer";
 
 async function prepareWorklet(ctx: AudioContext, maxSamples: number): Promise<AudioWorkletNode | null> {
   if (!ctx.audioWorklet || typeof AudioWorkletNode !== "function") return null;
@@ -21,12 +22,13 @@ async function prepareWorklet(ctx: AudioContext, maxSamples: number): Promise<Au
   }
 }
 
-/** Prepare the recorder beside the token request, before opening the microphone. */
-export function prepareDictationInput(maxSamples: number) {
+/** Prepare the recorder beside the token request, before opening the microphone.
+ * The worklet's bound is the session buffer at the rate the context really runs at. */
+export function prepareDictationInput() {
   let ctx: AudioContext;
   try { ctx = new AudioContext({ sampleRate: 16_000 }); }
   catch { ctx = new AudioContext(); }
-  return { ctx, ready: prepareWorklet(ctx, maxSamples) };
+  return { ctx, ready: prepareWorklet(ctx, dictationBufferSamples(ctx.sampleRate)) };
 }
 
 export class DictationInput {

@@ -80,3 +80,52 @@ test("pipeline_action: a guard field on an action it does not guard leaves the c
   expect(corrected).toMatchObject({ ok: true, replayed: false });
   expect(patched).toHaveLength(1);
 });
+
+test("rotate_orchestrator: a repeat of an accepted, unseated rotation asks the Viewer again under its original project", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const steps = [
+    () => ({ project: "repo-canonical", conversationId: null, seat: null, replayed: false,
+      pending: true, code: "rotation_launch_pending", accepted: true }),
+    () => ({ project: "repo-canonical", conversationId: "conversation_successor", seat: { seatEpoch: 9 }, replayed: true }),
+  ];
+  const bindings = { rotate_orchestrator: async (args: Record<string, unknown>) => {
+    seen.push(args);
+    return steps[Math.min(seen.length - 1, steps.length - 1)]!();
+  } } as unknown as McpToolBindings;
+  const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+  const args = { clientRequestId: "rotation-recovery-key", project: "Display Name", engine: "claude" };
+  const call = () => service.callTool("rotate_orchestrator", args) as Promise<Answer>;
+
+  expect(await call()).toMatchObject({ ok: true, pending: true, code: "rotation_launch_pending", seat: null });
+  // The cached 202 is not the answer: the Viewer is asked again, for the
+  // canonical project the first answer recorded, under the same key.
+  expect(await call()).toMatchObject({ ok: true, conversationId: "conversation_successor", seat: { seatEpoch: 9 } });
+  expect(seen).toHaveLength(2);
+  expect(seen[1]).toMatchObject({ clientRequestId: "rotation-recovery-key", project: "repo-canonical", engine: "claude" });
+  // A settled rotation is idempotent: nothing is dispatched again.
+  expect(await call()).toMatchObject({ ok: true, replayed: true, seat: { seatEpoch: 9 } });
+  expect(seen).toHaveLength(2);
+});
+
+test("rotate_orchestrator: an unknown outcome is asked again, while a refusal and a stuck-intent close stay their answers", async () => {
+  const unknown = serviceFor("rotate_orchestrator", [lostReply, () => ({ project: "proj-a", conversationId: "conversation_x", seat: { seatEpoch: 3 } })]);
+  const unknownArgs = { clientRequestId: "rotation-unknown", project: "proj-a" };
+  expect(await unknown.call(unknownArgs)).toMatchObject({ ok: false, code: "outcome_unknown" });
+  expect(await unknown.call(unknownArgs)).toMatchObject({ ok: true, seat: { seatEpoch: 3 } });
+  expect(await unknown.call(unknownArgs)).toMatchObject({ ok: true, replayed: true });
+  expect(unknown.calls()).toBe(2);
+
+  const refusal = () => { throw new McpToolRefusal("an orchestrator seat transition is already in progress", { code: "seat_intent_in_progress", retryable: false }); };
+  const refused = serviceFor("rotate_orchestrator", [refusal, () => ({ project: "proj-a", seat: { seatEpoch: 4 } })]);
+  const refusedArgs = { clientRequestId: "rotation-refused", project: "proj-a" };
+  expect(await refused.call(refusedArgs)).toMatchObject({ ok: false, code: "seat_intent_in_progress" });
+  expect(await refused.call(refusedArgs)).toMatchObject({ ok: false, code: "seat_intent_in_progress", replayed: true });
+  expect(refused.calls()).toBe(1);
+
+  const close = serviceFor("rotate_orchestrator", [() => ({ project: "proj-a", closed: true, replayed: false, seat: null }), () => ({ closed: false })]);
+  const closeArgs = { clientRequestId: "close-stuck-once", project: "proj-a",
+    closeStuckIntent: { clientRequestId: "seat-autorotate-held", seatEpoch: 4, reason: "Its launch was never sent." } };
+  expect(await close.call(closeArgs)).toMatchObject({ ok: true, closed: true });
+  expect(await close.call(closeArgs)).toMatchObject({ ok: true, closed: true, replayed: true });
+  expect(close.calls()).toBe(1);
+});

@@ -504,6 +504,209 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
   }, 600_000);
 });
 
+describe("a replace refused by a stuck pending intent says what holds the seat", () => {
+  /*
+   * Reported 2026-12-10: the operator pressed Replace orchestrator about ten times on a project whose automatic
+   * quota replacement was stuck pending, and saw nothing. The rotate route answered 409 seat_intent_in_progress
+   * each time and the panel dropped it as «the poll reports it». This case serves the seat read with that pending
+   * automatic replacement, a rotate route that refuses with the blocker the seat command names, and the gone-host
+   * status that offers Rotate. At 390x844 (phone, touch) and 1280x800, in uk and en, it opens the rotation draft,
+   * confirms once and reads the refusal: status first, then the reason, then what clears it, every line whole on
+   * screen, the request and launch ids only in the reason's tooltip. On desktop the same intent then ages past
+   * its bound: the live panel names it as stuck, and «Close the stuck change» needs a confirm with its reason
+   * before it sends exactly one close.
+   *
+   *   CHROME_BIN=<absolute chrome path> LLV_KANBAN_BROWSER_TEST=1 \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "stuck pending intent"
+   *
+   * Frames and readings.json go to $LLV_EVIDENCE_DIR/seat-blocked-refusal, or .artifacts/seat-blocked-refusal.
+   */
+  browserTest("390x844 and 1280x800 in uk and en: one confirm, then the refusal names the holder and what clears it", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-blocked-refusal");
+    fs.mkdirSync(out, { recursive: true });
+    const project = "atlas";
+    const incumbentId = "conversation_blocked_seat_fixture";
+    const incumbentPath = "/transcripts/atlas/blocked-seat-fixture.jsonl";
+    const mandate = "Keep the atlas board moving.";
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+    const designatedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    const transcript = `${JSON.stringify({ timestamp: designatedAt, type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Two lanes wait for review." }] } })}\n`;
+    const holderKey = "seat-autorotate-blocked-fixture";
+    const holderLaunch = "launch_blocked_seat_fixture";
+    /* Ages are taken at each answer, as the seat read does, so a later case is
+       not older than the first. The refusal names an intent ten seconds old,
+       inside the panel's settle window; the desktop step shows the same
+       stranded intent one minute old, which the read still returns before it
+       retires it at two, and the panel then offers the close. */
+    const agedAt = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const blockerAt = (at: string) => ({ clientRequestId: holderKey, seatEpoch: 4, launchId: holderLaunch, designatedAt: at, automatic: true,
+      state: "stranded", clearsAt: new Date(Date.parse(at) + 2 * 60_000).toISOString(), closable: true });
+    let phase: "refused" | "stuck" | "closed" = "refused";
+    const closes: Array<Record<string, unknown>> = [];
+    const seat = { project, seatEpoch: 3, conversationId: incumbentId, path: incumbentPath, mandate, promptVersion: null,
+      predecessorConversationId: null, state: "active", intent: { clientRequestId: "fixture-seat-designation-3", mode: "spawn", launchId: null, error: null },
+      designatedAt, activatedAt: designatedAt };
+    const pendingAt = (at: string) => ({ ...seat, seatEpoch: 4, conversationId: null, path: null, state: "pending", designatedAt: at, activatedAt: null,
+      intent: { clientRequestId: holderKey, mode: "spawn", launchId: holderLaunch, error: null,
+        automaticReplacement: { conversationId: incumbentId, seatEpoch: 3 } } });
+    const row = { root: "claude-projects", name: "blocked-seat-fixture.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", path: incumbentPath, project, title: mandate,
+      mtime: Math.floor(Date.parse(designatedAt) / 1_000) + 60, conversationId: incumbentId };
+    const sent: Array<Record<string, unknown>> = [];
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [row], projectCatalog: [{ project, conversations: 1, smt: row.mtime }],
+        projectCwds: { [project]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} }),
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === incumbentPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": () => {
+        const at = agedAt(phase === "stuck" ? 60_000 : 10_000);
+        return Response.json({ seat,
+        pending: phase === "closed" ? null : pendingAt(at),
+        pendingBlocker: phase === "closed" ? null : blockerAt(at),
+        exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null });
+      },
+      "/api/orchestrator/seat/status": () => Response.json({
+        project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
+        liveness: { lifecycle: "gone", hostState: "gone", silentForMs: DAY_MS },
+        context: { tokens: 180_000, limit: 1_000_000, percent: 18, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null,
+        rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
+          reasons: ["the designated conversation's host is gone"] },
+      }),
+      "/api/orchestrator/seat/transcript": () => Response.json({ conversationId: incumbentId, file: row }),
+      "/api/orchestrator/rotate": async (request: Request) => {
+        if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        const posted = await request.json().catch(() => ({})) as Record<string, unknown>;
+        if (posted.closeStuckIntent) {
+          closes.push(posted);
+          phase = "closed";
+          return Response.json({ ok: true, closed: true, project });
+        }
+        sent.push(posted);
+        const at = agedAt(10_000);
+        return Response.json({ error: "an orchestrator seat transition is already in progress for this project (stranded)",
+          code: "seat_intent_in_progress", admission: "refused", seat: pendingAt(at), blockedBy: blockerAt(at) }, { status: 409 });
+      },
+      "/api/runtime/snapshot": () => Response.json({
+        schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
+        sessions: [{ conversationId: incumbentId, sessionKey: { engine: "claude", sessionId: `${incumbentId}-session` }, hostKind: "claude-broker", host: "dead",
+          turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: "default",
+          parentConversationId: null, flowId: null, workflowId: null, cwd: "/repo/atlas", artifactPath: incumbentPath,
+          capabilities: { steer: false, structuredAttention: true }, activeTurnId: null, pendingReconfigure: null }],
+        attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [],
+      }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      const surfaces = [{ phone: true, width: 390, height: 844 }, { phone: false, width: 1280, height: 800 }] as const;
+      for (const { phone, width, height } of surfaces) for (const lang of ["uk", "en"] as const) {
+        sent.length = 0;
+        closes.length = 0;
+        phase = "refused";
+        const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
+        const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
+        const text = reading.text as Record<string, unknown>;
+        const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${label}: ${what}`); };
+        const words = async (target: Locator) => ((await target.textContent()) ?? "").replace(/\s+/g, " ").trim();
+        const read = async (name: string, target: Locator) => {
+          await target.waitFor({ timeout: 20_000 });
+          const lines = await ink(target);
+          text[name] = lines;
+          if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+            failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+          }
+        };
+        let step = 0;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat-driver=host-gone#p=${project}`,
+          { width, height }, "light", lang, "reduce", phone);
+        const frame = async (name: string) => page.screenshot({ path: path.join(out, `${label}-${++step}-${name}.png`) });
+        try {
+          if (phone) {
+            const card = page.locator(`[data-mobile2-seat-card="${project}"]`);
+            await card.waitFor({ timeout: 30_000 });
+            await card.locator("[data-mobile2-open=seat]").first().click();
+          }
+          const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+          await surface.waitFor({ timeout: 30_000 });
+          await surface.locator("[data-orchestrator-rotate]").first().click();
+          const draft = page.locator(phone ? '[data-mobile2-sheet="rotate"]' : '[data-kanban-seat] [data-orchestrator-draft="rotate"]');
+          await draft.waitFor({ timeout: 20_000 });
+          await draft.locator("[data-orchestrator-confirm]").click();
+          const notice = draft.locator('[data-orchestrator-blocked="stranded"]');
+          await notice.waitFor({ timeout: 15_000 });
+          check(sent.length === 1, `one confirm sent ${sent.length} rotations`);
+          check(await notice.getAttribute("role") === "alert", "the refusal is not announced");
+          const title = notice.locator("p").first();
+          const reason = notice.locator("[data-orchestrator-blocked-reason]");
+          const clears = notice.locator("[data-orchestrator-blocked-clears]");
+          await notice.scrollIntoViewIfNeeded();
+          await read("title", title);
+          await read("reason", reason);
+          await read("clears", clears);
+          check(await words(title) === translate(lang, "orchPanel.blockedTitle"), `the status line reads «${await words(title)}»`);
+          check((await words(reason)).includes(translate(lang, "orchPanel.blocked.stranded")), `the reason reads «${await words(reason)}»`);
+          check(!(await words(notice)).includes(holderKey) && !(await words(notice)).includes(holderLaunch), "the ids are in the text");
+          check(await reason.getAttribute("title") === translate(lang, "orchPanel.blockedIds", { request: holderKey, launch: holderLaunch }),
+            `the tooltip reads «${await reason.getAttribute("title")}»`);
+          check(!(await words(notice)).includes("already in progress"), "the raw route error is shown");
+          check(await notice.locator("[data-orchestrator-close-stuck]").count() === 0, "a close is offered inside the settle window");
+          await frame("refused");
+          if (!phone) {
+            /* The same intent one minute old: the live panel names it as stuck, and the close needs a confirm and a reason. */
+            phase = "stuck";
+            await draft.locator("[data-orchestrator-rotate-cancel]").click();
+            const stuck = page.locator('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+            await stuck.waitFor({ timeout: 30_000 });
+            await read("stuck title", stuck.locator("p").first());
+            check(await words(stuck.locator("p").first()) === translate(lang, "orchPanel.stuckTitle"), "the stuck notice is not titled as stuck");
+            const close = stuck.locator("[data-orchestrator-close-stuck]");
+            await read("close", close);
+            check(await words(close) === translate(lang, "orchPanel.stuckClose"), `the close reads «${await words(close)}»`);
+            await close.click();
+            const reasonField = stuck.locator("[data-orchestrator-close-stuck-reason]");
+            // A textarea carries its prefilled reason as a value, which has no text ink to measure.
+            await reasonField.waitFor({ timeout: 20_000 });
+            const reasonText = (await reasonField.inputValue()).trim();
+            text["close reason"] = reasonText;
+            check(reasonText.length > 0 && await reasonField.isVisible(), "the close confirm has no visible prefilled reason");
+            await read("close confirm", stuck.locator("[data-orchestrator-close-stuck-submit]"));
+            check(closes.length === 0, "opening the confirm closed the intent");
+            await frame("stuck-confirm");
+            await stuck.locator("[data-orchestrator-close-stuck-submit]").click();
+            for (const deadline = Date.now() + 15_000; !closes.length && Date.now() < deadline;) await Bun.sleep(100);
+            const closing = closes[0]?.closeStuckIntent as Record<string, unknown> | undefined;
+            check(closes.length === 1 && closing?.clientRequestId === holderKey && closing.seatEpoch === 4
+              && closing.reason === translate(lang, "orchPanel.stuckReasonDefault"), `the close sent ${JSON.stringify(closes)}`);
+            await page.locator("[data-orchestrator-stuck-intent]").waitFor({ state: "detached", timeout: 30_000 });
+            check(sent.length === 1, `closing sent ${sent.length - 1} more rotations`);
+            await frame("closed");
+          }
+          check(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+          await page.screenshot({ path: path.join(out, `${label}-failed.png`) }).catch(() => undefined);
+        } finally {
+          readings.push(reading);
+          await context.close();
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(4);
+  }, 600_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };
@@ -24295,6 +24498,153 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
   }, 1_800_000);
 });
 
+describe("Legatus «Answered for you»: frames and readings over the real Viewer", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 8, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&answered=<read>`:
+   * the list of Legatus's decisions in the seat's column, in its states
+   * (`list`, one «Why» open, «Change» open under its row, «Change» gone to
+   * Legatus's chat, «It's mine» saved, `empty`, `owner-only`, `failed`, and
+   * `long` with its older page), at 1440, 1200, 1000, 880 and 768 px, in uk and
+   * en, light and dark; 1000 px is shot at 700 px tall. Each frame is read before it is shot: the state's
+   * defining text is on the first screen, every line of the list is whole
+   * inside the column (measured from text ranges), and the row actions overlap
+   * no text. The phone's widths are the phone driver's.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Answered for you"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-screen/answered/` with
+   * `readings-desktop.json`; `LLV_LEGATUS_FRAMES` narrows the run.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "answered");
+  const STATES = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-other-comment", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"], ["long", "long"]] as const;
+  const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
+  const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+  const first = "pr_00000000000000000000000000000006";
+  const second = "pr_00000000000000000000000000000005";
+
+  browserTest("«Answered for you» in the Legatus column, every state, width, language and theme", async () => {
+    const work = path.resolve(".artifacts/legatus-answered-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const [state, read] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-answered-${state}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`, { width, height: width === 1000 ? 700 : 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector('[data-legatus-column] [data-decision-tab="answered"]', { timeout: 20_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="answered"]');
+          await page.waitForSelector("[data-decision-answered] [data-answered-list], [data-decision-answered] [data-answered-state]:not([data-answered-state=loading])", { timeout: 20_000 });
+          const row = (id: string, part: string) => `[data-answered-row="${id}"] ${part}`;
+          /* The list outgrows a screen: its newest row is what the plain list state shows. */
+          let defining = `[data-answered-row="${first}"]`;
+          let expected: string | null = null;
+          if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
+          if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
+          if (state === "change-other") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-other="q"]')); defining = row(first, "[data-answered-amend-hint]"); expected = translate(lang, "proto.q.otherNeedsComment"); }
+          if (state === "change-other-comment") {
+            await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-other="q"]'));
+            await page.fill(row(first, "[data-answered-amend-comment]"), lang === "uk" ? "Чекаємо вікно підтримки: ввечері команда вже поза зв'язком." : "We wait for the support window: the team is offline tonight.");
+            await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
+            defining = row(first, "[data-answered-amend-comment]");
+          }
+          if (state === "change-saved") {
+            await page.click(row(first, "[data-answered-change]"));
+            await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-option="q:1"]'));
+            await page.click(row(first, "[data-answered-amend-save]"));
+            await page.waitForSelector(row(first, "[data-answered-current]"));
+          }
+          if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
+          if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
+          if (state === "empty") { defining = "[data-decision-answered-empty]"; expected = translate(lang, "decisions.answeredEmpty"); }
+          if (state === "owner-only") { defining = '[data-answered-state="owner-only"]'; expected = translate(lang, "decisions.answered.ownerOnly"); }
+          if (state === "failed") { defining = '[data-answered-state="failed"] p'; expected = translate(lang, "decisions.answered.failed"); }
+          if (state === "long") { defining = "[data-answered-older]"; expected = translate(lang, "decisions.answered.older"); }
+          // A save must reveal its whole row without help from the driver.
+          if (state !== "change-saved") {
+            await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+          }
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const region = document.querySelector<HTMLElement>("[data-decision-answered]")!;
+            const frame = region.getBoundingClientRect();
+            const target = region.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            /* Every visible line of text: whole inside the column, unless it is the one truncated place line, which carries its full text as the title. */
+            const cut = [...region.querySelectorAll<HTMLElement>("p, span, time, button, li > div")].filter((node) => node.children.length === 0 && node.textContent?.trim())
+              .filter((node) => !(node.hasAttribute("data-answered-where") && node.getAttribute("title") === node.textContent))
+              .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5 || (node.scrollWidth > node.clientWidth + 0.5 && getComputedStyle(node).overflow !== "visible")))
+              .map((node) => node.textContent ?? "");
+            /* A row action overlaps no other text of its row. Text is read as painted: a clipped line ends at its own box. */
+            const painted = (node: HTMLElement) => {
+              if (getComputedStyle(node).overflowX === "visible") return rects(node);
+              const own = node.getBoundingClientRect();
+              return rects(node).map((r) => ({ left: Math.max(r.left, own.left), right: Math.min(r.right, own.right), top: r.top, bottom: r.bottom })).filter((r) => r.right > r.left);
+            };
+            const overlaps: string[] = [];
+            for (const action of region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")) {
+              const a = action.getBoundingClientRect();
+              const li = action.closest("li")!;
+              for (const other of li.querySelectorAll<HTMLElement>("p, span, time")) {
+                if (action.contains(other) || other.contains(action) || other.children.length) continue;
+                if (painted(other).some((r) => r.left < a.right - 0.5 && r.right > a.left + 0.5 && r.top < a.bottom - 0.5 && r.bottom > a.top + 0.5)) overlaps.push(`${action.textContent} over ${other.textContent}`);
+              }
+            }
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= 0 && box.bottom <= innerHeight && box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5),
+              rows: region.querySelectorAll("[data-answered-row]").length,
+              badges: region.querySelectorAll('[data-answered-row] [data-author-badge="legatus"]').length,
+              whyOpen: region.querySelectorAll("[data-answered-why]").length,
+              actions: [...region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut, overlaps,
+            };
+          }, `${defining}`);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on the first screen`);
+          if (expected !== null && reading.text !== expected) fail(`«${reading.text}», not «${expected}»`);
+          if (reading.rows !== reading.badges) fail(`${reading.rows} rows, ${reading.badges} Legatus badges`);
+          if (reading.whyOpen !== (state === "why" ? 1 : 0)) fail(`${reading.whyOpen} «Why» lines open`);
+          if (reading.actions.some((height) => height < 24)) fail(`a row action under 24 px ${JSON.stringify(reading.actions)}`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          if (reading.overlaps.length) fail(`actions over text ${JSON.stringify(reading.overlaps)}`);
+          if (["list", "why", "change", "chat", "mine"].includes(state) && reading.rows !== 7) fail(`${reading.rows} rows, not 7`);
+          await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+          if (state === "long") {
+            await page.click("[data-answered-older]");
+            await page.waitForFunction(() => document.querySelectorAll("[data-answered-row]").length === 7, null, { timeout: 10_000 });
+            await page.locator("[data-answered-row]").last().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+            await page.waitForTimeout(300);
+            const end = await page.evaluate(() => ({ older: Boolean(document.querySelector("[data-answered-older]")), rows: document.querySelectorAll("[data-answered-row]").length }));
+            readings[`${name}-older`] = end;
+            if (end.older) fail("«Show older» stays after the last page");
+            await page.screenshot({ path: path.join(OUT, `${name}-older.png`) });
+          }
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("attention auto resolve", () => {
   /*
    * docs/design/attention-auto-resolve.md, over `needsYouPanel.fixture.tsx`
@@ -47083,7 +47433,10 @@ describe("the Settings window", () => {
 });
 
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
-   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
+   screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
+   Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
   browserTest("every account state and the way back render whole on the desktop", async () => {
@@ -49251,7 +49604,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
     { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
-    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: the critic and the orchestrator still need Claude", uk: "Ролі · лише Antigravity: критикові й оркестратору ще потрібен Claude" } },
+    { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
     { token: "roles-changed", label: { en: "Roles · Builder pointed at Antigravity, which is not signed in", uk: "Ролі · розробника призначено на Antigravity, де входу немає" } },

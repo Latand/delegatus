@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { NextRequest } from "next/server";
 
+import { CAP_SECONDS } from "@/lib/dictationTimer";
+import { SONIOX_STREAM_LIMIT_S } from "@/lib/transcribe/sonioxLive";
 import { POST } from "./route";
 
 const originalConfigHome = process.env.XDG_CONFIG_HOME;
@@ -77,11 +79,11 @@ describe("/api/transcribe/token — soniox temporary keys (#1020)", () => {
     });
     const body = JSON.parse(String(init.body)) as { expires_in_seconds: number; max_session_duration_seconds: number };
     /* Both are inside the documented ranges, and the session cap covers a
-       full-length recording. */
+       full-length recording plus its drain, inside the shortest documented stream limit. */
     expect(body.expires_in_seconds).toBeGreaterThan(45);
     expect(body.expires_in_seconds).toBeLessThanOrEqual(3600);
-    expect(body.max_session_duration_seconds).toBeGreaterThanOrEqual(600);
-    expect(body.max_session_duration_seconds).toBeLessThanOrEqual(18_000);
+    expect(body.max_session_duration_seconds).toBeGreaterThanOrEqual(CAP_SECONDS + 10);
+    expect(body.max_session_duration_seconds).toBeLessThanOrEqual(SONIOX_STREAM_LIMIT_S);
   });
 
   test("reads the key from the config file the operator writes", async () => {

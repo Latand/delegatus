@@ -11,8 +11,8 @@ import {
 } from "./dictationTimer";
 
 describe("dictation cap constants and derived values", () => {
-  test("the cap is ten minutes", () => {
-    expect(CAP_SECONDS).toBe(600);
+  test("the cap is one hour", () => {
+    expect(CAP_SECONDS).toBe(3600);
   });
 
   test("remaining counts down and never goes negative", () => {
@@ -23,8 +23,8 @@ describe("dictation cap constants and derived values", () => {
   });
 
   test("leads clamp to the full minute/half-minute at the real cap", () => {
-    expect(warnLead(600)).toBe(60);
-    expect(pingLead(600)).toBe(30);
+    expect(warnLead(CAP_SECONDS)).toBe(60);
+    expect(pingLead(CAP_SECONDS)).toBe(30);
   });
 
   test("leads shrink for a short dev cap so every cue still fires", () => {
@@ -77,6 +77,10 @@ describe("dictationCues fire once at their threshold crossing", () => {
 
   test("each cue fires exactly once across a 600s recording", () => {
     expect(tally(600)).toEqual({ warn: 1, ping: 1, capped: 1 });
+  });
+
+  test("each cue fires exactly once across a one-hour recording", () => {
+    expect(tally(CAP_SECONDS)).toEqual({ warn: 1, ping: 1, capped: 1 });
   });
 
   test("each cue fires exactly once across a short dev cap too", () => {

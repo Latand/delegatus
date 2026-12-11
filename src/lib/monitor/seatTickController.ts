@@ -1284,7 +1284,7 @@ async function reconcileOutstandingWake(context: {
        still the one it was prepared for. A row that moved on belongs to the
        controller that moved it; a seat that moved is the next check's to
        release. */
-    if (context.refreshWake && state.accounting && !wake.dispatch?.legacy) {
+    if (context.refreshWake && state.accounting) {
       const payload = await context.refreshWake(state, wake);
       const accounting = tickAccounting(state.accounting.filename, context.project);
       const fresh = accounting.readState();
@@ -1511,8 +1511,8 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
  * controller imports, must not reference it at all. */
 const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
   (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
-const reconcileQuotaPendingRotation = async (project: string) =>
-  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project);
+const reconcileQuotaPendingRotation = async (project: string, admission?: Pick<import("@/lib/orchestrator/seatCommand").SeatLaunchAdmission, "replacementHold">) =>
+  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project, undefined, admission);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
 const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
 
@@ -2041,11 +2041,38 @@ async function check(
     await seatTickMutation("writeState", () => writeState(canonical, { ...fresh, hostRecovery: record }));
   };
   const tellRecovery = async (record: SeatHostRecovery) => {
-    if (record.told) return;
+    // An accepted launch still settling has no outcome to tell yet; its
+    // reconciliation tells the settled record once.
+    if (record.told || record.launchPending) return;
     try {
       if (ensureCard(canonical, seatHostRecoveryCard(record, operatorLocale() === "en" ? "en" : "uk", revivalCardContext(record)), record.at))
         await persistRecovery({ ...record, told: true });
     } catch { /* The durable notice is retried by the next ordinary check. */ }
+  };
+  const reconcilePendingHostRotation = async (): Promise<void> => {
+    const stored = readState(canonical).hostRecovery;
+    if (!stored || stored.state !== "pending" || stored.launchPending !== true) return;
+    const slots = sources.seatFor(canonical);
+    const key = stored.id;
+    if (slots.pending?.intent?.clientRequestId === key) return;
+    const terminal = slots.history?.find(row => row.seat.intent?.clientRequestId === key && row.reason === "terminal_error");
+    const active = slots.active;
+    let settled: SeatHostRecovery | null = null;
+    if (active?.intent?.clientRequestId === key && active.seatEpoch > stored.seatEpoch) {
+      settled = { ...stored, state: "rotated", at: new Date(sources.now()).toISOString(), told: false,
+        detail: "host-loss replacement settled and the successor took the seat" };
+    } else if (terminal) {
+      settled = { ...stored, state: "failed", at: new Date(sources.now()).toISOString(), told: false,
+        detail: terminal.seat.intent.error ?? "host-loss replacement ended without activating a successor" };
+    } else if (!active || active.seatEpoch !== stored.seatEpoch || active.conversationId !== stored.conversationId) {
+      settled = { ...stored, state: "superseded", at: new Date(sources.now()).toISOString(), told: false,
+        detail: "the incumbent changed before host-loss replacement settled" };
+    }
+    if (!settled) return;
+    delete settled.launchPending;
+    await persistRecovery(settled);
+    await tellRecovery(settled);
+    recoveryDetail = `seat host recovery: ${settled.state}; ${settled.detail}`;
   };
   const owedNotice = readState(canonical).hostRecovery;
   if (owedNotice) await tellRecovery(owedNotice);
@@ -2082,7 +2109,16 @@ async function check(
         handoffNotes: response && wakeResponseRecoveryKey(response) === clientMessageId
           ? `A delivered wake in the previous seat remains unanswered (operation ${response.operationId}). Read that seat's transcript and continue the original request from its existing results. Undelivered work remains owed.`
           : "The designated session could not publish a replacement host. Undelivered wakes remain owed." }, undefined, null,
-      { autonomous: true, automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch }, replacementHold });
+      { autonomous: true, seatRecovery: true,
+        automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch,
+          recheckCapacity: true, capacityPolicy: "headroom" }, replacementHold });
+      if (result.body.code === "rotation_launch_pending") {
+        record.state = "pending";
+        record.launchPending = true;
+        record.detail = "successor launch accepted; waiting for its receipt to settle";
+        await persistRecovery(record);
+        return;
+      }
       record.state = result.body.code === "incumbent_changed" ? "superseded"
         : settledHold && result.body.code === "rotation_turn_unsettled" ? "pending"
         : result.status >= 200 && result.status < 300 && result.body.ok !== false ? "rotated" : "failed";
@@ -2612,6 +2648,7 @@ async function check(
     await seatTickMutation("writeState", () => writeState(canonical, opened));
   }
   if (openingSeat?.conversationId) {
+    await reconcilePendingHostRotation();
     const reachability = await hostReachabilityFor({ ...openingSeat, conversationId: openingSeat.conversationId });
     openingReachability = { conversationId: openingSeat.conversationId, seatEpoch: openingSeat.seatEpoch, observation: reachability };
     if (!opened.unreachableSince && reachability.deadHost && reachability.current()) {

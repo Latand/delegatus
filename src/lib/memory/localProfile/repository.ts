@@ -8,7 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { statePath } from "@/lib/configDir";
-import { PROFILE_REF, ProfileError } from "./format";
+import { PROFILE_REF, ProfileError, parseProfileTree } from "./format";
 
 const ZERO = "0".repeat(40);
 export const objectId = /^[a-f0-9]{40}$/u;
@@ -26,7 +26,7 @@ export class ProfileRepository {
   }
 
   /** Git sees no ambient repository, templates, identities, signing settings or hooks. */
-  private git(args: string[], input: string | Buffer = "", directory = this.directory): Promise<string> {
+  private git(args: string[], input: string | Buffer = "", directory = this.directory, trim = true): Promise<string> {
     const remaining = this.deadline - Date.now();
     if (remaining <= 0) throw new ProfileError("git_deadline", 503);
     return new Promise((resolve, reject) => {
@@ -36,7 +36,7 @@ export class ProfileRepository {
           GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1",
           ...controllerCommitIdentityEnv(), NODE_ENV: process.env.NODE_ENV },
       }, (error, stdout) => {
-        if (!error) resolve(stdout.trimEnd());
+        if (!error) resolve(trim ? stdout.trimEnd() : stdout);
         else reject(new ProfileError(error.killed ? "git_deadline" : "git_" + args[0].replaceAll("-", "_"), 503));
       });
       // An early Git refusal also closes stdin. The completion callback owns its verdict.
@@ -142,27 +142,72 @@ export class ProfileRepository {
     return this.history(cursor ?? head);
   }
 
+  async remoteUrls() {
+    const remotes = (await this.git(["remote"])).split("\n").filter(Boolean);
+    const urls = new Set<string>();
+    for (const name of remotes) {
+      for (const flags of [[], ["--push"]]) {
+        const values = await this.git(["remote", "get-url", "--all", ...flags, "--", name]);
+        for (const value of values.split("\n")) urls.add(value);
+      }
+    }
+    return [...urls].sort();
+  }
+
+  /** Read one immutable commit. Batch blob reads preserve embedded and trailing whitespace. */
+  async profileTree(head: string) {
+    if (!objectId.test(head)) throw new ProfileError("invalid_binding", 500);
+    const listing = await this.git(["ls-tree", "-rz", head]);
+    const entries = listing.split("\0").filter(Boolean).map(line => {
+      const match = /^100644 blob ([a-f0-9]{40})\t(.+)$/u.exec(line);
+      if (!match) throw new ProfileError("invalid_tree", 422);
+      return { hash: match[1], file: match[2] };
+    });
+    const files = new Map<string, string>();
+    for (let offset = 0; offset < entries.length; offset += 128) {
+      const batch = entries.slice(offset, offset + 128);
+      const bytes = Buffer.from(await this.git(["cat-file", "--batch"], batch.map(e => e.hash).join("\n") + "\n", this.directory, false));
+      let cursor = 0;
+      for (const { hash, file } of batch) {
+        const end = bytes.indexOf(10, cursor);
+        const header = bytes.toString("ascii", cursor, end).split(" ");
+        const size = Number(header[2]);
+        if (header[0] !== hash || header[1] !== "blob" || !Number.isSafeInteger(size) || size < 0 || end + size >= bytes.length)
+          throw new ProfileError("invalid_tree", 422);
+        const text = bytes.toString("utf8", end + 1, end + 1 + size);
+        if (blobId(text) !== hash) throw new ProfileError("invalid_tree", 422);
+        files.set(file, text);
+        cursor = end + size + 2;
+      }
+    }
+    return parseProfileTree(files);
+  }
+
   async bundle(): Promise<Response> {
     const temp = await mkdtemp(path.join(this.directory, "export-"));
     const file = path.join(temp, "profile.bundle");
     try {
       await this.git(["bundle", "create", file, PROFILE_REF]);
       await chmod(file, 0o600);
-      const stream = createReadStream(file);
-      stream.once("close", () => { void rm(temp, { recursive: true, force: true }).catch(() => {}); });
-      const reader = Readable.toWeb(stream).getReader();
-      const body = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          const chunk = await reader.read();
-          if (chunk.done) controller.close();
-          else controller.enqueue(chunk.value);
-        },
-        cancel(reason) { return reader.cancel(reason); },
-      });
-      return new Response(body, { headers: {
-        "Cache-Control": "no-store", "Content-Type": "application/octet-stream",
-        "Content-Disposition": 'attachment; filename="memory-profile.bundle"',
-      } });
+      return bundleResponse(file, temp);
     } catch (error) { await rm(temp, { recursive: true, force: true }); throw error; }
   }
+}
+
+export function bundleResponse(file: string, temp: string) {
+  const stream = createReadStream(file);
+  stream.once("close", () => { void rm(temp, { recursive: true, force: true }).catch(() => {}); });
+  const reader = Readable.toWeb(stream).getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const chunk = await reader.read();
+      if (chunk.done) controller.close();
+      else controller.enqueue(chunk.value);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+  return new Response(body, { headers: {
+    "Cache-Control": "no-store", "Content-Type": "application/octet-stream",
+    "Content-Disposition": 'attachment; filename="memory-profile.bundle"',
+  } });
 }

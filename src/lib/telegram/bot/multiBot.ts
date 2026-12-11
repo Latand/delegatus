@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import type { TelegramBotRefusal, TelegramChatBot, TelegramLastDelivery, TelegramPostingBot } from "./contracts";
+import { TELEGRAM_BOT_ERROR_TEXT, type TelegramBotRefusal, type TelegramChatBot, type TelegramLastDelivery, type TelegramPostingBot } from "./contracts";
 import { scrubTelegramDiagnostic } from "./diagnostics";
 import { adaptTelegramLinks } from "./plainText";
 import { TelegramBotError, sendFailure } from "./errors";
@@ -26,7 +26,8 @@ export type PostingBot = TelegramPostingBot & { id: string; transport: BotTransp
 export type BotAttempt = TelegramBotRefusal & { botId: string };
 export type Membership = Omit<TelegramChatBot, "name" | "username" | "assigned"> & { expiresAt: string; source: "check" | "refusal" | "update" };
 export const publicBot = (b: Pick<PostingBot, "name" | "username">) => ({ name: b.name, username: b.username });
-export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, source, at }) => ({ bot, code, reason, source, at,
+export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, retryAfterSeconds, source, at }) => ({ bot, code, reason,
+  ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}), source, at,
   ...(botId.startsWith("clone:") ? { clone: true as const } : {}) }));
 const mayFallback = (r: BotCallResult, code: string) => !r.ok && (r.classified ? r.classified.fallback : r.kind === "http"
   && ["forbidden", "bot_not_in_chat", "not_enough_rights", "token_rejected"].includes(code));
@@ -67,7 +68,7 @@ export class BotSelector {
       let member: boolean | null = null;
       let reason: string | null = null;
       if (!result.ok) {
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
         if (!mayFallback(result, error.code)) return null;
         reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
@@ -89,7 +90,7 @@ export class BotSelector {
           const full = await bot.transport.call<{ permissions?: Record<string, unknown> }>("getChat", { chat_id: Number(chat.chatId) }, { timeoutMs: 5000 });
           if (full.ok) rights = full.result?.permissions ?? {};
           else {
-            const error = sendFailure(full, chat);
+            const error = sendFailure(full);
             if (error.code === "token_rejected") { await this.rejectToken(bot); return null; }
             if (!mayFallback(full, error.code)) return null;
             reason = error.code === "not_enough_rights" ? "not_enough_rights" : "bot_not_in_chat";
@@ -284,7 +285,9 @@ export class BotSelector {
       }
     };
     const record = async (bot: Pick<PostingBot, "id" | "name" | "username">, error: TelegramBotError, source: "send" | "check") => {
-      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code, reason: scrubTelegramDiagnostic(error.message), source, at: this.now().toISOString() };
+      const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
+        reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+        ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}), source, at: this.now().toISOString() };
       const previous = attempts.findIndex(a => a.botId === bot.id);
       if (previous < 0) attempts.push(refusal); else attempts[previous] = refusal;
       // The next bot is unreachable until this transaction has committed.
@@ -334,7 +337,7 @@ export class BotSelector {
         if (!result.ok) {
           if (result.kind === "network_failed" || result.kind === "timed_out") await delivery("uncertain");
           else {
-            const error = sendFailure(result, chat);
+            const error = sendFailure(result);
             await record(selected, error, "send");
             if (!selected.clone && mayFallback(result, error.code)) await refreshRefusal(selected, result, error);
             await delivery("refused");
@@ -476,7 +479,7 @@ export class BotSelector {
           return result;
         }
         if (result.migrateToChatId) { retryBot = bot.id; return result; }
-        const error = sendFailure(result, chat);
+        const error = sendFailure(result);
         if (!mayFallback(result, error.code)) {
           await record(bot, error, "send");
           await delivery("refused");
@@ -506,7 +509,9 @@ export class BotSelector {
             const error = cause instanceof TelegramBotError ? cause : new TelegramBotError("chat_not_allowed", "posting permission changed");
             const bot = { id: route.id, name: route.name, username: null };
             const refusal: BotAttempt = { botId: bot.id, bot: publicBot(bot), code: error.code,
-              reason: scrubTelegramDiagnostic(error.message), source: "check", at: this.now().toISOString() };
+              reason: error.code === "rate_limited" ? TELEGRAM_BOT_ERROR_TEXT.rate_limited : scrubTelegramDiagnostic(error.message),
+              ...(error.extra.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.extra.retryAfterSeconds } : {}),
+              source: "check", at: this.now().toISOString() };
             attempts.push(refusal);
             try {
               await outboundState(this.store.filename, true, db => {
