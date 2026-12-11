@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { FRONTEND_GUIDANCE, resolveRole } from "@/lib/roles/registry";
+import { FRONTEND_GUIDANCE, listRoles, resolveRole, roleFenceBlock, roleScaffoldBody, validateRoleParams } from "@/lib/roles/registry";
 import { ROLE_VARIANT_IDS } from "@/lib/roles/types";
 import { VARIANT_PARAMS } from "@/lib/roles/paramConfig";
 import { MAX_SCAFFOLD_LENGTH, saveRoleOverrides } from "@/lib/roles/store";
@@ -254,6 +254,34 @@ test("every shipped role and variant scaffold fits the stage cap untruncated", (
       if (definition.id === "maintainer") continue; // not a pipeline role
       expect(scaffold).toContain("16. Leave the checkout as you found it");
       expect(MAX_SCAFFOLD_LENGTH - scaffold.length).toBeGreaterThan(200);
+    }
+  }
+});
+
+/* The roles a UI lane runs carry the rendered rules, the visual critic's
+   counted rules or the builders' self-check, and sit closest to the cap
+   (docs/design/visual-critic-slop-patterns.md §1.2). Each renders whole, with
+   its default and with short parameter values, in every mode it can take: a
+   builder in every mode and domain, the others in every option they select. */
+test("roles a UI lane runs render whole under the stage cap in every mode", () => {
+  for (const roleId of ["visual-critic", "architect", "reviewer", "builder"]) {
+    const definition = listRoles().find((role) => role.id === roleId)!;
+    const options = (key: string) => definition.parameters.find((parameter) => parameter.key === key)?.options ?? [];
+    const choices: Record<string, string>[] = roleId === "builder"
+      ? options("mode").flatMap((mode) => options("domain").map((domain) => ({ mode, domain })))
+      : definition.parameters.filter((parameter) => parameter.kind === "select")
+        .flatMap((parameter) => (parameter.options ?? []).map((option) => ({ [parameter.key]: option })));
+    const short = Object.fromEntries(definition.parameters.filter((parameter) => parameter.kind === "text").map((parameter) => [parameter.key, "x"]));
+    for (const chosen of [{}, ...choices]) {
+      for (const params of [chosen, { ...chosen, ...short }]) {
+        const values = validateRoleParams(definition, params, { requireRequired: false });
+        if (!values.ok) throw new Error(values.error);
+        const looked = pipelineRoleLookup(roleId, params);
+        expect(looked?.parameterOverflow).toBeUndefined();
+        /* Untrimmed: the stored scaffold is the whole body and its fences. */
+        expect(looked?.promptScaffold).toBe(roleScaffoldBody(definition, values.value) + roleFenceBlock(definition));
+        expect(looked!.promptScaffold!.length).toBeLessThanOrEqual(MAX_SCAFFOLD_LENGTH);
+      }
     }
   }
 });

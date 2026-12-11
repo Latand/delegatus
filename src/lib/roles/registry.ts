@@ -114,6 +114,12 @@ export const APPLY_FIXES_GUIDANCE = `Fix round: your brief is a list of findings
     rules, which a prototype-mode Builder reads too. */
 export const FRONTEND_GUIDANCE = "UI work: follow the approved interaction and visual contract, preserve accessible semantics and responsive behaviour, and keep every language the project ships in step. Reuse the colours, type, spacing and components the surrounding UI already uses; add no new colour, font, pill or card shape, or decorative label the brief does not ask for.";
 
+/** The builder's side of the visual critic's counted rules
+    (docs/design/visual-critic-slop-patterns.md §5.5). Prototype mode and a
+    frontend builder read it; a fix round gets the critic's findings instead
+    and has no room under the scaffold cap. */
+const VISUAL_SELF_CHECK = "Before you hand over, count on each changed screen what the visual critic measures: three or more identical sibling boxes, a box inside a box, one action label more than three times, a second filled primary, a value shown twice, a zero count, an id or path, a value the surrounding UI does not use, decorative gradient, glow, blur or eyebrow label, and new chrome; keep each only where the brief asks for it.";
+
 /** The builder's opening as a fix round reads it: the fix-round paragraph
     carries its own finish line. */
 const BUILDER_REVIEW_LINE = `${BUILDER_FINISH_LINE} Review your own diff before you finish and report the verification evidence. `;
@@ -138,9 +144,10 @@ export function roleScaffoldBody(definition: RoleDefinition, params: RoleParamVa
   if (definition.id !== "builder") return rendered;
   const fixRound = params.mode === "apply-fixes";
   const frontend = params.domain === "frontend";
+  const renderedGuidance = fixRound ? RENDERED_RULES : `${RENDERED_RULES}\n${VISUAL_SELF_CHECK}`;
   const guidance = [
     ...(fixRound ? [APPLY_FIXES_GUIDANCE] : []),
-    ...(frontend ? [`${FRONTEND_GUIDANCE}\n${RENDERED_RULES}`] : params.mode === "prototype" ? [RENDERED_RULES] : []),
+    ...(frontend ? [`${FRONTEND_GUIDANCE}\n${renderedGuidance}`] : params.mode === "prototype" ? [renderedGuidance] : []),
   ];
   /* A fix round has one finish line, scoped to its findings. */
   const body = fixRound ? rendered.replace(BUILDER_REVIEW_LINE, "") : rendered;

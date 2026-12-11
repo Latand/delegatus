@@ -752,6 +752,17 @@ them.
 
 ## Operator decisions
 
+**Answered on 2026-12-09.** Q1: option 1. Q2: the operator chose that any
+breach blocks, counted or seen: a counted breach is a blocking finding unless
+an exemption named in the rule text applies, and an observation no rule
+counts also stays a blocking finding that names its frame and what the
+operator sees; there is no non-blocking note class. The critic's text gains
+one closing sentence for this. Q3 to Q6: option 1 each, so no driver code and
+no comparison module now, and this project's own preferences live in its
+learned rules. The build places the "today" frames of §5.2 in a `today/`
+subdirectory, because publishing refuses a top-level frame that names no
+variant (`src/lib/prototypeReview/input.ts`).
+
 Each question has one recommended option. Q1, Q2 and Q6 shape the prompt
 change. Q3 to Q5 shape whether any driver code is written.
 

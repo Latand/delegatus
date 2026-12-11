@@ -174,7 +174,7 @@ export function renderStagePrompt(
     ...(context?.handoffDigest ? ["", "Source conversation handoff digest:", context.handoffDigest] : []),
     ...roleContext,
     ...(PROTOTYPE_STAGE_ROLES.includes(role.roleId)
-      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment."]
+      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. Name each frame v<N>-<state>-<width>-<lang>-<theme>.png; where the surface exists today, also frame it as it is now as today-<state>-<width>-<lang>-<theme>.png in a today/ subdirectory, which publishing skips and the critic compares against. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment."]
       : []),
     access,
     hostAccess,
