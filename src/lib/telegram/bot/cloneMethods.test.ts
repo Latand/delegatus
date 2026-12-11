@@ -19,6 +19,8 @@ import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, sendAsClone } from "@/lib/externalRelay/cloneSend";
 import { publishedRelayReference } from "@/lib/externalRelay/publishedReferences";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { externalRelayFile, updateRelayStore, writeRelayFile } from "@/lib/externalRelay/store";
 import { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
@@ -40,6 +42,7 @@ let answer: () => { status?: number; body?: unknown; drop?: boolean };
 let pdf: string, photo: string, descriptors: number, rightsReads: number;
 let relayRequests: Array<string | undefined>;
 let advertised: boolean, limitsPresent: boolean;
+let publicationFeature: boolean;
 let targetCatalog: ReturnType<typeof cloneTargets>;
 let beforeReply: (() => Promise<void>) | null;
 let onUploadDisconnect: (() => void) | null;
@@ -50,6 +53,7 @@ beforeEach(async () => {
   onUploadDisconnect = null;
   advertised = true;
   limitsPresent = true;
+  publicationFeature = false;
   targetCatalog = cloneTargets();
   const home = path.join(root, String(++sequence), "home"), state = path.join(root, String(sequence), "state"); process.env.LLV_STATE_DIR = state;
   answer = () => ({ body: { ...cloneReceipt(100 + sends.length), message_ids: [100 + sends.length] } });
@@ -58,7 +62,7 @@ beforeEach(async () => {
     req.socket.once("close", () => onUploadDisconnect?.());
     if (req.url === "/.well-known/delegatus-relay.json") {
       descriptors++; const descriptor = cloneMethodDescriptor(server.origin, limits);
-      return { body: { ...descriptor, features: advertised ? ["clone_send_methods"] : [], limits: limitsPresent ? descriptor.limits : relay.limits } };
+      return { body: { ...descriptor, features: [...(advertised ? ["clone_send_methods"] : []), ...(publicationFeature ? ["relay_publication_kind"] : [])], limits: limitsPresent ? descriptor.limits : relay.limits } };
     }
     if (req.url!.includes("include=rights")) { rightsReads++; return { body: { chats: [{ chat_id: group.id, send_rights: rights }], next_cursor: null } }; }
     if (req.url!.includes("include=chats")) return { body: targetCatalog };
@@ -84,6 +88,7 @@ beforeEach(async () => {
   relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    supportsPublicationKind: route => directory.supportsPublicationKind(route),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
@@ -276,7 +281,7 @@ test("a fresh relay descriptor enables retry of a refused Office send under the 
   expect(sends[0]!.files.get("document")).toMatchObject({ name: office.filename, type: mime });
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test("a clone-only Office send retains the multipart size refusal after local fallback fails", async () => {
+test("a clone-only Office send identifies the multipart request size cap after local fallback fails", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   limits.files.document.mime_types.push(officeFormats[0][1]);
   limits.max_body_bytes = 1;
@@ -284,9 +289,12 @@ test("a clone-only Office send retains the multipart size refusal after local fa
   await expect(service.sendDocument({ ...common("oversize-envelope"), document: officeFile("xlsx") })).rejects.toMatchObject({
     code: "document_too_large",
     message: "The multipart upload exceeds the clone relay's request size limit.",
-    extra: { refusals: [expect.objectContaining({ code: "document_too_large", source: "send" })] },
+    extra: { refusals: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })] },
   });
-  expect(store.sendRow("document:fixture-writer", "oversize-envelope")).toMatchObject({ state: "failed", errorCode: "document_too_large", messageIds: [] });
+  expect(store.sendRow("document:fixture-writer", "oversize-envelope")).toMatchObject({
+    state: "failed", errorCode: "document_too_large", messageIds: [],
+    attempts: [expect.objectContaining({ code: "document_too_large", reason: "The multipart upload exceeds the clone relay's request size limit.", source: "send" })],
+  });
   expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]);
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
@@ -380,15 +388,60 @@ test.each(documentGateCases.flatMap(([mode, code]) => [
     expect(sends).toEqual([]);
     expect(bot.callsOf("sendDocument")).toHaveLength(0);
   });
-test("document pixel-limit refusal names the attachment and dimension check", async () => {
+test("document pixel-limit refusal identifies the document dimension check", async () => {
   bot.handlers.getChatMember = () => ok({ status: "kicked" });
   const [extension, mime] = officeFormats[0]; limits.files.document.mime_types.push(mime);
   limits.files.document.max_pixels = 20_000_000;
+  const sendClone = spyOn(port, "send");
   await expect(service.sendDocument({ ...common("document-pixel-limit"), document: officeFile(extension) })).rejects.toMatchObject({
-    code: "photo_invalid", message: expect.stringContaining("The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read."),
+    code: "photo_invalid", message: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+    extra: { refusals: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })] },
   });
+  expect(store.sendRow("document:fixture-writer", "document-pixel-limit")).toMatchObject({
+    state: "failed", errorCode: "photo_invalid", messageIds: [],
+    attempts: [expect.objectContaining({ code: "photo_invalid", reason: "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.", source: "send" })],
+  });
+  expect(sendClone).toHaveBeenCalledTimes(0);
   expect(sends).toEqual([]); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
+test.each(["multipart", "pixels"] as const)("the clone transport retains the internal %s diagnostic before public classification", async mode => {
+  const [extension, mime] = officeFormats[0];
+  limits.files.document.mime_types.push(mime);
+  if (mode === "multipart") limits.max_body_bytes = 1;
+  else limits.files.document.max_pixels = 20_000_000;
+  const route = await port.route(String(group.id), { discoverFileCapabilities: true });
+  if (!route) throw new Error("Expected a fixture clone route");
+  const persistKey = spyOn({ persist: async () => {} }, "persist");
+  const sendClone = spyOn(port, "send");
+  const transport = cloneTransport(port, route, "fixture-writer", `internal-${mode}`, async () => {}, persistKey);
+  const result = await transport.call("sendDocument", {
+    chat_id: group.id,
+    document: new File([Uint8Array.from(officeZip(officeParts(extension)))], `report.${extension}`, { type: mime }),
+  });
+  expect(result).toMatchObject({
+    ok: false,
+    description: mode === "multipart" ? "The multipart upload exceeds the clone relay's request size limit."
+      : "The document attachment exceeds the clone relay's pixel limit or its dimensions could not be read.",
+    classified: { code: mode === "multipart" ? "document_too_large" : "photo_invalid", fallback: false },
+  });
+  expect(persistKey).toHaveBeenCalledTimes(0);
+  expect(sendClone).toHaveBeenCalledTimes(0);
+  expect(sends).toEqual([]);
+});
+test("an owner clone without either advertised method refuses without trying the Bot API", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  limits.methods = ["sendPhoto"];
+  const input = { clientRequestId: "owner-without-text-method", message: { markdown: "Decision", images: [] } };
+  try {
+    await expect(service.sendOwnerReview(input)).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
+});
+
 test("a rate-limited review resumes only the original clone and exact part plan", async () => {
   const id = "700000106";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
@@ -412,6 +465,84 @@ test("a rate-limited review resumes only the original clone and exact part plan"
   await expect(sendReview()).resolves.toMatchObject({ messageIds: [101, 103] });
   expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
   expect(sends[2]!.input.chat_id).toBe(Number(id));
+});
+test("a rich owner review restores its per-part wire plan after publication capability changes", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const original = [
+    { markdown: "Confirmed review prefix", plainText: "Confirmed review prefix", images: [] as Array<{ id: string; blob: Blob }> },
+    { markdown: "Original review continuation", plainText: "Original review continuation", images: [] as Array<{ id: string; blob: Blob }> },
+  ];
+  const submit = (parts = original) => service.sendOwnerReview({ clientRequestId: "marked-rich-review", publicationKind: "form",
+    message: parts[0]!, cloneParts: async () => parts });
+  answer = () => sends.length === 1 ? { body: cloneReceipt(102) }
+    : { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    const saved = store.sendRow("prototype-review", "marked-rich-review")!.resumePlan!;
+    expect(JSON.parse(saved)).toMatchObject({ kind: "rich-review", method: "sendRichMessage", publicationMarked: [true, true],
+      parts: [{ markdown: "Confirmed review prefix" }, { markdown: "Original review continuation" }] });
+    const confirmedPrefix = sends[0]!;
+    const limitedContinuation = sends[1]!;
+    expect(confirmedPrefix.input.publication_kind).toBe("form");
+    expect(limitedContinuation.input.publication_kind).toBe("form");
+    expect(store.sendRow("prototype-review", "marked-rich-review")?.messageIds).toEqual([102]);
+
+    publicationFeature = false;
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    answer = () => ({ body: cloneReceipt(103) });
+    await expect(submit([{ ...original[0]!, markdown: "Changed prefix output" },
+      { ...original[1]!, markdown: "Changed continuation output" }])).resolves.toMatchObject({ messageIds: [102, 103] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(limitedContinuation.input);
+    expect(sends[2]!.raw).toEqual(limitedContinuation.raw);
+    expect(sends[2]!.input).toMatchObject({ rich_message: { markdown: "Original review continuation" } });
+  } finally { known.mockRestore(); }
+});
+test("a same-key report retry restores the persisted publication fallback key", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  publicationFeature = true;
+  now += 16 * 60_000;
+  const chat = relay.owner.id;
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  const ownerRoute = await directory.route(chat, { discoverFileCapabilities: true });
+  expect(ownerRoute).toMatchObject({ privateChat: true });
+  expect(ownerRoute && directory.supportsPublicationKind(ownerRoute)).toBe(true);
+  const submit = () => service.send({ conversationId: "fixture-writer", clientRequestId: "report-publication-retry",
+    chat: "owner-inbox", text: "[Person](tg://user?id=7) report", publicationKind: "report" });
+  answer = () => sends.length === 1
+    ? { status: 400, body: { error: { code: "malformed", key_state: "unused" } } }
+    : sends.length === 2 ? { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } }
+      : { body: cloneReceipt(104) };
+  try {
+    await expect(submit()).rejects.toMatchObject({ code: "rate_limited" });
+    expect(sends).toHaveLength(2);
+    expect(sends[0]!.input.publication_kind).toBe("report");
+    expect(sends[1]!.input.publication_kind).toBeUndefined();
+    const fallbackKey = sends[1]!.input.client_key;
+    const row = store.sendRow("text:fixture-writer", "report-publication-retry")!;
+    expect(JSON.parse(row.cloneKeys.__publication_fallbacks!)).toEqual({ 0: fallbackKey });
+
+    now += 16 * 60_000;
+    await directory.discoverChats();
+    await expect(submit()).resolves.toMatchObject({ messageIds: [104] });
+    expect(sends).toHaveLength(3);
+    expect(sends[2]!.input).toEqual(sends[1]!.input);
+    expect(sends[2]!.raw).toEqual(sends[1]!.raw);
+  } finally { known.mockRestore(); }
 });
 test("a first-part rate limit binds destination and clone before retry", async () => {
   const id = "700000107";

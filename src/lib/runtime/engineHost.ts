@@ -134,8 +134,10 @@ export type RuntimeEvent =
     /** Canonical readback invalidated earlier retained items for this exact client. */
     evidenceRejectedFor?: string; seq: number }
   | { kind: "turn-started"; turnId: string; seq: number; accountingAt?: string }
-  | { kind: "delta"; turnId: string; text: string; seq: number }
+  | { kind: "delta"; turnId: string; text: string; seq: number; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
   | { kind: "item"; accountingAt?: string; viewerMcp?: ViewerMcpObservation; turnId: string | null; item: unknown; phase: "started" | "completed"; voiceResponse?: RuntimeVoiceResponse | null;
+    /** Native receipt, including buffered notifications excluded from accounting. */
+    codexSilence?: import("./turnSilence").CodexSilenceReceipt;
     /** Explicit identity from a Codex user-message or Viewer MCP notification; projection fallbacks supply none. */
     codexItemIdentity?: { threadId: string; turnId: string };
     /** Raw live user-echo observation, retained through event replay. */
@@ -242,6 +244,9 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
+  /** Active context placement is rejected when the native write cannot bind
+      the message to the live turn; context-or-queue sends then wait for idle. */
+  readonly supportsActiveTurnInject?: boolean;
   /** Viewer-composed input at a current seat, only after its turn ends. */
   readonly coalescesQueuedInput?: boolean;
   readonly nativeQueue?: NativeQueueHost;

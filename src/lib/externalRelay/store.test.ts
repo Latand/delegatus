@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { loopProgressProbe } from "@/lib/agent/registryLockHolderFixture";
 import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
@@ -5,6 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   dropRun,
+  changeRun,
+  changeRunAsync,
+  custodyForConversation,
+  externalRelayFile,
+  writeRelayFile,
   mergeRelayTargets,
   newTargetSettings,
   publicRelay,
@@ -63,6 +69,32 @@ test("ledger records a request once and removes it", () => {
     fs.statSync(path.join(root, "external-relay", "runs.json")).mode & 0o777,
   ).toBe(0o600);
 });
+test("status-only writes keep the existing custody index and touch no projected row", async () => {
+  const file = externalRelayFile("runs");
+  const row = { leaseId: "fixture", relayId: "fixture", targetId: "fixture", ownerPid: process.pid, ownerIdentity: null,
+    childPid: null, childIdentity: null, runDir: root, startedAt: "2026-09-20T00:00:00.000Z" };
+  const history = Array.from({ length: 2048 }, (_, index) => ({ ...row, requestId: "request-" + index,
+    conversationId: "conversation_relay_" + index, ownerTurn: { clientAttemptId: "attempt-" + index } }));
+  writeRelayFile(file, { v: 1, runs: history });
+  const indexFile = file + ".custody.sqlite";
+  const inode = fs.statSync(indexFile, { bigint: true }).ino;
+  try {
+    using index = new Database(indexFile);
+    index.exec(`CREATE TABLE writes(request TEXT); CREATE TRIGGER record_custody_update AFTER UPDATE ON custody
+      BEGIN INSERT INTO writes VALUES(NEW.request); END`);
+    changeRun("request-1000", run => ({ ...run, completionAccepted: true }));
+    await changeRunAsync("request-1001", run => ({ ...run, completionAccepted: true }), Date.now() + 5000);
+    expect(fs.statSync(indexFile, { bigint: true }).ino).toBe(inode);
+    expect(index.query("SELECT request FROM writes").all()).toEqual([]);
+    expect(custodyForConversation("conversation_relay_0")).toHaveLength(1);
+    expect(readRunLedger().runs[1001]?.completionAccepted).toBe(true);
+    await changeRunAsync("request-1001", run => ({ ...run, conversationId: "conversation_relay_moved" }), Date.now() + 5000);
+    expect(index.query("SELECT request FROM writes").all()).toEqual([{ request: "request-1001" }]);
+    expect(custodyForConversation("conversation_relay_1001")).toEqual([]);
+    expect(custodyForConversation("conversation_relay_moved")).toHaveLength(1);
+  } finally { writeRelayFile(file, { v: 1, runs: [] }); }
+});
+
 test("store mints one install ID and writes a private file", () => {
   const first = readRelayStore();
   updateRelayStore((store) => store);

@@ -342,7 +342,7 @@ plugins = false
       await until(async () => (await host!.health()).activeTurnRef === null);
       const version = (await host.health()).protocolVersion;
       const structured = dynamicRequests[0]?.supportedResultFormat === "structuredContent";
-      if (version === "0.174.0") expect(structured).toBe(true);
+      if (version === "0.174.0" || version === "0.175.0") expect(structured).toBe(true);
       if (version === "0.172.0" || version === "0.173.0") expect(structured).toBe(false);
       expect(dynamicRequests.map(request => request.supportedResultFormat)).toEqual(Array(2).fill(structured ? "structuredContent" : undefined));
       const replies = options.eventStore.load(threadId).flatMap(event =>

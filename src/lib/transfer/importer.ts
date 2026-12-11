@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { stateDir } from "@/lib/configDir";
+import { RoleAuditError, TRANSFER_ROLE_WRITER } from "@/lib/roles/audit";
+import { importedRoleAntigravityMoves, importedRoleRow, prepareImportedRoleAudit, RoleStoreError, type ImportedRoleRow } from "@/lib/roles/store";
 import { memoryProfileCollection } from "@/lib/memory/profileStore";
 import { curationCollection } from "@/lib/memory/curation/store";
 import { refreshLessonKnownValues, roleMemoryCollection } from "@/lib/memory/roleStore";
@@ -42,7 +44,7 @@ import {
    it leaves this install as it was. */
 
 export class TransferImportError extends Error {
-  constructor(readonly code: "not_staged" | "target_changed" | "bad_mapping" | "unknown_import" | "target_unreadable" | "recovery_unreadable", message: string) {
+  constructor(readonly code: "not_staged" | "target_changed" | "bad_mapping" | "unknown_import" | "target_unreadable" | "recovery_unreadable" | "role_audit_unavailable", message: string) {
     super(message);
     this.name = "TransferImportError";
   }
@@ -297,6 +299,8 @@ interface PlannedWrites {
   pending: LedgerRow["pending"];
   versions: Record<string, string>;
   aliases: LedgerRow["aliases"];
+  /** The `settings.roles` rows this import changes: written with the other rows in the one SQLite transaction, with one role-registry audit record appended just before it commits. */
+  roleRegistryRows: ImportedRoleRow[];
   /** Target role memory after the import, for the report's scope figures. */
   roleRowsAfter: RoleMemoryRow[];
   /** Per incoming scope, its active ids as the source held them. */
@@ -425,7 +429,7 @@ export function buildPlan(decoded: DecodedBundle, request: { mappings?: Record<s
   const projectTarget = new Map(projectPlans.map(project => [project.key, project.target ?? project.key] as const));
   const remap = (text: string) => remapText(text, key => projectTarget.get(key) ?? key);
   const revisions: Record<string, string> = {};
-  const writes: PlannedWrites = { rows: new Map(), files: new Map(), pending: [], versions: {}, aliases: [], roleRowsAfter: [], sourceActive: new Map(), keptAsVersion: new Set(), scopeHistories: {}, accountRecords: [], scopesImportedBefore: new Set(), replayedAccountKeys: new Set() };
+  const writes: PlannedWrites = { rows: new Map(), files: new Map(), pending: [], versions: {}, aliases: [], roleRegistryRows: [], roleRowsAfter: [], sourceActive: new Map(), keptAsVersion: new Set(), scopeHistories: {}, accountRecords: [], scopesImportedBefore: new Set(), replayedAccountKeys: new Set() };
   const sectionPlans = new Map<string, SectionPlan>();
   const unknownSections = decoded.header.sections.filter(section => !isSectionName(section.name) || section.schema !== 1).map(section => section.name);
   for (const section of decoded.header.sections) sectionPlans.set(section.name, emptySectionPlan(section.name, section.records, replace.has(section.name as never)));
@@ -655,6 +659,38 @@ function planValue(held: unknown, incoming: unknown, merge: Part extends never ?
   return { outcome: "conflict", write: true, action: "took-source" };
 }
 
+/** A row that changes the saved mapping is written in the import's own SQLite
+    transaction, with one audit record of the role registry before it commits.
+    A row that would move a role onto Antigravity waits as a pending item; the
+    operator confirms it in Settings. */
+function planRoleRegistryRows(part: RowsPart, rows: readonly PlanRow[], held: ReadonlyMap<string, string>, plan: SectionPlan, take: boolean, writes: PlannedWrites) {
+  for (const row of rows) {
+    /* The schema version is derived from the rows; a retirement note describes this machine's own history. */
+    if (row.key === "meta") { count(plan, "same", `${part.id}|${row.key}`); continue; }
+    const document = row.value as { value: unknown };
+    const role = importedRoleRow(row.key, document.value);
+    if (!role) { count(plan, "skipped", row.rid, row.key.startsWith("retirement:") ? "retirement-not-imported" : "invalid-record"); continue; }
+    const current = held.get(row.key);
+    const currentValue = current === undefined ? undefined : JSON.parse(current) as unknown;
+    const outcome = planValue(currentValue, row.value, "default", take);
+    if (outcome.write) {
+      const moves = importedRoleAntigravityMoves(role.id, role.override);
+      if (moves.length) {
+        count(plan, "skipped", row.rid, "pending:antigravity-confirmation");
+        plan.pending += 1;
+        writes.pending.push({ part: part.id, key: row.key, value: { rows: moves } });
+        continue;
+      }
+    }
+    count(plan, outcome.outcome, `${part.id}|${row.key}`, undefined, outcome.action, { source: row.value, target: currentValue });
+    if (outcome.action === "kept-target") unapplied(plan, row.rid);
+    if (outcome.write) {
+      writes.rows.get(part.collection)!.records.push({ key: row.key, value: row.value });
+      writes.roleRegistryRows.push({ id: role.id, override: role.override });
+    }
+  }
+}
+
 function planRows(
   part: RowsPart, rows: readonly PlanRow[], plan: SectionPlan, take: boolean, writes: PlannedWrites,
   revisions: Record<string, string>, folders: ReadonlyMap<string, string>, now: string,
@@ -675,6 +711,10 @@ function planRows(
     if (!ok) count(plan, "skipped", row.rid, "invalid-record");
     return ok;
   });
+  if (part.collection === "role_presets") {
+    planRoleRegistryRows(part, valid, held, plan, take, writes);
+    return;
+  }
   if (part.merge === "role-memory") {
     const role = planRoleMemory(valid, held, { now, released });
     for (const outcome of role.outcomes) count(plan, outcome.outcome, `${part.id}|${outcome.key}`, undefined, outcome.action, outcome.versions);
@@ -739,6 +779,8 @@ function redoList(projects: readonly ProjectPlan[], writes: PlannedWrites, decod
   if (manual) redo.push({ code: "manual_project_folder", count: manual });
   const source = writes.pending.find(item => item.part === "pending:memory-source");
   if (source) redo.push({ code: "memory_source", detail: String(source.value) });
+  const roleMoves = writes.pending.filter(item => item.part === "rows:role_presets").flatMap(item => (item.value as { rows: string[] }).rows);
+  if (roleMoves.length) redo.push({ code: "role_antigravity_confirmation", count: roleMoves.length, detail: roleMoves.join(", ") });
   const machine = writes.pending.find(item => item.part === "pending:machine-worker-limit");
   if (machine) redo.push({ code: "machine_worker_limit", detail: String(machine.value) });
   redo.push({ code: "browser_preferences" });
@@ -977,7 +1019,27 @@ function bindingsCollectionReady(): { schemaVersion: number; headPresent: boolea
   return { schemaVersion: rows.schemaVersion, headPresent: head !== undefined };
 }
 
-function writeCollections(writes: PlannedWrites, ledger: LedgerRow, expected: Record<string, string>, fault: TransferFault | null): void {
+/** The audit record of the role rows, ready to append inside the commit. A row
+    that would now move a role onto Antigravity (the saved mapping moved since
+    the plan) refuses the import like any other change since the preview. */
+function prepareRoleAudit(rows: readonly ImportedRoleRow[]): (() => void) | null {
+  try {
+    const append = prepareImportedRoleAudit(rows, TRANSFER_ROLE_WRITER);
+    if (!append) return null;
+    return () => {
+      try { append(); }
+      catch (error) {
+        if (error instanceof RoleAuditError) throw new TransferImportError("role_audit_unavailable", `the saved role mapping was not imported: ${error.message}`);
+        throw error;
+      }
+    };
+  } catch (error) {
+    if (error instanceof RoleStoreError) throw new TransferImportError("target_changed", "this install changed since the preview; preview again");
+    throw error;
+  }
+}
+
+function writeCollections(writes: PlannedWrites, ledger: LedgerRow, expected: Record<string, string>, fault: TransferFault | null, roleAudit: (() => void) | null = null): void {
   const file = path.join(stateDir(), "state.sqlite");
   const opened: SqliteStateCollection<unknown>[] = [];
   try {
@@ -1016,6 +1078,8 @@ function writeCollections(writes: PlannedWrites, ledger: LedgerRow, expected: Re
         if (fault === "sqlite") throw new Error("injected SQLite failure");
         /* A full disk refuses the commit too. */
         allocate();
+        /* Last, so a refused commit appends nothing: a record that cannot be stored refuses the commit. */
+        roleAudit?.();
       },
     });
   } finally {
@@ -1189,7 +1253,10 @@ export async function applyTransferImport(request: TransferImportRequest, option
         }
         if (fault === "die-after-files") dieForTest();
         report.applyMs = Math.round(performance.now() - started);
-        try { writeCollections(built.writes, ledger, built.plan.revisions, fault); }
+        /* The role rows commit with every other row; the registry's audit
+           record is appended just before that commit (see writeCollections). */
+        const roleAudit = prepareRoleAudit(built.writes.roleRegistryRows);
+        try { writeCollections(built.writes, ledger, built.plan.revisions, fault, roleAudit); }
         catch (error) {
           /* A step after COMMIT can throw too (securing the database files):
              the ledger row, committed with every other row, decides whether

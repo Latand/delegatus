@@ -740,7 +740,7 @@ test("release retention leaves Cleaner quarantine to Cleaner recovery and restor
   expect(recovered.errors).toEqual([]);
   expect(fs.existsSync(h.dirs[1]!)).toBeTrue();
   expect(fs.existsSync(trashJournal)).toBeFalse();
-  const audit = fs.readFileSync(cleanerJournalFile(originalPass), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const audit = fs.readFileSync(cleanerJournalFile(originalPass), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
   expect(audit.map(entry => entry.phase)).toEqual(["intent", "refused"]);
   expect(audit[1]).toMatchObject({ path: h.dirs[1], class: "release", proof });
   expect(h.commands.some(args => args[0] === "worktree" && args[1] === "remove" && args.at(-1) === h.dirs[1])).toBeFalse();
@@ -808,7 +808,7 @@ test.each(["clear", "reopened", "dispatch"] as const)("Cleaner checks mounts on 
     expect(removals).toBeGreaterThan(0);
     expect(fs.existsSync(journal)).toBeFalse();
     expect(fs.existsSync(h.dirs[1]!)).toBeFalse();
-    const outcomes = fs.readFileSync(cleanerJournalFile(pass), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const outcomes = fs.readFileSync(cleanerJournalFile(pass), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     expect(outcomes.map((entry: { phase: string }) => entry.phase)).toEqual(["intent", "removed"]);
     expect(outcomes[1]).toMatchObject({ bytes: 4096 });
   } finally {
@@ -850,7 +850,7 @@ test.each([false, true])("terminal release recovery settles the audit and seat r
     expect(fs.existsSync(journal)).toBeFalse();
     const journalBytes = fs.readFileSync(cleanerJournalFile(pass), "utf8");
     const reports = fs.readFileSync(diskCleanerReportsFile(), "utf8");
-    expect(journalBytes.trim().split("\n").map(entry => JSON.parse(entry).phase)).toEqual(["intent", "removed"]);
+    expect(journalBytes.split("\n").filter(Boolean).map(entry => JSON.parse(entry).phase)).toEqual(["intent", "removed"]);
     expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 0, removed: { release: bytes } });
     const corrected = await diskCleanerSignals(project);
     expect(corrected).toHaveLength(1);

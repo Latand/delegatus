@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { NextRequest } from "next/server";
 
+import { backgroundPublicOrigin, selfFile } from "./links/self";
+import { prototypeTelegramLink } from "./prototypeReview/telegramPost";
+import type { PrototypeReviewRound } from "./prototypeReview/types";
 import { configuredPublicOrigin, publicOriginForRequest } from "./publicOrigin";
 import { rejectCrossOrigin, rejectForeignHost } from "./sameOrigin";
 import { relyingParty, requestOrigin, shareableLink } from "./team/http";
@@ -9,7 +15,7 @@ import { admitsMcpHttpAccess, MCP_HTTP_ACCESS_HEADER, mcpHttpAccessToken } from 
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of ["LLV_TOKEN", "LLV_PUBLIC_ORIGIN", "LLV_PUBLIC_HOST", "LLV_TS_HOST", "LLV_TS_URL", "HOSTNAME"]) {
+  for (const key of ["LLV_TOKEN", "LLV_PUBLIC_ORIGIN", "LLV_PUBLIC_HOST", "LLV_TS_HOST", "LLV_TS_URL", "HOSTNAME", "LLV_DOCKER_NSENTER_SHIMS"]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -97,4 +103,75 @@ test("the configured public address cannot claim MCP loopback trust even with a 
     "x-forwarded-host": "127.0.0.1", "x-forwarded-for": "127.0.0.1", "x-forwarded-proto": "http" }))).toBeFalse();
   expect(admitsMcpHttpAccess(request({ host: "viewer.example.net:8443", origin: "http://127.0.0.1" }))).toBeFalse();
   expect(admitsMcpHttpAccess(request({ host: "127.0.0.1", origin: "https://viewer.example.net:8443" }))).toBeFalse();
+});
+
+const get = (headers: Record<string, string>, url = "http://127.0.0.1:8898/api/team/invites") => new NextRequest(url, { headers });
+
+test("a link carries the address the browser used: direct, behind an HTTPS proxy, or the configured public origin", () => {
+  for (const key of ["LLV_TOKEN", "LLV_PUBLIC_ORIGIN", "LLV_PUBLIC_HOST", "LLV_TS_HOST", "LLV_TS_URL"]) delete process.env[key];
+  process.env.HOSTNAME = "127.0.0.1";
+  /* A local browser, its own port kept. */
+  expect(requestOrigin(get({ host: "localhost:8898" }))).toBe("http://localhost:8898");
+  expect(shareableLink(get({ host: "127.0.0.1:8898" }), "/join/code")).toBe("http://127.0.0.1:8898/join/code");
+  /* A TLS proxy that keeps Host, and one that rewrites it to loopback. */
+  process.env.LLV_TOKEN = "test-access-key";
+  process.env.LLV_PUBLIC_HOST = "board.example.net";
+  expect(requestOrigin(get({ host: "board.example.net:9443", "x-forwarded-proto": "https" }))).toBe("https://board.example.net:9443");
+  const rewritten = get({ host: "127.0.0.1:8898", "x-forwarded-host": "board.example.net:9443", "x-forwarded-proto": "https, http" });
+  expect(requestOrigin(rewritten)).toBe("https://board.example.net:9443");
+  expect(shareableLink(rewritten, "/join/code")).toBe("https://board.example.net:9443/join/code");
+  /* The configured origin wins over what a proxy says about itself, and serves a loopback page's invites. */
+  configure();
+  expect(requestOrigin(get({ host: "127.0.0.1:8898", "x-forwarded-host": "viewer.example.net:8443" }))).toBe("https://viewer.example.net:8443");
+  process.env.LLV_TS_URL = "https://box.tailnet.example/?k=test-access-key";
+  expect(shareableLink(get({ host: "127.0.0.1:8898" }), "/join/code")).toBe("https://viewer.example.net:8443/join/code");
+  delete process.env.LLV_PUBLIC_ORIGIN;
+  expect(shareableLink(get({ host: "127.0.0.1:8898" }), "/join/code")).toBe("https://box.tailnet.example/join/code");
+});
+
+test("a forwarded host nobody configured, or a malformed one, never reaches a link", () => {
+  configure();
+  for (const forwarded of ["evil.example.net", "viewer.example.net", "viewer.example.net:9443", "viewer.example.net:8443, evil.example.net",
+    "viewer.example.net:0", "viewer.example.net:99999", ["user", "viewer.example.net:8443"].join("@"), "viewer.example.net:8443/path", "", "localhost:1", "0.0.0.0"]) {
+    const request = get({ host: "127.0.0.1:8898", "x-forwarded-host": forwarded, "x-forwarded-proto": "https" });
+    expect(requestOrigin(request), forwarded).toBe("https://127.0.0.1:8898");
+    expect(relyingParty(request), forwarded).toBeNull();
+  }
+  /* A request that arrived at a public name never takes another one from the header. */
+  process.env.LLV_PUBLIC_HOST = "board.example.net";
+  expect(requestOrigin(get({ host: "board.example.net", "x-forwarded-host": "viewer.example.net:8443", "x-forwarded-proto": "https" }))).toBe("https://board.example.net");
+  /* Without the access key no public name is declared, so the header has nothing to choose. */
+  delete process.env.LLV_TOKEN;
+  expect(requestOrigin(get({ host: "127.0.0.1:8898", "x-forwarded-host": "viewer.example.net:8443", "x-forwarded-proto": "http" }))).toBe("http://127.0.0.1:8898");
+});
+
+test("a link sent outside a request uses the configured public origin, then the saved address, and otherwise nothing", () => {
+  const state = process.env.LLV_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-public-origin-"));
+  process.env.LLV_STATE_DIR = root;
+  const save = (publicUrl: string | null) => {
+    fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+    fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture", label: "Fixture", publicUrl, check: null }));
+  };
+  const round = { id: "round", taskId: "task", project: "atlas" } as PrototypeReviewRound;
+  try {
+    configure();
+    delete process.env.LLV_PUBLIC_ORIGIN;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    expect(backgroundPublicOrigin()).toBeNull();
+    expect(new URL(prototypeTelegramLink(round)).hostname).toBe("localhost");
+    save("https://board.example.net:9443/ignored?secret=1#hash");
+    expect(backgroundPublicOrigin()).toBe("https://board.example.net:9443");
+    const link = new URL(prototypeTelegramLink(round));
+    expect([link.origin, link.searchParams.get("prototypeTask"), link.searchParams.get("prototypeReview"), link.searchParams.get("project")])
+      .toEqual(["https://board.example.net:9443", "task", "round", "atlas"]);
+    configure();
+    expect(backgroundPublicOrigin()).toBe("https://viewer.example.net:8443");
+    expect(new URL(prototypeTelegramLink(round)).origin).toBe("https://viewer.example.net:8443");
+    delete process.env.LLV_PUBLIC_ORIGIN;
+    for (const bad of ["not an address", "ftp://board.example.net", null]) { save(bad); expect(backgroundPublicOrigin(), String(bad)).toBeNull(); }
+  } finally {
+    if (state === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = state;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
