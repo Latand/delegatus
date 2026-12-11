@@ -120,7 +120,10 @@ test("an open queued before fixture retirement cannot keep or read the old datab
   firstFixture.uninstall();
   const nextFixture = installComposerStorageForTests();
   try {
-    await expect(oldRead).rejects.toThrow("Database fixture has been uninstalled");
+    await expect(oldRead).rejects.toMatchObject({
+      name: "ComposerPayloadStorageError",
+      cause: { name: "InvalidStateError", message: "Database fixture has been uninstalled" },
+    });
     expect(await pending.read(identity)).toBeNull();
     await pending.retain(identity, { payload: "new fixture" });
     expect(await pending.read(identity)).toMatchObject({ payload: { payload: "new fixture" } });
