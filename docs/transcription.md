@@ -21,9 +21,12 @@ agents — the conversation composer (`ConversationComposer`) and the draft-agen
 - **idle** — a mic icon. Click it to start recording (the browser asks for
   microphone permission the first time).
 - **rec** — a live input-level meter and an elapsed timer, plus an `X` to
-  cancel. Recording has a 10-minute ceiling (600 seconds, matching
-  `CAP_SECONDS` in `src/lib/dictationTimer.ts`). A full recovery buffer can stop
-  it earlier, with an explanation in the existing status surface.
+  cancel. Recording has a one-hour ceiling (3,600 seconds, matching
+  `CAP_SECONDS` in `src/lib/dictationTimer.ts`); the last minute counts down
+  and the chip then says where it stopped. Nothing else ends a recording on
+  time. Only a connection that stays lost past the retry budget, or a full
+  recovery buffer, can stop it earlier, with an explanation in the existing
+  status surface.
 - **busy** — a spinner while batch transcription runs or Soniox drains final
   tokens after Stop.
 
@@ -48,9 +51,45 @@ leaves the confirmed text in the draft. The `X` button discards the recording.
 
 Capture begins when microphone permission is granted, while the token and
 connection are pending. Empty captures are dropped without uploading audio.
-Batch uploads use PCM16 WAV. The recovery buffer holds at most 1,920,000 samples
-(3,840,000 bytes, 120 seconds at 16 kHz); it stops with an explicit status when
-full. The HTTP upload limit remains 16 MB. See [dictation recovery and server
+A dropped, failed or silent Soniox connection does not stop the recording. The
+mic chip turns neutral and says **Reconnecting…** while new connections are
+tried with backoff for up to 90 seconds. Each new connection receives the
+audio the provider had not confirmed yet, once and in order. A batch recording
+longer than a minute is transcribed in segments that end in a pause. A failed
+segment upload is retried on the same budget. Only when the budget is spent does
+dictation stop. The recovered text goes to the draft and the status says the
+connection did not come back, or that the last words could not be recovered
+when that final upload fails too.
+
+Batch uploads use PCM16 WAV at no more than 16 kHz. The buffer holds only audio
+the provider has not confirmed yet, never the whole recording: a Soniox
+endpoint, a transcribed batch segment or a pause Soniox has finalised with no
+word pending releases what came before it. It holds up to 190 seconds at the
+capture rate (3,040,000 samples, 6,080,000 bytes at 16 kHz). That covers one
+minute of unconfirmed audio, the 90-second retry budget and the longest
+attempt that can start inside it (40 seconds for a live reconnect, including
+its stall wait). The budget counts from when the failing attempt began, so it
+runs out before the buffer fills. A full buffer still stops with an explicit
+status.
+
+A recording runs for the whole hour on the Soniox, OpenAI and batch paths:
+
+- **Soniox** documents 300 minutes per real-time stream (an older reference
+  page says 65). The temporary key asks for the recording cap plus a minute for
+  the drain after Stop, and its timer starts when the stream opens, after the
+  recording began. If a stream ends anyway, the recording continues on a new
+  connection from the last confirmed point, as after any drop.
+- **OpenAI** documents 60 minutes per Realtime session. The client secret's
+  120-second expiry only limits creating the session; a started session
+  continues. The session opens after the recording began, so the recording cap
+  comes first. In practice an OpenAI token arrives after capture has begun, and
+  that WebRTC transport cannot replay the early audio, so OpenAI dictation runs
+  as batch segments: each minute's text enters the draft as it is transcribed.
+- **Batch** segments are separate uploads with no session to expire.
+
+ElevenLabs live dictation has no reconnect yet: a dropped connection still
+stops it, and its session limit under the one-hour cap is not verified.
+The HTTP upload limit remains 16 MB. See [dictation recovery and server
 diagnostics](design/dictation-recovery.md) for deadlines and investigation steps.
 
 ## Choosing a backend
@@ -364,7 +403,7 @@ the whole board.
 | "Final words were not received…"                         | The live drain deadline expired or batch recovery failed.      | Review the preserved draft and inspect the server diagnostics.      |
 | "Dictation stopped: the audio buffer filled…"             | Uncommitted audio reached the bounded recovery limit.          | Review the recovered text and start another dictation to continue.  |
 | "silence — nothing recognized"                           | Recording contained no recognisable speech.                     | Speak up / check the mic; the input-level meter should move.        |
-| "audio too large (16 MB limit)"                          | Upload exceeded the 16 MB cap.                                  | Record a shorter clip; the 10-minute auto-stop and the byte limit apply independently. |
+| "audio too large (16 MB limit)"                          | Upload exceeded the 16 MB cap.                                  | Record a shorter clip; the one-hour auto-stop and the byte limit apply independently. |
 | Error mentioning `scripts/setup-whisper.sh`              | Local backend selected but the whisper venv/Python is missing.  | Run `scripts/setup-whisper.sh`.                                     |
 | "faster-whisper missing…"                                | The venv exists but `faster-whisper` is not installed in it.    | Re-run `scripts/setup-whisper.sh`.                                  |
 | `open() got an unexpected keyword argument 'metadata_errors'` | faster-whisper 1.2.1 passes an argument removed in PyAV 19. | Re-run `scripts/setup-whisper.sh` to install the committed pins, including PyAV 18.1.0, and pass the transcription smoke step. |

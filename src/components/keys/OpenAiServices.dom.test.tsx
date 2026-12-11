@@ -882,7 +882,7 @@ const selectors = {
     await click(radio(host, "openai"));
   },
   "in the mic's own menu": async () => {
-    const host = await mount(<MicButtonView phase="idle" elapsed={0} maxSeconds={300} remaining={300} capStopped={false} srMessage="" liveText=""
+    const host = await mount(<MicButtonView phase="idle" elapsed={0} maxSeconds={300} remaining={300} reconnecting={false} capStopped={false} srMessage="" liveText=""
       canvasRef={{ current: null }} start={async () => {}} stop={async () => null} discard={() => {}} onText={() => {}} />);
     const button = host.querySelector<HTMLButtonElement>("button[data-mic-phase]")!;
     await act(async () => { button.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true, cancelable: true }) as unknown as Event); });
