@@ -18,7 +18,6 @@ import { StructuredInjectError, StructuredSendRefusedError } from "./engineHost"
 import type { RuntimeEvent } from "./engineHost";
 import type { RuntimeEventStore } from "./eventStore";
 import { structuredContent } from "./structuredContent";
-import { decodeCodexStructuredUserText } from "./codexStructuredUserText.server";
 import { TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "./telegramConnectorEnv";
 import { clearTelegramConnection, saveTelegramSession, writeTelegramConnection } from "@/lib/telegram/sessionStore";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -255,11 +254,12 @@ function digestOf(text: string): string {
 /** Every RPC that would touch the turn. None of them may appear. */
 const TURN_MUTATIONS = ["turn/start", "turn/steer", "turn/interrupt"];
 
-test("a queued seat context policy reaches native injection and canonical receipt without a turn RPC", async () => {
+test("a queued seat context policy waits for idle when Codex cannot bind live context", async () => {
   const root = scratchRoot();
   const server = new InjectAppServer(root);
   const host = await startHost(server);
   const turnId = server.startTurn();
+  let sends = 0;
   const journal = new RuntimeJournal(join(root, "context.sqlite"), { structuredHosts: true, now: () => 1_000 });
   try {
     expect(await host.health()).toMatchObject({ activeTurnRef: turnId });
@@ -280,17 +280,23 @@ test("a queued seat context policy reaches native injection and canonical receip
       injectionBinding: () => ({ threadId: server.threadId, accountId: null, writerClaim: "native-owner" }),
     }, () => host);
     await queue.drain();
+    expect(journal.operationResult("op-native-context")?.receipt.status).toBe("queued");
+    expect(server.injectedItems).toEqual([]);
+    expect(server.requests.some(request => request.method === "thread/inject_items")).toBe(false);
+    const activeHealth = await host.health();
+    host.health = async () => ({ ...activeHealth, status: "idle", activeTurnRef: null });
+    host.send = async () => { sends += 1; return { outcome: "turn-started", turnId: "next-turn" }; };
+    server.notify("turn/completed", { threadId: server.threadId, turn: { id: turnId, status: "completed" } });
+    server.endTurn(turnId);
+    await queue.drain();
     const deadline = performance.now() + 2_000;
     while (journal.operationResult("op-native-context")?.receipt.status === "delivering" && performance.now() < deadline) await Bun.sleep(5);
-    expect(journal.operationResult("op-native-context")?.receipt).toMatchObject({ status: "delivered", turnId,
-      reason: expect.stringContaining("injected input") });
-    expect(server.injectedItems).toHaveLength(1);
-    for (const method of TURN_MUTATIONS) expect(server.requests.some(request => request.method === method)).toBe(false);
-    server.endTurn(turnId);
+    expect(journal.operationResult("op-native-context")?.receipt.status).toBe("delivered");
+    expect(server.injectedItems).toEqual([]);
+    expect(server.requests.some(request => request.method === "thread/inject_items")).toBe(false);
     expect(journal.executeOperation(command).replayed).toBe(true);
     await queue.drain();
-    expect(server.injectedItems).toHaveLength(1);
-    expect(server.requests.some(request => request.method === "turn/start")).toBe(false);
+    expect(sends).toBe(1);
   } finally { await host.release(); journal.close(); }
 });
 
@@ -328,22 +334,6 @@ test("injection rechecks caller authority after metadata publication and before 
   }
 });
 
-
-function holdInjectionMetadata() {
-  let ready!: () => void, release!: () => void;
-  const entered = new Promise<void>(resolve => { ready = resolve; });
-  const held = new Promise<void>(resolve => { release = resolve; });
-  const original = io.open;
-  const open = spyOn(io, "open").mockImplementation(async (...args) => {
-    const handle = await original(...args);
-    if (String(args[0]).endsWith(".tmp")) {
-      const sync = handle.sync.bind(handle);
-      handle.sync = async () => { ready(); await held; await sync(); };
-    }
-    return handle;
-  });
-  return { entered, release, restore: () => open.mockRestore() };
-}
 
 function blockInjection(server: InjectAppServer, turnId: string) {
   server.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: "approval-context", method: "item/commandExecution/requestApproval",
@@ -388,57 +378,41 @@ async function contextDispatchFixture(active: boolean, kind: "send" | "inject" =
     close: async () => { await host.release(); journal.close(); } };
 }
 
-test("context wake requeues an idle-to-active race during native metadata publication", async () => {
-  const r = await contextDispatchFixture(false);
-  const barrier = holdInjectionMetadata();
-  const draining = r.queue.drain();
+test("explicit live injection refuses before any native write", async () => {
+  const r = await contextDispatchFixture(true, "inject");
   try {
-    await Promise.race([barrier.entered, draining.then(() => { throw new Error("dispatch ended before metadata publication"); })]);
-    const turnId = r.server.startTurn();
-    barrier.release();
-    await draining;
-    barrier.restore();
-    expect(r.receipt()).toMatchObject({ status: "queued", reason: "stale-turn", idempotencyKey: "key-context-race" });
-    expect(r.journal.executeOperation(r.command).replayed).toBe(true);
     await r.queue.drain();
-    expect(await r.observe()).toMatchObject({ status: "delivered", turnId });
-    await r.queue.drain();
-    expect(r.server.injectedItems).toHaveLength(1);
-    for (const method of TURN_MUTATIONS) expect(r.server.requests.some(request => request.method === method)).toBe(false);
-  } finally { barrier.release(); await draining; barrier.restore(); await r.close(); }
+    expect(r.receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
+    expect(r.server.injectedItems).toEqual([]);
+    expect(r.server.requests.filter(request => request.method === "thread/inject_items")).toEqual([]);
+  } finally { await r.close(); }
 });
 
-test.each(["send", "inject"] as const)("%s refuses attention arriving during injection metadata publication", async kind => {
-  const r = await contextDispatchFixture(true, kind);
-  const barrier = holdInjectionMetadata();
-  const draining = r.queue.drain();
+test("context-or-queue waits for idle and makes one send without injection retries", async () => {
+  const r = await contextDispatchFixture(true);
+  let sends = 0;
   try {
-    await Promise.race([barrier.entered, draining.then(() => { throw new Error("injection ended before metadata publication"); })]);
-    blockInjection(r.server, r.turnId!);
-    expect((await r.host.health()).status).toBe("attention");
-    barrier.release();
-    await draining;
-    barrier.restore();
-    expect(r.server.injectedItems).toEqual([]);
-    expect(r.receipt()).toMatchObject({ status: kind === "send" ? "queued" : "failed",
-      reason: "blocking attention must be answered before injecting context" });
     await r.queue.drain();
+    expect(r.receipt().status).toBe("queued");
     expect(r.server.injectedItems).toEqual([]);
-    await r.resolveAttention();
+    expect(r.server.requests.filter(request => request.method === "thread/inject_items")).toEqual([]);
+    const activeHealth = await r.host.health();
+    r.host.health = async () => ({ ...activeHealth, status: "idle", activeTurnRef: null });
+    r.host.send = async () => { sends += 1; return { outcome: "turn-started", turnId: "next-turn" }; };
+    r.server.notify("turn/completed", { threadId: r.server.threadId, turn: { id: r.turnId, status: "completed" } });
+    r.server.endTurn(r.turnId!);
+    await r.queue.drain();
+    expect(await r.observe()).toMatchObject({ status: "delivered" });
+    expect(r.server.injectedItems).toEqual([]);
+    expect(r.server.requests.filter(request => request.method === "thread/inject_items")).toEqual([]);
+    expect(sends).toBe(1);
     expect(r.journal.executeOperation(r.command).replayed).toBe(true);
     await r.queue.drain();
-    if (kind === "send") {
-      expect(await r.observe()).toMatchObject({ status: "delivered", turnId: r.turnId });
-      expect(r.server.injectedItems).toHaveLength(1);
-    } else {
-      expect(r.receipt().status).toBe("failed");
-      expect(r.server.injectedItems).toEqual([]);
-    }
-    for (const method of TURN_MUTATIONS) expect(r.server.requests.some(request => request.method === method)).toBe(false);
-  } finally { barrier.release(); await draining; barrier.restore(); await r.close(); }
+    expect(sends).toBe(1);
+  } finally { await r.close(); }
 });
 
-test("explicit injection refuses attention arriving during canonical lookup", async () => {
+test("explicit live injection preserves attention refusal after canonical lookup", async () => {
   const r = await contextDispatchFixture(true);
   const request = { operationId: "op-lookup-attention", threadId: r.server.threadId,
     text: "worker update", contentDigest: digestOf("worker update") };
@@ -451,76 +425,30 @@ test("explicit injection refuses attention arriving during canonical lookup", as
     expect(error).toMatchObject({ phase: "refused", message: "blocking attention must be answered before injecting context" });
     expect(r.server.injectedItems).toEqual([]);
     await r.resolveAttention();
-    expect(await (await r.host.inject(request)).observe()).toBe(true);
-    expect(r.server.injectedItems).toHaveLength(1);
+    const replayRefusal = await r.host.inject(request).catch((failure: unknown) => failure);
+    expect(replayRefusal).toMatchObject({ phase: "refused", message: "live-context-placement-unavailable" });
+    expect(r.server.injectedItems).toEqual([]);
   } finally { await r.close(); }
 });
 
-test("a context retry after attention resolves absorbs an unknown native acknowledgement", async () => {
-  const r = await contextDispatchFixture(true);
-  const barrier = holdInjectionMetadata();
-  const draining = r.queue.drain();
-  try {
-    await Promise.race([barrier.entered, draining.then(() => { throw new Error("injection ended before metadata publication"); })]);
-    blockInjection(r.server, r.turnId!);
-    barrier.release();
-    await draining;
-    barrier.restore();
-    expect(r.receipt().status).toBe("queued");
-    await r.resolveAttention();
-    r.server.swallowInject = true;
-    await r.queue.drain();
-    expect(r.receipt().status).toBe("uncertain");
-    expect(r.journal.executeOperation(r.command).replayed).toBe(true);
-    r.server.endTurn(r.turnId!);
-    await r.queue.drain();
-    expect(r.receipt().status).toBe("uncertain");
-    expect(r.server.requests.filter(request => request.method === "thread/inject_items")).toHaveLength(1);
-    for (const method of TURN_MUTATIONS) expect(r.server.requests.some(request => request.method === method)).toBe(false);
-  } finally { barrier.release(); await draining; barrier.restore(); await r.close(); }
-});
-
-test("active-turn injection appends the operator's input and issues no turn RPC", async () => {
+test("active-turn injection refuses without writing to the thread", async () => {
   const server = new InjectAppServer(scratchRoot());
   const host = await startHost(server);
-  const turnId = server.startTurn();
+  server.startTurn();
   await Bun.sleep(10);
 
-  const outcome = await host.inject({
+  const refusal = await host.inject({
     operationId: "op-active",
     threadId: server.threadId,
     text: "also check the migration path",
     contentDigest: digestOf("also check the migration path"),
     selectedContext: { version: 1, state: "selected", conversationId: "conversation_injection_fixture", capturedAt: "2026-09-22T00:00:00.000Z" },
-  });
-
-  /* The placement the engine actually gives an active thread: the items join
-     the running turn's pending input and are read at its next model request. */
-  expect(outcome.placement).toBe("pending-input");
-  expect(outcome.turnId).toBe(turnId);
-  expect(await outcome.observe()).toBe(true);
-
-  /* THE CENTRAL CLAIM. Nothing interrupted the turn, nothing steered it, and
-     nothing started another one. This is the whole reason the operation exists,
-     so it is asserted against the engine's own request log. */
+  }).catch((error: unknown) => error);
+  expect(refusal).toMatchObject({ phase: "refused", message: "live-context-placement-unavailable" });
+  expect(server.injectedItems).toEqual([]);
   for (const method of TURN_MUTATIONS) {
     expect(server.requests.some((request) => request.method === method)).toBe(false);
   }
-
-  /* The model receives the operator's words, in the user role, as a raw
-     Responses input item. */
-  const [items] = server.injectedItems;
-  expect(items).toHaveLength(1);
-  const item = items![0] as { type: string; role: string; content: Array<{ type: string; text: string }> };
-  expect(item.type).toBe("message");
-  expect(item.role).toBe("user");
-  expect(item.content[0]!.type).toBe("input_text");
-  const decoded = decodeCodexStructuredUserText(item.content[0]!.text);
-  expect(item.content[0]!.text.split("\n")[0]!.length).toBeLessThanOrEqual(96);
-  expect(decoded.text).toBe("also check the migration path");
-  expect(decoded.origin).toEqual({ kind: "operator" });
-  expect(decoded.selectedContext?.state === "selected" && decoded.selectedContext.conversationId).toBe("conversation_injection_fixture");
-
   await host.release();
 });
 
@@ -549,7 +477,6 @@ test("an acknowledged insertion that never reaches history is reported unobserve
   const server = new InjectAppServer(scratchRoot());
   server.persistOnInject = false;
   const host = await startHost(server, { injectObservationTimeoutMs: 400 });
-  server.startTurn();
   await Bun.sleep(10);
 
   const outcome = await host.inject({
@@ -559,9 +486,8 @@ test("an acknowledged insertion that never reaches history is reported unobserve
     contentDigest: digestOf("pending only"),
   });
 
-  /* The engine answered `{}` — the request WAS accepted — and the items are
-     still only pending input. An empty ack is not evidence about the thread,
-     so the insertion is reported unobserved rather than delivered. */
+  /* The engine answered `{}` — the request WAS accepted — but the idle history
+     insertion did not persist, so it remains unobserved rather than delivered. */
   expect(server.injectedItems).toHaveLength(1);
   expect(await outcome.observe()).toBe(false);
   await host.release();
@@ -805,109 +731,6 @@ test("NEGATIVE CONTROL: a marker on a developer record is never read as operator
   });
   expect(await outcome.observe()).toBe(false);
   await host.release();
-});
-
-test("an active injection observes the item written when the turn reaches its next step", async () => {
-  const server = new InjectAppServer(scratchRoot());
-  server.persistOnInject = false;
-  const host = await startHost(server, { injectObservationTimeoutMs: 30_000 });
-  let observation: Promise<boolean> | undefined;
-  let restoreTimers: (() => void) | undefined;
-  try {
-    const turnId = server.startTurn();
-    expect(await host.health()).toMatchObject({ activeTurnRef: turnId });
-
-    // Encoding persists metadata before the RPC. Its acknowledgement proves
-    // there is pending input for the engine's next step to flush.
-    const outcome = await host.inject({
-      operationId: "op-late-flush",
-      threadId: server.threadId,
-      text: "read this at your next step",
-      contentDigest: digestOf("read this at your next step"),
-    });
-    expect(outcome).toMatchObject({ placement: "pending-input", turnId });
-    expect(server.injectedItems).toHaveLength(1);
-
-    // Flush after the observer has scanned the still-unwritten item and
-    // scheduled its next poll, so this exercises an observation in flight.
-    const realSetTimeout = globalThis.setTimeout;
-    let ready!: () => void;
-    const waiting = new Promise<void>((resolve) => { ready = resolve; });
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay?: number) => {
-      const timer = realSetTimeout(run, delay);
-      ready();
-      return timer;
-    }) as typeof setTimeout);
-    restoreTimers = () => timers.mockRestore();
-    observation = outcome.observe();
-    // An early verdict or rejection must also reach the cleanup below.
-    await Promise.race([waiting, observation.then(() => {
-      throw new Error("injection observation settled before its first poll");
-    })]);
-    server.flushInjected();
-
-    expect(await observation).toBe(true);
-    expect(server.injectedItems).toHaveLength(1);
-    for (const method of TURN_MUTATIONS) {
-      expect(server.requests.some((request) => request.method === method)).toBe(false);
-    }
-  } finally {
-    restoreTimers?.();
-    await host.release();
-    await observation;
-  }
-});
-
-test("the wait ends when the turn it joined ends, without burning the whole window", async () => {
-  const server = new InjectAppServer(scratchRoot());
-  server.persistOnInject = false;
-  /* A window far longer than this test may take: what ends the wait has to be
-     the turn ending, not the deadline. */
-  const host = await startHost(server, { injectObservationTimeoutMs: 120_000 });
-  let observation: Promise<boolean> | undefined;
-  let restoreTimers: (() => void) | undefined;
-  try {
-    const turnId = server.startTurn();
-    expect(await host.health()).toMatchObject({ activeTurnRef: turnId });
-
-    // The ack proves metadata publication and injection finished against this
-    // turn. Ending it after a sleep races that I/O and correctly refuses it.
-    const outcome = await host.inject({
-      operationId: "op-turn-ends",
-      threadId: server.threadId,
-      text: "never flushed",
-      contentDigest: digestOf("never flushed"),
-    });
-    expect(outcome).toMatchObject({ placement: "pending-input", turnId });
-    expect(server.injectedItems).toHaveLength(1);
-    // Wait for the observer's first unsuccessful scan to schedule its poll.
-    // The turn must end while an observation is already waiting for evidence.
-    const realSetTimeout = globalThis.setTimeout;
-    let ready!: () => void;
-    const waiting = new Promise<void>((resolve) => { ready = resolve; });
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay?: number) => {
-      const timer = realSetTimeout(run, delay);
-      ready();
-      return timer;
-    }) as typeof setTimeout);
-    restoreTimers = () => timers.mockRestore();
-    observation = outcome.observe();
-    // An early verdict or rejection must also reach the cleanup below.
-    await Promise.race([waiting, observation.then(() => {
-      throw new Error("injection observation settled before its first poll");
-    })]);
-    server.notify("turn/completed", { threadId: server.threadId, turn: { id: turnId, status: "completed" } });
-    server.endTurn(turnId);
-    expect(await host.health()).toMatchObject({ activeTurnRef: null });
-
-    /* The verdict arrives at all: the 120 s window cannot have run out inside
-       this test, so only the turn ending can have ended the wait. */
-    expect(await observation).toBe(false);
-  } finally {
-    restoreTimers?.();
-    await host.release();
-    await observation;
-  }
 });
 
 test("an unarticulated transport failure is unverified, never a refusal", async () => {

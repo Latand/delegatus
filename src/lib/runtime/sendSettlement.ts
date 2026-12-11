@@ -41,6 +41,7 @@ import {
   type RuntimeDeliveryMode,
   type RuntimeDeliveryFailure,
   type RuntimeOperationReceipt,
+  type RuntimeOperationResult,
   type RuntimeReceiptStatus,
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
@@ -575,7 +576,9 @@ async function fenceOperation(
       try {
         await client.transitionOperation(operationId, "failed", { reason: SEND_UNVERIFIED_REASON });
       } catch (error) {
-        const current = await client.operationStatus(operationId);
+        let current: RuntimeOperationResult | null;
+        try { current = await client.operationStatus(operationId); }
+        catch { throw error; }
         const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
         if (verdict) return verdict;
         throw error;
@@ -585,12 +588,14 @@ async function fenceOperation(
   }
   try {
     await client.transitionOperation(operationId, "failed", { reason: SEND_LOST_REASON },
-      { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+      { fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true });
     return { state: "failed", disposition: "lost", reason: SEND_LOST_REASON };
   } catch (error) {
     // Acceptance can win between the read and the fence. Its actual outcome
     // must answer the operator before a stale read can call a resend safe.
-    const current = await client.operationStatus(operationId, { currentRetryLeaf: true });
+    let current: RuntimeOperationResult | null;
+    try { current = await client.operationStatus(operationId, { currentRetryLeaf: true }); }
+    catch { throw error; }
     const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
     if (verdict) return verdict;
     if (current && !pristineJournalAdmission(current.receipt)) {
@@ -638,7 +643,9 @@ function recipientObservation(file: RegistryFile): string {
     Object.keys(file.conversations).sort().map(id => {
       const conversation = file.conversations[id]!;
       const generation = conversation.generations.at(-1);
-      return [id, conversation.engine, generation?.id, generation?.path];
+      return [id, conversation.engine, generation?.id, generation?.path,
+        conversation.reconfigure?.operationId, conversation.reconfigure?.status,
+        conversation.migration?.operationId, conversation.migration?.phase];
     }),
     Object.keys(file.entries).sort().map(key => {
       const entry = file.entries[key]!;
@@ -717,7 +724,7 @@ async function recipientStillWorking(
   const currentEntry = current.entries[key];
   const currentConversation = registry.conversation(subject.conversationId);
   if (sendReceiptFor(current, subject.operationId)?.state !== "in-flight") return false;
-  if (recipientProvenDead(registry, current, subject.conversationId)) return false;
+  if (recipientProvenDead(current, subject.conversationId)) return false;
   // A hand-over during the read is no proof that the successor is idle.
   // Leave the same operation pending for a fresh observation of its owner.
   if (currentConversation?.generations.at(-1)?.id !== generation.id
@@ -764,6 +771,7 @@ function pristineReservation(delivery: HeldDelivery): boolean {
     attempt's own row, which ages from its OWN admission. */
 interface SettlementSubject {
   operationId: string;
+  kind: "send" | "steer" | "inject";
   conversationId: ViewerConversationId;
   acceptedAt: string;
   settleable: boolean;
@@ -795,6 +803,7 @@ function settlementSubjectForRow(
       || retainedFailedSwitch);
   return {
     operationId: row.command.operationId,
+    kind: row.command.kind,
     conversationId: row.conversationId,
     acceptedAt: failedSwitch ? reservation?.createdAt ?? row.createdAt
       : "state" in row ? acceptedAtOf(row) : row.createdAt,
@@ -812,14 +821,16 @@ function failedSwitchDeadlineAt(acceptedAt: number, ports: Pick<SendSettlementPo
   return Math.min(acceptedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS), ports.absoluteDeadline ?? Infinity);
 }
 
-/** A terminal host row or an exact process identity proven dead. Missing
- * publication alone is insufficient: startup and account switches publish later. */
-function recipientProvenDead(registry: AgentRegistry, file: RegistryFile, conversationId: ViewerConversationId): boolean {
-  const conversation = registry.conversation(conversationId);
+/** The current conversation can still owe a writer after its old process exits. */
+function recipientProvenDead(file: RegistryFile, conversationId: ViewerConversationId): boolean {
+  const conversation = file.conversations[resolveConversationAlias(file, conversationId)];
   const generation = conversation?.generations.at(-1);
   if (!conversation || !generation) return false;
+  const migration = conversation.migration?.phase;
+  if (conversation.reconfigure?.status === "applying"
+    || migration === "preparing" || migration === "successor-starting" || migration === "verifying") return false;
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
-  if (!entry) return false;
+  if (!entry || entry.status === "starting" || entry.status === "handoff") return false;
   const process = entry.structuredHost?.process;
   return process ? processIdentityStatus(process) === "dead" : entry.status === "dead";
 }
@@ -834,7 +845,11 @@ function pastSettlementDeadline(
   ports: SendSettlementPorts,
 ): boolean {
   if (!subject.settleable) return false;
-  if (recipientProvenDead(registry, file, subject.conversationId)) return true;
+  const conversation = file.conversations[resolveConversationAlias(file, subject.conversationId)];
+  /* The model-only replacement barrier owns pristine context until the new
+     writer publishes (or the switch is cancelled), even after admission age. */
+  if (subject.kind === "inject" && conversation?.reconfigure?.status === "applying") return false;
+  if (recipientProvenDead(file, subject.conversationId)) return true;
   const now = (ports.now ?? Date.now)();
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
@@ -868,7 +883,7 @@ function settlementDeadline(
   if (!subject.settleable) return null;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (acceptedAt === null) return null;
-  const dead = recipientProvenDead(registry, file, subject.conversationId);
+  const dead = recipientProvenDead(file, subject.conversationId);
   if (subject.failedSwitch) {
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
@@ -1396,7 +1411,7 @@ async function settleSendReceipt(
     const current = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
     const currentSubject = settlementSubject(current, operationId, ports);
     const forced = ports.absoluteDeadline !== undefined && (ports.now ?? Date.now)() >= ports.absoluteDeadline;
-    if (!forced && currentSubject && !recipientProvenDead(registry, current, subject.conversationId)
+    if (!forced && currentSubject && !recipientProvenDead(current, subject.conversationId)
       && (currentSubject.failedSwitch !== subject.failedSwitch
         || (observedRecipient && (recipientObservation(current) !== observedRecipient.publication
           || recipientTranscriptVersion(current, subject.conversationId) !== observedRecipient.transcriptVersion
@@ -1478,6 +1493,32 @@ async function settleSendReceipt(
     readMs,
     "the delivery journal would not accept the fence",
   );
+  if (!fenced.readable) {
+    /* A custody-aware incumbent may refuse the fence after a replacement has
+       taken the writer claim. If the journal still proves this exact pristine
+       admission queued, leave both durable copies open for the new owner; an
+       unverified registry verdict here would hide work the journal can still
+       dispatch. */
+    const current = await readEvidenceWithin(
+      () => client.operationStatus(journalOperationId), readMs,
+      "the delivery journal status is unavailable after a refused fence",
+    );
+    if (fenced.reason.includes("recipient writer custody")) {
+      if (!canExpire()) return recipientChanged ? reobserve() : sendReceiptFor(
+        registry.deliverySnapshotForOperation(operationId), operationId,
+      );
+      if (current.readable && current.value) {
+        const currentVerdict = journalVerdict(current.value.receipt.status, current.value.receipt.reason,
+          current.value.receipt.primaryFailure);
+        if (currentVerdict) return settleExpired(currentVerdict, "delivery-journal");
+        return { ...projected, ...routeFields(current.value.receipt) };
+      }
+      /* The journal itself refused the destructive fence for replacement
+         custody. A failed follow-up read cannot erase that refusal and let the
+         stale registry projection end the still-queued operation. */
+      return projected;
+    }
+  }
   return settleExpired(
     fenced.readable ? fenced.value : unsettleable,
     fenced.readable ? "delivery-journal" : "delivery-record",

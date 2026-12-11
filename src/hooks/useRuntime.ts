@@ -485,8 +485,8 @@ export interface InjectOptions {
   text: string;
   idempotencyKey: string;
   /** The turn fence, evaluated again at actuation. A string requires that turn
-      to still be running; `null` requires an idle thread; omitted accepts
-      either placement, which is what the composer's action sends. */
+      to still be running; `null` requires an idle thread; omitted lets the
+      journal choose the placement at admission. */
   turnId?: string | null;
   files?: ComposerFilePayload[];
   selectedContext?: SelectedContextRef;

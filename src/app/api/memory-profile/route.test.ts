@@ -159,6 +159,33 @@ test("the creating page distinguishes pending counts and shows both sides of the
   } finally { pending.mockRestore(); planned.mockRestore(); }
 }));
 
+test("a rule held for a privacy hint and also stopped stays in both lists, and reading it never adds it", () => inProfileInstall(async () => {
+  const page = { cookie: "llv_operator=" + soloBrowserSession() };
+  const source = { origin: "seat" as const, project: "repo-" + "b".repeat(32), roleId: "orchestrator" as const,
+    fixRound: false as const, conversationId: "tile-sorter" };
+  const now = "2026-01-01T12:00:00.000Z";
+  leaveSeatLessons({ source, now, lessons: [{ scope: "machine", rule: "Keep the sample squares face up.", why: "Their marks stay readable." }] });
+  const id = leaveSeatLessons({ source, now, lessons: [
+    { scope: "project", rule: "Label the example hexagons by colour.", why: "The colours repeat." },
+  ] }).left[0].id;
+  roleMemoryCollection()!.boundedPatch(2, tx => {
+    const row = tx.get("r:" + id);
+    if (row?.kind !== "rule") throw new Error("missing fixture rule");
+    tx.put({ ...row, hints: ["email_address"] });
+  });
+  expect((await POST(request(page, "POST", create))).status).toBe(201);
+  expect((await POST(request(page, "POST", { action: "exclude", id, excluded: true }))).status).toBe(200);
+  const recorded = await (await POST(request(page, "POST", { action: "record" }))).json();
+  /* What the held-back page is drawn from: the stop and the hold on the same rule. */
+  expect(recorded.profile).toMatchObject({ ruleCount: 1, excluded: [id], heldBack: [{ id, reason: "privacy_hint" }] });
+  const list = await (await rules(request(page, "GET", undefined, "/rules?kind=heldBack"))).json();
+  expect(list.items).toMatchObject([{ id, reason: "privacy_hint", acknowledged: false }]);
+  expect(await (await rules(request(page, "GET", undefined, "/rules?kind=excluded"))).json()).toMatchObject({ items: [{ id, reason: "excluded" }] });
+  /* Reading it clears the hold and the stop still keeps it out, which is why the page offers no tick for it. */
+  expect((await POST(request(page, "POST", { action: "acknowledge", id, review: list.items[0].review }))).status).toBe(200);
+  expect((await (await POST(request(page, "POST", { action: "record" }))).json()).profile).toMatchObject({ ruleCount: 1, excluded: [id], heldBack: [] });
+}));
+
 test("only the reviewing owner's page can exchange a current approval for a public bundle", () => inProfileInstall(async () => {
   resetTeamStoreForTests();
   try {

@@ -26,7 +26,7 @@ import { withFileTransaction } from "@/lib/state/fileTransaction";
 import type { OwnerDestinationFailure } from "@/lib/externalRelay/ownerDestination";
 import type { CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
 import type { PrototypeTelegramPost } from "./types";
-import { readSelf } from "@/lib/links/self";
+import { backgroundPublicOrigin } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { prototypeCopyLine, prototypeReference } from "./telegramAnswer";
 import type { PrototypeFrame, PrototypeReviewRound } from "./types";
@@ -37,7 +37,9 @@ const attribute = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 export interface PrototypeSlide { id: string; variantNumber: number; caption: string; blob: Blob }
 
 export function prototypeTelegramLink(round: PrototypeReviewRound): string {
-  const url = new URL(readSelf()?.publicUrl ?? `http://localhost:${publicEntry().port}`);
+  // Telegram opens it on the owner's phone: the public origin when one is
+  // configured or saved; a local install keeps its own entry.
+  const url = new URL(backgroundPublicOrigin() ?? `http://localhost:${publicEntry().port}`);
   if (round.taskId) url.searchParams.set("prototypeTask", round.taskId);
   url.searchParams.set("prototypeReview", round.id);
   url.searchParams.set("project", round.project);
