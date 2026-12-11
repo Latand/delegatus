@@ -334,8 +334,8 @@ test("a revision is never updated, a live revision is never deleted, and an impo
 });
 
 /* §3.4 hot path: the same synthetic data with and without the projection
-   triggers. The numbers are printed for the pull request; no gain is claimed
-   and no bound is asserted. */
+   triggers. The three modes share a test runner timeout because together
+   they execute 9,000 writes. The printed timings are descriptive. */
 test("measurement: 1,000 task updates over 30 decided rounds and 1,000 seat-round decisions, before and after", () => {
   const answers = [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] }];
   const rounds = Array.from({ length: 30 }, (_, i) => ({ ...fixtureRound(100 + i, { taskId: "task-heavy" }), decision: fixtureDecision(at(i), { kind: "operator" }, answers) }));
@@ -371,4 +371,4 @@ test("measurement: 1,000 task updates over 30 decided rounds and 1,000 seat-roun
   expect(before.revisions).toBe(0);
   expect(cutover.revisions).toBe(30 * 2 + 1_000 * 2);
   expect(steady.revisions).toBe(30 * 2 + 1_000 * 2);
-});
+}, 30_000);
