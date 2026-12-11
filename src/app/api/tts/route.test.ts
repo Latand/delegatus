@@ -5,6 +5,7 @@ import { writeTtsVoice } from "@/lib/ttsBackend";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
+import { fetchTtsChunk } from "@/components/feed/ttsSession";
 import { GET, POST } from "./route";
 
 const originalKey = process.env.OPENAI_API_KEY;
@@ -39,12 +40,16 @@ function request(body: string, signal?: AbortSignal): NextRequest {
   });
 }
 
+function availability(): ReturnType<typeof GET> {
+  return GET(new NextRequest("http://127.0.0.1/api/tts"));
+}
+
 describe("/api/tts", () => {
   test("reports unavailable and returns a clean 503 without an API key", async () => {
     process.env.LLV_TTS_BACKEND = "openai";
     process.env.XDG_CONFIG_HOME = "/nonexistent/tts-route-test";
     setEnv("OPENAI_API_KEY", undefined);
-    expect(await (await GET()).json()).toEqual({ available: false });
+    expect(await (await availability()).json()).toEqual({ available: false });
     const response = await POST(request(JSON.stringify({ text: "Hello" })));
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: "text-to-speech is unavailable" });
@@ -75,8 +80,10 @@ describe("/api/tts", () => {
     process.env.LLV_TTS_BACKEND = "soniox";
     const client = new AbortController();
     let providerSignal: AbortSignal | undefined;
+    const started = Promise.withResolvers<void>();
     globalThis.fetch = mock(async (_input: string | URL | Request, init?: RequestInit) => {
       providerSignal = init?.signal as AbortSignal;
+      started.resolve();
       return new Promise<Response>((_resolve, reject) => {
         if (providerSignal?.aborted) {
           reject(new DOMException("aborted", "AbortError"));
@@ -87,6 +94,7 @@ describe("/api/tts", () => {
     }) as unknown as typeof fetch;
 
     const pending = POST(request(JSON.stringify({ text: "Hello" }), client.signal));
+    await started.promise;
     client.abort();
     expect((await pending).status).toBe(499);
     expect(providerSignal?.aborted).toBe(true);
@@ -99,7 +107,9 @@ describe("/api/tts", () => {
     globalThis.fetch = mock(async () => new Promise<Response>((resolve) => pending.push(resolve))) as unknown as typeof fetch;
     const requests = [1, 2, 3].map((n) => POST(request(JSON.stringify({ text: `Hello ${n}` }))));
     while (pending.length < 3) await Promise.resolve();
-    expect((await POST(request(JSON.stringify({ text: "Fourth" })))).status).toBe(429);
+    const busy = await POST(request(JSON.stringify({ text: "Fourth" })));
+    expect(busy.status).toBe(429);
+    expect(busy.headers.has("x-tts-provider-refusal")).toBe(false);
     for (const resolve of pending) resolve(new Response(new Uint8Array([1]), { headers: { "content-type": "audio/mpeg" } }));
     for (const response of await Promise.all(requests)) await response.arrayBuffer();
 
@@ -119,7 +129,7 @@ describe("/api/tts — soniox (#1020)", () => {
     const fetchMock = mock(async () => new Response(stream, { headers: { "content-type": "audio/mpeg" } }));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    expect(await (await GET()).json()).toEqual({ available: true });
+    expect(await (await availability()).json()).toEqual({ available: true });
     const response = await POST(request(JSON.stringify({ text: "Read this answer." })));
 
     expect(response.status).toBe(200);
@@ -144,7 +154,7 @@ describe("/api/tts — soniox (#1020)", () => {
     setEnv("SONIOX_API_KEY", undefined);
     globalThis.fetch = mock(async () => { throw new Error("must not call Soniox without a key"); }) as unknown as typeof fetch;
 
-    expect(await (await GET()).json()).toEqual({ available: false });
+    expect(await (await availability()).json()).toEqual({ available: false });
     const response = await POST(request(JSON.stringify({ text: "Hello" })));
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({
@@ -211,9 +221,13 @@ describe("Soniox fast route", () => {
     const canceled = mock(() => undefined);
     globalThis.fetch = mock(async () => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 0])); }, cancel: canceled }), { headers: { "content-type": "audio/pcm" } })) as unknown as typeof fetch;
     const abort = new AbortController();
-    const response = await POST(request(JSON.stringify({ text: "Hello", mode: "soniox-pcm" }), abort.signal));
-    const reader = response.body!.getReader(); await reader.read(); abort.abort();
-    expect((await reader.read()).done).toBe(true); expect(canceled).toHaveBeenCalledTimes(1);
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const response = await POST(request(JSON.stringify({ text: "Hello", mode: "soniox-pcm" }), abort.signal));
+      const reader = response.body!.getReader(); await reader.read(); abort.abort();
+      expect((await reader.read()).done).toBe(true); expect(canceled).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/^\[tts\] backend=soniox exception=AbortError elapsedMs=\d+ textLength=5$/)]]);
+    } finally { warn.mockRestore(); }
     const replies = await Promise.all(Array.from({ length: 3 }, () => POST(request(JSON.stringify({ text: "Hello", mode: "soniox-pcm" })))));
     expect(replies.map((r) => r.status)).toEqual([200, 200, 200]);
     await Promise.all(replies.map((r) => r.body!.cancel()));
@@ -398,12 +412,85 @@ describe("persisted voices and ElevenLabs PCM", () => {
     expect(response.status).toBe(422); expect(await response.json()).toMatchObject({ code: "voice-not-found", voice: "missing" });
     expect(upstream).toHaveBeenCalledTimes(1);
   });
-  test.each([400, 401, 402, 403, 404, 429, 500])("ElevenLabs HTTP %i does not echo a secret", async (status) => {
+  test.each([400, 401, 402, 403, 404, 422, 429, 500])("ElevenLabs HTTP %i does not echo a secret", async (status) => {
     process.env.LLV_TTS_BACKEND = "elevenlabs";
     globalThis.fetch = mock(async () => Response.json({ detail: { message: "provider-fixture is refused" } }, { status, headers: { "retry-after": "7" } })) as unknown as typeof fetch;
     const response = await POST(request(JSON.stringify({ text: "Hi", mode: "pcm" })));
     expect(response.status).toBe(status === 500 ? 502 : status);
     expect(await response.text()).not.toContain("provider-fixture");
     if (status === 429) expect(response.headers.get("retry-after")).toBe("7");
+  });
+
+  test.each(["JSON", "stalled body"])("an ElevenLabs 429 (%s) stops the PCM client after one request", async (kind) => {
+    process.env.LLV_TTS_BACKEND = "elevenlabs";
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const upstream = mock(async () => {
+      const init = { status: 429, headers: { "retry-after": "7" } };
+      if (kind === "JSON") return Response.json({ detail: { message: "speech quota exceeded" } }, init);
+      return new Response(new ReadableStream<Uint8Array>({
+        pull() { deadline.abort(new DOMException("fixture timeout", "TimeoutError")); },
+      }, { highWaterMark: 0 }), init);
+    });
+    const route = mock(async (init?: RequestInit) => POST(request(String(init?.body), init?.signal ?? undefined)));
+    globalThis.fetch = ((url, init) => String(url) === "/api/tts" ? route(init) : upstream()) as typeof fetch;
+    const sleep = mock(async () => {});
+
+    try {
+      await expect(fetchTtsChunk("Hi", new AbortController().signal, "pcm", sleep)).rejects.toMatchObject({
+        status: 429,
+        provider: kind === "JSON" ? "speech quota exceeded" : "elevenlabs TTS failed (HTTP 429)",
+        connectionFailed: false,
+      });
+      expect(route).toHaveBeenCalledTimes(1);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+    } finally { timeout.mockRestore(); }
+  });
+
+  test("logs one upstream status with timing and length, and stays quiet on success", async () => {
+    process.env.LLV_TTS_BACKEND = "elevenlabs";
+    const privateText = "Приватний текст повідомлення";
+    const privateVoice = "custom-fixture-voice";
+    writeTtsVoice("elevenlabs", privateVoice);
+    const credential = process.env.ELEVENLABS_API_KEY!;
+    let now = 100;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const post = () => POST(request(JSON.stringify({ text: privateText, mode: "pcm" })));
+    try {
+      globalThis.fetch = mock(async () => {
+        now += 25;
+        return Response.json({ detail: { message: [privateText, credential, privateVoice].join(" ") } }, { status: 503 });
+      }) as unknown as typeof fetch;
+      expect((await post()).status).toBe(502);
+      expect(warn.mock.calls).toEqual([[`[tts] backend=elevenlabs upstreamStatus=503 elapsedMs=25 textLength=${privateText.length}`]]);
+      for (const privateValue of [privateText, credential, privateVoice]) expect(warn.mock.calls[0]![0]).not.toContain(privateValue);
+      warn.mockClear();
+
+      globalThis.fetch = mock(async () => new Response(new Uint8Array([1, 0]), {
+        headers: { "content-type": "audio/pcm" },
+      })) as unknown as typeof fetch;
+      expect(new Uint8Array(await (await post()).arrayBuffer())).toEqual(new Uint8Array([1, 0]));
+      expect(warn).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); warn.mockRestore(); }
+  });
+
+  test.each(["AbortError", "TimeoutError", "TypeError"] as const)("logs %s once before response headers", async (kind) => {
+    process.env.LLV_TTS_BACKEND = "elevenlabs";
+    const client = new AbortController();
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    globalThis.fetch = mock(async () => {
+      if (kind === "AbortError") client.abort();
+      if (kind === "TimeoutError") deadline.abort(new DOMException("fixture timeout", "TimeoutError"));
+      throw new TypeError("private upstream failure details");
+    }) as unknown as typeof fetch;
+    try {
+      const response = await POST(request(JSON.stringify({ text: "Привіт", mode: "pcm" }), client.signal));
+      expect(response.status).toBe(kind === "AbortError" ? 499 : 502);
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(new RegExp(`^\\[tts\\] backend=elevenlabs exception=${kind} elapsedMs=\\d+ textLength=6$`))]]);
+    } finally { timeout.mockRestore(); warn.mockRestore(); }
   });
 });

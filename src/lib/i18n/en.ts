@@ -3102,6 +3102,7 @@ export const en = {
   "tts.stopped": "Stopped",
   "tts.configError": "TTS configuration unavailable",
   "tts.requestError": "TTS request failed ({status})",
+  "tts.connectionFailed": "The connection to the speech service failed.",
   "tts.requestFailed": "TTS request failed",
   "tts.playError": "The browser blocked audio playback. Try again.",
   "feed.running": "running {tool}…",

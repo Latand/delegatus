@@ -6,6 +6,13 @@ let socketFactory = productionSocket;
 /** Local protocol tests only; never changes the production endpoint. */
 export function setSpeechSocketForTests(factory: SpeechSocketFactory | null): void { socketFactory = factory ?? productionSocket; }
 
+export class OpenAiSpeechRefusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAiSpeechRefusal";
+  }
+}
+
 /** Resolves on the first audio bytes, so pre-audio failures retain HTTP 502. */
 export function openAiRealtimeSpeech(options: { apiKey: string; model: string; voice: string; text: string; signal: AbortSignal }): Promise<ReadableStream<Uint8Array>> {
   return new Promise((resolve, reject) => {
@@ -40,7 +47,7 @@ export function openAiRealtimeSpeech(options: { apiKey: string; model: string; v
       if (finished) return;
       try {
         const event = JSON.parse(String(message.data));
-        if (event.type === "error") { finish(Error("speech provider failed")); return; }
+        if (event.type === "error") { finish(new OpenAiSpeechRefusal("speech provider failed")); return; }
         if (event.type === "response.output_audio.delta") {
           if (typeof event.delta !== "string" || !event.delta.length || event.delta.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(event.delta)) throw Error("invalid audio");
           const audio = Buffer.from(event.delta, "base64");
@@ -49,7 +56,12 @@ export function openAiRealtimeSpeech(options: { apiKey: string; model: string; v
           controller.enqueue(audio);
           if (!started) { started = true; resolve(stream); }
         } else if (event.type === "response.done") {
-          finish(event.response?.status === "completed" && started ? undefined : Error("speech did not complete"));
+          const status = event.response?.status;
+          if (status === "failed" || status === "cancelled" || status === "incomplete") {
+            finish(new OpenAiSpeechRefusal("speech did not complete"));
+          } else {
+            finish(status === "completed" && started ? undefined : Error("speech did not complete"));
+          }
         }
       } catch { finish(Error("speech protocol failed")); }
     });
