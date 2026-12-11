@@ -2314,8 +2314,9 @@ async function main(): Promise<unknown> {
       const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
       const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, handoffStatus, witness) : []);
       const markerCensus = { ...record.census.pendingMarkers, ...(record.census.settledMarkers ?? {}), ...(record.census.markerKeys ?? {}) };
+      const markerKeyCensus = record.census.markerKeys ?? {};
       const hostMarkerBlockers = candidateHandoffBlockingHosts(record.census.hosts, rows, owns)
-        .filter(key => Object.hasOwn(record.census.markerKeys ?? {}, key));
+        .filter(key => Object.hasOwn(markerKeyCensus, key));
       const markerResult = candidateHandoffMarkers(markerCensus, rows, owns, handoffStatus, settled, record.markerSources?.markers);
       const markers = { ...markerResult, blockingKeys: [...new Set([...markerResult.blockingKeys, ...hostMarkerBlockers])] };
       const after = readHotStateAuthority(stateDir);

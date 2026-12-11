@@ -40,6 +40,9 @@ import { completeViewerRuntimeActivation } from "@/lib/viewerInstrumentation";
 import { markHotStateActivationReady, markViewerReleaseReady, type HotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffBlockingHosts, candidateHandoffCensus, candidateHandoffMarkers, handoffProcessStatus, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
 
+// Registry fixtures carry only the fields a test needs; the census reads them as host rows.
+const asRows = (entries: [string, unknown][]) => new Map(entries) as unknown as Parameters<typeof candidateHandoffAtFence>[1];
+
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-handoff-"));
   const db = sqlite ? new Database(path.join(directory, "agent-registry.sqlite")) : null;
@@ -290,14 +293,14 @@ test.each(["alive", "unverified"] as const)("a marker that settles at the fence 
   const key = "codex:reclaimed-marker";
   const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
     structuredHost: { process: null, exitProcess: null } };
-  const before = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, new Map([[key, orphan]]), () => "dead");
+  const before = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, asRows([[key, orphan]]), () => "dead");
   expect(before.settledMarkers).toEqual({ [key]: 4 });
-  expect(candidateHandoffMarkers(before.settledMarkers!, new Map([[key, orphan]]), () => false, () => "dead", new Set()))
+  expect(candidateHandoffMarkers(before.settledMarkers!, asRows([[key, orphan]]), () => false, () => "dead", new Set()))
     .toMatchObject({ total: 1, completed: 1 });
   const claimed = { ...orphan, claimEpoch: 5, claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' };
-  const reclaimed = candidateHandoffAtFence(before, new Map([[key, claimed]]), () => claimantStatus);
+  const reclaimed = candidateHandoffAtFence(before, asRows([[key, claimed]]), () => claimantStatus);
   expect(reclaimed).toMatchObject({ pendingMarkers: { [key]: 5 } });
-  expect(candidateHandoffMarkers(reclaimed.pendingMarkers, new Map([[key, claimed]]), () => false, () => claimantStatus, new Set()))
+  expect(candidateHandoffMarkers(reclaimed.pendingMarkers, asRows([[key, claimed]]), () => false, () => claimantStatus, new Set()))
     .toEqual({ total: 1, completed: 0, blockingKeys: [key] });
 });
 
@@ -316,7 +319,7 @@ test("same-boot foreign PID namespaces never settle a marker, while a colliding 
   const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
     structuredHost: { process: recorded } };
   const key = "codex:foreign-pid";
-  const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, new Map([[key, orphan]]),
+  const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, asRows([[key, orphan]]),
     identity => handoffProcessStatus(identity, () => "dead", observerEpoch));
   expect(fenced.pendingMarkers).toEqual({ [key]: 4 });
 });
@@ -356,7 +359,7 @@ test.each(["omitted", null] as const)("partial persisted process identity stays 
 test("a marker bound to a host keeps its key for blocker diagnostics", () => {
   const key = "codex:bound-marker";
   const identity = captureProcessIdentity(globalThis.process.pid);
-  const rows = new Map([[key, { status: "live", pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: "incumbent",
+  const rows = asRows([[key, { status: "live", pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: "incumbent",
     structuredHost: { process: identity, writerClaimEpoch: 4, releaseHandoffClaimEpoch: 3 } }]]);
   const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, rows, processIdentityStatus);
   expect(census).toEqual({ hosts: { [key]: 4 }, pendingMarkers: {}, markerKeys: { [key]: 4 } });
