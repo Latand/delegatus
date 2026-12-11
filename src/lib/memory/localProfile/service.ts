@@ -11,7 +11,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
 import { collection, type IndexRow, emptyProjection, manifestText, memoryRevision, privacyReview, projectChanges, type Projection } from "./projection";
-import { decodeBinding, decodeSyncRecord, readBinding, decodeReviewRow } from "./syncRecords";
+import { decodeBinding, decodeFetchedProfileRule, decodeSyncRecord, readBinding, decodeReviewRow } from "./syncRecords";
 import { ProfileTransport, remoteAddress } from "./remote";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -75,10 +75,10 @@ export interface SyncRecord {
   automatic: string[];
   resolution?: { id: string; choice: import("./sync").Resolution };
 }
-type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict | import("./merge").DeferredImport;
+type ProfileRow = Binding | IndexRow | AcceptedPack | SyncRecord | import("./merge").Conflict | import("./merge").DeferredImport | import("./merge").FetchedProfileRule;
 function key(row: ProfileRow) {
   switch (row.kind) {
-    case "sync": case "conflict": case "deferred": return row.kind + ":" + row.id;
+    case "sync": case "conflict": case "deferred": case "fetched": return row.kind + ":" + row.id;
     case "entry": return "r:" + row.id;
     case "membership": return "s:" + row.scope;
     default: return row.kind;
@@ -90,6 +90,7 @@ function decodeProfileRow(raw: unknown): ProfileRow {
     case "binding": return decodeBinding(raw);
     case "sync": return decodeSyncRecord(raw);
     case "conflict": case "deferred": return decodeReviewRow(raw);
+    case "fetched": return decodeFetchedProfileRule(raw);
     case "pack": if (typeof row.base === "string" && typeof row.data === "string") return row; break;
     case "entry": if (typeof row.id === "string" && typeof row.scope === "string") return row; break;
     case "membership": if (typeof row.scope === "string" && Array.isArray(row.active)) return row; break;

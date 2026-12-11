@@ -582,6 +582,45 @@ test("queued incoming text enters the existing publication catalog on apply, ref
   }
 }));
 
+test("an excluded fetched rule stays private locally and in the publication catalog after restart", () => inProfileInstall(async () => {
+  const base = await start();
+  const local = stored();
+  await setExclusion(local.id, true);
+  const fetched = { ...original, rule: "Keep the blue sample beside the marked tray.", why: "The marked tray records the sample's origin." };
+  const remote = snapshot(ref(2), fetched);
+  const { tree: applied } = await reviewed(base, remote);
+  expect(applied).toEqual(remote.rules);
+  expect((await getBinding()).base).toBe(remote.ref);
+  expect(stored()).toEqual(local);
+  const file = refreshLessonKnownValues();
+  expect(fs.readFileSync(file, "utf8").split("\n")).toContain(fetched.rule);
+  expect(fs.readFileSync(file, "utf8").split("\n")).toContain(fetched.why);
+  const script = `
+    const { refreshLessonKnownValues } = await import("@/lib/memory/roleStore");
+    const fs = await import("node:fs");
+    const values = fs.readFileSync(refreshLessonKnownValues(), "utf8").trim().split("\\n");
+    console.log(JSON.stringify(values));`;
+  const child = Bun.spawnSync([process.execPath, "-e", script], { timeout: 30_000, stdout: "pipe", stderr: "pipe" });
+  expect({ exit: child.exitCode, stderr: child.exitCode ? child.stderr.toString() : "" }).toEqual({ exit: 0, stderr: "" });
+  expect(JSON.parse(child.stdout.toString().trim().split("\n").at(-1)!)).toEqual(expect.arrayContaining([fetched.rule, fetched.why]));
+}));
+
+test("reason-only profile apply preserves legacy decision wording provenance in current and snapshot", () => inProfileInstall(async () => {
+  const base = await start();
+  const legacyAuthor = { by: "agent" as const, at: "2025-12-31T23:00:00.000Z" };
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original,
+    source: { origin: "decision", author: "typed", project: "tiles", reviewId: "decision-review", roleId: null, fixRound: false },
+    revisedBy: legacyAuthor,
+  }));
+  const remote = snapshot(ref(2), { ...original, why: "The marked tray records the sample's origin." });
+  await reviewed(base, remote);
+  const current = stored();
+  const snapshotId = current.versions?.at(-1);
+  expect(current).toMatchObject({ rule: original.rule, why: remote.rules.get(original.id)!.why, wordingRevision: legacyAuthor });
+  expect(snapshotId).toBeDefined();
+  expect(stored(snapshotId!)).toMatchObject({ rule: original.rule, revisedBy: legacyAuthor });
+}));
+
 test("sync history preserves placement, known values and the first launch block", () => inProfileInstall(async root => {
   const base = await start();
   roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...original, curatedAt: now }));

@@ -19,6 +19,7 @@ export interface DeferredImport {
   before: ProfileRule | null;
   remote: ProfileRule;
 }
+export interface FetchedProfileRule { kind: "fetched"; id: string; rule: string; why: string }
 export type Change =
   | { kind: "put"; row: ProfileRule; copyOf?: string }
   | { kind: "archive"; id: string }
@@ -111,6 +112,9 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
   for (const id of options.excluded ?? []) pinned.add(id);
   for (const id of options.heldBack ?? []) pinned.add(id);
   const deferredRows: DeferredImport[] = [];
+  const excluded = new Set(options.excluded ?? []);
+  const fetchedRows = [...remote.values()].filter(row => excluded.has(row.id))
+    .map(row => ({ kind: "fetched" as const, id: row.id, rule: row.rule, why: row.why }));
   const effective = new Map<string, ProfileRule | undefined>();
   const curatorResolved = new Set<string>();
   for (const id of [...new Set([...base.keys(), ...here.keys(), ...remote.keys()])].sort()) {
@@ -198,5 +202,5 @@ export function planProfileMerge(base: RuleTree, local: RuleTree, remote: RuleTr
       changes.push({ kind: "merge", id, into });
     }
   }
-  return { tree, changes, conflicts, automatic, deferredRows, deferredImports: deferredRows.map(row => row.id) };
+  return { tree, changes, conflicts, automatic, deferredRows, fetchedRows, deferredImports: deferredRows.map(row => row.id) };
 }

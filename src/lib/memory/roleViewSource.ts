@@ -8,7 +8,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { readReviewRow } from "./localProfile/syncRecords";
+import { readFetchedProfileRule, readReviewRow } from "./localProfile/syncRecords";
 import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
@@ -1195,8 +1195,15 @@ export function storedProfileReviewTexts(): { rule: string; why: string }[] {
     UNION ALL
     SELECT row_key, value_json FROM state_rows WHERE collection='memory_profile_sync'
       AND row_key >= 'deferred:' AND row_key < 'deferred;'
+    UNION ALL
+    SELECT row_key, value_json FROM state_rows WHERE collection='memory_profile_sync'
+      AND row_key >= 'fetched:' AND row_key < 'fetched;'
   `).all();
   return rows.flatMap(row => {
+    if (row.row_key.startsWith("fetched:")) {
+      const saved = readFetchedProfileRule(row.row_key, row.value_json);
+      return [{ rule: saved.rule, why: saved.why }];
+    }
     const saved = readReviewRow(row.row_key, row.value_json);
     const sides = saved.kind === "deferred" ? [saved.before, saved.remote]
       : [saved.local, saved.remote, saved.remoteAtLocalId];

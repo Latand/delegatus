@@ -15,7 +15,7 @@ import { type Change, type Conflict, type DeferredImport, planProfileMerge, proj
 import { collection, type IndexRow, memoryRevision, privacyReview, projectChanges } from "./projection";
 import { blobId, objectId } from "./repository";
 import { bindings, getBinding, type Binding, type MergedBinding, type SyncRecord } from "./service";
-import { conflictReason, readReviewRow } from "./syncRecords";
+import { conflictReason, readFetchedProfileRule, readReviewRow } from "./syncRecords";
 
 type Delta = Awaited<ReturnType<typeof projectChanges>>;
 export interface MergeInput {
@@ -92,6 +92,8 @@ async function prepare(input: MergeInput) {
   const curatorWording = new Set<string>();
   const folders = localFolderKeys();
   const { conflicts, deferred: previousDeferred } = await reviewQueues(binding);
+  const savedFetched = readStateCollectionSelection(file(), collection, { prefixes: ["fetched:"] });
+  const previousFetched = new Set((savedFetched?.rows ?? []).map(row => readFetchedProfileRule(row.key, row.valueJson).id));
   const waiting = new Set(conflicts.map(row => row.localId));
   let count = 0;
   for (const entry of entries.values()) {
@@ -131,7 +133,10 @@ async function prepare(input: MergeInput) {
   const changedDeferred = plan.deferredRows.filter(row => digest(previousDeferred.get(row.id) ?? null) !== digest(row));
   const deferredIds = new Set(plan.deferredImports);
   const removedDeferred = [...previousDeferred.keys()].filter(id => !deferredIds.has(id)).map(id => "deferred:" + id);
-  return { plan, binding, delta, database, review, changedConflicts, changedDeferred, removedDeferred, aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
+  const fetchedIds = new Set(plan.fetchedRows.map(row => row.id));
+  const removedFetched = [...previousFetched].filter(id => !fetchedIds.has(id)).map(id => "fetched:" + id);
+  return { plan, binding, delta, database, review, changedConflicts, changedDeferred, removedDeferred, removedFetched,
+    aliases: digest(aliases.aliases), heldBack: [...heldBack], needsReview: incoming && !binding.autoApply };
 }
 
 export async function previewProfileMerge(input: MergeInput) {
@@ -141,16 +146,18 @@ export async function previewProfileMerge(input: MergeInput) {
 }
 
 async function commit(binding: Binding, database: string | null, revision: number, next: Binding,
-  aliases: string, record: SyncRecord, changes: Change[], reviewRows: (Conflict | DeferredImport)[], deleteKeys: string[], delta?: Delta) {
+  aliases: string, record: SyncRecord, changes: Change[], reviewRows: (Conflict | DeferredImport)[], deleteKeys: string[], delta?: Delta,
+  fetchedRows: ReturnType<typeof planProfileMerge>["fetchedRows"] = [], deleteFetched: string[] = []) {
   const memory = roleMemoryCollection(true)!;
   const profile = (await bindings())!;
   const writes = await profileWrites(changes, record.id, record.at);
   record.scopes = writes.scopes;
-  const refreshPrivacy = writes.records.length > 0 || reviewRows.length > 0 || deleteKeys.length > 0;
+  const fetchedRecords = fetchedRows.map(row => ({ ...row }));
+  const refreshPrivacy = writes.records.length > 0 || reviewRows.length > 0 || deleteKeys.length > 0 || fetchedRecords.length > 0 || deleteFetched.length > 0;
   await waitForStateLock("memory.profile.apply", () => SqliteStateCollection.commitPatchesSync([
     { collection: memory as SqliteStateCollection<unknown>, records: writes.records },
-    { collection: profile as SqliteStateCollection<unknown>, records: [next, record, ...reviewRows, ...(delta?.records ?? [])],
-      deleteKeys: [...deleteKeys, ...(delta?.deleteKeys ?? [])] },
+    { collection: profile as SqliteStateCollection<unknown>, records: [next, record, ...reviewRows, ...fetchedRecords, ...(delta?.records ?? [])],
+      deleteKeys: [...deleteKeys, ...deleteFetched, ...(delta?.deleteKeys ?? [])] },
   ], { beforeMerge: read => {
     const current = profile.get("binding");
     if (current?.kind !== "binding" || current.generation !== binding.generation || databaseFileIdentity(file()) !== database
@@ -166,7 +173,7 @@ async function commit(binding: Binding, database: string | null, revision: numbe
 }
 
 export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
-  const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts, changedDeferred, removedDeferred } = await prepare(input);
+  const { binding, database, delta, plan, review, aliases, heldBack, needsReview, changedConflicts, changedDeferred, removedDeferred, removedFetched } = await prepare(input);
   assertTransportSettled(binding);
   if (reviewed !== undefined && reviewed !== review) throw stale();
   if (needsReview && !reviewed) throw new ProfileError("review_required", 409);
@@ -185,7 +192,8 @@ export async function applyProfileMerge(input: MergeInput, reviewed?: string) {
     deferredCount: plan.deferredRows.length, projection: delta.projection, pendingIds: [],
     acknowledgements: delta.reviewed, heldBack, autoApply: binding.autoApply || needsReview,
     lastSync: { at, outcome: plan.conflicts.length ? "conflicts" : "synced" } };
-  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, [...changedConflicts, ...changedDeferred], removedDeferred, delta);
+  await commit(binding, database, delta.projection.revision, next, aliases, record, plan.changes, [...changedConflicts, ...changedDeferred],
+    removedDeferred, delta, plan.fetchedRows, removedFetched);
   return { parent: input.remote.ref, tree: plan.tree, record };
 }
 

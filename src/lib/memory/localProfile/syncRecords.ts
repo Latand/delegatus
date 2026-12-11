@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ProfileError, profileName, projectKey, ruleId, validProfileRule, type ProfileRule } from "./format";
-import type { Conflict, DeferredImport } from "./merge";
+import type { Conflict, DeferredImport, FetchedProfileRule } from "./merge";
 import { storedRemoteUrl } from "./remote";
 import { objectId, profileId } from "./repository";
 import type { Binding, SyncRecord } from "./service";
@@ -87,6 +87,7 @@ const conflict = z.strictObject({
 const deferred = z.strictObject({
   kind: z.literal("deferred"), id, before: rule.nullable(), remote: rule,
 }).refine(row => row.remote.id === row.id && (row.before === null || row.before.id === row.id));
+const fetched = z.strictObject({ kind: z.literal("fetched"), id, rule: z.string().min(1), why: z.string() });
 
 // Affected membership rows can still carry a local project key before succession.
 const scope = z.string().regex(/^(?:machine|project:[^:\s*]+|role:(?:\*|[^:\s*]+):[^:\s*]+)$/u);
@@ -130,6 +131,14 @@ export function decodeReviewRow(raw: unknown, key?: string): Conflict | Deferred
 }
 export function readReviewRow(key: string, json: string) {
   return decodeReviewRow(parseJson(json, "corrupt_profile_review_row"), key);
+}
+export function readFetchedProfileRule(key: string, json: string): FetchedProfileRule {
+  return decodeFetchedProfileRule(parseJson(json, "corrupt_profile_fetched_rule"), key);
+}
+export function decodeFetchedProfileRule(raw: unknown, key?: string): FetchedProfileRule {
+  const row = decode(fetched, raw, "corrupt_profile_fetched_rule");
+  if (key !== undefined && key !== "fetched:" + row.id) throw new ProfileError("corrupt_profile_fetched_rule", 500);
+  return row;
 }
 export function decodeSyncRecord(raw: unknown): SyncRecord {
   return decode(sync, raw, "corrupt_profile_sync");

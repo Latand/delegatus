@@ -425,7 +425,9 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   tx.put(prior);
   const wordingRevision = revisedBy.revertedTo && current.source.origin === "decision"
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
-    : text.rule === current.rule ? current.wordingRevision : revisedBy;
+    : text.rule === current.rule
+      ? current.wordingRevision ?? (current.revisedBy?.by === "agent" ? current.revisedBy : undefined)
+      : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
