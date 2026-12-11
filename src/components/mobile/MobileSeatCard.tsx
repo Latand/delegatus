@@ -712,7 +712,7 @@ export function MobileSeatCard({
       {/* A blocked recovery, with its action beside it, before anything the card says about the seat. */}
       {state.kind === "live" && !rotating && view.shape !== "invitation" && state.recoveryAlarm ? (
         <SeatRecoveryAlarm framed touch alarm={state.recoveryAlarm} project={project} opening={rotateOpening}
-          onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
+          onAcknowledged={refresh} onReplace={() => void openRotate()} onOpenConversation={() => openConversation()} />
       ) : null}
       {/* The Legatus card's rows under its head, on the head's own left edge:
           the facts, the card's one action, the incident when one is open, then the section. */}

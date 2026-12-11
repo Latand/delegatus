@@ -2713,6 +2713,8 @@ export const en = {
   "seatAlarm.list.title": "Messages without delivery confirmation",
   "seatAlarm.list.loading": "Reading the messages…",
   "seatAlarm.list.failed": "The messages could not be read.",
+  "seatAlarm.list.acknowledge": "Acknowledge",
+  "seatAlarm.list.acknowledgeFailed": "The acknowledgement could not be saved.",
   "seatAlarm.list.empty": "No message lacks a delivery confirmation now.",
   "seatAlarm.list.fromYou": "from you",
   "seatAlarm.list.fromAgent": "from: {role}",
