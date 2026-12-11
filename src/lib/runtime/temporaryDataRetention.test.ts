@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { attemptTempJournalPath } from "@/lib/tempSweep";
 import { statePath } from "@/lib/configDir";
-import { cleanerJournal, cleanerJournalFile, createCleanerJournal, diskCleanerReportsFile } from "@/lib/cleaner/diskJournal";
+import { appendCleanerErrors, cleanerJournal, cleanerJournalFile, createCleanerJournal, diskCleanerReportsFile } from "@/lib/cleaner/diskJournal";
 import { diskCleanerSignals, recordDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import { openTaskReferencesEvidence } from "@/lib/cleaner/evidenceReferences";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
@@ -149,7 +149,7 @@ test.each(["initial-path", "quarantined-url", "dispatch-url"] as const)("symlink
   }
 });
 
-test.each([true, false])("evidence replay settles the authorizing pass across two process exits (directory=%s)", async directory => {
+test.each([true, false])("evidence replay retries a failed report read across process exits (directory=%s)", async directory => {
   const f = fixture(directory, true), prior = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(f.root, "state");
   try {
@@ -160,24 +160,46 @@ test.each([true, false])("evidence replay settles the authorizing pass across tw
     const journal = attemptTempJournalPath(f.row.directory);
     const intent = JSON.parse(fs.readFileSync(cleanerJournalFile(owner), "utf8").trim());
     expect(JSON.parse(fs.readFileSync(journal, "utf8")).cleaner).toEqual({ passId: owner, proof: intent.proof, bytes: intent.bytes });
-    await recordDiskCleanerReport({ id: owner, project, episode: null, mode: "on", startedAt: 1, before: [],
-      finished: { at: 2, after: [], removed: { "attempt-temp": 0, release: 0, evidence: 0 }, kept: [], uncertain: 1, errors: 0, incomplete: true } });
+    const diagnostic = { number: 1, operation: "evidence retention", path: "fixture/other", reason: "fixture inspection failed" };
+    await appendCleanerErrors(owner, [diagnostic], NOW);
+    await recordDiskCleanerReport({ id: owner, project, episode: null, mode: "on", startedAt: 1, before: [], errors: 1,
+      finished: { at: 2, after: [], removed: { "attempt-temp": 0, release: 0, evidence: 0 }, kept: [], uncertain: 1, errors: 1,
+        missingErrorDetails: 0, journalHasErrorDetails: true, incomplete: true } });
     const original = (await diskCleanerSignals(project))[0]!;
+    const reference = `Журнал disk-cleaner/${owner}.ndjson`;
+    expect(original.label).toContain(reference);
+    const archiveBefore = fs.readFileSync(diskCleanerReportsFile(), "utf8");
+    const trash = trashOf(f);
+    const failed = JSON.parse(await runRecovery(f, "cleaner-report-emfile", NOW + 60001, successor));
+    expect(failed).toMatchObject({ checked: 1, removed: 0, errors: 1,
+      kept: { "Reconcile Cleaner report: Read pass journal: fixture report journal open failed: EMFILE": 1 } });
+    expect(fs.existsSync(journal)).toBeTrue();
+    expect(fs.existsSync(trash)).toBeFalse();
+    expect(fs.existsSync(f.row.directory)).toBeFalse();
+    expect(f.store.get(f.row.directory)).not.toBeNull();
+    expect(fs.readFileSync(diskCleanerReportsFile(), "utf8")).toBe(archiveBefore);
+    expect(await diskCleanerSignals(project)).toEqual([original]);
+    const audit = fs.readFileSync(cleanerJournalFile(owner), "utf8");
+    expect(audit.split("\n").filter(line => line.trim()).map(line => JSON.parse(line))).toEqual([
+      intent, { phase: "error", ...diagnostic, at: new Date(NOW).toISOString() },
+      { ...intent, phase: "removed", at: expect.any(String) },
+    ]);
     await diskCleanerSignals(project, [seatTickSignalVersion(original, seat)], seat);
 
-    expect(await runRecovery(f, "cleaner-recover-after-audit", NOW + 60001, successor)).toBe("removed\n");
+    expect(await runRecovery(f, "cleaner-recover-after-audit", NOW + 120002, successor)).toBe("removed\n");
     expect(fs.existsSync(journal)).toBeTrue();
-    expect(fs.existsSync(trashOf(f))).toBeFalse();
+    expect(fs.existsSync(trash)).toBeFalse();
     expect(fs.readFileSync(cleanerJournalFile(successor), "utf8")).toBe("");
-    const audit = fs.readFileSync(cleanerJournalFile(owner), "utf8");
+    expect(fs.readFileSync(cleanerJournalFile(owner), "utf8")).toBe(audit);
     const reports = fs.readFileSync(diskCleanerReportsFile(), "utf8");
-    expect(audit.trim().split("\n").map(line => JSON.parse(line))).toEqual([intent, { ...intent, phase: "removed", at: expect.any(String) }]);
-    expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 0, removed: { evidence: intent.bytes } });
+    expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 1, missingErrorDetails: 0,
+      removedCount: 1, removed: { evidence: intent.bytes } });
     const corrected = await diskCleanerSignals(project);
     expect(corrected).toHaveLength(1);
+    expect(corrected[0]!.label).toContain(reference);
     await diskCleanerSignals(project, [seatTickSignalVersion(corrected[0]!, seat)], seat);
 
-    expect(JSON.parse(await runRecovery(f, "recover", NOW + 120002))).toMatchObject({ checked: 1, errors: 0 });
+    expect(JSON.parse(await runRecovery(f, "recover", NOW + 180003))).toMatchObject({ checked: 1, errors: 0 });
     expect(fs.existsSync(journal)).toBeFalse();
     expect(f.store.get(f.row.directory)).toBeNull();
     expect(await diskCleanerSignals(project)).toEqual([]);

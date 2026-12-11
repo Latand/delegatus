@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import type { FileEntry } from "@/lib/types";
 
@@ -12,6 +13,7 @@ import {
   classifySeatFailure,
   deriveOrchestratorPanelState,
   deriveRotateDraftState,
+  stuckSeatIntent,
   newSeatRequestId,
   orchestratorQuietBannerEligible,
   parseSeatStatus,
@@ -495,6 +497,38 @@ describe("the rotate draft renders the same two states the create draft does (#9
       .toMatchObject({ kind: "intent-error", retry: "same" });
   });
 
+  test("a refusal by another request's pending intent shows while that intent holds the seat, and retires with it", () => {
+    const holder = "seat-autorotate-held";
+    const blockedBy = { clientRequestId: holder, seatEpoch: 1, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    const failure = { kind: "terminal" as const, error: "in progress", clientRequestId: "req-66666666", blockedBy };
+    const pending = seat({ state: "pending", conversationId: null, intent: { clientRequestId: holder, mode: "spawn", launchId: "launch-held", error: null } });
+    expect(deriveRotateDraftState({ status: status({ seat: seat(), pending }), submitFailure: failure }))
+      .toEqual({ kind: "intent-error", error: "in progress", retry: "fresh", designatedAt: pending.designatedAt, blockedBy });
+    expect(deriveRotateDraftState({ status: status({ seat: seat() }), submitFailure: failure }))
+      .toEqual({ kind: "draft", vacated: false });
+  });
+
+  test("a pending intent is offered for closing only when closable, current and past the settle window", () => {
+    const holder = "seat-autorotate-held";
+    const pending = seat({ state: "pending", conversationId: null, designatedAt: "2026-12-10T13:21:00.000Z",
+      intent: { clientRequestId: holder, mode: "spawn", launchId: null, error: null } });
+    const blocker: SeatTransitionBlocker = { clientRequestId: holder, seatEpoch: pending.seatEpoch, launchId: null, designatedAt: pending.designatedAt,
+      automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    const at = (iso: string) => Date.parse(iso);
+    const read = (overrides: Partial<typeof blocker> = {}, error: string | null = null) =>
+      status({ seat: seat(), pending: { ...pending, intent: { ...pending.intent, error } }, pendingBlocker: { ...blocker, ...overrides } });
+    // Reachable inside the server's own two-minute bound, from thirty seconds on.
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:22:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:29.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ closable: false, state: "launching" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ clientRequestId: "another-intent" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ seatEpoch: pending.seatEpoch + 1 }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({}, "already failed"), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(status({ seat: seat() }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+  });
+
   test("once the read shows where that rotation landed, the banner retires with it", () => {
     const key = "req-88888888";
     const successor = seat({ conversationId: "conversation_successor", intent: { clientRequestId: key, mode: "spawn", launchId: "launch-2", error: null } });
@@ -567,6 +601,18 @@ describe("confirm outcomes decide whether the next attempt reuses its key", () =
 
   test("an in-flight transition owned by another request is neither — the poll reports it", () => {
     expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress" }, key)).toBeNull();
+  });
+
+  test("a seat held by another request's intent is a refusal that names it; this key's own is not", () => {
+    const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy }, key))
+      .toEqual({ kind: "terminal", error: "in progress", clientRequestId: key, blockedBy });
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, clientRequestId: key } }, key)).toBeNull();
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { state: "stranded" } }, key)).toBeNull();
+    // An unknown state or an unreadable time still names the holder, with nothing invented.
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, state: "later", clearsAt: "soon" } }, key))
+      .toMatchObject({ blockedBy: { clientRequestId: "seat-autorotate-held", state: "unknown", clearsAt: null } });
   });
 
   test("a 5xx leaves worker existence unknown, so the retry replays the same key", () => {

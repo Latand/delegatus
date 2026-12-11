@@ -486,7 +486,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         if (!ownsPublication()) return { ok: false, error: "the delivery pull request refresh lost its publication owner" };
         const written = await exec("gh", creating
           ? ["pr", "create", "--repo", repository, "--title", title, "--body-file", bodyFile,
-            "--base", pipeline.baseBranch, "--head", branch]
+            "--base", pipeline.baseBranch, "--head", branch, "--draft"]
           : ["api", "-X", "PATCH", `repos/${repository}/pulls/${number}`, "-F", `body=@${bodyFile}`],
         pipeline.worktreeDir, engineForgeWriteEnv(), { timeoutMs: 60_000 });
         // A timeout/status is no proof of whether a write landed. Read the

@@ -337,6 +337,8 @@ jobs:
           NEXT_TELEMETRY_DISABLED: "1"
           NODE_ENV: production
           NEXT_PUBLIC_RUNTIME_UI: "1"
+          # Match gate-slot's heap budget before Node starts Next's Webpack build.
+          NODE_OPTIONS: --max-old-space-size=11264
         # npm's prepack builds the Viewer and the standalone runtime together.
         run: npm pack --pack-destination "$RUNNER_TEMP"
 

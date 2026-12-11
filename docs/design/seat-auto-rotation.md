@@ -2,6 +2,86 @@
 
 Issue #2577. Design only; no product code changes in this step.
 
+## Successor account capacity
+
+Authentication, context and quota rotations draw from the project's allowed
+accounts. They use the same session, weekly and applicable model-tier quota
+classification as automatic pipeline stage launches. A fresh spent window
+blocks selection at 100% or above, even if a companion window or the auth
+observation is older. An allowed fallback with verified subscription headroom
+can replace a spent or unknown primary. Automatic seat replacements use
+subscription capacity. Stage launches can also use explicitly approved paid
+credits.
+
+Quota evidence is fresh for five minutes. A Claude spent window with a known
+reset remains a hold when the reading was captured at or after that reset;
+evidence captured before an elapsed reset expires. Older partial readings leave
+quota unknown. Auth and context rotation can consider an unknown account only
+when the allowed pool has no confirmed headroom. Quota
+rotation requires fresh readings for both general windows and usage below 95%.
+Auth and context rotation use the stage selector's `seat-recovery` policy at
+selection, health continuation and activation: fresh usage below 100% is
+eligible, including 97%, and an unknown primary yields to an allowed fallback
+with verified headroom. Quota-triggered rotation keeps its stricter
+95% cutoff at all three points. Durable auth, context and host-recovery request
+keys identify pending automatic rotations written before these capacity fields
+existed; reconciliation checks their admitted receipt before transferring the
+seat.
+When every candidate is exhausted, the existing notices report the hold and
+the incumbent retains the seat. The quota notice includes the earliest known
+candidate reset when available.
+
+## Pending intents that stop progressing
+
+A pending spawn intent blocks every other seat change for its project, so
+each way it can stop progressing has one supported exit.
+
+- **Live admission.** A reservation whose task membership is still being
+  recorded, by an admission running in this process or by a live owner within
+  two minutes of the reservation, is a launch in progress. No read, tick or
+  close retires it; `retireUnconsumedSpawn` refuses it inside the same
+  compare-and-set. It admits or fails by itself.
+- **Never admitted.** With no admitted reservation 15 seconds after the
+  intent began, the next read retires it.
+- **Never dispatched.** An admitted reservation with no dispatcher is
+  stranded. A replay under the intent's own key claims and dispatches it. The
+  spawn route then runs the trusted account and replacement guards again,
+  under the account lock and in the same write as the claim, so a guard that
+  refused after membership cannot be bypassed. Past two minutes, the next
+  read or tick retires it under a compare-and-set that yields to a replay
+  that claimed it first.
+- **Started, capacity unverified.** A launch that already ran ends only on an
+  affirmative capacity refusal or a launch failure. A stale reading or a
+  moved account revision keeps the intent waiting for fresh evidence, so a
+  live successor never runs without the seat.
+
+A retirement that provably left the launch on no host records
+`intent.launchRetired` (`unadmitted` or `stranded`) apart from the error text.
+Quota recovery retries the same account under a fresh key only on that field,
+never on a reason someone wrote.
+
+When the pending intent is the quota recovery's own stranded reservation, the
+tick replays that key instead of reporting another replacement. When a
+rotation answers 202, the tick waits for that launch to settle within its own
+budget (at most 45 seconds) and reconciles it with the rotation's replacement
+fence, so a free target seats in the tick that dispatched it.
+
+The operator, Legatus or the project's own seat can close a pending intent
+with a reason (`rotate_orchestrator` with `closeStuckIntent`, or the seat
+panel's close control). The close is guarded by project, seat epoch and key,
+refused while the launch is live, and answers 409 when the launch state cannot
+be read. The panel offers the close 30 seconds after the intent began. The
+read retires a stranded launch at two minutes, so the close can be used before
+that. An intent the server cannot retire by itself stays closable for as long
+as the read shows it.
+
+`rotate_orchestrator` keeps an accepted, unseated rotation open in its MCP
+receipt (`pending: true`, `code: rotation_launch_pending`). A repeat with the
+same key goes back to the Viewer for the canonical project the first answer
+recorded, as does a repeat after an interrupted or unknown outcome. The
+rotation route refuses a key that already names another project's seat
+change. Refusals and finished rotations stay cached.
+
 ## The requirement
 
 Operator, 2026-10-09 about 02:00 Kyiv, in the orchestrator seat's chat, as the
@@ -358,7 +438,8 @@ const result = await rotate({
   project, clientRequestId: `seat-autorotate-${sha256(attempt.id)}`,   // 80 chars, inside 8–128
   expectedIncumbentSeatEpoch: seat.seatEpoch,
   handoffNotes: `Automatic rotation at the context threshold: ${tokens} of ${windowTokens} tokens (${percent}%, provider-reported); threshold ${thresholdPercent}%.`,
-}, undefined, null, { autonomous: true });
+}, undefined, null, { autonomous: true, seatRecovery: true,
+  automaticReplacement: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, recheckCapacity: true } });
 ```
 
 That is the path `rotate_orchestrator` reaches, unchanged: the same compacted
@@ -373,19 +454,31 @@ binding as for any rotation. `actor: null` records no human trigger, and the
 the rotation as automatic in the seat history, which is how auth recovery
 recognises its own (`seatAuthRecovery.ts:225`).
 
+Automatic context and authentication rotations carry a durable capacity
+recheck marker. After the spawn receipt settles, activation and pending-launch
+reconciliation verify that receipt's account is still allowed and has fresh
+capacity before transferring seat authority. A lost check keeps the incumbent
+and reports the reason through the rotation's existing notice. Direct seat
+spawns and project-bound stage launches share `selectProjectAccount`. In the
+Claude health continuation used by direct spawns, capacity-ranked automatic
+choices pass only candidates with verified headroom, so stale quota on a
+primary cannot displace a live fallback.
+
 ### 6.2 Outcomes
 
 | Answer | Attempt state | Effect |
 |---|---|---|
-| 2xx, `ok !== false`, and `seatFor(project).active.intent.clientRequestId` is our key at a new epoch (same proof as `seatAuthRecovery.ts:339-340`) | `rotated` | tell (§6.3); a 202 provisional successor counts, and the next checks confirm it |
+| 2xx, `ok !== false`, and `seatFor(project).active.intent.clientRequestId` is our key at a new epoch (same proof as `seatAuthRecovery.ts:339-340`) | `rotated` | tell (§6.3); activation follows durable receipt settlement and capacity recheck |
+| accepted 202 with an unsettled receipt | stays `pending` | the owning key replays as `rotation_launch_pending`; the next checks reconcile the receipt before reporting an outcome |
 | 409 `incumbent_changed`, or the epoch moved | `superseded` | someone else rotated; nothing is told |
 | `launch_held_for_update` / `AUTO_UPDATE_DRAIN` | stays `pending` | retried at the next check under the same key, outside the cooldown |
 | anything else (413 handoff too large, a spawn refusal, a throw) | `failed`, `error` = the answer's `error` | old seat stays in charge (the seat store only switches on a successful activation); tell once (§6.3) |
 
 A lost state write after the call is harmless. The next check finds the attempt
-still `pending`, sees its key on the active seat and marks it `rotated`, or
-replays the call with the same key. `guardedSeatTransition` replays an accepted
-key (`seatCommand.ts:1421-1425`).
+still `pending`, sees its key on the active seat after receipt settlement and
+marks it `rotated`, or replays the call with the same key while settlement is
+pending. `guardedSeatTransition` replays an accepted key
+(`seatCommand.ts:1421-1425`).
 
 A successor whose launch dies after acceptance is rolled back to the
 predecessor by the ordinary reconcile (`reconcileProvisionalSeat`,
