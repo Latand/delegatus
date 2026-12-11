@@ -1992,7 +1992,7 @@ function ViewerApp() {
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <SettingsWindowHost project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
-      <LearnedRulesWindowHost />
+      <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card

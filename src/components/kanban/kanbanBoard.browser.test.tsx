@@ -52,8 +52,14 @@ import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memor
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
 import { PROFILE_PROMPT_VERSION, profileView } from "@/lib/memory/profile";
-import type { RoleMemoryProjectView, RuleRevisionView, RuleView, ScopeView } from "@/lib/memory/roleTypes";
+import type { RoleMemoryProjectView, RoleMemoryRule, RuleRevisionView, RuleView, ScopeView } from "@/lib/memory/roleTypes";
 import { prepareProfileCaller, MEMORY_PROFILE_MODEL } from "@/lib/memory/profileModel";
+import { NextRequest } from "next/server";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { selfFile } from "@/lib/links/self";
+import type { LocalProfile } from "@/lib/memory/localProfile/contract";
+import { inProfileInstall } from "@/lib/memory/localProfile/install.fixture";
+import { roleMemoryCollection } from "@/lib/memory/roleStore";
 
 /*
  * The one rendered-evidence driver for the kanban board. Every case here runs
@@ -6259,6 +6265,405 @@ describe("memory profiles prototype", () => {
     }
     expect(failures).toEqual([]);
   }, 3_600_000);
+});
+
+/*
+ * docs/design/memory-profiles.md §10 and §14 S1, built: the memory profile kept
+ * on this machine, inside the real memory window. Every state S1 reaches at 390
+ * (touch), 820 and 1440 in en and uk, light and dark, with the legibility and
+ * clutter readings of docs/design/prototypes/memory-profiles/VISUAL.md §5; then
+ * one path through the real routes over an isolated state directory. Frames go
+ * to $LLV_EVIDENCE_DIR/memory-profile-s1-ui/ as <state>-<width>-<lang>-<theme>.png.
+ * MEMORY_S1_FRAMES="history,create@390" renders only those states.
+ */
+describe("memory profile kept on this machine", () => {
+  const NOW = new Date("2026-12-01T14:32:00.000Z");
+  const commitId = (n: number) => `${n.toString(16).padStart(4, "0")}${"3f9c2a71b0d4e8".repeat(3)}`.slice(0, 40);
+  const RULE_TEXT: [id: string, scope: string, en: string, uk: string, whyEn: string, whyUk: string][] = [
+    ["r_a1", "role:garden:builder", "Run each touched test file by its path under an isolated state directory.", "Запускайте кожен змінений тестовий файл за його шляхом в ізольованому каталозі стану.", "A broad sweep reached state that belonged to a running session.", "Широкий прогін дістався стану, який належав живій сесії."],
+    ["r_a2", "role:garden:builder", "Name the check that proves a change before opening it for review.", "Назвіть перевірку, яка доводить зміну, перш ніж віддавати її на рев’ю.", "A reviewer had to ask which run covered the edge.", "Рев’юер мусив питати, який прогін покрив край."],
+    ["r_b1", "role:*:builder", "Keep a fixture's clock fixed when a frame shows a time.", "Фіксуйте годинник фікстури, якщо на кадрі видно час.", "Two captures of one state differed by a minute.", "Два знімки одного стану різнилися на хвилину."],
+    ["r_c1", "project:garden", "Water the seedling tables before the bed tables, or the totals read low.", "Обробляйте таблиці розсади перед таблицями грядок, інакше підсумки виходять замалими.", "The weekly summary missed one greenhouse.", "Тижневий звіт пропустив одну теплицю."],
+    ["r_c2", "project:garden", "Write plant names in Latin in keys and in the interface language on labels.", "Пишіть назви рослин латиною в ключах, а на підписах — мовою інтерфейсу.", "A translated key split one bed in two.", "Перекладений ключ розділив одну грядку на дві."],
+    ["r_d1", "project:orchard", "Ask for the harvest sheet by its week number.", "Просіть таблицю врожаю за номером тижня.", "Two sheets share one title.", "Дві таблиці мають однакову назву."],
+    ["r_m1", "machine", "Give long renders the home disk; the temporary one is small.", "Для довгих рендерів беріть домашній диск: тимчасовий замалий.", "A render stopped at half when the disk filled.", "Рендер зупинився на півдорозі, бо диск заповнився."],
+    ["r_h1", "role:garden:builder", "Send the bed plan to the list that the greenhouse desk keeps.", "Надсилайте план грядок на адресу, яку веде стійка теплиці.", "A plan went to the old desk.", "План пішов на стару стійку."],
+    ["r_h2", "machine", "Ask for the sensor password in the desk's own vault.", "Пароль датчика беріть у сховищі стійки.", "A copied password outlived the sensor.", "Скопійований пароль пережив датчик."],
+  ];
+  const rulesView = (uk: boolean, paused: "memorySource" | null): RoleMemoryProjectView => {
+    const scopeOf = (scope: string) => sampleScope(scope, RULE_TEXT.filter(([, at]) => at === scope).map(([id, , en, ua, why, whyUk]) => ({ ...sampleRule(id, uk ? ua : en), why: uk ? whyUk : why, roleId: null, createdAt: "2026-11-20T10:00:00.000Z", changedAt: "2026-11-20T10:00:00.000Z" })));
+    return { project: "garden", enabled: !paused, ...(paused ? { pausedBy: paused } : {}), scopes: ["role:garden:builder", "role:*:builder", "project:garden", "machine"].map(scopeOf) } as RoleMemoryProjectView;
+  };
+  const kept = (uk: boolean, change: Partial<LocalProfile> = {}): LocalProfile => ({
+    profileId: "sample-profile", name: uk ? "Моя пам’ять" : "My memory", language: uk ? "uk" : "en", visibility: "private", storage: { kind: "local" }, base: commitId(6),
+    commitCount: 6, ruleCount: 214, heldBackCount: 2, excluded: ["r_a2", "r_d1"], heldBack: [{ id: "r_h1", reason: "privacy_hint" }, { id: "r_h2", reason: "privacy_hint" }],
+    lastSync: { at: "2026-12-01T14:20:00.000Z", outcome: "synced" }, dirty: false, ...change,
+  });
+  const HISTORY = [
+    { commit: commitId(6), at: "2026-12-01T14:20:00.000Z", machine: "studio", added: 3, changed: 1, removed: 0 },
+    { commit: commitId(5), at: "2026-12-01T09:05:00.000Z", machine: "studio", added: 0, changed: 2, removed: 0 },
+    { commit: commitId(4), at: "2026-11-30T18:02:00.000Z", machine: "studio", added: 12, changed: 4, removed: 2 },
+    { commit: commitId(3), at: "2026-11-29T11:40:00.000Z", machine: "studio", added: 0, changed: 0, removed: 0 },
+    { commit: commitId(2), at: "2026-11-29T11:12:00.000Z", machine: "studio", added: 1, changed: 0, removed: 0 },
+    { commit: commitId(1), at: "2026-11-28T16:47:00.000Z", machine: "studio", added: 198, changed: 0, removed: 0 },
+  ];
+
+  /* `fail` answers 503 from one of the list or file routes, as a store or Git that cannot be read does. */
+  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
+  const none = () => ({ state: "none", profile: null, pausedBy: null });
+  const local = (change: Partial<LocalProfile> = {}, pausedBy: "memorySource" | "killSwitch" | null = null) => (uk: boolean) => ({ state: "local", pausedBy, profile: kept(uk, change) });
+  const failure = (detail: string) => ({ at: "2026-12-01T14:31:00.000Z", outcome: "failed" as const, detail });
+  const retryable = (uk: boolean) => ({ state: "retryable", pausedBy: null, profile: kept(uk, { base: null, commitCount: 0, ruleCount: null, heldBackCount: null, excluded: [], heldBack: [], lastSync: failure("git_deadline"), dirty: true }) });
+  type Act = (page: Page, tools: { press: (selector: string) => Promise<void>; phone: boolean }) => Promise<void>;
+  const OPEN = '[data-profile-go="panel"]', TITLE = "[data-profile-page] h3", EXPLAIN = "[data-profile-explain]", PRIMARY = "[data-profile-primary]";
+  const go = (...pages: string[]): Act => async (_page, { press }) => { for (const page of [OPEN, ...pages.map((page) => page.startsWith("[") ? page : `[data-profile-go="${page}"]`)]) await press(page); };
+  const ruleOpen: Act = async (page, { press, phone }) => {
+    if (phone) await press('[data-profile-level="role:garden:builder"]');
+    await press('[data-learned-rule="r_a1"] button[aria-expanded]');
+    await page.locator('[data-rule-sync-toggle="r_a1"]').waitFor();
+  };
+  const STATES: { id: string; panel?: Mode["panel"]; mode?: Partial<Mode>; act?: Act; define: string[]; ruleView?: true }[] = [
+    { id: "entry-none", panel: none, define: ["[data-profile-entry] button"], ruleView: true },
+    { id: "entry-local", define: ["[data-profile-entry] button"], ruleView: true },
+    { id: "entry-popover", panel: local({ dirty: true }), act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
+    { id: "entry-popover-recorded", act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
+    { id: "entry-popover-none", panel: none, act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
+    { id: "entry-unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), define: ["[data-profile-entry] button"], ruleView: true },
+    { id: "entry-long-name", panel: local({ name: "Greenhouse notes of the whole spring season and the autumn after it" }), define: ["[data-profile-entry] button"], ruleView: true },
+    { id: "rule-open", act: ruleOpen, define: ['[data-rule-sync-toggle="r_a1"]', '[data-rule-sync="off"]'], ruleView: true },
+    { id: "stop-syncing", act: async (page, tools) => { await ruleOpen(page, tools); await tools.press('[data-rule-sync-toggle="r_a1"]'); }, define: ["[data-profile-question] h3", "[data-profile-question] p", "[data-profile-keep]", "[data-profile-confirm]"] },
+    { id: "reading", mode: { status: -1 }, act: go(), define: [TITLE, "[data-profile-progress]"] },
+    { id: "failed", mode: { status: 503 }, act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "owner", mode: { status: 403 }, act: go(), define: [TITLE, EXPLAIN] },
+    { id: "none", panel: none, act: go(), define: [TITLE, EXPLAIN, '[data-profile-later="join"]', '[data-profile-later="import"]', PRIMARY] },
+    { id: "create", panel: none, act: go(PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-name]", '[data-profile-storage="local"]', '[data-profile-storage="later"]', PRIMARY] },
+    { id: "creating", panel: none, mode: { holdPost: new Promise<void>(() => {}) }, act: go(PRIMARY, PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-progress]"] },
+    { id: "retryable", panel: retryable, act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "local", act: go(), define: [TITLE, EXPLAIN, '[data-profile-go="storage"]', '[data-profile-go="history"]', '[data-profile-go="held"]', '[data-profile-go="transfer"]', PRIMARY] },
+    { id: "local-dirty", panel: local({ dirty: true, excluded: [], heldBack: [], heldBackCount: 0 }), act: go(), define: [TITLE, EXPLAIN, '[data-profile-go="history"]', PRIMARY] },
+    { id: "local-popover", act: async (page, tools) => { await go()(page, tools); await tools.press("[data-profile-explain] [data-settings-dot]"); }, define: [TITLE, EXPLAIN, "[data-settings-dot-popover]"] },
+    { id: "local-details", act: go("[data-settings-details-toggle]"), define: ["[data-settings-details]", PRIMARY] },
+    { id: "refused", panel: local({ dirty: true }), mode: { refuse: "profile_changed" }, act: go(PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-foot] [role=alert]", PRIMARY] },
+    { id: "unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "paused-engines", panel: local({ dirty: true }, "memorySource"), mode: { paused: "memorySource" }, act: go(), define: [TITLE, EXPLAIN, "[data-profile-secondary]", PRIMARY] },
+    { id: "paused-switch", panel: local({}, "killSwitch"), act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
+    { id: "storage", act: go("storage"), define: [TITLE, EXPLAIN, '[data-profile-later="repository"]'] },
+    { id: "history", act: go("history"), define: [TITLE, EXPLAIN, `[data-profile-go="commit:${commitId(6)}"]`, `[data-profile-go="commit:${commitId(1)}"]`] },
+    { id: "history-failed", mode: { fail: "history" }, act: go("history"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
+    { id: "commit", act: go("history", `commit:${commitId(4)}`), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "commit-latest", act: go("history", `commit:${commitId(6)}`, "[data-settings-details-toggle]"), define: [TITLE, EXPLAIN, "[data-settings-details]"] },
+    { id: "not-synced", act: go("excluded"), define: [TITLE, EXPLAIN, '[data-profile-sync-again="r_a2"]', '[data-profile-rule="r_d1"]'] },
+    { id: "held-back", act: go("held", '[data-profile-tick="r_h1"]'), define: [TITLE, EXPLAIN, '[data-profile-rule="r_h1"]', '[data-profile-rule="r_h2"]', PRIMARY] },
+    { id: "held-back-stopped", panel: local({ excluded: ["r_a2", "r_d1", "r_h2"] }), act: go("held"), define: [TITLE, EXPLAIN, '[data-profile-stopped="r_h2"]', '[data-profile-sync-again="r_h2"]', PRIMARY] },
+    { id: "held-back-failed", mode: { fail: "rules" }, act: go("held"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
+    { id: "held-back-kinds", panel: local({ heldBackCount: 3, heldBack: [{ id: "r_h1", reason: "privacy_hint" }, { id: "r_h2", reason: "privacy_hint" }, { id: "r_d1", reason: "unsupported_scope" }] }), mode: { bound: true }, act: go("held"), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "public-copy", act: go("public"), define: [TITLE, EXPLAIN, PRIMARY] },
+    { id: "transfer", act: go("transfer"), define: [TITLE, EXPLAIN, '[data-profile-go="save"]', '[data-profile-later="import"]'] },
+    { id: "save", panel: local({ dirty: true }), act: go("transfer", "save"), define: [TITLE, EXPLAIN, '[data-profile-later="clean"]', PRIMARY] },
+    { id: "save-failed", mode: { fail: "export" }, act: go("transfer", "save", PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-foot] [role=alert]", PRIMARY] },
+    { id: "saved", act: go("transfer", "save", PRIMARY), define: [TITLE, EXPLAIN, PRIMARY] },
+  ];
+
+  /* Runs in the page, over what a person can reach. `define` names what the state exists to show. */
+  const measure = ({ touch, define, ruleView }: { touch: boolean; define: string[]; ruleView: boolean }) => {
+    const reachable = (element: Element) => !element.closest("[inert]") && element.checkVisibility() && element.getClientRects().length > 0;
+    const name = (element: Element) => `${element.tagName.toLowerCase()} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
+    const rectsOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
+    const clipsOf = (element: Element) => { const clips: { box: DOMRect; x: boolean; y: boolean; pane: boolean; fade: number }[] = []; for (let node: Element | null = element; node; node = node.parentElement) {
+      const style = getComputedStyle(node), x = /hidden|auto|scroll|clip/.test(style.overflowX), y = /hidden|auto|scroll|clip/.test(style.overflowY);
+      if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, pane: /auto|scroll/.test(style.overflowY), fade: style.maskImage !== "none" && node.scrollHeight > node.clientHeight + 1 ? 28 : 0 });
+    } return clips; };
+    const scope = document.querySelector("[data-profile-question]") ?? document.querySelector("[data-profile-pages]") ?? [...document.querySelectorAll("[data-profile-entry]")].find(reachable) ?? document.querySelector("[data-rule-sync]")!;
+    const root = document.querySelector("[data-profile-question]") ?? document.querySelector("[data-rules-window]")!;
+    const texts: { element: Element; rects: DOMRect[] }[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const element = node.parentElement!;
+      if ((node.textContent ?? "").trim() && !element.closest("script, style, noscript, .sr-only") && reachable(element) && (root.contains(element) || element.closest("[data-settings-dot-popover]"))) texts.push({ element, rects: rectsOf(node) });
+    }
+    const out: Record<string, string[]> = {};
+    const say = (key: string, what: string) => { const list = out[key] ??= []; if (!list.includes(what)) list.push(what); };
+    for (const selector of define) {
+      const element = document.querySelector(selector);
+      const box = element?.getBoundingClientRect();
+      if (!element || !box || box.height < 1 || box.top < -0.5 || box.left < -0.5 || box.bottom > innerHeight + 0.5 || box.right > innerWidth + 0.5
+        || !clipsOf(element).every((clip) => (!clip.x || (box.left >= clip.box.left - 0.5 && box.right <= clip.box.right + 0.5)) && (!clip.y || (box.top >= clip.box.top - 0.5 && box.bottom <= clip.box.bottom - clip.fade + 0.5)))) say("hidden", selector);
+    }
+    /* A line may run under a pane's lower fade and scroll into view; it may never be cut sideways. A name the person wrote may be shortened with its whole text in the title. */
+    const shown: { element: Element; left: number; right: number; top: number; bottom: number }[] = [];
+    for (const { element, rects } of texts) for (const rect of rects) {
+      const clips = clipsOf(element);
+      const named = element.matches(".truncate") && !!element.closest("[title]");
+      if (!named && (rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5)))) say("cut", name(element));
+      let { left, top, right, bottom } = rect;
+      for (const clip of clips) { if (clip.x) { left = Math.max(left, clip.box.left); right = Math.min(right, clip.box.right); } if (clip.y) { top = Math.max(top, clip.box.top); bottom = Math.min(bottom, clip.box.bottom); } }
+      if (right - left > 0.5 && bottom - top > 0.5) shown.push({ element, left, top, right, bottom });
+    }
+    const flat = shown.filter((rect) => !rect.element.closest("[data-settings-dot-popover]"));
+    for (let a = 0; a < flat.length; a++) for (let b = a + 1; b < flat.length; b++) {
+      const one = flat[a]!, two = flat[b]!;
+      if (one.element !== two.element && one.left < two.right - 3 && one.right > two.left + 3 && one.top < two.bottom - 3 && one.bottom > two.top + 3) say("overlaps", `${name(one.element)} × ${name(two.element)}`);
+    }
+    const bubble = document.querySelector("[data-settings-dot-popover]")?.getBoundingClientRect();
+    if (bubble) {
+      if (bubble.left < 0 || bubble.right > innerWidth || bubble.top < 0 || bubble.bottom > innerHeight) say("popover", "leaves the viewport");
+      /* VISUAL.md §5, check 13: inside the window, over no words at all, and clear of every dot and chevron, its own row's included. */
+      const shell = document.querySelector("[data-rules-window]")!.getBoundingClientRect();
+      if (bubble.left < shell.left - 0.5 || bubble.right > shell.right + 0.5 || bubble.top < shell.top - 0.5 || bubble.bottom > shell.bottom + 0.5) say("popover", "leaves the window");
+      const center = document.elementFromPoint((bubble.left + bubble.right) / 2, (bubble.top + bubble.bottom) / 2);
+      if (!center?.closest("[data-settings-dot-popover]")) say("popover", "is under the window");
+      for (const rect of flat) if (bubble.left < rect.right - 1 && bubble.right > rect.left + 1 && bubble.top < rect.bottom - 1 && bubble.bottom > rect.top + 1) say("popover", `covers ${name(rect.element)}`);
+      for (const mark of document.querySelectorAll("[data-settings-dot] > span, [data-settings-chevron]")) {
+        const box = mark.getBoundingClientRect();
+        if (box.width > 0 && bubble.left < box.right && bubble.right > box.left && bubble.top < box.bottom && bubble.bottom > box.top) say("popover", `covers ${mark.matches("[data-settings-chevron]") ? "a chevron" : "a dot"}`);
+      }
+    }
+    const floor = touch ? 44 : 24;
+    for (const control of scope.querySelectorAll("button, a, select, input:not([type=radio]):not([type=checkbox]), label")) {
+      if (!reachable(control) || (control.matches("label") && !control.querySelector("input"))) continue;
+      const box = control.getBoundingClientRect();
+      if (box.width < floor - 0.5 || box.height < floor - 0.5) say("targets", `${name(control)} ${control.getAttribute("aria-label") ?? ""} ${Math.round(box.width)}×${Math.round(box.height)}`);
+    }
+    /* A tap anywhere on a control's painted words reaches that control, never a dot or a row laid over them. */
+    for (const { element, left, right, top, bottom } of shown) {
+      const control = element.closest("button, a, label");
+      if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
+      for (const x of [left + 1, (left + right) / 2, right - 1]) {
+        const hit = document.elementFromPoint(x, (top + bottom) / 2);
+        if (!hit || !control.contains(hit)) say("taps", `${name(control)} at ${Math.round(x)} reaches ${hit ? name(hit) : "nothing"}`);
+      }
+    }
+    /* Colours through a canvas: tokens may be written in any notation. */
+    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const parse = (value: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
+    const light = (color: number[]) => color.slice(0, 3).map((part) => part / 255).map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4).reduce((sum, part, index) => sum + part * [0.2126, 0.7152, 0.0722][index]!, 0);
+    const ratio = (one: number[], two: number[]) => { const [high, low] = [light(one), light(two)].sort((a, b) => b - a); return (high! + 0.05) / (low! + 0.05); };
+    const paperOf = (element: Element | null) => { for (let node = element; node; node = node.parentElement) { const fill = parse(getComputedStyle(node).backgroundColor); if (fill[3] > 250) return fill; } return [255, 255, 255, 255]; };
+    for (const { element } of texts) {
+      if (element.closest("button:disabled") || !(scope.contains(element) || element.closest("[data-settings-dot-popover]"))) continue;
+      const seen = ratio(parse(getComputedStyle(element).color), paperOf(element));
+      if (seen < 4.5) say("contrast", `${name(element)} ${seen.toFixed(2)}:1`);
+    }
+    for (const control of scope.querySelectorAll("input[type=radio]:not(:disabled), input[type=checkbox]")) { const seen = ratio(parse(getComputedStyle(control).borderTopColor), paperOf(control.parentElement)); if (seen < 3) say("contrast", `control edge ${seen.toFixed(2)}:1`); }
+    const bar = scope.querySelector("[data-profile-progress] > *");
+    if (bar) {
+      const seen = ratio(parse(getComputedStyle(bar).backgroundColor), paperOf(bar.parentElement!.parentElement)), box = bar.getBoundingClientRect();
+      if (seen < 3 || box.height < 4 || box.width < 60) say("contrast", `progress ${seen.toFixed(2)}:1, ${Math.round(box.width)}×${Math.round(box.height)}`);
+    }
+    if (document.documentElement.scrollWidth > innerWidth) say("overflow", "document");
+    for (const box of root.querySelectorAll("[data-profile-scroller], [data-profile-foot], header")) if (reachable(box) && box.scrollWidth > box.clientWidth + 1) say("overflow", name(box));
+    if (ruleView) return out;
+    /* VISUAL.md §5: one primary, at most one bordered secondary, no boxes, no accent text, the five sizes, one heading, a short explanation, no zero outside Details, one column. */
+    const brand = [...root.querySelectorAll("button")].filter((button) => reachable(button) && button.matches(".bg-brand"));
+    if (brand.length > 1) say("primaries", `${brand.length}`);
+    const bordered = [...root.querySelectorAll("button")].filter((button) => reachable(button) && parseFloat(getComputedStyle(button).borderTopWidth) > 0);
+    if (bordered.length > 1) say("secondaries", `${bordered.length}`);
+    const pageRoot = document.querySelector("[data-profile-page]");
+    const probe = document.createElement("span"); probe.style.color = "var(--color-accent)"; document.body.append(probe); const accent = getComputedStyle(probe).color; probe.remove();
+    for (const { element } of texts) {
+      if (!scope.contains(element)) continue;
+      const style = getComputedStyle(element);
+      if (style.color === accent) say("accent", name(element));
+      if (!["15px", "13px", "12px", "11px", "10px"].includes(style.fontSize)) say("sizes", `${style.fontSize} ${name(element)}`);
+    }
+    if (pageRoot && !document.querySelector("[data-profile-question]")) {
+      for (const element of pageRoot.querySelectorAll("*")) {
+        if (element.matches("button, button *, label:hover, input, [data-profile-foot], [data-profile-progress], [data-profile-progress] *, [data-settings-dot] *") || !reachable(element)) continue;
+        const style = getComputedStyle(element), box = element.getBoundingClientRect();
+        if (box.width < 24 || box.height < 24) continue;
+        const sides = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].filter((side) => parseFloat(side) > 0).length;
+        if (sides >= 3 || parse(style.backgroundColor)[3] > 5 || style.boxShadow !== "none") say("boxes", name(element));
+      }
+      const headings = new Set(texts.filter(({ element }) => pageRoot.contains(element) && getComputedStyle(element).fontSize === "15px").map(({ element }) => element));
+      if (headings.size !== 1) say("headings", `${headings.size}`);
+      const tops = texts.filter(({ element }) => element.closest("[data-profile-explain]")).flatMap(({ rects }) => rects.map((rect) => rect.top)).sort((a, b) => a - b);
+      const lines = tops.reduce((count, top, index) => index === 0 || top - tops[index - 1]! > 6 ? count + 1 : count, 0);
+      if (lines > (innerWidth < 640 ? 3 : 2)) say("explanation", `${lines} lines`);
+      for (const { element } of texts) if (pageRoot.contains(element) && !element.closest("[data-settings-details]") && /(^|[\s:· ])0$/.test((element.textContent ?? "").trim())) say("zeros", name(element));
+      const column = document.querySelector("[data-profile-column]")!.getBoundingClientRect(), primary = document.querySelector("[data-profile-primary]")?.getBoundingClientRect();
+      if (column.width > 640.5) say("column", `${Math.round(column.width)}`);
+      if (!touch && primary && Math.abs(primary.right - (column.right - 20)) > 1) say("column", `primary ends at ${Math.round(primary.right)}, the column at ${Math.round(column.right - 20)}`);
+    }
+    return out;
+  };
+
+  browserTest("every state S1 reaches is whole, legible and calm at each width, language and theme", async () => {
+    const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profile-s1-ui");
+    fs.mkdirSync(out, { recursive: true });
+    const base: Mode = { uk: false, panel: local(), status: 200, paused: null, refuse: null, holdPost: Promise.resolve(), bound: false, fail: null };
+    let mode = base;
+    const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/role-memory": () => Response.json(rulesView(mode.uk, mode.paused)),
+      "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
+      "/api/memory-profile": async (request: Request) => {
+        if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
+        if (mode.status === -1) return new Promise<Response>(() => {});
+        return mode.status === 200 ? Response.json(mode.panel(mode.uk)) : Response.json({ code: mode.status === 403 ? "owner_required" : "profile_unavailable" }, { status: mode.status });
+      },
+      "/api/memory-profile/history": () => mode.fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
+      "/api/memory-profile/export": () => mode.fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
+      "/api/memory-profile/rules": (request: Request) => {
+        if (mode.fail === "rules") return Response.json({ code: "profile_unavailable" }, { status: 503 });
+        const held = new URL(request.url).searchParams.get("kind") === "heldBack";
+        const item = (id: string, reason: string) => { const [, scope, en, uk, why, whyUk] = textOf(id); return { id, reason, rule: mode.uk ? uk : en, why: mode.uk ? whyUk : why, scope, ...(reason === "privacy_hint" ? { review: "a".repeat(64), acknowledged: false } : {}) }; };
+        return Response.json({ items: held ? [item("r_h1", "privacy_hint"), item("r_h2", "privacy_hint"), ...(mode.bound ? [item("r_d1", "unsupported_scope")] : [])] : [item("r_a2", "excluded"), item("r_d1", "excluded")], nextCursor: null });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const frames: unknown[] = [], failures: string[] = [];
+    const wanted = process.env.MEMORY_S1_FRAMES?.split(",").filter(Boolean);
+    const draw = async (state: (typeof STATES)[number], width: number, lang: "en" | "uk", theme: "light" | "dark", after: (page: Page, read: () => Promise<Record<string, string[]>>) => Promise<void>) => {
+      const phone = width === 390;
+      mode = { ...base, uk: lang === "uk", panel: state.panel ?? base.panel, ...state.mode };
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+      try {
+        await page.locator("[data-profile-level]:not(:disabled)").first().waitFor();
+        if (mode.status === 200) await page.locator('[data-profile-entry]:not([data-profile-entry="reading"])').waitFor();
+        const press = async (selector: string) => { const target = page.locator(selector).first(); await target.waitFor(); await (phone ? target.tap() : target.click()); };
+        await state.act?.(page, { press, phone });
+        await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
+        await page.waitForTimeout(150);
+        await after(page, () => page.evaluate(measure, { touch: phone, define: state.define, ruleView: !!state.ruleView }));
+        if (pageErrors.length) failures.push(`${state.id}-${width}-${lang}-${theme}: ${pageErrors.join(" | ")}`);
+      } finally { await context.close(); }
+    };
+    try {
+      /* The readings must be able to fail: planted defects report every kind of them. */
+      if (!wanted) await draw(STATES.find((state) => state.id === "local")!, 390, "uk", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}" });
+        const planted = await read();
+        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+      });
+      /* The entry's label pulled back under its dot's 44 px target, as it stood before, is reported: the dot takes the label's first letters. */
+      if (!wanted) await draw(STATES.find((state) => state.id === "entry-local")!, 390, "en", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.evaluate(() => { document.querySelector<HTMLElement>("[data-profile-entry] button > span[aria-hidden]")!.style.width = "7px"; });
+        expect((await read()).taps?.join(" | ") ?? "").toContain("reaches button");
+      });
+      /* A popover moved over its own row's label, and one moved out of the window, are both reported. */
+      if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "entry-popover")!, 820, "uk", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.evaluate((plant) => {
+          const bubble = document.querySelector<HTMLElement>("[data-settings-dot-popover]")!;
+          const label = document.querySelector("[data-profile-entry] [data-settings-row-label]")!.getBoundingClientRect();
+          Object.assign(bubble.style, plant === "label" ? { left: `${label.left}px`, top: `${label.top}px` } : { top: "4px" });
+        }, plant);
+        expect((await read()).popover?.join(" | ") ?? "").toContain(plant === "label" ? "covers" : "leaves the window");
+      });
+      for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of STATES) {
+        if (wanted && !wanted.includes(state.id) && !wanted.includes(`${state.id}@${width}`)) continue;
+        const frame = `${state.id}-${width}-${lang}-${theme}`;
+        try {
+          await draw(state, width, lang, theme, async (page, read) => {
+            const reading = await read();
+            await page.screenshot({ path: path.join(out, `${frame}.png`) });
+            frames.push({ file: `${frame}.png`, state: state.id, width, lang, theme, defining: state.define, violations: reading });
+            for (const [key, found] of Object.entries(reading)) failures.push(`${frame}: ${key}: ${found.slice(0, 4).join(" | ")}`);
+          });
+        } catch (error) { failures.push(`${frame}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "manifest.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "memory profile kept on this machine", frames, failures }, null, 2)}\n`);
+      await browser.close(); server.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 3_600_000);
+
+  browserTest("a person creates the profile, leaves a rule out, reads a held one in, opens the history and saves the file, through the real routes", async () => {
+    const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profile-s1-ui", "walk");
+    fs.mkdirSync(out, { recursive: true });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [width, lang] of [[1440, "en"], [390, "uk"]] as const) await inProfileInstall(async (root) => {
+        const phone = width === 390;
+        fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+        fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture", label: "studio", publicUrl: null }));
+        const written = new Date().toISOString();
+        /* A project's key is what a real folder gets; the profile stores no other kind. */
+        const project = `dir-${"5".repeat(32)}`;
+        const row = (n: number, scope: string, hints: RoleMemoryRule["hints"] = []): RoleMemoryRule => ({ kind: "rule", id: `r_${String(n).padStart(16, "0")}`, scope, rule: RULE_TEXT[n]![lang === "uk" ? 3 : 2], why: RULE_TEXT[n]![lang === "uk" ? 5 : 4], state: "active", hints,
+          source: { project, pipelineId: "garden-run", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "garden-lesson" }, createdAt: written, changedAt: written });
+        const rows = [row(0, `role:${project}:builder`), row(3, `project:${project}`), row(4, `project:${project}`), row(6, "machine"), row(8, "machine", ["email_address"])];
+        roleMemoryCollection(true)!.boundedPatch(rows.length * 2, (tx) => {
+          for (const each of rows) tx.put(each);
+          for (const scope of new Set(rows.map((each) => each.scope))) tx.put({ kind: "scope", scope, revision: 1, active: rows.filter((each) => each.scope === scope).map((each) => each.id), history: [] });
+        });
+        const cookie = `llv_operator=${soloBrowserSession()}`;
+        const through = (handler: (request: NextRequest) => Promise<Response> | Response) => async (request: Request) => {
+          const { pathname, search } = new URL(request.url);
+          return handler(new NextRequest(`http://127.0.0.1:8898${pathname}${search}`, { method: request.method, headers: { host: "127.0.0.1:8898", origin: "http://127.0.0.1:8898", "sec-fetch-site": "same-origin", cookie }, ...(request.method === "POST" ? { body: await request.text() } : {}) }));
+        };
+        const [profileRoute, historyRoute, rulesRoute, exportRoute, memoryRoute] = await Promise.all([import("@/app/api/memory-profile/route"), import("@/app/api/memory-profile/history/route"), import("@/app/api/memory-profile/rules/route"), import("@/app/api/memory-profile/export/route"), import("@/app/api/role-memory/route")]);
+        const server = await serveEvidenceFixture(path.join(root, "served"), undefined, {
+          "/api/role-memory": through(memoryRoute.GET),
+          "/api/role-memory/profile": () => Response.json(profileView(rulesView(lang === "uk", null), lang, "sample", null)),
+          "/api/memory-profile": through((request) => request.method === "POST" ? profileRoute.POST(request) : profileRoute.GET(request)),
+          "/api/memory-profile/history": through(historyRoute.GET), "/api/memory-profile/rules": through(rulesRoute.GET), "/api/memory-profile/export": through(exportRoute.POST),
+        });
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1&project=${project}`, { width, height: phone ? 844 : 900 }, "light", lang, "reduce", phone);
+        page.setDefaultTimeout(20_000);
+        const press = async (selector: string) => { const target = page.locator(selector).first(); await (phone ? target.tap() : target.click()); };
+        const at = (id: string) => page.locator(`[data-profile-page="${id}"]`).waitFor();
+        const value = async (selector: string) => ((await page.locator(selector).textContent()) ?? "").replace(/\s+/g, " ").trim();
+        try {
+          await press(OPEN); await at("none"); await press(PRIMARY); await at("create");
+          await page.locator("[data-profile-name]").fill("Garden notes");
+          await press(PRIMARY); await at("local");
+          expect(await value(TITLE)).toBe("Garden notes");
+          expect(await value(EXPLAIN)).toContain(translate(lang, "roleMemory.total", { count: 4 }));
+          expect(await page.locator(PRIMARY).isDisabled()).toBe(true);
+          expect(await value('[data-profile-go="history"]')).toEndWith("1");
+
+          /* A rule is left out from the rules view, then recorded. */
+          const left = rows[2]!.id;
+          await press("[data-profile-back]");
+          expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset.profileGo)).toBe("panel");
+          await press(`[data-profile-level="project:${project}"]`);
+          await press(`[data-learned-rule="${left}"] button[aria-expanded]`); await press(`[data-rule-sync-toggle="${left}"]`);
+          await page.locator("[data-profile-question]").waitFor();
+          for (let step = 0; step < 4; step++) { await page.keyboard.press("Tab"); expect(await page.evaluate(() => !!document.activeElement?.closest("[data-profile-question]"))).toBe(true); }
+          await page.keyboard.press("Escape");
+          expect(await page.locator("[data-profile-question]").count()).toBe(0);
+          expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset.ruleSyncToggle)).toBe(left);
+          await press(`[data-rule-sync-toggle="${left}"]`); await press("[data-profile-confirm]");
+          await page.locator(`[data-learned-rule="${left}"] [data-rule-sync="off"]`).waitFor();
+          await page.screenshot({ path: path.join(out, `left-out-${width}-${lang}.png`) });
+          if (phone) await press("[data-level-back]");
+          await press(OPEN); await at("local"); await press('[data-profile-primary="record"]');
+          await page.waitForFunction(() => document.querySelector('[data-profile-go="history"]')?.textContent?.trim().endsWith("2"));
+          expect(await value('[data-profile-go="excluded"]')).toEndWith("1");
+
+          /* The held-back rule goes in once it was read and ticked. */
+          await press('[data-profile-go="held"]'); await press(`[data-profile-tick="${rows[4]!.id}"]`); await press(PRIMARY);
+          await at("local");
+          await page.waitForFunction(() => document.querySelector('[data-profile-go="history"]')?.textContent?.trim().endsWith("3"));
+          expect(await page.locator('[data-profile-go="held"]').count()).toBe(0);
+
+          await press('[data-profile-go="history"]');
+          await page.locator('[data-profile-page="history"] [data-profile-go^="commit:"]').nth(2).waitFor();
+          const entries = await page.locator('[data-profile-page="history"] [data-profile-go^="commit:"]').allTextContents();
+          expect(entries).toHaveLength(3);
+          expect(entries.every((entry) => entry.includes("studio"))).toBe(true);
+          expect(entries[0]).toContain(translate(lang, "profilePage.added", { n: 1 }));
+          expect(entries[1]).toContain(translate(lang, "profilePage.removed", { n: 1 }));
+          expect(entries[2]).toContain(translate(lang, "profilePage.commit.created"));
+          await page.screenshot({ path: path.join(out, `history-${width}-${lang}.png`) });
+          await press("[data-profile-back]"); await press('[data-profile-go="transfer"]'); await press('[data-profile-go="save"]');
+          const [download] = await Promise.all([page.waitForEvent("download"), press(PRIMARY)]);
+          expect(download.suggestedFilename()).toBe("memory-profile.bundle");
+          const bundle = path.join(root, "saved.bundle");
+          await download.saveAs(bundle);
+          expect(execFileSync("git", ["bundle", "list-heads", bundle], { encoding: "utf8", cwd: root })).toContain("refs/heads/main");
+          await at("saved");
+          await page.screenshot({ path: path.join(out, `saved-${width}-${lang}.png`) });
+          await press(PRIMARY); await at("local");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); server.stop(); }
+      });
+    } finally { await browser.close(); }
+  }, 600_000);
 });
 
 describe("finding recurrence (#2648)", () => {

@@ -61,6 +61,7 @@ import { deliveryDedupToken, nativeQueueDeliveryKey } from "./deliveryDedup";
 import { CodexReplayFrameReducer, ReplayFrameOverflowError, sanitizeCodexImageFrame, shrinkReducedReplayFrame, type ImageSink, type ReplayFrameBudgets } from "./codexImageFrames";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
 import { STRUCTURED_IMAGE_CAPABILITY, type StructuredImageRef } from "./structuredContent";
+import { LIVE_CONTEXT_PLACEMENT_UNAVAILABLE } from "./injectionReasons";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
 import { assertViewerMcpTools } from "./viewerMcpLaunch";
@@ -1470,6 +1471,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     promise: Promise<{ deliveryId: string; acknowledged: true }>;
   }>();
   readonly supportsSteer = true;
+  readonly supportsActiveTurnInject = false;
   nativeQueue?: NativeQueueHost;
   private nativeQueueRevision = 0;
   private readonly selectedExecutable: string;
@@ -2657,11 +2659,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
    * app-server write that appends model-visible input to a thread WITHOUT
    * interrupting the running turn and without starting a new one.
    *
-   * The engine's two placements are genuinely different facts and are reported
-   * as such. With a turn running, the items land in that turn's pending input
-   * and are picked up at its next sampling request, inside the same turn. Idle,
-   * they are written to history and simply wait. Neither placement is a claim
-   * that the model read them.
+   * Idle history placement is supported. The app-server RPC has no turn fence,
+   * so a request while a turn is running is refused before the write rather
+   * than claiming placement the writer cannot bind to that turn.
    *
    * Three properties make this safe to run as a durable operation:
    *
@@ -2670,11 +2670,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
    *   transcript is scanned for this operation's dedup marker BEFORE the
    *   mutating request, and a hit returns that insertion instead of making
    *   another one.
-   * - **The acknowledgement is empty.** `{}` proves the request was accepted
-   *   and nothing more — on the active path it can be answered while the items
-   *   are still only pending and the rollout flush has not happened. So the ack
-   *   never settles this operation on its own; the insertion has to be read
-   *   back out of canonical history before it is called observed.
+   * - **The acknowledgement is empty.** `{}` proves the idle history request
+   *   was accepted and nothing more. The insertion has to be read back out of
+   *   canonical history before it is called observed.
    * - **Injection is not a send.** Nothing here falls back to `turn/steer`,
    *   `turn/start` or `turn/interrupt`. A host that cannot inject says so and
    *   the operation fails with that reason; it is never quietly delivered as
@@ -2741,6 +2739,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
        one the request was actually issued against rather than whatever the turn
        axis drifted to while the insertion was being observed. */
     const turnAtActuation = this.activeTurnId;
+    /* The native RPC has no expected-turn parameter. It can guarantee idle
+       history placement, including an explicit null idle fence, but cannot
+       bind the write to a live turn. Refuse with a specific admission reason
+       before any bytes leave the host. */
+    if (turnAtActuation !== null) {
+      throw new StructuredInjectError(LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, "refused");
+    }
     const items = [{
       type: "message",
       role: "user",

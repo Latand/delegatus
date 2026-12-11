@@ -58,6 +58,18 @@ export function renderDecisionInput(previousInput: string | null, decision: Pipe
     builder. */
 const PROTOTYPE_STAGE_ROLES: readonly (string | null)[] = [null, "builder", "architect", "visual-critic"];
 
+/** A prototype lane has a Builder stage in prototype mode. Its frame-making
+    stages name their frames so the critic can tell variant, state and theme
+    apart, and frame today's surface as the base for its counted rules (8)
+    and (12) (docs/design/visual-critic-slop-patterns.md §5.2); the file names
+    fit the publication parser (src/lib/prototypeReview/input.ts). */
+function prototypeFrameLines(pipeline: Pipeline, role: EffectivePipelineRole): string[] {
+  if (!pipeline.stages.some((candidate) => candidate.role?.roleId === "builder" && candidate.role.params?.mode === "prototype")) return [];
+  return role.roleId === "visual-critic"
+    ? ["In this prototype lane, frames in the today/ subdirectory show the surface as it is now: they are the base frames for rules (8) and (12)."]
+    : ["When this stage writes prototype frames, name each v<N>-<state>-<width>-<lang>-<theme>.png. Where the surface exists today, also frame it as it is now, as today-<state>-<width>-<lang>-<theme>.png in a today/ subdirectory, which publishing skips."];
+}
+
 /** A fix stage, by its role and params or by the fail edge that leads to it.
     The edge reads stored lanes too: their scaffolds are frozen at creation,
     and the blocked rule below is what they read every launch. */
@@ -174,7 +186,7 @@ export function renderStagePrompt(
     ...(context?.handoffDigest ? ["", "Source conversation handoff digest:", context.handoffDigest] : []),
     ...roleContext,
     ...(PROTOTYPE_STAGE_ROLES.includes(role.roleId)
-      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment."]
+      ? ["Prototype stages write numbered frames under $LLV_EVIDENCE_DIR and report their directory. A prototype lane is prototype → visual-critic (onFail proto-fix, maxRounds 2, onExhausted park) → publish. Exhausted critic rounds park the lane and require a critic pass before publication. Saved advance (including legacy omitted policies) or stop-after-fix policies also allow publication after the declared fix passes following the failed critic. Only its publish stage calls publish_prototype_review; omit taskId. Use read_prototype_review to read the operator's choice and exact comment.", ...prototypeFrameLines(pipeline, role)]
       : []),
     access,
     hostAccess,
