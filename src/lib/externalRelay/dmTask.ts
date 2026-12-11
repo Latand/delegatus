@@ -8,7 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { dispatchConversationMessage } from "@/lib/conversation/messageDispatch";
 import { deliverConversationMessage } from "@/lib/delivery";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
-import { readSelf } from "@/lib/links/self";
+import { backgroundPublicOrigin } from "@/lib/links/self";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
@@ -384,9 +384,9 @@ export async function answerDmTask(
     project = canonicalRelayProject(project)!;
     const selected = project;
     if (!projectAllowed(selected)) return answer(copy.denied);
-    const publicUrl = readSelf()?.publicUrl;
+    const publicUrl = backgroundPublicOrigin();
     if (!safeRelayUrl(publicUrl)) return answer(copy.noUrl);
-    const url = new URL(new URL(publicUrl).origin);
+    const url = new URL(publicUrl);
     url.hash = `task=${encodeURIComponent(taskId)}`;
     if (!safeRelayUrl(url.href)) return answer(copy.noUrl);
     // A richer answer can be downgraded after a refused completion. Keep a

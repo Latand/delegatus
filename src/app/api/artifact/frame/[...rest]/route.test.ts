@@ -160,6 +160,27 @@ test("evidence frame serves HTML and local rasters with the report sandbox", asy
   expect((await asset("chart.png")).status).toBe(403);
 });
 
+test("behind a proxy that rewrites Host to loopback, an evidence report loads its pictures from the public address", async () => {
+  const saved = { token: process.env.LLV_TOKEN, host: process.env.LLV_PUBLIC_HOST };
+  process.env.LLV_TOKEN = "test-access-key";
+  process.env.LLV_PUBLIC_HOST = "board.example.net";
+  try {
+    const dir = path.dirname(write("state/evidence/agents/proxied/index.html", "<h1>Proxied report</h1>"));
+    const root = path.join(home, "state/evidence");
+    const scope = mintFrameScope(dir, Date.now(), null, "evidence", null, root, root);
+    const csp = async (forwarded: string) => (await GET(frameRequest(`/api/artifact/frame/${scope}/index.html`, {
+      ...FRAME_REQUEST_HEADERS, "x-forwarded-host": forwarded, "x-forwarded-proto": "https",
+    }))).headers.get("content-security-policy")!;
+    expect(await csp("board.example.net:9443")).toContain(`https://board.example.net:9443/api/artifact/frame/${scope}/`);
+    const spoofed = await csp("evil.example.net");
+    expect(spoofed).toContain(`https://127.0.0.1:8898/api/artifact/frame/${scope}/`);
+    expect(spoofed).not.toContain("evil.example.net");
+  } finally {
+    if (saved.token === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = saved.token;
+    if (saved.host === undefined) delete process.env.LLV_PUBLIC_HOST; else process.env.LLV_PUBLIC_HOST = saved.host;
+  }
+});
+
 test("IPv6 evidence frames keep scoped assets on the verified serving authority", async () => {
   const report = write("state/evidence/agents/ipv6/index.html", '<!doctype html><img src="chart.png"><h1>IPv6 report</h1>');
   fs.writeFileSync(path.join(path.dirname(report), "chart.png"), KEEP_PNG);
