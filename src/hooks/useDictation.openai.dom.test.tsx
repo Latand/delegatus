@@ -404,6 +404,8 @@ test("reconnect: an error frame replaces the socket, which receives only the aud
 
 test("fallback: when every socket fails, the retained audio is transcribed through batch once the budget is spent", async () => {
   mount(); await current.start();
+  await settle();
+  expect(current.phase).toBe("rec");
   audio(1600, 0.25);
   // Every attempt closes before it opens.
   for (let elapsed = 0; elapsed <= DICTATION_RECONNECT_MS + 1000 && current.phase === "rec"; elapsed += 500) {
