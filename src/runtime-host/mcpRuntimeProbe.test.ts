@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
-import { ChildProcess } from "node:child_process";
+import childProcess, { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -14,9 +16,17 @@ import { RuntimeJournal } from "./journal";
 import { McpHealthProbeAdmissions } from "./mcpHealthProbeAdmission";
 import { McpProbeStdioTransport } from "./mcpProbeStdioTransport";
 import { mcpProbeCallFailures, mcpProbeFailureDetail, probeControlUrl, probeMcpRuntime, VIEWER_CONTROL_URL_ENV } from "./mcpRuntimeProbe";
+import type { McpRuntimeProbeOptions } from "./mcpRuntimeProbe";
 import { serveRuntimeHost } from "./socket";
 
-async function candidateCatalogProbe(declared: unknown, registered: string[]) {
+type CatalogProbeTiming = Pick<McpRuntimeProbeOptions, "candidateReadiness" | "readinessTimeoutMs" | "timeoutMs">;
+
+async function candidateCatalogProbe(
+  declared: unknown,
+  registered: string[],
+  timing: CatalogProbeTiming = {},
+  replyGate?: string,
+) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-candidate-catalog-"));
   const worker = path.join(sandbox, "candidate.mjs");
   fs.writeFileSync(worker, `
@@ -25,10 +35,16 @@ async function candidateCatalogProbe(declared: unknown, registered: string[]) {
     import { CallToolRequestSchema, ListToolsRequestSchema } from ${JSON.stringify(require.resolve("@modelcontextprotocol/sdk/types.js"))};
     const server = new Server({name:"candidate-catalog",version:"1"},{capabilities:{tools:{},experimental:{"delegatus/tool-catalog":${JSON.stringify(declared)}}}});
     server.setRequestHandler(ListToolsRequestSchema,()=>({tools:${JSON.stringify(registered)}.map(name=>({name,inputSchema:{type:"object"}}))}));
-    server.setRequestHandler(CallToolRequestSchema,(request)=>{
+    server.setRequestHandler(CallToolRequestSchema,async (request, {signal})=>{
       if (!${JSON.stringify(registered)}.includes(request.params.name)) throw new Error("Tool is not registered");
+      const gate = ${JSON.stringify(replyGate)};
+      if (gate) {
+        const response = await fetch(gate + request.params.name, {signal});
+        if (!response.ok) throw new Error("Fixture did not release the reply");
+      }
       return {content:[],structuredContent:{ok:true}};
     });
+    process.stdin.once("end", () => process.exit(0));
     await server.connect(new StdioServerTransport());
   `);
   try {
@@ -37,6 +53,7 @@ async function candidateCatalogProbe(declared: unknown, registered: string[]) {
       env: { [VIEWER_CONTROL_URL_ENV]: "http://127.0.0.1:1" },
       runtime: { source: "managed", revision: "7".repeat(40), releaseId: "candidate-catalog", artifactDigest: "a".repeat(64), stagedAt: "2026-10-16T08:00:00.000Z" },
       timeoutMs: 2_000,
+      ...timing,
     });
   } finally { fs.rmSync(sandbox, { recursive: true, force: true }); }
 }
@@ -71,6 +88,203 @@ test.each([{}, { version: 2, tools: [] }, { version: 1, tools: "deployment_statu
     expect(evidence.detail).toContain("MCP candidate tool catalog is invalid");
   },
 );
+
+const deploymentTools = ["deployment_status", "board_snapshot"];
+
+// Drive the probe and SDK deadlines on a shared clock in the parent.
+// The child process, test watchdogs and child cleanup still run in real time.
+function readinessClock() {
+  let now = 0;
+  const timers = new Map<ReturnType<typeof setTimeout>, { deadline: number; fire: () => void }>();
+  const setNativeTimeout = globalThis.setTimeout;
+  const clearNativeTimeout = globalThis.clearTimeout;
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fire: () => void, delay: number) => {
+    if (delay < 10_000 || !Number.isFinite(delay)) return setNativeTimeout(fire, delay);
+    const handle = setNativeTimeout(fire, 120_000).unref();
+    timers.set(handle, { deadline: now + delay, fire });
+    return handle;
+  }) as typeof setTimeout);
+  const cancel = spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
+    if (typeof handle === "object") timers.delete(handle);
+    clearNativeTimeout(handle);
+  });
+  return {
+    advance(ms: number) {
+      now += ms;
+      const due = [...timers].filter(([, entry]) => entry.deadline <= now)
+        .sort(([, a], [, b]) => a.deadline - b.deadline);
+      for (const [handle, { fire }] of due) {
+        if (!timers.delete(handle)) continue;
+        clearNativeTimeout(handle);
+        fire();
+      }
+    },
+    restore() {
+      for (const handle of timers.keys()) clearNativeTimeout(handle);
+      cancel.mockRestore();
+      timer.mockRestore();
+      clock.mockRestore();
+    },
+  };
+}
+
+function replyBarrier() {
+  return { arrived: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+}
+
+async function timedCandidateProbe(timing: CatalogProbeTiming, statusWait: number, boardWait?: number) {
+  const status = replyBarrier();
+  const board = replyBarrier();
+  const control = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const route = new URL(request.url).pathname;
+      const using = route === "/deployment_status" ? status : route === "/board_snapshot" ? board : undefined;
+      if (!using) return new Response(null, { status: 404 });
+      using.arrived.resolve();
+      await using.release.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  const clock = readinessClock();
+  const evidence = candidateCatalogProbe(undefined, deploymentTools, timing, control.url.href);
+  const replyAfter = async (barrier: ReturnType<typeof replyBarrier>, elapsed: number) => {
+    await Promise.race([
+      barrier.arrived.promise,
+      evidence.then((result) => { throw new Error(result.detail ?? "Probe finished before the fixture received the request"); }),
+    ]);
+    clock.advance(elapsed);
+    barrier.release.resolve();
+  };
+  try {
+    await replyAfter(status, statusWait);
+    if (boardWait !== undefined) await replyAfter(board, boardWait);
+    return await evidence;
+  } finally {
+    status.release.resolve();
+    board.release.resolve();
+    control.stop(true);
+    clock.restore();
+  }
+}
+
+const candidateTiming = { candidateReadiness: true, readinessTimeoutMs: 50_000 };
+
+test("candidate boardSnapshot can answer after the usual MCP request timeout", async () => {
+  const evidence = await timedCandidateProbe(candidateTiming, 10_000, 20_000);
+  expect(evidence).toMatchObject({ ok: true, processReady: true, calls: { deploymentStatus: true, boardSnapshot: true } });
+}, 15_000);
+
+test("candidate boardSnapshot times out at the shared deadline", async () => {
+  // A fresh 50-second board deadline would admit this reply. The status
+  // read spends 10 seconds of the candidate's shared readiness budget.
+  const evidence = await timedCandidateProbe(candidateTiming, 10_000, 40_000);
+  expect(evidence).toMatchObject({
+    ok: false, processReady: true, calls: { deploymentStatus: true, boardSnapshot: false },
+    detail: expect.stringContaining("boardSnapshot (board_snapshot) timed out after 40000 ms"),
+  });
+}, 15_000);
+
+test("candidate deployment_status retains the usual MCP request timeout", async () => {
+  const evidence = await timedCandidateProbe(candidateTiming, 15_000);
+  expect(evidence).toMatchObject({
+    ok: false, processReady: true, calls: { deploymentStatus: false, boardSnapshot: false },
+    detail: expect.stringContaining("deployment_status timed out after 15000 ms"),
+  });
+}, 15_000);
+
+test("other probes keep the usual boardSnapshot request timeout", async () => {
+  const evidence = await timedCandidateProbe({}, 10_000, 15_000);
+  expect(evidence).toMatchObject({
+    ok: false, processReady: true, calls: { deploymentStatus: true, boardSnapshot: false },
+    detail: expect.stringContaining("boardSnapshot (board_snapshot) timed out after 15000 ms"),
+  });
+}, 15_000);
+
+const startupDeadlineProbe = {
+  command: process.execPath,
+  args: ["-e", "process.stdin.resume(); process.stdin.once('end', () => process.exit(0))", "startup-deadline-fixture"],
+  cwd: process.cwd(),
+  env: { [VIEWER_CONTROL_URL_ENV]: "http://127.0.0.1:1" },
+  runtime: { source: "managed", revision: "7".repeat(40), releaseId: "startup-deadline", artifactDigest: "a".repeat(64), stagedAt: "2026-10-16T08:00:00.000Z" },
+  candidateReadiness: true,
+} satisfies McpRuntimeProbeOptions;
+
+test("candidate initialize cancels a stalled admission connection before spawning", async () => {
+  const clock = readinessClock();
+  const held = Promise.withResolvers<{ socket: net.Socket; path: string; deliver: () => void }>();
+  const openConnection = net.createConnection;
+  const connect = spyOn(net, "createConnection").mockImplementation((socketPath: string) => {
+    const socket = openConnection(socketPath);
+    const emit = socket.emit;
+    socket.emit = (event, ...args) => {
+      if (event === "connect") {
+        held.resolve({ socket, path: socketPath, deliver: () => { emit.call(socket, event, ...args); } });
+        return true;
+      }
+      return emit.call(socket, event, ...args);
+    };
+    return socket;
+  });
+  const spawned = spyOn(childProcess, "spawn");
+  const probe = probeMcpRuntime({ ...startupDeadlineProbe, healthProbeAdmissions: new McpHealthProbeAdmissions() });
+  const connection = await Promise.race([held.promise, probe.then(() => undefined)]);
+  try {
+    expect(connection).toBeDefined();
+    const closed = once(connection!.socket, "close");
+    clock.advance(60_000);
+    // No network event is needed to reach the timeout verdict.
+    const evidence = await Promise.race([probe, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+    expect(evidence).toMatchObject({
+      ok: false, processReady: false,
+      detail: expect.stringContaining("initialize timed out after 60000 ms"),
+    });
+    await closed;
+    expect(fs.existsSync(path.dirname(connection!.path))).toBe(false);
+    connection!.deliver();
+    await Bun.sleep(0);
+    expect(spawned).not.toHaveBeenCalled();
+  } finally {
+    connection?.deliver();
+    await probe;
+    spawned.mockRestore();
+    connect.mockRestore();
+    clock.restore();
+  }
+}, 15_000);
+
+test("candidate initialize reaps a child whose spawn notification is delayed past readiness", async () => {
+  const clock = readinessClock();
+  const held = Promise.withResolvers<{ child: ChildProcess; deliver: () => void }>();
+  const emit = ChildProcess.prototype.emit;
+  const events = spyOn(ChildProcess.prototype, "emit").mockImplementation(function (this: ChildProcess, event, ...args) {
+    if (event === "spawn" && this.spawnargs.includes("startup-deadline-fixture")) {
+      held.resolve({ child: this, deliver: () => { emit.call(this, event, ...args); } });
+      return true;
+    }
+    return emit.call(this, event, ...args);
+  });
+  const probe = probeMcpRuntime(startupDeadlineProbe);
+  const launch = await Promise.race([held.promise, probe.then(() => undefined)]);
+  try {
+    expect(launch).toBeDefined();
+    clock.advance(60_000);
+    const evidence = await Promise.race([probe, Bun.sleep(5_000).then(() => null)]);
+    expect(evidence).toMatchObject({
+      ok: false, processReady: false,
+      detail: expect.stringContaining("initialize timed out after 60000 ms"),
+    });
+    expect(() => process.kill(launch!.child.pid!, 0)).toThrow();
+    expect(launch!.child.listenerCount("spawn")).toBe(0);
+  } finally {
+    launch?.deliver();
+    await probe;
+    events.mockRestore();
+    clock.restore();
+  }
+}, 15_000);
 
 /* Every probe reads its own port-0 control stub. A missing control endpoint
    is rejected before spawning the runtime. */
@@ -144,6 +358,7 @@ test("a cold MCP catalog becomes healthy in the same probe process with fresh re
 test("a catalog that never finishes still fails the bounded MCP health gate", async () => {
   const { evidence, calls } = await coldCatalogProbe("never-ready");
   expect(evidence).toMatchObject({ ok: false, processReady: true, calls: { boardSnapshot: false }, callFailures: [{ tool: "board_snapshot", code: "scan_incomplete" }] });
+  expect(evidence.detail).toMatch(/boardSnapshot readiness timed out after \d+ ms/);
   expect(calls.filter((call) => call.name === "board_snapshot").length).toBeGreaterThan(1);
 });
 
