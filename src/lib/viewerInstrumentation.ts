@@ -1398,6 +1398,18 @@ export async function registerViewerRuntime(): Promise<void> {
           assertStartupActive();
           await reconcileAttentionOnce(undefined, assertStartupActive);
         }));
+        // docs/design/operator-decisions-table.md §3.3, §3.5: outside the
+        // schema transaction, so a failure leaves its cursor, keeps the
+        // database open and resumes at the next startup.
+        await startupBarrier.run(() => viewerLoopMonitor.run("operator-decisions.import", async () => {
+          assertStartupActive();
+          const { importOperatorDecisions } = await import("@/lib/decisions/import");
+          try { await importOperatorDecisions({ assertActive: assertStartupActive }); }
+          catch (error) {
+            if (startupAbort.signal.aborted) throw error;
+            console.error("[operator decisions] import stopped; it resumes at the next startup", error instanceof Error ? error.message : "unknown");
+          }
+        }));
       },
       startControllers: async () => {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
