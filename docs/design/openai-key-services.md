@@ -83,7 +83,7 @@ here is out of scope.
 | Decisions pricing | $0.10/M input, cache read/write rates | Same base; cache writes $0.125/M (1.25×), cache reads $0.01/M, regional processing +10%, 2× above 272K input tokens. |
 | OpenAI read aloud | A Realtime text-to-audio adapter needed; no recipe cited | Official recipe exists: a Realtime session told to read the user's text aloud without commentary, `output_modalities: ["audio"]`, text as a user message, then `response.create`. |
 | Realtime voices | Not compared | Speech offers 13 voices; Realtime offers 10. `fable`, `nova`, `onyx` have no Realtime equivalent. |
-| Live transcription from a browser | "Ephemeral credential/WebRTC flow" | The unified `/v1/realtime/calls` server path accepts only `type: "realtime"` sessions. A transcription session reaches a browser through a client secret (`/v1/realtime/client_secrets`, `type: "transcription"`), then WebRTC. |
+| Live transcription from a browser | "Ephemeral credential/WebRTC flow" | The unified `/v1/realtime/calls` server path accepts only `type: "realtime"` sessions. A transcription session reaches a browser through a client secret (`/v1/realtime/client_secrets`, `type: "transcription"`), then WebRTC. Since 2026-12-10 dictation uses the transcription WebSocket instead (C4). |
 | Six callers | Cited at `83973ce6` | Re-read at `10294c94`; the call sites are unchanged in substance. The asks status view and the memory status view also read OpenRouter key presence directly (new finding). |
 
 ## Observed vendor contracts
@@ -222,6 +222,15 @@ Sources: [Realtime transcription](https://developers.openai.com/api/docs/guides/
   transcription guide points browsers to this path. The design therefore keeps
   the existing fallback: any failure before recording starts records the clip
   and transcribes it with C3 (contract D-live below).
+- Superseded for dictation on 2026-12-10 (historical note above kept): WebRTC
+  takes only the live microphone track, so it cannot send the PCM captured
+  before the secret arrives, and every OpenAI dictation fell back to batch.
+  The transcription guide connects with
+  `wss://api.openai.com/v1/realtime?intent=transcription` (no model parameter),
+  appends base64 PCM16 at 24 kHz and commits each turn; the WebSocket guide
+  shows a browser presenting an ephemeral secret as the
+  `openai-insecure-api-key.<secret>` subprotocol beside `realtime`. Dictation
+  now uses that socket; see D-live.
 
 ### C5. Voice Delegatus (unchanged)
 
@@ -499,25 +508,26 @@ stay credentials only.
   secret that expires after 120 seconds, for a session of
   `type: "transcription"` with `gpt-live-transcribe`, `languages` =
   `TRANSCRIPTION_LANGUAGES`,
-  `delay: "low"`, `turn_detection: null`, no `audio.input.format`. Its answer
+  `delay: "low"`, `turn_detection: null` and `audio.input.format`
+  `{ type: "audio/pcm", rate: 24000 }`. Its answer
   carries the secret's value in the existing token field, the provider name
   `openai` and the expiry as `expiresAt`. A missing or empty
   `value`, or one equal to the account key, is a 502 and the browser records
   instead (as the Soniox path refuses its account key at `token/route.ts:103`).
-- `src/lib/transcribe/openaiLive.ts` (pure, like `sonioxLive.ts`): the data
-  channel event reducer (deltas append to the draft keyed by `item_id`;
-  `completed` replaces the draft with the final transcript), the commit event,
-  and the stop rule (commit, then wait for `completed` up to 10 s, then close).
-- `useDictation.ts`: for `provider: "openai"`, create an `RTCPeerConnection`,
-  add the microphone track, open the `oai-events` data channel, post the SDP
-  offer to C4 with the client secret and set the answer. Microphone capture and
-  the recording phase begin on permission grant; the early PCM buffer remains
-  available for fallback while the offer is pending. Any failure before the
-  connection opens (mint, SDP exchange, a 10 s connect deadline) uses that
-  buffered capture for `/api/transcribe` (D-dictation). A drop after OpenAI live
-  recording started keeps the text already committed and shows the existing
-  `dictation.connectionLost`, as ElevenLabs does. Soniox continues capturing
-  for batch recovery; see [dictation recovery](dictation-recovery.md). No detected language is reported for
+- `src/lib/transcribe/openaiLive.ts` (pure, like `sonioxLive.ts`): the
+  socket URL and subprotocols, the session (also sent by the token route, now
+  with `audio.input.format` `audio/pcm` at 24 kHz), the append and commit
+  events, a streaming resampler to 24 kHz, the client-side turn detector and
+  the event reducer (deltas append to the draft keyed by `item_id`;
+  `completed` replaces the draft with the final transcript).
+- `src/lib/transcribe/dictationSession.ts` owns OpenAI live as it owns Soniox:
+  microphone capture and the recording phase begin on permission grant, and
+  the socket receives the buffered capture from the confirmed seam once it
+  opens, then the live audio. Completed turns enter the draft in commit order.
+  A failed mint records for `/api/transcribe` (D-dictation); a lost or stalled
+  socket reconnects with a new secret on the shared budget, and a spent budget
+  recovers the retained audio through one batch upload; see
+  [dictation recovery](dictation-recovery.md). No detected language is reported for
   live text. Prewarming keeps its 45 s freshness; the secret lives 120 s.
   An OpenAI secret is minted again at each press. Any other warm token, or a
   remembered «no live mode», is spent only after one local read of
@@ -906,10 +916,12 @@ prototype frames are not re-rendered.
   Jev scores. OpenAI's guide asks for thresholds set on one's own labelled
   data; that needs paid calls and is deferred. The operator chose OpenAI as an
   opt-in alternative, and OpenRouter stays the default.
-- **Live transcription path**: C4's client-secret-to-WebRTC sequence is
-  documented step by step, without one end-to-end transcription example. The
-  fallback to the recorded path keeps every utterance if the connection fails
-  before recording begins.
+- **Live transcription path**: the browser presents the client secret as a
+  WebSocket subprotocol on the transcription socket. The WebSocket guide shows
+  that for a conversation session and the transcription guide shows the
+  socket with a server key; no single page shows a transcription secret on a
+  browser socket, and no paid end-to-end run has been made yet. The fallback
+  to the recorded path keeps every utterance if the socket never works.
 - **Latency and price per call** for Realtime read aloud (one socket per
   chunk) and for Decisions against Jev are unmeasured; this design claims no
   speed gain and no saving.

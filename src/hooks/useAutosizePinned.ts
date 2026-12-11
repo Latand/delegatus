@@ -15,7 +15,7 @@ export interface AutosizePinnedOptions {
   /** Minimum field height in pixels (a multi-line default before any text). */
   minPx?: number;
   /** True while a live dictation drives the field: pin to the newest words on
-      every update regardless of the (readOnly) caret position. */
+      every update regardless of the caret position. */
   pinned: boolean;
 }
 
