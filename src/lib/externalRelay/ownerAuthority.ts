@@ -6,7 +6,7 @@ import { agentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
-import { changeRunAsync, ownerRelayStoreDeadline, externalRelayFile, runHoldsConversation, type PairedRelay, type RunLedger, type RelayStore, type RunRecord } from "./store";
+import { custodyForConversation, changeRunAsync, ownerRelayStoreDeadline, externalRelayFile, runHoldsConversation, type PairedRelay, type RunLedger, type RelayStore, type RunRecord } from "./store";
 import type { OwnerForward } from "./ownerForward";
 import type { ExternalRelayCompletion } from "./protocol";
 import { isOwnerRequestTimeoutReply } from "./requestTimeout";
@@ -14,7 +14,7 @@ import { bindRequesterEntry, canonicalRelayProject, legacyRequesterId, pairedOwn
 import { requesterLeaseActive, requesterLeaseUntilAsync } from "./requesterLease";
 import { OWNER_QUOTA_SWITCH_PREFIX, ownerQuotaTargetCurrent } from "./ownerQuota";
 
-function currentRunEntry(run: RunRecord, relay: PairedRelay, relays: readonly PairedRelay[]) {
+function currentRunEntry(run: Pick<RunRecord, "relayId" | "targetId"> & { ownerTurn?: Pick<NonNullable<RunRecord["ownerTurn"]>, "entry" | "handoffOutcome"> }, relay: PairedRelay, relays: readonly PairedRelay[]) {
   const target = relay.targets.find(item => item.id === run.targetId);
   if (!run.ownerTurn || relay.paused !== false || target?.enabled !== true) return null;
   const saved = run.ownerTurn.entry;
@@ -186,7 +186,14 @@ function readAuthorityStore(): RelayStore | null {
 }
 
 export function hasRequesterRelayCustody(conversationId: string): boolean {
-  return conversationRelayAuthority(conversationId)?.requester === true;
+  const runs = custodyForConversation(conversationId);
+  if (!runs.length) return false;
+  const relays = readAuthorityStore()?.relays ?? [];
+  return runs.some(run => {
+    const relay = relays.find(item => item.id === run.relayId);
+    const entry = relay && currentRunEntry(run, relay, relays);
+    return (entry?.tier ?? run.ownerTurn.entry?.tier ?? (relay ? pairedOwnerTier(relay, relays) : "requester")) === "requester";
+  });
 }
 
 function conversationRelayAuthority(conversationId: string): { run: RunRecord | null; requester: boolean } | null {

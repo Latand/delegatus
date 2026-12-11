@@ -105,14 +105,14 @@ function fixtureSessionId(index: number): string {
   return [digit.repeat(8), digit.repeat(4), `4${digit.repeat(3)}`, `8${digit.repeat(3)}`, digit.repeat(12)].join("-");
 }
 
-export async function startComposerPayloadRuntime(directory: string, options: { secondConversation?: boolean; holdFirstTurn?: boolean } = {}): Promise<ComposerPayloadRuntime> {
+export async function startComposerPayloadRuntime(directory: string, options: { secondConversation?: boolean; holdFirstTurn?: boolean; sqliteRegistry?: boolean } = {}): Promise<ComposerPayloadRuntime> {
   isolateComposerPayloadRuntime(directory);
   const stateDirectory = process.env.LLV_STATE_DIR!;
   const registry = new AgentRegistry(
     path.join(stateDirectory, "agent-registry.json"),
     undefined,
     undefined,
-    { sqliteMode: "off" },
+    options.sqliteRegistry ? { sqliteMode: "sqlite" } : { sqliteMode: "off" },
   );
   setAgentRegistryForTests(registry);
   const sessionId = options.secondConversation ? fixtureSessionId(1) : crypto.randomUUID();
