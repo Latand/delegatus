@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
@@ -66,7 +66,6 @@ const frames = new Map<number, FrameRequestCallback>();
 let frameId = 0;
 let requestClock = 0;
 let clockSpy: ReturnType<typeof spyOn>;
-const realSetTimeout = globalThis.setTimeout;
 
 /** Drive Web Audio's sample clock and animation frames without wall-time playback. */
 class FakeContext {
@@ -119,8 +118,37 @@ async function drainUpdates(): Promise<void> {
     await Promise.resolve();
     runFrames();
     for (const context of FakeContext.instances) { if (context.currentTime === 0 && context.nodes.length) context.currentTime = 0.03; }
-    await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+}
+
+function holdRetryTimers() {
+  const setTimer = globalThis.setTimeout;
+  const pending = new Map<number, { timer: ReturnType<typeof setTimeout>; run: () => void }>();
+  const clock = spyOn(globalThis, "setTimeout").mockImplementation(new Proxy(setTimer, {
+    apply(target, receiver, args) {
+      const [callback, delay, ...callbackArgs] = args;
+      if (typeof callback !== "function" || (delay !== 250 && delay !== 500)) {
+        return Reflect.apply(target, receiver, args);
+      }
+      const timer = Reflect.apply(target, receiver, [callback, 60_000, ...callbackArgs]);
+      pending.set(delay, { timer, run: () => callback(...callbackArgs) });
+      return timer;
+    },
+  }));
+  return {
+    release(delay: number) {
+      const retry = pending.get(delay);
+      expect(retry).toBeDefined();
+      pending.delete(delay);
+      clearTimeout(retry!.timer);
+      retry!.run();
+    },
+    restore() {
+      clock.mockRestore();
+      for (const { timer } of pending.values()) clearTimeout(timer);
+    },
+  };
 }
 
 async function mount(text: string): Promise<{ button: HTMLButtonElement; root: Root; host: HTMLDivElement }> {
@@ -653,7 +681,7 @@ test("PCM waits for the retried chunk and plays every chunk once in order", asyn
   }) as unknown as typeof fetch;
 
   const view = await mount(source);
-  jest.useFakeTimers();
+  const retries = holdRetryTimers();
   try {
     await speak(view);
     const context = playing()!;
@@ -663,7 +691,7 @@ test("PCM waits for the retried chunk and plays every chunk once in order", asyn
     expect(context.nodes.map((node) => node.samples)).toEqual(samples.slice(0, 1));
     expect(alertNode()).toBeNull();
 
-    jest.advanceTimersByTime(250);
+    retries.release(250);
     await drainUpdates();
     await playToEnd();
     expect(sent).toEqual([0, 1, 2, 1]);
@@ -671,7 +699,7 @@ test("PCM waits for the retried chunk and plays every chunk once in order", asyn
     expect(view.button.getAttribute("title")).toContain("Replay aloud (free)");
     expect(alertNode()).toBeNull();
   } finally {
-    jest.useRealTimers();
+    retries.restore();
     flushSync(() => view.root.unmount());
     view.host.remove();
   }
@@ -686,21 +714,21 @@ test.each([["en", null], ["uk", "upstream unavailable"]] as const)("the %s alert
     posts += 1;
     return new Response(body, { status: 504 });
   }) as unknown as typeof fetch;
-  jest.useFakeTimers();
+  const retries = holdRetryTimers();
   try {
     await speak(view);
     expect(posts).toBe(1);
     expect(alertNode()).toBeNull();
-    jest.advanceTimersByTime(250);
+    retries.release(250);
     await drainUpdates();
     expect(posts).toBe(2);
     expect(alertNode()).toBeNull();
-    jest.advanceTimersByTime(500);
+    retries.release(500);
     await drainUpdates();
     expect(posts).toBe(3);
     expect(alertNode()?.textContent).toBe(translate(locale, "tts.connectionFailed"));
   } finally {
-    jest.useRealTimers();
+    retries.restore();
     flushSync(() => view.root.unmount());
     view.host.remove();
     setLocale("en");
