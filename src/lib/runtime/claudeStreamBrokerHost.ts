@@ -1,7 +1,7 @@
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
-import { CLAUDE_NATIVE_INPUT_LIMIT, supportsClaudeNativeDelivery, claudeNativeUuid, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, nativeUuids, sameNativeWriter,
+import { supportsClaudeNativeDelivery, nativeBoundary, nativeTurnBoundary, nativeTurnBoundaryMember, nativeConsumed, nativeInput, nativeResult, nativeResultMembers, nativeMergedContent, nativeMergedMembers, nativeTerminal, nativeTranscriptMembers, sameNativeWriter,
   deliveryRecord, parseDeliveryRecords, replayClaudeDeliveries, sameNormalizedEntry, type ClaudeNativeTurnBoundary, type ClaudeNativeConsumed, type ClaudeNativeInput, type ClaudeNativeResult, type ClaudeNativeTerminal, type ClaudeNativeWriter } from "./claudeNativeDelivery";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
@@ -20,7 +20,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { statePath } from "@/lib/configDir";
-import { claudeQueuedPromptUser, isClaudeTurnWindowMeta, isClaudePrompt } from "@/lib/claudeProtocolUser";
+import { isClaudePrompt } from "@/lib/claudeProtocolUser";
 import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import type { ProcessIdentity } from "@/lib/agent/registry";
@@ -76,10 +76,22 @@ import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtime
 import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   STRUCTURED_IMAGE_CAPABILITY,
-  normalizeStructuredImageMime,
   structuredContent,
   type StructuredImageRef,
 } from "./structuredContent";
+
+import {
+  CLAUDE_NATIVE_INPUT_LIMIT,
+  claudeMessageContent,
+  claudeNativeUuid,
+  claudeTextContent,
+  claudeTranscriptUserFromRecord,
+  claudeUserRecord,
+  claudeUserRecordText,
+  type ClaudeTranscriptUser,
+} from "./transcriptUserRecords";
+
+export type { ClaudeTranscriptUser } from "./transcriptUserRecords";
 
 type JsonObject = Record<string, unknown>;
 type Subscriber = RuntimeEventSubscriber;
@@ -540,18 +552,6 @@ export interface ClaudeStreamBrokerHostOptions {
   readImage?: (ref: StructuredImageRef) => Buffer;
 }
 
-export interface ClaudeTranscriptUser {
-  sessionId?: string | null;
-  mergedSendUuids?: string[];
-  prompt?: boolean;
-  nativeIdentityInvalid?: boolean;
-  text: string;
-  contentDigest?: string;
-  imageCount?: number;
-  uuid: string | null;
-  timestamp: string | null;
-}
-
 const CHILD_ENV_ALLOWLIST = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG",
   "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM", "NO_COLOR", "XDG_CONFIG_HOME",
@@ -792,43 +792,6 @@ export async function claudeCliAuthStatus(binary: string, env: NodeJS.ProcessEnv
   };
 }
 
-function textContent(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (!Array.isArray(value)) return "";
-  return value.map((part) => stringField(part, "text") ?? "").join("");
-}
-
-function userText(message: JsonObject): string {
-  return textContent(record(message.message)?.content);
-}
-
-function messageContent(message: JsonObject): ReturnType<typeof structuredContent> | null {
-  const blocks = record(message.message)?.content;
-  if (typeof blocks === "string") return blocks.trim() ? structuredContent(blocks, []) : null;
-  if (!Array.isArray(blocks)) return null;
-  const images: StructuredImageRef[] = [];
-  let text = "";
-  for (const block of blocks) {
-    const item = record(block);
-    if (item?.type === "text" && typeof item.text === "string") {
-      text += item.text;
-      continue;
-    }
-    if (item?.type !== "image") continue;
-    const source = record(item.source);
-    const mime = typeof source?.media_type === "string" ? normalizeStructuredImageMime(source.media_type) : null;
-    if (source?.type !== "base64" || !mime || typeof source.data !== "string") return null;
-    const data = Buffer.from(source.data, "base64");
-    if (!data.length || data.toString("base64") !== source.data) return null;
-    images.push({
-      sha256: crypto.createHash("sha256").update(data).digest("hex"),
-      mime,
-      bytes: data.byteLength,
-    });
-  }
-  try { return structuredContent(text, images); } catch { return null; }
-}
-
 function matchesClaudeUserContent(
   entry: NormalizedQueueEntry,
   observed: { contentDigest: string; text: string; imageCount: number },
@@ -855,7 +818,7 @@ function sanitizedUserReplay(
         },
       }))
     : [];
-  const text = content?.content.text ?? userText(message);
+  const text = content?.content.text ?? claudeUserRecordText(message);
   if (text) sanitizedBlocks.push({ type: "text", text });
   /* Tool results keep only their identity and outcome (issue #1100): the live
      turn marks the matching `tool_use` row finished/failed from this, while the
@@ -884,26 +847,8 @@ function defaultTranscriptUsers(cwd: string, sessionId: string, projectsRoot?: s
   return readClaudeTranscriptUsers(claudeTranscriptPath(cwd, sessionId, projectsRoot));
 }
 
-function transcriptUser(value: JsonObject): ClaudeTranscriptUser | null {
-  if (value.type !== "user" || record(value.message)?.role !== "user") return null;
-  const content = messageContent(value);
-  const prompt = content !== null && !isClaudeTurnWindowMeta(value) && value.isSidechain !== true && value.parent_tool_use_id == null && value.agent_id == null && value.isCompactSummary !== true
-    && !(Array.isArray(record(value.message)?.content) && (record(value.message)!.content as unknown[]).some(block => record(block)?.type === "tool_result"));
-  return {
-    text: content?.content.text ?? userText(value),
-    sessionId: stringField(value, "sessionId") ?? stringField(value, "session_id"),
-    prompt,
-    ...(value.mergedSendUuids !== undefined && (!nativeUuids(value.mergedSendUuids)
-      || (value.mergedSendUuids as unknown[]).includes(value.uuid)) ? { nativeIdentityInvalid: true } : {}),
-    ...(nativeUuids(value.mergedSendUuids) ? { mergedSendUuids: nativeUuids(value.mergedSendUuids)! } : {}),
-    ...(content ? { contentDigest: content.contentDigest, imageCount: content.content.images.length } : {}),
-    uuid: stringField(value, "uuid"),
-    timestamp: stringField(value, "timestamp"),
-  };
-}
-
 function claudeApiRequestPrompt(tail: StableTailRead, request: NonNullable<ReturnType<typeof openClaudeApiRequest>>) {
-  const users = tail.records.slice(0, request.index).map(transcriptUser);
+  const users = tail.records.slice(0, request.index).map(claudeUserRecord);
   const prompt = users.findLast(user => user?.prompt);
   const at = Date.parse(prompt?.timestamp ?? "");
   return prompt && Number.isFinite(at) && at <= request.at && users.filter(user => user?.uuid === prompt.uuid).length === 1
@@ -975,11 +920,6 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
     users.push(user);
   }
   return users;
-}
-
-export function claudeTranscriptUserFromRecord(value: JsonObject): ClaudeTranscriptUser | null {
-  const queued = claudeQueuedPromptUser(value);
-  return transcriptUser(queued ? { ...value, ...queued, uuid: queued.uuid } : value);
 }
 
 /** Identify the idle-origin turn owed by a dead writer and recover its
@@ -1900,7 +1840,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private async acceptNativeReplay(message: JsonObject, receivedAt: string): Promise<void> {
-    const content = messageContent(message);
+    const content = claudeMessageContent(message);
     const state = this.deliveries.find(row => row.native?.inputUuid === message.uuid);
     let echo: string | null = null;
     let consumedEntryId: string | null = null;
@@ -2729,7 +2669,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     if (type === "user") {
       let echoOperationId: string | null = null;
-      const content = messageContent(message);
+      const content = claudeMessageContent(message);
       const directUserEcho = stringField(message.message, "role") === "user" && content !== null;
       const directMatches = directUserEcho && !this.deliveries.some(state => state.native && state.native.inputUuid === message.uuid || state.nativeUnverified)
         ? this.deliveries.filter((candidate) => (!candidate.delivered || candidate.confirmation === "unverified") && !candidate.native && !candidate.nativeUnverified && matchesClaudeUserContent(candidate.entry, {
@@ -2820,7 +2760,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         && Array.isArray(assistant.content) && assistant.content.some(block => this.meaningfulAssistantBlock(block))) {
         this.startBackgroundTurn(stringField(assistant, "id"), stringField(message, "user_message_uuid"));
       }
-      const text = textContent(assistant?.content);
+      const text = claudeTextContent(assistant?.content);
       if (text && (!this.activeTurnId || !this.partialTurns.has(this.activeTurnId))) {
         this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text });
       }

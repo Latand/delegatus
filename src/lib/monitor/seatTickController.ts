@@ -31,7 +31,8 @@ import {
   hostLossNoticeOpen, SEAT_HOST_REVIVAL_LOST_BOUND, SEAT_HOST_REVIVAL_SETTLE_MS, SEVERING_HOST_STOPS,
   type SeatHostRecovery, type SeatHostRecoveryAlarm, type SeatHostRecoveryPorts,
 } from "./seatHostRecovery";
-import { reconcileSeatUnconfirmedDeliveries, seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
+import { reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { seatAlarmProjectName, seatRecoveryAlarmBoardText } from "./seatRecoveryAlarmRead";
 import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";

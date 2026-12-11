@@ -11,7 +11,8 @@ import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { SEND_DISCARDED_REASON } from "@/lib/runtime/sendSettlement";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
-import { reconcileSeatUnconfirmedDeliveries, seatRecoveryAlarmView, seatUnconfirmedMessages, UNCONFIRMED_ROWS } from "./seatRecoveryAlarmRead";
+import { reconcileSeatUnconfirmedDeliveries } from "./seatDeliveryReconciliation";
+import { seatRecoveryAlarmView, seatUnconfirmedMessages, UNCONFIRMED_ROWS } from "./seatRecoveryAlarmRead";
 import type { SeatHostRecoveryAlarm } from "./seatHostRecovery";
 
 /*
