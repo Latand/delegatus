@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/tts/route";
+import { fetchTtsChunk } from "@/components/feed/ttsSession";
 import { ttsBackendInfo, writeTtsBackend } from "./ttsBackend";
 import { isPcmTtsBackend } from "./tts";
 import { readKey, writeKey } from "./keys/store";
@@ -13,6 +14,7 @@ import { setSpeechSocketForTests } from "./ttsOpenAiRealtime";
 let root: string, saved: Record<string, string | undefined>;
 const variables = ["XDG_CONFIG_HOME", "LLV_STATE_DIR", "LLV_TTS_BACKEND", "LLV_TTS_OPENAI_MODEL", "LLV_TTS_OPENAI_VOICE", "OPENAI_API_KEY"];
 const cleanups: Array<() => Promise<void>> = [];
+const originalFetch = globalThis.fetch;
 beforeEach(async () => {
   saved = Object.fromEntries(variables.map(name => [name, process.env[name]])); for (const name of variables) delete process.env[name];
   root = fs.mkdtempSync(path.join(os.tmpdir(), "realtime-read-"));
@@ -20,6 +22,7 @@ beforeEach(async () => {
   writeTtsBackend("openai"); await writeKey("openai", ["sk", "proj", "t".repeat(48)].join("-"));
 });
 afterEach(async () => {
+  globalThis.fetch = originalFetch;
   setSpeechSocketForTests(null);
   for (const cleanup of cleanups.splice(0)) await cleanup();
   for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
@@ -66,13 +69,31 @@ test("the real route migrates Speech to Realtime and streams ordered PCM with it
   expect(fixture.commands[1].item).toEqual({ type: "message", role: "user", content: [{ type: "input_text", text: "Read this answer." }] });
   await fixture.disconnected;
 });
-test.each(["error", "close", "incomplete", "invalid"])("pre-audio %s returns 502 and releases admission", async kind => {
+test.each(["error", "close", "failed completion", "invalid"])("pre-audio %s returns 502 and releases admission", async kind => {
   const fixture = await vendor(socket => {
     if (kind === "close") socket.close();
     else socket.send(JSON.stringify(kind === "error" ? { type: "error", error: { message: "private-fixture" } } : kind === "invalid" ? { type: "response.output_audio.delta", delta: "bad" } : { type: "response.done", response: { status: "failed" } }));
   });
-  // Four sequential failures exceed the three-synthesis cap if any slot leaks.
-  for (let index = 0; index < 4; index++) { const response = await POST(request()); expect(response.status).toBe(502); expect(await response.text()).not.toContain("private-fixture"); }
+  const bodies: string[] = [];
+  const route = mock(async (_input: unknown, init?: RequestInit) => {
+    const response = await POST(request(init?.signal ?? undefined));
+    bodies.push(await response.clone().text());
+    return response;
+  });
+  globalThis.fetch = route as unknown as typeof fetch;
+  const waits: number[] = [];
+  const terminal = kind === "error" || kind === "failed completion";
+  // Four sequential chunks exceed the three-synthesis cap if any slot leaks.
+  for (let index = 0; index < 4; index++) {
+    route.mockClear();
+    waits.length = 0;
+    await expect(fetchTtsChunk("Read this answer.", new AbortController().signal, "pcm", async (ms) => { waits.push(ms); }))
+      .rejects.toMatchObject({ status: 502, provider: "OpenAI TTS request failed", connectionFailed: false });
+    expect(route).toHaveBeenCalledTimes(terminal ? 1 : 3);
+    expect(waits).toEqual(terminal ? [] : [250, 500]);
+  }
+  expect(fixture.commands.filter(command => command.type === "response.create")).toHaveLength(terminal ? 4 : 12);
+  expect(bodies.every(body => !body.includes("private-fixture"))).toBe(true);
   await fixture.disconnected;
 });
 test("client cancellation closes its socket and returns 499 before audio", async () => {

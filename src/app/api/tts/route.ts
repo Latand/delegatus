@@ -3,10 +3,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { readBounded, voiceRefusal, providerErrorMessage } from "@/lib/ttsVoices";
 import { redactSecrets } from "@/lib/review";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { MAX_TTS_TEXT_LENGTH, isPcmTtsBackend } from "@/lib/tts";
+import { MAX_TTS_TEXT_LENGTH, TTS_PROVIDER_REFUSAL_HEADER, isPcmTtsBackend } from "@/lib/tts";
 import { ttsBackendInfo, type TtsBackend, type TtsBackendOption } from "@/lib/ttsBackend";
 import { resolveService } from "@/lib/openaiServices/policy";
-import { openAiRealtimeSpeech } from "@/lib/ttsOpenAiRealtime";
+import { OpenAiSpeechRefusal, openAiRealtimeSpeech } from "@/lib/ttsOpenAiRealtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -58,6 +58,7 @@ type TtsDiagnostics = ReturnType<typeof diagnosticsForRequest>;
 function exceptionName(error: unknown, clientSignal?: AbortSignal, upstreamSignal?: AbortSignal): string {
   if (clientSignal?.aborted) return "AbortError";
   if (upstreamSignal?.aborted) return "TimeoutError";
+  if (error instanceof OpenAiSpeechRefusal) return "OpenAiSpeechRefusal";
   if (error instanceof Error) {
     if (error.name === "AbortError" || error.name === "TimeoutError") return error.name;
     if (error instanceof SyntaxError) return "SyntaxError";
@@ -262,16 +263,13 @@ async function postSpeech(req: NextRequest, diagnostics: TtsDiagnostics): Promis
       body: request.body,
       signal,
     });
-    if (signal.aborted) {
-      void upstream.body?.cancel().catch(() => undefined);
-      signal.throwIfAborted();
-    }
     return await respondToUpstream(upstream, backend, option, credential, fast, signal, req.signal, release, diagnostics);
   } catch (error) {
     release();
     diagnostics.failure("exception", exceptionName(error, req.signal, signal));
     if (req.signal.aborted) return new Response(null, { status: 499 });
-    return NextResponse.json({ error: `${backend === "openai" ? "OpenAI" : backend} TTS request failed` }, { status: 502 });
+    const headers = error instanceof OpenAiSpeechRefusal ? { [TTS_PROVIDER_REFUSAL_HEADER]: "1" } : undefined;
+    return NextResponse.json({ error: `${backend === "openai" ? "OpenAI" : backend} TTS request failed` }, { status: 502, headers });
   }
 }
 
@@ -286,17 +284,30 @@ async function respondToUpstream(
   release: () => void,
   diagnostics: TtsDiagnostics,
 ): Promise<Response> {
+  const providerRefusal = upstream.status >= 400 && upstream.status < 500;
+  // A received refusal stays terminal if its explanation stalls. The client
+  // can still abort while the error body is being read.
+  const responseSignal = providerRefusal ? clientSignal : signal;
+  if (responseSignal.aborted) {
+    void upstream.body?.cancel().catch(() => undefined);
+    responseSignal.throwIfAborted();
+  }
   if (!upstream.ok || !upstream.body) {
     const payload = upstream.body ? await readBounded(upstream.body, 8192, signal) : null;
-    signal.throwIfAborted();
+    responseSignal.throwIfAborted();
     diagnostics.failure("upstreamStatus", upstream.status);
     release();
+    const headers = new Headers();
+    if (providerRefusal) headers.set(TTS_PROVIDER_REFUSAL_HEADER, "1");
+    if (upstream.status === 429) headers.set("retry-after", safeRetryAfter(upstream.headers.get("retry-after")));
     const refusal = voiceRefusal(backend, upstream.status, payload);
-    if (refusal) return NextResponse.json({ error: `${backend} does not know voice «${option.voice}»`, code: "voice-not-found", voice: option.voice }, { status: 422 });
+    if (refusal) return NextResponse.json({ error: `${backend} does not know voice «${option.voice}»`, code: "voice-not-found", voice: option.voice }, {
+      status: 422, headers,
+    });
     const message = backend === "elevenlabs" ? providerErrorMessage(payload, credential) : null;
-    const status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
+    const status = providerRefusal ? upstream.status : 502;
     return NextResponse.json({ error: message ?? `${backend} TTS failed (HTTP ${upstream.status})`, ...(backend === "fishaudio" && option.model === "s2.1-pro-free" && [402, 403, 404].includes(upstream.status) ? { code: "fishaudio-free-refused" } : {}) }, {
-      status, headers: status === 429 ? { "retry-after": safeRetryAfter(upstream.headers.get("retry-after")) } : {},
+      status, headers,
     });
   }
 

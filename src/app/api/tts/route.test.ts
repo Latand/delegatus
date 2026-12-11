@@ -5,6 +5,7 @@ import { writeTtsVoice } from "@/lib/ttsBackend";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
+import { fetchTtsChunk } from "@/components/feed/ttsSession";
 import { GET, POST } from "./route";
 
 const originalKey = process.env.OPENAI_API_KEY;
@@ -106,7 +107,9 @@ describe("/api/tts", () => {
     globalThis.fetch = mock(async () => new Promise<Response>((resolve) => pending.push(resolve))) as unknown as typeof fetch;
     const requests = [1, 2, 3].map((n) => POST(request(JSON.stringify({ text: `Hello ${n}` }))));
     while (pending.length < 3) await Promise.resolve();
-    expect((await POST(request(JSON.stringify({ text: "Fourth" })))).status).toBe(429);
+    const busy = await POST(request(JSON.stringify({ text: "Fourth" })));
+    expect(busy.status).toBe(429);
+    expect(busy.headers.has("x-tts-provider-refusal")).toBe(false);
     for (const resolve of pending) resolve(new Response(new Uint8Array([1]), { headers: { "content-type": "audio/mpeg" } }));
     for (const response of await Promise.all(requests)) await response.arrayBuffer();
 
@@ -416,6 +419,33 @@ describe("persisted voices and ElevenLabs PCM", () => {
     expect(response.status).toBe(status === 500 ? 502 : status);
     expect(await response.text()).not.toContain("provider-fixture");
     if (status === 429) expect(response.headers.get("retry-after")).toBe("7");
+  });
+
+  test.each(["JSON", "stalled body"])("an ElevenLabs 429 (%s) stops the PCM client after one request", async (kind) => {
+    process.env.LLV_TTS_BACKEND = "elevenlabs";
+    const deadline = new AbortController();
+    const timeout = spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    const upstream = mock(async () => {
+      const init = { status: 429, headers: { "retry-after": "7" } };
+      if (kind === "JSON") return Response.json({ detail: { message: "speech quota exceeded" } }, init);
+      return new Response(new ReadableStream<Uint8Array>({
+        pull() { deadline.abort(new DOMException("fixture timeout", "TimeoutError")); },
+      }, { highWaterMark: 0 }), init);
+    });
+    const route = mock(async (init?: RequestInit) => POST(request(String(init?.body), init?.signal ?? undefined)));
+    globalThis.fetch = ((url, init) => String(url) === "/api/tts" ? route(init) : upstream()) as typeof fetch;
+    const sleep = mock(async () => {});
+
+    try {
+      await expect(fetchTtsChunk("Hi", new AbortController().signal, "pcm", sleep)).rejects.toMatchObject({
+        status: 429,
+        provider: kind === "JSON" ? "speech quota exceeded" : "elevenlabs TTS failed (HTTP 429)",
+        connectionFailed: false,
+      });
+      expect(route).toHaveBeenCalledTimes(1);
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+    } finally { timeout.mockRestore(); }
   });
 
   test("logs one upstream status with timing and length, and stays quiet on success", async () => {

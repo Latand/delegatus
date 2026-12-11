@@ -1,6 +1,6 @@
 "use client";
 
-import { MAX_TTS_MESSAGE_LENGTH } from "@/lib/tts";
+import { MAX_TTS_MESSAGE_LENGTH, TTS_PROVIDER_REFUSAL_HEADER } from "@/lib/tts";
 import { charTimesFor, timeForChar, charForTime, type CharTimes, type ProviderAlignment } from "@/lib/ttsAlignment";
 import { MIN_CHUNK_CHARS, type SpeechChunk } from "@/lib/ttsChunks";
 
@@ -244,13 +244,14 @@ export async function fetchTtsChunk(
       signal.throwIfAborted();
     }
     if (response.ok) return response;
+    const terminal = response.headers.get(TTS_PROVIDER_REFUSAL_HEADER) === "1";
     let delay: number;
-    if (response.status === 429 && busyRetries < RETRY_ON_BUSY) {
+    if (!terminal && response.status === 429 && busyRetries < RETRY_ON_BUSY) {
       busyRetries += 1;
       const raw = response.headers.get("retry-after");
       const seconds = raw && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : 1;
       delay = mode === "pcm" ? Math.min(60, Math.max(1, seconds)) * 1000 : BUSY_BACKOFF_MS * busyRetries;
-    } else if ([502, 503, 504].includes(response.status) && connectionRetries < RETRY_ON_CONNECTION_FAILURE) {
+    } else if (!terminal && [502, 503, 504].includes(response.status) && connectionRetries < RETRY_ON_CONNECTION_FAILURE) {
       delay = CONNECTION_BACKOFF_MS * ++connectionRetries;
     } else {
       const error = await providerError(response);

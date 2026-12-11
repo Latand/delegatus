@@ -287,6 +287,15 @@ function endpointAddress(target: ViewerReleaseIdentity): { host: string; port: n
   return { host: endpoint.hostname.replace(/^\[|\]$/g, ""), port: Number(endpoint.port) };
 }
 
+function localEntryLogPath(requestTarget: string): string {
+  const url = URL.parse(requestTarget.startsWith("/") ? `http://localhost${requestTarget}` : requestTarget);
+  const pathname = url?.pathname ?? "/";
+  // Match encoded spellings even if another segment has a malformed escape.
+  const decoded = pathname.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  const join = /^\/(api\/team\/join|join)\//i.exec(decoded.replace(/\/+/g, "/"));
+  return join ? `/${join[1]!.toLowerCase()}/[code]` : pathname;
+}
+
 export interface ViewerLocalEntryOptions {
   deferListen?: boolean;
   /** Read per request, so trust is granted and withdrawn without a restart. */
@@ -309,19 +318,19 @@ export function serveViewerLocalEntry(
   options: ViewerLocalEntryOptions,
 ): http.Server {
   const report = options.report ?? (() => undefined);
-  /* One line per distinct reason: a page load is dozens of requests and the
-     reason does not change between them. */
-  const reported = new Set<string>();
-  const reportOnce = (line: string) => {
-    if (reported.has(line)) return;
-    if (reported.size >= 64) reported.clear();
+  // Keep the first 64 reasons in each set for the listener's lifetime.
+  // Suppress new reasons at capacity so a repeated reason stays suppressed.
+  const reportedGateway = new Set<string>();
+  const reportedBadGateways = new Set<string>();
+  const reportOnce = (reported: Set<string>, line: string) => {
+    if (reported.has(line) || reported.size >= 64) return;
     reported.add(line);
     report(line);
   };
   const vouchedCredential = (target: ViewerReleaseIdentity, headers: http.IncomingHttpHeaders): string | null => {
     const gateway = readViewerGatewayConfig(options.gatewayFile, port);
     if (gateway.problem) {
-      reportOnce(`[runtime host] viewer gateway ${options.gatewayFile} ignored, local entry stays authenticated: ${gateway.problem}`);
+      reportOnce(reportedGateway, `[runtime host] viewer gateway ${options.gatewayFile} ignored, local entry stays authenticated: ${gateway.problem}`);
       return null;
     }
     if (gateway.config.localEntry !== "trusted") return null;
@@ -329,7 +338,7 @@ export function serveViewerLocalEntry(
     if (headers.forwarded !== undefined || headers["x-forwarded-for"] !== undefined || headers["x-real-ip"] !== undefined) return null;
     const credential = options.releaseCredential(target);
     if (credential === null) {
-      reportOnce(`[runtime host] viewer gateway: local entry is trusted but no credential is known for release container ${target.container}; requests stay authenticated`);
+      reportOnce(reportedGateway, `[runtime host] viewer gateway: local entry is trusted but no credential is known for release container ${target.container}; requests stay authenticated`);
     }
     return credential;
   };
@@ -349,9 +358,8 @@ export function serveViewerLocalEntry(
     const credential = vouchedCredential(target, request.headers);
     if (credential !== null) headers.authorization = `Bearer ${credential}`;
     const reportBadGateway = (code: string) => {
-      const requestTarget = request.url ?? "";
-      const pathname = requestTarget.startsWith("/") ? requestTarget.split(/[?#]/, 1)[0] : URL.parse(requestTarget)?.pathname;
-      reportOnce(`[runtime host] local entry 502 code=${code} method=${request.method ?? "UNKNOWN"} path=${JSON.stringify(pathname ?? "/")}`);
+      const pathname = localEntryLogPath(request.url ?? "");
+      reportOnce(reportedBadGateways, `[runtime host] local entry 502 code=${code} method=${request.method ?? "UNKNOWN"} path=${JSON.stringify(pathname)}`);
     };
     const upstream = http.request({
       ...endpointAddress(target),

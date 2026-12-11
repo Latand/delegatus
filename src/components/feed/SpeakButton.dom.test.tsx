@@ -678,8 +678,8 @@ test("PCM waits for the retried chunk and plays every chunk once in order", asyn
 });
 
 test.each([["en", null], ["uk", "upstream unavailable"]] as const)("the %s alert names the connection after both retries", async (locale, body) => {
-  const view = await mount("A short answer to read.");
   setLocale(locale);
+  const view = await mount("A short answer to read.");
   let posts = 0;
   globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
     if (!init?.method) return Response.json(backendInfo);
