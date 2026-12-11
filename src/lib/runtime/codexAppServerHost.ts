@@ -57,10 +57,12 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { decodeCodexStructuredUserText as decodeStructuredUserWire } from "./codexStructuredUserText";
 import { decodeCodexStructuredUserText, encodeCodexStructuredUserText } from "./codexStructuredUserText.server";
 import { readStructuredUserMetadata } from "@/lib/selection/structuredUserMetadata";
+import { codexRolloutUserFromRecord, codexUserMessageText } from "./transcriptUserRecords";
 import { deliveryDedupToken, nativeQueueDeliveryKey } from "./deliveryDedup";
 import { CodexReplayFrameReducer, ReplayFrameOverflowError, sanitizeCodexImageFrame, shrinkReducedReplayFrame, type ImageSink, type ReplayFrameBudgets } from "./codexImageFrames";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
 import { STRUCTURED_IMAGE_CAPABILITY, type StructuredImageRef } from "./structuredContent";
+import { LIVE_CONTEXT_PLACEMENT_UNAVAILABLE } from "./injectionReasons";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
 import { assertViewerMcpTools } from "./viewerMcpLaunch";
@@ -729,42 +731,8 @@ function rememberRolloutStructuredUsersFromRecord(
   deliveries: Map<string, RolloutStructuredUserDelivery>,
   value: unknown,
 ): void {
-  const payload = record(record(value)?.payload);
-  if (!payload) return;
-  const payloadType = stringField(payload, "type");
-  if (payloadType === "user_message") {
-    const message = stringField(payload, "message");
-    if (message !== null) rememberRolloutStructuredUser(deliveries, message);
-  }
-  /* #1560: the RAW Responses form. An ordinary send is persisted through the
-     item lifecycle above, but `thread/inject_items` appends raw Responses items
-     and codex 0.154 writes those straight out as
-     `{"type":"response_item","payload":{"type":"message","role":"user",...}}`
-     — verified against real rollouts on disk. Without this branch the canonical
-     scan cannot see an injection at all, so every insertion would be reported
-     unverified and the pre-insertion dedup check would never find the record it
-     is meant to converge on.
-
-     `role` is checked against `user` and nothing else. The same rollout carries
-     `developer` and `assistant` messages in the identical shape, and a marker
-     appearing on one of those must never be read as the operator's input — the
-     role is the only thing separating them. Ordinary sends whose input is also
-     persisted this way simply agree with their lifecycle record: both decode
-     from the same marker text to the same digest, so the duplicate resolves
-     rather than conflicting. */
-  if (payloadType === "message" && stringField(payload, "role") === "user") {
-    const wireText = userMessageText(payload);
-    if (wireText !== null) rememberRolloutStructuredUser(deliveries, wireText);
-    return;
-  }
-  if (payloadType !== "item_completed") return;
-  const item = record(payload.item);
-  if (!item) return;
-  const itemType = stringField(item, "type");
-  const wireText = userMessageText(item);
-  if ((itemType === "UserMessage" || itemType === "userMessage") && wireText !== null) {
-    rememberRolloutStructuredUser(deliveries, wireText);
-  }
+  const user = codexRolloutUserFromRecord(value);
+  if (user) rememberRolloutStructuredUser(deliveries, user.text);
 }
 
 function rememberRolloutStructuredUsersFromLine(
@@ -1198,23 +1166,6 @@ function reasoningDelta(method: string, params: JsonObject): JsonObject | null {
   return text?.trim() ? { type: "reasoning", id: stringField(params, "itemId"), text } : null;
 }
 
-function userMessageText(value: JsonObject): string | null {
-  const direct = stringField(value, "text");
-  if (direct !== null) return direct;
-  if (typeof value.content === "string") return value.content;
-  if (!Array.isArray(value.content)) return null;
-  const parts: string[] = [];
-  for (const part of value.content) {
-    if (typeof part === "string") {
-      parts.push(part);
-      continue;
-    }
-    const text = stringField(part, "text") ?? stringField(part, "content");
-    if (text !== null) parts.push(text);
-  }
-  return parts.length > 0 ? parts.join("") : null;
-}
-
 function realtimeMessage(value: unknown): RealtimeInitialItem | null {
   const item = record(value);
   if (!item) return null;
@@ -1231,8 +1182,8 @@ function realtimeMessage(value: unknown): RealtimeInitialItem | null {
     || (type === "message" && role === "assistant");
   if (!user && !assistant) return null;
   const wireText = stringField(item, "text")
-    ?? userMessageText(item)
-    ?? (message ? stringField(message, "text") ?? userMessageText(message) : null);
+    ?? codexUserMessageText(item)
+    ?? (message ? stringField(message, "text") ?? codexUserMessageText(message) : null);
   if (!wireText) return null;
   return user
     ? { role: "user", text: decodeStructuredUserWire(wireText).text }
@@ -1458,6 +1409,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     promise: Promise<{ deliveryId: string; acknowledged: true }>;
   }>();
   readonly supportsSteer = true;
+  readonly supportsActiveTurnInject = false;
   nativeQueue?: NativeQueueHost;
   private nativeQueueRevision = 0;
   private readonly selectedExecutable: string;
@@ -2645,11 +2597,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
    * app-server write that appends model-visible input to a thread WITHOUT
    * interrupting the running turn and without starting a new one.
    *
-   * The engine's two placements are genuinely different facts and are reported
-   * as such. With a turn running, the items land in that turn's pending input
-   * and are picked up at its next sampling request, inside the same turn. Idle,
-   * they are written to history and simply wait. Neither placement is a claim
-   * that the model read them.
+   * Idle history placement is supported. The app-server RPC has no turn fence,
+   * so a request while a turn is running is refused before the write rather
+   * than claiming placement the writer cannot bind to that turn.
    *
    * Three properties make this safe to run as a durable operation:
    *
@@ -2658,11 +2608,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
    *   transcript is scanned for this operation's dedup marker BEFORE the
    *   mutating request, and a hit returns that insertion instead of making
    *   another one.
-   * - **The acknowledgement is empty.** `{}` proves the request was accepted
-   *   and nothing more — on the active path it can be answered while the items
-   *   are still only pending and the rollout flush has not happened. So the ack
-   *   never settles this operation on its own; the insertion has to be read
-   *   back out of canonical history before it is called observed.
+   * - **The acknowledgement is empty.** `{}` proves the idle history request
+   *   was accepted and nothing more. The insertion has to be read back out of
+   *   canonical history before it is called observed.
    * - **Injection is not a send.** Nothing here falls back to `turn/steer`,
    *   `turn/start` or `turn/interrupt`. A host that cannot inject says so and
    *   the operation fails with that reason; it is never quietly delivered as
@@ -2729,6 +2677,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
        one the request was actually issued against rather than whatever the turn
        axis drifted to while the insertion was being observed. */
     const turnAtActuation = this.activeTurnId;
+    /* The native RPC has no expected-turn parameter. It can guarantee idle
+       history placement, including an explicit null idle fence, but cannot
+       bind the write to a live turn. Refuse with a specific admission reason
+       before any bytes leave the host. */
+    if (turnAtActuation !== null) {
+      throw new StructuredInjectError(LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, "refused");
+    }
     const items = [{
       type: "message",
       role: "user",
@@ -4499,7 +4454,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (!item || stringField(item, "type") !== "userMessage") return;
     const clientId = stringField(item, "clientId");
     if (!clientId) return;
-    const wireText = userMessageText(item);
+    const wireText = codexUserMessageText(item);
     let decoded: ReturnType<typeof decodeCodexStructuredUserText> | null = null;
     try { decoded = wireText === null ? null : decodeCodexStructuredUserText(wireText); }
     catch { /* Missing metadata cannot prove a payload, including image-only sends. */ }

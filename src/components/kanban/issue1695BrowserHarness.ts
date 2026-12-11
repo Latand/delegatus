@@ -867,6 +867,8 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
+      /* The memory window asks for the profile kept on this machine; a case about something else has none. */
+      if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
@@ -3019,6 +3021,8 @@ interface SettingsFrame {
   scene: string;
   query?: string;
   section?: string;
+  /** The page is opened at a public name instead of loopback. */
+  remote?: boolean;
   /** The row to press, then what else to do: every step runs through the product's own controls. */
   steps?: (page: Page, phone: boolean) => Promise<unknown>;
   /** The state's defining element, in view at the frame. */
@@ -3059,7 +3063,8 @@ const removeTool = (name: string) => async (page: Page) => {
   await page.waitForFunction(() => document.activeElement?.matches("[data-voice-tools]"), undefined, { timeout: 10_000 });
 };
 
-const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>): SettingsFrame => ({
+const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>, remote = false): SettingsFrame => ({
+  ...(remote ? { remote } : {}),
   surface: "window", name: `chatgpt-plan-${scene}`, scene: "voice-file", query: `chatgptplan=${scene}`, section: "keys",
   steps: async page => {
     const row = page.locator("[data-keys-row='chatgpt-plan']");
@@ -3091,6 +3096,19 @@ const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
   planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  /* Opened at a public address: pressing the button opens no tab. The row says what will happen, with the link, the field and this attempt's tunnel. */
+  planKeys("remote", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-tunnel='53682']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-open]").waitFor();
+    if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
+    for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
+  }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
+  planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-clipboard]").click();
+  }, true),
   planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
     await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
     await row.locator("[data-chatgpt-plan-paste-submit]").click();
@@ -3748,6 +3766,9 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   return { failures: [...new Set(failures)], end: under, scrolls };
 }
 
+/* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
+const REMOTE_ORIGIN = "https://delegatus.example.net";
+
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
   only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
   devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
@@ -3766,12 +3787,17 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
       const job = jobs[next++];
       if (!job) return;
       const { frame, device, lang, theme, key } = job;
-      const url = `${base}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
+      const origin = frame.remote ? REMOTE_ORIGIN : new URL(base).origin;
+      const url = `${origin}${new URL(base).pathname}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
       const context = await browser.newContext({ viewport: SETTINGS_DEVICES[device], colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
       const reading: (typeof readings)[number] = { key, failures: [], end: null, scrolls: false, frames: [] };
       try {
         await context.addInitScript(({ lang, theme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", theme); }, { lang, theme });
         await context.addInitScript(stubVoiceDevicesForSettings);
+        if (frame.remote) await context.route(`${REMOTE_ORIGIN}/**`, async (route) => {
+          const asked = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: `${new URL(base).origin}${asked.pathname}${asked.search}` }) });
+        });
         const page = await context.newPage();
         page.on("pageerror", (error) => reading.failures.push(`page error: ${error.message}`));
         await page.goto(url);
@@ -3826,7 +3852,10 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
   return { readings, failures };
 }
 
+/** `LLV_SETTINGS_WINDOW_ONLY=<substring,…>` reruns a subset of the states. */
 export async function captureChatGPTPlanFrames(phone: boolean) {
+  const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(out);
@@ -3836,8 +3865,8 @@ export async function captureChatGPTPlanFrames(phone: boolean) {
       args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, phone,
-        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), PLAN_FRAMES);
-      expect(readings).toHaveLength(PLAN_FRAMES.length * (phone ? 4 : 8));
+        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), frames);
+      expect(readings).toHaveLength(frames.length * (phone ? 4 : 8));
       expect(failures).toEqual([]);
     } finally { await browser.close(); }
   } finally { sockets.close(); server.stop(); }
@@ -5991,7 +6020,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
           review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
-          rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
+          rows: rows.map((row) => {
+            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
+            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
+              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
+          }),
           notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
           notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
           notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
@@ -6013,6 +6046,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
         const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
         if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        const label = translate(lang, "seatAlarm.list.acknowledge");
+        for (const row of after.rows) {
+          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
+            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
+        }
         /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
         const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
         const notKept = Math.max(0, total - 3) - notListed;
@@ -6023,7 +6061,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
           if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
       }
-      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
       readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);

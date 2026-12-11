@@ -780,6 +780,7 @@ export function OrchestratorPanel({
         <SeatRecoveryAlarm
           alarm={state.recoveryAlarm}
           project={project}
+          onAcknowledged={refresh}
           opening={rotateOpening}
           onReplace={() => replaceFromAlarm(state.conversationId)}
           onOpenConversation={(from) => {

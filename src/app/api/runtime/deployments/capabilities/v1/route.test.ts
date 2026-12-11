@@ -13,6 +13,7 @@ import {
 import {
   hasViewerDeploymentCapability,
   viewerDeploymentReleaseReady,
+  viewerDeploymentServingActivationReady,
 } from "@/runtime-host/deploymentHealth";
 
 import {
@@ -44,8 +45,13 @@ test("both verifier generations wait for serving startup while passive prechecks
       ? { admissionFence: true, releaseReady: ready }
       : { releaseReady: ready });
     expect(incumbent.viewerDeploymentReleaseReady(response.status, text)).toBe(ready);
-    if (promoted) expect(viewerDeploymentReleaseReady(response.status, text)).toBe(ready);
-    else expect(hasViewerDeploymentCapability(response.status, text)).toBe(true);
+    if (promoted) {
+      expect(viewerDeploymentReleaseReady(response.status, text)).toBe(ready);
+      expect(viewerDeploymentServingActivationReady(response.status, text)).toBe(ready);
+    } else {
+      expect(hasViewerDeploymentCapability(response.status, text)).toBe(true);
+      expect(viewerDeploymentServingActivationReady(response.status, text)).toBe(false);
+    }
   };
   try {
     process.env.PORT = "19002";

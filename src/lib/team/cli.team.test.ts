@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { runTeamCommand } from "../../../bin/team.mjs";
 
+import { configuredPublicOrigin } from "@/lib/publicOrigin";
 import { claimInstall, createInvite, redeemJoin } from "./members";
 import { verifySessionValue } from "./sessions";
 import { resetTeamStoreForTests, teamStore } from "./store";
@@ -52,6 +53,29 @@ describe("delegatus team", () => {
     expect(recovered.member.id).toBe(mira.id);
     expect(recovered.session.method).toBe("recovery");
     expect(() => redeemJoin(teamStore(), joinCode, undefined, DESKTOP)).toThrow();
+  });
+
+  test("recover uses the public origin the Viewer admits, and refuses the same values", async () => {
+    claimInstall(teamStore(), "Mira", DESKTOP);
+    const saved = { token: process.env.LLV_TOKEN, origin: process.env.LLV_PUBLIC_ORIGIN };
+    const LLV_TS_URL = "https://box.tailnet.example/?k=test";
+    const printed = async (env: Record<string, string>, args: string[] = []) => new URL((await run(["recover", ...args], env)).out.match(/https?:\/\/\S+/)![0]).origin;
+    try {
+      for (const value of ["https://viewer.example.net:8443", "https://viewer.example.net/", "http://viewer.example.net", "https://127.0.0.1",
+        "https://device.localhost", "https://viewer.example.net/path", "https://viewer.example.net?query=1", "invalid"]) {
+        for (const token of ["k".repeat(43), ""]) {
+          const env = { LLV_TOKEN: token, LLV_PUBLIC_ORIGIN: value, LLV_TS_URL };
+          process.env.LLV_TOKEN = token;
+          process.env.LLV_PUBLIC_ORIGIN = value;
+          expect(await printed(env), `${value} ${token ? "key" : "no key"}`).toBe(configuredPublicOrigin()?.origin ?? "https://box.tailnet.example");
+        }
+      }
+      expect(await printed({ LLV_TOKEN: "k", LLV_PUBLIC_ORIGIN: "https://viewer.example.net" }, ["--origin", "https://other.example.net"])).toBe("https://other.example.net");
+      expect(await printed({})).toBe("http://127.0.0.1:8898");
+    } finally {
+      if (saved.token === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = saved.token;
+      if (saved.origin === undefined) delete process.env.LLV_PUBLIC_ORIGIN; else process.env.LLV_PUBLIC_ORIGIN = saved.origin;
+    }
   });
 
   test("revoke-sessions signs everyone out everywhere", async () => {

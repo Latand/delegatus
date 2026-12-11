@@ -114,7 +114,13 @@ test("an older host cannot silently drop confirmation arbitration and receives n
   } });
   await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
   try {
-    expect(await confirmJournalDelivery(new UnixRuntimeHostClient(endpoint), operationId)).toBeNull();
+    const client = new UnixRuntimeHostClient(endpoint);
+    expect(await confirmJournalDelivery(client, operationId, null, {
+      authorizeBeforeWrite: () => { throw new Error("fixture transcript replaced"); },
+    })).toBeNull();
+    expect(requests.splice(0)).toEqual(["operation-status"]);
+    expect(journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(await confirmJournalDelivery(client, operationId)).toBeNull();
     expect(requests).toEqual(["operation-confirm-delivery", "operation-status"]);
     expect(journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
   } finally {
@@ -167,6 +173,44 @@ test("pristine failure uses an explicit RPC and an incumbent refusal preserves v
     });
   } finally {
     await new Promise<void>(resolve => incumbentServer.close(() => resolve()));
+    journal.close(); fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the pristine recipient fence preserves an inject when a replacement publishes during settlement", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-recipient-fence-"));
+  const conversationId = "conversation-recipient-fence";
+  const injectId = "inject-recipient-fence";
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true, now: () => now });
+  const endpoint = testEndpoint(directory, "recipient-fence");
+  const server = serveRuntimeHost(endpoint, new RuntimeHost(journal));
+  await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: "thread-recipient-fence" },
+      hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "turn-original",
+      writerClaim: "writer:1", accountId: "account-one", provenance: "structured",
+      capabilities: { inject: true, steer: true, structuredAttention: true },
+    } });
+    const text = "synthetic queued context";
+    const { structuredContent } = await import("@/lib/runtime/structuredContent");
+    const admitted = journal.executeOperation({ kind: "inject", operationId: injectId, conversationId,
+      idempotencyKey: injectId, text, contentDigest: structuredContent(text, []).contentDigest });
+    expect(admitted.receipt.status).toBe("queued");
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: "thread-recipient-fence" },
+      hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
+      writerClaim: "writer:2", accountId: "account-one", provenance: "structured",
+      capabilities: { inject: true, steer: true, structuredAttention: true },
+    } });
+    const client = new UnixRuntimeHostClient(endpoint);
+    await expect(client.transitionOperation(injectId, "failed", { reason: "dead recipient" }, {
+      fromStatuses: ["pending", "queued"], requirePristineAdmission: true, preserveOnWriterReplacement: true,
+    })).rejects.toThrow("recipient writer custody changed");
+    expect(journal.operationResult(injectId)?.receipt).toMatchObject({ status: "queued", revision: 1 });
+    expect(journal.effectBatch(100, ["runtime.inject"]).map(effect => effect.id)).toEqual([`effect:${injectId}`]);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
     journal.close(); fs.rmSync(directory, { recursive: true, force: true });
   }
 });

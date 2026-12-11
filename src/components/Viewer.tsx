@@ -1190,6 +1190,7 @@ function ViewerApp() {
   const legatusKey = legatus.read?.project ?? null;
   const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
   const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
+  const refreshLegatus = legatus.refresh;
   const boardLegatusAlarm = useMemo(() => {
     if (!legatusAlarmIdentity || !legatusKey) return null;
     const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
@@ -1198,11 +1199,12 @@ function ViewerApp() {
         alarm={alarm}
         project={legatusKey}
         touch={isMobile}
+        onAcknowledged={refreshLegatus}
         onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
         onOpenConversation={() => openLegatus()}
       />
     );
-  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus, refreshLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,
@@ -1990,7 +1992,7 @@ function ViewerApp() {
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <SettingsWindowHost project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
-      <LearnedRulesWindowHost />
+      <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card

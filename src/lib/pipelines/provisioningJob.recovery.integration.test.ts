@@ -1,20 +1,77 @@
+import { flowStateCollectionSeed } from "../flows/store";
+import { captureProcessIdentity, processIdentityStatus } from "../processIdentity";
+import { HOT_STATE_BACKEND, HOT_STATE_RELEASE_REVISION_ENV, markHotStateActivationReady, publishHotStateAuthority, readHotStateAuthority } from "../state/hotStateAuthority";
+import { initializeStateCollections } from "../state/sqliteStateStore";
+import { workflowStateCollectionSeed } from "../workflows/store";
+import type { ViewerReleaseIdentity } from "../runtime/contracts";
+import { viewerComposeSnapshotName } from "../../runtime-host/deploymentArtifacts";
+import { ViewerDeploymentCoordinator } from "../../runtime-host/deployment";
+import { FakeDeploymentAdapter, healthy } from "../../runtime-host/fixtures/fakeDeploymentAdapter";
+import { RuntimeJournal } from "../../runtime-host/journal";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, spyOn, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { findControllerPipeline, withPipelineMutation } from "./store";
+import { findControllerPipeline, pipelineStateCollectionSeeds, withPipelineMutation } from "./store";
 import { settleProvisioningJobsForTests } from "./provisioningJob";
 import type { ProvisionControllerFixture } from "./fixtures/provisionControllerProcess";
 import { driveProvisioning, fixtureLaunchCount, incompleteInstallerCensusRetryAt, replaceFixtureFile, startFixtureController, waitForFixture } from "./fixtures/provisioningJob.fixture";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
 
 const legacyTree = process.env.LLV_PROVISION_LEGACY_TREE;
+const legacyRevision = "3027b5bfc739eb3fcb996dba66ffa5f018815c65";
+const activeRevision = "b".repeat(40);
+
+function fixtureRelease(revision: string, endpoint: string, source: "managed" | "legacy"): ViewerReleaseIdentity {
+  return {
+    revision, container: `viewer-${source}`, image: `viewer:${source}`, endpoint, hotStateBackend: HOT_STATE_BACKEND,
+    mcpRuntime: { revision, source, releaseId: source === "managed" ? "fixture-managed" : null, artifactDigest: revision[0]!.repeat(64),
+      stagedAt: source === "managed" ? "2026-01-01T00:00:00.000Z" : null },
+  };
+}
+
+function switchFixture(root: string, current: ViewerReleaseIdentity, standby: ViewerReleaseIdentity, docker: string) {
+  const state = process.env.LLV_STATE_DIR!;
+  initializeStateCollections(path.join(state, "state.sqlite"), [flowStateCollectionSeed(), ...pipelineStateCollectionSeeds(), workflowStateCollectionSeed()]);
+  const target = path.join(state, "viewer-release.json");
+  fs.writeFileSync(target, JSON.stringify(current));
+  const authority = publishHotStateAuthority(state, "sqlite", current.revision);
+  const bin = path.join(root, "deploy-commands");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "docker"), docker, { mode: 0o700 });
+  const compose = path.join(state, "deployments", "compose");
+  fs.mkdirSync(compose, { recursive: true });
+  fs.writeFileSync(path.join(compose, viewerComposeSnapshotName(standby.container)), JSON.stringify({ services: { viewer: {
+    build: null, command: null, entrypoint: null, environment: {}, group_add: [], image: standby.image, labels: {},
+    network_mode: "host", pid: "host", privileged: false, profiles: [], restart: "unless-stopped",
+    "user": "1000:1000", volumes: [], working_dir: "/app",
+  } } }));
+  return {
+    state, target, authority,
+    readTarget: () => JSON.parse(fs.readFileSync(target, "utf8")) as ViewerReleaseIdentity,
+    run(action: "promote" | "rollback", options: { preload?: string; env?: NodeJS.ProcessEnv } = {}) {
+      const input = action === "promote" ? { candidate: standby }
+        : { previous: standby, candidate: current, previousMcpRuntime: standby.mcpRuntime };
+      const child = Bun.spawn([process.execPath, "--no-env-file", ...(options.preload ? ["--preload", options.preload] : []),
+        "scripts/runtime-host-viewer-adapter.ts", action], {
+        env: { ...process.env, ...options.env, PATH: bin + path.delimiter + process.env.PATH,
+          LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_DEPLOY_TARGET: target, LLV_VIEWER_PORT: "1",
+          LLV_INCUMBENT_HOT_STATE_RELEASE_TIMEOUT_MS: "1000", LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "8000",
+          LLV_ROLLBACK_READINESS_TIMEOUT_MS: "4000",
+        },
+        stdin: Buffer.from(JSON.stringify(input)), stdout: "pipe", stderr: "pipe", timeout: 28_000,
+      });
+      const result = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      return { child, result };
+    },
+  };
+}
 
 test.skipIf(process.platform !== "linux" || !legacyTree).each([
   "crash before launcher", "initializing registration", "launcher timeout without Viewer",
   "Viewer command timeout", "Viewer step expiry", "Viewer step expiry then forward restart", "launcher output limit",
-  "suspended launcher", "escaped descendant", "wall-clock jump",
+  "suspended launcher", "escaped descendant", "wall-clock jump", "adapter past rollback deferral",
 ] as const)("add writer rollback cut: %s", cut => withControllerAuditState(async () => {
   const { h, git, repo, root } = await realWorktreeLane("add-writer-rollback", BUILD_ONLY as never);
   const { patchPipeline } = await import("./engine");
@@ -90,10 +147,11 @@ exec "$FIXTURE_GIT" "$@"
   let fence = "";
   const fenceFree = () => Bun.spawnSync(["flock", "-n", fence, "true"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
   try {
-    setWall(Date.now());
+    setWall(cut === "adapter past rollback deferral" ? 1_800_000_000_000 : Date.now());
     setMono(0);
     const first = start({ monotonicFile, timeoutMs: longTimer ? 76_000 : 28_000,
       ...(cut === "crash before launcher" ? { crashBeforeAdd: true } : {}) });
+    const outgoingOwner = captureProcessIdentity(first.child.pid);
     if (cut === "crash before launcher") expect(await first.child.exited, await first.output).toBe(84);
     else {
       await waitForFixture(() => entries().length === 1, "native Git entry");
@@ -149,6 +207,61 @@ exec "$FIXTURE_GIT" "$@"
     if (longTimer) {
       expect(performance.now() - observedWriterAt).toBeGreaterThan(57_000);
       expect(performance.now() - observedWriterAt).toBeLessThan(65_000);
+    }
+    if (cut === "adapter past rollback deferral") {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        const pathname = new URL(request.url).pathname;
+        if (pathname === "/api/runtime/deployments/capabilities/v1") {
+          return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", releaseReady: true, servingActivationReady: true });
+        }
+        if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
+        return new Response('<script src="/_next/static/app.js"></script>');
+      } });
+      try {
+        const previous = fixtureRelease(legacyRevision, server.url.origin, "legacy");
+        const candidate = fixtureRelease(activeRevision, "http://127.0.0.1:1", "managed");
+        const incumbent = { id: "d".repeat(64), image: previous.image, revision: previous.revision, managed: "1",
+          startedAt: "2026-01-01T00:00:00.000Z", status: "running" };
+        const deployment = switchFixture(root, candidate, previous, `#!/bin/sh
+set -eu
+case "$1 $2" in
+  "container inspect") if [ "\${3:-}" = --format ]; then printf '%s\\n' '${JSON.stringify(incumbent)}'; fi ;;
+  "inspect --format") printf 'running\\n' ;;
+  "logs "*) ;;
+  *) exit 1 ;;
+esac
+`);
+        publishHotStateAuthority(deployment.state, "sqlite", candidate.revision, { activationOwner: outgoingOwner });
+        expect(processIdentityStatus(outgoingOwner)).toBe("dead");
+        setWall(horizon + 60_000);
+        const refused = await deployment.run("rollback").result;
+        expect(refused[0], refused[2]).toBe(1);
+        expect(refused[2]).toContain("native provisioning writer holds the add fence");
+        expect(deployment.readTarget()).toEqual(candidate);
+        expect(readHotStateAuthority(deployment.state)).toMatchObject({ mode: "fencing", releaseRevision: candidate.revision });
+        expect(fenceFree()).toBe(false);
+        expect(entries()).toHaveLength(1);
+        expect(fixtureLaunchCount(launches, lane.worktreeDir)).toBe(0);
+
+        fs.writeFileSync(release, "");
+        await waitForFixture(fenceFree, "native add exit before retrying rollback");
+        const restored = await deployment.run("rollback").result;
+        expect(restored[0], restored[2]).toBe(0);
+        expect(deployment.readTarget()).toEqual(previous);
+        // Rollback publication only restores authority. The legacy controller
+        // remains responsible for its own adoption dispatch after startup.
+        expect(entries()).toHaveLength(1);
+        const old = startFixtureController({ lane: lane.id, launches, end, wallFile }, legacyTree!, {
+          ...env, [HOT_STATE_RELEASE_REVISION_ENV]: previous.revision,
+        });
+        controllers.push(old);
+        expect(await old.child.exited, await old.output).toBe(0);
+        await waitForFixture(() => entries().length === 2, "legacy controller adoption dispatch");
+        expect(entries()).toHaveLength(2);
+        expect((await read())?.runs[0]?.attempts).toHaveLength(1);
+        expect(fixtureLaunchCount(launches, lane.worktreeDir)).toBe(1);
+      } finally { server.stop(true); }
+      return;
     }
     if (cut === "escaped descendant") {
       expect(processStart(descendant!)).toBe(descendantStart);
@@ -243,6 +356,144 @@ exec "$FIXTURE_GIT" "$@"
     await removeProvisioningFixture(root);
   }
 }), 105_000);
+
+test.skipIf(process.platform !== "linux" || !legacyTree)("installed host retires pre-v1 before admitting provisioning", () =>
+  withControllerAuditState(async () => {
+    const { h, git, repo, root } = await realWorktreeLane("release-switch-install", BUILD_ONLY as never);
+    const previous = fixtureRelease(legacyRevision, "http://127.0.0.1:1", "legacy");
+    const candidate = fixtureRelease(activeRevision, "http://127.0.0.1:2", "managed");
+    const launches = path.join(root, "first-children");
+    const end = path.join(root, "controller-end");
+    const held = path.join(root, "installer-held");
+    const release = path.join(root, "installer-release");
+    const dispatched = path.join(root, "legacy-installer-dispatches");
+    const stopRequested = path.join(root, "docker-stop-requested");
+    const stopped = path.join(root, "docker-stopped");
+    const container = { id: "d".repeat(64), revision: previous.revision, image: previous.image, managed: "1" };
+    let supplier: (() => Promise<void>) | undefined;
+    let old: ReturnType<typeof startFixtureController> | undefined;
+    let peer: ReturnType<typeof startFixtureController> | undefined;
+    let promote: ReturnType<ReturnType<typeof switchFixture>["run"]> | undefined;
+    let hostJournal: RuntimeJournal | undefined;
+    try {
+      supplier = await seedProvisioningPackage(repo, root, process.env, process.execPath, undefined, "fixture-private");
+      await git(repo, "add", ".");
+      await git(repo, "commit", "-m", "Legacy private install fixture");
+      await git(repo, "push", "origin", "main");
+      const lane = (await createPipelineFromRequest({ task: "Hold the original release before installer dispatch",
+        repoDir: repo, publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
+      const deployment = switchFixture(root, previous, candidate, `#!/bin/sh
+set -eu
+case "$1 $2" in
+  "container inspect")
+    if [ "\${3:-}" = --format ]; then
+      running=true
+      [ ! -e "$FIXTURE_STOPPED" ] || running=false
+      printf '%s,"running":%s}\\n' '${JSON.stringify(container).slice(0, -1)}' "$running"
+    fi
+    ;;
+  "container stop")
+    : > "$FIXTURE_STOP_REQUESTED"
+    while [ ! -e "$FIXTURE_STOPPED" ]; do sleep 0.02; done
+    ;;
+  "exec --user") ;;
+  "inspect --format") printf 'exited\\n' ;;
+  *) exit 1 ;;
+esac
+`);
+      const { AgentRegistry } = await import("../agent/registry");
+      const registry = new AgentRegistry(path.join(deployment.state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+      try { registry.ensureConversation("codex", "/fixtures/retirement.jsonl", null); }
+      finally { registry.close(); }
+      old = startFixtureController({ lane: lane.id, launches, end,
+        legacyInstallBarrier: { checkout: lane.worktreeDir, held, release, dispatched } }, legacyTree!, {
+        [HOT_STATE_RELEASE_REVISION_ENV]: previous.revision, BUN_INSTALL_CACHE_DIR: path.join(root, "legacy-cache"),
+      });
+      await waitForFixture(() => fs.existsSync(held), "pre-v1 install held at the exec boundary");
+      const owner = captureProcessIdentity(old.child.pid);
+      publishHotStateAuthority(deployment.state, "sqlite", previous.revision,
+        { activationReadyAt: deployment.authority.updatedAt, activationOwner: owner });
+
+      // The Docker boundary is controlled, including its cgroup lookup. All
+      // controller execution, the authority file and process exit are real.
+      const preload = path.join(root, "docker-cgroup.ts");
+      fs.writeFileSync(preload, `
+        import fs from "node:fs";
+        const read = fs.readFileSync;
+        fs.readFileSync = (file, ...args) => file === "/proc/${owner.pid}/cgroup"
+          ? "0::/docker-${container.id}.scope\\n" : read(file, ...args);
+      `);
+      // Drive the held install through the installed host coordinator. The
+      // untracked pre-v1 host must hand off to the matching successor before
+      // any promotion adapter can publish the candidate.
+      hostJournal = new RuntimeJournal(path.join(root, "runtime-host.sqlite"));
+      const hostAdapter = new FakeDeploymentAdapter();
+      hostAdapter.current = previous;
+      hostAdapter.currentMcp = previous.mcpRuntime!;
+      const fakePromote = hostAdapter.promote.bind(hostAdapter);
+      hostAdapter.buildCandidate = async () => candidate;
+      hostAdapter.verifyCandidate = async value => healthy(value.endpoint);
+      hostAdapter.promote = async value => {
+        promote = deployment.run("promote", { preload, env: { NODE_ENV: "test", FIXTURE_STOP_REQUESTED: stopRequested, FIXTURE_STOPPED: stopped } });
+        await waitForFixture(() => fs.existsSync(stopRequested) || promote!.child.exitCode !== null,
+          "installed host adapter holds retirement before publication");
+        expect(fs.existsSync(stopRequested)).toBe(true);
+        expect(readHotStateAuthority(deployment.state)?.checkpoint).toMatchObject({ revisions: expect.any(Object) });
+        expect(readHotStateAuthority(deployment.state)?.checkpoint?.provisioningStopped).toBeUndefined();
+        expect(deployment.readTarget()).toEqual(previous);
+        expect(processIdentityStatus(owner)).toBe("alive");
+        expect(fs.existsSync(dispatched)).toBe(false);
+        await old!.stop("SIGKILL");
+        expect(processIdentityStatus(owner)).toBe("dead");
+        fs.writeFileSync(stopped, "");
+        await waitForFixture(() => deployment.readTarget().revision === candidate.revision, "candidate target publication");
+        markHotStateActivationReady(deployment.state, readHotStateAuthority(deployment.state)!);
+        const promoted = await promote!.result;
+        expect(promoted[0], promoted[2]).toBe(0);
+        return fakePromote(value);
+      };
+      const predecessor = new ViewerDeploymentCoordinator(hostJournal, hostAdapter, { pid: 10, startIdentity: "10:predecessor" }, {
+        hostGeneration: () => ({ image: previous.image, revision: null }),
+      });
+      const receipt = await predecessor.requestViewerDeployment({ idempotencyKey: "pre-v1-installed-host-forward", revision: candidate.revision });
+      if (receipt.state !== "accepted") throw new Error("pre-v1 deployment was not accepted");
+      await predecessor.waitForDeployment(receipt.deploymentId);
+      expect(hostJournal.viewerDeployment(receipt.deploymentId)).toMatchObject({ phase: "promoting", terminal: false });
+      expect(hostAdapter.calls.some(call => call.startsWith("promote:"))).toBe(false);
+      expect(hostAdapter.calls.some(call => call.startsWith("stage-host-successor:"))).toBe(true);
+      expect(processIdentityStatus(owner)).toBe("alive");
+      expect(fs.existsSync(dispatched)).toBe(false);
+
+      const successor = new ViewerDeploymentCoordinator(hostJournal, hostAdapter, { pid: 11, startIdentity: "11:successor" }, {
+        ownerAlive: () => false,
+        hostGeneration: () => ({ image: candidate.image, revision: candidate.revision }),
+      });
+      await successor.recover();
+      await successor.waitForDeployment(receipt.deploymentId);
+      expect(hostAdapter.calls.filter(call => call.startsWith("promote:"))).toHaveLength(1);
+      expect(fs.existsSync(dispatched)).toBe(false);
+
+      const peerLane = (await createPipelineFromRequest({ task: "Start a peer on the promoted release",
+        repoDir: repo, publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
+      peer = startFixtureController({ lane: peerLane.id, launches, end }, undefined,
+        { [HOT_STATE_RELEASE_REVISION_ENV]: candidate.revision });
+      expect(await peer.child.exited, await peer.output).toBe(0);
+      fs.writeFileSync(release, "");
+      expect(fixtureLaunchCount(launches, peerLane.worktreeDir)).toBe(1);
+      expect(fs.existsSync(dispatched)).toBe(false);
+    } finally {
+      await old?.stop("SIGKILL");
+      await peer?.stop();
+      fs.writeFileSync(stopped, "");
+      await promote?.result;
+      hostJournal?.close();
+      await supplier?.();
+      await settleProvisioningJobsForTests();
+      await settlePipelineControllerJobs();
+      await settlePipelineStopReadLanes();
+      await removeProvisioningFixture(root);
+    }
+  }), 75_000);
 
 test.skipIf(!legacyTree).each(["no private tree", "partial private tree"] as const)(
   "pre-v1 reads the committed plan after origin moves with %s",
