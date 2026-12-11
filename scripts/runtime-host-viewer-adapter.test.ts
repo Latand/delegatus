@@ -28,7 +28,7 @@ import { RuntimeHostFence } from "../src/runtime-host/runtimeHostFence";
 import { HostCommandViewerDeploymentAdapter } from "../src/runtime-host/deploymentAdapter";
 import { adapterFailureReason } from "../src/runtime-host/deploymentFailureReport";
 import { serveRuntimeHost } from "../src/runtime-host/socket";
-import { processIdentityStatus } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import {
   completeHotStatePreparation,
   HOT_STATE_BACKEND,
@@ -2761,6 +2761,80 @@ exit 1
   }
 });
 
+test("rollback completes an unacknowledged incumbent fence before serving that release", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-retained-fence-recovery-"));
+  mirrorSandboxes.push(sandbox);
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") {
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" }, { headers: { connection: "close" } });
+      }
+      if (new URL(request.url).pathname === "/_next/static/app.js") return new Response("self.__viewer=true", { headers: { connection: "close" } });
+      return new Response('<script src="/_next/static/app.js"></script>', { headers: { connection: "close", "content-type": "text/html" } });
+    },
+  });
+  const previous = { ...release, revision: "6".repeat(40), container: "viewer-retained-fence", image: "viewer:retained-fence",
+    endpoint: `http://127.0.0.1:${server.port}`, hotStateBackend: HOT_STATE_BACKEND };
+  const candidate = { ...release, revision: "7".repeat(40), container: "viewer-failed-candidate", image: "viewer:failed-candidate",
+    hotStateBackend: HOT_STATE_BACKEND };
+  const previousMcpRuntime = { source: "legacy" as const, revision: previous.revision, releaseId: null,
+    artifactDigest: "6".repeat(64), stagedAt: null };
+  try {
+    const first = await runAction({
+      action: "rollback", input: { previous, candidate, previousMcpRuntime }, snapshots: [previous.container], sandbox, preserveSandbox: true,
+      setupState: state => {
+        initializeHotStateFixture(state, previous);
+        let authority = readHotStateAuthority(state)!;
+        authority = publishHotStateAuthority(state, "sqlite", previous.revision, {
+          expectedCurrent: authority, activationReadyAt: "2026-01-01T00:00:00.000Z",
+          activationOwner: { pid: 2_147_483_647, startIdentity: "retired-owner", bootEpoch: "retired-boot" },
+        });
+        publishHotStateAuthority(state, "fencing", previous.revision, {
+          expectedCurrent: authority, retirementOwner: captureProcessIdentity(process.pid),
+        });
+        fs.mkdirSync(path.join(state, "flows.json"));
+      },
+      dockerScript: `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  printf '%s\\n' '${JSON.stringify({ id: "6".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" })}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+if [ "$1" = "logs" ]; then exit 0; fi
+exit 1
+`,
+    });
+    expect(first.code).toBe(1);
+    expect(adapterFailureReason(first.stderr)).toContain("collection=flows");
+    expect(first.target).toEqual(previous);
+    expect(first.authority).toMatchObject({ mode: "fencing", releaseRevision: previous.revision });
+    expect(first.authority?.checkpoint).toBeUndefined();
+    expect(fs.statSync(path.join(first.state, "flows.json")).isDirectory()).toBe(true);
+    fs.rmSync(path.join(first.state, "flows.json"), { recursive: true, force: true });
+    const result = await runAction({
+      action: "rollback", input: { previous, candidate, previousMcpRuntime }, snapshots: [previous.container],
+      sandbox, preserveSandbox: true,
+      dockerScript: `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "container inspect" ]; then
+  printf '%s\\n' '${JSON.stringify({ id: "6".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running", startedAt: "2026-01-01T00:00:00Z" })}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then printf 'running\\n'; exit 0; fi
+if [ "$1" = "logs" ]; then exit 0; fi
+exit 1
+`,
+    });
+    expect(result.code, `${result.stderr}\n${result.dockerCalls.join("\n")}`).toBe(0);
+    expect(result.target).toEqual(previous);
+    expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: previous.revision, checkpoint: { acknowledgedAt: expect.any(String) } });
+  } finally { server.stop(true); }
+}, 90_000);
+
 test("rollback publishes destination authority before changing the stable target", async () => {
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -3078,9 +3152,9 @@ exit 1
     expect(result.code).toBe(1);
     // The recorded refusal names the checkpoint and the worker's own cause.
     expect(adapterFailureReason(result.stderr)).toStartWith(`hot-state fence checkpoint for release ${candidate.revision.slice(0, 12)} failed: `);
-    expect(adapterFailureReason(result.stderr)).toContain("flows.json");
+    expect(adapterFailureReason(result.stderr)).toContain("collection=flows");
     expect(result.target).toEqual(candidate);
-    expect(result.authority).toMatchObject({ mode: "fencing", releaseRevision: candidate.revision });
+    expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: candidate.revision });
     expect(result.authority?.checkpoint).toBeUndefined();
   } finally {
     server.stop(true);

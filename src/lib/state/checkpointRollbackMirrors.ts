@@ -18,8 +18,29 @@ export const LEGACY_MIRROR_MAX_MS = 120_000;
  * Measuring metadata keeps the budget calculation off the copy path. */
 export async function legacyRollbackMirrorBudget(directory: string): Promise<{ priorBytes: number; timeoutMs: number }> {
   const core = new Set<string>(Object.values(CORE_ROLLBACK_MIRRORS));
-  const files = await readdir(directory, { withFileTypes: true });
-  const mirrors = files.filter(file => file.isFile() && /\.(json|ndjson)$/.test(file.name) && !core.has(file.name));
+  let priorBytes = 0;
+  const visit = async (relative: string): Promise<void> => {
+    let entries;
+    try { entries = await readdir(path.join(directory, relative), { withFileTypes: true }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const child = path.join(relative, entry.name);
+      if (entry.isDirectory()) {
+        if (child !== "backups" && !child.startsWith(`backups${path.sep}`)) await visit(child);
+      } else if (entry.isFile() && /\.(json|ndjson)$/.test(entry.name) && !core.has(entry.name)) {
+        try {
+          const file = await lstat(path.join(directory, child));
+          if (file.isFile()) priorBytes += file.size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+    }
+  };
+  await visit("");
   const size = async (name: string) => {
     try {
       const file = await lstat(path.join(directory, name));
@@ -29,11 +50,7 @@ export async function legacyRollbackMirrorBudget(directory: string): Promise<{ p
       throw error;
     }
   };
-  const [databaseBytes, previous] = await Promise.all([
-    Promise.all([size("state.sqlite"), size("state.sqlite-wal")]),
-    Promise.all(mirrors.map(file => size(file.name))),
-  ]);
-  const priorBytes = previous.reduce((total, bytes) => total + bytes, 0);
+  const databaseBytes = await Promise.all([size("state.sqlite"), size("state.sqlite-wal")]);
   const estimatedBytes = Math.max(priorBytes, databaseBytes[0] + databaseBytes[1]);
   return { priorBytes, timeoutMs: Math.min(LEGACY_MIRROR_MAX_MS, 30_000 + 1_000 * Math.ceil(estimatedBytes / (8 * 1024 ** 2))) };
 }

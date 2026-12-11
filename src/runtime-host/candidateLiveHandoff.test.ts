@@ -4,7 +4,7 @@ import * as replayWitness from "@/lib/runtime/handoffReplayWitness";
 import * as registryWitness from "./markerNativeSettlement";
 import { artifactKey } from "./deploymentArtifacts";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, systemBootEpoch } from "@/lib/processIdentity";
 import { addStructuredRestartConversation, runtimeJournalClient, activeSeat } from "@/lib/runtime/startupRecipient.fixture";
 import { adoptStructuredHostsAtStartup } from "@/lib/runtime/startup";
 import { bindStructuredDeliveryQueue, registrySessionProjection } from "@/lib/runtime/structuredDeliveryController";
@@ -38,7 +38,7 @@ import { migrateWaitingFormRefsInWorker } from "@/lib/state/durability";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { completeViewerRuntimeActivation } from "@/lib/viewerInstrumentation";
 import { markHotStateActivationReady, markViewerReleaseReady, type HotStateAuthority } from "@/lib/state/hotStateAuthority";
-import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, candidateHandoffMarkers, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
+import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffBlockingHosts, candidateHandoffCensus, candidateHandoffMarkers, handoffProcessStatus, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
 
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-handoff-"));
@@ -227,10 +227,11 @@ test("ownerless dead markers settle and a missing incumbent obligation stays in 
     put.run("spawn", JSON.stringify({ status: "dead", pendingAction: "spawn", claimEpoch: 5, claimOwner: "incumbent" }));
     const read = () => readCandidateHandoffRows(directory, true, { purpose: "census", claimOwner: "incumbent" });
     const initial = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), () => "dead", {}, "incumbent");
-    expect(initial).toEqual({ hosts: { spawn: 5 }, pendingMarkers: {} });
-    const saved = { ...initial, pendingMarkers: { "old-busy": 2, "old-quiet": 2 } };
-    const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", markerKeys: Object.keys(saved.pendingMarkers) });
-    expect(candidateHandoffMarkers(saved.pendingMarkers, rows, () => false, () => "dead", new Set()))
+    expect(initial).toEqual({ hosts: { spawn: 5 }, pendingMarkers: {}, settledMarkers: { "old-busy": 3, "old-quiet": 3 } });
+    const saved = initial;
+    const keys = [...Object.keys(saved.pendingMarkers), ...Object.keys(saved.settledMarkers ?? {})];
+    const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", markerKeys: keys });
+    expect(candidateHandoffMarkers({ ...saved.pendingMarkers, ...(saved.settledMarkers ?? {}) }, rows, () => false, () => "dead", new Set()))
       .toEqual({ total: 2, completed: 2, blockingKeys: [] });
     expect(candidateHandoffAtFence(saved, read(), () => "dead")).toEqual(initial);
     db.exec("DELETE FROM registry_hot_rows");
@@ -280,9 +281,44 @@ test.each([
     claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' }]]);
   const status = () => ownerStatus;
   const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: { [key]: 6 } }, rows, status);
-  expect(census).toEqual({ hosts: {}, pendingMarkers: required ? { [key]: 7 } : {} });
+  expect(census).toEqual({ hosts: {}, ...(required ? { pendingMarkers: { [key]: 7 } } : { pendingMarkers: {}, settledMarkers: { [key]: 7 } }) });
   expect(candidateHandoffMarkers({ [key]: 6 }, rows, () => false, status, new Set()))
     .toEqual({ total: 1, completed: 1 - required, blockingKeys: required ? [key] : [] });
+});
+
+test.each(["alive", "unverified"] as const)("a marker that settles at the fence blocks if it later acquires a %s claimant", claimantStatus => {
+  const key = "codex:reclaimed-marker";
+  const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    structuredHost: { process: null, exitProcess: null } };
+  const before = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, new Map([[key, orphan]]), () => "dead");
+  expect(before.settledMarkers).toEqual({ [key]: 4 });
+  expect(candidateHandoffMarkers(before.settledMarkers!, new Map([[key, orphan]]), () => false, () => "dead", new Set()))
+    .toMatchObject({ total: 1, completed: 1 });
+  const claimed = { ...orphan, claimEpoch: 5, claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' };
+  const reclaimed = candidateHandoffAtFence(before, new Map([[key, claimed]]), () => claimantStatus);
+  expect(reclaimed).toMatchObject({ pendingMarkers: { [key]: 5 } });
+  expect(candidateHandoffMarkers(reclaimed.pendingMarkers, new Map([[key, claimed]]), () => false, () => claimantStatus, new Set()))
+    .toEqual({ total: 1, completed: 0, blockingKeys: [key] });
+});
+
+test("same-boot foreign PID namespaces never settle a marker, while a colliding PID in the observer namespace can", () => {
+  const observerEpoch = systemBootEpoch();
+  if (!observerEpoch) throw new Error("the fixture requires a readable boot and PID namespace identity");
+  const observer = /^linux:([^:]+):pidns:(.+)$/.exec(observerEpoch);
+  if (!observer) throw new Error("the fixture requires a Linux PID namespace identity");
+  const [, boot, observerNamespace] = observer;
+  const foreignEpoch = `linux:${boot}:pidns:${observerNamespace}-foreign`;
+  const recorded = { pid: 8, startIdentity: "recorded-start", bootEpoch: foreignEpoch };
+  const foreign = handoffProcessStatus(recorded, () => "dead", observerEpoch);
+  expect(foreign).toBe("unverified");
+  const collision = handoffProcessStatus({ ...recorded, bootEpoch: observerEpoch }, () => "dead", observerEpoch);
+  expect(collision).toBe("dead");
+  const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    structuredHost: { process: recorded } };
+  const key = "codex:foreign-pid";
+  const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, new Map([[key, orphan]]),
+    identity => handoffProcessStatus(identity, () => "dead", observerEpoch));
+  expect(fenced.pendingMarkers).toEqual({ [key]: 4 });
 });
 
 test("a dead marker cannot stand in for a recorded delivery witness", () => {
@@ -325,6 +361,7 @@ test("a marker bound to a host keeps its key for blocker diagnostics", () => {
   const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, rows, processIdentityStatus);
   expect(census).toEqual({ hosts: { [key]: 4 }, pendingMarkers: {}, markerKeys: { [key]: 4 } });
   expect(candidateHandoffMarkers(census.markerKeys!, rows, () => false, processIdentityStatus, new Set()).blockingKeys).toEqual([key]);
+  expect(candidateHandoffBlockingHosts(census.hosts, rows, () => false)).toEqual([key]);
 });
 
 const readyHealth = {
@@ -344,6 +381,17 @@ test("handoff phases name the current blockers at the same progress count", asyn
   await expect(run).rejects.toThrow("host progress deadline");
   const phase = "waiting for live-work handoff - adopted 1 of 1 - resolved 1 of 3 prior markers - blocking marker keys ";
   expect(phases).toEqual([phase + "claude:third codex:first", phase + "claude:third codex:second"]);
+});
+
+test("a settled host-bound marker stays in diagnostics while its host adoption blocks", async () => {
+  const key = "codex:host-bound-orphan";
+  const hostBlockers = candidateHandoffBlockingHosts({ [key]: 4 }, new Map(), () => false);
+  const phases: string[] = [];
+  const run = awaitPromotedHandoff(async () => readyHealth, () => ({
+    hosts: { total: 1, completed: 0 }, markers: { total: 1, completed: 1, blockingKeys: hostBlockers },
+  }), phase => phases.push(phase), async () => { throw new Error("blocked by host adoption"); });
+  await expect(run).rejects.toThrow("blocked by host adoption");
+  expect(phases).toEqual([`waiting for live-work handoff - adopted 0 of 1 - resolved 1 of 1 prior markers - blocking marker keys ${key}`]);
 });
 
 test.each(["success", "lost-health", "unreadable-neighbor", "listener-timeout"] as const)(

@@ -86,7 +86,7 @@ test.each(["missing", "stale"] as const)("checkpoint worker refuses a %s fence b
   expect(fs.existsSync(path.join(directory, "state.sqlite"))).toBe(false);
 });
 
-test("the legacy allowance uses existing mirror sizes and grows with the SQLite source", async () => {
+test("the legacy allowance counts nested mirrors and grows with the SQLite source", async () => {
   const directory = sandbox();
   const mib = 1024 ** 2;
   const file = (name: string, size: number) => {
@@ -98,9 +98,14 @@ test("the legacy allowance uses existing mirror sizes and grows with the SQLite 
   file("board.json", 18 * mib);
   file("lifecycle-journal.json", 14 * mib);
   expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 32 * mib, timeoutMs: 34_000 });
+  const nested = path.join(directory, "bridge-channels", "channel.json");
+  fs.mkdirSync(path.dirname(nested));
+  fs.writeFileSync(nested, "");
+  fs.truncateSync(nested, 128 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
   file("state.sqlite", 48 * mib);
   file("state.sqlite-wal", 8 * mib);
-  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 32 * mib, timeoutMs: 37_000 });
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
 });
 
 test.each(["legacy", "core", "absolute deadline"] as const)("the checkpoint worker obeys its %s copy allowance", async mode => {

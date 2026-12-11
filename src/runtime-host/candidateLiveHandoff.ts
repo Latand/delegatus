@@ -6,7 +6,7 @@ import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
 import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
-import { sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
+import { sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { HANDOFF_BLOCKING_MARKERS, HANDOFF_PHASE_MAX_LENGTH } from "./deploymentHotState";
 
 type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
@@ -66,6 +66,24 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
 
 type ProcessStatus = (identity: ProcessIdentity) => ProcessIdentityStatus;
 
+/** A PID lookup in another Linux namespace can miss a live process or observe
+ * an unrelated process that reused its number. Only use the ordinary PID and
+ * start-token verdict when both identities are in the same namespace. */
+export function handoffProcessStatus(
+  identity: ProcessIdentity,
+  status: ProcessStatus,
+  observerBootEpoch = systemBootEpoch(),
+): ProcessIdentityStatus {
+  const recorded = typeof identity.bootEpoch === "string" ? /^linux:([^:]+):pidns:(.+)$/.exec(identity.bootEpoch) : null;
+  const observer = typeof observerBootEpoch === "string" ? /^linux:([^:]+):pidns:(.+)$/.exec(observerBootEpoch) : null;
+  if (recorded) {
+    if (!observer) return "unverified";
+    if (recorded[1] !== observer[1]) return "dead";
+    if (recorded[2] !== observer[2]) return "unverified";
+  }
+  return status(identity);
+}
+
 /** Registry JSON predates the complete process identity. Never pass a partial
  * record to processIdentityStatus: a missing start token can look like a PID
  * mismatch and falsely prove that a live marker is dead. */
@@ -96,7 +114,7 @@ export function historicalMarkerIdentity(row: HostRow, status: ProcessStatus): H
     || typeof process.startIdentity !== "string" || !process.startIdentity || typeof process.bootEpoch !== "string" || !process.bootEpoch
     || host?.writerClaimEpoch !== markerEpoch || row.pendingHostExits?.length || row.structuredTerminationSurvivors?.length
     || row.paneAgent || row.structuredWriterRetired || host?.scope || host?.signalDomain || host?.process
-    || (row.hostExitProcess && !sameRecordedProcessIdentity(row.hostExitProcess, process)) || status(process) !== "dead") return null;
+    || (row.hostExitProcess && !sameRecordedProcessIdentity(row.hostExitProcess, process)) || handoffProcessStatus(process, status) !== "dead") return null;
   return { claimEpoch: row.claimEpoch, markerEpoch, process: { pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch } };
 }
 
@@ -104,14 +122,14 @@ function orphanedHandoffMarker(row: HostRow, status: ProcessStatus): boolean {
   if (row.status !== "dead" || row.pendingAction !== "handoff") return false;
   if (row.claimOwner != null) {
     const owner = typeof row.claimOwner === "string" ? recordedIdentity(structuredClaimIdentity(row.claimOwner)) : null;
-    if (!owner || status(owner) !== "dead") return false;
+    if (!owner || handoffProcessStatus(owner, status) !== "dead") return false;
   }
   const host = row.structuredHost;
   const processes = [host?.process, host?.exitProcess, row.hostExitProcess, row.paneAgent, host?.signalDomain?.native];
   if (processes.some(process => {
     if (!process) return false;
     const identity = recordedIdentity(process);
-    return !identity || status(identity) !== "dead";
+    return !identity || handoffProcessStatus(identity, status) !== "dead";
   })) return false;
   return !row.pendingHostExits?.length && !row.structuredTerminationSurvivors?.length;
 }
@@ -148,7 +166,7 @@ export function candidateHandoffCensus(
     const process = recordedIdentity(rawProcess);
     if (deadMarker && !process) continue;
     if (!process) throw new Error("an incumbent host has no verifiable process identity");
-    const disposition = status(process);
+    const disposition = handoffProcessStatus(process, status);
     if (disposition === "dead") continue;
     if (deadMarker && disposition === "unverified") continue;
     if (disposition !== "alive" || !Number.isSafeInteger(row.claimEpoch) || row.claimEpoch < 0) {
@@ -191,6 +209,8 @@ export function retiredHandoffHosts(directory: string, fence: HotStateAuthority)
 export interface CandidateHandoffFence {
   hosts: CandidateHandoffCensus;
   pendingMarkers: CandidateHandoffCensus;
+  /** Orphans settled at the fence, retained so promoted verification can recheck them. */
+  settledMarkers?: CandidateHandoffCensus;
   /** Keys merged into host adoption counts, retained for blocker diagnostics. */
   markerKeys?: CandidateHandoffCensus;
 }
@@ -207,6 +227,7 @@ export function candidateHandoffAtFence(
 ): CandidateHandoffFence {
   const hosts: CandidateHandoffCensus = Object.assign(Object.create(null), before.hosts);
   const pendingMarkers: CandidateHandoffCensus = Object.assign(Object.create(null), before.pendingMarkers);
+  const settledMarkers: CandidateHandoffCensus = Object.assign(Object.create(null), before.settledMarkers ?? {});
   const markerKeys: CandidateHandoffCensus = Object.assign(Object.create(null), before.markerKeys ?? {});
   for (const observed of [retired, candidateHandoffCensus(rows, status)]) {
     for (const [key, epoch] of Object.entries(observed)) hosts[key] = Math.max(hosts[key] ?? 0, epoch);
@@ -214,9 +235,15 @@ export function candidateHandoffAtFence(
   for (const [key, row] of rows) {
     const knownHost = Object.hasOwn(hosts, key);
     if (!knownHost && orphanedHandoffMarker(row, status)) {
+      const epoch = row.structuredHost?.releaseHandoffClaimEpoch ?? row.claimEpoch;
+      if (!Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(row.claimEpoch) || row.claimEpoch < 0) {
+        throw new Error("an incumbent handoff has no verifiable writer epoch");
+      }
       delete pendingMarkers[key];
+      settledMarkers[key] = Math.max(settledMarkers[key] ?? 0, epoch, row.claimEpoch);
       continue;
     }
+    delete settledMarkers[key];
     const bound = knownHost || (claimOwner !== undefined && row.claimOwner === claimOwner);
     const marked = row.pendingAction === "handoff";
     if (!bound && !marked && !Object.hasOwn(pendingMarkers, key)) continue;
@@ -235,7 +262,11 @@ export function candidateHandoffAtFence(
       delete pendingMarkers[key];
     }
   }
-  return { hosts, pendingMarkers, ...(Object.keys(markerKeys).length ? { markerKeys } : {}) };
+  return {
+    hosts, pendingMarkers,
+    ...(Object.keys(settledMarkers).length ? { settledMarkers } : {}),
+    ...(Object.keys(markerKeys).length ? { markerKeys } : {}),
+  };
 }
 
 export function candidateHandoffAdopted(
@@ -245,6 +276,13 @@ export function candidateHandoffAdopted(
   const entries = Object.entries(expected);
   const completed = entries.filter(([key, epoch]) => hasAdoptedHandoff(rows.get(key), epoch, owns)).length;
   return { total: entries.length, completed };
+}
+
+export function candidateHandoffBlockingHosts(
+  expected: CandidateHandoffCensus, rows: ReadonlyMap<string, HostRow>,
+  owns: (claimOwner: string, process: ProcessIdentity) => boolean,
+): string[] {
+  return Object.entries(expected).flatMap(([key, epoch]) => hasAdoptedHandoff(rows.get(key), epoch, owns) ? [] : [key]);
 }
 
 function hasAdoptedHandoff(row: HostRow | undefined, epoch: number, owns: (owner: string, process: ProcessIdentity) => boolean) {
