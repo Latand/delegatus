@@ -26,6 +26,7 @@ import {
 import { prepareDictationInput } from "@/lib/transcribe/dictationInput";
 import { DictationSession, DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_TOKEN_MS } from "@/lib/transcribe/dictationSession";
 import { newDictationTrace, publishDictationTrace, type DictationTrace } from "@/lib/transcribe/dictationTrace";
+import { DICTATION_RECONNECT_MS } from "@/lib/transcribe/dictationBuffer";
 
 /* Re-exported so existing importers (MicButton and friends) keep resolving
    these through the hook module after the pure helpers moved to lib/audio. */
@@ -296,6 +297,9 @@ export interface UseDictationResult {
   maxSeconds: number;
   /** Seconds left before the auto-stop (`maxSeconds - elapsed`, never negative). */
   remaining: number;
+  /** True while recording continues through a lost connection that is being
+      re-established; the audio is kept and resent, so nothing is stopped. */
+  reconnecting: boolean;
   /** True once the cap fired the stop, held briefly so the "stopped" chip and
       chime are unmistakable; self-clears. A manual stop or discard never sets
       it, so the capped state and a user stop stay visually distinct. */
@@ -340,6 +344,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
   const [liveText, setLiveText] = useState("");
   const [capStopped, setCapStopped] = useState(false);
   const [srMessage, setSrMessage] = useState("");
+  const [reconnecting, setReconnecting] = useState(false);
   /* The interval owns elapsed through this ref rather than a functional
      setState updater: the cap chimes and stop must fire exactly once, and a
      reducer body can be re-invoked (StrictMode) which would double them. */
@@ -391,7 +396,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
   const flagCapStopped = () => {
     clearCapHold();
     setCapStopped(true);
-    setSrMessage(t("dictation.capStopped"));
+    setSrMessage(t("dictation.capStopped", { minutes: MAX_SECONDS / 60 }));
     chime("dictStop", 0);
     capHoldRef.current = window.setTimeout(() => {
       capHoldRef.current = null;
@@ -766,7 +771,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
         publishDictationTrace(trace);
         return token === "deadline" ? null : token;
       });
-      prepared = prepareDictationInput(DICTATION_BUFFER_SAMPLES);
+      prepared = prepareDictationInput();
       const worklet = await prepared.ready;
       if (!mountedRef.current || discardRef.current || generation !== startGenerationRef.current) return;
       stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
@@ -778,6 +783,17 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
         partial: text => { if (mountedRef.current) setLiveText(text); },
         commit: (text, language) => { if (mountedRef.current && !discardRef.current) onLiveCommit(text, language); },
         busy: () => { stopTimer(); stopMeter(); if (mountedRef.current) setPhase("busy"); },
+        reconnecting: active => {
+          if (!mountedRef.current || captureRef.current !== capture) return;
+          setReconnecting(active);
+          const notice = t("dictation.reconnecting");
+          setSrMessage(previous => active ? notice : previous === notice ? "" : previous);
+        },
+        /* Every reconnect spends a fresh single-use token, minted under the current key and provider. */
+        token: async () => {
+          const minted = await mintLiveToken();
+          return minted && minted !== "deadline" && minted.provider === "soniox" && minted.authority === tokenAuthority ? minted.token : null;
+        },
         done: (text, issue) => {
           if (captureRef.current !== capture) return;
           if (connectingRef.current?.capture === capture) connectingRef.current.abort.abort();
@@ -785,11 +801,13 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
           if (startGenerationRef.current === generation) startingRef.current = false;
           stopTimer(); stopMeter();
           const waiters = stopWaitersRef.current.splice(0);
-          if (mountedRef.current) { setLiveText(""); setPhase("idle"); }
+          if (mountedRef.current) { setLiveText(""); setPhase("idle"); setReconnecting(false); }
           if (discardRef.current || !mountedRef.current) { waiters.forEach(resolve => resolve(null)); return; }
           if (issue) {
             if (text) onUnclaimedText(text);
-            onError(t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing"));
+            onError(issue === "reconnect" ? t("dictation.reconnectFailed", { seconds: DICTATION_RECONNECT_MS / 1000 })
+              : issue === "reconnect-lost" ? t("dictation.reconnectLost", { seconds: DICTATION_RECONNECT_MS / 1000 })
+                : t(issue === "buffer" ? "dictation.bufferLimit" : "dictation.tailMissing"));
             waiters.forEach(resolve => resolve(null));
           } else if (waiters.length) waiters.forEach((resolve, index) => resolve(index === 0 ? text : null));
           else if (text) onUnclaimedText(text);
@@ -804,6 +822,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
       clearCapHold();
       setCapStopped(false);
       setSrMessage("");
+      setReconnecting(false);
       elapsedRef.current = 0;
       setElapsed(0);
       setPhase("rec");
@@ -914,6 +933,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit }: UseDict
     elapsed,
     maxSeconds: MAX_SECONDS,
     remaining: remainingSeconds(elapsed, MAX_SECONDS),
+    reconnecting,
     capStopped,
     srMessage,
     liveText,

@@ -9,8 +9,11 @@
  * distinct chime and a held "stopped" chip.
  */
 
-/** Hard recording limit, in seconds (10 minutes). */
-export const CAP_SECONDS = 600;
+/** Hard recording limit, in seconds (one hour). Nothing else ends a recording
+    on time: the retained audio is bounded by what the provider has not
+    confirmed yet, and every live session lasts at least this long (see
+    docs/transcription.md). */
+export const CAP_SECONDS = 3600;
 /** How long before the cap the amber countdown appears and the SR warning fires. */
 export const WARN_LEAD_SECONDS = 60;
 /** How long before the cap the single soft ping sounds. */
@@ -18,7 +21,7 @@ export const PING_LEAD_SECONDS = 30;
 
 /* The leads shrink for very short caps so a lowered dev cap still demonstrates
    every cue (warn → ping → stop) instead of skipping straight to the stop. At
-   the real 600s cap these clamp to the full 60s / 30s. */
+   the real one-hour cap these clamp to the full 60s / 30s. */
 export function warnLead(maxSeconds: number): number {
   return Math.min(WARN_LEAD_SECONDS, Math.floor(maxSeconds / 2));
 }
