@@ -160,15 +160,19 @@ function canonicalRemote(remote: string, root: string): string | null {
   }
 }
 
-function remoteDisplayName(remote: string): string | null {
-  const name = remote.replace(/^file:/, "").split("/").filter(Boolean).at(-1)?.trim();
+export function repositoryDisplayName(canonical: string, paths: Pick<typeof path, "basename"> = path): string | null {
+  if (canonical.startsWith("local:") || canonical.startsWith("file:")) {
+    const repositoryPath = canonical.slice(canonical.indexOf(":") + 1);
+    return paths.basename(repositoryPath).trim() || repositoryPath.trim() || null;
+  }
+  const name = canonical.split("/").filter(Boolean).at(-1)?.trim();
   return name || null;
 }
 
 /** The one place a canonical remote becomes a durable repository identity, so
     every entry point below mints the same id for the same remote. */
 function repositoryProjectIdentity(canonical: string): RepositoryProjectIdentity | null {
-  const displayName = remoteDisplayName(canonical);
+  const displayName = repositoryDisplayName(canonical);
   if (!displayName) return null;
   const digest = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 32);
   return {

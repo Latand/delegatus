@@ -46,8 +46,8 @@
 
    `--induce-slow-ms <n>` holds every write of release A for n ms,
    `--induce worker-kill|worker-stall` kills or stops one re-hosted worker,
-   `--induce runtime-stall` leaves calls on reused runtime sockets unanswered
-   through warm operation, and `--induce server-stall` holds the event loop of the
+   `--induce runtime-stall` leaves the measured production client's next runtime
+   request unanswered through warm operation, and `--induce server-stall` holds the event loop of the
    production server once while the browser views operate. They exist so the
    gate's own tests can prove such candidates are refused. */
 
@@ -1369,8 +1369,8 @@ async function candidateGateBody(): Promise<{
         await Bun.sleep(Math.max(0, SCOPE_ROUND_MS - (performance.now() - startedAt)));
       }
     };
-    // Allow the first snapshot to warm a connection, then let the caller's own
-    // snapshot deadline expire on a later request using that pooled connection.
+    // Let the measured production client hit its own deadline while the proxy
+    // holds a runtime request; the fault applies to fresh and pooled sockets.
     await phase(runtimeStall ? WARM_MS + RUNTIME_SNAPSHOT_DEADLINE_MS : WARM_MS);
     if (runtimeStall) {
       runtimeHost.stall(false);
