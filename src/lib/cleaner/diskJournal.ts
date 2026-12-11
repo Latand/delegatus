@@ -9,7 +9,7 @@ import { fsyncPath } from "@/lib/state/durableJson";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { STATE_LOCK_WAIT_MS } from "@/lib/state/lockWait";
 
-export const DISK_CLEANER_CLASSES = ["attempt-temp", "release", "evidence"] as const;
+export const DISK_CLEANER_CLASSES = ["attempt-temp", "release", "evidence", "local-gate"] as const;
 export type DiskCleanerClass = typeof DISK_CLEANER_CLASSES[number];
 export type CleanerHold = { path: string; bytes: number; reason: string };
 export type CleanerErrorDetail = { path?: string; reason: string };

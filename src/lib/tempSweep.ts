@@ -3,7 +3,7 @@ import { isPreservedMedia } from "@/lib/artifact/evidenceFormats";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
-import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
+import { readPermissionRepair, removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
 import { createHash, randomUUID } from "node:crypto";
 import { openHostTempRoots } from "@/lib/state/hostTempViews";
 import os from "node:os";
@@ -16,7 +16,9 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { OWNED_TEMP_PREFIX } from "@/lib/tempDirs";
 import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
-import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
+import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, gateSandboxOwnerMayRun, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
+import { cleanerAuditPending, cleanerJournal, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerJournal } from "@/lib/cleaner/diskJournal";
+import { reconcileDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
 import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 
@@ -191,16 +193,19 @@ function isStrayRoot(root: TempSweepRoot, strayRoots?: readonly string[]): boole
 
 /** The staleness threshold, or null when the operator turned the sweep off
     with `LLV_TEMP_SWEEP_MAX_AGE_HOURS=0`. */
-export function tempSweepMaxAgeMs(env: Readonly<Record<string, string | undefined>> = process.env): number | null {
-  const raw = env.LLV_TEMP_SWEEP_MAX_AGE_HOURS;
-  if (raw === undefined || raw.trim() === "") return DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS * HOUR_MS;
+export function tempSweepMaxAgeMs(env: Readonly<Record<string, string | undefined>> = process.env, zone?: "local-gate"): number | null {
+  const key = zone === "local-gate" ? "LLV_LOCAL_GATE_MAX_AGE_HOURS" : "LLV_TEMP_SWEEP_MAX_AGE_HOURS";
+  const defaultHours = zone === "local-gate" ? 6 : DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS;
+  const minimumHours = zone === "local-gate" ? 0 : 24;
+  const raw = env[key];
+  if (raw === undefined || raw.trim() === "") return defaultHours * HOUR_MS;
   const hours = Number(raw);
-  if (!Number.isFinite(hours) || hours < 0) {
-    console.warn(`[temp sweep] LLV_TEMP_SWEEP_MAX_AGE_HOURS is not a duration; using ${DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS}h`);
-    return DEFAULT_TEMP_SWEEP_MAX_AGE_HOURS * HOUR_MS;
+  if (!Number.isFinite(hours * HOUR_MS) || hours < 0) {
+    console.warn(`[temp sweep] ${key} is not a duration; using ${defaultHours}h`);
+    return defaultHours * HOUR_MS;
   }
-  if (hours > 0 && hours < 24) console.warn("[temp sweep] minimum age is 24h; using 24h");
-  return hours === 0 ? null : Math.max(24, hours) * HOUR_MS;
+  if (hours > 0 && hours < minimumHours) console.warn(`[temp sweep] minimum age is ${minimumHours}h; using ${minimumHours}h`);
+  return hours === 0 ? null : Math.max(minimumHours, hours) * HOUR_MS;
 }
 
 /** One live process, as far as the sweep needs it. */
@@ -306,7 +311,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
     try {
       for (const fd of fs.readdirSync(path.join(base, "fd"))) {
         const target = link(path.join("fd", fd));
-        if (target?.startsWith("/")) paths.add(target);
+        if (target?.startsWith("/") || /^socket:\[\d+\]$/.test(target ?? "")) paths.add(target!);
       }
     } catch {
       incomplete = true;
@@ -759,6 +764,8 @@ export type TempSweepOptions = {
       proof. `provenance` is the durable agent ledger; a row whose inode
       matches orders that tree first and names it in the removal journal. */
   stray?: StrayTempPolicy & { maxRemovals?: number; provenance?: readonly TempProvenanceRow[] };
+  /** The disk cleaner's gate zone. Legacy allocations may lack a journal. */
+  gateSandboxes?: { journal: CleanerJournal; passId?: string };
 };
 
 export type TreeHold = "git-checkout" | "unreadable-tree" | "entry-limit" | "mount-boundary" | "changed-during-inspection" | "evidence" | "socket";
@@ -858,6 +865,8 @@ export async function removeTreeViaTrash(directory: string, options: {
   /** Carries attempt over-cap freshness authority across ordinary replay. */
   idleRequiredMs?: number;
   cleaner?: import("@/lib/cleaner/diskJournal").CleanerAuditBinding;
+  /** Strip a temporary proc root from durable host-namespace paths. */
+  stablePrefix?: string;
 }): Promise<boolean> {
   const trash = path.join(path.dirname(directory), `.delegatus-trash-${path.basename(directory)}-${randomUUID()}`);
   const original = fs.lstatSync(directory);
@@ -866,7 +875,9 @@ export async function removeTreeViaTrash(directory: string, options: {
   const uid = original.uid;
   const identity = `${original.dev}:${original.ino}`;
   const snapshot = options.disposable ? null : snapshotTree(directory);
-  writeJsonDurably(options.journal, { directory, trash, uid, identity, snapshot, ...(options.disposable ? { disposable: true } : {}),
+  const stable = (value: string) => options.stablePrefix && value.startsWith(options.stablePrefix)
+    ? value.slice(options.stablePrefix.length) || path.sep : value;
+  writeJsonDurably(options.journal, { directory: stable(directory), trash: stable(trash), uid, identity, snapshot, ...(options.disposable ? { disposable: true } : {}),
     ...(Number.isFinite(options.idleRequiredMs) && options.idleRequiredMs! > 0 ? { idleRequiredMs: options.idleRequiredMs } : {}),
     ...(options.stray ? { stray: true } : {}), ...(options.context ? { context: options.context } : {}), ...(options.cleaner ? { cleaner: options.cleaner } : {}) });
   fs.renameSync(directory, trash);
@@ -922,8 +933,15 @@ export async function removeTreeViaTrash(directory: string, options: {
 
 /** Replay only a same-parent, same-owner trash path from our durable intent. */
 export async function finishTreeTrash(journal: string, held: (trash: string) => boolean | Promise<boolean>,
-  remove?: (trash: string, mutationStarted: () => void) => Promise<void>, validate?: (trash: string) => boolean, allowDisposable = false, dispatch?: (trash: string) => boolean, keepRefusedTrash = false): Promise<boolean> {
+  remove?: (trash: string, mutationStarted: () => void) => Promise<void>, validate?: (trash: string) => boolean, allowDisposable = false, dispatch?: (trash: string) => boolean, keepRefusedTrash = false,
+  stablePrefix = ""): Promise<boolean> {
   const row = JSON.parse(fs.readFileSync(journal, "utf8")) as { directory: string; trash: string; uid: number; identity: string; snapshot?: TreeSnapshot; disposable?: boolean; cleaner?: unknown };
+  if (stablePrefix) {
+    const viewed = (value: string) => value.startsWith(stablePrefix + path.sep) ? value
+      : path.join(stablePrefix, value.replace(/^[/\\]+/, ""));
+    row.directory = viewed(row.directory);
+    row.trash = viewed(row.trash);
+  }
   const trashPath = journaledTrash(journal, row);
   const matches = () => row.snapshot ? matchesSnapshot(trashPath, row.snapshot) : allowDisposable && row.disposable === true;
   if (path.dirname(row.directory) !== path.dirname(row.trash)
@@ -987,7 +1005,7 @@ function claimedTrashForJournal(row: { directory: string; trash: string; identit
 }
 
 type TreeSnapshot = { entries: Record<string, { kind: "directory" | "file" | "symlink" | "other"; dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; mode: number }>; count: number };
-function snapshotTree(directory: string): TreeSnapshot {
+export function snapshotTree(directory: string): TreeSnapshot {
   const root = fs.lstatSync(directory); const entries: TreeSnapshot["entries"] = {}; const pending = [directory]; let count = 0;
   while (pending.length) {
     const current = pending.pop()!; const stat = fs.lstatSync(current); const relative = path.relative(directory, current);
@@ -1004,10 +1022,17 @@ function snapshotTree(directory: string): TreeSnapshot {
 export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): boolean {
   try {
     const current = snapshotTree(directory);
+    const root = fs.lstatSync(directory), repair = readPermissionRepair(directory);
+    const repairs = repair && repair.root === `${root.dev}:${root.ino}` ? repair.entries : {};
     for (const [relative, entry] of Object.entries(current.entries)) {
       const before = snapshot.entries[relative];
       if (!before || before.kind !== entry.kind || before.dev !== entry.dev || before.ino !== entry.ino || before.size !== entry.size
-        || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs || before.mode !== entry.mode) return false;
+        || before.mtimeMs !== entry.mtimeMs || before.ctimeMs !== entry.ctimeMs) return false;
+      if (before.mode !== entry.mode) {
+        const authorized = repairs[relative || "."];
+        if (!authorized || authorized.dev !== before.dev || authorized.ino !== before.ino || authorized.mode !== (before.mode & 0o777)
+          || (entry.mode & 0o777) !== (authorized.mode | 0o700)) return false;
+      }
     }
     return true;
   } catch { return false; }
@@ -1161,6 +1186,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   const readScan = () => options.currentScan?.() ?? options.scan ?? scanProcesses(procRoot, extraRoots);
   const scan = readScan();
   const roots = options.roots ?? sweepRoots(scan, ownTempRoots(), procRoot);
+  const gateZone = options.gateSandboxes;
   const inUse = [...new Set(scan.processes.flatMap(process => process.paths.map(entry => path.resolve(entry))))];
   const readWorktrees = () => (options.currentWorktrees?.() ?? options.worktrees ?? []).map(entry => path.resolve(entry));
   const worktrees = readWorktrees();
@@ -1205,7 +1231,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     // media files (a dependency's icons, a scratch screenshot) are not that.
     try { inspection = (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
       mounts: (options.mountPoints ?? mountPointsUnder)(candidate, root.via), ignoreRootCtime: afterQuarantine,
-      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}),
+      preserveEvidence: !options.disposable && !stray && !gateZone,
+      ...(stray || gateZone || detachedOwner(root, path.basename(candidate)) === "gate" ? { sockets: true } : {}),
+      ...(gateZone ? { git: "linked" as const } : {}),
       // A quarantined tree is mid-removal: its inspection runs to the end.
       ...(afterQuarantine || !options.checkpoint ? {} : { checkpoint: options.checkpoint }) }); }
     catch (error) {
@@ -1287,6 +1315,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     observed.processes.some(proc => options.onlyDirectories ? proc.paths.some(holds) : processUsesTemp(proc, holds));
   const detachedHold = (kind: "agent" | "gate", root: TempSweepRoot, original: string, reachable: string, observed: ProcessScan,
     removalBegan = false): ReferenceHold | null => {
+    if (kind === "gate" && gateZone) {
+      if (gateSandboxOwnerMayRun(reachable, original, root.via)) return "gate-owner-unverified";
+      return strayHold(root, original, reachable, observed);
+    }
     const current = root.via ? reachable.slice(root.via.length) : reachable;
     const holds = pathHolds(root, original, current);
     const processHolds = (match: (file: string) => boolean) => observed.processes.some(proc => processUsesTemp(proc, match));
@@ -1335,7 +1367,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     if (reached) return reached;
     // Both temp roots count, whether or not this pass has them to read.
     const strayRoots = [...new Set([...options.stray?.roots ?? SYSTEM_TEMP_ROOTS,
-      ...roots.filter(other => isStrayRoot(other, options.stray?.roots)).map(other => other.path)])];
+      ...roots.filter(other => gateZone || isStrayRoot(other, options.stray?.roots)).map(other => other.path)])];
     const underStrayRoot = pathHolds(root, ...strayRoots);
     return observed.processes.some(proc => proc.uninspectable !== undefined && (!UNINSPECTABLE_DAEMONS.has(proc.uninspectable)
       || processUsesTemp(proc, file => !strayRoots.includes(path.resolve(file)) && underStrayRoot(file))))
@@ -1406,6 +1438,36 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     : path.join(root.via + root.path, `.delegatus-sweep-${randomUUID()}.json`);
   const seenCandidates = new Set<string>();
   const seenAllocations = new Set<string>();
+  const remover = (root: TempSweepRoot, candidate: string, original: string, bytes: number, expectedIdentity: string,
+    audit?: CleanerAuditBinding) => {
+    if (!gateZone) return options.remove;
+    return async (trash: string, mutationStarted: () => void) => {
+      const current = fs.lstatSync(trash, { throwIfNoEntry: false });
+      if (!current?.isDirectory() || current.isSymbolicLink() || `${current.dev}:${current.ino}` !== expectedIdentity)
+        throw new Error("gate workspace quarantine identity changed before removal");
+      const proof = audit?.proof ?? `private local gate workspace idle for ${options.maxAgeMs / HOUR_MS} h with no process references`;
+      const auditBytes = audit?.bytes ?? bytes;
+      const auditPath = root.via && original.startsWith(root.via) ? original.slice(root.via.length) : original;
+      // A replay remains bound to the Cleaner pass that created its durable
+      // intent. Writing it into the currently running pass would credit both.
+      // Persist the intent to the pass that owns this allocation, including
+      // replay after a different pass starts. It must exist before mutation.
+      const writeIntent = audit ? cleanerJournal(audit.passId, "local-gate") : gateZone.journal;
+      writeIntent("intent", auditPath, auditBytes, proof);
+      let started = false;
+      const start = () => { started = true; mutationStarted(); };
+      try {
+        if (trashHolds(root, trash, candidate, bytes) || options.dispatchGuard && !options.dispatchGuard(trash))
+          throw new Error("gate workspace acquired a holder or lost cleanup authority before removal");
+        if (options.remove) await options.remove(trash, start);
+        else await removeTreeWithinAttemptBudget(trash, start, undefined, expectedIdentity);
+      } catch (error) {
+        if (!started && !audit) gateZone.journal("refused", auditPath, auditBytes, proof);
+        throw error;
+      }
+      if (!audit) gateZone.journal("removed", auditPath, auditBytes, proof);
+    };
+  };
   const measure: typeof measureBytes = async (directory, seen, includeRoot, excluded, linkedFiles) => {
     try { return await rawMeasure(directory, seen, includeRoot, excluded, linkedFiles, options.checkpoint); }
     catch (error) {
@@ -1444,7 +1506,14 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         pauseHere();
         const journal = path.join(root.via + root.path, name);
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
-        const row = JSON.parse(fs.readFileSync(journal, "utf8"));
+        const storedRow = JSON.parse(fs.readFileSync(journal, "utf8"));
+        // Cleaner-owned gate quarantines require the Cleaner zone's strict
+        // holder inventory, journal and audit policy on every replay.
+        if (!gateZone && isCleanerAuditBinding(storedRow.cleaner)) continue;
+        const viewPath = (value: string) => gateZone && root.via
+          ? path.join(root.via, value.replace(/^[/\\]+/, "")) : value;
+        const row = gateZone ? { ...storedRow, directory: viewPath(storedRow.directory), trash: viewPath(storedRow.trash) } : storedRow;
+        if (gateZone && !LOCAL_GATE_SANDBOX_NAME.test(path.basename(row.directory))) continue;
         if (options.onlyDirectories && !options.onlyDirectories.includes(row.directory)) continue;
         if (path.dirname(row.directory) !== root.via + root.path
           || !(isOwnedTempName(path.basename(row.directory)) || detachedOwner(root, path.basename(row.directory))
@@ -1455,6 +1524,25 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         const removalBegan = owner === "gate" && !!row.snapshot?.entries?.[GATE_ALLOCATION_FILE];
         const quarantine = journaledTrash(journal, row);
         const left = fs.existsSync(quarantine);
+        const audit = gateZone && isCleanerAuditBinding(row.cleaner) ? row.cleaner : undefined;
+        if (gateZone && audit && !left && !fs.existsSync(row.directory)) {
+          // The native remover may have completed after the cleaner intent
+          // and before its outcome. Settle that original pass exactly once.
+          const auditPath = String(storedRow.directory);
+          const pending = await cleanerAuditPending(audit, "local-gate", auditPath);
+          if (pending) {
+            await settleCleanerAudit(audit, "local-gate", auditPath, "removed");
+            if (gateZone.passId === audit.passId) {
+              report.removed.push({ path: candidate, via: root.via, bytes: audit.bytes ?? 0, ageHours: null, replay: true });
+              report.removedBytes += audit.bytes ?? 0;
+            }
+          }
+          // Terminal audit and archived report writes are separate durable
+          // steps. Reconciliation must remain retryable after the audit ends.
+          await reconcileDiskCleanerReport(audit.passId);
+          fs.unlinkSync(journal);
+          continue;
+        }
         // Resolve a native remover's post-journal claim before eligibility;
         // the original journal path can be empty while the partial tree lives
         // under the claim name.
@@ -1462,17 +1550,30 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         // Attempt retirement accounts for its own replays in its ledger. Only a
         // directory beside the original is walked: a journal can name any path.
         const bytes = left && !options.onlyDirectories && path.dirname(quarantine) === path.dirname(row.directory)
-          && fs.lstatSync(quarantine).isDirectory() ? await measure(quarantine, new Set()) : 0;
+          && fs.lstatSync(quarantine).isDirectory() ? await measure(quarantine, new Set(), !!gateZone) : 0;
         const finished = await finishTreeTrash(journal,
           async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate)
             || (!owner && trashHolds(root, trash, candidate)),
-          options.remove, trash => !trashPolicyHolds(root, trash, owner ? candidate : original) && (!options.dispatchGuard || options.dispatchGuard(trash)),
-          options.disposable, owner ? trash => !trashHolds(root, trash, candidate, 0, removalBegan) : undefined, options.keepRefusedTrash);
-        if (finished) report.trashFinished!++;
+          remover(root, candidate, original, bytes, row.identity, audit),
+          trash => !trashPolicyHolds(root, trash, owner ? candidate : original) && (!options.dispatchGuard || options.dispatchGuard(trash)),
+          options.disposable, owner ? trash => !trashHolds(root, trash, candidate, 0, removalBegan) : undefined, options.keepRefusedTrash, root.via);
+        if (finished) {
+          report.trashFinished!++;
+          if (gateZone && audit) {
+            const auditPath = String(storedRow.directory);
+            const pending = await cleanerAuditPending(audit, "local-gate", auditPath);
+            if (pending) {
+              await settleCleanerAudit(audit, "local-gate", auditPath, "removed");
+              if (gateZone.passId === audit.passId) report.removedBytes += audit.bytes ?? 0;
+            }
+            await reconcileDiskCleanerReport(audit.passId);
+            fs.unlinkSync(journal);
+          }
+        }
         // A removal that emptied its trash and was lost before it dropped the
         // intent has no row yet either: both paths are gone with the intent.
         const emptied = !left && !fs.existsSync(journal) && !fs.existsSync(row.directory);
-        if (!options.onlyDirectories && (finished || emptied)) {
+        if (!options.onlyDirectories && (finished || emptied) && !(gateZone && audit)) {
           const stray = row.stray === true;
           report.removed.push({ path: candidate, via: root.via, bytes, ageHours: null, replay: true, ...(stray ? { kind: "stray" as const } : {}) });
           report.removedBytes += bytes;
@@ -1485,6 +1586,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       }
     }
     for (const name of names.sort()) {
+      if (gateZone && !LOCAL_GATE_SANDBOX_NAME.test(name)) continue;
       const stray = !isOwnedTempName(name) && !detachedOwner(root, name) && strayCandidate(root, name);
       if (!isOwnedTempName(name) && !detachedOwner(root, name) && !stray) continue;
       if (options.onlyDirectories && !options.onlyDirectories.includes(path.join(root.path, name))) continue;
@@ -1541,7 +1643,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
       if (seenCandidates.has(identity)) continue;
       seenCandidates.add(identity);
       const excluded = accounted.flatMap(checkout => root.via ? [checkout, root.via + checkout] : [checkout]);
-      const includeRoot = candidates.some(other => other.candidate !== candidate && inside(candidate, other.candidate));
+      const includeRoot = !!gateZone || candidates.some(other => other.candidate !== candidate && inside(candidate, other.candidate));
       const keep = async (reason: keyof TempSweepReport["kept"], measured?: number): Promise<boolean> => {
         const bytes = measured ?? await measure(reachable, seenAllocations, includeRoot, excluded);
         if (!namespaceStill(root.anchor, procRoot)) {
@@ -1591,7 +1693,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         continue;
       }
       if (now - newest < maxAgeMs) {
-        await keep("young");
+        await keep("young", gateZone ? 0 : undefined);
         continue;
       }
       const processHolds = (entry: string) => inside(entry, candidate)
@@ -1687,8 +1789,14 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         if (options.eligible && !await options.eligible(reachable)) { await keep("inUse", bytes); continue; }
         // The last boundary: a removal that begins runs to its end.
         pauseHere();
+        const gateProof = `private local gate workspace idle for ${options.maxAgeMs / HOUR_MS} h with no process references`;
+        const auditPath = root.via && reachable.startsWith(root.via) ? reachable.slice(root.via.length) : reachable;
+        const audit: CleanerAuditBinding | undefined = gateZone?.passId
+          ? { passId: gateZone.passId, proof: gateProof, bytes } : undefined;
+        const journal = trashJournal(root, candidate);
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
-          journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
+          journal, remove: remover(root, candidate, reachable, bytes, identity, audit), disposable: options.disposable,
+          ...(audit ? { cleaner: audit } : {}), ...(gateZone && root.via ? { stablePrefix: root.via } : {}),
           ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
           ...(stray ? { stray: true } : {}),
           held: async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate, bytes)
@@ -1696,6 +1804,12 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           validate: trash => !trashPolicyHolds(root, trash, path.resolve(candidate)) && (!options.dispatchGuard || options.dispatchGuard(trash)),
           ...(owner ? { dispatch: (trash: string) => !trashHolds(root, trash, candidate, bytes) } : {}),
         })) { await keep("inUse", bytes); continue; }
+        if (gateZone && audit && options.mode !== "dry-run") {
+          if (await cleanerAuditPending(audit, "local-gate", auditPath))
+            await settleCleanerAudit(audit, "local-gate", auditPath, "removed");
+          await reconcileDiskCleanerReport(audit.passId);
+          fs.unlinkSync(journal);
+        }
         const removal: TempSweepRemoval = { path: candidate, via: root.via, bytes, ageHours: Math.round((now - newest) / HOUR_MS) };
         if (stray) {
           removal.kind = "stray";

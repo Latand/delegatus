@@ -5,7 +5,7 @@ import { statePath } from "@/lib/configDir";
 import { pipelineRecordReader } from "@/lib/pipelines/store";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { scratchRootAdmitted, scratchRootUseCheck, scratchSelectionRefusal } from "@/lib/runtime/attemptScratchLanes";
-import { retentionUnderTest } from "@/lib/retentionTestSafety";
+import { assertRetentionTestPath, retentionUnderTest } from "@/lib/retentionTestSafety";
 import { AttemptTempStore, sweepAttemptTemps, type AttemptTempOwner, type AttemptTempSweepOptions } from "@/lib/runtime/attemptTempRetention";
 import { attemptTempAuthority } from "@/lib/runtime/attemptTempProduction";
 import { attemptProcessReferencesClear, attemptReferencesClear } from "@/lib/runtime/attemptTempFilesystem";
@@ -14,7 +14,10 @@ import { attemptTempRemaining } from "@/lib/runtime/attemptTempDeadline";
 import { runTemporaryDataSweep } from "@/lib/runtime/temporaryDataProduction";
 import { retentionProcessScan } from "@/lib/selfUpdate/retentionInspection";
 // eslint-disable-next-line no-restricted-imports -- Runs in the leased sweep helper, never on the Viewer loop.
-import { scanProcesses } from "@/lib/tempSweep";
+import { discoverSweepRoots, ownTempRoots, scanProcesses, sweepStaleTempDirs, tempSweepMaxAgeMs, writableRoots,
+  type TempSweepOptions } from "@/lib/tempSweep";
+import { openHostTempRoots } from "@/lib/state/hostTempViews";
+import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { diskCleanerAllowed, readDiskCleanerPass } from "./diskState";
 import { cleanerJournal, diskCleanerStateFile, type CleanerErrorDetail, type CleanerHold, type CleanerSlice } from "./diskJournal";
 
@@ -23,6 +26,7 @@ export type CleanerSweepRequest =
   /** Reads the process inventory alone, before any phase walks. */
   | { id: string; class: "owners" }
   | { id: string; class: "attempt-temp"; after: string }
+  | { id: string; class: "local-gate" }
   | { id: string; class: "evidence" };
 export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boolean;
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
@@ -35,15 +39,42 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
 /** Without a complete inventory of who holds what, the pass removes nothing. */
 export class ProcessOwnersUnreadable extends Error {}
 
+/** Combine wide and root-filtered observations without discarding the
+ * descriptor identity evidence from either view. */
+export function mergeProcessInventories<T extends { pid: number; paths: string[]; references?: string[]; mapped?: string[];
+  procDirectory?: string; cwd?: string; namespace: string | null; uninspectable?: string; stamped: boolean }>(
+  inventories: readonly (readonly T[])[],
+): T[] {
+  const processes = new Map<number, T>();
+  for (const rows of inventories) for (const proc of rows) {
+    const prior = processes.get(proc.pid);
+    if (!prior) processes.set(proc.pid, { ...proc, paths: [...proc.paths], references: proc.references && [...proc.references], mapped: proc.mapped && [...proc.mapped] });
+    else {
+      prior.paths = [...new Set([...prior.paths, ...proc.paths])];
+      prior.references = [...new Set([...(prior.references ?? []), ...(proc.references ?? [])])];
+      prior.mapped = [...new Set([...(prior.mapped ?? []), ...(proc.mapped ?? [])])];
+      prior.procDirectory ??= proc.procDirectory;
+      prior.cwd ??= proc.cwd;
+      prior.namespace ??= proc.namespace;
+      prior.uninspectable ??= proc.uninspectable;
+      prior.stamped ||= proc.stamped;
+    }
+  }
+  return [...processes.values()];
+}
+
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
-  const view = retentionProcessScan(path.dirname(directories[0]!));
-  if (view.uncertain?.length) throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners");
+  const roots = [...new Set(directories.map(directory => directory === "/tmp" || directory === "/var/tmp"
+    ? directory : path.dirname(directory)))];
+  const views = roots.map(root => retentionProcessScan(root));
+  if (views.some(view => view.uncertain?.length)) throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners");
   // Preserve the full cwd inventory for checkout links as well as the
   // stricter observer's cross-mount references.
   const full = scanProcesses("/proc", directories);
-  if (!full.ownNamespace) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
-  return { ...full, processes: [...full.processes, ...view.processes] };
+  if (!full.ownNamespace || full.unverified) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
+  const processes = mergeProcessInventories([full.processes, ...views.map(view => view.processes)]);
+  return { ...full, processes };
 }
 
 function scratchOwnerMatches(owner: AttemptTempOwner, project: string): boolean {
@@ -70,12 +101,18 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   scan?: AttemptTempSweepOptions["scan"];
   containerReferences?: (roots: readonly string[]) => Promise<boolean>;
   now?: () => number;
+  checkpoint?: () => boolean;
+  gateRoots?: TempSweepOptions["roots"];
+  gateContainerMounts?: TempSweepOptions["containerMounts"];
 } = {}): Promise<CleanerSweepResult> {
   const empty = { kept: [], errors: 0, next: null, more: false };
   const pass = readDiskCleanerPass();
   let unreadable: ProcessOwnersUnreadable | undefined;
   const allowed = () => !unreadable && diskCleanerAllowed(request.id, pass ?? undefined);
   if (!pass?.project.trim() || !allowed()) return empty;
+  // This zone needs the Linux cross-namespace process and socket proof.
+  // Portable hosts leave gate workspaces in place for later retention.
+  if (request.class === "local-gate" && process.platform !== "linux") return empty;
   const { mode } = pass;
   const read = ports.scan ?? productionScan;
   // The first unreadable owner ends the slice: every later candidate would be
@@ -101,6 +138,33 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   }
   if (request.class === "owners") return empty;
   const journal = cleanerJournal(request.id, request.class);
+  if (request.class === "local-gate") {
+    const maxAgeMs = tempSweepMaxAgeMs(process.env, "local-gate");
+    if (maxAgeMs === null) return empty;
+    if (retentionUnderTest() && (!ports.gateRoots || !ports.scan || !ports.gateContainerMounts))
+      throw new Error("disk cleaner gate tests must supply private roots and inventories");
+    for (const root of ports.gateRoots ?? []) assertRetentionTestPath(root.via + root.path);
+    const view = ports.gateRoots
+      ? { roots: ports.gateRoots, close: async () => {} }
+      : await openHostTempRoots(discoverSweepRoots(ownTempRoots()));
+    try {
+      const writable = new Set(writableRoots(view.roots.map(root => root.via + root.path)));
+      const roots = view.roots.filter(root => writable.has(root.via + root.path));
+      const paths = roots.map(root => root.path);
+      const report = await sweepStaleTempDirs({
+        roots, mode, maxAgeMs, now: ports.now, checkpoint: ports.checkpoint,
+        // Use the stricter fail-closed inventory at the removal edge too.
+        // The lightweight scan alone omits unreadable holders after a UID change.
+        currentScan: () => scan(paths),
+        containerMounts: ports.gateContainerMounts, dispatchGuard: allowed,
+        gateSandboxes: { journal, passId: request.id },
+      });
+      const kept = (report.held ?? []).map(row => ({ path: row.path, bytes: row.bytes, reason: row.reason }));
+      if (unreadable) return stopped(kept, report.errors.length);
+      if (report.paused) throw new SweepWalkDeferred("memory");
+      return { ...empty, kept, errors: report.errors.length, more: report.kept.deferred > 0 };
+    } finally { await view.close(); }
+  }
   if (request.class === "evidence") {
     const report = await runTemporaryDataSweep({ scan, now: ports.now, containerReferences: ports.containerReferences,
       cleaner: { id: request.id, allowed, journal, onError, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },

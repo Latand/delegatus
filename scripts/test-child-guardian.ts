@@ -79,10 +79,12 @@ try {
     read();
   }
   if ([...owned.values()].some(identity => processIdentityMayRun(identity))) throw new Error("owned test child guardian could not end an owned process");
-  if (recorded) {
-    if ([...owned.values()].some(identity => processIdentityMayRun(identity)))
-      throw new Error("recorded child cleanup has an unverified identity");
-    writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
+  const receipt = { owner, complete: true, cancellation };
+  if (recorded) writeEnvelope(`${ledger}.cleanup.json`, receipt);
+  else if (survivors.length) {
+    // The nonzero survivor verdict still applies. The waiting runner only
+    // needs proof that the processes have since stopped before removing inputs.
+    fs.writeFileSync(`${ledger}.cleanup.json`, JSON.stringify(receipt), { flag: "wx", mode: 0o600 });
   }
   process.exitCode = survivors.length || expired ? 1 : 0;
 } finally { stopTimer(); fs.closeSync(input); }

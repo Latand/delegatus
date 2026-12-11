@@ -238,6 +238,12 @@ directory) is removed only when **all** of these hold, checked in this order:
   `trashFinished`. `tempSweepStatus` (resources surface) shows the mode and held
   counts by reason. No new UI.
 
+The disk cleaner has a separate zone for private `delegatus-local-gate-*`
+workspaces in the system and configured temp roots. The zone uses
+`LLV_LOCAL_GATE_MAX_AGE_HOURS` (default 6, `0` disables it). It checks the
+process reference inventory again after quarantine and records reclaimed
+bytes in the cleaner report.
+
 ### 4.3 Beyond the bound
 
 A tree past 200 000 entries, an unreadable tree, a tree with a mount point

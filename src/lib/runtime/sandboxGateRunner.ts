@@ -173,7 +173,7 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     let interrupted = 0;
     const endWork = () => cleanup ??= empty(gate);
     cancel = () => { interrupted ||= 143; endWork().catch(error => console.error(error)); };
-    process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
+    process.on("SIGTERM", cancel); process.on("SIGINT", cancel); process.on("SIGHUP", cancel);
     stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { if (!interrupted) { console.error("owned runner: deadline expired"); interrupted = 124; endWork().catch(error => console.error(error)); } });
     if (!child.pid) throw new Error("owned runner namespace worker did not start");
     fs.writeFileSync(path.join(work, "cgroup.procs"), String(child.pid));
@@ -198,7 +198,7 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     const guardCode = await guarded;
     await finished;
     stopTimer();
-    process.off("SIGTERM", cancel); process.off("SIGINT", cancel);
+    process.off("SIGTERM", cancel); process.off("SIGINT", cancel); process.off("SIGHUP", cancel);
     budget.close();
     removeRoot(gate);
     fs.rmSync(directory, { recursive: true, force: true });
@@ -218,7 +218,7 @@ export async function runSandboxGate(command: string[], timeoutMs: number, entry
     throw error;
   } finally {
     stopTimer();
-    if (cancel) { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); }
+    if (cancel) { process.off("SIGTERM", cancel); process.off("SIGINT", cancel); process.off("SIGHUP", cancel); }
     budget.close();
   }
 }

@@ -196,7 +196,7 @@ export function diskCleanerReport(pass: DiskCleanerPass): string {
   const missing = result.missingErrorDetails ?? result.errors;
   return [
     `Прибирання диска завершено${pass.mode === "dry-run" ? " (пробний прохід)" : ""}. Вільно до → після: ${[...readings].join(", ")}.`,
-    `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}.`,
+    `Видалено: спроби ${space(result.removed["attempt-temp"])}, релізи ${space(result.removed.release)}, докази ${space(result.removed.evidence)}, локальні перевірки ${space(result.removed["local-gate"] ?? 0)}.`,
     kept.length ? `Найбільші збережені: ${kept.join("; ")}.` : "",
     result.incomplete || result.errors || result.uncertain
       ? `Неповний прохід: помилок ${result.errors}, незавершених записів ${result.uncertain}.` : "",

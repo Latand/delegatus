@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { mappedFileIdentity } from "@/lib/processFileIdentity";
 import type { ProcessScan } from "@/lib/tempSweep";
 
 export type RetentionUncertainty = { pid: number; reason: string; roots: string[] };
@@ -80,7 +81,7 @@ export function retentionProcessScan(root: string, procRoot = "/proc", only?: nu
   for (const name of fs.readdirSync(procRoot).sort()) {
     if (!/^\d+$/.test(name) || only !== undefined && name !== String(only)) continue;
     const base = path.join(procRoot, name);
-    const paths: string[] = []; const references: string[] = [];
+    const paths: string[] = []; const references: string[] = []; const mapped = new Set<string>();
     let namespace = ownNamespace; let operation = "stat";
     let marked = false; let complete = false;
     const read = (file: string) => { operation = file; return fs.readFileSync(path.join(base, file), "utf8"); };
@@ -104,6 +105,8 @@ export function retentionProcessScan(root: string, procRoot = "/proc", only?: nu
       for (const line of read("maps").split("\n")) {
         const target = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
         if (target) paths.push(target);
+        const identity = mappedFileIdentity(line);
+        if (identity) mapped.add(identity);
       }
       let environment = "";
       try { environment = read("environ"); }
@@ -152,7 +155,8 @@ export function retentionProcessScan(root: string, procRoot = "/proc", only?: nu
     }
     const held = paths.filter(value => value.startsWith("/") && relevant(value));
     const refs = references.filter(value => value.includes(root));
-    if (held.length || refs.length) processes.push({ pid: Number(name), namespace, stamped: false, paths: held, references: refs });
+    if (held.length || refs.length) processes.push({ pid: Number(name), namespace, stamped: false, paths: held, references: refs,
+      mapped: [...mapped], procDirectory: base });
     if (complete) {
       readable.add(Number(name));
       if (marked || held.length || refs.length) delegatus.add(Number(name));

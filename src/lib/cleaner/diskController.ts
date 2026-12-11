@@ -289,7 +289,15 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       }
       if (run.phase === "releases" && mayContinue()) {
         const slice = await attempt("release retention", () => ports.releases(run.id));
-        if (slice) { run.phase = "evidence"; writeJsonDurably(file, run); }
+        if (slice) { run.phase = "local-gate"; writeJsonDurably(file, run); }
+      }
+      if (run.phase === "local-gate" && mayContinue()) {
+        const slice = await attempt("local gate retention", () => ports.sweep({ id: run.id, class: "local-gate" }));
+        if (!deferred && !ownersUnreadable) {
+          incomplete ||= !!slice?.more;
+          run.phase = "evidence";
+          writeJsonDurably(file, run);
+        }
       }
       let evidenceMore = run.phase === "evidence";
       for (let page = run.evidenceSlices ?? 0; page < EVIDENCE_SLICES && evidenceMore && mayContinue(); page++) {

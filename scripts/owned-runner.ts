@@ -47,7 +47,8 @@ function writeCompletionReceipt() {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST" || fs.readFileSync(filename, "utf8") !== token) throw error;
   }
 }
-if (!["--service", "--namespace-guardian"].includes(args[0] ?? "")) ownGateSandboxes();
+let sandboxCleanupAllowed = true;
+if (!["--service", "--namespace-guardian"].includes(args[0] ?? "")) ownGateSandboxes(() => sandboxCleanupAllowed);
 const timeoutMs = Number(process.env.LLV_OWNED_RUN_TIMEOUT_MS ?? 900_000);
 if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new Error("owned runner needs a positive finite deadline");
 
@@ -113,7 +114,7 @@ if (args[0] === "--namespace-guardian") {
     stopped ||= code;
     cleanup ??= stopFixtureProcess(child).catch(error => { console.error(`owned runner: budget cleanup failed: ${error.message}`); budget.close(); process.exit(1); });
   };
-  process.on("SIGTERM", () => stop(143)); process.on("SIGINT", () => stop(130));
+  process.on("SIGTERM", () => stop(143)); process.on("SIGINT", () => stop(130)); process.on("SIGHUP", () => stop(129));
   const stopTimer = cpuBudgetTimer(allowance, budget.elapsed, () => { if (!stopped) { console.error("owned runner: execution guard expired"); stop(124); } });
   const code = await close;
   await cleanup;
@@ -172,6 +173,7 @@ if (args[0] === "--namespace-guardian") {
   // Only timedCommand's Linux shell writes and closes fd 3. Native Windows
   // commands have no marker writer; an unused inherited pipe can remain open
   // after the command exits and strand the verdict in execution() below.
+  sandboxCleanupAllowed = false;
   const child = spawnOwnedCommand(portableCommand, { marker: process.platform === "linux", env: budget.env, output: commandOutput });
   const execution = observeCommandExecution(child);
   if (child.pid) fs.appendFileSync(ledger, `${JSON.stringify(captureProcessIdentity(child.pid))}\n`);
@@ -203,7 +205,7 @@ if (args[0] === "--namespace-guardian") {
     if (refusal) cancellation ??= supervisorCancellation(refusal);
     if (refusal || !parentAlive()) cancel(refusal === "deadline" ? 124 : 137);
   }, 100);
-  process.on("SIGTERM", () => cancel(143)); process.on("SIGINT", () => cancel(130, "SIGINT"));
+  process.on("SIGTERM", () => cancel(143)); process.on("SIGINT", () => cancel(130, "SIGINT")); process.on("SIGHUP", () => cancel(129));
   const stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); cancel(124); });
   const code = await close;
   await cleanup;
@@ -213,14 +215,15 @@ if (args[0] === "--namespace-guardian") {
     await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
   } finally { budget.close(); }
   await broker.close();
-  let guardianConfirmed = guardian.exitCode === 0;
-  if (recorded) {
+  let guardianConfirmed = !recorded && guardian.exitCode === 0;
+  if (!guardianConfirmed) {
     try {
       const receipt = readEnvelope(`${ledger}.cleanup.json`) as { owner?: unknown; complete?: boolean; cancellation?: ProducerReport["cancellation"] };
       guardianConfirmed = receipt.complete === true && digest(receipt.owner) === digest(guardianOwner);
       if (guardianConfirmed) cancellation ??= receipt.cancellation ?? null;
-    } catch { guardianConfirmed = false; }
+    } catch { /* The allocation journal remains for retention. */ }
   }
+  sandboxCleanupAllowed = !cleanupFailed && guardianConfirmed;
   fs.rmSync(directory, { recursive: true, force: true });
   producerReport("portable", commandIdentity, { ...await execution(), phase: "close", commandExit, commandSignal, cancellation, cleanup: cleanupFailed || !guardianConfirmed ? "unknown" : "confirmed" });
   // An observed exit or signal is a completed command; the caller judges its status.
@@ -399,6 +402,7 @@ if (args[0] === "--namespace-guardian") {
   notify();
   process.on("SIGTERM", () => { void finish(143); });
   process.on("SIGINT", () => { void finish(130); });
+  process.on("SIGHUP", () => { void finish(129); });
 } else {
   if (!args.length) throw new Error("usage: owned-runner.ts command [args...]");
   const sandbox = signalSandboxContext();
@@ -440,6 +444,7 @@ if (args[0] === "--namespace-guardian") {
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
+  process.on("SIGHUP", stop);
   // The client is outside the limited unit. It can still stop that exact unit
   // if its supervisor stalls at saturation, and keeps a peak if it is killed.
   const taskFile = `${file}.tasks`;

@@ -16,7 +16,7 @@ export type DiskCleanerPass = {
   evidenceSlices?: number;
   pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   /** `owners` checks the process inventory before anything is walked. */
-  phase?: "owners" | "releases" | "evidence" | "scratch";
+  phase?: "owners" | "releases" | "local-gate" | "evidence" | "scratch";
   /** Walking time spent across deferred and resumed invocations. */
   activeMs?: number;
   kept?: CleanerHold[];
@@ -28,7 +28,7 @@ export type DiskCleanerPass = {
   finished?: {
     at: number;
     after: CleanerSpace[];
-    removed: Record<DiskCleanerClass, number>;
+    removed: Record<Exclude<DiskCleanerClass, "local-gate">, number> & Partial<Record<"local-gate", number>>;
     /** Removals the journal confirms; passes before this field recorded bytes only. */
     removedCount?: number;
     uncertain: number;

@@ -10,6 +10,7 @@ import { procBackend } from "@/lib/proc";
 import { mappedFileIdentity } from "@/lib/processFileIdentity";
 import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { plantKeepMarker, removeKeepMarkers } from "./runtime/keepMarker.testSupport";
+import { cleanerJournal, cleanerJournalFile, createCleanerJournal } from "./cleaner/diskJournal";
 
 import {
   isOwnedTempConsumerName,
@@ -37,11 +38,13 @@ import {
   aliasedReferenceHold,
   isStrayTempName,
   observeTempProvenance,
+  matchesSnapshot,
+  snapshotTree,
   provenanceIdentity,
   strayTempPolicy,
   type TempProvenanceRow,
 } from "./tempSweep";
-import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
+import { removeTreeWithinAttemptBudget, removeTreeWithPermissionRepair } from "./runtime/attemptTempRemoval";
 import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
 import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
 import { seedWorkScratchFixture, WORK_TICK } from "./runtime/attemptTempProduction.testSupport";
@@ -87,6 +90,28 @@ test("a process restart resolves an inode-claimed quarantine and completes its j
   expect(await finishTreeTrash(journal, () => false, undefined, () => true, true, () => true, true)).toBeTrue();
   expect(fs.existsSync(journal)).toBeFalse();
   expect(fs.readdirSync(scratch).filter(name => name.startsWith(".delegatus-trash-claim-"))).toEqual([]);
+});
+
+test("a replacement quarantine inode cannot inherit an admitted removal", async () => {
+  const root = tempRoot(), directory = path.join(root, "delegatus-local-gate-replacement");
+  const trash = path.join(root, ".delegatus-trash-delegatus-local-gate-replacement-claim");
+  const saved = path.join(root, "admitted-original");
+  fs.mkdirSync(trash, { mode: 0o700 }); fs.writeFileSync(path.join(trash, "payload"), "admitted");
+  const stat = fs.lstatSync(trash), identity = `${stat.dev}:${stat.ino}`;
+  const journal = path.join(root, ".delegatus-sweep-replacement.json");
+  fs.writeFileSync(journal, JSON.stringify({ directory, trash, uid: stat.uid, identity, disposable: true }));
+  const remove = async (target: string, _started: () => void, _run?: unknown, expected?: string) => {
+    const current = fs.lstatSync(target);
+    if (`${current.dev}:${current.ino}` !== expected) throw new Error("quarantine identity changed before removal");
+    fs.rmSync(target, { recursive: true });
+  };
+  await expect(finishTreeTrash(journal, () => false, remove as never, () => true, true, () => {
+    fs.renameSync(trash, saved);
+    fs.mkdirSync(trash, { mode: 0o700 }); fs.writeFileSync(path.join(trash, "payload"), "replacement");
+    return true;
+  })).rejects.toThrow("quarantine identity changed");
+  expect(fs.readFileSync(path.join(saved, "payload"), "utf8")).toBe("admitted");
+  expect(fs.readFileSync(path.join(trash, "payload"), "utf8")).toBe("replacement");
 });
 
 test.each(["repo-pipeline-fixture", "evidence-copy-fixture"])("a restarted removal completes a partial claim for %s", async name => {
@@ -319,6 +344,123 @@ test.skipIf(process.platform !== "linux")("a gate sandbox whose interrupted remo
   expect(resumed.trashFinished).toBe(1);
   expect(trashed()).toEqual([]);
   expect(fs.readdirSync(root).filter(name => name.startsWith(".delegatus-sweep-"))).toEqual([]);
+});
+
+test.skipIf(process.platform !== "linux")("a borrowed host-root quarantine replays through a replacement reader path", async () => {
+  const root = tempRoot();
+  const directory = path.join(root, "delegatus-local-gate-H2j3K4");
+  fs.mkdirSync(directory, { mode: 0o700 }); fs.chmodSync(directory, 0o700);
+  const payload = path.join(directory, "payload"); fs.writeFileSync(payload, "recover through a new reader");
+  const now = Date.now() + 12 * HOUR;
+  fs.utimesSync(payload, (now - 8 * HOUR) / 1000, (now - 8 * HOUR) / 1000);
+  fs.utimesSync(directory, (now - 8 * HOUR) / 1000, (now - 8 * HOUR) / 1000);
+  const base = { scan: { ownNamespace: null, processes: [] }, maxAgeMs: 6 * HOUR, now: () => now,
+    mountPoints: () => [], containerMounts: async () => [], gateSandboxes: { journal: () => {} } };
+  const first = await sweepStaleTempDirs({ ...base, roots: [{ path: root, via: "/proc/self/root" }],
+    remove: async (_trash, mutationStarted) => { mutationStarted(); throw new Error("simulated interrupted remove"); } });
+  expect(first.errors).toHaveLength(1);
+  const journal = fs.readdirSync(root).find(name => name.startsWith(".delegatus-sweep-"));
+  expect(journal).toBeDefined();
+  const replay = await sweepStaleTempDirs({ ...base, roots: [{ path: root, via: `/proc/${process.pid}/root` }] });
+  expect(replay.errors).toEqual([]);
+  expect(replay.trashFinished).toBe(1);
+  expect(fs.existsSync(directory)).toBeFalse();
+  expect(fs.readdirSync(root).filter(name => name.startsWith(".delegatus-sweep-") || name.startsWith(".delegatus-trash-"))).toEqual([]);
+});
+
+test.skipIf(process.platform !== "linux")("a restart credits a completed gate removal to its original cleaner pass once", async () => {
+  const root = tempRoot(), priorState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const passId = ["11111111", "1111", "4111", "8111", "111111111111"].join("-");
+  const directory = path.join(root, "delegatus-local-gate-K3l4M5");
+  fs.mkdirSync(directory, { mode: 0o700 }); fs.chmodSync(directory, 0o700);
+  const payload = path.join(directory, "payload"); fs.writeFileSync(payload, Buffer.alloc(4096, 1));
+  const now = Date.now() + 8 * HOUR;
+  fs.utimesSync(payload, (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  fs.utimesSync(directory, (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  createCleanerJournal(passId);
+  const audit = cleanerJournal(passId, "local-gate");
+  const options = { roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] }, maxAgeMs: 6 * HOUR,
+    now: () => now, containerMounts: async () => [], gateSandboxes: { journal: audit, passId } };
+  try {
+    const interrupted = await sweepStaleTempDirs({ ...options, remove: async (trash, mutationStarted) => {
+      mutationStarted(); fs.rmSync(trash, { recursive: true, force: true }); throw new Error("worker stopped after native removal");
+    } });
+    expect(interrupted.errors).toHaveLength(1);
+    expect(fs.existsSync(directory)).toBeFalse();
+    const recovered = await sweepStaleTempDirs(options);
+    expect(recovered.removedBytes).toBeGreaterThan(0);
+    const rows = fs.readFileSync(cleanerJournalFile(passId), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    expect(rows.map(row => row.phase)).toEqual(["intent", "removed"]);
+    const repeated = await sweepStaleTempDirs(options);
+    expect(repeated.removedBytes).toBe(0);
+    expect(rows.map(row => row.phase)).toEqual(["intent", "removed"]);
+  } finally {
+    if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState;
+  }
+});
+
+test.skipIf(process.platform !== "linux")("replay of a Cleaner quarantine credits only the pass bound by its audit", async () => {
+  const root = tempRoot(), previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const passA = "917c2e4d31ab4c8f9a276df0143b7e52abcd", passB = "6b28a0f1cd474e838f52a7193c6e0d24ef01";
+  const directory = path.join(root, "delegatus-local-gate-L4m5N6");
+  fs.mkdirSync(directory, { mode: 0o700 }); fs.writeFileSync(path.join(directory, "payload"), Buffer.alloc(2048));
+  const now = Date.now() + 8 * HOUR;
+  fs.utimesSync(path.join(directory, "payload"), (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  fs.utimesSync(directory, (now - 7 * HOUR) / 1000, (now - 7 * HOUR) / 1000);
+  createCleanerJournal(passA); createCleanerJournal(passB);
+  const firstJournal = cleanerJournal(passA, "local-gate"), secondJournal = cleanerJournal(passB, "local-gate");
+  const base = { roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] }, maxAgeMs: 6 * HOUR,
+    now: () => now, containerMounts: async () => [] };
+  try {
+    const lost = await sweepStaleTempDirs({ ...base, gateSandboxes: { journal: firstJournal, passId: passA },
+      remove: async (trash, mutationStarted) => { mutationStarted(); fs.rmSync(trash, { recursive: true, force: true }); throw new Error("interrupted after delete"); } });
+    expect(lost.errors).toHaveLength(1);
+    const resumed = await sweepStaleTempDirs({ ...base, gateSandboxes: { journal: secondJournal, passId: passB } });
+    expect(resumed.removedBytes).toBe(0);
+    const rowsA = fs.readFileSync(cleanerJournalFile(passA), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const rowsB = fs.readFileSync(cleanerJournalFile(passB), "utf8").trim();
+    expect(rowsA.map(row => row.phase)).toEqual(["intent", "removed"]);
+    expect(rowsB).toBe("");
+  } finally { if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous; }
+});
+
+test("an interrupted authorized permission repair matches its snapshot and rejects a second mode change", () => {
+  const root = tempRoot(), directory = path.join(root, "quarantine"), nested = path.join(directory, "node_modules");
+  fs.mkdirSync(nested, { recursive: true, mode: 0o700 }); fs.chmodSync(nested, 0o555); fs.chmodSync(directory, 0o500);
+  const snapshot = snapshotTree(directory), base = fs.lstatSync(directory), before = fs.lstatSync(nested), identity = `${base.dev}:${base.ino}`;
+  fs.writeFileSync(path.join(root, ".quarantine.delegatus-repair.json"), JSON.stringify({ root: identity,
+    entries: {
+      ".": { dev: base.dev, ino: base.ino, mode: base.mode & 0o777 },
+      node_modules: { dev: before.dev, ino: before.ino, mode: before.mode & 0o777 },
+    } }), { mode: 0o600 });
+  fs.chmodSync(directory, 0o700);
+  fs.chmodSync(nested, (before.mode & 0o777) | 0o700);
+  expect(matchesSnapshot(directory, snapshot)).toBeTrue();
+  fs.chmodSync(nested, 0o711);
+  expect(matchesSnapshot(directory, snapshot)).toBeFalse();
+});
+
+test.skipIf(process.platform !== "linux")("anchored removal stops when a child moves outside the managed tree during traversal", () => {
+  const parent = tempRoot(), directory = path.join(parent, "managed"), childPath = path.join(directory, "child");
+  const sibling = path.join(parent, "moved-child");
+  fs.mkdirSync(childPath, { recursive: true, mode: 0o700 });
+  const payload = path.join(childPath, "payload"); fs.writeFileSync(payload, "retain");
+  const identity = `${fs.statSync(directory).dev}:${fs.statSync(directory).ino}`;
+  const open = fs.openSync.bind(fs); let childOpens = 0, moved = false;
+  const patched = spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const fd = (open as (...values: unknown[]) => number)(file, ...args);
+    if (fs.realpathSync(`/proc/self/fd/${fd}`) === childPath && ++childOpens === 2) {
+      moved = true;
+      fs.renameSync(childPath, sibling);
+    }
+    return fd;
+  }) as typeof fs.openSync);
+  try {
+    expect(() => removeTreeWithPermissionRepair(directory, identity)).toThrow("moved outside");
+    expect(fs.readFileSync(path.join(sibling, "payload"), "utf8")).toBe("retain");
+  } finally { patched.mockRestore(); }
 });
 
 const userNamespaceMounts = process.platform === "linux" && spawnSync("unshare", ["-Urm", "true"], { stdio: "ignore", timeout: 5_000 }).status === 0;

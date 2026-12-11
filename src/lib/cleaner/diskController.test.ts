@@ -116,7 +116,7 @@ test("a late deferral resumes only the outstanding phase and keeps its accumulat
       env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
       releases: async () => { releases++; return { kept: [{ path: "/held", reason: "release hold", bytes: 4 }], errors: 2 }; },
       sweep: async request => {
-        if (request.class === "owners") return { kept: [], errors: 0, next: null, more: false };
+        if (request.class === "owners" || request.class === "local-gate") return { kept: [], errors: 0, next: null, more: false };
         if (request.class === "evidence") { evidence++; return { kept: [{ path: "/evidence", reason: "evidence hold", bytes: 5 }], errors: 3, next: null, more: false }; }
         scratch++;
         if (scratch === 1) throw new SweepWalkDeferred("busy");
@@ -263,7 +263,14 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
           await Bun.sleep(20);
           return { kept: [{ path: "/fixture/running", bytes: 8192, reason: "serving" }], errors: 0 };
         },
-        sweep: async () => ({ kept: [], errors: 0, next: null, more: false }),
+        sweep: async request => {
+          if (request.class === "local-gate") {
+            const journal = cleanerJournal(request.id, "local-gate");
+            journal("intent", "/fixture/gate", 1024 ** 3, "stale gate workspace");
+            journal("removed", "/fixture/gate", 1024 ** 3, "stale gate workspace");
+          }
+          return { kept: [], errors: 0, next: null, more: false };
+        },
       };
       await Promise.all([reconcileAutomaticDiskCleaner(pressure, ports), reconcileAutomaticDiskCleaner(pressure, ports)]);
       const pass = readDiskCleanerPass();
@@ -280,7 +287,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     expect((await run(NOW, 150e9, "ok")).releases).toBe(0);
     const first = await run(NOW + 1, 150e9 - 1, "ok");
     expect(first).toMatchObject({ releases: 1, cards: 1, other: [],
-      pass: { finished: { removed: { release: 4096 }, uncertain: 0 } },
+      pass: { finished: { removed: { release: 4096, "local-gate": 1024 ** 3 }, uncertain: 0 } },
       tasks: [{ project: PROJECT, status: "done" }] });
     expect(first.signals).toEqual([expect.objectContaining({
       id: `disk-cleaner:${first.pass.id}`, actionable: true, label: expect.stringContaining("running (0.00 GiB, serving)"),
@@ -288,6 +295,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     expect(first.pass.before).toContainEqual({ volume: "pressure-mount", roles: ["worktrees"], freeBytes: 150e9 - 1 });
     expect(first.pass.finished.after).toContainEqual({ volume: "pressure-mount", roles: ["worktrees"], freeBytes: 150e9 - 1 + 4096 });
     expect(first.signals[0].label).toContain("worktrees 139.70 GiB → 139.70 GiB");
+    expect(first.signals[0].label).toContain("локальні перевірки 1.00 GiB");
     expect(first.tasks[0].text).toContain("Прибирання диска завершено");
     const duringCooldown = await run(NOW + DISK_CLEANER_COOLDOWN_MS, 1e9, "critical");
     expect(duringCooldown.releases).toBe(1);
@@ -753,7 +761,7 @@ test("critical pressure admits the 1.80 to 0.95 GiB retry after three refusals",
       "return { ...empty, errors: 1, ownersUnreadable: true };", "return empty;");
     expect((await run(healthyOwners(1.8 * GiB), NOW + 5.25 * HOUR)).calls).toEqual([]);
     const admitted = await run(healthyOwners(0.95 * GiB), NOW + 5.5 * HOUR);
-    expect(admitted.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(admitted.calls).toEqual(["owners", "releases", "local-gate", "evidence", "attempt-temp"]);
     expect(admitted.ledger.failures).toBe(0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
@@ -766,7 +774,7 @@ test("a failed pass cools down only its own project and mode", async () => {
       ports({ project: async () => "${project}" })); output({});`;
     expect((await run(beat("fixture"), NOW + 16 * MINUTE)).calls).toEqual([]);
     const next = await run(beat("replacement"), NOW + 17 * MINUTE);
-    expect(next.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(next.calls).toEqual(["owners", "releases", "local-gate", "evidence", "attempt-temp"]);
     expect(next.pass.project).toBe("replacement");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
@@ -826,7 +834,7 @@ test("evidence that stays backlogged or fails still leaves scratch its turn", as
       calls.push(request.class);
       return request.class === "evidence" ? { ...empty, errors: 1, more: true, ownersUnreadable: true } : empty;
     } })); output({});`, NOW + 72 * HOUR);
-    expect(stopped.calls).toEqual(["owners", "releases", "evidence"]);
+    expect(stopped.calls).toEqual(["owners", "releases", "local-gate", "evidence"]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
 
@@ -841,7 +849,7 @@ test.each(["busy", "memory"])("a release phase deferred as %s resumes at release
     expect(held.pass.finished).toBeUndefined();
     expect(held.ledger).toMatchObject({ failures: 0, notBefore: null });
     const resumed = await run(beat("return { kept: [], errors: 0 };"), NOW + 30_001);
-    expect(resumed.calls).toEqual(["releases", "evidence", "attempt-temp"]);
+    expect(resumed.calls).toEqual(["releases", "local-gate", "evidence", "attempt-temp"]);
     expect(resumed.pass).toMatchObject({ id: held.pass.id, finished: { errors: 0, incomplete: false } });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
@@ -904,7 +912,7 @@ test("the operator's switch stops removal mid-pass, holds later passes and resum
       await reconcileAutomaticDiskCleaner(pressure(), ports({}));
       output({ allowed });`, NOW);
     expect(stopped.allowed).toEqual([true, false]);
-    expect(stopped.calls).toEqual(["owners", "releases", "evidence"]);
+    expect(stopped.calls).toEqual(["owners", "releases", "local-gate", "evidence"]);
     expect(stopped.pass.finished).toMatchObject({ incomplete: true });
     // A pass the operator interrupted starts no back-off.
     expect(stopped.ledger.last).toBeNull();
@@ -965,7 +973,7 @@ test("the live deletion gate refuses an unreadable or malformed operator switch"
       output({ observations, survives: fs.existsSync(victim) });`, NOW);
     expect(result.observations).toEqual([false, false, false, false]);
     expect(result.survives).toBeTrue();
-    expect(result.calls).toEqual(["owners", "releases", "evidence"]);
+    expect(result.calls).toEqual(["owners", "releases", "local-gate", "evidence"]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
@@ -981,7 +989,7 @@ test("waiting for the shared sweep worker spends none of a pass's time cap", asy
         return { ...empty, walkMs: 1000 };
       } }));
       output({});`, NOW);
-    expect(waited.calls).toEqual(["owners", "releases", "evidence", "attempt-temp"]);
+    expect(waited.calls).toEqual(["owners", "releases", "local-gate", "evidence", "attempt-temp"]);
     expect(waited.pass.activeMs).toBeLessThan(60_000);
     expect(waited.pass.finished).toMatchObject({ incomplete: false });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
