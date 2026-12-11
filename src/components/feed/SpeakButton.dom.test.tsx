@@ -8,7 +8,7 @@ import { Profiler } from "react";
 import { ttsBackendInfo, type TtsBackendInfo, type TtsBackendOption } from "@/lib/ttsBackend";
 import { clearPcmCache, pcmChunksCached, pcmVoice, PCM_RATE } from "./ttsPcmSession";
 import { MAX_TTS_MESSAGE_LENGTH } from "@/lib/tts";
-import { translate } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 import { chunkSpeech, MAX_CHUNK_CHARS } from "@/lib/ttsChunks";
 
 import { SpeakButton } from "./SpeakButton";
@@ -73,7 +73,7 @@ class FakeContext {
   state = "suspended";
   currentTime = 0;
   destination = {};
-  nodes: { end: number; stopped: boolean }[] = [];
+  nodes: { end: number; samples: number; stopped: boolean }[] = [];
   constructor() { FakeContext.instances.push(this); }
   async resume() { this.state = "running"; }
   async close() { this.state = "closed"; }
@@ -81,12 +81,12 @@ class FakeContext {
     return { length, duration: length / sampleRate, copyToChannel() {} };
   }
   createBufferSource() {
-    const entry = { end: 0, stopped: false };
+    const entry = { end: 0, samples: 0, stopped: false };
     this.nodes.push(entry);
     return {
-      buffer: null as { duration: number } | null,
+      buffer: null as { duration: number; length: number } | null,
       connect() {}, disconnect() {},
-      start(at: number) { entry.end = at + this.buffer!.duration; },
+      start(at: number) { entry.end = at + this.buffer!.duration; entry.samples = this.buffer!.length; },
       stop() { entry.stopped = true; },
     };
   }
@@ -106,8 +106,8 @@ function useFakeContext(): void {
 function playing(): FakeContext | undefined {
   return FakeContext.instances.find((context) => !context.paused);
 }
-function pcmResponse(backend = "openai", model = backendInfo.options[0]!.model, voice = "alloy"): Response {
-  return new Response(new Uint8Array(PCM_RATE * 2 * 10), { headers: {
+function pcmResponse(backend = "openai", model = backendInfo.options[0]!.model, voice = "alloy", samples = PCM_RATE * 10): Response {
+  return new Response(new Uint8Array(samples * 2), { headers: {
     "content-type": "audio/pcm", "x-tts-backend": backend, "x-tts-model": model,
     "x-tts-voice": voice, "x-tts-encoding": "pcm_s16le", "x-tts-sample-rate": String(PCM_RATE), "x-tts-channels": "1",
   } });
@@ -120,6 +120,35 @@ async function drainUpdates(): Promise<void> {
     for (const context of FakeContext.instances) { if (context.currentTime === 0 && context.nodes.length) context.currentTime = 0.03; }
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+}
+
+function holdRetryTimers() {
+  const setTimer = globalThis.setTimeout;
+  const pending = new Map<number, { timer: ReturnType<typeof setTimeout>; run: () => void }>();
+  const clock = spyOn(globalThis, "setTimeout").mockImplementation(new Proxy(setTimer, {
+    apply(target, receiver, args) {
+      const [callback, delay, ...callbackArgs] = args;
+      if (typeof callback !== "function" || (delay !== 250 && delay !== 500)) {
+        return Reflect.apply(target, receiver, args);
+      }
+      const timer = Reflect.apply(target, receiver, [callback, 60_000, ...callbackArgs]);
+      pending.set(delay, { timer, run: () => callback(...callbackArgs) });
+      return timer;
+    },
+  }));
+  return {
+    release(delay: number) {
+      const retry = pending.get(delay);
+      expect(retry).toBeDefined();
+      pending.delete(delay);
+      clearTimeout(retry!.timer);
+      retry!.run();
+    },
+    restore() {
+      clock.mockRestore();
+      for (const { timer } of pending.values()) clearTimeout(timer);
+    },
+  };
 }
 
 async function mount(text: string): Promise<{ button: HTMLButtonElement; root: Root; host: HTMLDivElement }> {
@@ -617,7 +646,7 @@ test("a chunk failure mid-sequence surfaces the provider error and stops cleanly
     if (!init?.method) return Response.json(backendInfo);
     posts += 1;
     if (posts === 1) return pcmResponse();
-    return Response.json({ error: "openai TTS failed (HTTP 401)" }, { status: 502 });
+    return Response.json({ error: "speech authentication refused" }, { status: 401 });
   }) as unknown as typeof fetch;
   URL.createObjectURL = () => "blob:tts";
   useFakeContext();
@@ -626,11 +655,84 @@ test("a chunk failure mid-sequence surfaces the provider error and stops cleanly
   await speak(view);
 
   const alert = alertNode()!;
-  expect(alert.textContent).toBe("openai TTS failed (HTTP 401)");
+  expect(alert.textContent).toBe("speech authentication refused");
+  expect(posts).toBe(2);
   expect(view.button.getAttribute("aria-label")).not.toContain("Stop");
   expect(FakeContext.instances.every((element) => element.paused)).toBe(true);
   flushSync(() => { view.root.unmount(); });
   view.host.remove();
+});
+
+test("PCM waits for the retried chunk and plays every chunk once in order", async () => {
+  const policy = { backend: backendInfo.backend };
+  const source = LONG.slice(0, chunkSpeech(LONG, policy)[2]!.end);
+  const chunks = chunkSpeech(source, policy);
+  expect(chunks).toHaveLength(3);
+  const samples = chunks.map((_, index) => 1200 + index);
+  const sent: number[] = [];
+  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
+    if (!init?.method) return Response.json(backendInfo);
+    const { text } = JSON.parse(String(init.body)) as { text: string };
+    const index = chunks.findIndex((chunk) => chunk.text === text);
+    const firstAttempt = !sent.includes(index);
+    sent.push(index);
+    if (index === 1 && firstAttempt) return new Response(null, { status: 502 });
+    return pcmResponse(undefined, undefined, undefined, samples[index]!);
+  }) as unknown as typeof fetch;
+
+  const view = await mount(source);
+  const retries = holdRetryTimers();
+  try {
+    await speak(view);
+    const context = playing()!;
+    context.finish();
+    await drainUpdates();
+    expect(sent).toEqual([0, 1, 2]);
+    expect(context.nodes.map((node) => node.samples)).toEqual(samples.slice(0, 1));
+    expect(alertNode()).toBeNull();
+
+    retries.release(250);
+    await drainUpdates();
+    await playToEnd();
+    expect(sent).toEqual([0, 1, 2, 1]);
+    expect(context.nodes.map((node) => node.samples)).toEqual(samples);
+    expect(view.button.getAttribute("title")).toContain("Replay aloud (free)");
+    expect(alertNode()).toBeNull();
+  } finally {
+    retries.restore();
+    flushSync(() => view.root.unmount());
+    view.host.remove();
+  }
+});
+
+test.each([["en", null], ["uk", "upstream unavailable"]] as const)("the %s alert names the connection after both retries", async (locale, body) => {
+  setLocale(locale);
+  const view = await mount("A short answer to read.");
+  let posts = 0;
+  globalThis.fetch = mock(async (_input: unknown, init?: RequestInit) => {
+    if (!init?.method) return Response.json(backendInfo);
+    posts += 1;
+    return new Response(body, { status: 504 });
+  }) as unknown as typeof fetch;
+  const retries = holdRetryTimers();
+  try {
+    await speak(view);
+    expect(posts).toBe(1);
+    expect(alertNode()).toBeNull();
+    retries.release(250);
+    await drainUpdates();
+    expect(posts).toBe(2);
+    expect(alertNode()).toBeNull();
+    retries.release(500);
+    await drainUpdates();
+    expect(posts).toBe(3);
+    expect(alertNode()?.textContent).toBe(translate(locale, "tts.connectionFailed"));
+  } finally {
+    retries.restore();
+    flushSync(() => view.root.unmount());
+    view.host.remove();
+    setLocale("en");
+  }
 });
 
 test("audio the browser refuses to play reports that, not a provider failure", async () => {

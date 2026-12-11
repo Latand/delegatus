@@ -3075,6 +3075,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "tts.stopped": "Зупинено",
   "tts.configError": "Конфігурація TTS недоступна",
   "tts.requestError": "Помилка запиту TTS ({status})",
+  "tts.connectionFailed": "Не вдалося з’єднатися зі службою озвучення.",
   "tts.requestFailed": "Помилка запиту TTS",
   "tts.playError": "Браузер заблокував відтворення аудіо. Спробуйте ще раз.",
   "feed.running": "виконує {tool}…",

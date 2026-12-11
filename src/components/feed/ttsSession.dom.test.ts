@@ -512,14 +512,52 @@ describe("synthesizeChunk (#1022)", () => {
       calls += 1;
       return calls === 1
         ? Response.json({ error: "another read-aloud is in progress" }, { status: 429 })
-        : Response.json({ error: "openai TTS failed (HTTP 401)" }, { status: 502 });
+        : Response.json({ error: "speech authentication refused" }, { status: 401 });
     }) as unknown as typeof fetch;
 
     const failure = await synthesizeChunk("Hi", new AbortController().signal, async () => {}).catch((error: unknown) => error);
 
     expect(calls).toBe(2);
     expect(failure).toBeInstanceOf(TtsRequestError);
-    expect((failure as TtsRequestError).provider).toBe("openai TTS failed (HTTP 401)");
+    expect(failure).toMatchObject({ status: 401, provider: "speech authentication refused", connectionFailed: false });
+  });
+
+  test.each([502, 503, 504, "network"] as const)("retries a chunk after %s and plays the returned audio", async (failure) => {
+    let calls = 0;
+    const waits: number[] = [];
+    globalThis.fetch = mock(async () => {
+      if (++calls === 2) return new Response("success", { headers: { "content-type": "audio/mpeg" } });
+      if (failure === "network") throw new TypeError("fetch failed");
+      return new Response(null, { status: failure });
+    }) as unknown as typeof fetch;
+    const result = await synthesizeChunk("Привіт", new AbortController().signal, async (ms) => { waits.push(ms); });
+    expect(await result.blob.text()).toBe("success");
+    expect(calls).toBe(2);
+    expect(waits).toEqual([250]);
+  });
+
+  test("shares two retries between network and HTTP failures and keeps the final provider message", async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    globalThis.fetch = mock(async () => {
+      if (++calls === 1) return new Response(null, { status: 502 });
+      if (calls === 2) throw new TypeError("fetch failed");
+      return Response.json({ error: "speech service overloaded" }, { status: 503 });
+    }) as unknown as typeof fetch;
+    await expect(synthesizeChunk("Hi", new AbortController().signal, async (ms) => { waits.push(ms); })).rejects.toMatchObject({
+      status: 503, provider: "speech service overloaded", connectionFailed: false,
+    });
+    expect(calls).toBe(3);
+    expect(waits).toEqual([250, 500]);
+  });
+
+  test("fetch aborts stop without a retry", async () => {
+    const fetchChunk = mock(async () => { throw new DOMException("aborted", "AbortError"); });
+    globalThis.fetch = fetchChunk as unknown as typeof fetch;
+    const sleep = mock(async () => {});
+    await expect(synthesizeChunk("Hi", new AbortController().signal, sleep)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchChunk).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 });
 

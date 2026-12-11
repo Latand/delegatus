@@ -2,7 +2,7 @@
 
 import { isPcmTtsBackend } from "@/lib/tts";
 import type { SpeechChunk } from "@/lib/ttsChunks";
-import { announceCacheChange, billedVoice, TtsRequestError, voiceKey, type VoiceKey } from "./ttsSession";
+import { announceCacheChange, billedVoice, fetchTtsChunk, voiceKey, type VoiceKey } from "./ttsSession";
 
 export const PCM_RATE = 24000;
 export const PCM_BUDGET = 32 * 1024 * 1024;
@@ -40,41 +40,14 @@ export class PcmDecoder {
   finish(): void { if (this.carry !== null) throw new Error("incomplete PCM sample"); }
 }
 
-export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const abort = () => { clearTimeout(timer); signal.removeEventListener("abort", abort); reject(new DOMException("aborted", "AbortError")); };
-    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-  });
-}
-
-/** The real client request path. Retry only pre-body refusals; a failed stream
- * is terminal because replaying it could repeat speech already rendered. */
 export async function requestPcm(text: string, signal: AbortSignal): Promise<{ body: ReadableStream<Uint8Array>; voice: VoiceKey }> {
-  for (let attempt = 0; ; attempt++) {
-    const response = await fetch("/api/tts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text, mode: "pcm" }), signal });
-    if (response.status === 429 && attempt < 3) {
-      await response.body?.cancel();
-      const raw = response.headers.get("retry-after");
-      const seconds = raw && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : 1;
-      await abortableDelay(Math.min(60, Math.max(1, seconds)) * 1000, signal);
-      continue;
-    }
-    if (!response.ok) {
-      let message: string | null = null;
-      let code: string | undefined;
-      let refusedVoice: string | undefined;
-      try { const body = await response.json(); message = typeof body.error === "string" ? body.error : null; code = typeof body.code === "string" ? body.code : undefined; refusedVoice = typeof body.voice === "string" ? body.voice : undefined; } catch { /* status remains useful */ }
-      throw new TtsRequestError(response.status, message, code, refusedVoice);
-    }
-    const voice = billedVoice(response);
-    if (!voice || !isPcmTtsBackend(voice.id) || (voice.id === "soniox" && !voice.language) || voice.encoding !== "pcm_s16le" || voice.sampleRate !== PCM_RATE || response.headers.get("x-tts-channels") !== "1" || response.headers.get("content-type")?.split(";")[0] !== "audio/pcm" || !response.body) {
-      await response.body?.cancel();
-      throw new Error("invalid PCM geometry or voice identity");
-    }
-    return { body: response.body, voice };
+  const response = await fetchTtsChunk(text, signal, "pcm");
+  const voice = billedVoice(response);
+  if (!voice || !isPcmTtsBackend(voice.id) || (voice.id === "soniox" && !voice.language) || voice.encoding !== "pcm_s16le" || voice.sampleRate !== PCM_RATE || response.headers.get("x-tts-channels") !== "1" || response.headers.get("content-type")?.split(";")[0] !== "audio/pcm" || !response.body) {
+    await response.body?.cancel();
+    throw new Error("invalid PCM geometry or voice identity");
   }
+  return { body: response.body, voice };
 }
 
 interface PendingChunk { blocks: Float32Array[]; complete: boolean; samples: number; scheduled: number; scheduledSamples: number; }

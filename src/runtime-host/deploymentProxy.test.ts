@@ -523,6 +523,68 @@ async function curl(port: string | number, pathname: string, ...args: string[]):
   return { status, head, body: raw.slice(split + 4), connects };
 }
 
+test("the local entry reports pre-header 502 reasons once, redacts join codes and caps tracking", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "llv-viewer-local-502-"));
+  const viewer = net.createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.once("data", () => socket.resetAndDestroy());
+  });
+  const viewerSockets = ownAccepted(viewer);
+  const targetFile = path.join(directory, "viewer-release.json");
+  const reported: string[] = [];
+  const local = serveViewerLocalEntry(targetFile, 0, "127.0.0.1", {
+    deferListen: true,
+    gatewayFile: path.join(directory, "viewer-gateway.json"),
+    releaseCredential: () => null,
+    report: (line) => reported.push(line),
+  });
+  const localSockets = ownAccepted(local);
+  try {
+    const viewerPort = await listen(viewer);
+    await fs.writeFile(targetFile, JSON.stringify({
+      revision: "abc123", image: "viewer:test", container: "viewer", endpoint: `http://127.0.0.1:${viewerPort}`,
+    }));
+    const port = await listen(local);
+    for (const query of ["first-marker", "second-marker"]) {
+      const { status, body } = await curl(port, `/api/tts?trace=${query}`, "--request", "POST");
+      expect(status).toBe(502);
+      expect(body).toBe("");
+    }
+    expect((await curl(port, "/api/tts?trace=third-marker")).status).toBe(502);
+    for (const pathname of ["/join/first-code", "/%6aoin/second-code", "/api/team/join/first-code", "/api/team/join/second-code"]) {
+      const { status, body } = await curl(port, `${pathname}?trace=join-marker`);
+      expect(status).toBe(502);
+      expect(body).toBe("");
+    }
+    const initialReasons = [
+      '[runtime host] local entry 502 code=ECONNRESET method=POST path="/api/tts"',
+      '[runtime host] local entry 502 code=ECONNRESET method=GET path="/api/tts"',
+      '[runtime host] local entry 502 code=ECONNRESET method=GET path="/join/[code]"',
+      '[runtime host] local entry 502 code=ECONNRESET method=GET path="/api/team/join/[code]"',
+    ];
+    expect(reported).toEqual(initialReasons);
+
+    const request = async (pathname: string) => {
+      const response = await fetch(`http://127.0.0.1:${port}${pathname}`, { signal: AbortSignal.timeout(5_000) });
+      expect(response.status).toBe(502);
+      expect(await response.text()).toBe("");
+    };
+    for (let index = 0; index < 64; index += 1) await request(`/reset-${index}`);
+    await request("/api/tts?trace=after-cap");
+    await request("/reset-63");
+    expect(reported).toEqual([
+      ...initialReasons,
+      ...Array.from({ length: 60 }, (_, index) => `[runtime host] local entry 502 code=ECONNRESET method=GET path="/reset-${index}"`),
+    ]);
+  } finally {
+    localSockets.destroyAll();
+    viewerSockets.destroyAll();
+    await close(local);
+    await close(viewer);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test("gateway configuration: no file is the default, and anything not a configuration is refused as a whole", () => {
   expect(parseViewerGatewayConfig(null, 8898)).toEqual({ present: false, config: { remoteEntryPort: null, localEntry: "authenticated" }, problem: null });
   expect(parseViewerGatewayConfig(JSON.stringify({ remoteEntryPort: 8897, localEntry: "trusted" }), 8898)).toEqual({
