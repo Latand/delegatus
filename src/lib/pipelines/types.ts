@@ -864,6 +864,8 @@ export type PipelineStageAttempt = {
   /** Persisted before switching away from a stage-created branch, so a
       controller restart must finish adopting this head before acceptance. */
   branchAdoption?: { branch: string; head: string; target: string; adoptedHead?: string };
+  /** Settlement's clean HEAD for an in-place custody repair. Null records unverifiable custody. */
+  custodyRefusedHead?: string | null;
   error: string | null;
   /** Set when a `needs_decision` verdict that carried findings was routed along
       this stage's fail edge as a fail (#1785). The verdict keeps the status the

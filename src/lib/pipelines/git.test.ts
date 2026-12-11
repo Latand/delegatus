@@ -12,7 +12,7 @@ import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
 import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
+import { appendGitConfigOverride, checkStageCommitMailboxes, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
@@ -2372,6 +2372,54 @@ test("publication excludes the remote base and lane tips and admits a forge comm
     const sha = await git(cwd, "rev-parse", "HEAD");
     expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha })).toMatchObject({ ok: true, remote: "published", sha });
     expect(await box.originHead()).toBe(sha);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["remote ref lookup", "exact-tip fetch"].flatMap(unavailableRead => [false, true].map(invalidStageCommit =>
+  [unavailableRead, invalidStageCommit] as const)))
+  ("stage mailbox checks defer unavailable remote evidence and retry (%s; invalid stage commit: %s)", async (unavailableRead, invalidStageCommit) => {
+  const box = await publishSandbox();
+  try {
+    const cwd = box.subject.worktreeDir;
+    const identity = controllerCommitIdentityEnv();
+    const wrongMailbox = ["fixture", "example.invalid"].join("@");
+    const commitWithWrongAuthor = async (repo: string, message: string) => {
+      const made = await realExec("git", ["commit", "--allow-empty", "-m", message], repo,
+        { ...identity, GIT_AUTHOR_EMAIL: wrongMailbox });
+      expect(made.code, made.stderr).toBe(0);
+      return git(repo, "rev-parse", "HEAD");
+    };
+    const published = await commitWithWrongAuthor(box.repo, "already published");
+    await git(box.repo, "push", "-q", "origin", "main");
+    await git(cwd, "merge", "--ff-only", published);
+
+    const writer = path.join(box.root, "upstream");
+    await git(box.root, "clone", "-q", "--no-local", box.origin, writer);
+    expect(await realExec("git", ["commit", "--allow-empty", "-m", "remote advance"], writer, identity))
+      .toMatchObject({ code: 0 });
+    await git(writer, "push", "-q", "origin", "main");
+    const tip = await git(writer, "rev-parse", "HEAD");
+    expect((await realExec("git", ["cat-file", "-e", `${tip}^{commit}`], cwd)).code).not.toBe(0);
+
+    const privateAncestor = invalidStageCommit ? await commitWithWrongAuthor(cwd, "unpublished history") : null;
+    const head = await box.commit("stage.txt", "stage output\n");
+    let unavailable = true;
+    const interrupted: ExecPort = async (command, args, repo, env, options) => {
+      const targetCall = unavailableRead === "remote ref lookup"
+        ? command === "git" && args[0] === "ls-remote" && args.includes("refs/heads/main")
+        : command === "git" && args[0] === "fetch" && args.at(-1) === tip;
+      if (unavailable && targetCall) {
+        unavailable = false;
+        return { code: 1, stdout: "", stderr: "fixture transport unavailable" };
+      }
+      return realExec(command, args, repo, env, options);
+    };
+    expect(await checkStageCommitMailboxes(box.subject, head, interrupted)).toMatchObject({ status: "deferred" });
+    expect(unavailable).toBe(false);
+    const retry = await checkStageCommitMailboxes(box.subject, head, realExec);
+    if (privateAncestor) expect(retry).toMatchObject({ status: "refused", error: expect.stringContaining(`${shortId(privateAncestor)} author identity`) });
+    else expect(retry).toEqual({ status: "clear" });
+    expect(await git(cwd, "rev-parse", "refs/remotes/origin/main")).toBe(published);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
