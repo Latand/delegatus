@@ -7164,6 +7164,90 @@ describe("streamed composer attachments", () => {
 
 
 describe("message document links", () => {
+  browserTest("saved agent Markdown opens from a message and follows report sections", async () => {
+    const { NextRequest } = await import("next/server");
+    const { GET } = await import("@/app/api/artifact/route");
+    const { seedAgentMarkdownEvidence } = await import("@/lib/artifact/agentMarkdown.fixture");
+    const { MEMBER_COOKIE } = await import("@/lib/team/sessions");
+    const { proxy } = await import("@/proxy");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "agent-markdown-"));
+    const previousState = process.env.LLV_STATE_DIR;
+    process.env.LLV_STATE_DIR = path.join(scratch, "state");
+    const fixture = seedAgentMarkdownEvidence(scratch);
+    const reports = [fixture.parent, fixture.child].map(({ directory }) => {
+      const report = path.join(directory, "garden.md");
+      const entries = Array.from({ length: 40 }, (_, i) => `- Tray ${i + 1} was labelled.`).join("\n");
+      fs.writeFileSync(report, `# Garden report\n\n[See notes](#seedlings)\n\n${entries}\n\n## Seedlings\n\nThree trays.\n\n[Read the appendix](appendix.md#water)\n`);
+      fs.writeFileSync(path.join(directory, "appendix.md"), "# Appendix\n\n## Water\n\nWater each tray.\n");
+      return report;
+    });
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "agent-markdown");
+    fs.mkdirSync(out, { recursive: true });
+    const reads: { file: string | null; meta: boolean; status: number }[] = [];
+    const served = await serveEvidenceFixture(path.join(scratch, "bundle"), FIXTURE, {
+      "/api/artifact": async (request: Request) => {
+        const req = new NextRequest(request);
+        const admission = proxy(req);
+        const response = admission.headers.get("x-middleware-next") === "1" ? await GET(req) : admission;
+        const params = req.nextUrl.searchParams;
+        reads.push({ file: params.get("path"), meta: params.get("mode") === "meta", status: response.status });
+        return response;
+      },
+    });
+    const sockets = ownedBrowserSocketEnvironment();
+    let browser: Browser | undefined;
+    try {
+      browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      for (const [actor, lang, theme, width] of [["owner", "en", "light", 1440], ["member", "uk", "dark", 390], ["other", "en", "light", 1440]] as const) {
+        const session = fixture.sessions[actor === "owner" ? 0 : actor === "member" ? 1 : 2]!;
+        for (const [i, report] of reports.entries()) {
+          const query = new URLSearchParams({ case: "document-links", lang, cwd: scratch, parent: scratch, evidenceReport: `${report}#seedlings`, reportLabel: "Saved report" });
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?${query}`, { width, height: 844 }, theme, lang, "no-preference", width === 390);
+          await context.addCookies([{ name: MEMBER_COOKIE, value: session, url: served.base }]);
+          try {
+            const start = reads.length;
+            const initial = page.url();
+            const link = page.getByRole("link", { name: "Saved report", exact: true });
+            if (width === 390) await link.tap();
+            else await link.click();
+            const pane = page.locator("[data-artifact-preview]");
+            if (actor === "other") {
+              await pane.getByText(translate(lang, "preview.denied"), { exact: true }).waitFor();
+              expect(reads.slice(start)).toEqual([{ file: report, meta: true, status: 403 }]);
+            } else {
+              const section = pane.getByRole("heading", { name: "Seedlings" });
+              await section.waitFor();
+              await page.waitForFunction(() => (document.querySelector("[data-md-scroll]")?.scrollTop ?? 0) > 0);
+              expect(await pane.getByText("Three trays.").count()).toBe(1);
+              expect(await pane.locator('[data-preview-mode="rendered"]').getAttribute("aria-pressed")).toBe("true");
+              expect(reads.slice(start)).toEqual([{ file: report, meta: true, status: 200 }, { file: report, meta: false, status: 206 }]);
+              await pane.getByRole("link", { name: "See notes" }).click();
+              expect(await section.getAttribute("data-md-anchor")).toBe("seedlings");
+              expect(reads.length).toBe(start + 2);
+              await page.screenshot({ path: path.join(out, `${actor}-${i + 1}.png`) });
+              await pane.getByRole("link", { name: "Read the appendix" }).click();
+              await pane.getByRole("heading", { name: "Water" }).waitFor();
+              expect(await pane.getByText("Water each tray.").count()).toBe(1);
+              const appendix = path.join(path.dirname(report), "appendix.md");
+              expect(reads.slice(start + 2)).toEqual([{ file: appendix, meta: true, status: 200 }, { file: appendix, meta: false, status: 206 }]);
+            }
+            expect(page.url()).toBe(initial);
+            expect(context.pages()).toHaveLength(1);
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally {
+      await browser?.close();
+      sockets.close();
+      served.stop();
+      fixture.close();
+      if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+      else process.env.LLV_STATE_DIR = previousState;
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   browserTest("evidence HTML opens a sandboxed report only after a message link is activated", async () => {
     const { NextRequest } = await import("next/server");
     const { GET: artifact } = await import("@/app/api/artifact/route");
