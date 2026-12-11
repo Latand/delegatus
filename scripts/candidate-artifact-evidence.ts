@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { arch, cpus, release, totalmem } from "node:os";
 import path from "node:path";
 import {
@@ -34,6 +34,8 @@ import {
 import { CANDIDATE_CONFIRMATION_PAIRS, candidateTimingComparison, candidateTimingVector, type CandidateBreach } from "../src/runtime-host/candidatePerformanceMetrics";
 
 const QUOTA = { cpus: 4, memoryGiB: 12, network: "none" } as const;
+// Hosted attempts with the indexed delivery census finished in 270–294 seconds
+// (runs 48702705129 and 48729142949). The previous census could exhaust ten minutes.
 const MEASUREMENT_TIMEOUT_MS = 600_000;
 const PREFLIGHT_TIMEOUT_MS = 600_000;
 const BUILD_TIMEOUT_MS = 1_500_000;
@@ -184,22 +186,18 @@ function childEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function command(argv: string[], timeoutMs = 30_000, options: { output?: string; live?: boolean } = {}): Promise<string> {
-  const output = options.output === undefined ? undefined : Bun.file(options.output);
+async function command(argv: string[], timeoutMs = 30_000, options: { live?: boolean } = {}): Promise<string> {
   const child = Bun.spawn(argv, {
-    stdout: output ?? (options.live ? "inherit" : "pipe"), stderr: "inherit", env: childEnvironment(),
+    stdout: options.live ? "inherit" : "pipe", stderr: "inherit", env: childEnvironment(),
   });
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
   try {
     const [code, text] = await Promise.all([child.exited, child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : ""]);
-    if (timedOut) throw new ArtifactCommandTimeout();
+    if (timedOut) throw new Error("artifact command reached its deadline");
     if (code !== 0) throw new Error(`${argv[0]} ${argv[1]} exited ${code}`);
     return text.trim();
   } finally { clearTimeout(timer); }
-}
-class ArtifactCommandTimeout extends Error {
-  constructor() { super("artifact command reached its deadline"); }
 }
 
 async function git(...args: string[]): Promise<string> {
@@ -244,6 +242,39 @@ async function buildImage(binding: CandidateArtifactBinding, scratch: string, sa
   }
 }
 
+export async function runArtifactScenario(
+  argv: string[], output: string, removeContainer: () => Promise<unknown>,
+  deadline = AbortSignal.timeout(MEASUREMENT_TIMEOUT_MS),
+): Promise<Pick<Measurement, "report" | "failure">> {
+  // Both attached streams go straight to the attempt file while the container runs.
+  const logFd = openSync(output, "w");
+  try {
+    let exitedCleanly = false;
+    try {
+      const child = Bun.spawn(argv, {
+        stdout: logFd, stderr: logFd, signal: deadline, killSignal: "SIGKILL", env: childEnvironment(),
+      });
+      exitedCleanly = await child.exited === 0;
+    } catch { /* An unsuccessful scenario can still supply an explanatory refusal. */ }
+    if (deadline.aborted) {
+      const failure = { kind: "deadline", text: "the artifact scenario reached its deadline" } as const;
+      try {
+        writeSync(logFd, `\n[candidate artifact] ${failure.text}\n`);
+      } finally {
+        await removeContainer().catch(() => undefined);
+      }
+      return { report: null, failure };
+    }
+    try {
+      const report = parseCandidatePerformanceReport(readFileSync(output, "utf8"));
+      if (exitedCleanly || !report.ok) return { report };
+    } catch { /* Progress and partial load checkpoints cannot supply a verdict. */ }
+    return { report: null, failure: { kind: "state", text: "the artifact scenario exited without a readable report" } };
+  } finally {
+    closeSync(logFd);
+  }
+}
+
 async function runImage(image: GateImage, confirm: boolean, output: string): Promise<Measurement> {
   const startedAt = new Date().toISOString();
   const started = performance.now();
@@ -252,29 +283,11 @@ async function runImage(image: GateImage, confirm: boolean, output: string): Pro
     return { startedAt, durationMs: duration(), preflightTimedOut: true, report: null };
   }
   const name = `candidate-evidence-${randomUUID()}`;
-  let launchError: unknown;
-  try {
-    await command(candidatePerformanceDockerArgs(image.id, [
-      "--name", name, "--cpus", String(QUOTA.cpus), "--memory", `${QUOTA.memoryGiB}g`, "--memory-swap", `${QUOTA.memoryGiB}g`,
-    ]), MEASUREMENT_TIMEOUT_MS, { output });
-  } catch (error) {
-    launchError = error;
-    if (error instanceof ArtifactCommandTimeout) {
-      await command(["docker", "container", "rm", "--force", name]).catch(() => undefined);
-    }
-  }
-  try {
-    const report = parseCandidatePerformanceReport(readFileSync(output, "utf8"));
-    if (launchError && report.ok) throw launchError;
-    return { startedAt, durationMs: duration(), report };
-  } catch {
-    const timedOut = launchError instanceof ArtifactCommandTimeout;
-    return {
-      startedAt, durationMs: duration(), report: null,
-      failure: timedOut ? { kind: "deadline", text: "the artifact scenario reached its deadline" }
-        : { kind: "state", text: "the artifact scenario exited without a readable report" },
-    };
-  }
+  const result = await runArtifactScenario(candidatePerformanceDockerArgs(image.id, [
+    "--name", name, "--cpus", String(QUOTA.cpus), "--memory", `${QUOTA.memoryGiB}g`, "--memory-swap", `${QUOTA.memoryGiB}g`,
+    "-e", "LLV_CANDIDATE_PERFORMANCE_PROGRESS=1",
+  ]), output, () => command(["docker", "container", "rm", "--force", name]));
+  return { startedAt, durationMs: duration(), ...result };
 }
 
 function producerFromEnvironment(): CandidateArtifactProducer {
