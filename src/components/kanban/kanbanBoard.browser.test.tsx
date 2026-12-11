@@ -54317,14 +54317,18 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
    * rail). The layout is the desktop one from 640 px up; 768, 1100 and 1440 px
    * are drawn here, 390 and 600 px by the phone driver
    * (`src/components/mobile/issue1671Evidence.browser.test.tsx`).
-   * Three states per frame: a project open, the Overview, and the Legatus screen.
+   * Four states per frame: a project open, the Overview, the Legatus screen, and
+   * a project open while no project in the rail works (`idle=1`) and Legatus
+   * still counts the orchestrator working on a linked machine.
    *
    * Each frame is read before it is shot, from text ranges and boxes:
    *  - Overview, Legatus and New agent have one height and one left edge, and
    *    their labels start on one edge and are whole;
    *  - the line is 1 px, drawn in a colour other than the rail's, hidden from
    *    assistive technology, and stands 6 px under the group and 6 px above the list;
-   *  - the Overview and Legatus numbers stand in the columns the project rows use;
+   *  - the Overview and Legatus numbers stand in the columns the project rows use,
+   *    the waiting column and the working column both, including when only
+   *    Legatus opens the working column;
    *  - `aria-current` is on Overview, or on Legatus, or on neither, and never on New agent;
    *  - the rail does not scroll sideways, whatever the second project is called.
    *
@@ -54336,7 +54340,7 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
    */
   const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "sidebar-group");
 
-  browserTest("the group and its line at 768, 1100 and 1440 px, uk and en, light and dark, with a long project name and Legatus's counts", async () => {
+  browserTest("the group and its line at 768, 1100 and 1440 px, uk and en, light and dark, with a long project name and Legatus's counts, and with every project idle", async () => {
     const work = path.resolve(".artifacts/sidebar-group-bundle");
     fs.mkdirSync(work, { recursive: true });
     fs.mkdirSync(OUT, { recursive: true });
@@ -54345,9 +54349,9 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
     try {
-      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [768, 1100, 1440] as const) for (const state of ["project", "overview", "legatus"] as const) {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [768, 1100, 1440] as const) for (const state of ["project", "overview", "legatus", "idle"] as const) {
         const name = `${width}-${lang}-${theme}-${state}`;
-        const query = `lang=${lang}&legatus=normal&scenario=forms&forms=2&longName=1${state === "overview" ? "&overview=1" : ""}`;
+        const query = `lang=${lang}&legatus=normal&scenario=forms&forms=2&longName=1${state === "overview" ? "&overview=1" : ""}${state === "idle" ? "&idle=1" : ""}`;
         const opened = await openFixture(browser, `${server.base}?${query}`, { width, height: 900 }, theme, lang, "reduce");
         try {
           const page = opened.page;
@@ -54386,15 +54390,18 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
               const markBox = box(mark);
               return mark && markBox ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...markBox } : null;
             };
-            const needsLeft = (row: Element | null) => {
-              const slot = row?.querySelector('[data-rail-slot="needs"]') ?? null;
-              return slot ? round(slot.getBoundingClientRect().left) : null;
+            const slotLeft = (slot: "needs" | "live") => (row: Element | null) => {
+              const element = row?.querySelector(`[data-rail-slot="${slot}"]`) ?? null;
+              return element ? round(element.getBoundingClientRect().left) : null;
             };
+            const needsLeft = slotLeft("needs");
+            const liveLeft = slotLeft("live");
             const row = (selector: string) => {
               const element = document.querySelector(selector);
               return {
                 box: box(element), current: element?.getAttribute("aria-current") ?? null, label: label(element), icon: icon(element),
                 needsLeft: needsLeft(element), number: element?.querySelector("[data-rail-needs]")?.textContent?.replace(/\D+/g, "") ?? null,
+                liveLeft: liveLeft(element), working: element?.querySelector("[data-rail-live]")?.textContent?.replace(/\D+/g, "") ?? null,
               };
             };
             const rail = document.querySelector("aside[data-project-rail]")!;
@@ -54440,6 +54447,9 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
                 count: document.querySelectorAll("[data-rail-system-divider]").length,
               },
               projectNeedsLeft: [...rail.querySelectorAll("[data-rail-row]")].filter((element) => element.querySelector("[data-rail-needs]")).map(needsLeft),
+              /* Every project row that keeps a working column, with a number in it or empty beside its waiting one. */
+              projectLiveLeft: [...rail.querySelectorAll("[data-rail-row]")].map(liveLeft).filter((left) => left !== null),
+              projectsWorking: [...rail.querySelectorAll("[data-rail-row]")].filter((element) => element.querySelector("[data-rail-live]")).length,
               projectNameLeft: names.length ? round(Math.min(...names.map((element) => {
                 const range = document.createRange();
                 range.selectNodeContents(element);
@@ -54481,6 +54491,16 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
           if (reading.newAgent.slots !== 0) fail(`New agent carries ${reading.newAgent.slots} number columns`);
           const columns = [reading.overview.needsLeft, reading.legatus.needsLeft, ...reading.projectNeedsLeft];
           if (columns.some((left) => left === null) || Math.max(...columns as number[]) - Math.min(...columns as number[]) > 1) fail(`the waiting numbers stand at ${JSON.stringify(columns)}`);
+          /* The working column: Overview and Legatus both keep it or both leave it out, and every row that keeps one draws it at one left edge. */
+          const liveColumns = [reading.overview.liveLeft, reading.legatus.liveLeft, ...reading.projectLiveLeft];
+          const liveKept = liveColumns.filter((left): left is number => left !== null);
+          if ((reading.overview.liveLeft === null) !== (reading.legatus.liveLeft === null) || (liveKept.length > 0 && Math.max(...liveKept) - Math.min(...liveKept) > 1)) fail(`the working columns stand at ${JSON.stringify(liveColumns)}`);
+          /* `idle`: no project works and only Legatus's number opens the working column, beside a project row that waits. */
+          if (state === "idle") {
+            if (reading.projectsWorking !== 0 || reading.overview.working !== null) fail(`idle, yet ${reading.projectsWorking} project rows and Overview «${reading.overview.working}» count working agents`);
+            if (!reading.legatus.working || Number(reading.legatus.working) < 1) fail(`idle, and Legatus counts «${reading.legatus.working}» working`);
+            if (reading.projectNeedsLeft.length < 1) fail("idle, and no project row carries a waiting number to stand beside");
+          }
           /* The current page. */
           const current = { overview: reading.overview.current, legatus: reading.legatus.current, newAgent: reading.newAgent.current };
           const expected = { overview: state === "overview" ? "page" : null, legatus: state === "legatus" ? "page" : null, newAgent: null };
@@ -54507,5 +54527,5 @@ describe("the sidebar group under Overview: Legatus, New agent and the thin line
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), `${JSON.stringify(readings, null, 2)}\n`);
     } finally { await browser.close(); server.stop(); }
     expect(failures).toEqual([]);
-  }, 900_000);
+  }, 1_200_000);
 });

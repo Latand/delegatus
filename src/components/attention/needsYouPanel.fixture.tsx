@@ -12,6 +12,9 @@
  *   &overview=1           the Overview instead of the delegatus board
  *   &longName=1           the rail's second project carries a name longer than the rail,
  *                         so the group under Overview is read beside one
+ *   &idle=1               no conversation on this machine is working, Legatus's own seat
+ *                         aside: Legatus still counts the orchestrators working on the
+ *                         linked machines, which have no file here
  *   &done=1               «Готово» pinned above the decisions and the report log (docs/design/done-section.md):
  *                         a visible change with its before/after, a deploy, a
  *                         publication, ten technical fixes, three without a PR,
@@ -96,7 +99,10 @@ function conversation(project: string, title: string, over: Record<string, unkno
   } as unknown as FileEntry);
   return path;
 }
-const working = (ago: number) => ({ activity: "live", proc: "running", pid: 5_000 + seq, mtime: now - 20, lastTurn: { startedAt: (now - ago) * 1_000, endedAt: null }, lastAgentWorkAt: (now - 20) * 1_000 });
+const turnRunning = (ago: number) => ({ activity: "live", proc: "running", pid: 5_000 + seq, mtime: now - 20, lastTurn: { startedAt: (now - ago) * 1_000, endedAt: null }, lastAgentWorkAt: (now - 20) * 1_000 });
+/* Under `idle` a conversation that would be working stands quiet since that time instead, as a passed stage's does. */
+const PROJECTS_IDLE = params.has("idle");
+const working = (ago: number) => (PROJECTS_IDLE ? { mtime: now - ago, lastAgentWorkAt: (now - ago) * 1_000 } : turnRunning(ago));
 /* A worker a seat or a lane started carries its delegation depth; a seat is a root. */
 const role = (roleId: string) => ({ durableLineage: { kind: "spawn", role: roleId, ...(roleId === "orchestrator" ? {} : { depth: 1 }), memberships: [] } });
 
@@ -499,7 +505,7 @@ NAMES[LEGATUS_KEY] = "legatus";
 /* A running Legatus is in a turn in every state that has a seat, with its context read, so the
    seat says what the operator asks of it («is it working?») on both surfaces. */
 const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_STATE !== "member"
-  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...working(LEGATUS_STATE === "empty" ? 40 : 95),
+  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...turnRunning(LEGATUS_STATE === "empty" ? 40 : 95),
     ctx: { usedTokens: 310_000, windowTokens: 1_000_000, pct: 31, confidence: "exact" } })
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;

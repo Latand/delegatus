@@ -189,17 +189,62 @@ for (const [lang, width] of [["en", 1280], ["uk", 1280], ["en", 390], ["uk", 390
   });
 }
 
-test("the Legatus and Overview numbers stand in the columns the project rows use", () => {
-  const host = renderRail({ system: rows({ needs: 3, working: 2 }) });
-  const slotClasses = (row: HTMLElement) => ["needs", "live"].map((slot) => row.querySelector(`[data-rail-slot="${slot}"]`)?.className ?? null);
-  const projectRow = query(host, '[data-rail-project="CelestiaCompose"]')!;
-  expect(slotClasses(projectRow)[0]).not.toBeNull();
-  expect(slotClasses(legatus(host))[0]).toBe(slotClasses(projectRow)[0]);
-  expect(slotClasses(overview(host))[0]).toBe(slotClasses(projectRow)[0]);
-  expect(legatus(host).querySelector("[data-rail-needs]")?.textContent).toContain("3");
-  expect(legatus(host).querySelector("[data-rail-live]")?.textContent).toContain("2");
-  /* New agent carries no number and no columns. */
-  expect(newAgent(host).querySelector("[data-rail-slot]")).toBeNull();
+/* Every row draws its marks at fixed distances from its right edge, so two rows
+   with the same slot sequence put each number in the same column. The age slot
+   is the project rows' own; Overview and Legatus close on an unnamed one. */
+const markSlots = (row: HTMLElement) => ([...row.querySelectorAll("[data-rail-slot]")] as unknown as HTMLElement[])
+  .filter((slot) => slot.getAttribute("data-rail-slot") !== "age")
+  .map((slot) => `${slot.getAttribute("data-rail-slot")}|${slot.className}`);
+const markText = (row: HTMLElement) => ([...row.querySelectorAll("[data-rail-slot]")] as unknown as HTMLElement[])
+  .filter((slot) => slot.getAttribute("data-rail-slot") !== "age")
+  .map((slot) => `${slot.getAttribute("data-rail-slot")}:${slot.textContent}`);
+/** harbor-docs with one agent whose turn is running now. */
+const liveHarbor: FileEntry = { ...fileEntry("harbor-docs"), path: "/sessions/harbor-live.jsonl", name: "harbor-live.jsonl", mtime: 1_990, activity: "live" };
+
+for (const state of [
+  {
+    /* The reviewed state: no project in the list works, two orchestrators do.
+       Legatus's own project is filtered out of the list and a remote seat has
+       no local file, so nothing below opens the working column for it. */
+    name: "idle projects, Legatus working and waiting",
+    files, system: { needs: 3, working: 2 },
+    overview: ["needs:2", "live:"], legatus: ["needs:3", "live:2"], waiting: ["needs:2", "live:"],
+  },
+  {
+    name: "idle projects, Legatus working, nothing waits on Legatus",
+    files, system: { needs: 0, working: 2 },
+    overview: ["needs:2", "live:"], legatus: ["needs:", "live:2"], waiting: ["needs:2", "live:"],
+  },
+  {
+    name: "idle projects and an idle Legatus",
+    files, system: { needs: 0, working: 0 },
+    overview: ["needs:2"], legatus: ["needs:"], waiting: ["needs:2"],
+  },
+  {
+    name: "a project working, Legatus idle",
+    files: [...files, liveHarbor], system: { needs: 0, working: 0 },
+    overview: ["needs:2", "live:1"], legatus: ["needs:", "live:"], waiting: ["needs:2", "live:"],
+  },
+] as const) {
+  test(`${state.name}: Overview, Legatus and a waiting project row draw the same columns`, () => {
+    const host = renderRail({ files: [...state.files], system: rows(state.system) });
+    const waitingRow = query(host, '[data-rail-project="CelestiaCompose"]')!;
+    expect(markText(overview(host))).toEqual([...state.overview]);
+    expect(markText(legatus(host))).toEqual([...state.legatus]);
+    expect(markText(waitingRow)).toEqual([...state.waiting]);
+    /* Same slots, same widths, same order on all three rows. */
+    expect(markSlots(legatus(host))).toEqual(markSlots(waitingRow));
+    expect(markSlots(overview(host))).toEqual(markSlots(waitingRow));
+    /* New agent carries no number and no columns. */
+    expect(newAgent(host).querySelector("[data-rail-slot]")).toBeNull();
+  });
+}
+
+test("without the system group the rail's columns follow the projects alone", () => {
+  /* The same idle list that opens a working column for a working Legatus opens none without one. */
+  const host = renderRail();
+  expect(markText(overview(host))).toEqual(["needs:2"]);
+  expect(markText(query(host, '[data-rail-project="CelestiaCompose"]')!)).toEqual(["needs:2"]);
 });
 
 test("only the screen on show is the current page, and New agent is never current", () => {

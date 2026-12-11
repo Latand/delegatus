@@ -139,10 +139,10 @@ function LiveMark({ count }: { count: number }) {
 
 /**
  * The two marks of a row, each in a column of its own, so "waiting" and
- * "working" are read down the list. A column exists while some project carries
- * its mark. `own`: a project row gives its name the columns it does not use
- * itself; the marks stand at fixed distances from the row's right edge, so a
- * waiting mark keeps the working column to its right.
+ * "working" are read down the list. A column exists while some project, or
+ * Legatus, carries its mark. `own`: a project row gives its name the columns it
+ * does not use itself; the marks stand at fixed distances from the row's right
+ * edge, so a waiting mark keeps the working column to its right.
  */
 function MarkColumns({ needs, live, anyNeeds, anyLive, own = false }: { needs: number; live: number; anyNeeds: boolean; anyLive: boolean; own?: boolean }) {
   return (
@@ -265,7 +265,16 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
     if (mobileFirstRun) setCreateOpen(true);
   }
 
-  const columns = { anyNeeds: totalAttention > 0, anyLive: totalLive > 0 };
+  /* One column set for Overview, Legatus and every project row. Legatus counts
+     seats the list does not show (its own project is filtered out above and a
+     remote seat has no local file), so its numbers open a column too: with
+     every project idle and two orchestrators working, a project row waiting on
+     the operator keeps an empty working column, and its waiting number stays
+     under Legatus's. */
+  const columns = {
+    anyNeeds: totalAttention > 0 || (system?.needs ?? 0) > 0,
+    anyLive: totalLive > 0 || (system?.working ?? 0) > 0,
+  };
   /* An archived row is drawn as the quiet rows above it; its menu restores it instead of crowning it. */
   const railRow = (summary: ProjectSummary, pinnedMark = false) => (
     <RailRow
@@ -439,7 +448,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
                 <span data-rail-label="" className={`min-w-0 truncate text-[13px] ${system.legatusSelected ? "font-bold" : "font-semibold"}`}>{t("legatus.rail.row")}</span>
                 <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={14} /></span>
               </span>
-              <MarkColumns needs={system.needs} live={system.working} anyNeeds={columns.anyNeeds || system.needs > 0} anyLive={columns.anyLive || system.working > 0} />
+              <MarkColumns needs={system.needs} live={system.working} {...columns} />
               <span className={SLOT_AGE} data-rail-legatus-tick={system.tickTone ?? "none"}>{system.tickTone ? <SeatTickDot tone={system.tickTone} className="inline-block align-middle" /> : null}</span>
             </button>
             <button
