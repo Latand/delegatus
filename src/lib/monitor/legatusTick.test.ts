@@ -1,3 +1,5 @@
+// Set the isolated state roots before project modules resolve state at import time.
+import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { resumeLegatusMessages } from "@/app/api/conversation-host/legatusSeatMessage";
 import { legatusDispatchAllowed } from "./legatusRelay";
 import { onLegatusRelayChange } from "@/lib/orchestrator/seatChannelSignal";
@@ -5,7 +7,6 @@ import { deliverHeldStructuredMessage } from "@/lib/runtime/structuredMessageDel
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
-import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
