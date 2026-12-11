@@ -151,6 +151,10 @@ export class TtsRequestError extends Error {
     super(provider ?? `TTS request failed (${status})`);
     this.name = "TtsRequestError";
   }
+
+  get connectionFailed(): boolean {
+    return this.provider === null && (this.status === 0 || this.status >= 500);
+  }
 }
 
 /** Audio that arrived but would not play — a blocked autoplay, a dead source. */
@@ -167,6 +171,26 @@ export class TtsPlaybackError extends Error {
    playback the operator already paid for. */
 const RETRY_ON_BUSY = 3;
 const BUSY_BACKOFF_MS = 400;
+const RETRY_ON_CONNECTION_FAILURE = 2;
+const CONNECTION_BACKOFF_MS = 250;
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) {
+      signal.removeEventListener("abort", abort);
+      abort();
+    }
+  });
+}
 
 function base64ToBlob(base64: string, type: string): Blob {
   const binary = atob(base64);
@@ -177,12 +201,64 @@ function base64ToBlob(base64: string, type: string): Blob {
 
 async function providerError(response: Response): Promise<TtsRequestError> {
   try {
-    const body = (await response.json()) as { error?: unknown; code?: unknown };
+    const body = (await response.json()) as { error?: unknown; code?: unknown; voice?: unknown } | null;
     return new TtsRequestError(response.status,
-      typeof body.error === "string" && body.error ? body.error : null,
-      typeof body.code === "string" ? body.code : undefined);
+      typeof body?.error === "string" && body.error ? body.error : null,
+      typeof body?.code === "string" ? body.code : undefined,
+      typeof body?.voice === "string" ? body.voice : undefined);
   } catch {
     return new TtsRequestError(response.status, null);
+  }
+}
+
+/** Retry before consuming an audio response. PCM playback can start as soon
+ * as it receives samples, so stream failures must never replay a chunk. */
+export async function fetchTtsChunk(
+  text: string,
+  signal: AbortSignal,
+  mode?: "pcm",
+  sleep: (ms: number) => Promise<void> = (ms) => abortableDelay(ms, signal),
+): Promise<Response> {
+  const body = JSON.stringify({ text, mode });
+  let busyRetries = 0;
+  let connectionRetries = 0;
+  for (;;) {
+    signal.throwIfAborted();
+    let response: Response;
+    try {
+      response = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      if (connectionRetries === RETRY_ON_CONNECTION_FAILURE) throw new TtsRequestError(0, null);
+      await sleep(CONNECTION_BACKOFF_MS * ++connectionRetries);
+      continue;
+    }
+    if (signal.aborted) {
+      void response.body?.cancel().catch(() => undefined);
+      signal.throwIfAborted();
+    }
+    if (response.ok) return response;
+    let delay: number;
+    if (response.status === 429 && busyRetries < RETRY_ON_BUSY) {
+      busyRetries += 1;
+      const raw = response.headers.get("retry-after");
+      const seconds = raw && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : 1;
+      delay = mode === "pcm" ? Math.min(60, Math.max(1, seconds)) * 1000 : BUSY_BACKOFF_MS * busyRetries;
+    } else if ([502, 503, 504].includes(response.status) && connectionRetries < RETRY_ON_CONNECTION_FAILURE) {
+      delay = CONNECTION_BACKOFF_MS * ++connectionRetries;
+    } else {
+      const error = await providerError(response);
+      signal.throwIfAborted();
+      throw error;
+    }
+    await response.body?.cancel().catch(() => undefined);
+    await sleep(delay);
   }
 }
 
@@ -209,31 +285,17 @@ export function billedVoice(response: Response): VoiceKey | null {
 export async function synthesizeChunk(
   text: string,
   signal: AbortSignal,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep?: (ms: number) => Promise<void>,
 ): Promise<SynthesizedSpeech> {
-  for (let attempt = 0; ; attempt += 1) {
-    const response = await fetch("/api/tts", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
-      signal,
-    });
-    if (response.status === 429 && attempt < RETRY_ON_BUSY) {
-      await response.body?.cancel();
-      await sleep(BUSY_BACKOFF_MS * (attempt + 1));
-      if (signal.aborted) throw new DOMException("aborted", "AbortError");
-      continue;
-    }
-    if (!response.ok) throw await providerError(response);
-    const voice = billedVoice(response);
-    const contentType = response.headers.get("content-type") ?? "";
-    if (contentType.includes("application/json")) {
-      const payload = (await response.json()) as { audio?: string; contentType?: string; alignment?: ProviderAlignment | null };
-      if (!payload.audio) throw new TtsRequestError(response.status, null);
-      return { blob: base64ToBlob(payload.audio, payload.contentType || "audio/mpeg"), alignment: payload.alignment ?? null, voice };
-    }
-    return { blob: await response.blob(), alignment: null, voice };
+  const response = await fetchTtsChunk(text, signal, undefined, sleep);
+  const voice = billedVoice(response);
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const payload = (await response.json()) as { audio?: string; contentType?: string; alignment?: ProviderAlignment | null };
+    if (!payload.audio) throw new TtsRequestError(response.status, null);
+    return { blob: base64ToBlob(payload.audio, payload.contentType || "audio/mpeg"), alignment: payload.alignment ?? null, voice };
   }
+  return { blob: await response.blob(), alignment: null, voice };
 }
 
 export interface SessionPosition {

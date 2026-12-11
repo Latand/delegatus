@@ -348,6 +348,11 @@ export function serveViewerLocalEntry(
     const headers = forwardedHeaders(request.headers);
     const credential = vouchedCredential(target, request.headers);
     if (credential !== null) headers.authorization = `Bearer ${credential}`;
+    const reportBadGateway = (code: string) => {
+      const requestTarget = request.url ?? "";
+      const pathname = requestTarget.startsWith("/") ? requestTarget.split(/[?#]/, 1)[0] : URL.parse(requestTarget)?.pathname;
+      reportOnce(`[runtime host] local entry 502 code=${code} method=${request.method ?? "UNKNOWN"} path=${JSON.stringify(pathname ?? "/")}`);
+    };
     const upstream = http.request({
       ...endpointAddress(target),
       method: request.method,
@@ -355,14 +360,17 @@ export function serveViewerLocalEntry(
       headers,
     }, (upstreamResponse) => {
       upstreamResponse.on("error", () => response.destroy());
+      if (upstreamResponse.statusCode === undefined) reportBadGateway("MISSING_STATUS");
       response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.statusMessage, forwardedHeaders(upstreamResponse.headers));
       upstreamResponse.pipe(response);
     });
-    upstream.on("error", () => {
+    upstream.on("error", (error: NodeJS.ErrnoException) => {
+      if (response.destroyed) return;
       if (response.headersSent) {
         response.destroy();
         return;
       }
+      reportBadGateway(error.code ?? "UNKNOWN");
       response.writeHead(502, { connection: "close", "content-length": "0" });
       response.end();
     });

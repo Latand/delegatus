@@ -308,10 +308,12 @@ export function SpeakButton({ text: suppliedText = "", scope: explicitScope, hea
       },
       onError: (cause: unknown) => {
         if (cause instanceof TtsRequestError && cause.status === 409) void loadBackendInfo(true).catch(() => undefined);
-        /* The provider's own words when it refused; otherwise the failure is
-           the browser's (blocked or dead audio) or the network's. */
         const message = cause instanceof TtsRequestError
-          ? cause.code === "voice-not-found" ? t("tts.voiceNotFoundAlert", { provider: ttsProviderName(option.id), voice: cause.voice ?? option.voice, action: t(isMobile ? "tts.voiceChooseTouch" : "tts.voiceChooseMouse") }) : cause.code === "fishaudio-free-ended" ? t("tts.fishFreeEnded", { date: freeDate, action: choosePaid }) : cause.code === "fishaudio-free-refused" ? t("tts.fishFreeRefused", { action: choosePaid }) : cause.provider ?? t("tts.requestError", { status: cause.status })
+          ? cause.code === "voice-not-found" ? t("tts.voiceNotFoundAlert", { provider: ttsProviderName(option.id), voice: cause.voice ?? option.voice, action: t(isMobile ? "tts.voiceChooseTouch" : "tts.voiceChooseMouse") })
+            : cause.code === "fishaudio-free-ended" ? t("tts.fishFreeEnded", { date: freeDate, action: choosePaid })
+            : cause.code === "fishaudio-free-refused" ? t("tts.fishFreeRefused", { action: choosePaid })
+            : cause.connectionFailed ? t("tts.connectionFailed")
+            : cause.provider ?? t("tts.requestError", { status: cause.status })
           : cause instanceof TtsPlaybackError
             ? t("tts.playError")
             : t("tts.requestFailed");

@@ -38,7 +38,36 @@ function admitSynthesis(): (() => void) | null {
   };
 }
 
-function boundedAudioStream(body: ReadableStream<Uint8Array>, release: () => void, signal: AbortSignal, clientSignal: AbortSignal): ReadableStream<Uint8Array> {
+function diagnosticsForRequest() {
+  const started = performance.now();
+  let logged = false;
+  return {
+    backend: "unresolved" as TtsBackend | "unresolved",
+    textLength: 0,
+    failure(field: "upstreamStatus" | "status" | "exception", value: number | string) {
+      if (logged) return;
+      logged = true;
+      const elapsedMs = Math.round(performance.now() - started);
+      console.warn(`[tts] backend=${this.backend} ${field}=${value} elapsedMs=${elapsedMs} textLength=${this.textLength}`);
+    },
+  };
+}
+type TtsDiagnostics = ReturnType<typeof diagnosticsForRequest>;
+
+/** Log fixed class names only. Provider exceptions can include a URL or payload. */
+function exceptionName(error: unknown, clientSignal?: AbortSignal, upstreamSignal?: AbortSignal): string {
+  if (clientSignal?.aborted) return "AbortError";
+  if (upstreamSignal?.aborted) return "TimeoutError";
+  if (error instanceof Error) {
+    if (error.name === "AbortError" || error.name === "TimeoutError") return error.name;
+    if (error instanceof SyntaxError) return "SyntaxError";
+    if (error instanceof TypeError) return "TypeError";
+    return "Error";
+  }
+  return "UnknownError";
+}
+
+function boundedAudioStream(body: ReadableStream<Uint8Array>, release: () => void, signal: AbortSignal, clientSignal: AbortSignal, diagnostics: TtsDiagnostics): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let bytes = 0;
   let finished = false;
@@ -48,6 +77,7 @@ function boundedAudioStream(body: ReadableStream<Uint8Array>, release: () => voi
     start(controller) {
       abort = () => {
         if (finished) return;
+        diagnostics.failure("exception", exceptionName(signal.reason, clientSignal, signal));
         finish();
         void reader.cancel().catch(() => undefined);
         if (clientSignal.aborted) controller.close();
@@ -60,19 +90,29 @@ function boundedAudioStream(body: ReadableStream<Uint8Array>, release: () => voi
       try {
         const result = await reader.read();
         if (finished) return;
-        if (result.done) { finish(); controller.close(); return; }
+        if (result.done) {
+          if (bytes === 0) diagnostics.failure("exception", "EmptyAudioError");
+          finish(); controller.close(); return;
+        }
         bytes += result.value.byteLength;
         if (bytes > MAX_AUDIO_BYTES) {
+          diagnostics.failure("exception", "AudioSizeLimitError");
           finish(); void reader.cancel().catch(() => undefined);
           controller.error(new Error("TTS audio exceeded 32 MB")); return;
         }
         controller.enqueue(result.value);
       } catch (error) {
         if (finished) return;
+        diagnostics.failure("exception", exceptionName(error, clientSignal, signal));
         finish(); controller.error(error);
       }
     },
-    async cancel(reason) { finish(); await reader.cancel(reason); },
+    async cancel(reason) {
+      if (finished) return;
+      diagnostics.failure("exception", "AbortError");
+      finish();
+      await reader.cancel(reason);
+    },
   });
 }
 
@@ -134,26 +174,53 @@ function billedBy(backend: TtsBackend, option: TtsBackendOption, fast = false): 
   };
 }
 
-export async function GET(): Promise<NextResponse<{ available: boolean }>> {
-  const info = ttsBackendInfo();
-  return NextResponse.json({ available: info.options.find((option) => option.id === info.backend)?.available === true });
+export async function GET(req: NextRequest): Promise<NextResponse<{ available: boolean }>> {
+  const diagnostics = diagnosticsForRequest();
+  try {
+    const info = ttsBackendInfo();
+    diagnostics.backend = info.backend;
+    if (req.signal.aborted) diagnostics.failure("exception", "AbortError");
+    return NextResponse.json({ available: info.options.find((option) => option.id === info.backend)?.available === true });
+  } catch (error) {
+    diagnostics.failure("exception", exceptionName(error, req.signal));
+    throw error;
+  }
 }
 
 export async function POST(req: NextRequest): Promise<Response> {
+  const diagnostics = diagnosticsForRequest();
+  try {
+    const response = await postSpeech(req, diagnostics);
+    if (req.signal.aborted) diagnostics.failure("exception", "AbortError");
+    else if (!response.ok) diagnostics.failure("status", response.status);
+    return response;
+  } catch (error) {
+    diagnostics.failure("exception", exceptionName(error, req.signal));
+    throw error;
+  }
+}
+
+async function postSpeech(req: NextRequest, diagnostics: TtsDiagnostics): Promise<Response> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
 
   let parsed: unknown;
   try {
     parsed = await req.json();
-  } catch {
+  } catch (error) {
+    diagnostics.failure("exception", exceptionName(error, req.signal));
+    if (req.signal.aborted) return new Response(null, { status: 499 });
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return NextResponse.json({ error: "expected a JSON object" }, { status: 400 });
   }
+  const body = parsed as { text?: unknown; mode?: unknown };
+  if (typeof body.text === "string") diagnostics.textLength = body.text.length;
   const resolution = resolveService("read");
   const backend = resolution.effective;
+  diagnostics.backend = backend;
+  if (req.signal.aborted) return new Response(null, { status: 499 });
   const option = ttsBackendInfo(Date.now(), true).options.find(row => row.id === backend)!;
   const credential = resolution.apiKey;
   if (!credential) return NextResponse.json({ error: "text-to-speech is unavailable", keyPath: option.keyPath }, { status: 503 });
@@ -161,7 +228,6 @@ export async function POST(req: NextRequest): Promise<Response> {
     return NextResponse.json({ error: "Fish Audio's free model ended on 2026-11-30; choose S2.1 Pro (paid)", code: "fishaudio-free-ended" }, { status: 410 });
   }
 
-  const body = parsed as { text?: unknown; mode?: unknown };
   if (body.mode !== undefined && body.mode !== "soniox-pcm" && body.mode !== "pcm") return NextResponse.json({ error: "invalid speech mode" }, { status: 400 });
   const fast = body.mode === "soniox-pcm" || body.mode === "pcm";
   if ((fast && !isPcmTtsBackend(backend)) || ((backend === "openai" || backend === "fishaudio" || backend === "elevenlabs") && body.mode !== "pcm")) return NextResponse.json({ error: "speech backend changed; refresh configuration" }, { status: 409 });
@@ -181,44 +247,54 @@ export async function POST(req: NextRequest): Promise<Response> {
   if (!release) return NextResponse.json({ error: "another read-aloud is in progress" }, { status: 429 });
 
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]);
-  if (backend === "openai") {
-    try {
+  try {
+    if (backend === "openai") {
       const audio = await openAiRealtimeSpeech({ apiKey: credential, model: option.model, voice: option.voice, text, signal });
-      return new Response(boundedAudioStream(audio, release, signal, req.signal), {
+      return new Response(boundedAudioStream(audio, release, signal, req.signal, diagnostics), {
         headers: { "content-type": "audio/pcm", "cache-control": "no-store", ...billedBy(backend, option, true) },
       });
-    } catch {
-      release();
-      return req.signal.aborted ? new Response(null, { status: 499 }) : NextResponse.json({ error: "OpenAI TTS request failed" }, { status: 502 });
     }
-  }
-  const request = synthesisRequest(backend, option, credential, text, fast);
-  if (backend === "soniox") sonioxStarts.push(Date.now());
-  let upstream: Response;
-  try {
-    upstream = await fetch(request.url, {
+    const request = synthesisRequest(backend, option, credential, text, fast);
+    if (backend === "soniox") sonioxStarts.push(Date.now());
+    const upstream = await fetch(request.url, {
       method: "POST",
       headers: request.headers,
       body: request.body,
       signal,
     });
-  } catch {
+    if (signal.aborted) {
+      void upstream.body?.cancel().catch(() => undefined);
+      signal.throwIfAborted();
+    }
+    return await respondToUpstream(upstream, backend, option, credential, fast, signal, req.signal, release, diagnostics);
+  } catch (error) {
     release();
+    diagnostics.failure("exception", exceptionName(error, req.signal, signal));
     if (req.signal.aborted) return new Response(null, { status: 499 });
-    return NextResponse.json(
-      { error: `${backend} TTS request failed` },
-      { status: 502 },
-    );
+    return NextResponse.json({ error: `${backend === "openai" ? "OpenAI" : backend} TTS request failed` }, { status: 502 });
   }
+}
 
-  if (signal.aborted) { void upstream.body?.cancel().catch(() => undefined); release(); return new Response(null, { status: 499 }); }
+async function respondToUpstream(
+  upstream: Response,
+  backend: TtsBackend,
+  option: TtsBackendOption,
+  credential: string,
+  fast: boolean,
+  signal: AbortSignal,
+  clientSignal: AbortSignal,
+  release: () => void,
+  diagnostics: TtsDiagnostics,
+): Promise<Response> {
   if (!upstream.ok || !upstream.body) {
     const payload = upstream.body ? await readBounded(upstream.body, 8192, signal) : null;
+    signal.throwIfAborted();
+    diagnostics.failure("upstreamStatus", upstream.status);
     release();
     const refusal = voiceRefusal(backend, upstream.status, payload);
     if (refusal) return NextResponse.json({ error: `${backend} does not know voice «${option.voice}»`, code: "voice-not-found", voice: option.voice }, { status: 422 });
     const message = backend === "elevenlabs" ? providerErrorMessage(payload, credential) : null;
-    const status = ((backend === "soniox" && [400, 401, 402, 403, 429].includes(upstream.status)) || (["fishaudio", "elevenlabs"].includes(backend) && [400, 401, 402, 403, 404, 429].includes(upstream.status))) ? upstream.status : 502;
+    const status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
     return NextResponse.json({ error: message ?? `${backend} TTS failed (HTTP ${upstream.status})`, ...(backend === "fishaudio" && option.model === "s2.1-pro-free" && [402, 403, 404].includes(upstream.status) ? { code: "fishaudio-free-refused" } : {}) }, {
       status, headers: status === 429 ? { "retry-after": safeRetryAfter(upstream.headers.get("retry-after")) } : {},
     });
@@ -227,17 +303,19 @@ export async function POST(req: NextRequest): Promise<Response> {
   let contentType = upstream.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
   if ((backend === "fishaudio" || backend === "elevenlabs") && (contentType.startsWith("audio/") || contentType === "application/octet-stream")) contentType = "audio/pcm";
   if (!contentType.startsWith("audio/") || (fast && contentType !== "audio/pcm")) {
+    diagnostics.failure("upstreamStatus", upstream.status);
     void upstream.body.cancel().catch(() => undefined);
     release();
     return NextResponse.json({ error: `${backend} TTS returned invalid audio` }, { status: 502 });
   }
   const contentLength = Number(upstream.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > MAX_AUDIO_BYTES) {
+    diagnostics.failure("upstreamStatus", upstream.status);
     void upstream.body.cancel().catch(() => undefined);
     release();
     return NextResponse.json({ error: `${backend} TTS audio is too large` }, { status: 502 });
   }
-  const boundedBody = boundedAudioStream(upstream.body, release, signal, req.signal);
+  const boundedBody = boundedAudioStream(upstream.body, release, signal, clientSignal, diagnostics);
 
   return new Response(boundedBody, {
     headers: {
