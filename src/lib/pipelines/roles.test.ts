@@ -3,9 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { FRONTEND_GUIDANCE, listRoles, resolveRole, roleFenceBlock, roleScaffoldBody, validateRoleParams } from "@/lib/roles/registry";
-import { ROLE_VARIANT_IDS } from "@/lib/roles/types";
+import { ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { FRONTEND_GUIDANCE, listRoles, resolveRole, roleFenceBlock, roleScaffoldBody } from "@/lib/roles/registry";
+import { defaultRoleParameterValue } from "@/lib/roles/parameters";
+import { ROLE_VARIANT_IDS, type RoleDefinition, type RoleParamValues } from "@/lib/roles/types";
 import { VARIANT_PARAMS } from "@/lib/roles/paramConfig";
 import { MAX_SCAFFOLD_LENGTH, saveRoleOverrides } from "@/lib/roles/store";
 import { setMachineWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
@@ -244,45 +245,73 @@ test("operator role params substitute into the resolved prompt scaffold", () => 
 
 /* A stage stores its scaffold at the store cap (MAX_SCAFFOLD_LENGTH), and an
    older release refuses to load a longer one, so every shipped role and
-   variant fits whole, with room for the parameter values a seat passes; a
-   cut would drop the end of the working rules. */
+   variant stores whole: its full body and fences, untrimmed and under the cap,
+   with its default and with short text parameter values, in every option of
+   each select parameter (a builder in every mode and domain, which decide its
+   frontend guidance, rendered rules and visual self-check). A role with text
+   parameters keeps room for the values a seat passes; a cut would drop the end
+   of the working rules. */
 test("every shipped role and variant scaffold fits the stage cap untruncated", () => {
   const variants = Object.values(ROLE_VARIANT_IDS).flat().map((variant) => VARIANT_PARAMS[variant]);
+  const whole = (definition: RoleDefinition, values: RoleParamValues) => (definition.id === "orchestrator"
+    ? `${roleScaffoldBody(definition, values, "", true)}\n\n${ORCHESTRATOR_WITHOUT_MANDATE_RULES}`
+    : roleScaffoldBody(definition, values)) + roleFenceBlock(definition);
   for (const definition of ROLE_DEFAULTS) {
-    for (const params of [{}, { mode: "prototype" }, { mode: "apply-fixes", domain: "frontend" }, ...variants]) {
-      const scaffold = pipelineRoleLookup(definition.id, params as Record<string, string>)?.promptScaffold ?? "";
-      if (definition.id === "maintainer") continue; // not a pipeline role
-      expect(scaffold).toContain("16. Leave the checkout as you found it");
-      expect(MAX_SCAFFOLD_LENGTH - scaffold.length).toBeGreaterThan(200);
+    if (definition.id === "maintainer") continue; // not a pipeline role
+    const options = (key: string) => definition.parameters.find((parameter) => parameter.key === key)?.options ?? [];
+    const selects = definition.parameters.filter((parameter) => parameter.kind === "select")
+      .flatMap((parameter) => (parameter.options ?? []).map((option) => ({ [parameter.key]: option })));
+    const modes = definition.id === "builder"
+      ? options("mode").flatMap((mode) => options("domain").map((domain) => ({ mode, domain })))
+      : [];
+    const textKeys = definition.parameters.filter((parameter) => parameter.kind === "text").map((parameter) => parameter.key);
+    const short = Object.fromEntries(textKeys.map((key) => [key, "x"]));
+    const usual: RoleParamValues[] = [{}, ...variants];
+    const matrix: RoleParamValues[] = [...usual, ...selects, ...modes];
+    for (const chosen of matrix) {
+      for (const params of [chosen, { ...chosen, ...short }]) {
+        const values = Object.fromEntries(definition.parameters.map((parameter) => [parameter.key, params[parameter.key] ?? defaultRoleParameterValue(parameter)]));
+        const looked = pipelineRoleLookup(definition.id, params);
+        const scaffold = looked?.promptScaffold ?? "";
+        expect(looked?.parameterOverflow).toBeUndefined();
+        expect(scaffold).toBe(whole(definition, values));
+        expect(scaffold.length).toBeLessThanOrEqual(MAX_SCAFFOLD_LENGTH);
+        if (textKeys.length && usual.includes(params)) expect(MAX_SCAFFOLD_LENGTH - scaffold.length).toBeGreaterThan(200);
+      }
     }
   }
 });
 
-/* The roles a UI lane runs carry the rendered rules, the visual critic's
-   counted rules or the builders' self-check, and sit closest to the cap
-   (docs/design/visual-critic-slop-patterns.md §1.2). Each renders whole, with
-   its default and with short parameter values, in every mode it can take: a
-   builder in every mode and domain, the others in every option they select. */
-test("roles a UI lane runs render whole under the stage cap in every mode", () => {
-  for (const roleId of ["visual-critic", "architect", "reviewer", "builder"]) {
-    const definition = listRoles().find((role) => role.id === roleId)!;
-    const options = (key: string) => definition.parameters.find((parameter) => parameter.key === key)?.options ?? [];
-    const choices: Record<string, string>[] = roleId === "builder"
-      ? options("mode").flatMap((mode) => options("domain").map((domain) => ({ mode, domain })))
-      : definition.parameters.filter((parameter) => parameter.kind === "select")
-        .flatMap((parameter) => (parameter.options ?? []).map((option) => ({ [parameter.key]: option })));
-    const short = Object.fromEntries(definition.parameters.filter((parameter) => parameter.kind === "text").map((parameter) => [parameter.key, "x"]));
-    for (const chosen of [{}, ...choices]) {
-      for (const params of [chosen, { ...chosen, ...short }]) {
-        const values = validateRoleParams(definition, params, { requireRequired: false });
-        if (!values.ok) throw new Error(values.error);
-        const looked = pipelineRoleLookup(roleId, params);
-        expect(looked?.parameterOverflow).toBeUndefined();
-        /* Untrimmed: the stored scaffold is the whole body and its fences. */
-        expect(looked?.promptScaffold).toBe(roleScaffoldBody(definition, values.value) + roleFenceBlock(definition));
-        expect(looked!.promptScaffold!.length).toBeLessThanOrEqual(MAX_SCAFFOLD_LENGTH);
-      }
+/* The builder's visual self-check arrived after operators had saved builder
+   overrides. One that fit the cap without the check still stores whole and
+   leaves the check out; one too long even without it is trimmed exactly as it
+   was before the check existed. */
+test("a builder override that fit before the visual self-check still stores whole", () => {
+  const previous = process.env.LLV_STATE_DIR;
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-roles-self-check-"));
+  process.env.LLV_STATE_DIR = sandbox;
+  try {
+    const stock = ROLE_DEFAULTS.find((role) => role.id === "builder")!;
+    const params = { mode: "plain", domain: "frontend" };
+    const values = Object.fromEntries(stock.parameters.map((parameter) => [parameter.key, params[parameter.key as keyof typeof params] ?? defaultRoleParameterValue(parameter)]));
+    const budget = MAX_SCAFFOLD_LENGTH - roleFenceBlock(stock).length;
+    const plain = roleScaffoldBody(stock, values, "", false, false).length;
+    expect(roleScaffoldBody(stock, values).length).toBeGreaterThan(plain + 100);
+    for (const spare of [100, -50]) {
+      saveRoleOverrides({ builder: { promptScaffold: `${"p".repeat(budget - plain - spare - 2)}\n\n${stock.promptScaffold}` } });
+      const saved = listRoles().find((role) => role.id === "builder")!;
+      const withoutCheck = roleScaffoldBody(saved, values, "", false, false);
+      expect(roleScaffoldBody(saved, values).length).toBeGreaterThan(budget);
+      const looked = pipelineRoleLookup("builder", params);
+      expect(looked?.parameterOverflow).toBeUndefined();
+      expect(looked?.promptScaffold).toBe(withoutCheck.slice(0, budget) + roleFenceBlock(saved));
+      expect(looked!.promptScaffold!.length).toBe(Math.min(MAX_SCAFFOLD_LENGTH, withoutCheck.length + roleFenceBlock(saved).length));
+      if (spare > 0) expect(withoutCheck.length).toBe(budget - spare);
     }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
 

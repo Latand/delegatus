@@ -677,6 +677,18 @@ The text carries E1 and E2 in its opening clause and the per-rule exemptions
 of §3.2 in items (1) and (2) and its last sentence. The critic names the
 exemption it applies.
 
+**As built (2026-12-11).** The shipped rubric (`VISUAL_CRITIC_CLASSES` in
+`src/lib/roles/defaults.ts`) states every rule with its §3.2 threshold and
+exemptions, and the critic counts from frames and existing driver readings.
+The quoted text above is the shorter first draft. The reference step names
+how to read the round (`read_prototype_review` with the task's `taskId`) and
+allows a pixel verdict only for an R1 pair (§4.4). The frame-naming sentence
+reaches only the stages of a lane with a prototype-mode Builder. In that lane,
+the critic reads `today/` as its base frames for rules (8) and (12). The
+pipeline lookup leaves the builder self-check out of a stored builder override
+that fits the cap only without it. The critic's stored scaffold is 11,913 of
+12,000 characters.
+
 ### 5.6 What a build lane changes, and its checks
 
 | File | Change |
