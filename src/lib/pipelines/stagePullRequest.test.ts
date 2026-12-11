@@ -51,6 +51,7 @@ test.each([undefined, "Keep GitHub publications in English"])("PR creation deriv
     const p = await f.finish();
     const create = f.calls.find(args => args[0] === "pr" && args[1] === "create")!;
     expect(create[create.indexOf("--title") + 1]).toBe(override ?? "Stage implementation summary.");
+    expect(create).toContain("--draft");
     expect(p.task).toBe("Виправити публікацію результатів");
     expect(f.body()).toBe("Stage implementation summary.");
   } finally { f.close(); }
@@ -94,6 +95,7 @@ test("C: controller creates and links a delivery PR before advancing to review",
     expect(p.cursor?.stageId).toBe("review");
     const create = f.calls.find(a => a[1] === "create")!;
     expect(create).toContain("--body-file"); expect(create[create.indexOf("--head") + 1]).toBe(p.branch);
+    expect(create).toContain("--draft");
     expect(create[create.indexOf("--base") + 1]).toBe(p.baseBranch);
   } finally { f.close(); }
 });
@@ -165,6 +167,7 @@ test.each(["main", "release"])("publication creates a PR against its configured 
       if (args[1] === "create") {
         expect(args[args.indexOf("--base") + 1]).toBe(base);
         expect(args[args.indexOf("--head") + 1]).toBe(f.row.headRefName);
+        expect(args).toContain("--draft");
         exists = true;
         return { code: 0, stdout: "", stderr: "" };
       }

@@ -244,6 +244,9 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
+  /** Active context placement is rejected when the native write cannot bind
+      the message to the live turn; context-or-queue sends then wait for idle. */
+  readonly supportsActiveTurnInject?: boolean;
   /** Viewer-composed input at a current seat, only after its turn ends. */
   readonly coalescesQueuedInput?: boolean;
   readonly nativeQueue?: NativeQueueHost;
