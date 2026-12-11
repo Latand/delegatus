@@ -1732,6 +1732,9 @@ export const en = {
   "receipt.human.switchAfterTurn": "Switching accounts when the current turn ends — your message goes out right after",
   "receipt.human.switchFailed": "Account switch failed — your message waits for the switch to be retried or cancelled",
   "receipt.human.switchWriterBusy": "Switching accounts — the delivery record is busy, the switch retries in a moment",
+  "receipt.human.modelChangeContextUnavailable": "The model is changing. Add the context again once the change is complete.",
+  "receipt.human.liveContextNotAcknowledged": "The current turn could not confirm context delivery. Your draft is back.",
+  "receipt.human.liveContextPlacementUnavailable": "Codex cannot guarantee adding context to the running turn. Your draft is back.",
   "receipt.human.noTurn": "there is no active turn",
   "receipt.human.discarded": "Discarded",
   "receipt.human.unsupportedCapability": "Delegatus has no channel for this control here",
@@ -5260,7 +5263,7 @@ export const en = {
      reads NEXT, which is not the same as the model having read it. Nothing
      here says "delivered" or "the agent has it". */
   "inject.action": "Add to context",
-  "inject.hintActive": "Adds to the running turn's input without interrupting it. Read at its next step.",
+  "inject.hintActive": "Adds to the running turn when this host can guarantee placement. Otherwise it refuses and restores your draft.",
   "inject.hintIdle": "Stores it in the conversation for the next request. Starts nothing now.",
   "inject.submitting": "Adding to context\u2026",
   "inject.submitted": "Accepted \u2014 the receipt confirms when it reaches the thread",

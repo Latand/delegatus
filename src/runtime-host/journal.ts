@@ -29,6 +29,8 @@ import {
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
   type ViewerDeploymentList, type ViewerDeploymentListOptions,
   RUNTIME_DELIVERY_DISCARDED_REASON,
+  MODEL_CHANGE_AWAITS_CONTEXT,
+  MODEL_CHANGE_CONTEXT_UNAVAILABLE,
   assertRuntimeEvent,
   normalizeRuntimeEventInput,
   parseRuntimeScope,
@@ -923,7 +925,10 @@ export class RuntimeJournal {
             ...command,
             operationId,
             ...(command.kind === "interrupt" ? { controlBinding, turnId: receipt.turnId } : {}),
-            ...(command.kind === "inject" ? { binding: this.injectionBindingAtAdmission(command.conversationId) } : {}),
+            ...(command.kind === "inject" || command.kind === "send" || command.kind === "steer" ? {
+              binding: this.injectionBindingAtAdmission(command.conversationId),
+              ...(command.kind === "inject" && typeof receipt.turnId === "string" ? { turnId: receipt.turnId } : {}),
+            } : {}),
             ...(this.structuredHosts
               && (command.kind === "send" || command.kind === "steer")
               && typeof receipt.turnId === "string"
@@ -1245,9 +1250,35 @@ export class RuntimeJournal {
         throw new Error("runtime operation is no longer a pristine admission");
       }
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
+      if (options.preserveOnWriterReplacement
+        && (command.kind === "inject" || command.kind === "send" || command.kind === "steer")) {
+        const effect = this.db.query<{ payload_json: string }, [string]>(
+          "SELECT payload_json FROM outbox WHERE id = ?",
+        ).get(`effect:${operationId}`);
+        const binding = effect ? record(JSON.parse(effect.payload_json).binding) : {};
+        const session = this.entity<RuntimeSession>("session", command.conversationId);
+        const pendingReconfigureId = session?.pendingReconfigure?.operationId;
+        const pendingReconfigureReceipt = typeof pendingReconfigureId === "string"
+          ? this.db.query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM operations WHERE operation_id = ?")
+            .get(pendingReconfigureId)
+          : null;
+        const pendingReconfigureStatus = pendingReconfigureReceipt
+          ? (JSON.parse(pendingReconfigureReceipt.receipt_json) as RuntimeOperationReceipt).status : null;
+        if (["pending", "queued", "applying"].includes(pendingReconfigureStatus ?? "")
+          || session?.writerStatus?.host === "registering" || session?.writerStatus?.host === "recovering") {
+          throw new Error("recipient writer custody is pending replacement");
+        }
+        /* Older send/steer rows predate persisted bindings; they retain the
+           bounded legacy settlement path. A present binding still fences a
+           replacement atomically with this transition. */
+        if (typeof binding.writerClaim === "string" && session?.writerClaim
+          && binding.writerClaim !== session.writerClaim) {
+          throw new Error("recipient writer custody changed before the dead-recipient fence");
+        }
+      }
       const confirming = options.confirmedDelivery === true;
       if (confirming) {
-        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer")) {
+        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer" && command.kind !== "inject")) {
           throw new Error("confirmed delivery requires a delivered message");
         }
         if (this.recordedDeliveryActionInTransaction(operationId, previous)?.winner === "discard") {
@@ -1327,6 +1358,14 @@ export class RuntimeJournal {
           const unclaimed = previous.status === "pending" || previous.status === "queued";
           details = { ...details, reason: unclaimed ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
+      }
+      // A queue listing can miss an inject admitted while it was checking
+      // host health. Claim the switch in the same transaction as admission
+      // and leave the old writer in place until that delivery has settled.
+      if (status === "applying" && command.kind === "reconfigure" && !command.accountId
+        && this.entity<RuntimeSession>("session", command.conversationId)?.sessionKey.engine === "codex"
+        && this.currentTurnInjectionPending(command.conversationId)) {
+        throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
@@ -3022,6 +3061,12 @@ export class RuntimeJournal {
       } else if (command.turnId !== undefined && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
+      } else if (session.sessionKey.engine === "codex"
+        && (this.modelChangeApplying(command.conversationId)
+          || (this.modelChangeQueued(command.conversationId)
+            && (control?.turn !== "running" || !control.turnId || control.attentionPending)))) {
+        status = "rejected";
+        reason = MODEL_CHANGE_CONTEXT_UNAVAILABLE;
       } else {
         status = "queued";
         turnId = control?.turnId ?? null;
@@ -3173,6 +3218,44 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", conversationId);
     if (!session?.writerClaim) return null;
     return { threadId: session.sessionKey.sessionId, accountId: session.accountId, writerClaim: session.writerClaim };
+  }
+
+  private currentTurnInjectionPending(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations
+      JOIN outbox ON outbox.id = 'effect:' || operations.operation_id
+      WHERE operations.conversation_id = ? AND outbox.kind = 'runtime.inject' AND outbox.state = 'pending'
+        AND json_type(operations.receipt_json, '$.turnId') = 'text'
+        AND json_extract(operations.receipt_json, '$.status') IN ('pending', 'queued', 'delivering')
+      LIMIT 1
+    `).get(conversationId);
+  }
+
+  // The session projects the newest choice. A superseded claim can still be
+  // applying while that newer choice is queued.
+  private modelChangeApplying(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND json_extract(request_json, '$.kind') = 'reconfigure'
+        AND json_extract(request_json, '$.accountId') IS NULL
+        AND (json_extract(receipt_json, '$.status') = 'applying'
+          OR (json_extract(receipt_json, '$.status') = 'queued'
+            AND json_extract(receipt_json, '$.reason') = 'switch-writer-busy'))
+      LIMIT 1
+    `).get(conversationId);
+  }
+
+  /** Live queued operations own reconfigure custody. The session's
+      pendingReconfigure field is a display projection and can outlive an
+      uncertain terminal receipt. */
+  private modelChangeQueued(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND json_extract(request_json, '$.kind') = 'reconfigure'
+        AND json_extract(request_json, '$.accountId') IS NULL
+        AND json_extract(receipt_json, '$.status') = 'queued'
+      LIMIT 1
+    `).get(conversationId);
   }
 
   private retirementInProgress(conversationId: string): string | null {
@@ -3386,7 +3469,8 @@ export class RuntimeJournal {
 
   private appendCompletionConsequences(command: RuntimeOperationCommand, receipt: RuntimeOperationReceipt, operationId: string): void {
     const producer = { kind: "runtime-effect", hostEpoch: Number(this.meta("host_epoch")) };
-    if (command.kind === "reconfigure" && (receipt.status === "applied" || receipt.status === "failed")) {
+    if (command.kind === "reconfigure" && (receipt.status === "applied" || receipt.status === "failed"
+      || receipt.status === "uncertain" || receipt.status === "rejected")) {
       const session = this.entity<RuntimeSession>("session", command.conversationId);
       if (session?.pendingReconfigure?.operationId === operationId) {
         this.appendInTransaction(normalizeRuntimeEventInput({

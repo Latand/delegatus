@@ -54,6 +54,8 @@ export interface RuntimeHttpDependencies {
   /** Records when the operator's message was first admitted; never throws. */
   recordOperatorAdmission?: typeof recordOperatorMessageAdmission;
   kick?(): void | Promise<void>;
+  /** Fresh operation-scoped wait used only by inject admission and replay. */
+  injectionAck?(conversationId: string, operationId: string): Promise<void>;
 }
 
 const DEFAULT_DEPENDENCIES: RuntimeHttpDependencies = {
@@ -433,6 +435,9 @@ async function dispatchRuntimeCommand(
         client: () => client,
         registry: dependencies.registry ?? agentRegistry,
         kick: dependencies.kick ?? kickStructuredDeliveryQueue,
+        injectionAck: dependencies.injectionAck ?? (async (conversationId, operationId) => {
+          await kickStructuredDeliveryQueue(true, conversationId, operationId);
+        }),
       });
       if (admitted) {
         recordDeliveryIngress(admitted.operationId, ingressAt);
@@ -445,6 +450,7 @@ async function dispatchRuntimeCommand(
           return stopped(NextResponse.json({
             error: admitted.error,
             ...(refusedBeforeReservation ? { delivery: "refused" satisfies AttachmentDeliveryOutcome } : {}),
+            ...(admitted.transportUncertain ? { delivery: "uncertain" satisfies AttachmentDeliveryOutcome } : {}),
             ...(admitted.code ? { code: admitted.code } : {}),
             ...(admitted.seatConversationId ? { seatConversationId: admitted.seatConversationId } : {}),
             ...(admitted.successorConversationId ? { successorConversationId: admitted.successorConversationId } : {}),
