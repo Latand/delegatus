@@ -22,7 +22,7 @@ export type PullRequestView = {
 
 type CheckSource = "status" | "check";
 
-function checkOf(entry: Record<string, unknown>): { name: string; source: CheckSource; verdict: CheckVerdict; at: number; appId?: number | null; workflow?: string | null } | null {
+function checkOf(entry: Record<string, unknown>): (ReadCheck & { source: CheckSource; at: number; workflowId?: string }) | null {
   const started = Date.parse(typeof entry.startedAt === "string" ? entry.startedAt : "");
   const at = Number.isFinite(started) ? started : 0;
   if (entry.__typename === "StatusContext" || (typeof entry.context === "string" && entry.name === undefined)) {
@@ -45,9 +45,10 @@ function checkOf(entry: Record<string, unknown>): { name: string; source: CheckS
   const workflow = workflowRun.workflow && typeof workflowRun.workflow === "object"
     ? workflowRun.workflow as Record<string, unknown> : {};
   const workflowName = typeof workflow.name === "string" && workflow.name.length ? workflow.name : null;
+  const workflowId = typeof workflow.id === "string" && workflow.id ? workflow.id : undefined;
   const verdict = status !== "COMPLETED" ? "pending"
     : RED.has(conclusion) ? "red" : GREEN.has(conclusion) ? "green" : "pending";
-  return { name, source: "check", appId, workflow: workflowName, at, verdict };
+  return { name, source: "check", appId, workflow: workflowName, workflowId, at, verdict };
 }
 
 /** Keep independent sources and workflows separate; only a proved app/workflow rerun supersedes. */
@@ -58,8 +59,9 @@ export function rollupChecksWithIdentity(rollup: unknown): ReadCheck[] {
     if (!entry || typeof entry !== "object") continue;
     const check = checkOf(entry as Record<string, unknown>);
     if (!check) continue;
+    const workflow = check.workflowId ? `id:${check.workflowId}` : check.workflow ? `name:${check.workflow}` : null;
     const identity = check.source === "status" ? `status\0${check.name}`
-      : check.appId !== null && check.workflow !== null ? `check\0${check.appId}\0${check.workflow}\0${check.name}` : null;
+      : check.appId != null && workflow ? `check\0${check.appId}\0${workflow}\0${check.name}` : null;
     if (identity === null) { unproven.push(check); continue; }
     const previous = byIdentity.get(identity);
     if (!previous || check.at > previous.at) byIdentity.set(identity, check);

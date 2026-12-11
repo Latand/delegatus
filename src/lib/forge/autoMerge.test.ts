@@ -74,7 +74,7 @@ function completedDelivery(record: Pipeline): NonNullable<Pipeline["delivery"]> 
     disposition: "owner", ownerId: record.id, epoch: 1, active: false, publish: "disabled", journal: [] };
 }
 
-type Check = { name: string; status?: string; conclusion?: string; startedAt?: string; appId?: number };
+type Check = { name: string; status?: string; conclusion?: string; startedAt?: string; appId?: number; workflowId?: string };
 type PullRequest = {
   number: number;
   state: string;
@@ -101,17 +101,26 @@ const legacyClassicQuery = "[.protection.required_status_checks | (.contexts[]?,
 const classicResponse = (args: string[], contexts: string[]) => JSON.stringify(args.at(-1) === legacyClassicQuery
   ? contexts : contexts.map(context => ({ context, app_id: null })));
 
-function dispatchView(pr: PullRequest, baseTip = MAIN_1, hasNextPage = false): string {
+const prNodeId = (number: number) => `fixture-pr-${number}`;
+const isReadinessQuery = (args: string[]) => args[0] === "api" && args[1] === "graphql"
+  && args.some(arg => arg.startsWith("query=query MergeReadiness"));
+const isDraftMutation = (args: string[], draft: boolean) => args[0] === "api" && args[1] === "graphql"
+  && args.some(arg => arg.startsWith("query=mutation") && arg.includes(draft ? "convertPullRequestToDraft(" : "markPullRequestReadyForReview("));
+
+function dispatchView(pr: PullRequest, baseTip = MAIN_1, hasNextPage = false, includeWorkflow = true): string {
   const { state, base, head, isDraft = false, mergeable, mergeStateStatus, reviewDecision = null } = pr;
   return JSON.stringify({ data: { repository: { pullRequest: {
-    state, baseRefName: base, baseRef: { target: { oid: baseTip } }, headRefOid: head,
+    id: prNodeId(pr.number), state, baseRefName: base, baseRef: { target: { oid: baseTip } }, headRefOid: head,
     isDraft, mergeable, mergeStateStatus, reviewDecision,
     commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts: {
       totalCount: pr.checks.length + Number(hasNextPage),
       pageInfo: { hasNextPage },
-      nodes: pr.checks.map(({ appId, ...check }) => ({
+      nodes: pr.checks.map(({ appId, workflowId, ...check }) => ({
         __typename: "CheckRun", ...check, startedAt: check.startedAt ?? iso(T0),
-        checkSuite: { app: appId === undefined ? null : { databaseId: appId }, workflowRun: null },
+        checkSuite: {
+          app: appId === undefined ? null : { databaseId: appId },
+          workflowRun: includeWorkflow && workflowId ? { workflow: { id: workflowId, name: "checks" } } : null,
+        },
       })),
     } } } }] },
   } } } });
@@ -136,9 +145,10 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
 
   const run = async (args: string[]): Promise<string> => {
     calls.push(args);
-    if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.startsWith("query=query MergeReadiness"))) {
+    if (isReadinessQuery(args)) {
       const number = Number(args.find(arg => arg.startsWith("number="))?.slice(7));
-      return dispatchView(prs.get(number)!);
+      const includeWorkflow = args.some(arg => arg.includes("workflowRun { workflow { id name } }"));
+      return dispatchView(prs.get(number)!, MAIN_1, false, includeWorkflow);
     }
     if (args[0] === "pr" && args[1] === "view") {
       if (failConfirmation) {
@@ -213,6 +223,12 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
       if (options.queuedMerge === "unreadable" || options.queuedMerge === "malformed") failConfirmation = true;
       else if (!options.queuedMerge) pr.state = "MERGED";
       return "";
+    }
+    if (isDraftMutation(args, false) || isDraftMutation(args, true)) {
+      const pr = [...prs.values()].find(pr => args.includes(`pullRequestId=${prNodeId(pr.number)}`))!;
+      pr.isDraft = isDraftMutation(args, true);
+      const field = pr.isDraft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+      return JSON.stringify({ data: { [field]: { pullRequest: { id: prNodeId(pr.number), isDraft: pr.isDraft } } } });
     }
     if (args[0] === "pr" && args[1] === "ready") {
       const pr = prs.get(Number(args[2]))!;
@@ -1969,15 +1985,16 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     const pr = openPr(11, { isDraft: true, checks: [green("ci")] });
     const h = harness({ required: ["ci", "privacy"], lanes: [record], prs: [pr] });
     await h.sweep();
-    expect(h.writes.filter(write => write.args[0] === "pr" && write.args[1] === "ready")).toEqual([]);
+    expect(h.writes.filter(write => isDraftMutation(write.args, false))).toEqual([]);
     expect(h.prs.get(11)?.isDraft).toBe(true);
     h.prs.get(11)!.checks = [green("ci"), green("privacy")];
     h.advance(MERGE_POLL_MS);
     await h.sweep();
     expect(h.prs.get(11)?.isDraft).toBe(false);
     expect(h.merge("draft-readiness")).toBeDefined();
-    expect(h.writes.some(write => write.args[0] === "pr" && write.args[1] === "ready"
-      && !write.args.includes("--undo"))).toBe(true);
+    const ready = h.writes.filter(write => isDraftMutation(write.args, false));
+    expect(ready).toHaveLength(1);
+    expect(ready[0]!.args).toContain(`pullRequestId=${prNodeId(11)}`);
   });
 
   test("draft readiness runs with auto-merge disabled", async () => {
@@ -2043,7 +2060,6 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test.each([
     ["red", [red("ci")]],
-    ["green and red", [green("ci"), red("ci")]],
     ["green and pending", [green("ci"), pending("ci")]],
   ] as const)("required checks on the queue-updated head keep the PR draft when the rollup is %s", async (_result, checks) => {
     const { h, pr, id } = await draftBlockedAfterQueueUpdate();
@@ -2056,7 +2072,22 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merges()).toEqual([]);
   });
 
-  test.each([false, true])("a foreign push at the write boundary leaves the PR draft (queue update: %s)", async queueUpdated => {
+  test.each([true, false])("readiness uses workflow identity to prove a rerun (same workflow: %s)", async rerun => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [
+      { ...green("ci"), appId: 7, workflowId: rerun ? "workflow-a" : "workflow-b", startedAt: iso(T0 + MERGE_POLL_MS) },
+      { ...red("ci"), appId: 7, workflowId: "workflow-a", startedAt: iso(T0) },
+    ];
+    const writes = h.writes.length;
+    await h.sweep();
+    expect(pr.isDraft).toBe(!rerun);
+    const ready = h.writes.slice(writes);
+    expect(ready).toHaveLength(rerun ? 1 : 0);
+    if (rerun) expect(isDraftMutation(ready[0]!.args, false)).toBe(true);
+    else expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+  });
+
+  test.each([false, true])("a foreign push during the ready node lookup leaves the PR draft (queue update: %s)", async queueUpdated => {
     const record = lane("draft-before-foreign-push");
     record.baseBranch = "main";
     record.delivery = completedDelivery(record);
@@ -2069,11 +2100,20 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     const pr = h.prs.get(11)!;
     pr.checks = [green("ci")];
     const writes = h.writes.length;
-    const write = h.ports.write;
-    h.ports.write = async (args, ...rest) => {
-      if (args[0] === "pr" && args[1] === "ready" && !args.includes("--undo")) pr.head = HEAD_X;
-      return write(args, ...rest);
+    const run = h.ports.run;
+    let readinessReads = 0;
+    h.ports.run = async args => {
+      if (isReadinessQuery(args) && ++readinessReads === 2 && args.some(arg => /\bid\s+baseRefName/.test(arg))) {
+        pr.head = HEAD_X;
+      }
+      return run(args);
     };
+    const write = h.ports.write;
+    h.ports.write = (args, repository, beforeDispatch, verifyRemote) => write(args, repository, () => {
+      beforeDispatch?.();
+      // The former command looked up the node after the last readiness read.
+      if (args[0] === "pr" && args[1] === "ready" && !args.includes("--undo")) pr.head = HEAD_X;
+    }, verifyRemote);
     await h.sweep();
     expect(pr.head).toBe(HEAD_X);
     expect(pr.isDraft).toBe(true);
@@ -2133,17 +2173,76 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     const writes = h.writes.length;
     h.ports.write = (args, repository, beforeDispatch, verifyRemote) => write(args, repository, () => {
       beforeDispatch?.();
-      if (verifyRemote) pr.head = HEAD_X;
+      if (isDraftMutation(args, false)) pr.head = HEAD_X;
     }, verifyRemote);
     h.ports.run = async args => {
-      if (!pr.isDraft && args[0] === "api" && args[1] === "graphql") throw new Error("readiness unavailable");
+      if (!pr.isDraft && isReadinessQuery(args)) throw new Error("readiness unavailable");
       return run(args);
     };
     await h.sweep();
     expect(pr.head).toBe(HEAD_X);
     expect(pr.isDraft).toBe(true);
-    expect(h.writes.slice(writes).map(write => write.args.includes("--undo"))).toEqual([false, true]);
+    expect(h.writes.slice(writes).map(write => isDraftMutation(write.args, true))).toEqual([false, true]);
     expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+  });
+
+  test.each([false, true])("a ready write that takes effect and times out is recovered (retry rollback: %s)", async retry => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [green("ci")];
+    const writes = h.writes.length;
+    const run = h.ports.run;
+    const write = h.ports.write;
+    let rollbacks = 0;
+    h.ports.run = async args => {
+      if (retry && !pr.isDraft && isReadinessQuery(args)) throw new Error("readiness unavailable");
+      return run(args);
+    };
+    h.ports.write = async (args, repository, beforeDispatch, verifyRemote) => {
+      if (isDraftMutation(args, false)) {
+        pr.head = HEAD_X;
+        await write(args, repository, beforeDispatch, verifyRemote);
+        throw Object.assign(new Error("ready write timed out"), { killed: true, signal: "SIGTERM" });
+      }
+      if (isDraftMutation(args, true)) {
+        rollbacks++;
+        if (retry && rollbacks === 1) throw new Error("rollback unavailable");
+      }
+      return write(args, repository, beforeDispatch, verifyRemote);
+    };
+    await h.sweep();
+    expect(pr.head).toBe(HEAD_X);
+    expect(pr.isDraft).toBe(!retry);
+    expect(rollbacks).toBe(1);
+    if (retry) {
+      h.advance(MERGE_POLL_MS);
+      await sweepAutoMerge({ ...h.ports });
+      expect(rollbacks).toBe(2);
+      expect(pr.isDraft).toBe(true);
+    }
+    expect(h.writes.slice(writes).map(write => isDraftMutation(write.args, true))).toEqual([false, true]);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+  });
+
+  test("a publication change after ready dispatch restores draft under the current owner", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [green("ci")];
+    const writes = h.writes.length;
+    const write = h.ports.write;
+    h.ports.write = async (args, ...rest) => {
+      const response = await write(args, ...rest);
+      if (isDraftMutation(args, false)) h.pipeline(id).publishedCommit = HEAD_B;
+      return response;
+    };
+    await h.sweep();
+    expect(h.pipeline(id).publishedCommit).toBe(HEAD_B);
+    expect(pr.isDraft).toBe(true);
+    expect(h.writes.slice(writes).map(write => isDraftMutation(write.args, true))).toEqual([false, true]);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+
+    h.ports.write = write;
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(pr.isDraft).toBe(false);
   });
 
   test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {

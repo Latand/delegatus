@@ -562,6 +562,7 @@ export function resetAutoMergeForTests(): void {
   branchRules().cached.clear();
   admissionReasons.clear();
   laneReasons.clear();
+  pendingReadyWrites = new WeakMap();
   scheduleHost.__llvAutoMergeRunning = null;
   scheduleHost.__llvPostMergeRunning = null;
   scheduleHost.__llvAutoMergeStartedAt = undefined;
@@ -744,17 +745,47 @@ function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMe
     && !mergeWithdrawalReason(pipeline, owners));
 }
 
+// Production recreates its ports on each tick but keeps the same pipeline loader.
+let pendingReadyWrites = new WeakMap<AutoMergePorts["loadPipelines"], Map<string, string>>();
+
+function draftMutation(nodeId: string, draft: boolean): string[] {
+  const field = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+  return ["api", "graphql", "--hostname", "github.com", "-f", `pullRequestId=${nodeId}`, "-f",
+    `query=mutation($pullRequestId: ID!) { ${field}(input: {pullRequestId: $pullRequestId}) { pullRequest { id isDraft } } }`];
+}
+
+async function restoreDraftAfterReadyWrite(repository: string, number: number, nodeId: string, ports: AutoMergePorts): Promise<void> {
+  const raw = await ports.write(draftMutation(nodeId, true), repository, () => {
+    const rows = ports.loadPipelines();
+    const owners = indexMergeSuccessors(rows, true);
+    const candidates = rows.filter(pipeline => {
+      if (pipeline.delivery?.target.pr !== number || !canReconcileDraft(pipeline, owners)) return false;
+      const pr = ports.pullRequestOf(pipeline);
+      return pr?.number === number && pr.repository === repository;
+    });
+    if (candidates.length !== 1) throw new Error("PR draft recovery has no unique current delivery owner");
+  });
+  const response = JSON.parse(raw);
+  const pr = response?.data?.convertPullRequestToDraft?.pullRequest;
+  if (response?.errors || pr?.id !== nodeId || pr.isDraft !== true) {
+    throw new Error("GitHub did not confirm the PR was restored to draft");
+  }
+}
+
 /** Draft status is reconciled independently of auto-merge admission. A PR can
  * outlive the controller that created it, so each pass proves the current
  * published or queue-updated head and its complete required-check rollup before marking it ready. */
 async function reconcileDraftReadiness(
   pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
 ): Promise<void> {
+  const readyWrites = pendingReadyWrites.get(ports.loadPipelines) ?? new Map<string, string>();
+  pendingReadyWrites.set(ports.loadPipelines, readyWrites);
   for (const observed of pipelines) {
     if (!canReconcileDraft(observed, owners)) continue;
     const linked = ports.pullRequestOf(observed);
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
+    const key = JSON.stringify([repository, number]);
     const expected = draftReadinessHead(observed);
     const published = observed.publishedCommit;
     const samePublication = (live: Pipeline) => live.publishedCommit === published && draftReadinessHead(live) === expected;
@@ -770,10 +801,6 @@ async function reconcileDraftReadiness(
     const beforeDispatch = () => {
       if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
     };
-    const setDraft = (draft: boolean, verifyRemote?: () => Promise<void>) => ports.write(
-      ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
-      repository, beforeDispatch, verifyRemote,
-    );
     try {
       let currentPolicy: RequiredPolicy | null = null;
       try { currentPolicy = await requiredPolicy(repository, observed.baseBranch, ports); }
@@ -783,6 +810,33 @@ async function reconcileDraftReadiness(
         && /^[0-9a-f]{40}$/i.test(expected ?? "") && view.headRefOid === expected && view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === baseTip)
         && required !== null && required.length > 0 && allRequiredChecksGreen(view.checks, required);
+      const confirmReadyWrite = async (nodeId: string) => {
+        const after = await readMergeReadiness(repository, number, ports.run).catch(error => {
+          ports.log?.(`[auto merge] PR #${number} ready write could not be read back`, error);
+          return null;
+        });
+        if (after) {
+          if (after.nodeId !== nodeId) throw new Error("PR identity changed after the ready write");
+          if (after.view.state !== "OPEN" || after.view.isDraft) {
+            readyWrites.delete(key);
+            return;
+          }
+          const latest = currentOwner();
+          if (latest && canBeReady(after)) {
+            readyWrites.delete(key);
+            await restoreDraftBlockedMerge(latest, expected, samePublication, ports);
+            return;
+          }
+        }
+        await restoreDraftAfterReadyWrite(repository, number, nodeId, ports);
+        readyWrites.delete(key);
+      };
+      const pendingNode = readyWrites.get(key);
+      if (pendingNode) {
+        await confirmReadyWrite(pendingNode);
+        continue;
+      }
+
       const readiness = await readMergeReadiness(repository, number, ports.run);
       const live = currentOwner();
       if (!live) continue;
@@ -793,31 +847,44 @@ async function reconcileDraftReadiness(
         continue;
       }
 
-      // GitHub's ready mutation takes a PR ID. Read again after write preparation,
-      // then verify the result below because the head can still move on GitHub.
-      await setDraft(makeDraft, makeDraft ? undefined : async () => {
-        const fresh = await readMergeReadiness(repository, number, ports.run);
-        if (!fresh.view.isDraft || !canBeReady(fresh)) throw new Error("PR readiness changed before marking it ready");
-      });
-      let after: Awaited<ReturnType<typeof readMergeReadiness>>;
-      try {
-        after = await readMergeReadiness(repository, number, ports.run);
-      } catch (error) {
-        if (!makeDraft && currentOwner()) await setDraft(true);
-        throw error;
-      }
-      const latest = currentOwner();
-      if (!latest) continue;
-      if (after.view.isDraft || after.view.state !== "OPEN") continue;
-      if (!canBeReady(after)) {
-        await setDraft(true);
-        const fenced = await readMergeReadiness(repository, number, ports.run);
-        if (fenced.view.state === "OPEN" && !fenced.view.isDraft) {
-          ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
+      if (makeDraft) {
+        const setDraft = () => ports.write(["pr", "ready", String(number), "--repo", repository, "--undo"], repository, beforeDispatch);
+        await setDraft();
+        const after = await readMergeReadiness(repository, number, ports.run);
+        const latest = currentOwner();
+        if (!latest || after.view.isDraft || after.view.state !== "OPEN") continue;
+        if (canBeReady(after)) await restoreDraftBlockedMerge(latest, expected, samePublication, ports);
+        else {
+          await setDraft();
+          const fenced = await readMergeReadiness(repository, number, ports.run);
+          if (fenced.view.state === "OPEN" && !fenced.view.isDraft) {
+            ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
+          }
         }
-      } else {
-        await restoreDraftBlockedMerge(latest, expected, samePublication, ports);
+        continue;
       }
+
+      // Prepare credentials first, then acquire the mutation target and head together.
+      // GitHub takes only the PR ID, so a dispatched write still needs confirmation.
+      const preparation = ports.write.prepare?.(repository);
+      const prepared = preparation && await preparation;
+      const fresh = await readMergeReadiness(repository, number, ports.run);
+      if (fresh.nodeId !== readiness.nodeId || !fresh.view.isDraft || !canBeReady(fresh)) continue;
+      const args = draftMutation(fresh.nodeId, false);
+      let dispatched = false;
+      const markDispatch = () => {
+        beforeDispatch();
+        readyWrites.set(key, fresh.nodeId);
+        dispatched = true;
+      };
+      try {
+        if (prepared) await prepared(args, markDispatch);
+        else await ports.write(args, repository, markDispatch);
+      } catch (error) {
+        if (!dispatched) throw error;
+        ports.log?.(`[auto merge] PR #${number} ready write did not return successfully`, error);
+      }
+      if (dispatched) await confirmReadyWrite(fresh.nodeId);
     } catch (error) {
       ports.log?.(`[auto merge] PR #${number} draft readiness could not be verified`, error);
     }
@@ -902,6 +969,7 @@ type MergePolicyRefusal = { reason: string; retry: boolean };
 const MERGE_READINESS_QUERY = `query MergeReadiness($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      id
       baseRefName baseRef { target { oid } }
       headRefOid headRefName isCrossRepository state isDraft mergeable mergeStateStatus reviewDecision
       mergeCommit { oid } mergedAt
@@ -911,7 +979,10 @@ const MERGE_READINESS_QUERY = `query MergeReadiness($owner: String!, $name: Stri
           totalCount pageInfo { hasNextPage }
           nodes {
             __typename
-            ... on CheckRun { name status conclusion startedAt checkSuite { app { databaseId } } }
+            ... on CheckRun {
+              name status conclusion startedAt
+              checkSuite { app { databaseId } workflowRun { workflow { id name } } }
+            }
             ... on StatusContext { context state startedAt: createdAt }
           }
         } }
@@ -924,11 +995,13 @@ const MERGE_READINESS_QUERY = `query MergeReadiness($owner: String!, $name: Stri
  * prove that a required check is green at this boundary. */
 async function readMergeReadiness(repository: string, prNumber: number, run: GithubRunner) {
   const [owner, name] = repository.split("/");
-  const raw = await run(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`,
+  const raw = await run(["api", "graphql", "--hostname", "github.com", "-f", `owner=${owner}`, "-f", `name=${name}`,
     "-F", `number=${prNumber}`, "-f", `query=${MERGE_READINESS_QUERY}`]);
   const response = JSON.parse(raw) as {
     errors?: unknown;
     data?: { repository?: { pullRequest?: {
+      id?: unknown;
+      isDraft?: unknown;
       baseRef?: { target?: { oid?: unknown } };
       commits?: { nodes?: Array<{ commit?: {
         oid?: unknown;
@@ -938,8 +1011,10 @@ async function readMergeReadiness(repository: string, prNumber: number, run: Git
   } | null;
   const pr = response?.data?.repository?.pullRequest;
   const view = pullRequestView(pr);
+  const nodeId = pr?.id;
   const baseTip = pr?.baseRef?.target?.oid;
-  if (response?.errors || !view?.baseRefName || typeof baseTip !== "string" || !/^[0-9a-f]{40}$/i.test(baseTip)) {
+  if (response?.errors || typeof nodeId !== "string" || !nodeId || typeof pr?.isDraft !== "boolean"
+    || !view?.baseRefName || typeof baseTip !== "string" || !/^[0-9a-f]{40}$/i.test(baseTip)) {
     throw new MergePolicyEvidenceUnavailable("GitHub did not confirm the PR target revision and check readiness");
   }
   const commits = pr?.commits?.nodes;
@@ -955,7 +1030,7 @@ async function readMergeReadiness(repository: string, prNumber: number, run: Git
     })) {
     throw new MergePolicyEvidenceUnavailable("GitHub did not return a complete check rollup for the current PR head");
   }
-  return { view: { ...view, checks: rollupChecksWithIdentity(entries) }, baseTip };
+  return { view: { ...view, checks: rollupChecksWithIdentity(entries) }, baseTip, nodeId };
 }
 
 async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView, policy: RequiredPolicy, ports: AutoMergePorts): Promise<MergePolicyRefusal | undefined> {
