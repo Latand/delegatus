@@ -182,6 +182,9 @@ test("deployment capability requires the candidate-owned versioned endpoint", as
   }))).toBe(true);
   expect(viewerDeploymentServingActivationReady(200, JSON.stringify({
     capability: "viewer-deployments", version: 1, releaseReady: true,
+  }))).toBe(true);
+  expect(viewerDeploymentServingActivationReady(200, JSON.stringify({
+    capability: "viewer-deployments", version: 1, servingActivationReady: false,
   }))).toBe(false);
   expect(viewerDeploymentServingActivationReady(200, JSON.stringify({
     capability: "viewer-deployments", version: 1, servingActivationReady: true,

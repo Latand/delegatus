@@ -128,7 +128,10 @@ export function viewerDeploymentServingActivationReady(status: number, body: str
   if (!hasViewerDeploymentCapability(status, body)) return false;
   try {
     const capability = JSON.parse(body) as { servingActivationReady?: unknown };
-    return capability.servingActivationReady === true;
+    // The v1 capability predates this optional field. Keep its serving-ready
+    // contract when rolling back to an installed legacy release; newer
+    // releases can explicitly refuse readiness with `false`.
+    return capability.servingActivationReady === undefined || capability.servingActivationReady === true;
   } catch { return false; }
 }
 

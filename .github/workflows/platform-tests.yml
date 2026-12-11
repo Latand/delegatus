@@ -119,7 +119,7 @@ jobs:
               flock /var/tmp/llv-heavy-gate.lock bun scripts/ci-test.ts "$1" -- --test-name-pattern "$2"
           }
           LLV_PROVISION_LEGACY_TREE="$fixture/legacy" run src/lib/pipelines/provisioningJob.recovery.integration.test.ts \
-            'adapter past rollback deferral|adapter promotion retires pre-v1'
+            'adapter past rollback deferral|installed host retires pre-v1 before admitting provisioning'
           run scripts/runtime-host-viewer-adapter.test.ts \
             'rollback starts and health-checks the standby|rollback of an unhealthy standby'
 

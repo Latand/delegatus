@@ -2469,7 +2469,7 @@ test("rollback starts and health-checks the standby before publishing it", async
       const pathname = new URL(request.url).pathname;
       if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json(
-          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", servingActivationReady: true },
+          { capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite", releaseReady: true },
           { headers: { connection: "close" } },
         );
       }
