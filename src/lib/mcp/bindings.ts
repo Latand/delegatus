@@ -1,5 +1,6 @@
 import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
+import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
@@ -109,7 +110,7 @@ import {
   unbindAccountFromProject,
   type BindingEngine,
 } from "@/lib/accounts/projectBindings";
-import { agentRegistry, readOnlyConversationLookupFromSnapshot, type ConversationLookup } from "@/lib/agent/registry";
+import { agentRegistry, readOnlyConversationLookupFromSnapshot, RegistryWriterBusyError, type AgentRegistry, type ConversationLookup, type DeliveryUncertaintyAcknowledgement } from "@/lib/agent/registry";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
 import { nativeCallerSources } from "@/lib/attention/nativeCallerSources";
@@ -1134,6 +1135,7 @@ export interface ViewerMcpDomainDependencies {
       `@/lib/orchestrator/authority`), for project-scoped directive routing.
       Optional so partial harnesses fall back to the production resolver. */
   authorizedSeats?(): ReturnType<typeof authorizedManagerSeats>;
+  unconfirmedDeliveryRegistry?(): AgentRegistry;
   /** Resolves a seat identity through the registry's alias chain (#1168), so a
       directive settles the ask of a seat the log recorded under a pre-migration
       id. The attention projection resolves the recorded seat the same way, and
@@ -8931,7 +8933,58 @@ async function escalateThroughService(
   return { escalated: undo ? null : written.escalation, key, changed: written.changed, undo, by };
 }
 
+function unconfirmedDeliveryTarget(args: McpToolArgs) {
+  const target = args.target as { kind?: unknown; conversationId?: unknown; operationId?: unknown } | undefined;
+  if (target?.kind !== "unconfirmed-delivery") return null;
+  const { conversationId, operationId } = target;
+  if (typeof conversationId !== "string" || !/^conversation_.{1,200}$/.test(conversationId)
+    || (operationId !== undefined && (typeof operationId !== "string" || !operationId || operationId.length > 200))
+    || [args.acknowledge, args.undo, args.escalate, args.reason, args.project, args.kinds, args.cursor].some(value => value !== undefined))
+    throw new McpToolRefusal("use the unconfirmed delivery target with a conversationId and optional operationId", { code: "INVALID_TARGET" });
+  return { conversationId: conversationId as `conversation_${string}`, operationId };
+}
+
+function unconfirmedDeliveryActor(
+  conversationId: string, registry: AgentRegistry, dependencies: ViewerMcpDomainDependencies,
+): DeliveryUncertaintyAcknowledgement["by"] {
+  assertWorkspaceMcpCall();
+  const authority = runWithMcpCallerResolution(() => authorityOf(dependencies));
+  if (authority.kind === "root" && !hasWorkspaceExecution()) return { kind: "operator", conversationId: authority.conversationId };
+  if (authority.kind === "worker") {
+    const caller = registry.withConversationAliases(resolve => ({
+      id: resolve(authority.conversationId), target: resolve(conversationId),
+    }));
+    if (caller.id === caller.target && (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(registry), caller.id))
+      .some(seat => seat.conversationId === caller.id))
+      return { kind: "seat", conversationId: caller.id };
+  }
+  throw new McpToolRefusal("only the installation owner or the recipient seat may acknowledge an unconfirmed delivery",
+    { code: "DISMISS_NOT_PERMITTED", status: 403, retryable: false });
+}
+
 async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const unconfirmed = unconfirmedDeliveryTarget(args);
+  if (unconfirmed) {
+    const { conversationId, operationId } = unconfirmed;
+    const registry = dependencies.unconfirmedDeliveryRegistry?.() ?? agentRegistry();
+    const authorize = () => {
+      if (context) throwIfCallEnded(context);
+      context?.assertCaller?.();
+      return unconfirmedDeliveryActor(conversationId, registry, dependencies);
+    };
+    if (operationId === undefined) {
+      authorize();
+      return { ...unconfirmedMessagesForConversation(registry, conversationId) };
+    }
+    try {
+      const result = await registry.acknowledgeUnconfirmedDelivery(conversationId, operationId, authorize);
+      if (!result) throw new McpToolRefusal("no unconfirmed delivery under this operation", { code: "UNCONFIRMED_DELIVERY_NOT_FOUND", status: 404, retryable: false });
+      return { ...result, operationId };
+    } catch (error) {
+      if (error instanceof RegistryWriterBusyError) throw new McpToolRefusal(error.message, { code: "store_busy", status: 503, retryable: true });
+      throw error;
+    }
+  }
   if (args.acknowledge !== undefined) {
     const ack = args.acknowledge;
     if (!ack || typeof ack !== "object" || Array.isArray(ack) || Object.keys(ack).some(key => key !== "evidence")
@@ -10280,7 +10333,15 @@ export function viewerMcpBindings(
       return viewerControlForCall(controlDependencies, context).post("/api/secret-requests/read", withoutKeys(args, ["clientRequestId"]), { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
     },
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
-      authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
+      authorizeReceipt: (args: McpToolArgs) => {
+        const target = unconfirmedDeliveryTarget(args);
+        if (!target) return prototypeDismissalAuthority(args, domainDependencies);
+        const assert = () => {
+          unconfirmedDeliveryActor(target.conversationId, domainDependencies.unconfirmedDeliveryRegistry?.() ?? agentRegistry(), domainDependencies);
+        };
+        assert();
+        return assert;
+      },
     }),
     set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
