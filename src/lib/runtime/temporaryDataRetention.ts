@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { cleanerAuditPending, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerHold, type CleanerJournal } from "@/lib/cleaner/diskJournal";
+import { cleanerAuditPending, cleanerErrorReason, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerHold, type CleanerJournal } from "@/lib/cleaner/diskJournal";
 import { reconcileDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -29,7 +29,8 @@ export type TemporaryDataPorts = {
   onRemoved?: (row: TemporaryDataCandidate) => void;
   checkoutReads?: RetainedCheckoutReads;
   taskReferences?: (row: TemporaryDataCandidate, authority: TemporaryDataAuthority, current: string) => boolean;
-  cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; processClear: (directory: string, target: string) => boolean };
+  cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; processClear: (directory: string, target: string) => boolean;
+    onError?: (directory: string, reason: string) => void };
 };
 const identity = (stat: fs.Stats) => `${stat.dev}:${stat.ino}`;
 const signature = (stat: fs.BigIntStats) => [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
@@ -315,6 +316,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         if (!await reconcileDiskCleanerReport(audit.passId) && !cleaner)
           throw new Error("awaiting original Cleaner report");
       };
+      const recordError = (detail: string) => {
+        report.errors++;
+        cleaner?.onError?.(row.directory, detail);
+      };
       const restore = async () => {
         if (!fs.existsSync(journal)) return;
         restoreCandidate(row, journal, !!audit);
@@ -498,7 +503,6 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         // in an interrupted removal means that removal cannot finish, which is
         // a failure, as is everything unrecognised.
         const keptOnPurpose = !!cleaner && PROTECTION_HOLDS.has(reason) && !mutationStarted && !fs.existsSync(journal);
-        if (reason !== "git-data" && !keptOnPurpose) report.errors++;
         // Protection and reference inspection can throw before dispatch, even
         // on replay. Return that verified resource to its owner in this call.
         // A native removal error keeps the intent and partial tree in custody.
@@ -506,13 +510,18 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           try { await restore(); }
           catch (restoreError) { reason += `; restoration: ${restoreError instanceof Error ? restoreError.message : "unavailable"}`; }
         }
+        if (reason !== "git-data" && !keptOnPurpose) recordError(reason);
       }
       finally {
-        try { release?.(); } catch { report.errors++; }
+        try { release?.(); } catch (error) { recordError(`release retirement claim: ${cleanerErrorReason(error)}`); }
         if (reason !== "removed" && reason !== "absent") {
           if (audit && !mutationStarted && !fs.existsSync(journal) && fs.existsSync(row.directory)) {
             try { await settleAudit("refused"); }
-            catch (error) { reason += `; Cleaner audit: ${error instanceof Error ? error.message : "unavailable"}`; report.errors++; }
+            catch (error) {
+              const detail = `settle Cleaner audit: ${cleanerErrorReason(error)}`;
+              reason += `; Cleaner audit: ${error instanceof Error ? error.message : "unavailable"}`;
+              recordError(detail);
+            }
           }
           store.record(row.directory, nextCheck, bytes, reason);
           report.kept[reason] = (report.kept[reason] ?? 0) + 1;

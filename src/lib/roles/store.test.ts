@@ -7,8 +7,9 @@ import { resolveRole, resolveSpawnRole } from "./registry";
 
 import * as stateOwnership from "@/lib/stateOwnership";
 
+import { RoleAuditError, TRANSFER_ROLE_WRITER } from "./audit";
 import { applyRoleMappingRetirements, ROLE_MAPPING_RETIREMENTS } from "./retirements";
-import { applyRoleMappingPatch, loadRoleDefinitions, loadRoleOverrides, loadRoleRegistrySnapshot, mergeRoleDefinitions, parseRoleMappingPatch, saveRoleMapping, saveRoleOverrides } from "./store";
+import { applyRoleMappingPatch, changeRoleMapping, importedRoleAntigravityMoves, importedRoleRow, loadRoleDefinitions, loadRoleOverrides, loadRoleRegistrySnapshot, mergeRoleDefinitions, parseRoleMappingPatch, prepareImportedRoleAudit, saveRoleMapping, saveRoleOverrides, withRoleRegistryLock } from "./store";
 import type { RoleConfig } from "./types";
 
 function writeLegacyRoleFixture(file: string, bytes: string): void {
@@ -430,12 +431,149 @@ test("Codex role tier round trips at schema 5 and a full config can clear it", (
   } finally { process.env.LLV_STATE_DIR = previous; fs.rmSync(state, { recursive: true, force: true }); }
 });
 
-test("role mapping accepts short and full revisions, refuses stale without a write", async () => {
-  const { changeRoleMapping } = await import("./store");
+test("role mapping accepts short and full revisions, refuses stale without a write", () => {
   withStateDir("llv-role-short-", () => {
     const first = loadRoleRegistrySnapshot().revision;
     expect(changeRoleMapping({ builder: { config: { engine: "codex", model: "gpt-custom-builder", effort: "high" } } }, { expectedRevision: first.slice(0, first.lastIndexOf("-") + 9).toUpperCase(), record: () => {} }).state).toBe("written");
     expect(changeRoleMapping({}, { expectedRevision: first, record: () => { throw new Error("stale wrote"); } }).state).toBe("stale");
     expect(changeRoleMapping({}, { expectedRevision: loadRoleRegistrySnapshot().revision, record: () => {} }).state).toBe("written");
+  });
+});
+
+/* The audit log of the registry: every writer appends one record in the write's own transaction, and a write whose
+   record cannot be stored is refused. A row moves onto Antigravity only when the caller named it. */
+const AUDIT = "role-presets-audit.jsonl";
+const auditLines = (state: string) => fs.existsSync(path.join(state, AUDIT))
+  ? fs.readFileSync(path.join(state, AUDIT), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { actor: { kind: string }; clientRequestId: string | null; revisionBefore: string; revisionAfter: string; rows: { row: string; before: unknown; after: unknown }[]; antigravityMoves?: string[] })
+  : [];
+const SEAT_WRITER = { actor: { kind: "manager", conversationId: "seat-1", role: "orchestrator" }, clientRequestId: "req-1" };
+const AGY: RoleConfig = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
+
+test("every writer of the registry appends one audit record with its actor and the rows' before and after", () => {
+  withStateDir("llv-role-audit-", (state) => {
+    const shippedBuilder = loadRoleDefinitions().find((role) => role.id === "builder")!.config;
+    const sonnet: RoleConfig = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
+    saveRoleMapping({ builder: { config: sonnet } }, SEAT_WRITER);
+    const xhigh = { engine: "claude" as const, model: "opus", effort: "xhigh" };
+    saveRoleOverrides({ ...loadRoleOverrides().overrides, builder: { variants: { frontend: xhigh } } }, undefined, { actor: { kind: "script", conversationId: null, role: null } });
+    expect(applyRoleMappingRetirements([RETIREMENT], () => "2026-09-27T08:00:00.000Z")).toMatchObject({ state: "written", reset: ["builder:frontend"] });
+    const lines = auditLines(state);
+    expect(lines.map((line) => line.actor.kind)).toEqual(["manager", "script", "retirement"]);
+    expect(lines[0]).toMatchObject({ clientRequestId: "req-1", rows: [{ row: "builder", before: shippedBuilder, after: sonnet }] });
+    expect(lines[1]!.rows.map((row) => row.row)).toEqual(["builder", "builder:frontend"]);
+    expect(lines[2]!.rows).toEqual([{ row: "builder:frontend", before: xhigh, after: loadRoleDefinitions().find((role) => role.id === "builder")!.variants!.frontend }]);
+    /* The chain of revisions is unbroken: each record starts where the one before ended. */
+    expect(lines[1]!.revisionBefore).toBe(lines[0]!.revisionAfter);
+    expect(lines[2]!.revisionBefore).toBe(lines[1]!.revisionAfter);
+    expect(lines[2]!.revisionAfter).toBe(loadRoleRegistrySnapshot().revision);
+  });
+});
+
+test("a caller that names nobody is recorded as unattributed", () => {
+  withStateDir("llv-role-audit-anon-", (state) => {
+    saveRoleMapping({ reviewer: { config: { engine: "codex", model: "gpt-6-astra", effort: "high" } } });
+    expect(auditLines(state)).toMatchObject([{ actor: { kind: "unattributed" }, clientRequestId: null }]);
+  });
+});
+
+test("a write whose audit record cannot be stored is refused by every writer and leaves the registry as it was", () => {
+  withStateDir("llv-role-audit-refused-", (state) => {
+    const xhigh = { engine: "claude" as const, model: "opus", effort: "xhigh" };
+    saveRoleOverrides({ builder: { variants: { frontend: xhigh } } }, undefined, SEAT_WRITER);
+    const stored = JSON.stringify(loadRoleOverrides());
+    const revision = loadRoleRegistrySnapshot().revision;
+    /* A directory where the log should be: appending to it fails. */
+    fs.rmSync(path.join(state, AUDIT), { force: true });
+    fs.mkdirSync(path.join(state, AUDIT));
+    const codex: RoleConfig = { engine: "codex", model: "gpt-6-astra", effort: "high" };
+    expect(() => saveRoleMapping({ reviewer: { config: codex } }, SEAT_WRITER)).toThrow(RoleAuditError);
+    expect(() => changeRoleMapping({ reviewer: { config: codex } }, { writer: SEAT_WRITER })).toThrow(RoleAuditError);
+    expect(() => saveRoleOverrides({ reviewer: { config: codex } })).toThrow(RoleAuditError);
+    expect(() => applyRoleMappingRetirements([RETIREMENT])).toThrow(RoleAuditError);
+    expect(JSON.stringify(loadRoleOverrides())).toBe(stored);
+    expect(loadRoleRegistrySnapshot().revision).toBe(revision);
+    /* With the log back, the same write goes through. */
+    fs.rmSync(path.join(state, AUDIT), { recursive: true });
+    saveRoleMapping({ reviewer: { config: codex } }, SEAT_WRITER);
+    expect(loadRoleOverrides().overrides.reviewer?.config).toEqual(codex);
+    expect(auditLines(state)).toHaveLength(1);
+  });
+});
+
+test("a write that changes nothing in the registry appends nothing", () => {
+  withStateDir("llv-role-audit-none-", (state) => {
+    withRoleRegistryLock(() => loadRoleOverrides(), SEAT_WRITER);
+    expect(applyRoleMappingRetirements([])).toEqual({ state: "absent" });
+    expect(auditLines(state)).toEqual([]);
+  });
+});
+
+test("a row moves onto Antigravity only when the caller names it; nothing is written otherwise", () => {
+  withStateDir("llv-role-antigravity-consent-", (state) => {
+    const before = loadRoleRegistrySnapshot();
+    const patch = { builder: { config: AGY, variants: { frontend: AGY } }, reviewer: { config: { engine: "codex" as const, model: "gpt-6-astra", effort: "high" } } };
+    const refused = changeRoleMapping(patch, { writer: SEAT_WRITER });
+    expect(refused.state).toBe("antigravity_unconfirmed");
+    if (refused.state === "antigravity_unconfirmed") expect(refused.rows.map((row) => row.row)).toEqual(["builder", "builder:frontend"]);
+    /* Naming one of the two rows is not naming both. */
+    expect(changeRoleMapping(patch, { writer: SEAT_WRITER, confirmedAntigravity: ["builder"] }).state).toBe("antigravity_unconfirmed");
+    expect(changeRoleMapping(patch, { writer: SEAT_WRITER, confirmedAntigravity: ["reviewer", "orchestrator"] }).state).toBe("antigravity_unconfirmed");
+    expect(loadRoleRegistrySnapshot().revision).toBe(before.revision);
+    expect(auditLines(state)).toEqual([]);
+
+    const written = changeRoleMapping(patch, { writer: SEAT_WRITER, confirmedAntigravity: ["builder", "builder:frontend"] });
+    expect(written.state).toBe("written");
+    expect(loadRoleDefinitions().find((role) => role.id === "builder")!.config).toEqual(AGY);
+    /* The record says which rows went to Antigravity, beside every row that changed. */
+    expect(auditLines(state)).toMatchObject([{ antigravityMoves: ["builder", "builder:frontend"], rows: [{ row: "reviewer" }, { row: "builder" }, { row: "builder:frontend" }] }]);
+
+    /* A row already there changes its model or effort without a new confirmation, and leaves Antigravity freely. */
+    expect(changeRoleMapping({ builder: { config: { ...AGY, effort: "medium" } } }, { writer: SEAT_WRITER }).state).toBe("written");
+    expect(changeRoleMapping({ builder: { config: null } }, { writer: SEAT_WRITER }).state).toBe("written");
+    expect(auditLines(state).at(-1)!.antigravityMoves).toBeUndefined();
+  });
+});
+
+test("moves between Claude and Codex need no confirmation", () => {
+  withStateDir("llv-role-claude-codex-", (state) => {
+    const patch = { builder: { config: { engine: "claude" as const, model: "claude-sonnet-5-5", effort: "high" } }, reviewer: { config: { engine: "codex" as const, model: "gpt-6-astra", effort: "high" } } };
+    expect(changeRoleMapping(patch, { writer: SEAT_WRITER }).state).toBe("written");
+    expect(auditLines(state)[0]!.antigravityMoves).toBeUndefined();
+  });
+});
+
+test("a settings import prepares one audit record with actor transfer, and nothing moves onto Antigravity", () => {
+  withStateDir("llv-role-transfer-", (state) => {
+    const codex: RoleConfig = { engine: "codex", model: "gpt-6-astra", effort: "high" };
+    expect(importedRoleRow("role:reviewer", { config: codex })).toEqual({ id: "reviewer", override: { config: codex } });
+    expect(importedRoleRow("role:nobody", { config: codex })).toBeNull();
+    expect(importedRoleRow("retirement:reviewer", { at: "2026-09-27T08:00:00.000Z" })).toBeNull();
+    expect(importedRoleRow("role:reviewer", { config: { engine: "codex", model: "not-a-gpt-model", effort: "high" } })).toBeNull();
+
+    /* Preparing writes nothing: the import's own transaction writes the rows, and the record is appended just before it commits. */
+    const revision = loadRoleRegistrySnapshot().revision;
+    const append = prepareImportedRoleAudit([{ id: "reviewer", override: { config: codex } }], TRANSFER_ROLE_WRITER)!;
+    expect(loadRoleRegistrySnapshot().revision).toBe(revision);
+    expect(auditLines(state)).toHaveLength(0);
+    append();
+    expect(auditLines(state)).toMatchObject([{ actor: { kind: "transfer" }, revisionBefore: revision, rows: [{ row: "reviewer", after: codex }] }]);
+
+    /* A row that would land on Antigravity is named by the planner and refused when the record is prepared; nothing is recorded. */
+    expect(importedRoleAntigravityMoves("builder", { config: AGY })).toEqual(["builder"]);
+    expect(importedRoleAntigravityMoves("builder", { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } })).toEqual([]);
+    expect(() => prepareImportedRoleAudit([{ id: "builder", override: { config: AGY } }], TRANSFER_ROLE_WRITER)).toThrow(/Antigravity/);
+    expect(auditLines(state)).toHaveLength(1);
+
+    /* No rows need no record. */
+    expect(prepareImportedRoleAudit([], TRANSFER_ROLE_WRITER)).toBeNull();
+  });
+});
+
+test("a settings import whose audit record cannot be stored is refused when the record is appended", () => {
+  withStateDir("llv-role-transfer-audit-", (state) => {
+    const codex: RoleConfig = { engine: "codex", model: "gpt-6-astra", effort: "high" };
+    fs.mkdirSync(path.join(state, AUDIT));
+    const append = prepareImportedRoleAudit([{ id: "reviewer", override: { config: codex } }], TRANSFER_ROLE_WRITER)!;
+    expect(append).toThrow(RoleAuditError);
   });
 });

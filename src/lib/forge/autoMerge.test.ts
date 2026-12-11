@@ -214,6 +214,11 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
       else if (!options.queuedMerge) pr.state = "MERGED";
       return "";
     }
+    if (args[0] === "pr" && args[1] === "ready") {
+      const pr = prs.get(Number(args[2]))!;
+      pr.isDraft = args.includes("--undo");
+      return "";
+    }
     throw new Error(`unexpected gh ${args.join(" ")}`);
   };
 
@@ -1059,23 +1064,24 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
 
   test("a terminal read-only declared output keeps the reported PR head for merging", async () => {
     const completed = lane("L1", { head: HEAD_B });
+    completed.baseBranch = "main";
     completed.delivery = completedDelivery(completed);
     completed.stages.push({ id: "critique", kind: "run", prompt: "critique", next: null, outputs: ["docs/critique.md"], onFail: { to: "build", maxRounds: 2 }, effectiveRole: REVIEWER } as Pipeline["stages"][number]);
     completed.runs.push({ stageId: "critique", attempts: [{ n: 1, state: "passed", completedAt: completed.closedAt, effectiveRole: REVIEWER, report: { provenance: { head: HEAD_A } } }] } as unknown as Pipeline["runs"][number]);
-    const h = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
+    const h = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merge("L1")).toMatchObject({ state: "merged", reviewedHead: HEAD_B, chain: [HEAD_A] });
     expect(h.merges()).toHaveLength(1);
-    const pushed = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_B })] });
+    const pushed = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_B })] });
     await pushed.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => pushed.merges().length > 0);
     expect(pushed.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_B] });
     completed.publishedCommit = HEAD_A;
-    const publishedProducer = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
+    const publishedProducer = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_A })] });
     await publishedProducer.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => publishedProducer.merges().length > 0);
     expect(publishedProducer.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_A] });
-    const changed = harness({ lanes: [completed], prs: [openPr(11, { head: HEAD_X })] });
+    const changed = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { head: HEAD_X })] });
     await changed.sweep();
-    expect(changed.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
+    expect(changed.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
   });
 
   test("a completed fail, writable fix, pass lane names an ancestor PR head as behind", async () => {
@@ -1295,7 +1301,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
         activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true } }] } as unknown as Pipeline["runs"][number]);
       const earlierReview = harness({ lanes: [unreviewed], prs: [openPr(11, { head: oldHead })] });
       await earlierReview.sweep();
-      expect(earlierReview.merge("L2")).toBeUndefined();
+      expect(earlierReview.merge("L2")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged });
       expect(earlierReview.merges()).toEqual([]);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
@@ -1954,6 +1960,50 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merges()).toHaveLength(1);
   });
 
+  test("a published lane PR stays draft until every required check on its exact head is green", async () => {
+    const record = lane("draft-readiness");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.publishedCommit = HEAD_A;
+    const pr = openPr(11, { isDraft: true, checks: [green("ci")] });
+    const h = harness({ required: ["ci", "privacy"], lanes: [record], prs: [pr] });
+    await h.sweep();
+    expect(h.writes.filter(write => write.args[0] === "pr" && write.args[1] === "ready")).toEqual([]);
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    h.prs.get(11)!.checks = [green("ci"), green("privacy")];
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+    expect(h.merge("draft-readiness")).toBeDefined();
+    expect(h.writes.some(write => write.args[0] === "pr" && write.args[1] === "ready"
+      && !write.args.includes("--undo"))).toBe(true);
+  });
+
+  test("draft readiness runs with auto-merge disabled", async () => {
+    const record = lane("draft-no-auto-merge");
+    record.baseBranch = "main";
+    record.state = "running";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+    expect(h.merge("draft-no-auto-merge")).toBeUndefined();
+  });
+
+  test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {
+    const record = lane("stale-ready-head");
+    record.baseBranch = "main";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.publishedCommit = HEAD_A;
+    const h = harness({ required: ["ci"], lanes: [record], prs: [openPr(11, { isDraft: false, head: HEAD_X })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes.some(write => write.args[0] === "pr" && write.args[1] === "ready"
+      && write.args.includes("--undo"))).toBe(true);
+  });
+
   test("an empty rollup waits for required contexts until they report", async () => {
     const required = ["privacy-publication", "privacy-tracker-audit"];
     const h = harness({ required, lanes: [lane("L1")], prs: [openPr(11, { checks: [] })] });
@@ -2299,25 +2349,37 @@ describe("eligibility (#2187 §4.2)", () => {
     expect(mergeEligible(lane("accepted", { reviews: [{ n: 1, state: "failed", budgetSpent: true }], acceptances: [{ stageId: "review", attempt: 1 }] }))).toBe(true);
   });
 
-  test.each([false, true])("a retained completed terminal budget fix cannot automatically merge before its re-check (queued: %s)", async queued => {
-    const unreviewed = lane("terminal-spent", {
+  test("a completed terminal budget fix merges its delivered head when required hosted checks turn green", async () => {
+    const completed = lane("terminal-spent", {
       reviews: [{ n: 1, state: "failed", budgetSpent: true }],
       builds: [{ n: 1, state: "passed", activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true } }],
     });
-    expect(mergeEligible(unreviewed)).toBe(false);
-    const h = harness({ lanes: [unreviewed], prs: [openPr(11)] });
-    if (queued) {
-      h.pipeline(unreviewed.id).runs[1]!.attempts[0]!.state = "passed";
-      await h.sweep();
-      h.pipeline(unreviewed.id).runs[1]!.attempts[0]!.state = "failed";
-      h.calls.length = 0;
-      h.advance(MERGE_POLL_MS);
-    }
+    const earlierStage = { ...completed.stages[1]!, id: "earlier-review", next: "review", onFail: null };
+    completed.stages.unshift(earlierStage);
+    completed.runs.unshift({ stageId: earlierStage.id, attempts: [{
+      ...completed.runs[1]!.attempts[0]!, budgetSpent: undefined, state: "passed", reviewHeadSha: HEAD_B,
+    }] });
+    expect(mergeEligible(completed)).toBe(true);
+    const h = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11, { checks: [pending("ci")] })] });
+    await h.run(MERGE_SETTLE_MS * 4);
+    expect(h.merge(completed.id)).toMatchObject({ state: "waiting-checks", reviewedHead: HEAD_A });
+    expect(h.merges()).toHaveLength(0);
+    h.prs.get(11)!.checks = [green("ci"), red("optional")];
+    await h.run(MERGE_POLL_MS * 2, () => h.merges().length > 0);
+    expect(h.merges()).toHaveLength(1);
+    expect(h.merge(completed.id)).toMatchObject({ state: "merged", mergedHead: HEAD_A });
+  });
+
+  test("a spent terminal review needs a passed fix from that review", async () => {
+    const incomplete = lane("terminal-unfixed", {
+      reviews: [{ n: 1, state: "failed", budgetSpent: true }],
+      builds: [{ n: 1, state: "passed" }, { n: 2, state: "failed", activatedBy: { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true } }],
+    });
+    expect(mergeEligible(incomplete)).toBe(false);
+    const h = harness({ required: ["ci"], lanes: [incomplete], prs: [openPr(11)] });
     await h.sweep();
-    if (queued) expect(h.merge(unreviewed.id)).toMatchObject({ state: "blocked", reason: "lane has not met the review merge bar" });
-    else expect(h.merge(unreviewed.id)).toBeUndefined();
-    expect(h.merges()).toEqual([]);
-    expect(h.calls).toEqual([]);
+    expect(h.merge(incomplete.id)).toBeUndefined();
+    expect(h.merges()).toHaveLength(0);
   });
 
   test.each(["pull-request", "reviews", "required-checks", "merge-method", "mutation-lease"])("the review bar is checked again after %s before merge", async seam => {

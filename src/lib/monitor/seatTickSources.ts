@@ -147,6 +147,7 @@ import {
   type SeatTickPullRequestInput,
   type SeatTickSeatInput,
   type SeatTickSignalInput,
+  type SeatTickTelegramFailureShown,
   type SeatTickSourceGap,
   type SeatTickTaskInput,
   type SeatTickTranscriptGap,
@@ -563,7 +564,10 @@ export interface SeatTickSources {
   seatTurnOutcome?: (conversationId: string) => Promise<SeatTurnOutcome | null>;
   /** `rotate` is the seat command's rotation, supplied by the tick controller
       so the quota module never imports the seat command graph itself. */
-  recoverQuota?: (project: string, rotate: typeof import("@/lib/orchestrator/seatCommand").executeOrchestratorRotation) => Promise<boolean>;
+  recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
+    reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
+    ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -1695,8 +1699,13 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
-function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project]): SeatTickSignalInput[] {
-  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, sources.tasks(), loadSeatRounds(project)), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
+function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
+  telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
+  /* A Telegram failure a landed wake showed is not raised again, also not to
+     a successor seat after rotation, and is recorded on its round. */
+  const telegramDelivery = { landed: telegramFailuresShown, ...(seat?.conversationId ? { shown, versionOf: (signal: SeatTickSignalInput) => seatTickSignalVersion(signal, seat),
+    recipient: { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } } : {}) };
+  const found: SeatTickSignalInput[] = [...sendFailureSignals(seat?.conversationId), ...telegramPostSignals(project, sources.tasks(), loadSeatRounds(project), telegramDelivery), ...postMergeSeatSignals(sources.pipelines(), project, seatProjectResolver()), ...issueDeliverySeatSignals(sources.pipelines(), project, seatProjectResolver())];
   if (seat) {
     try {
       const warning = curationNoAccountWarning(projectKeys);
@@ -3747,7 +3756,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical)), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,

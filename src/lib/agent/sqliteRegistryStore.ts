@@ -1,3 +1,4 @@
+import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -2028,6 +2029,9 @@ export class SqliteAgentRegistryStore {
           PRIMARY KEY(collection, row_key)
         );
         `);
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reserve'").get()) {
+          for (const sql of legatusReservationSchema) db.exec(sql);
+        }
         // The current connection may reopen a database restored from a
         // predecessor that had no launch-setup index.
         if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));
@@ -3607,6 +3611,11 @@ export class SqliteAgentRegistryStore {
       the same read transaction. A missing owner is synthesized just as it is
       by the complete loader; legacy fallback fields must not come from an
       already-normalized previous view. */
+  hasLegatusReservation(operationId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reservations'").get()
+      && !!this.db.query("SELECT 1 FROM registry_legatus_reservations WHERE operation = ?").get(operationId);
+  }
+
   private loadOwnerInTransaction(operationId: string): RegistryFile["deliveryOperationOwners"][string] | undefined {
     const stored = this.db.query<{ value_json: string }, [string,string]>(
       `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get("deliveryOperationOwners",operationId);

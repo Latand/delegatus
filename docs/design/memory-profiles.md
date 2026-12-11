@@ -860,9 +860,10 @@ The answer is untrusted. Each output rule must pass:
   level;
 - the publication gate, run on the written files in scratch with
   `--require-known-values --paths`, whose known values are this machine's
-  fingerprints plus every stored rule text and `why` line except the candidate
-  texts themselves. A candidate that repeats another rule or any `why` is
-  refused.
+  fingerprints, supplemented by profile-specific checks on the serialized files.
+  An unchanged source text is permitted only in its own rule body. A second
+  copy elsewhere, a stored reason, a project key or an install's repository
+  name (including a short one) is refused.
 
 A refused rule is removed and listed. The gate runs again on what remains
 until it passes or nothing remains.
@@ -886,14 +887,31 @@ since you reviewed it; clean again".
 
 - **File**: a bundle of the public copy, written by the browser.
 - **Public repository**: a URL different from the private profile's remote
-  (the route compares canonical remotes and refuses the same one). For a
-  GitHub target, the forge must report it public, so nobody mistakes a
-  private target for a publication. The commit uses the controller identity,
-  a fixed message with no install label, machine name or project name, and
+  (the route compares canonical remotes and refuses the same one). The
+  forge must confirm public visibility and repository
+  identity at review and immediately before the push. GitHub uses its
+  repository API. Other hosts must supply a GitLab-compatible project
+  response with the matching namespace and HTTPS clone URL. Missing evidence
+  stops publication. SSH-style inputs resolve to the verified HTTPS URL.
+  Publication uses HTTPS write credentials and disables Git redirects. The
+  commit uses the controller identity, a fixed message with no install label, machine name or project name, and
   author and committer dates in UTC (`+0000`), so the timestamp does not
   reveal the owner's time zone.
 - **Update**: a later cleaning run is diffed against the last published tree,
   so the owner reviews only changes.
+
+The owner page uses `/api/memory-profile/publication`. GET returns the
+available licenses, default levels, current review and publication receipts.
+POST with `action: "clean"` takes the license, a file or repository target
+and optional levels (`machine`, `globalRole`, `projectRole`, `project`).
+The response includes the review identifier, tree hash, manifest, row
+dispositions and changes since publication to that target. POST with
+`action: "drop"` takes the review identifier, hash and private row ids and
+returns the updated review. POST with `action: "publish"` takes the review
+identifier and hash from that response. Success returns the file bundle or
+the repository commit and consumes the approval. A stale approval returns
+HTTP 409 with `clean_again`. POST with `action: "stop"` discards the review
+and records the stop. Earlier public copies remain accessible.
 
 ## 9. The public catalog: minimum contract (later phase)
 

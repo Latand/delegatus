@@ -24,13 +24,19 @@ function ownerPageOrigin(req: NextRequest) {
   return backend.origin;
 }
 
-async function owner(req: NextRequest, run: (service: typeof import("./service")) => Promise<Response>) {
+export function profileOwnerRefusal(req: NextRequest) {
   const refused = keysOwnerGate(req);
   if (refused) return refused;
   const origin = req.headers.get("origin");
   const page = ownerPageOrigin(req);
   if (!page || (origin !== null && origin !== page)) return keysJson({ code: "cross_origin" }, 403);
   if (req.headers.has(INTERNAL_SERVICE_HEADER)) return keysJson({ code: "operator_only" }, 403);
+  return null;
+}
+
+export async function owner(req: NextRequest, run: (service: typeof import("./service")) => Promise<Response>) {
+  const refused = profileOwnerRefusal(req);
+  if (refused) return refused;
   try { return await withViewerOperation("memory.local-profile", async () => run(await import("./service"))); }
   catch (error) {
     if (error instanceof ProfileError) return keysJson({ code: error.code, ...(error.file ? { file: error.file } : {}) }, error.status);

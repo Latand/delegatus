@@ -108,12 +108,13 @@ export function firstOpenStep(marker: Pick<OnboardingMarker, "steps"> | null, gu
   return guide.find((step) => marker?.steps[step] !== "done" && !(OPTIONAL.includes(step) && marker?.steps[step] === "skipped")) ?? guide[0]!;
 }
 
-export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pending", onClose, projects = [], legacyState = false, selfOpened = false, hostPlatform = "linux", checkMinutes = DEFAULT_CHECK_MINUTES, onCreateProject }: {
+export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pending", onClose, projects = [], legacyState = false, selfOpened = false, hostPlatform = "linux", hostWsl = false, checkMinutes = DEFAULT_CHECK_MINUTES, onCreateProject }: {
   mode: OnboardingMode;
   /** A first run opened the guide by itself: with no step settled it shows its welcome first. */
   selfOpened?: boolean;
   /** The system Delegatus runs on, for the Accounts step's rows. */
   hostPlatform?: HostPlatform;
+  hostWsl?: boolean;
   /** Open the guide on this step (the QR popover opens it on Phone). */
   initialStep?: OnboardingStepId | null;
   marker: OnboardingMarker | null;
@@ -452,7 +453,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
      heading as every other step's lead does. */
   const below = !heading ? "" : view === "guide" && current === "agents" ? "mt-2" : "mt-4";
   const content = cover ? (
-    <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
+    <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} wsl={hostWsl} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
   ) : view === "mapping" ? (
     <>
       <p className="mb-4 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
@@ -499,7 +500,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       onShowPlayed={markShowPlayed}
     />
   ) : (
-    <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} onRecheck={recheckAll} />
+    <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} wsl={hostWsl} onRecheck={recheckAll} />
   );
 
   const stepRow = (id: OnboardingStepId, index: number | null) => {
@@ -707,7 +708,7 @@ export function OnboardingHost({ projects, currentProject, onCreateProject }: {
   currentProject?: string | null;
   onCreateProject?: (name: string, root: string | null, options?: CreateProjectRequestOptions) => Promise<CreateProjectOutcome>;
 }) {
-  const { mode, step, opening, marker, markerStatus, legacyState, selfOpened, hostPlatform, checkMinutes, close } = useOnboarding();
+  const { mode, step, opening, marker, markerStatus, legacyState, selfOpened, hostPlatform, hostWsl, checkMinutes, close } = useOnboarding();
   if (!mode) return null;
   return (
     <OnboardingDialog
@@ -719,6 +720,7 @@ export function OnboardingHost({ projects, currentProject, onCreateProject }: {
       legacyState={legacyState}
       selfOpened={selfOpened}
       hostPlatform={hostPlatform}
+      hostWsl={hostWsl}
       onClose={close}
       projects={projects}
       currentProject={currentProject}

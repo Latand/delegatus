@@ -188,8 +188,9 @@ const KEYS = () => ({ staging: planScene === "staging", owner: planScene !== "me
    `mapping-loading`: the read never answers; `mapping-failed`: it is refused; `mapping-connected`: Claude and the four
    Codex accounts of the operator's case are signed in, their limits stale and used up; `mapping-arrive`: the reads wait
    for the page's `mapping-answer` event, then find the same Codex accounts and a current Claude reading;
-   `mapping-codex-absent`: the read answered and no Codex account is signed in. Antigravity's `agy` is missing in every
-   scene but `mapping-loading`, where its read is out too. */
+   `mapping-codex-absent`: the read answered and no Codex account is signed in, and Claude's reading is current, so the
+   banner offers its move; `mapping-codex-absent-stale`: the same, with Claude's reading stale, so the banner is withheld.
+   Antigravity's `agy` is missing in every scene but `mapping-loading`, where its read is out too. */
 const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_DEFAULTS.map((role) => {
   const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
   return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
@@ -215,7 +216,7 @@ function mappingRoute(url: URL, method: string): Promise<Response> | Response | 
   const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
     : SETTINGS_SCENE === "mapping-loading" ? never()
     : SETTINGS_SCENE === "mapping-failed" ? json({ error: "accounts unavailable" }, 503)
-      : json({ claude: CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
+      : json({ claude: SETTINGS_SCENE === "mapping-codex-absent" ? CLAUDE_CURRENT : CLAUDE_SIGNED_IN, codex: SETTINGS_SCENE === "mapping-codex-absent" || SETTINGS_SCENE === "mapping-codex-absent-stale" ? CODEX_SIGNED_OUT : CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} });
   if (url.pathname === "/api/accounts" && method === "GET") return accounts();
   if (url.pathname === "/api/accounts/cli") return SETTINGS_SCENE === "mapping-loading" ? never() : json({ claude: "found", codex: "found", antigravity: "missing", cliInstalls: {} });
   if (url.pathname === "/api/accounts/antigravity" && method === "GET") return SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json(AGY_MISSING)) : SETTINGS_SCENE === "mapping-loading" ? never() : SETTINGS_SCENE === "mapping-failed" ? json({}, 503) : json(AGY_MISSING);

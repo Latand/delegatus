@@ -914,7 +914,8 @@ export class SelfUpdateService {
     if (this.stopped || !diskCleanerAllowed(id) || decision.mode !== "checkout" || !decision.record) return { kept: [], errors: 0 };
     const report = await this.retain(decision.record, null, id);
     if (!report) return { kept: [{ path: decision.record.releasesDir, bytes: 0, reason: "release owner is busy" }], errors: 0 };
-    return { kept: report.kept.map(row => ({ path: row.dir, bytes: row.bytes, reason: row.reason })), errors: report.errors.length };
+    return { kept: report.kept.map(row => ({ path: row.dir, bytes: row.bytes, reason: row.reason })),
+      errors: report.errors.length, errorDetails: report.errors.map(reason => ({ reason })) };
   }
 
   private async retain(record: LauncherRecord, rollback: string | null = null, cleanerId?: string): Promise<RetentionReport | null> {

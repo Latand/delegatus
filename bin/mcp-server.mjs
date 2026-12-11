@@ -376,6 +376,8 @@ function sendInitialization(current) {
 }
 function start(selected) {
   const env = { ...process.env };
+  // Release succession on an established pipe uses its own discovery window.
+  if (initializationComplete) delete env.LLV_MCP_INITIALIZE_DEADLINE_MS;
   if (selected.revision) env.LLV_HOT_STATE_RELEASE_REVISION = selected.revision;
   env.LLV_MCP_PARENT_IDENTITY = mcpProcessIdentity(process.pid) ?? String(process.pid);
   const current = spawn(bunRuntime, ["--preload", lifetimePreload(selected), selected.entry], viewerChildProcessOptions({ cwd: selected.root, env, stdio: admissionStdio() }));

@@ -35,6 +35,7 @@ import { RoleFrameMark } from "../RoleFrameMark";
 import { ProcessStatusControls } from "../TaskHeader";
 import { seatDraftReadiness, useOrchestratorDraftPrefill, useOrchestratorDraftReveal, usePendingSeatConfirm } from "./draftPrefill";
 import { FailureTime } from "./FailureTime";
+import { SeatBlockedNotice } from "./SeatBlockedNotice";
 import { IncumbentHeader } from "./IncumbentHeader";
 import { SeatRecoveryAlarm } from "./SeatRecoveryAlarm";
 import { takeSeatReplaceRequest, useSeatReplaceRequest } from "./seatReplaceRequest";
@@ -60,6 +61,7 @@ import {
   seatIncidentShows,
   seatFailureCopy,
   seatRequestSettled,
+  stuckSeatIntent,
   vacatedSeatReplacement,
   type OrchestratorPanelState,
   type OrchestratorSeatStatus,
@@ -450,6 +452,8 @@ export function OrchestratorPanel({
    * seat route, which refuses over a seat that is still designated. So the
    * rotate draft stays until its own outcome is known, and then gives way.
    */
+  /* Read at each render; the seat poll re-renders as the intent ages. */
+  const stuckIntent = stuckSeatIntent(status);
   const rotateUnsettled = rotate.submitting
     || (rotate.failure !== null && !seatRequestSettled(status, rotate.failure.clientRequestId));
   const rotatingLive = state.kind === "live" && rotateFrom !== null && rotateFrom === state.conversationId;
@@ -813,6 +817,7 @@ export function OrchestratorPanel({
             catalog={catalog}
             flow={rotate}
             status={status}
+            onRefresh={refresh}
             onCancel={() => setRotateFrom(null)}
           />
         </div>
@@ -861,7 +866,13 @@ export function OrchestratorPanel({
               a retry and once without, so the draft's own block is the one. */}
           {/* Decisions wait and the column is out of sight: one line says so and opens it. */}
           {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} /> : null}
-          {state.transition && !rotating ? <TransitionBanner project={project} transition={state.transition} /> : null}
+          {/* A pending intent no live launch holds, waiting past its bound: named,
+              with what clears it and a way to close it, never only a spinner. */}
+          {stuckIntent && !rotating ? (
+            <div className="shrink-0 border-b border-border px-3 py-2" data-orchestrator-stuck-intent>
+              <SeatBlockedNotice blocker={stuckIntent} t={t} variant="stuck" project={project} onClosed={refresh} />
+            </div>
+          ) : state.transition && !rotating ? <TransitionBanner project={project} transition={state.transition} /> : null}
           {state.rotation ? <RotationBanner project={project} rotation={state.rotation} /> : null}
           {telegramLine ? (
             <p className="shrink-0 border-b border-border bg-warning-soft px-3 py-1.5 text-ui text-warning" role="status" data-orchestrator-telegram={incumbent?.telegram ?? undefined}>
@@ -914,6 +925,7 @@ export function OrchestratorPanel({
               catalog={catalog}
               flow={rotate}
               status={status}
+              onRefresh={refresh}
               onCancel={() => setRotateFrom(null)}
             />
           ) : file && reportsOpen && reportsSplit ? (
@@ -999,6 +1011,7 @@ function RotateDraft({
   catalog,
   flow,
   status,
+  onRefresh,
   onCancel,
 }: {
   project: string;
@@ -1010,6 +1023,7 @@ function RotateDraft({
   catalog: LaunchAccountCatalog | null;
   flow: SeatConfirmFlow;
   status: OrchestratorSeatStatus | null;
+  onRefresh?: () => Promise<void>;
   onCancel: () => void;
 }) {
   const { t } = useSeatLocale(project);
@@ -1091,6 +1105,7 @@ function RotateDraft({
       onKeepIncumbent={() => setMandate(seat.mandate)}
       onConfirm={confirm}
       onCancel={onCancel}
+      onRefresh={onRefresh}
     />
   );
 }
@@ -1120,6 +1135,7 @@ function OrchestratorDraft({
   onKeepIncumbent,
   onConfirm,
   onCancel,
+  onRefresh,
 }: {
   /** The project whose seat this draft is for: the words naming its holder follow it. */
   owner: string;
@@ -1144,6 +1160,8 @@ function OrchestratorDraft({
   onKeepIncumbent?: () => void;
   onConfirm: () => void;
   onCancel?: () => void;
+  /** Re-read the seat after the refused notice closes a stuck intent. */
+  onRefresh?: () => Promise<void>;
 }) {
   const { t } = useSeatLocale(owner);
   const errored = state.kind === "intent-error";
@@ -1191,7 +1209,11 @@ function OrchestratorDraft({
           heading, the text, the Runs on row, the rules and the footer start on
           the edge the seat head's avatar starts on. */}
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-        {errored ? (
+        {errored && state.blockedBy ? (
+          /* Refused because another request's intent holds the seat: say what
+             holds it and what clears it, never a silent draft. */
+          <SeatBlockedNotice blocker={state.blockedBy} t={t} project={owner} onClosed={onRefresh} />
+        ) : errored ? (
           <div
             className="shrink-0 rounded-surface border border-danger/40 bg-danger-soft px-3 py-2.5"
             role="alert"

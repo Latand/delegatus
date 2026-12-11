@@ -1132,6 +1132,52 @@ test("structured message routing fences a missing runtime client without startup
   expect(result).toMatchObject({ ok: false, structured: true, outcome: "failed", status: 503 });
 });
 
+test.each(["delivered", "failed"] as const)("same-key injection replay returns its terminal journal %s receipt while the projection is open", async status => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const operationId = `terminal-injection-${status}`;
+  const idempotencyKey = `terminal-injection-key-${status}`;
+  const text = "terminal synthetic context";
+  const held = registry.holdDelivery(conversation.id, text, idempotencyKey, "text", [], null,
+    { operationId, kind: "inject" });
+  registry.beginDeliveryAttempt(held.id, conversation.generations.at(-1)!.id);
+  const journal = new RuntimeJournal(path.join(sandbox, `${operationId}.sqlite`), { structuredHosts: true });
+  journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: {
+    conversationId: conversation.id,
+    sessionKey: { engine: "codex", sessionId: conversation.generations.at(-1)!.id },
+    hostKind: "codex-app-server", host: "hosted", turn: "idle", provenance: "structured",
+    writerClaim: "synthetic-writer", capabilities: { inject: true },
+  } });
+  const admitted = journal.executeOperation({ kind: "inject", operationId, conversationId: conversation.id,
+    idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) });
+  expect(admitted.receipt.status).toBe("queued");
+  journal.transitionOperation(operationId, "delivering", { reason: "delivering-owner:synthetic-executor@synthetic-writer" });
+  const terminal = journal.transitionOperation(operationId, status, status === "failed" ? { reason: "synthetic refusal" } : {});
+  const client = {
+    readSession: sessionReader(async () => snapshot(conversation.id)),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => journal.transitionOperation(...args),
+    command: async () => { throw new Error("terminal replay must not admit another operation"); },
+  } as unknown as RuntimeHostClient;
+  try {
+    const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId: idempotencyKey, operationId, kind: "inject", text }, {
+      enabled: () => true, client: () => client, registry: () => registry,
+      injectionAck: async () => { throw new Error("terminal journal evidence must answer before a writer wait"); },
+      kick: () => {},
+    });
+    if (status === "delivered") {
+      expect(result).toMatchObject({ ok: true, outcome: "delivered", operationId, receipt: terminal.receipt });
+    } else {
+      expect(result).toMatchObject({ ok: false, outcome: "failed", status: 409, operationId,
+        error: "synthetic refusal", receipt: terminal.receipt });
+    }
+    expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{ state: "delivery-uncertain" }]);
+    expect(journal.executeOperation({ kind: "inject", operationId: admitted.operationId, conversationId: conversation.id,
+      idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) }).replayed).toBe(true);
+  } finally { journal.close(); }
+});
+
 test("a persisted structured current generation holds the exact send while the runtime client is absent", async () => {
   const { registry, conversation } = registryWithConversation();
   recordStructuredOwner(registry, conversation);
