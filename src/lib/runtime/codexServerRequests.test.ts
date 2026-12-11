@@ -13,9 +13,9 @@ const questions = { ...identity, isBlocking: true, questions: [
   { id: "second", header: "Second", question: "Why?", isOther: true, isSecret: false, options: null },
 ] };
 
-test("0.174.0 dynamic tool callbacks negotiate only the advertised reply format", () => {
+test.each(["0.174.0", "0.175.0"])("%s dynamic tool callbacks negotiate only the advertised reply format", version => {
   const legacy = new CodexPinnedProtocol("0.173.0");
-  const current = new CodexPinnedProtocol("0.174.0");
+  const current = new CodexPinnedProtocol(version);
   const method = "item/tool/call";
   const params = { threadId: "thread", turnId: "turn", callId: "call", namespace: null, tool: "wait_for_check", arguments: {} };
   const negotiated = { ...params, supportedResultFormat: "structuredContent" };
@@ -45,7 +45,7 @@ test("0.174.0 dynamic tool callbacks negotiate only the advertised reply format"
   }
 });
 
-test.each(["0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0"])("%s human command approvals retain the offered decisions across decoding and answering", version => {
+test.each(["0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0"])("%s human command approvals retain the offered decisions across decoding and answering", version => {
   const protocol = new CodexPinnedProtocol(version);
   const params = { ...approval, kind: "humanCommand", availableDecisions: ["decline", "cancel"] };
   const decoded = decodeCodexServerRequest(protocol, "human-approval", command, params);
@@ -58,7 +58,7 @@ test.each(["0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.
   expect(() => decodeCodexServerRequest(protocol, 1, command, { ...params, kind: "unknownCommand" })).toThrow("server-params.kind");
 });
 
-test.each(["0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0"])("%s MCP elicitations decode with the registration scope its CLI sends", version => {
+test.each(["0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0"])("%s MCP elicitations decode with the registration scope its CLI sends", version => {
   const protocol = new CodexPinnedProtocol(version);
   const elicitation = "mcpServer/elicitation/request";
   const params = { serverName: "docs", threadId: "thread", turnId: "turn", mode: "url", message: "Open the page", url: "https://example.invalid", elicitationId: "elicitation" };
@@ -80,7 +80,7 @@ test.each(["0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0"])("%s MCP elici
   if (version !== "0.170.0") expect(() => decodeCodexServerRequest(protocol, 3, "currentTime/read", { threadId: "thread" })).toThrow("absent");
 });
 
-describe.each(["0.154.0", "0.159.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0"])("Codex %s request boundary", version => {
+describe.each(["0.154.0", "0.159.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0"])("Codex %s request boundary", version => {
   const protocol = new CodexPinnedProtocol(version);
   test("decodes the complete request and refuses missing identity or malformed ingress", () => {
     expect(decodeCodexServerRequest(protocol, 7, command, approval)).toMatchObject({ id: 7, params: identity });

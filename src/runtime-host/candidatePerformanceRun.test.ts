@@ -147,8 +147,8 @@ test("a live worker killed after the hand-over is refused", async () => {
   expectEvidenceIntact(report);
 }, 400_000);
 
-/* The reviewer's reproduction of a stalled runtime host: calls on reused
-   connections go unanswered through warm operation. The client's own
+/* The reviewer's reproduction of a stalled runtime host: an attributable
+   production-client call goes unanswered through warm operation. The client's own
    deadlines time them out, and the gate counts each one. The host-command
    adapter reads the verdict and the coordinator retires the candidate while
    the serving release keeps serving. */
@@ -161,6 +161,7 @@ test("a runtime host that stops answering is refused through the adapter and the
   expect(measured.runtimeRpc.timeouts).toBeGreaterThan(0);
   expect(measured.runtimeTimeouts).toBe(measured.runtimeRpc.timeouts);
   expect(measured.runtimeRpc.hostAlive).toBe(true);
+  expect(measured.runtimeRpc.requests).toBeGreaterThan(0);
   const timeouts = `${measured.runtimeTimeouts} runtime timeout(s)`;
   expect(report.breaches).toContain(timeouts);
   expectEvidenceIntact(report);
