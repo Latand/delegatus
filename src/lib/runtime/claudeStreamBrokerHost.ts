@@ -890,7 +890,7 @@ function transcriptUser(value: JsonObject): ClaudeTranscriptUser | null {
   const prompt = content !== null && !isClaudeTurnWindowMeta(value) && value.isSidechain !== true && value.parent_tool_use_id == null && value.agent_id == null && value.isCompactSummary !== true
     && !(Array.isArray(record(value.message)?.content) && (record(value.message)!.content as unknown[]).some(block => record(block)?.type === "tool_result"));
   return {
-    text: userText(value),
+    text: content?.content.text ?? userText(value),
     sessionId: stringField(value, "sessionId") ?? stringField(value, "session_id"),
     prompt,
     ...(value.mergedSendUuids !== undefined && (!nativeUuids(value.mergedSendUuids)
@@ -964,11 +964,7 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
     if (!line) continue;
     let value: JsonObject | null = null;
     try { value = record(JSON.parse(line)); } catch { continue; }
-    if (value) {
-      const queued = claudeQueuedPromptUser(value);
-      if (queued) value = { ...value, ...queued, uuid: queued.uuid };
-    }
-    const user = value && transcriptUser(value);
+    const user = value && claudeTranscriptUserFromRecord(value);
     if (!user) continue;
     // One input can have both an attachment and a user record. Allocate its
     // engine UUID once, retaining the first observation. Content matching
@@ -979,6 +975,11 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
     users.push(user);
   }
   return users;
+}
+
+export function claudeTranscriptUserFromRecord(value: JsonObject): ClaudeTranscriptUser | null {
+  const queued = claudeQueuedPromptUser(value);
+  return transcriptUser(queued ? { ...value, ...queued, uuid: queued.uuid } : value);
 }
 
 /** Identify the idle-origin turn owed by a dead writer and recover its

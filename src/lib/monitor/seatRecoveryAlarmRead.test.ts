@@ -1,4 +1,5 @@
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,8 @@ import path from "node:path";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { translate } from "@/lib/i18n/core";
+import { SEND_DISCARDED_REASON } from "@/lib/runtime/sendSettlement";
+import { RuntimeJournal } from "@/runtime-host/journal";
 
 import { reconcileSeatUnconfirmedDeliveries, seatRecoveryAlarmView, seatUnconfirmedMessages, UNCONFIRMED_ROWS } from "./seatRecoveryAlarmRead";
 import type { SeatHostRecoveryAlarm } from "./seatHostRecovery";
@@ -18,13 +21,18 @@ import type { SeatHostRecoveryAlarm } from "./seatHostRecovery";
  */
 
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  setSystemTime();
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
 
-function registryFixture(mode: "off" | "sqlite") {
+function registryFixture(mode: "off" | "dual-write" | "sqlite", engine: "claude" | "codex" = "claude") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-unconfirmed-review-"));
   dirs.push(dir);
-  const registry = new AgentRegistry(path.join(dir, "agent-registry.json"), () => false, undefined, { sqliteMode: mode });
-  const conversation = registry.ensureConversation("claude", path.join(dir, "seat.jsonl"), "account-a");
+  const registry = new AgentRegistry(path.join(dir, "agent-registry.json"), undefined, undefined, { sqliteMode: mode });
+  const thread = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
+  const transcript = engine === "claude" ? "seat.jsonl" : `rollout-${thread}.jsonl`;
+  const conversation = registry.ensureConversation(engine, path.join(dir, transcript), "account-a");
   return { registry, conversationId: conversation.id as ViewerConversationId, generation: conversation.generations[0]! };
 }
 
@@ -58,9 +66,9 @@ test.each(["cold", "warm"] as const)("a later copy in the recipient transcript c
       + row("assistant", text, laterAt) + row("user", text, laterAt, "other-generation")
       + row("user", text + " Extra words.", laterAt));
 
-    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
     expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
-    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
     expect(open.mock.calls.filter(([file]) => file === generation.path)).toHaveLength(1);
 
     const later = registry.holdDelivery(conversationId, text, "later-delivery", "text", [], null, { operationId: "later-delivery" });
@@ -77,15 +85,15 @@ test.each(["cold", "warm"] as const)("a later copy in the recipient transcript c
       const replace = spyOn(registry, "reconcileUnconfirmedDeliveries").mockImplementation(async (...args) => {
         fs.writeFileSync(generation.path + ".new", row("assistant", text, laterAt));
         fs.renameSync(generation.path + ".new", generation.path);
-        await reconcile(...args);
+        return reconcile(...args);
       });
-      try { await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true); }
+      try { await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null); }
       finally { replace.mockRestore(); }
       expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
       fs.appendFileSync(generation.path, row("user", text, laterAt));
     }
     expect(seatRecoveryAlarmView(input())?.unconfirmed).toBe(1);
-    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
     expect(seatRecoveryAlarmView(input())).toBeNull();
     expect(seatUnconfirmedMessages(input())).toBeNull();
     expect(registry.recentTerminalDeliveryOwners(conversationId).find(owner => owner.command.operationId === "first-delivery"))
@@ -96,6 +104,186 @@ test.each(["cold", "warm"] as const)("a later copy in the recipient transcript c
     });
   } finally { open.mockRestore(); registry.close(); setSystemTime(); }
 });
+
+const ADMITTED = "2026-12-05T09:00:00.000Z";
+const OBSERVED = "2026-12-05T09:04:00.000Z";
+const OPERATION = "seat-evidence";
+const TEXT = "alpha\nbeta";
+
+function unconfirmedFixture(mode: "off" | "dual-write" | "sqlite" = "sqlite", engine: "claude" | "codex" = "claude") {
+  setSystemTime(new Date(ADMITTED));
+  const fixture = registryFixture(mode, engine);
+  const { registry, conversationId, generation } = fixture;
+  const delivery = registry.holdDelivery(conversationId, TEXT, OPERATION, "text", [], null, { operationId: OPERATION });
+  registry.beginDeliveryAttempt(delivery.id, generation.id);
+  registry.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
+  setSystemTime(new Date(OBSERVED));
+  const row = (value: Record<string, unknown>) => JSON.stringify({
+    sessionId: generation.id, timestamp: OBSERVED, ...value,
+  }) + "\n";
+  const user = (content: unknown) => row({ type: "user", message: { role: "user", content } });
+  return { ...fixture, delivery, row, user };
+}
+
+test("Claude evidence uses exact protocol text and only treats queued prompts as input", async () => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  const queued = (commandMode: string, prompt: unknown) =>
+    row({ type: "attachment", entrypoint: "sdk-cli", attachment: { type: "queued_command", commandMode, prompt } });
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  try {
+    const splitLookalike = [{ type: "text", text: "alpha" }, { type: "text", text: "beta" }];
+    fs.writeFileSync(generation.path, user(splitLookalike) + queued("prompt", splitLookalike) + queued("task-notification", TEXT));
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    fs.appendFileSync(generation.path, queued("prompt", [{ type: "text", text: "alpha\n" }, { type: "text", text: "beta" }]));
+    await reconcile();
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
+    expect(registry.recentTerminalDeliveryOwners(conversationId)).toMatchObject([{ terminalState: "delivered" }]);
+  } finally { registry.close(); }
+});
+
+test("Codex response items match the exact wire payload of a user message", async () => {
+  const { registry, conversationId, generation, row } = unconfirmedFixture("sqlite", "codex");
+  const response = (role: string, ...text: string[]) => row({ type: "response_item", payload: {
+    type: "message", role, content: text.map(part => ({ type: "input_text", text: part })),
+  } });
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  try {
+    fs.writeFileSync(generation.path, response("user", "alpha", "beta") + response("assistant", TEXT));
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    fs.appendFileSync(generation.path, response("user", "<!-- llv:structured-user -->\nalpha\n", "beta"));
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
+  } finally { registry.close(); }
+});
+
+test("an idle transcript is backfilled across a long record and a page-spanning prompt", async () => {
+  const { registry, conversationId, generation, row, user } = unconfirmedFixture();
+  const page = 512 * 1024;
+  const input = user(TEXT);
+  const line = row({ type: "assistant", message: { role: "assistant", content: "" } });
+  const output = row({ type: "assistant", message: { role: "assistant", content: "x".repeat(3 * page - Math.floor(input.length / 2) - line.length) } });
+  const reconcile = () => reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, null);
+  try {
+    // Two pages sit inside output. The third crosses the record boundary and
+    // the fourth completes the prompt. The file stays unchanged throughout.
+    fs.writeFileSync(generation.path, input + output);
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
+  } finally { registry.close(); }
+});
+
+test.each(["discard", "confirm", "unavailable"] as const)("the transcript honours the journal when it answers %s", async (decision) => {
+  const { registry, conversationId, generation, delivery, user } = unconfirmedFixture();
+  const journal = new RuntimeJournal(path.join(path.dirname(generation.path), "runtime.sqlite"), { structuredHosts: true });
+  const acknowledged: string[] = [];
+  try {
+    fs.writeFileSync(generation.path, user(TEXT));
+    journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "claude", sessionId: generation.id }, hostKind: "claude-broker", host: "hosted",
+      turn: "idle", activeTurnId: null, capabilities: { steer: false, structuredAttention: true },
+    } });
+    expect(journal.executeOperation({ kind: "send", operationId: OPERATION, idempotencyKey: OPERATION, conversationId,
+      text: TEXT, policy: "queue", origin: { kind: "operator" } }).receipt.status).toBe("queued");
+    journal.transitionOperation(OPERATION, "delivering");
+    journal.transitionOperation(OPERATION, "uncertain");
+    const client = {
+      operationStatus: async (id: string) => {
+        if (decision === "unavailable") throw new Error("fixture journal unavailable");
+        return journal.operationResult(id);
+      },
+      transitionOperation: async (...args: Parameters<RuntimeJournal["transitionOperation"]>) => {
+        if (decision === "discard") expect(journal.claimDeliveryAction(OPERATION, "discard").winner).toBe("discard");
+        return journal.transitionOperation(...args);
+      },
+      acknowledgeTerminalProjection: async (ids: readonly string[]) => {
+        expect(registry.heldDeliveryById(delivery.id)?.state).toBe(decision === "confirm" ? "delivered" : "failed");
+        acknowledged.push(...ids);
+        return journal.acknowledgeTerminalProjection(ids);
+      },
+    };
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, client);
+    const status = decision === "confirm" ? "delivered" : decision === "discard" ? "failed" : "uncertain";
+    expect(journal.operationResult(OPERATION)?.receipt.status).toBe(status);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(decision === "confirm" ? 0 : 1);
+    expect(acknowledged).toEqual(decision === "unavailable" ? [] : [OPERATION]);
+    if (decision === "discard") {
+      expect(registry.heldDeliveryById(delivery.id)).toMatchObject({ state: "failed", error: SEND_DISCARDED_REASON });
+      registry.discardDeliveryForOperation(conversationId, OPERATION, SEND_DISCARDED_REASON, "unverified");
+      expect(registry.recentTerminalDeliveryOwners(conversationId)).toMatchObject([{
+        terminalState: "failed", terminalReason: SEND_DISCARDED_REASON, incomingUncertaintyObserved: true,
+      }]);
+    }
+  } finally { journal.close(); registry.close(); }
+});
+
+for (const mode of ["off", "dual-write", "sqlite"] as const) {
+  test.each(["seat", "transcript"] as const)(`the ${mode} writer rechecks replaced %s evidence after contention`, async (subject) => {
+    const { registry, conversationId, generation, user } = unconfirmedFixture(mode);
+    const owner = registry.unconfirmedDeliveryOwners(conversationId)[0]!;
+    const lock = `${registry.filename}.write-lock`;
+    const peer = mode === "sqlite" ? new Database(registry.filename.replace(/\.json$/, ".sqlite")) : null;
+    let active = true;
+    const invalidate = () => {
+      active = false;
+      if (subject === "transcript") {
+        fs.writeFileSync(generation.path + ".new", user("replacement"));
+        fs.renameSync(generation.path + ".new", generation.path);
+      }
+    };
+    const port = registry as unknown as { tryAcquireLock(...args: unknown[]): unknown };
+    const acquire = port.tryAcquireLock.bind(registry);
+    let restoreProbe: (() => void) | undefined;
+    try {
+      fs.writeFileSync(generation.path, user(TEXT));
+      const observed = fs.statSync(generation.path, { bigint: true }).ino;
+      if (peer) {
+        peer.exec("BEGIN IMMEDIATE");
+      } else {
+        // An ownerless lock is a valid legacy writer claim. Keep it through
+        // the first real admission probe and release it after invalidation.
+        fs.mkdirSync(lock);
+        const probe = spyOn(port, "tryAcquireLock").mockImplementation((...args) => {
+          const claim = acquire(...args);
+          if (active) {
+            expect(claim).toBeNull();
+            invalidate();
+            fs.rmdirSync(lock);
+          }
+          return claim;
+        });
+        restoreProbe = () => probe.mockRestore();
+      }
+      const work = subject === "seat"
+        ? registry.acknowledgeUnconfirmedDelivery(conversationId, OPERATION, () => {
+          if (!active) throw new Error("fixture seat revoked");
+          return { kind: "seat", conversationId };
+        })
+        : registry.reconcileUnconfirmedDeliveries(conversationId, [owner], {
+          generationId: generation.id, path: generation.path, waitDeadlineAt: Date.now() + 1_000,
+          current: () => fs.statSync(generation.path, { bigint: true }).ino === observed,
+        });
+      void work.catch(() => {});
+      if (peer) await new Promise<void>(resolve => setImmediate(() => {
+        invalidate();
+        peer.exec("ROLLBACK");
+        resolve();
+      }));
+      if (subject === "seat") await expect(work).rejects.toThrow("fixture seat revoked");
+      else await expect(work).resolves.toEqual([]);
+      expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+      expect(registry.unconfirmedDeliveryOwners(conversationId)).toEqual([owner]);
+    } finally { restoreProbe?.(); peer?.close(); registry.close(); }
+  });
+}
 
 test.each(["off", "sqlite"] as const)("the review lists exactly the unverified deliveries of the designated seat (%s store)", (mode) => {
   const { registry, conversationId } = registryFixture(mode);

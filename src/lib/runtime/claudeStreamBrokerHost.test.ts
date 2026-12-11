@@ -5432,6 +5432,30 @@ describe("native evidence with admission contained", () => {
   const result = (child: FakeClaude, inputUuids: unknown[], ordinal: number) => child.emitJson({ type: "result", session_id: sessionId,
     uuid: resultUuid(ordinal), subtype: "success", user_message_uuid: inputUuids.at(-1), user_message_uuids: inputUuids });
 
+  function observeConfirmationTimers(host: ClaudeStreamBrokerHost, ...entryIds: string[]) {
+    const port = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs?: number): void };
+    const arm = port.armDeliveryConfirmation.bind(host);
+    const observed = new Map<string, { expire: () => void; delay: number }>();
+    const observe = spyOn(port, "armDeliveryConfirmation").mockImplementation((id, ms) => {
+      if (!entryIds.includes(id)) return arm(id, ms);
+      const schedule = globalThis.setTimeout;
+      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0) => {
+        const handle = schedule(run, 600_000);
+        observed.set(id, { expire: () => { clearTimeout(handle); run(); }, delay });
+        return handle;
+      }) as typeof setTimeout);
+      try { arm(id, ms); } finally { timer.mockRestore(); }
+    });
+    return {
+      forEntry(id: string) {
+        const timer = observed.get(id);
+        if (!timer) throw new Error(`fixture confirmation timer was not armed for ${id}`);
+        return timer;
+      },
+      restore: () => observe.mockRestore(),
+    };
+  }
+
   const evidenceOwner = (entry: QueueEntry) => ({
     deliveryOperationOwners: { [entry.id]: { command: { kind: "send" }, conversationId: "fixture", deliveryId: "fixture",
       targetGenerationId: sessionId, contentDigest: normalizeQueueEntry(entry).contentDigest } }, heldDeliveries: {},
@@ -5729,13 +5753,16 @@ describe("native evidence with admission contained", () => {
     const { host, child, ledger } = await openNative(directory, options => { options.nativeQueuedSend = true; options.requestTimeoutMs = 500; });
     const internals = host as unknown as { nativeWork: Promise<void> };
     const confirm = ledger.confirmNativeResult.bind(ledger);
+    const timers = fence === "other-input" ? observeConfirmationTimers(host, "incumbent", "other") : null;
     try {
       const first = host.send({ id: "incumbent", text: "fixture incumbent" }); void first.catch(() => {});
       await until(() => users(child).length === 1);
       if (fence === "other-input") {
         const other = host.send({ id: "other", text: "fixture unresolved" }); void other.catch(() => {});
         await until(() => users(child).length === 2);
+        timers!.forEntry("incumbent").expire();
         await expect(first).rejects.toThrow("timed out");
+        timers!.forEntry("other").expire();
         await expect(other).rejects.toThrow("timed out");
       } else {
         echo(child, users(child)[0]!); await first;
@@ -5754,7 +5781,8 @@ describe("native evidence with admission contained", () => {
       });
       expect(users(child)).toHaveLength(fence === "other-input" ? 2 : 1);
     } finally {
-      ledger.confirmNativeResult = confirm; await host.release(); fs.rmSync(directory, { recursive: true, force: true });
+      timers?.restore(); ledger.confirmNativeResult = confirm;
+      await host.release(); fs.rmSync(directory, { recursive: true, force: true });
     }
   });
 
@@ -5886,22 +5914,11 @@ describe("native evidence with admission contained", () => {
     finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
-  test("a native follower stays pending past the replay-echo timeout and settles at the result boundary", async () => {
+  test.each(["included", "omitted"] as const)("a native follower stays pending past the echo timeout and is %s in the result", async membership => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-confirmation-"));
-    const { host, child } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const { host, child, ledger, store } = await openNative(directory, options => { options.nativeQueuedSend = true; });
     const follower = { id: "follower", text: "fixture follower" };
-    const internals = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs?: number): void };
-    const arm = internals.armDeliveryConfirmation.bind(host);
-    const armed = Promise.withResolvers<{ run: () => void; delay: number }>();
-    const observe = spyOn(internals, "armDeliveryConfirmation").mockImplementation((id, ms) => {
-      if (id !== follower.id) return arm(id, ms);
-      const schedule = globalThis.setTimeout;
-      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0) => {
-        armed.resolve({ run, delay });
-        return schedule(run, 600_000);
-      }) as typeof setTimeout);
-      try { arm(id, ms); } finally { timer.mockRestore(); }
-    });
+    const timers = observeConfirmationTimers(host, follower.id);
     try {
       const incumbent = host.send({ id: "incumbent", text: "fixture incumbent" });
       void incumbent.catch(() => {});
@@ -5911,17 +5928,25 @@ describe("native evidence with admission contained", () => {
       const sent = host.send(follower);
       let outcome: string | null = null;
       void sent.then(() => { outcome = "delivered"; }, () => { outcome = "uncertain"; });
-      const confirmation = await armed.promise;
-      const elapsed = 3 * 60_000;
-      if (confirmation.delay <= elapsed) confirmation.run();
       await until(() => users(child).length === 2);
+      const confirmation = timers.forEntry(follower.id);
+      const elapsed = 3 * 60_000;
+      if (confirmation.delay <= elapsed) confirmation.expire();
       expect(confirmation.delay).toBe(10 * 60_000);
       expect(outcome).toBeNull();
-      result(child, users(child).map(input => input.uuid), 1);
-      expect(await sent).toMatchObject({ turnId: "incumbent" });
-      expect(await host.send(follower)).toMatchObject({ turnId: "incumbent" });
+      result(child, users(child).slice(0, membership === "included" ? 2 : 1).map(input => input.uuid), 1);
+      if (membership === "included") {
+        expect(await sent).toMatchObject({ turnId: "incumbent" });
+        expect(await host.send(follower)).toMatchObject({ turnId: "incumbent" });
+      } else {
+        await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === "incumbent"));
+        expect(outcome).toBeNull();
+        confirmation.expire();
+        await expect(sent).rejects.toThrow("Claude delivery confirmation timed out");
+        expect(ledger.load(sessionId).find(row => row.entry.id === follower.id)?.delivered).toBe(false);
+      }
       expect(users(child)).toHaveLength(2);
-    } finally { observe.mockRestore(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+    } finally { timers.restore(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
   test("native admission permits two followers, defers overflow and settles a prefix without phantom turns", async () => {

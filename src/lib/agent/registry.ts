@@ -1042,6 +1042,25 @@ export interface DeliveryUncertaintyAcknowledgement {
   by: { kind: "operator" | "seat"; conversationId: string | null };
 }
 
+type UnconfirmedTranscriptProof = { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number };
+type UnconfirmedDeliveryOutcome = Omit<Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number], "conversationId">;
+
+function matchesUnconfirmedTranscript(
+  file: RegistryFile, id: ViewerConversationId, prior: DeliveryOperationOwner, proof: UnconfirmedTranscriptProof,
+): boolean {
+  const owner = file.deliveryOperationOwners[prior.command.operationId];
+  if (!owner || !canReconcileUnconfirmedDelivery(owner)
+    || resolveConversationAlias(file, owner.conversationId) !== id
+    || owner.deliveryId !== prior.deliveryId || owner.requestDigest !== prior.requestDigest
+    || owner.createdAt !== prior.createdAt || owner.settledAt !== prior.settledAt
+    || owner.evidenceText !== prior.evidenceText || owner.evidenceImageCount !== prior.evidenceImageCount
+    || owner.targetGenerationId !== proof.generationId) return false;
+  const delivery = ownsItsSettlement(owner) ? undefined : file.heldDeliveries[owner.deliveryId];
+  return (!delivery || delivery.state === "failed" && !terminalDeliveryFailureIsAbsorbing(delivery)
+      && (!delivery.generationId || delivery.generationId === proof.generationId))
+    && !!file.conversations[id]?.generations.some(generation => generation.id === proof.generationId && generation.path === proof.path);
+}
+
 function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUncertaintyAcknowledgement | undefined {
   if (!value || typeof value !== "object") return;
   const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
@@ -3904,7 +3923,8 @@ function recordIncomingDeliveryOwner(file: RegistryFile, owner: DeliveryOperatio
   const counted = state === "unverified" && !owner.incomingUncertaintyAcknowledgement;
   if (conversation) {
     const admissionSeq = owner.admissionSeq ?? file.heldDeliveries[owner.deliveryId]?.admissionSeq;
-    const previous = conversation.incomingDeliveryHealth;
+    const previous = owner.incomingUncertaintyObserved && !counted
+      ? incomingHealthWithAdoptedOwners(file, conversation) : conversation.incomingDeliveryHealth;
     const health = pendingUncertainty && previous ? { ...previous }
       : incomingDeliveryOutcome(previous, state, now(), owner.terminalReason, admissionSeq);
     const operationId = owner.command.operationId;
@@ -3919,6 +3939,25 @@ function recordIncomingDeliveryOwner(file: RegistryFile, owner: DeliveryOperatio
   if (!pendingUncertainty) owner.incomingHealthOutcome = state;
   if (counted) owner.incomingUncertaintyObserved = true;
   else delete owner.incomingUncertaintyObserved;
+}
+
+/** Older fork adoption could move a counted owner without its contribution.
+    Retained owners establish a floor, and the stored count can include older
+    owners whose records were compacted. */
+function incomingHealthWithAdoptedOwners(file: RegistryFile, conversation: RegistryConversation): IncomingDeliveryHealth | undefined {
+  const health = conversation.incomingDeliveryHealth;
+  const ids = conversationIdentities(file, conversation.id);
+  if (ids.length === 1) return health;
+  let retained = 0;
+  let lastAt: string | null = null;
+  for (const owner of registryRowsMatching(file, "deliveryOperationOwners", "conversationId", ids)) {
+    if (!owner.incomingUncertaintyObserved) continue;
+    retained++;
+    const at = owner.settledAt ?? owner.createdAt;
+    if (!lastAt || at > lastAt) lastAt = at;
+  }
+  if (!lastAt || retained <= (health?.uncertain ?? 0)) return health;
+  return { ...(health ?? incomingDeliveryOutcome(undefined, "unverified", lastAt, null)), uncertain: retained };
 }
 
 function placeDeliveryForRetryInFile(
@@ -5028,6 +5067,12 @@ function adoptProvisionalOwner(
   if (!owner.deliveryEvidenceTracked) target.deliveryEvidenceTracked = false;
   const admissionSeq = Math.max(target.deliveryAdmissionSeq ?? 0, owner.deliveryAdmissionSeq ?? 0);
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
+  const targetHealth = incomingHealthWithAdoptedOwners(file, target);
+  const ownerHealth = incomingHealthWithAdoptedOwners(file, owner);
+  if (targetHealth || ownerHealth?.uncertain) {
+    target.incomingDeliveryHealth = { ...(targetHealth ?? ownerHealth!),
+      uncertain: (targetHealth?.uncertain ?? 0) + (ownerHealth?.uncertain ?? 0) };
+  }
   for (const receipt of registryReceiptsReferencing(file, owner.id)) {
     if (receipt.conversationId === owner.id) receipt.conversationId = target.id;
     if (receipt.parentConversationId === owner.id) receipt.parentConversationId = target.id;
@@ -7697,50 +7742,84 @@ export class AgentRegistry {
     authorize: () => DeliveryUncertaintyAcknowledgement["by"],
   ): Promise<{ changed: boolean; acknowledgement: DeliveryUncertaintyAcknowledgement } | null> {
     authorize();
-    return this.deliveryWriteOrBusy({ label: "delivery.acknowledge", operationId }, () => {
-      const by = authorize();
-      return this.mutate(file => {
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.acknowledge", operationId }, () =>
+      this.mutate(file => {
+        const by = authorize();
         const id = resolveConversationAlias(file, conversationId);
         const owner = file.deliveryOperationOwners[operationId];
         if (!owner || resolveConversationAlias(file, owner.conversationId) !== id) return null;
         if (owner.incomingUncertaintyAcknowledgement) return { changed: false, acknowledgement: clone(owner.incomingUncertaintyAcknowledgement) };
-        const health = file.conversations[id]?.incomingDeliveryHealth;
+        const conversation = file.conversations[id];
+        const health = conversation && incomingHealthWithAdoptedOwners(file, conversation);
         if (!owner.incomingUncertaintyObserved || !health) return null;
         const acknowledgement = { at: new Date(this.now()).toISOString(), by };
         owner.incomingUncertaintyAcknowledgement = acknowledgement;
         delete owner.incomingUncertaintyObserved;
-        file.conversations[id]!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+        conversation!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
         return { changed: true, acknowledgement: clone(acknowledgement) };
-      }, { deliveryOnly: true });
+      }, { deliveryOnly: true }));
+  }
+
+  /** The JSON backends normally wait in mutate(). These callers also need
+      writer admission before they can hand evidence to the runtime journal. */
+  private async withUnconfirmedDeliveryWriter<T>(
+    correlation: { label: string; operationId?: string; waitDeadlineAt?: number }, write: () => T,
+  ): Promise<T> {
+    if (this.sqliteMode === "read" || this.sqliteMode === "sqlite" || accountMutationHeld() || this.admittedJsonWriter) {
+      return this.deliveryWriteOrBusy(correlation, write);
+    }
+    return withWaitCorrelation(correlation, async () => {
+      const deadlineMs = Math.min(this.writerDeadlineMs ?? 5_000, (correlation.waitDeadlineAt ?? Infinity) - Date.now());
+      let claim: RegistryLockClaim;
+      try {
+        if (deadlineMs <= 0) throw new RegistryWriterBusyError(correlation.label);
+        claim = await this.acquireLockAsync(`${this.filename}.write-lock`, captureProcessIdentity(process.pid), deadlineMs);
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "registry operation admission deadline exceeded") throw error;
+        throw new RegistryWriterBusyError(correlation.label, this.writerHolderDetail());
+      }
+      this.admittedJsonWriter = claim;
+      try { return write(); }
+      finally { this.admittedJsonWriter = null; this.releaseLock(claim); }
     });
   }
 
-  /** Project transcript evidence through the normal delivery settlement.
-      The same admission and generation must still own the row under the writer. */
+  /** Fence the proof before journal arbitration and again when projecting its
+      decision. An absent journal uses the same guarded projection. */
   async reconcileUnconfirmedDeliveries(
     conversationId: ViewerConversationId,
     owners: readonly DeliveryOperationOwner[],
-    proof: { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number },
-  ): Promise<void> {
-    if (!owners.length) return;
-    await this.deliveryWriteOrBusy({ label: "delivery.reconcile-unconfirmed", waitDeadlineAt: proof.waitDeadlineAt }, () => {
-      if (!proof.current()) return;
-      const expected = new Map(owners.map(owner => [owner.command.operationId, owner]));
-      this.recordDeliveryOutcomesForOperations(owners.map(owner => ({
-        conversationId, operationId: owner.command.operationId, state: "delivered", disposition: "delivered",
-      })), (file, id, operationId, delivery) => {
-        const owner = file.deliveryOperationOwners[operationId];
+    proof: UnconfirmedTranscriptProof,
+    arbitrate?: (owners: readonly DeliveryOperationOwner[]) => Promise<readonly UnconfirmedDeliveryOutcome[]>,
+  ): Promise<string[]> {
+    const correlation = { label: "delivery.reconcile-unconfirmed", waitDeadlineAt: proof.waitDeadlineAt };
+    const current = () => Date.now() <= proof.waitDeadlineAt && proof.current();
+    const eligible = arbitrate ? await this.withUnconfirmedDeliveryWriter(correlation, () => this.readKeyed(file => {
+      if (!current()) return [];
+      const id = resolveConversationAlias(file, conversationId);
+      return owners.filter(owner => matchesUnconfirmedTranscript(file, id, owner, proof));
+    }, { skipColdKeyInitialization: true })) : owners;
+    if (!eligible.length || !current()) return [];
+    const outcomes: readonly UnconfirmedDeliveryOutcome[] = arbitrate ? await arbitrate(eligible) : eligible.map(owner => ({
+      operationId: owner.command.operationId, state: "delivered", disposition: "delivered",
+    }));
+    if (!outcomes.length) return [];
+    const expected = new Map(eligible.map(owner => [owner.command.operationId, owner]));
+    return this.withUnconfirmedDeliveryWriter(correlation, () => {
+      this.recordDeliveryOutcomesForOperations(outcomes.map(outcome => ({ conversationId, ...outcome })), (file, id, operationId) => {
         const prior = expected.get(operationId);
-        return !!owner && !!prior && canReconcileUnconfirmedDelivery(owner)
-          && resolveConversationAlias(file, owner.conversationId) === id
-          && owner.deliveryId === prior.deliveryId && owner.requestDigest === prior.requestDigest
-          && owner.createdAt === prior.createdAt && owner.settledAt === prior.settledAt
-          && owner.evidenceText === prior.evidenceText && owner.evidenceImageCount === prior.evidenceImageCount
-          && owner.targetGenerationId === proof.generationId
-          && (!delivery || delivery.id === owner.deliveryId && delivery.state === "failed"
-            && (!delivery.generationId || delivery.generationId === proof.generationId))
-          && !!file.conversations[id]?.generations.some(generation => generation.id === proof.generationId && generation.path === proof.path);
-      });
+        return !!prior && matchesUnconfirmedTranscript(file, id, prior, proof);
+      }, current);
+      return this.readKeyed(file => {
+        const id = resolveConversationAlias(file, conversationId);
+        return outcomes.flatMap(outcome => {
+          const owner = file.deliveryOperationOwners[outcome.operationId];
+          return owner && resolveConversationAlias(file, owner.conversationId) === id
+            && owner.terminalState === outcome.state
+            && (outcome.state === "delivered" || owner.terminalReason === (outcome.error ?? null))
+            ? [outcome.operationId] : [];
+        });
+      }, { skipColdKeyInitialization: true });
     });
   }
 
@@ -7859,10 +7938,12 @@ export class AgentRegistry {
     return snapshotSpawnsFromRegistry(this.readOnlySnapshot(), launchIds);
   }
 
-  /** One keyed recipient row; no retained delivery history is hydrated. */
+  /** A keyed recipient read, with legacy fork-adoption recovery scoped to aliases. */
   incomingDeliveryHealth(conversationId: string): IncomingDeliveryHealth | null {
-    return this.readKeyed(file => normalizeIncomingDeliveryHealth(
-      file.conversations[resolveConversationAlias(file, conversationId as ViewerConversationId)]?.incomingDeliveryHealth) ?? null);
+    return this.readKeyed(file => {
+      const conversation = file.conversations[resolveConversationAlias(file, conversationId as ViewerConversationId)];
+      return conversation ? normalizeIncomingDeliveryHealth(incomingHealthWithAdoptedOwners(file, conversation)) ?? null : null;
+    });
   }
 
   /** Monitor-only bounded lineage projection; JSON backends cannot prove a bounded read. */
@@ -14508,6 +14589,7 @@ export class AgentRegistry {
       primaryFailure?: RuntimeDeliveryFailure;
     }[],
     accepts?: (file: RegistryFile, id: ViewerConversationId, operationId: string, delivery: HeldDelivery | undefined) => boolean,
+    current?: () => boolean,
   ): (HeldDelivery | null)[] {
     return this.mutate((file) => {
       const keyFor = (candidateConversationId: ViewerConversationId, candidateOperationId: string) =>
@@ -14524,6 +14606,7 @@ export class AgentRegistry {
         const key = keyFor(delivery.conversationId, delivery.command.operationId);
         if (!deliveries.has(key)) deliveries.set(key, delivery);
       }
+      if (current && !current()) return outcomes.map(() => null);
       const compactConversations = new Set<ViewerConversationId>();
       const settled = outcomes.map((outcome) => {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
@@ -14550,6 +14633,7 @@ export class AgentRegistry {
             delete owner.primaryFailure;
             owner.settledAt = now();
             recordIncomingDeliveryOwner(file, owner);
+            recordDeliveryRoute(owner, outcome.route);
           }
           return null;
         }

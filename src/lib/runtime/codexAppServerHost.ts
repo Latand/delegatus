@@ -729,12 +729,22 @@ function rememberRolloutStructuredUsersFromRecord(
   deliveries: Map<string, RolloutStructuredUserDelivery>,
   value: unknown,
 ): void {
+  const user = codexRolloutUserFromRecord(value);
+  if (user) rememberRolloutStructuredUser(deliveries, user.text);
+}
+
+export function codexRolloutUserFromRecord(value: unknown): { text: string; hasImages: boolean; timestamp: string | null } | null {
   const payload = record(record(value)?.payload);
-  if (!payload) return;
+  if (!payload) return null;
   const payloadType = stringField(payload, "type");
+  const observed = (text: string | null, item: JsonObject) => text === null ? null : {
+    text,
+    timestamp: rolloutUserTimestamp(value, payload),
+    hasImages: [item.images, item.local_images, payload.images, payload.local_images].some(images => Array.isArray(images) && images.length > 0)
+      || (Array.isArray(item.content) && item.content.some(part => /image/i.test(stringField(part, "type") ?? ""))),
+  };
   if (payloadType === "user_message") {
-    const message = stringField(payload, "message");
-    if (message !== null) rememberRolloutStructuredUser(deliveries, message);
+    return observed(stringField(payload, "message"), payload);
   }
   /* #1560: the RAW Responses form. An ordinary send is persisted through the
      item lifecycle above, but `thread/inject_items` appends raw Responses items
@@ -753,18 +763,20 @@ function rememberRolloutStructuredUsersFromRecord(
      from the same marker text to the same digest, so the duplicate resolves
      rather than conflicting. */
   if (payloadType === "message" && stringField(payload, "role") === "user") {
-    const wireText = userMessageText(payload);
-    if (wireText !== null) rememberRolloutStructuredUser(deliveries, wireText);
-    return;
+    return observed(userMessageText(payload), payload);
   }
-  if (payloadType !== "item_completed") return;
+  if (payloadType !== "item_completed") return null;
   const item = record(payload.item);
-  if (!item) return;
+  if (!item) return null;
   const itemType = stringField(item, "type");
-  const wireText = userMessageText(item);
-  if ((itemType === "UserMessage" || itemType === "userMessage") && wireText !== null) {
-    rememberRolloutStructuredUser(deliveries, wireText);
-  }
+  return item && (itemType === "UserMessage" || itemType === "userMessage") ? observed(userMessageText(item), item) : null;
+}
+
+function rolloutUserTimestamp(value: unknown, payload: JsonObject): string | null {
+  const ms = payload.started_at_ms ?? payload.completed_at_ms;
+  const date = typeof ms === "number" ? new Date(ms) : null;
+  return date && Number.isFinite(date.getTime()) ? date.toISOString()
+    : stringField(value, "timestamp") ?? stringField(value, "ts");
 }
 
 function rememberRolloutStructuredUsersFromLine(

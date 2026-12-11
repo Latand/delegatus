@@ -3662,6 +3662,48 @@ describe("Codex provider-fork history (#708)", () => {
     expect(replayed.conversations[root.id]!.continuityPaths).toEqual([forkPath(0)]);
   });
 
+  for (const legacy of [false, true]) {
+    test.each(["fork", "source"] as const)(`acknowledging the %s preserves the other uncertainty after fork adoption (legacy: ${legacy})`, async (first) => {
+      let store = jsonRegistry();
+      const source = store.ensureConversation("codex", rootPath, "a");
+      const fork = store.ensureConversation("codex", forkPath(0), "a");
+      const operations = { source: "source-unconfirmed", fork: "fork-unconfirmed" };
+      try {
+        for (const [conversation, operationId] of [[source, operations.source], [fork, operations.fork]] as const) {
+          const delivery = store.holdDelivery(conversation.id, operationId, operationId, "text", [], null, { operationId });
+          store.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
+          expect(store.incomingDeliveryHealth(conversation.id)?.uncertain).toBe(1);
+        }
+        store.reconcileConversations([rootObservation(), forkObservation(0)]);
+        expect(store.conversation(fork.id)?.id).toBe(source.id);
+        if (legacy) {
+          // Recreate the old adoption's durable rows, which moved both
+          // owners but retained only the source conversation's contribution.
+          const snapshot = store.snapshot();
+          snapshot.conversations[source.id]!.incomingDeliveryHealth!.uncertain = 1;
+          store.close();
+          fs.writeFileSync(store.filename, JSON.stringify(snapshot));
+          store = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
+        } else {
+          expect(store.snapshot().conversations[source.id]!.incomingDeliveryHealth?.uncertain).toBe(2);
+        }
+        expect(store.incomingDeliveryHealth(source.id)?.uncertain).toBe(2);
+        const authorize = () => ({ kind: "seat" as const, conversationId: source.id });
+        const second = first === "fork" ? "source" : "fork";
+        expect(await store.acknowledgeUnconfirmedDelivery(source.id, operations[first], authorize)).toMatchObject({ changed: true });
+        expect(store.incomingDeliveryHealth(source.id)?.uncertain).toBe(1);
+        expect(store.unconfirmedDeliveryOwners(source.id).map(owner => owner.command.operationId)).toEqual([operations[second]]);
+        expect(await store.acknowledgeUnconfirmedDelivery(fork.id, operations[first], authorize)).toMatchObject({ changed: false });
+        expect(store.incomingDeliveryHealth(source.id)?.uncertain).toBe(1);
+        expect(await store.acknowledgeUnconfirmedDelivery(source.id, operations[second], authorize)).toMatchObject({ changed: true });
+        expect(store.incomingDeliveryHealth(source.id)?.uncertain).toBe(0);
+      } finally {
+        store.close();
+        fs.rmSync(path.dirname(store.filename), { recursive: true, force: true });
+      }
+    });
+  }
+
   test("a fork thread that is another conversation's live seat is never re-parented", () => {
     const store = registry();
     const root = store.ensureConversation("codex", rootPath, "a");

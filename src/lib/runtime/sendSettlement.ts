@@ -539,7 +539,7 @@ export function journalVerdict(
 /** Canonical evidence acknowledges the original operation without sending it.
     The journal's transaction decides whether acknowledgement or discard won;
     a stale status read cannot make that decision in the Viewer. */
-export async function confirmJournalDelivery(client: RuntimeHostClient, operationId: string, evidence?: ConfirmedSendEvidence | null): Promise<{
+export async function confirmJournalDelivery(client: Pick<RuntimeHostClient, "transitionOperation" | "operationStatus">, operationId: string, evidence?: ConfirmedSendEvidence | null): Promise<{
   operationId: string; verdict: JournalVerdict; route: DeliveryRoute | null;
 } | null> {
   let result;
