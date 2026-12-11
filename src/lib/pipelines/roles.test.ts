@@ -437,7 +437,7 @@ test("null inherits the role tier, explicit priority overrides and default opts 
   expect(resolvePipelineRole({ engine: "claude", model: "opus", serviceTier: "ultrafast" }, "run", lookup).error).toContain("Codex only");
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`pipeline stage validation admits ${model} with every supported effort`, () => {
     for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
       const resolved = resolvePipelineRole({ engine: "codex", model, effort }, "run", REGISTRY_LOOKUP);

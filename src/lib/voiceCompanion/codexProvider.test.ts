@@ -64,7 +64,7 @@ function codexUsage(storage: CompanionStorage, id: string) {
 }
 const wire = (root: string) => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
 
-test.each(["0.173.0", "0.174.0", "0.175.0"])("the companion starts its voice session with Codex %s", async version => {
+test.each(["0.173.0", "0.174.0", "0.175.0", "0.177.1"])("the companion starts its voice session with Codex %s", async version => {
   const f = fixture("sdp", undefined, { version });
   fs.writeFileSync(path.join(f.root, "sdp"), "ready");
   const { service } = sessions(f.root, f.provider);

@@ -5085,7 +5085,7 @@ test("board reads keep main's exact-key selection only for a domain without a ca
   expect(rowReads).toBe(0);
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`spawn_agent admits ${model} before control-plane dispatch`, async () => {
     const requests: Record<string, unknown>[] = [];
     const spawn = viewerMcpBindings(undefined, { post: async (pathname, body) => {

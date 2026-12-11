@@ -807,7 +807,7 @@ test("a known offline cause with private diagnostic detail retries without publi
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
 });
 
-for (const selectedModel of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const selectedModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`Cloud stage submits and observes the pinned ${selectedModel}`, async () => {
     const f = fixture();
     const selectedTurn = { ...turn, model: selectedModel };

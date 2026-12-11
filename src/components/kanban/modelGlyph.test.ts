@@ -100,6 +100,7 @@ test("GPT-6.2 models retain their family glyph and catalogue label", () => {
   expect(modelGlyphKind("codex", "gpt-6.2-sol")).toBe("sol");
   expect(modelGlyphKind("codex", "gpt-6.2-astra")).toBe("astra");
   expect(modelGlyphName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+  expect(modelGlyphName("codex", "gpt-6.3-astra")).toBe("GPT-6.3-Astra");
   expect(modelGlyphName("codex", "gpt-6.2-astra")).toBe("GPT-6.2-Astra");
 });
 
