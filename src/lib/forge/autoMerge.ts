@@ -710,6 +710,14 @@ function requiredChecksGreen(view: PullRequestView, required: readonly CheckRequ
     && required.every(requirement => view.checks.some(check => matchesRequirement(check, requirement) && check.verdict === "green"));
 }
 
+function draftReadinessHead(pipeline: Pipeline): string | null | undefined {
+  const { publishedCommit, merge } = pipeline;
+  const tip = merge?.chain.at(-1);
+  if (publishedCommit && merge && tip && merge.chain.includes(publishedCommit)
+    && merge.updates.some(update => update.head === tip && update.commit === tip)) return tip;
+  return publishedCommit;
+}
+
 async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | null | undefined, ports: AutoMergePorts): Promise<void> {
   if (!ports.setting(pipeline.project).enabled || !mergeEligible(pipeline) || !pipeline.merge
     || pipeline.merge.state !== "blocked" || pipeline.merge.reason !== MERGE_REASONS.draft
@@ -718,7 +726,7 @@ async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | n
     const merge = live.merge;
     if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
       || merge.state !== "blocked" || merge.reason !== MERGE_REASONS.draft
-      || live.publishedCommit !== expected || !merge.chain.includes(expected)) return false;
+      || draftReadinessHead(live) !== expected || !merge.chain.includes(expected)) return false;
     merge.state = "queued";
     merge.reason = null;
     merge.nextReadAt = null;
@@ -738,7 +746,7 @@ function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMe
 
 /** Draft status is reconciled independently of auto-merge admission. A PR can
  * outlive the controller that created it, so each pass proves the current
- * published head and complete required-check rollup before marking it ready. */
+ * published or queue-updated head and its complete required-check rollup before marking it ready. */
 async function reconcileDraftReadiness(
   pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
 ): Promise<void> {
@@ -747,13 +755,13 @@ async function reconcileDraftReadiness(
     const linked = ports.pullRequestOf(observed);
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
-    const expected = observed.publishedCommit;
+    const expected = draftReadinessHead(observed);
     const currentOwner = () => {
       const rows = ports.loadPipelines();
       const live = rows.find(pipeline => pipeline.id === observed.id);
       if (!live || live.delivery?.epoch !== observed.delivery?.epoch
         || live.delivery?.target.pr !== number || live.baseBranch !== observed.baseBranch
-        || live.publishedCommit !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
+        || draftReadinessHead(live) !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };

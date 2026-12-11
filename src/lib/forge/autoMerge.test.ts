@@ -1992,6 +1992,63 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  async function draftBlockedAfterQueueUpdate() {
+    const record = lane("queue-updated-draft");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.publishedCommit = HEAD_A;
+    const pr = openPr(11, { isDraft: false });
+    const h = harness({ required: ["ci"], lanes: [record], prs: [pr] });
+    await h.sweep();
+
+    // Resume after the queue pushed the recorded update, before it observes the new head.
+    const merge = h.merge(record.id)!;
+    merge.updates.push({ requestedAt: iso(h.now()), head: null, commit: HEAD_B, base: MAIN_1 });
+    merge.state = "updating";
+    Object.assign(pr, { head: HEAD_B, checks: [pending("ci")] });
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(pr.isDraft).toBe(true);
+    expect(h.merge(record.id)).toMatchObject({
+      state: "blocked", reason: MERGE_REASONS.draft, chain: [HEAD_A, HEAD_B],
+      updates: [{ head: HEAD_B, commit: HEAD_B }],
+    });
+    return { h, pr, id: record.id };
+  }
+
+  test("green required checks on the queue-updated head restore readiness and merge automatically", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    const states: PipelineMerge["state"][] = [];
+    h.afterMutation(async pipeline => { states.push(pipeline.merge!.state); });
+    pr.checks = [green("ci")];
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(pr.isDraft).toBe(false);
+    expect(states).toContain("queued");
+
+    await h.run(MERGE_SETTLE_MS, () => h.merge(id)?.state === "merged");
+    expect(pr.state).toBe("MERGED");
+    expect(h.merge(id)).toMatchObject({ state: "merged", by: "auto-merge", mergedHead: HEAD_B });
+  });
+
+  test("a ready PR with green checks returns to draft when its head is outside the merge chain", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    Object.assign(pr, { isDraft: false, head: HEAD_X, checks: [green("ci")] });
+    await h.sweep();
+    expect(pr.isDraft).toBe(true);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+    expect(h.merges()).toEqual([]);
+  });
+
+  test("a red required check on the queue-updated head keeps the PR in draft", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [red("ci")];
+    await h.sweep();
+    expect(pr.isDraft).toBe(true);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+    expect(h.merges()).toEqual([]);
+  });
+
   test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {
     const record = lane("stale-ready-head");
     record.baseBranch = "main";
