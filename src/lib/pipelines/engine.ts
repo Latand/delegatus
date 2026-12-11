@@ -7313,10 +7313,20 @@ async function commitPassedStage(
      custody refusal also names its in-place recovery. */
   const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
     /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
-  const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
-  if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
+  const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
+  let unchangedPublishedPass = false;
+  if (pushRefusal !== null) {
+    // The guard uses "unknown" when it could not name a candidate. A clean
+    // read-only pass on a durably published HEAD has no commit to accept.
+    if (protectedHead && pushRefusal.startsWith("stage push refused: commit unknown was not created in the attempt worktree ")
+      && publishesRemoteBranch(pipeline) && settledPublicationForHead(pipeline, protectedHead)) {
+      const checkout = await currentPipelineBranchHead(pipeline, ports.exec);
+      unchangedPublishedPass = checkout.ok && checkout.sha === protectedHead;
+    }
+    if (!unchangedPublishedPass) { await parkStage(pushRefusal); return; }
+  }
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
     recoveryHead: repair.recommit?.head,
@@ -7330,7 +7340,8 @@ async function commitPassedStage(
       attempt.branchAdoption = intent;
       await persist();
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
-    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
+    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, unchangedPublishedPass ? [] : attemptStage(stage, attempt).outputs,
+      protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
