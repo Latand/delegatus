@@ -25,7 +25,7 @@ import {
   type CandidateArtifactVerdict,
 } from "../src/runtime-host/candidateArtifactEvidence";
 import {
-  CANDIDATE_LOAD_LIMITS, awaitCandidateLoadPreflight, candidateHostCpu, candidateLoadSignals,
+  CANDIDATE_LOAD_LIMITS, assessCandidateLoad, awaitCandidateLoadPreflight, candidateHostCpu, candidateMissingLoadDetail,
 } from "../src/runtime-host/candidateLoadSampler";
 import {
   CANDIDATE_GATE_TARGET, CANDIDATE_PERFORMANCE_SCENARIO, candidatePerformanceDockerArgs,
@@ -86,9 +86,25 @@ export function classifyArtifactMeasurement(
   const load = candidateLoadSummaryValid(report?.load) ? report.load : null;
   const breaches = report ? candidateArtifactAttemptBreaches(report) : [];
   if (measurement.failure) breaches.push(measurement.failure);
-  const signals = measurement.preflightTimedOut ? ["CPU pressure did not clear before measurement"] : candidateLoadSignals(load, "ci");
+  const { missingSensors, signals } = measurement.preflightTimedOut
+    ? { missingSensors: [], signals: ["CPU pressure did not clear before measurement"] }
+    : assessCandidateLoad(load, "ci");
   const spoiled = signals.length > 0 && !breaches.some(({ kind }) => kind === "scenario" || kind === "state");
-  return { startedAt, durationMs, load, spoiled, signals, breaches, cpu: load?.containerCpuSeconds ?? null };
+  return {
+    startedAt, durationMs, load, spoiled, signals, breaches, cpu: load?.containerCpuSeconds ?? null,
+    ...(missingSensors.length ? { missingSensors } : {}),
+  };
+}
+
+function inconclusiveAttempt(attempt: CandidateArtifactAttempt): { verdict: "missing-load" | "spoiled"; reason: string } | null {
+  if (attempt.breaches.some(({ kind }) => kind === "scenario" || kind === "state")) return null;
+  if (attempt.missingSensors?.length) {
+    const missing = candidateMissingLoadDetail(attempt.missingSensors);
+    const context = [...attempt.breaches.map(({ text }) => text), ...attempt.signals];
+    return { verdict: "missing-load", reason: context.length ? `${missing} (${context.join(", ")})` : missing };
+  }
+  if (attempt.spoiled) return { verdict: "spoiled", reason: `spoiled by outside load (${attempt.signals.join(", ")})` };
+  return null;
 }
 
 type GateImage = CandidateArtifactEvidence["artifact"]["image"];
@@ -121,8 +137,10 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   for (let index = 0; index < 3; index++) {
     const measurement = await ports.run(image, false);
     const attempt = retain(measurement, "initial");
-    if (attempt.spoiled) {
-      result.detail = `artifact measurement inconclusive: spoiled by outside load (${attempt.signals.join(", ")})`;
+    const inconclusive = inconclusiveAttempt(attempt);
+    if (inconclusive) {
+      result.verdict = inconclusive.verdict;
+      result.detail = `artifact measurement inconclusive: ${inconclusive.reason}`;
       continue;
     }
     if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
@@ -139,19 +157,20 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   const initial = candidateTimingComparison(metrics, result.base?.timings ?? null);
   result.comparison.notes = initial.notes;
   if (initial.flags.length && result.base) {
-    const budgetDetail = "artifact confirmation inconclusive: workflow time budget exhausted";
-    if (ports.confirmationFits?.(BUILD_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
+    const budget = { verdict: "spoiled", detail: "artifact confirmation inconclusive: workflow time budget exhausted" } as const;
+    if (ports.confirmationFits?.(BUILD_TIMEOUT_MS) === false) return { ...result, ...budget };
     const baseImage = await ports.buildBase(result.base.revision);
     let completed = 0;
     let retrying = false;
     while (completed < CANDIDATE_CONFIRMATION_PAIRS) {
-      if (ports.confirmationFits?.(2 * MEASUREMENT_TIMEOUT_MS) === false) return { ...result, detail: budgetDetail };
+      if (ports.confirmationFits?.(2 * MEASUREMENT_TIMEOUT_MS) === false) return { ...result, ...budget };
       const pair: CandidateArtifactConfirmation["base"][] = [];
       for (const member of [baseImage, image]) {
         const measurement = await ports.run(member, true);
         const attempt = retain(measurement, member === baseImage ? "confirmation-base" : "confirmation-candidate", version);
-        if (attempt.spoiled) {
-          if (retrying) return { ...result, detail: `artifact confirmation inconclusive after retry: ${attempt.signals.join(", ")}` };
+        const inconclusive = inconclusiveAttempt(attempt);
+        if (inconclusive) {
+          if (retrying) return { ...result, verdict: inconclusive.verdict, detail: `artifact confirmation inconclusive after retry: ${inconclusive.reason}` };
           break;
         }
         if (attempt.breaches.length || !attempt.timings || !attempt.load) {

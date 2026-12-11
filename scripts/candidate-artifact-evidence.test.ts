@@ -70,24 +70,55 @@ test("three deadline attempts without reports retain null load and refuse deploy
   const result = await measureCandidateArtifact(image, {
     run: async () => ({
       startedAt: "2026-12-10T00:00:00.000Z", durationMs: 600_000, report: null,
-      failure: { kind: "deadline", text: "runtime measurement deadline exceeded" },
+      failure: { kind: "deadline", text: "the artifact scenario reached its deadline" },
     }),
     base: async () => { throw new Error("a missing report cannot be compared"); },
     buildBase: async () => { throw new Error("a missing report cannot start a build"); },
   });
 
-  expect(result).toMatchObject({
-    verdict: "spoiled", final: null,
-    attempts: [
-      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
-      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
-      { spoiled: true, load: null, cpu: null, breaches: [{ kind: "deadline" }] },
-    ],
-  });
+  const detail = "artifact measurement inconclusive: missing load summary (the artifact scenario reached its deadline)";
+  expect(result).toMatchObject({ verdict: "missing-load", final: null, detail });
   expect(result.attempts).toHaveLength(3);
-  expect(deployEvidence(result)).toMatchObject({
-    state: "refused", detail: expect.stringContaining("load not measured"),
+  for (const attempt of result.attempts) {
+    expect(attempt).toMatchObject({
+      spoiled: false, load: null, cpu: null, missingSensors: ["load summary"], signals: [], breaches: [{ kind: "deadline" }],
+    });
+  }
+  expect(deployEvidence(result)).toMatchObject({ state: "refused", detail: expect.stringContaining(detail) });
+});
+
+test.each([["containerCpuSeconds"], ["outsideCores"], ["stealPercent"], ["swapInMiBPerSecond"]] as const)(
+  "missing %s keeps the artifact measurement inconclusive",
+  async sensor => {
+    const load = { ...clean, [sensor]: null };
+    const result = await measureCandidateArtifact(image, {
+      run: async () => reading(passingReport(load)),
+      base: async () => { throw new Error("a missing sensor cannot be compared"); },
+      buildBase: async () => { throw new Error("a missing sensor cannot start a build"); },
+    });
+    const detail = `artifact measurement inconclusive: missing load sensors (${sensor})`;
+    expect(result).toMatchObject({ verdict: "missing-load", final: null, detail });
+    expect(result.attempts).toHaveLength(3);
+    for (const attempt of result.attempts) {
+      expect(attempt).toMatchObject({ load, spoiled: false, missingSensors: [sensor], signals: [] });
+    }
+    expect(deployEvidence(result)).toMatchObject({ state: "refused", detail: expect.stringContaining(detail) });
+  },
+);
+
+test("missing host CPU keeps the other measurements and any measured outside load", async () => {
+  const load = { ...clean, hostCpus: 0, outsideCores: null, stealPercent: null, swapInMiBPerSecond: 2 };
+  const result = await measureCandidateArtifact(image, {
+    run: async () => reading(passingReport(load)),
+    base: async () => { throw new Error("a missing sensor cannot be compared"); },
+    buildBase: async () => { throw new Error("a missing sensor cannot start a build"); },
   });
+  const detail = "artifact measurement inconclusive: missing load sensors (outsideCores, stealPercent) (swap-in averaged 2.00 MiB/s)";
+  expect(result).toMatchObject({ verdict: "missing-load", final: null, detail });
+  expect(result.attempts[0]).toMatchObject({
+    load, spoiled: true, missingSensors: ["outsideCores", "stealPercent"], signals: ["swap-in averaged 2.00 MiB/s"],
+  });
+  expect(deployEvidence(result)).toMatchObject({ state: "refused", detail: expect.stringContaining(detail) });
 });
 
 test("three spoiled runs stay inconclusive, and state loss refuses immediately under the same load", async () => {
@@ -96,12 +127,32 @@ test("three spoiled runs stay inconclusive, and state loss refuses immediately u
   const base = async (): Promise<null> => { throw new Error("an unusable reading cannot be compared"); };
   const buildBase = async () => { throw new Error("an unusable reading cannot start a build"); };
   const retries = await measureCandidateArtifact(image, { run, base, buildBase });
-  expect(retries.verdict).toBe("spoiled");
-  expect(retries.final).toBeNull();
+  expect(retries).toMatchObject({
+    verdict: "spoiled", final: null,
+    detail: "artifact measurement inconclusive: spoiled by outside load (CPU steal averaged 14.0%)",
+  });
   expect(retries.attempts.map(({ spoiled }) => spoiled)).toEqual([true, true, true]);
   noisy.measurements!.workers.lostProgress = 1;
   const decisive = await measureCandidateArtifact(image, { run, base, buildBase });
   expect(decisive).toMatchObject({ verdict: "failed", attempts: [{ spoiled: false, breaches: [{ kind: "state" }] }] });
+  noisy.load = { ...clean, stealPercent: null };
+  const missing = await measureCandidateArtifact(image, { run, base, buildBase });
+  expect(missing).toMatchObject({
+    verdict: "failed", attempts: [{ spoiled: false, missingSensors: ["stealPercent"], breaches: [{ kind: "state" }] }],
+  });
+});
+
+test("a preflight timeout has a pressure signal without a missing sensor", async () => {
+  const result = await measureCandidateArtifact(image, {
+    run: async () => ({ ...reading(), report: null, preflightTimedOut: true }),
+    base: async () => { throw new Error("preflight cannot be compared"); },
+    buildBase: async () => { throw new Error("preflight cannot start a build"); },
+  });
+  expect(result).toMatchObject({
+    verdict: "spoiled", detail: "artifact measurement inconclusive: spoiled by outside load (CPU pressure did not clear before measurement)",
+  });
+  expect(result.attempts[0]?.missingSensors).toBeUndefined();
+  expect(deployEvidence(result).state).toBe("refused");
 });
 
 const loopMetric = "Viewer event-loop delay max";
@@ -195,6 +246,8 @@ test("a spoiled retry, a confirmation breach and an exhausted workflow budget ke
   broken.measurements!.workers.lostProgress = 1;
   for (const [repeats, fits, verdict, reason] of [
     [[spoiled, spoiled], true, "spoiled", "inconclusive after retry"],
+    [[reading(passingReport({ ...clean, stealPercent: null })), reading(passingReport({ ...clean, stealPercent: null }))],
+      true, "missing-load", "inconclusive after retry: missing load sensors (stealPercent)"],
     [[reading(broken)], true, "failed", "confirmation failed"],
     [[], false, "spoiled", "workflow time budget"],
   ] as const) {

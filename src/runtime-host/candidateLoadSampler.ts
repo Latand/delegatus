@@ -18,6 +18,7 @@ interface LoadSample {
   host: { total: number; busy: number; steal: number; cpus: number } | null;
   swapPages: number | null;
   containerUsec: number | null;
+  containerSplitUsec: number | null;
 }
 
 export interface CandidateLoadSummary {
@@ -57,6 +58,13 @@ function counter(text: string, field: string): number | null {
   return value !== undefined && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 }
 
+function splitCpuUsec(stat: string): number | null {
+  const user = counter(stat, "user_usec");
+  const system = counter(stat, "system_usec");
+  if (user === null || system === null || !Number.isSafeInteger(user + system)) return null;
+  return user + system;
+}
+
 export function pressureAverage(text: string, kind: "some" | "full"): number | null {
   const value = new RegExp(`^${kind} avg10=(\\d+(?:\\.\\d+)?) `, "m").exec(text)?.[1];
   return value !== undefined && Number(value) <= 100 ? Number(value) : null;
@@ -79,20 +87,28 @@ async function systemPageBytes(): Promise<number> {
 export async function startCandidateLoadSampler(ports?: LoadPorts): Promise<() => CandidateLoadSummary> {
   const source = ports ?? { read: file => readFileSync(file, "utf8"), now: () => performance.now(), pageBytes: await systemPageBytes() };
   let samples = 0;
-  let incomplete = false;
+  let hostIncomplete = false;
+  let swapIncomplete = false;
+  let containerIncomplete = false;
+  let containerSplitIncomplete = false;
   let hostMemoryFullMax: number | null = null;
   let containerMemoryFullMax: number | null = null;
   const sample = (): LoadSample => {
     const host = candidateHostCpu(read(source, "/proc/stat"));
     const swapPages = counter(read(source, "/proc/vmstat"), "pswpin");
-    const containerUsec = counter(read(source, "/sys/fs/cgroup/cpu.stat"), "usage_usec");
-    if (!host || swapPages === null || containerUsec === null) incomplete = true;
+    const cpuStat = read(source, "/sys/fs/cgroup/cpu.stat");
+    const containerUsec = counter(cpuStat, "usage_usec");
+    const containerSplitUsec = splitCpuUsec(cpuStat);
+    hostIncomplete ||= host === null;
+    swapIncomplete ||= swapPages === null;
+    containerIncomplete ||= containerUsec === null;
+    containerSplitIncomplete ||= containerSplitUsec === null;
     const hostStall = pressureAverage(read(source, "/proc/pressure/memory"), "full");
     const containerStall = pressureAverage(read(source, "/sys/fs/cgroup/memory.pressure"), "full");
     if (hostStall !== null) hostMemoryFullMax = Math.max(hostMemoryFullMax ?? 0, hostStall);
     if (containerStall !== null) containerMemoryFullMax = Math.max(containerMemoryFullMax ?? 0, containerStall);
     samples++;
-    return { at: source.now(), host, swapPages, containerUsec };
+    return { at: source.now(), host, swapPages, containerUsec, containerSplitUsec };
   };
   const start = sample();
   const timer = setInterval(sample, 1_000);
@@ -101,20 +117,22 @@ export async function startCandidateLoadSampler(ports?: LoadPorts): Promise<() =
     clearInterval(timer);
     const end = sample();
     const durationMs = Math.max(0, end.at - start.at);
-    const usec = delta(end.containerUsec, start.containerUsec);
+    // Use one counter across the window. The split fields are rounded separately.
+    const usec = !containerIncomplete ? delta(end.containerUsec, start.containerUsec)
+      : !containerSplitIncomplete ? delta(end.containerSplitUsec, start.containerSplitUsec) : null;
     const total = delta(end.host?.total, start.host?.total);
     const busy = delta(end.host?.busy, start.host?.busy);
     const steal = delta(end.host?.steal, start.host?.steal);
-    const pages = delta(end.swapPages, start.swapPages);
+    const pages = swapIncomplete ? null : delta(end.swapPages, start.swapPages);
     const cpus = end.host?.cpus ?? 0;
-    const complete = !incomplete && durationMs > 0 && start.host?.cpus === cpus && total !== null && total > 0;
+    const hostComplete = !hostIncomplete && durationMs > 0 && start.host?.cpus === cpus && total !== null && total > 0;
     const containerCpuSeconds = usec === null ? null : usec / 1_000_000;
     return {
       samples, durationMs, hostCpus: cpus, containerCpuSeconds,
-      outsideCores: complete && busy !== null && containerCpuSeconds !== null
+      outsideCores: hostComplete && busy !== null && containerCpuSeconds !== null
         ? Math.max(0, cpus * busy / total - containerCpuSeconds * 1_000 / durationMs) : null,
-      stealPercent: complete && steal !== null ? 100 * steal / total : null,
-      swapInMiBPerSecond: complete && pages !== null ? (pages * source.pageBytes / 2 ** 20) * 1_000 / durationMs : null,
+      stealPercent: hostComplete && steal !== null ? 100 * steal / total : null,
+      swapInMiBPerSecond: durationMs > 0 && pages !== null ? (pages * source.pageBytes / 2 ** 20) * 1_000 / durationMs : null,
       hostMemoryFullMax, containerMemoryFullMax, preflightTimedOut: false,
     };
   };
@@ -140,28 +158,45 @@ export async function awaitCandidateLoadPreflight(
   return false;
 }
 
+const requiredSensors = ["containerCpuSeconds", "outsideCores", "stealPercent", "swapInMiBPerSecond"] as const;
+export type MissingLoadSensor = typeof requiredSensors[number] | "load summary";
+
+export function candidateMissingLoadDetail(sensors: readonly MissingLoadSensor[]): string {
+  if (sensors.includes("load summary")) return "missing load summary";
+  return `missing load sensors (${sensors.join(", ")})`;
+}
+
+export function assessCandidateLoad(
+  load: CandidateLoadSummary | null | undefined,
+  mode: "ci" | "local",
+  counterpart?: CandidateLoadSummary,
+): { missingSensors: MissingLoadSensor[]; signals: string[] } {
+  if (!load) return { missingSensors: ["load summary"], signals: [] };
+  if (load.preflightTimedOut) return { missingSensors: [], signals: ["CPU pressure did not clear before measurement"] };
+  const missingSensors = requiredSensors.filter(sensor => load[sensor] == null);
+  const limits = CANDIDATE_LOAD_LIMITS;
+  const signals: string[] = [];
+  if (mode === "ci" && load.outsideCores != null && load.outsideCores >= limits.outsideCores) {
+    signals.push(`outside CPU averaged ${load.outsideCores.toFixed(2)} cores`);
+  }
+  if (mode === "local" && load.outsideCores != null && counterpart?.outsideCores != null &&
+    Math.abs(load.outsideCores - counterpart.outsideCores) >= Math.max(limits.pairOutsideCoreFloor, load.hostCpus * limits.pairOutsideCoreShare)) {
+    signals.push("outside CPU differed between the paired runs");
+  }
+  if (load.stealPercent != null && load.stealPercent >= limits.stealPercent) signals.push(`CPU steal averaged ${load.stealPercent.toFixed(1)}%`);
+  if (load.swapInMiBPerSecond != null && load.swapInMiBPerSecond >= limits.swapInMiBPerSecond) signals.push(`swap-in averaged ${load.swapInMiBPerSecond.toFixed(2)} MiB/s`);
+  if (load.hostMemoryFullMax !== null && load.hostMemoryFullMax >= limits.hostMemoryFull && load.containerMemoryFullMax !== null
+    && load.containerMemoryFullMax < limits.containerMemoryFull) {
+    signals.push(`outside memory stall reached ${load.hostMemoryFullMax.toFixed(1)}%`);
+  }
+  return { missingSensors, signals };
+}
+
 export function candidateLoadSignals(
   load: CandidateLoadSummary | null | undefined,
   mode: "ci" | "local",
   counterpart?: CandidateLoadSummary,
 ): string[] {
-  if (load?.preflightTimedOut) return ["CPU pressure did not clear before measurement"];
-  if (!load || load.containerCpuSeconds === null || load.outsideCores === null
-    || load.stealPercent === null || load.swapInMiBPerSecond === null) return ["load not measured"];
-  const limits = CANDIDATE_LOAD_LIMITS;
-  const signals: string[] = [];
-  if (mode === "ci" && load.outsideCores >= limits.outsideCores) {
-    signals.push(`outside CPU averaged ${load.outsideCores.toFixed(2)} cores`);
-  }
-  if (mode === "local" && counterpart?.outsideCores != null &&
-    Math.abs(load.outsideCores - counterpart.outsideCores) >= Math.max(limits.pairOutsideCoreFloor, load.hostCpus * limits.pairOutsideCoreShare)) {
-    signals.push("outside CPU differed between the paired runs");
-  }
-  if (load.stealPercent >= limits.stealPercent) signals.push(`CPU steal averaged ${load.stealPercent.toFixed(1)}%`);
-  if (load.swapInMiBPerSecond >= limits.swapInMiBPerSecond) signals.push(`swap-in averaged ${load.swapInMiBPerSecond.toFixed(2)} MiB/s`);
-  if (load.hostMemoryFullMax !== null && load.hostMemoryFullMax >= limits.hostMemoryFull && load.containerMemoryFullMax !== null
-    && load.containerMemoryFullMax < limits.containerMemoryFull) {
-    signals.push(`outside memory stall reached ${load.hostMemoryFullMax.toFixed(1)}%`);
-  }
-  return signals;
+  const { missingSensors, signals } = assessCandidateLoad(load, mode, counterpart);
+  return missingSensors.length ? [candidateMissingLoadDetail(missingSensors), ...signals] : signals;
 }
