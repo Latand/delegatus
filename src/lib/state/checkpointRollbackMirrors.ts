@@ -1,3 +1,5 @@
+import { readdir, lstat } from "node:fs/promises";
+import path from "node:path";
 import type { HotStateCheckpoint } from "./hotStateAuthority";
 
 export const CORE_ROLLBACK_MIRRORS = {
@@ -8,6 +10,33 @@ export const CORE_ROLLBACK_MIRRORS = {
 } as const;
 
 export type RollbackMirrorStep = keyof typeof CORE_ROLLBACK_MIRRORS | "legacy-mirrors";
+
+export const LEGACY_MIRROR_MAX_MS = 120_000;
+
+/** Use the previous mirrors' file sizes when available and the SQLite
+ * footprint as an estimate for mirrors that are missing or have since grown.
+ * Measuring metadata keeps the budget calculation off the copy path. */
+export async function legacyRollbackMirrorBudget(directory: string): Promise<{ priorBytes: number; timeoutMs: number }> {
+  const core = new Set<string>(Object.values(CORE_ROLLBACK_MIRRORS));
+  const files = await readdir(directory, { withFileTypes: true });
+  const mirrors = files.filter(file => file.isFile() && /\.(json|ndjson)$/.test(file.name) && !core.has(file.name));
+  const size = async (name: string) => {
+    try {
+      const file = await lstat(path.join(directory, name));
+      return file.isFile() ? file.size : 0;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+      throw error;
+    }
+  };
+  const [databaseBytes, previous] = await Promise.all([
+    Promise.all([size("state.sqlite"), size("state.sqlite-wal")]),
+    Promise.all(mirrors.map(file => size(file.name))),
+  ]);
+  const priorBytes = previous.reduce((total, bytes) => total + bytes, 0);
+  const estimatedBytes = Math.max(priorBytes, databaseBytes[0] + databaseBytes[1]);
+  return { priorBytes, timeoutMs: Math.min(LEGACY_MIRROR_MAX_MS, 30_000 + 1_000 * Math.ceil(estimatedBytes / (8 * 1024 ** 2))) };
+}
 
 export async function checkpointHotStateRollbackMirrorsForDemotion(
   onStep?: (step: RollbackMirrorStep) => void,

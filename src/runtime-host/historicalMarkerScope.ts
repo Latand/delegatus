@@ -20,7 +20,7 @@ import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, structuredClaimIdentity, unfinishedStructuredAdoption, unconfirmedLaunchSetup, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore, registryConversationsForEntryKey, registryConversationsForPath, registryKeysMatchingBounded, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import type { ProcessIdentity, ProcessIdentityStatus } from "@/lib/processIdentity";
-import { candidateHandoffAdopted, readCandidateHandoffRows, readyActivation, historicalMarkerIdentity, type observeHistoricalDeaths, type HistoricalMarkerIdentity, type MarkerDeathObservation, type CandidateHandoffFence } from "./candidateLiveHandoff";
+import { candidateHandoffAdopted, candidateHandoffMarkers, readCandidateHandoffRows, readyActivation, historicalMarkerIdentity, type observeHistoricalDeaths, type HistoricalMarkerIdentity, type MarkerDeathObservation, type CandidateHandoffFence } from "./candidateLiveHandoff";
 
 /** The IDs and admission positions belong to one authoritative registry read.
  * They scope the independent journal, native and replay reads. */
@@ -236,7 +236,8 @@ export function guardHistoricalHandoffCommit(directory: string, candidate: Viewe
   const record = JSON.parse(bytes.toString());
   if (record.revision !== candidate.revision || record.fenced !== true || !record.markerSources) throw new Error("historical handoff evidence is incomplete");
   const census: CandidateHandoffFence = record.census;
-  const keys = [...Object.keys(census.hosts), ...Object.keys(census.pendingMarkers)];
+  const markerKeys = Object.keys(census.pendingMarkers);
+  const keys = [...Object.keys(census.hosts), ...markerKeys];
   withHotStateAuthorityAttempt(directory, () => {
     const authority = readHotStateAuthority(directory);
     const target = readHotStateReleaseTarget(directory);
@@ -261,15 +262,16 @@ export function guardHistoricalHandoffCommit(directory: string, candidate: Viewe
       const cuts = interruptionObligationDirectory(path.join(directory, "agent-registry.json"));
       withInterruptionHandoffAdmission(cuts, readCuts => {
         reserve("state.sqlite");
-        const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", pollKeys: keys });
+        const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", pollKeys: keys, markerKeys });
         const settled = new Set(settledMarkerKeys(directory, candidate, record.predecessor, record.fenceEpoch, census,
           record.markerSources, rows, status, witness, journal, readCuts));
-        const pending = Object.fromEntries(Object.entries(census.pendingMarkers).filter(([key]) => !settled.has(key)));
-        const adoption = candidateHandoffAdopted({ ...pending, ...census.hosts }, rows, (owner, native) => {
+        const owns = (owner: string, native: ProcessIdentity) => {
           const claimant = structuredClaimIdentity(owner);
           return !!claimant && sameRecordedProcessIdentity(claimant, activationOwner) && status(native) === "alive";
-        });
-        if (adoption.completed !== adoption.total || status(activationOwner) !== "alive"
+        };
+        const adoption = candidateHandoffAdopted(census.hosts, rows, owns);
+        const markers = candidateHandoffMarkers(census.pendingMarkers, rows, owns, status, settled, record.markerSources.markers);
+        if (adoption.completed !== adoption.total || markers.completed !== markers.total || status(activationOwner) !== "alive"
           || (settled.size && !markerWitnessCurrent(witness))) throw new Error("historical handoff evidence changed before commit");
         commit();
       });

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { copyCandidateState } from "../../scripts/candidate-state-rehearsal";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
-import { CANDIDATE_REHEARSAL_PREFIX, compareCandidateRehearsal, type CandidateRehearsalReport } from "./candidateStateRehearsal";
+import { CANDIDATE_REHEARSAL_PREFIX, candidateRehearsalBudget, compareCandidateRehearsal, type CandidateRehearsalReport } from "./candidateStateRehearsal";
 import { clean } from "./fixtures/candidateArtifactEvidence";
 
 async function probe(root: string): Promise<{ code: number; report: CandidateRehearsalReport }> {
@@ -100,6 +100,49 @@ test("the local rehearsal confirms a slowdown with three clean alternating pairs
     expect(result.retryable).toBeFalse();
     if (last < 12_000) expect(result.timing?.notes).toContainEqual(expect.objectContaining({ metric: "cold board read" }));
   }
+});
+
+test("a measured first pair can reserve a full confirmation beyond the ordinary window", async () => {
+  let clock = 0;
+  const now = () => clock;
+  const budget = candidateRehearsalBudget(true, 520_000, now);
+  const deadlines: number[] = [];
+  const result = await compareCandidateRehearsal(true, async () => {
+    deadlines.push(budget.deadline());
+    clock += 235_000;
+    expect(now()).toBeLessThan(budget.deadline());
+    return { base: { report: observation(6_000) }, candidate: { report: observation(13_000) } };
+  }, budget.repeatFits, now);
+  expect(deadlines).toEqual([257_500, 475_000]);
+  expect(result).toMatchObject({
+    storage: { ok: true }, board: { ok: true }, retryable: true,
+    timing: { ok: false, detail: expect.stringContaining("remaining budget") },
+    attempts: [
+      { spoiled: false, signals: [], base: { timings: { coldBoardMs: 6_000 } }, candidate: { timings: { coldBoardMs: 13_000 } } },
+      { spoiled: false, signals: [], base: { timings: { coldBoardMs: 6_000 } }, candidate: { timings: { coldBoardMs: 13_000 } } },
+    ],
+  });
+});
+
+test("a confirmation timeout keeps the clean pair and makes the rehearsal retryable", async () => {
+  let clock = 0;
+  const now = () => clock;
+  const budget = candidateRehearsalBudget(true, 300_000, now);
+  const base = observation(6_000);
+  const candidate = observation(13_000);
+  const result = await compareCandidateRehearsal(true, async order => {
+    if (order[0] === "base") {
+      clock = 120_000;
+      return { base: { report: base }, candidate: { report: candidate } };
+    }
+    clock = budget.deadline();
+    return { base: null, candidate: { failed: { ok: false, detail: "local rehearsal reached its deadline" }, retryable: true } };
+  }, budget.repeatFits, now);
+  expect(result).toEqual({
+    storage: candidate.storage, board: candidate.board, retryable: true,
+    timing: { ok: false, detail: "local rehearsal reached its deadline" },
+    attempts: [{ base, candidate, spoiled: false, signals: [] }],
+  });
 });
 
 test("outside load requires a clean repeat and never overrides storage failure", async () => {

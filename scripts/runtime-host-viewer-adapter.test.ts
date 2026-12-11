@@ -1119,7 +1119,8 @@ exit 1
     const first = await promote();
     expect(first.code, first.stderr).toBe(0);
     const saved = fs.readFileSync(`${evidence}.handoff.json`, "utf8");
-    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: { old: 8 } } });
+    expect(JSON.parse(saved)).toMatchObject({ predecessor: incumbent, fenced: true, census: { hosts: { legacy: 4 }, pendingMarkers: {} } });
+    expect(JSON.parse(saved).census.pendingMarkers).toEqual({});
     const recovered = await promote();
     expect(recovered.code, recovered.stderr).toBe(0);
     expect(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).toBe(saved);
@@ -1168,7 +1169,7 @@ exit 1
     try {
       db.exec("CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT)");
       db.query("INSERT INTO registry_hot_rows VALUES ('entries', 'older', ?)").run(JSON.stringify({
-        claimEpoch: 3, status: "dead", pendingAction: "handoff", structuredHost: { process: null },
+        claimEpoch: 3, claimOwner: "unverifiable-claim", status: "dead", pendingAction: "handoff", structuredHost: { process: null },
       }));
     } finally { db.close(); }
     const promote = (options: Partial<Parameters<typeof runAction>[0]>) => runAction({
@@ -1193,7 +1194,7 @@ exit 1
       expect(JSON.parse(fs.readFileSync(`${evidence}.handoff.json`, "utf8")).fenceEpoch).toBe(fence.epoch);
       return;
     }
-    const resumed = await promote({ observe: async (_, child) => {
+    const resumed = await promote({ environment: { LLV_INCUMBENT_HOT_STATE_RELEASE_TIMEOUT_MS: "0" }, observe: async (_, child) => {
       const exited = child.exited.then(() => true);
       while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
         if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;

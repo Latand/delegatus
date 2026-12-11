@@ -4,14 +4,16 @@ import { Database } from "bun:sqlite";
 import type { ViewerHealthEvidence, ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import type { HotStateAuthority } from "@/lib/state/hotStateAuthority";
 import { sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
+import { HANDOFF_BLOCKING_MARKERS, HANDOFF_PHASE_MAX_LENGTH } from "./deploymentHotState";
 
 type HostRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost" | "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "paneAgent" | "structuredWriterRetired">;
 export type CandidateHandoffCensus = Record<string, number>;
 
 type HandoffRowSelection =
-  | { purpose: "adoption"; pollKeys?: readonly string[] }
+  | { purpose: "adoption"; pollKeys?: readonly string[]; markerKeys?: readonly string[] }
   | { purpose: "census"; includeCold?: readonly string[]; claimOwner?: string };
 
 export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection: HandoffRowSelection): Map<string, HostRow> {
@@ -35,6 +37,7 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
           OR json_extract(value_json, '$.pendingAction')='handoff'` : "";
       const owner = selection.purpose === "census" ? selection.claimOwner : undefined;
       const keys = selection.purpose === "adoption" ? selection.pollKeys : undefined;
+      const markerKeys = selection.purpose === "adoption" ? selection.markerKeys : undefined;
       const rows = db.query<{ row_key: string; value_json: string }, string[]>(`
         SELECT row_key, value_json FROM ${table}
         WHERE collection='entries' ${keys ? "AND row_key IN (SELECT value FROM json_each(?))" : ""} AND (
@@ -43,11 +46,12 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
               OR json_extract(value_json, '$.pendingAction')='handoff'))
           ${additionalCensusRows}
           ${owner ? "OR json_extract(value_json, '$.claimOwner')=?" : ""}
+          ${markerKeys?.length ? "OR row_key IN (SELECT value FROM json_each(?))" : ""}
         )
-      `).all(...(owner ? [owner] : keys ? [JSON.stringify(keys)] : []));
+      `).all(...(keys ? [JSON.stringify(keys)] : []), ...(owner ? [owner] : []),
+        ...(markerKeys?.length ? [JSON.stringify(markerKeys)] : []));
       const result = new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
-      if (selection.purpose === "adoption") return result;
-      const missing = selection.includeCold?.filter(key => !result.has(key));
+      const missing = (selection.purpose === "census" ? selection.includeCold : markerKeys)?.filter(key => !result.has(key));
       if (missing?.length && db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_records'").get()) {
         const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM registry_records WHERE collection='entries' AND row_key=?");
         for (const key of missing) {
@@ -84,6 +88,18 @@ export function historicalMarkerIdentity(row: HostRow, status: ProcessStatus): H
   return { claimEpoch: row.claimEpoch, markerEpoch, process: { pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch } };
 }
 
+function orphanedHandoffMarker(row: HostRow, status: ProcessStatus): boolean {
+  if (row.status !== "dead" || row.pendingAction !== "handoff") return false;
+  if (row.claimOwner != null) {
+    const owner = typeof row.claimOwner === "string" ? structuredClaimIdentity(row.claimOwner) : null;
+    if (!owner || !Number.isSafeInteger(owner.pid) || status(owner) !== "dead") return false;
+  }
+  const host = row.structuredHost;
+  const processes = [host?.process, host?.exitProcess, row.hostExitProcess, row.paneAgent, host?.signalDomain?.native];
+  if (processes.some(process => process && (!Number.isSafeInteger(process.pid) || process.pid < 1 || status(process) !== "dead"))) return false;
+  return !row.pendingHostExits?.length && !row.structuredTerminationSurvivors?.length;
+}
+
 export interface MarkerDeathObservation {
   predecessor: ViewerReleaseIdentity;
   candidate: ViewerReleaseIdentity;
@@ -111,9 +127,13 @@ export function candidateHandoffCensus(
     const host = row.structuredHost;
     const process = host?.process ?? (row.pendingAction === "handoff" ? host?.exitProcess ?? row.hostExitProcess : null);
     if (!process) continue;
+    // Dead markers with unverifiable processes stay in the marker census.
+    const deadMarker = row.status === "dead" && row.pendingAction === "handoff";
+    if (deadMarker && (!Number.isSafeInteger(process.pid) || process.pid <= 0)) continue;
     if (!Number.isSafeInteger(process.pid) || process.pid <= 0) throw new Error("an incumbent host has no verifiable process identity");
     const disposition = status(process);
     if (disposition === "dead") continue;
+    if (deadMarker && disposition === "unverified") continue;
     if (disposition !== "alive" || !Number.isSafeInteger(row.claimEpoch) || row.claimEpoch < 0) {
       throw new Error("an incumbent host's process or writer epoch could not be verified");
     }
@@ -161,8 +181,7 @@ export function isHandoffEpochMap(value: unknown): value is CandidateHandoffCens
     && Object.values(value).every(epoch => Number.isSafeInteger(epoch) && epoch >= 0);
 }
 
-/** Keep unbound markers pending independently of membership in this release.
- * The legacy writers publish no exhaustive settlement attestation for them. */
+/** Keep verified live hosts and markers that can still carry handoff work. */
 export function candidateHandoffAtFence(
   before: CandidateHandoffFence, rows: ReadonlyMap<string, HostRow>, status: ProcessStatus,
   retired: CandidateHandoffCensus = {}, claimOwner?: string,
@@ -173,7 +192,12 @@ export function candidateHandoffAtFence(
     for (const [key, epoch] of Object.entries(observed)) hosts[key] = Math.max(hosts[key] ?? 0, epoch);
   }
   for (const [key, row] of rows) {
-    const bound = Object.hasOwn(hosts, key) || (claimOwner !== undefined && row.claimOwner === claimOwner);
+    const knownHost = Object.hasOwn(hosts, key);
+    if (!knownHost && orphanedHandoffMarker(row, status)) {
+      delete pendingMarkers[key];
+      continue;
+    }
+    const bound = knownHost || (claimOwner !== undefined && row.claimOwner === claimOwner);
     const marked = row.pendingAction === "handoff";
     if (!bound && !marked && !Object.hasOwn(pendingMarkers, key)) continue;
     const epoch = marked ? row.structuredHost?.releaseHandoffClaimEpoch ?? row.claimEpoch : row.claimEpoch;
@@ -197,14 +221,32 @@ export function candidateHandoffAdopted(
   owns: (claimOwner: string, process: ProcessIdentity) => boolean,
 ): { total: number; completed: number } {
   const entries = Object.entries(expected);
-  const completed = entries.filter(([key, epoch]) => {
-    const row = rows.get(key);
-    const host = row?.structuredHost;
-    return row?.claimOwner && (row.status === "live" || row.status === "idle")
-      && row.pendingAction !== "handoff" && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch > epoch
-      && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process);
-  }).length;
+  const completed = entries.filter(([key, epoch]) => hasAdoptedHandoff(rows.get(key), epoch, owns)).length;
   return { total: entries.length, completed };
+}
+
+function hasAdoptedHandoff(row: HostRow | undefined, epoch: number, owns: (owner: string, process: ProcessIdentity) => boolean) {
+  const host = row?.structuredHost;
+  return row?.claimOwner && (row.status === "live" || row.status === "idle")
+    && row.pendingAction !== "handoff" && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch > epoch
+    && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process);
+}
+
+export function candidateHandoffMarkers(
+  expected: CandidateHandoffCensus, rows: ReadonlyMap<string, HostRow>,
+  owns: (claimOwner: string, process: ProcessIdentity) => boolean, status: ProcessStatus,
+  witnessed: ReadonlySet<string>, guarded?: Readonly<Record<string, unknown>>,
+) {
+  const entries = Object.entries(expected);
+  const blockingKeys = entries.flatMap(([key, epoch]) => {
+    const row = rows.get(key);
+    // Older saved censuses can already bind a marker to a delivery witness.
+    // Revalidate that witness even if the registry row loses its owner.
+    return witnessed.has(key) || (row && !(guarded && Object.hasOwn(guarded, key)) && orphanedHandoffMarker(row, status))
+      || hasAdoptedHandoff(row, epoch, owns)
+      ? [] : [key];
+  });
+  return { total: entries.length, completed: entries.length - blockingKeys.length, blockingKeys };
 }
 
 export function readyActivation(authority: HotStateAuthority | null, revision: string, status: ProcessStatus): string | null {
@@ -218,7 +260,11 @@ export function readyActivation(authority: HotStateAuthority | null, revision: s
  * absolute ceiling. Only a new high-water count reports further progress. */
 export async function awaitPromotedHandoff(
   ready: () => Promise<ViewerHealthEvidence>,
-  observe: (poll: boolean) => { hosts: { completed: number; total: number }; markers: { completed: number; total: number }; activation?: string | null },
+  observe: (poll: boolean) => {
+    hosts: { completed: number; total: number };
+    markers: { completed: number; total: number; blockingKeys?: readonly string[] };
+    activation?: string | null;
+  },
   phase: (message: string) => void,
   sleep: () => Promise<void>,
   activation?: () => string | null,
@@ -227,6 +273,8 @@ export async function awaitPromotedHandoff(
   let health = await ready();
   let waited = false;
   let highWater = -1;
+  let progress = "";
+  let lastPhase = "";
   while (health.ok) {
     let result: ReturnType<typeof observe>;
     try { result = observe(waited); }
@@ -248,7 +296,24 @@ export async function awaitPromotedHandoff(
     const adopted = hosts.completed + markers.completed;
     if (adopted > highWater) {
       highWater = adopted;
-      phase(`waiting for live-work handoff - adopted ${hosts.completed} of ${hosts.total} - resolved ${markers.completed} of ${markers.total} prior markers`);
+      progress = `waiting for live-work handoff - adopted ${hosts.completed} of ${hosts.total} - resolved ${markers.completed} of ${markers.total} prior markers`;
+    }
+    const keys = [...(markers.blockingKeys ?? [])].sort();
+    let message = progress;
+    if (keys.length) {
+      message += HANDOFF_BLOCKING_MARKERS;
+      for (const [index, key] of keys.entries()) {
+        const safe = key.replace(/[^A-Za-z0-9:_-]/g, "-").slice(0, 100);
+        if (message.length + safe.length + 20 >= HANDOFF_PHASE_MAX_LENGTH) {
+          message += ` and ${keys.length - index} more`;
+          break;
+        }
+        message += index === 0 ? safe : ` ${safe}`;
+      }
+    }
+    if (message !== lastPhase) {
+      lastPhase = message;
+      phase(message);
     }
     await sleep();
     waited = true;

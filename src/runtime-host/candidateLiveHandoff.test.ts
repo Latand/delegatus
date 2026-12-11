@@ -38,7 +38,7 @@ import { migrateWaitingFormRefsInWorker } from "@/lib/state/durability";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { completeViewerRuntimeActivation } from "@/lib/viewerInstrumentation";
 import { markHotStateActivationReady, markViewerReleaseReady, type HotStateAuthority } from "@/lib/state/hotStateAuthority";
-import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
+import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, candidateHandoffMarkers, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
 
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-handoff-"));
@@ -214,7 +214,7 @@ test("only the matching retirement boundary adds processless hosts to the promot
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("an old marker alone cannot add a host or erase an unproved obligation at the fence", () => {
+test("ownerless dead markers settle and a missing incumbent obligation stays in the census", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-markers-"));
   const db = new Database(path.join(directory, "agent-registry.sqlite"));
   try {
@@ -227,14 +227,20 @@ test("an old marker alone cannot add a host or erase an unproved obligation at t
     put.run("spawn", JSON.stringify({ status: "dead", pendingAction: "spawn", claimEpoch: 5, claimOwner: "incumbent" }));
     const read = () => readCandidateHandoffRows(directory, true, { purpose: "census", claimOwner: "incumbent" });
     const initial = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), () => "dead", {}, "incumbent");
+    expect(initial).toEqual({ hosts: { spawn: 5 }, pendingMarkers: {} });
+    const saved = { ...initial, pendingMarkers: { "old-busy": 2, "old-quiet": 2 } };
+    const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", markerKeys: Object.keys(saved.pendingMarkers) });
+    expect(candidateHandoffMarkers(saved.pendingMarkers, rows, () => false, () => "dead", new Set()))
+      .toEqual({ total: 2, completed: 2, blockingKeys: [] });
+    expect(candidateHandoffAtFence(saved, read(), () => "dead")).toEqual(initial);
     db.exec("DELETE FROM registry_hot_rows");
     const fenced = candidateHandoffAtFence(initial, read(), () => "dead");
-    expect(fenced).toEqual({ hosts: { spawn: 5 }, pendingMarkers: { "old-busy": 3, "old-quiet": 3 } });
-    expect(candidateHandoffAdopted(fenced.pendingMarkers, read(), () => true)).toEqual({ total: 2, completed: 0 });
+    expect(fenced).toEqual(initial);
+    expect(candidateHandoffAdopted(fenced.hosts, read(), () => true)).toEqual({ total: 1, completed: 0 });
   } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("the incumbent retirement inventory cannot distinguish an ownerless marker with a held delivery", () => {
+test("settling a dead registry marker leaves a held delivery recorded", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-delivery-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   try {
@@ -257,19 +263,56 @@ test("the incumbent retirement inventory cannot distinguish an ownerless marker 
         readCandidateHandoffRows(directory, true, { purpose: "census", includeCold: [sessionKeyId(key)] }), () => "dead");
       const before = inventory();
       expect(before).toEqual({ hosts: [], deliveries: [], launches: [] });
-      expect(fence().pendingMarkers[sessionKeyId(key)]).toBe(4);
+      expect(fence().pendingMarkers).toEqual({});
       const held = registry.holdDelivery(conversation.id, "fixture message", "fixture-reservation");
       expect(registry.snapshot().heldDeliveries[held.id]?.state).toBe("held");
       expect(inventory()).toEqual(before);
-      expect(fence().pendingMarkers[sessionKeyId(key)]).toBe(4);
+      expect(fence().pendingMarkers).toEqual({});
     } finally { reader.close(); }
   } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.each([
+  ["dead", "dead", 0], ["dead", "alive", 1], ["dead", "unverified", 1], ["live", "dead", 1],
+] as const)("a %s marker with a %s claimant leaves %i obligation", (rowStatus, ownerStatus, required) => {
+  const key = "codex:marker";
+  const rows = new Map([[key, { status: rowStatus, pendingAction: "handoff" as const, claimEpoch: 7,
+    claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' }]]);
+  const status = () => ownerStatus;
+  const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: { [key]: 6 } }, rows, status);
+  expect(census).toEqual({ hosts: {}, pendingMarkers: required ? { [key]: 7 } : {} });
+  expect(candidateHandoffMarkers({ [key]: 6 }, rows, () => false, status, new Set()))
+    .toEqual({ total: 1, completed: 1 - required, blockingKeys: required ? [key] : [] });
+});
+
+test("a dead marker cannot stand in for a recorded delivery witness", () => {
+  const key = "claude:witness";
+  const rows = new Map([[key, { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    hostExitProcess: { pid: 31, startIdentity: "fixture", bootEpoch: "fixture" } }]]);
+  const expected = { [key]: 3 };
+  const status = () => "dead" as const;
+  expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set()).completed).toBe(1);
+  expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set(), { [key]: {} }).blockingKeys).toEqual([key]);
 });
 
 const readyHealth = {
   checkedAt: "2026-01-01T00:00:00Z", endpoint: "fixture", processReady: true, rootStatus: 200,
   authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: true,
 };
+
+test("handoff phases name the current blockers at the same progress count", async () => {
+  const phases: string[] = [];
+  let waits = 0;
+  const run = awaitPromotedHandoff(async () => readyHealth, () => ({
+    hosts: { total: 1, completed: 1 },
+    markers: { total: 3, completed: 1, blockingKeys: waits ? ["codex:second", "claude:third"] : ["codex:first", "claude:third"] },
+  }), phase => phases.push(phase), async () => {
+    if (++waits === 2) throw new Error("host progress deadline");
+  });
+  await expect(run).rejects.toThrow("host progress deadline");
+  const phase = "waiting for live-work handoff - adopted 1 of 1 - resolved 1 of 3 prior markers - blocking marker keys ";
+  expect(phases).toEqual([phase + "claude:third codex:first", phase + "claude:third codex:second"]);
+});
 
 test.each(["success", "lost-health", "unreadable-neighbor", "listener-timeout"] as const)(
   "ready web and MCP probes precede a late claim and fresh complete verification (%s)", async scenario => {
@@ -522,7 +565,11 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       const before = observeHistoricalDeaths(read(), authority, status, predecessor, candidate);
       expect(observeHistoricalDeaths(read(), fence, status, predecessor, candidate)).toBeUndefined();
       expect(observeHistoricalDeaths(read(), authority, () => "alive", predecessor, candidate)).toBeUndefined();
-      const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), status);
+      const currentCensus = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), status);
+      expect(currentCensus.pendingMarkers).toEqual({});
+      // An earlier controller could already have recorded this marker and
+      // bound it to a witness before the deployment switched releases.
+      const census = { ...currentCensus, pendingMarkers: { [marker]: 3 } };
       const inventory = new SqliteAgentRegistryStore(path.join(directory, "agent-registry.sqlite"), {
         readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
       });

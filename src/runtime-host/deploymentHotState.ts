@@ -1,4 +1,5 @@
 import { HOT_STATE_BACKEND, type HotStateAuthority } from "@/lib/state/hotStateAuthority";
+import { LEGACY_MIRROR_MAX_MS } from "@/lib/state/checkpointRollbackMirrors";
 
 import type { ViewerCandidateContainerState } from "./deploymentHealth";
 
@@ -43,6 +44,7 @@ export const HAND_OVER_BUDGET_MS = INCUMBENT_RELEASE_TIMEOUT_MS + HOT_STATE_ACTI
     inspection each wait can overshoot by. */
 export const PROMOTE_ACTION_TIMEOUT_MS = HAND_OVER_BUDGET_MS
   + PROMOTE_PUBLICATION_BUDGET_MS
+  + LEGACY_MIRROR_MAX_MS
   + 2 * CONTAINER_INSPECTION_TIMEOUT_MS;
 
 /* A rollback ends by waiting for the previous release to answer, and that
@@ -53,11 +55,12 @@ export const PROMOTE_ACTION_TIMEOUT_MS = HAND_OVER_BUDGET_MS
 export const ROLLBACK_READINESS_TIMEOUT_MS = 300_000;
 /** The start, the candidate fence and the publication precede the readiness
     wait, and the host deadline must outlast all of them. */
-export const ROLLBACK_ACTION_TIMEOUT_MS = ROLLBACK_READINESS_TIMEOUT_MS + 120_000;
+export const ROLLBACK_ACTION_TIMEOUT_MS = ROLLBACK_READINESS_TIMEOUT_MS + 120_000 + LEGACY_MIRROR_MAX_MS;
 
-/** Adapter phases are validated against `/^[A-Za-z0-9 -]{1,160}$/` before the
-    host will read them back, so every phase fragment stays in that alphabet. */
+/** Hot-state wait phases use the adapter's short plain-text format. */
 const PHASE_LIMIT = 160;
+export const HANDOFF_PHASE_MAX_LENGTH = 512;
+export const HANDOFF_BLOCKING_MARKERS = " - blocking marker keys ";
 
 /** A phase costs two fsyncs on the same state directory the hand-over contends
     on, and its only consumer samples every few seconds, so elapsed time is
