@@ -12,6 +12,10 @@ import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "../src/l
 const allocations = new Map<string, { identity: SandboxIdentity; journal: string }>();
 const identityKey = (row: SandboxIdentity) => JSON.stringify([row.directory, row.dev, row.ino, row.generation]);
 
+export class GateSandboxInventoryIncompleteError extends Error {
+  constructor() { super("gate sandbox process inventory is incomplete"); this.name = "GateSandboxInventoryIncompleteError"; }
+}
+
 function treeHasSocket(directory: string): boolean {
   const pending = [directory]; let visited = 0;
   while (pending.length) {
@@ -40,8 +44,10 @@ function removeSandbox(directory: string, expected?: SandboxIdentity): void {
   };
   checkRoot(stat);
   const current = fs.realpathSync(directory);
-  const strict = retentionProcessScan(current);
-  if (strict?.uncertain?.length) throw new Error("gate sandbox process inventory is incomplete");
+  let strict: ReturnType<typeof retentionProcessScan>;
+  try { strict = retentionProcessScan(current); }
+  catch { throw new GateSandboxInventoryIncompleteError(); }
+  if (strict.uncertain?.length) throw new GateSandboxInventoryIncompleteError();
   const identities = identitiesInUse(strict.processes.flatMap(proc => proc.procDirectory
     ? [{ directory: proc.procDirectory, namespace: proc.namespace, mapped: proc.mapped, paths: proc.paths }] : []));
   // Keep the raw descriptor and mapping identities too. A bind alias can
@@ -159,7 +165,11 @@ export function releaseGateSandbox(directory: string) {
     allocations.delete(key);
     return;
   }
-  removeSandbox(identity.directory, identity);
+  try { removeSandbox(identity.directory, identity); }
+  catch (error) {
+    if (error instanceof GateSandboxInventoryIncompleteError) return;
+    throw error;
+  }
   fs.appendFileSync(journal, JSON.stringify({ ...identity, released: true }) + "\n");
   allocations.delete(key);
 }
@@ -195,11 +205,17 @@ export function ownGateSandboxes(canClean: () => boolean = () => true) {
         .map(line => JSON.parse(line) as SandboxIdentity & { released?: true; retained?: true });
       const released = new Set(rows.filter(row => row.released === true).map(identityKey));
       const retained = new Set(rows.filter(row => row.retained === true).map(identityKey));
+      let preserveJournal = false;
       for (const row of rows) {
         if (row.released || row.retained || released.has(identityKey(row)) || retained.has(identityKey(row))) continue;
-        removeSandbox(row.directory, row);
+        try { removeSandbox(row.directory, row); }
+        catch (error) {
+          if (!(error instanceof GateSandboxInventoryIncompleteError)) throw error;
+          try { fs.appendFileSync(record, JSON.stringify({ ...row, retained: true }) + "\n"); }
+          catch { preserveJournal = true; }
+        }
       }
-      fs.rmSync(root, { recursive: true, force: true });
+      if (!preserveJournal) fs.rmSync(root, { recursive: true, force: true });
     } catch (error) {
       console.error("owned runner: sandbox cleanup failed", error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

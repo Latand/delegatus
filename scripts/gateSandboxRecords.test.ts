@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox, rollbackUnregisteredGateSandbox } from "./gateSandboxRecords";
 import { removeTreeWithPermissionRepair } from "../src/lib/runtime/attemptTempRemoval";
+import * as retentionInspection from "../src/lib/selfUpdate/retentionInspection";
 import { createHookFixture } from "./local-gate.fixture";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
 
@@ -102,6 +103,27 @@ test("release retains a workspace while another process holds its payload, then 
   } finally {
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await new Promise<void>(resolve => child.once("exit", () => resolve())); }
     if (prior === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD; else process.env.LLV_GATE_SANDBOX_RECORD = prior;
+  }
+});
+
+test("release retains an allocation when process inventory is incomplete and retries after proof recovers", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "gate-sandbox-incomplete-inventory-")); roots.push(parent);
+  const workspace = fs.mkdtempSync(path.join(parent, "delegatus-local-gate-"));
+  fs.writeFileSync(path.join(workspace, "payload"), "retain");
+  const journal = path.join(parent, "sandboxes.ndjson"); fs.writeFileSync(journal, "", { mode: 0o600 });
+  const previous = process.env.LLV_GATE_SANDBOX_RECORD; process.env.LLV_GATE_SANDBOX_RECORD = journal;
+  try {
+    recordGateSandbox(workspace);
+    const scan = spyOn(retentionInspection, "retentionProcessScan").mockReturnValue({ ownNamespace: "mnt:[fixture]", processes: [], complete: true,
+      uncertain: [{ pid: 42, reason: "fixture:unavailable", roots: [workspace] }] });
+    try {
+      expect(() => releaseGateSandbox(workspace)).not.toThrow();
+      expect(fs.readFileSync(path.join(workspace, "payload"), "utf8")).toBe("retain");
+    } finally { scan.mockRestore(); }
+    releaseGateSandbox(workspace);
+    expect(fs.existsSync(workspace)).toBeFalse();
+  } finally {
+    if (previous === undefined) delete process.env.LLV_GATE_SANDBOX_RECORD; else process.env.LLV_GATE_SANDBOX_RECORD = previous;
   }
 });
 
