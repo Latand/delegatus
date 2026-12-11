@@ -266,12 +266,13 @@ async function migrateDirect(): Promise<void> {
     || !agenda.query("SELECT 1 FROM seat_agenda WHERE pending = 1 AND urgent = 0 AND kind = 'legatus-message' LIMIT 1").get()) return;
   const receipts = sharedStateReadonlyDatabase(receiptsFile);
   if (!receipts.query("SELECT 1 FROM sqlite_master WHERE name='mcp_receipts'").get()) return;
-  const page = receipts.query<{ receipt_key: string; binding_json: string }, [string]>(`SELECT receipt_key, binding_json FROM mcp_receipts
-    WHERE receipt_key > ? AND receipt_key < 'send_messageA' AND json_valid(binding_json)
-    ORDER BY receipt_key LIMIT 128`);
   let cursor = "send_message:";
   for (;;) {
-    const rows = page.all(cursor);
+    // markLegacyDirectMessages switches the shared read connection to the
+    // agenda database. Reacquire the receipt reader for every bounded page.
+    const rows = sharedStateReadonlyDatabase(receiptsFile).query<{ receipt_key: string; binding_json: string }, [string]>(`SELECT receipt_key, binding_json FROM mcp_receipts
+      WHERE receipt_key > ? AND receipt_key < 'send_messageA' AND json_valid(binding_json)
+      ORDER BY receipt_key LIMIT 128`).all(cursor);
     if (!rows.length) return;
     const ids: string[] = [];
     for (const row of rows) {
