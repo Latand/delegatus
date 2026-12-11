@@ -99,7 +99,7 @@ async function transcriptUserMessages(path: string, engine: SessionReaderEngine,
   // Anchor at EOF and backfill one page per check. Only delimited records can
   // prove delivery. A long unrelated record must not stall the earlier scan.
   const empty = page.subarray(0, 0);
-  let suffix = previous ? previous.suffix : empty;
+  let suffix = previous ? previous.suffix : null;
   let right = page.length;
   const messages = new Map(previous?.messages);
   const observe = (part: Buffer) => {
@@ -177,8 +177,12 @@ export async function reconcileSeatUnconfirmedDeliveries(
           if (!status.value) return { operationId, state: "delivered", disposition: "delivered" } as const;
           const receipt = status.value.receipt;
           if (receipt.conversationId !== owner.runtimeConversationId && receipt.conversationId !== owner.conversationId) return null;
-          const decision = await readEvidenceWithin(() => confirmJournalDelivery(journal, operationId),
-            remaining(), "delivery acknowledgement is unavailable");
+          const decision = await readEvidenceWithin(() => confirmJournalDelivery(journal, operationId, null, {
+            signal: AbortSignal.timeout(Math.ceil(remaining())),
+            authorizeBeforeWrite: () => {
+              if (!proof.current()) throw new Error("seat delivery transcript changed before journal confirmation");
+            },
+          }), remaining(), "delivery acknowledgement is unavailable");
           if (!decision.readable || decision.value?.operationId !== operationId) return null;
           const { verdict, route } = decision.value;
           receipts.add(operationId);

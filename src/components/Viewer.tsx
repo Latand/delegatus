@@ -1190,6 +1190,7 @@ function ViewerApp() {
   const legatusKey = legatus.read?.project ?? null;
   const legatusAlarmSeat = legatusAlarm && legatusKey && legatusAlarm.conversationId === legatus.read?.seat?.conversationId ? legatusAlarm : null;
   const legatusAlarmIdentity = legatusAlarmSeat ? JSON.stringify(legatusAlarmSeat) : null;
+  const refreshLegatus = legatus.refresh;
   const boardLegatusAlarm = useMemo(() => {
     if (!legatusAlarmIdentity || !legatusKey) return null;
     const alarm = JSON.parse(legatusAlarmIdentity) as SeatRecoveryAlarmView;
@@ -1198,11 +1199,12 @@ function ViewerApp() {
         alarm={alarm}
         project={legatusKey}
         touch={isMobile}
+        onAcknowledged={refreshLegatus}
         onReplace={() => { requestSeatReplace(legatusKey, alarm.conversationId); openLegatus(); }}
         onOpenConversation={() => openLegatus()}
       />
     );
-  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus]);
+  }, [legatusAlarmIdentity, legatusKey, isMobile, openLegatus, refreshLegatus]);
   const railSystem = useMemo<RailSystemRows>(() => ({
     legatusSelected: legatusShown,
     needs: waitingCount,

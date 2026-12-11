@@ -114,7 +114,13 @@ test("an older host cannot silently drop confirmation arbitration and receives n
   } });
   await new Promise<void>((resolve, reject) => { server.once("listening", resolve); server.once("error", reject); });
   try {
-    expect(await confirmJournalDelivery(new UnixRuntimeHostClient(endpoint), operationId)).toBeNull();
+    const client = new UnixRuntimeHostClient(endpoint);
+    expect(await confirmJournalDelivery(client, operationId, null, {
+      authorizeBeforeWrite: () => { throw new Error("fixture transcript replaced"); },
+    })).toBeNull();
+    expect(requests.splice(0)).toEqual(["operation-status"]);
+    expect(journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
+    expect(await confirmJournalDelivery(client, operationId)).toBeNull();
     expect(requests).toEqual(["operation-confirm-delivery", "operation-status"]);
     expect(journal.operationResult(operationId)?.receipt.status).toBe("uncertain");
   } finally {

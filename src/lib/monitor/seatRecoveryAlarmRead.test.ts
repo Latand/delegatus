@@ -7,6 +7,7 @@ import path from "node:path";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { translate } from "@/lib/i18n/core";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { SEND_DISCARDED_REASON } from "@/lib/runtime/sendSettlement";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
@@ -135,7 +136,11 @@ test("Claude evidence uses exact protocol text and only treats queued prompts as
     fs.writeFileSync(generation.path, user(splitLookalike) + queued("prompt", splitLookalike) + queued("task-notification", TEXT));
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
-    fs.appendFileSync(generation.path, queued("prompt", [{ type: "text", text: "alpha\n" }, { type: "text", text: "beta" }]));
+    const prompt = queued("prompt", [{ type: "text", text: "alpha\n" }, { type: "text", text: "beta" }]);
+    fs.appendFileSync(generation.path, prompt.slice(0, -1));
+    await reconcile();
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    fs.appendFileSync(generation.path, "\n");
     await reconcile();
     await reconcile();
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(0);
@@ -181,7 +186,7 @@ test("an idle transcript is backfilled across a long record and a page-spanning 
   } finally { registry.close(); }
 });
 
-test.each(["discard", "confirm", "unavailable"] as const)("the transcript honours the journal when it answers %s", async (decision) => {
+test.each(["discard", "confirm", "unavailable", "replaced"] as const)("the transcript honours the journal when it answers %s", async (decision) => {
   const { registry, conversationId, generation, delivery, user } = unconfirmedFixture();
   const journal = new RuntimeJournal(path.join(path.dirname(generation.path), "runtime.sqlite"), { structuredHosts: true });
   const acknowledged: string[] = [];
@@ -200,8 +205,13 @@ test.each(["discard", "confirm", "unavailable"] as const)("the transcript honour
         if (decision === "unavailable") throw new Error("fixture journal unavailable");
         return journal.operationResult(id);
       },
-      transitionOperation: async (...args: Parameters<RuntimeJournal["transitionOperation"]>) => {
+      transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
         if (decision === "discard") expect(journal.claimDeliveryAction(OPERATION, "discard").winner).toBe("discard");
+        if (decision === "replaced") {
+          fs.writeFileSync(generation.path + ".new", user("replacement"));
+          fs.renameSync(generation.path + ".new", generation.path);
+        }
+        args[3]?.authorizeBeforeWrite?.();
         return journal.transitionOperation(...args);
       },
       acknowledgeTerminalProjection: async (ids: readonly string[]) => {
@@ -214,7 +224,7 @@ test.each(["discard", "confirm", "unavailable"] as const)("the transcript honour
     const status = decision === "confirm" ? "delivered" : decision === "discard" ? "failed" : "uncertain";
     expect(journal.operationResult(OPERATION)?.receipt.status).toBe(status);
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(decision === "confirm" ? 0 : 1);
-    expect(acknowledged).toEqual(decision === "unavailable" ? [] : [OPERATION]);
+    expect(acknowledged).toEqual(decision === "confirm" || decision === "discard" ? [OPERATION] : []);
     if (decision === "discard") {
       expect(registry.heldDeliveryById(delivery.id)).toMatchObject({ state: "failed", error: SEND_DISCARDED_REASON });
       registry.discardDeliveryForOperation(conversationId, OPERATION, SEND_DISCARDED_REASON, "unverified");

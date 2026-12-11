@@ -5991,7 +5991,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
           draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
           alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
           review: document.querySelector("[data-seat-unconfirmed-review]")?.getAttribute("data-seat-unconfirmed-review") ?? null,
-          rows: rows.map((row) => ({ id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row) })),
+          rows: rows.map((row) => {
+            const acknowledge = row.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]");
+            return { id: row.getAttribute("data-seat-unconfirmed-row"), text: row.innerText.replace(/\s+/g, " ").trim(), box: visible(row),
+              acknowledge: acknowledge && { label: acknowledge.textContent?.trim(), height: acknowledge.getBoundingClientRect().height, shown: visible(acknowledge)?.shown } };
+          }),
           notListed: visible(document.querySelector("[data-seat-unconfirmed-not-listed]")),
           notListedText: document.querySelector("[data-seat-unconfirmed-not-listed]")?.textContent ?? null,
           notKept: visible(document.querySelector("[data-seat-unconfirmed-not-kept]")),
@@ -6013,6 +6017,11 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         if (JSON.stringify(after.rows.map((row) => row.id)) !== JSON.stringify(want)) fail(`the review lists ${JSON.stringify(after.rows.map((row) => row.id))}, wanted ${JSON.stringify(want)}`);
         const hidden = after.rows.filter((row) => !row.box?.onScreen || !row.box.uncovered);
         if (hidden.length) fail(`unconfirmed rows not on screen: ${hidden.map((row) => row.id).join(", ")}`);
+        const label = translate(lang, "seatAlarm.list.acknowledge");
+        for (const row of after.rows) {
+          if (!row.acknowledge?.shown || row.acknowledge.label !== label || (phone && row.acknowledge.height < 44))
+            fail(`the acknowledgement for ${row.id} is missing, mistranslated or below the touch target`);
+        }
         /* The rest past the three rows: kept-but-unlisted and gone, each in its own words. */
         const notListed = Math.min(beyond ?? 0, Math.max(0, total - 3));
         const notKept = Math.max(0, total - 3) - notListed;
@@ -6023,7 +6032,7 @@ export async function captureSeatRecoveryAlarms(browser: Browser, base: string, 
         for (const [what, box] of [["unlisted rest", after.notListed], ["rest no longer kept", after.notKept]] as const)
           if (box && (!box.onScreen || !box.uncovered)) fail(`the ${what} is not whole on the screen ${JSON.stringify(box)}`);
       }
-      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat)$|\/api\/(send|spawn)/.test(write.path));
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
       if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
       readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: wantsKind, ...after } };
       if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
