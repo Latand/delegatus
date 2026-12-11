@@ -74,6 +74,8 @@ test("dated snapshot ids price as their model; unknown and synthetic models read
   expect(tokenCost("claude-haiku-4-5-20251001", "standard", million({ input: 1e6 }))).toBe(1);
   expect(tokenCost("unknown", "standard", million({ input: 1e6 }))).toBeNull();
   expect(tokenCost("fixture-model", "standard", million({ input: 1e6 }))).toBeNull();
+  // GPT-6.3 Astra has no published API price yet, so it stays unpriced on every tier.
+  for (const tier of ["standard", "fast"]) expect(tokenCost("gpt-6.3-astra", tier, million({ input: 1e6 }))).toBeNull();
 });
 
 test("Codex cache writes and Flex Terra have their published API equivalents; expired promotions use no rate", () => {

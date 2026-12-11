@@ -17,9 +17,10 @@ import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
 import { redactMonitorText } from "../src/lib/monitor/redact";
-import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
+import { CORE_ROLLBACK_MIRRORS, legacyRollbackMirrorBudget } from "../src/lib/state/checkpointRollbackMirrors";
 import { assertProvisioningWritersExited } from "../src/lib/pipelines/provisionCheckoutCustody";
 import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
+import { structuredClaimIdentity } from "../src/lib/agent/structuredClaimIdentity";
 
 import type {
   ViewerHealthEvidence,
@@ -81,7 +82,7 @@ import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtim
 import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
 import { measureLocalCandidateState } from "./candidate-state-rehearsal";
 import {
-  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, isHandoffEpochMap, readCandidateHandoffRows, readyActivation,
+  awaitPromotedHandoff, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffBlockingHosts, candidateHandoffMarkers, handoffProcessStatus, isHandoffEpochMap, readCandidateHandoffRows, readyActivation,
   retiredHandoffHosts, observeHistoricalDeaths, type MarkerDeathObservation, type CandidateHandoffFence,
 } from "../src/runtime-host/candidateLiveHandoff";
 import { adapterMarkerWitness, type MarkerWitness } from "../src/runtime-host/markerWitness";
@@ -910,7 +911,9 @@ function readHandoff(candidate: ViewerReleaseIdentity, observed?: (bytes: string
   if (value.predecessor === undefined && value.fenceEpoch === undefined && isHandoffEpochMap(value.census)) {
     return { ...value, census: { hosts: value.census, pendingMarkers: {} } };
   }
-  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)) {
+  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)
+    || (value.census?.settledMarkers !== undefined && !isHandoffEpochMap(value.census.settledMarkers))
+    || (value.census?.markerKeys !== undefined && !isHandoffEpochMap(value.census.markerKeys))) {
     throw new Error("the saved host census is unreadable");
   }
   const predecessor = value.predecessor === null ? null : release(value.predecessor);
@@ -1248,7 +1251,7 @@ async function verifyArtifactCandidate(
     state: stateDir, directory: rehearsalRoot, candidate: { image: candidate.image, registryMode: rehearsalRegistryMode(candidate) },
     previous: baseline.state === "read" && baseline.previous
       ? { image: baseline.previous.image, registryMode: rehearsalRegistryMode(baseline.previous) } : null,
-    deadline: Math.min(performance.now() + 420_000, bootstrap ? Infinity : adapterActionStarted + hostActionDeadlineMs() - 5_000),
+    deadline: bootstrap ? performance.now() + 420_000 : adapterActionStarted + hostActionDeadlineMs() - 5_000,
     command: commandResult,
   }).finally(() => fs.rmSync(rehearsalRoot, { recursive: true, force: true }));
   localChecks.storage = rehearsal.storage;
@@ -1516,7 +1519,10 @@ function recoverInterruptedReleaseSwitch(): void {
     const saved = readHandoff(intent.target);
     if (saved?.fenced && saved.fenceEpoch === previous.epoch
       && JSON.stringify(saved.predecessor) === JSON.stringify(intent.previousTarget)) {
-      writeDurableJson(handoffFile(intent.target.container), { ...saved, markerSources: undefined, fenceEpoch: restored.epoch });
+      // The witness belongs to the invalidated fence and cannot settle after
+      // recovery. Retain it as a guard so the orphan shortcut cannot waive
+      // this marker; the successor must adopt it or establish fresh evidence.
+      writeDurableJson(handoffFile(intent.target.container), { ...saved, fenceEpoch: restored.epoch });
     }
   }
   removeDurableFile(releaseSwitchIntentFile);
@@ -1688,14 +1694,20 @@ function checkpointFenceDeadline(): number {
   const now = performance.now();
   const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
   const hostBudget = hostActionDeadlineMs();
+  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
+  const actionWindow = Math.min(hostBudget, defaultDeadline);
+  // Quiescence may consume most of the former fixed publication window. Keep
+  // the size-based mirror allowance available afterward, under the adapter's
+  // absolute action deadline and its reserved publication tail.
+  const actionDeadline = started + Math.max(0, actionWindow - FENCE_PUBLICATION_RESERVE_MS);
   const window = Math.min(1, hostBudget / defaultDeadline)
     * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS);
-  if (adapterAction === "rollback") {
+  const publicationDeadline = adapterAction === "rollback"
     // Standby readiness can spend its whole budget before fencing starts.
-    return Math.min(now + window, adapterActionStarted + hostBudget - Math.min(FENCE_PUBLICATION_RESERVE_MS, hostBudget / 10));
-  }
-  const started = adapterAction === "promote" ? adapterActionStarted : now;
-  return started + window;
+    ? Math.min(now + window, adapterActionStarted + hostBudget - Math.min(FENCE_PUBLICATION_RESERVE_MS, hostBudget / 10))
+    : started + window;
+  // Both bounds stay inside the host budget; the fence gets the later one.
+  return Math.max(actionDeadline, publicationDeadline);
 }
 
 async function priorRollbackMirrorSizes() {
@@ -1796,7 +1808,9 @@ async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
   deadline: number,
+  legacy: Awaited<ReturnType<typeof legacyRollbackMirrorBudget>>,
   candidate?: ViewerReleaseIdentity,
+  retired?: () => void,
 ): Promise<HotStateAuthority> {
   const readFence = () => {
     const current = readHotStateAuthority(stateDir);
@@ -1820,9 +1834,11 @@ async function checkpointHotStateFence(
       if (candidate && performance.now() - started >= 10_000) {
         reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
         await retireProvisioningSource(candidate, request, withinFence);
+        retired?.();
         break;
       }
-      if (performance.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
+      const quiescenceMs = 30_000 + legacy.timeoutMs;
+      if (performance.now() - started >= quiescenceMs) throw new Error(`Viewer did not acknowledge hot-state quiescence within ${quiescenceMs} ms`);
       await Bun.sleep(withinFence(25, "Viewer quiescence"));
     }
   }
@@ -1843,7 +1859,7 @@ async function checkpointHotStateFence(
       ? totalBytes : Math.max(totalBytes, MISSING_MIRROR_BYTES);
     const timeoutMs = 10_000 + 1_000 * Math.ceil(sizedBytes / MIRROR_BUDGET_UNIT);
     const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, {
-      timeoutMs, mirrorSizes, workerDeadline: deadline - CHECKPOINT_REAP_RESERVE_MS,
+      timeoutMs, mirrorSizes, workerDeadline: deadline - CHECKPOINT_REAP_RESERVE_MS, legacy,
     })
       .catch((error: unknown) => {
         throw new Error(`hot-state fence checkpoint for release ${revision.slice(0, 12)} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
@@ -1879,6 +1895,7 @@ async function fenceCurrentSqliteRelease(
     throw new Error("active hot-state authority differs from the rollback source release");
   }
   if (previous.mode === "fencing" && previous.checkpoint) return previous;
+  const legacy = await legacyRollbackMirrorBudget(stateDir);
   const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
     {
@@ -1887,12 +1904,14 @@ async function fenceCurrentSqliteRelease(
       ...(previous.releaseReadyAt ? { releaseReadyAt: previous.releaseReadyAt } : {}),
       ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
     });
+  let retired = false;
   try {
-    return await checkpointHotStateFence(request, revision, deadline, retiringCandidate);
+    return await checkpointHotStateFence(request, revision, deadline, legacy, retiringCandidate, () => { retired = true; });
   } catch (error) {
-    // A failed containment attempt retains the fence. Unknown owner death
-    // cannot restore writer authority or authorize the rollback checkpoint.
-    if (!retiringCandidate) restoreHotStateAuthority(stateDir, previous, request);
+    // Keep the fence only after the old writer has crossed its durable
+    // retirement boundary; before that, the still serving release retains its
+    // original authority and may retry its checkpoint.
+    if (!retired) restoreHotStateAuthority(stateDir, previous, request);
     throw error;
   }
 }
@@ -2003,7 +2022,10 @@ async function promoteTarget(
   phase("fencing the current SQLite release");
   let fence: HotStateAuthority | null = null;
   if (current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision) {
-    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate) : initialAuthority;
+    // The old Viewer may still be running its revision's fixed ten-second
+    // checkpoint. Pass the retiring release so the host can stop that managed
+    // writer after the fence wait and own the complete size-based checkpoint.
+    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate, current) : initialAuthority;
     if (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint) {
       throw new Error("the predecessor has no acknowledged host census fence");
     }
@@ -2013,9 +2035,12 @@ async function promoteTarget(
     if (published) throw new Error("the host census was not fenced before publication");
     const retired = fence?.mode === "fencing" ? retiredHandoffHosts(stateDir, fence) : {};
     const claimOwner = fence?.mode === "fencing" && fence.activationOwner ? `structured-host:${JSON.stringify(fence.activationOwner)}` : undefined;
-    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers), ...Object.keys(retired)])];
+    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers),
+      ...Object.keys(handoff.census.settledMarkers ?? {}),
+      ...Object.keys(handoff.census.markerKeys ?? {}), ...Object.keys(retired)])];
     const census = current ? candidateHandoffAtFence(
-      handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }), processIdentityStatus, retired, claimOwner,
+      handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }),
+      identity => handoffProcessStatus(identity, processIdentityStatus), retired, claimOwner,
     ) : handoff.census;
     const markerSources = current && fence && handoff.preFenceDeaths
       && JSON.stringify(current) === JSON.stringify(handoff.predecessor)
@@ -2258,7 +2283,6 @@ async function main(): Promise<unknown> {
       }
     };
     if (candidate.artifactEvidence !== true) return ready();
-    const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
     const { settledMarkerKeys } = await import("../src/runtime-host/historicalMarkerScope");
     let record: LiveHandoffRecord | null = null;
     let censusDigest = "";
@@ -2278,18 +2302,23 @@ async function main(): Promise<unknown> {
       const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
       if (record.fenceEpoch !== undefined && candidate.hotStateBackend === HOT_STATE_BACKEND
         && (!owner || processIdentityStatus(owner) !== "alive")) throw new Error("the promoted activation owner is unavailable");
-      const pollKeys = poll ? [...Object.keys(record.census.hosts), ...Object.keys(record.census.pendingMarkers)] : undefined;
-      const rows = handoffRows(candidate, { purpose: "adoption", pollKeys });
+      const markerKeys = [...new Set([...Object.keys(record.census.pendingMarkers), ...Object.keys(record.census.settledMarkers ?? {}), ...Object.keys(record.census.markerKeys ?? {})])];
+      const pollKeys = poll ? [...Object.keys(record.census.hosts), ...markerKeys] : undefined;
+      const rows = handoffRows(candidate, { purpose: "adoption", pollKeys, markerKeys });
+      const handoffStatus = (identity: Parameters<typeof processIdentityStatus>[0]) => handoffProcessStatus(identity, processIdentityStatus);
       const owns = (claimOwner: string, process: Parameters<typeof processIdentityStatus>[0]) => {
         const claimant = structuredClaimIdentity(claimOwner);
         return !!owner && !!claimant && sameRecordedProcessIdentity(owner, claimant)
-          && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
+          && handoffStatus(owner) === "alive" && handoffStatus(process) === "alive";
       };
       const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
-      const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, processIdentityStatus, witness) : []);
-      const pending = Object.fromEntries(Object.entries(record.census.pendingMarkers).filter(([key]) => !settled.has(key)));
-      const adopted = candidateHandoffAdopted(pending, rows, owns);
-      const markers = { total: adopted.total + settled.size, completed: adopted.completed + settled.size };
+      const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, handoffStatus, witness) : []);
+      const markerCensus = { ...record.census.pendingMarkers, ...(record.census.settledMarkers ?? {}), ...(record.census.markerKeys ?? {}) };
+      const markerKeyCensus = record.census.markerKeys ?? {};
+      const hostMarkerBlockers = candidateHandoffBlockingHosts(record.census.hosts, rows, owns)
+        .filter(key => Object.hasOwn(markerKeyCensus, key));
+      const markerResult = candidateHandoffMarkers(markerCensus, rows, owns, handoffStatus, settled, record.markerSources?.markers);
+      const markers = { ...markerResult, blockingKeys: [...new Set([...markerResult.blockingKeys, ...hostMarkerBlockers])] };
       const after = readHotStateAuthority(stateDir);
       const unchanged = sameAuthority(after, authority);
       const sameActivationEpoch = candidate.hotStateBackend === HOT_STATE_BACKEND && authority?.mode === "sqlite"
@@ -2351,7 +2380,14 @@ async function main(): Promise<unknown> {
       && currentAuthority.releaseRevision === previous.revision && currentAuthority.checkpoint
       && targetMatches(currentTarget, previous)
       ? currentAuthority : null;
-    const fence = restoredFence ?? await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
+    const retainedIncumbentFence = currentAuthority?.mode === "fencing"
+      && currentAuthority.releaseRevision === previous.revision && !currentAuthority.checkpoint
+      && targetMatches(currentTarget, previous)
+      ? currentAuthority : null;
+    const fence = restoredFence ?? (retainedIncumbentFence
+      ? await checkpointHotStateFence(retainedIncumbentFence, previous.revision, checkpointFenceDeadline(),
+        await legacyRollbackMirrorBudget(stateDir), previous)
+      : await fenceCurrentSqliteRelease(candidate.revision, previous, candidate));
     if (!alreadyServing && fence?.mode === "fencing") await requireProvisioningQuiescence(currentTarget, fence);
     // A native writer can outlive both its Viewer and the pre-v1 deferral.
     // Check the kernel fences while the outgoing controller cannot dispatch.

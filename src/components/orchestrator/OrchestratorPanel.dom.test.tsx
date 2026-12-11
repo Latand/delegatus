@@ -155,6 +155,7 @@ const realFetch = globalThis.fetch;
 /** `GET /api/orchestrator/seat/unconfirmed`: the alarm's review, and who asked for it. */
 let unconfirmedAnswer: Record<string, unknown> | null = null;
 let unconfirmedReads: string[] = [];
+let acknowledgeUnconfirmed: ((body: unknown) => Response) | null = null;
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
   const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -183,6 +184,7 @@ function installFetch(): void {
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
     if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) {
+      if (init?.method === "POST") return acknowledgeUnconfirmed?.(JSON.parse(String(init.body))) ?? Response.json({}, { status: 405 });
       unconfirmedReads.push(new URL(url, "http://localhost").searchParams.get("project") ?? "");
       return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
     }
@@ -2862,6 +2864,41 @@ test("a recovered session with unconfirmed messages shows the count, and Review 
   expect(seatPosts).toEqual([]);
   expect(dom.location.hash).not.toBe("#c=conversation_orch");
   unconfirmedAnswer = null;
+});
+
+test("the review keeps a refused acknowledgement and removes the alarm after a successful retry", async () => {
+  setLocale("en");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", unconfirmed: 1 }) } as SeatFile;
+  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
+    { operationId: "op_reviewed", admittedAt: "2026-12-05T09:00:00.000Z", sender: { kind: "operator" }, text: "Review the release.", images: 0, settled: true },
+  ] };
+  incumbentStatus = incumbent();
+  const posts: unknown[] = [];
+  acknowledgeUnconfirmed = body => {
+    posts.push(body);
+    if (posts.length === 1) return Response.json({}, { status: 503 });
+    seatStatus = { seat: activeSeat(), pending: null, exists: true } as SeatFile;
+    unconfirmedAnswer = null;
+    return Response.json({ changed: true });
+  };
+  try {
+    const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+    await settle();
+    flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
+    await settle();
+    const action = () => host.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]")!;
+    flushSync(() => action().click());
+    await settle();
+    flushSync(() => undefined);
+    expect(host.querySelector("[data-seat-unconfirmed-row]")?.textContent).toContain("The acknowledgement could not be saved.");
+    expect(action().disabled).toBe(false);
+    flushSync(() => action().click());
+    await settle();
+    flushSync(() => undefined);
+    expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
+    const reviewed = { conversationId: "conversation_orch", seatEpoch: 2, operationId: "op_reviewed" };
+    expect(posts).toEqual([reviewed, reviewed]);
+  } finally { acknowledgeUnconfirmed = null; unconfirmedAnswer = null; }
 });
 
 test("a review answered for another seat is not shown under this alarm", async () => {

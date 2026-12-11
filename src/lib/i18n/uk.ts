@@ -2683,6 +2683,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatAlarm.list.title": "Повідомлення без підтвердження доставки",
   "seatAlarm.list.loading": "Читаю повідомлення…",
   "seatAlarm.list.failed": "Повідомлення не вдалося прочитати.",
+  "seatAlarm.list.acknowledge": "Відмітити",
+  "seatAlarm.list.acknowledgeFailed": "Не вдалося зберегти відмітку.",
   "seatAlarm.list.empty": "Зараз немає повідомлень без підтвердження доставки.",
   "seatAlarm.list.fromYou": "від вас",
   "seatAlarm.list.fromAgent": "від: {role}",

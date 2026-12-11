@@ -34,7 +34,7 @@ import { readConfirmedSendEvidence, type ConfirmedSendEvidence } from "./confirm
 import { admittedMessageTextForms } from "./admittedMessageText";
 import { sameMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { structuredContentDigest } from "./structuredContent";
-import { runtimeHostClient, readRuntimeSession, type RuntimeHostClient } from "./client";
+import { runtimeHostClient, readRuntimeSession, type RuntimeHostClient, type RuntimeWriteOptions } from "./client";
 import {
   RUNTIME_DELIVERY_DISCARDED_REASON,
   normalizeRuntimeDeliveryFailure,
@@ -540,14 +540,21 @@ export function journalVerdict(
 /** Canonical evidence acknowledges the original operation without sending it.
     The journal's transaction decides whether acknowledgement or discard won;
     a stale status read cannot make that decision in the Viewer. */
-export async function confirmJournalDelivery(client: RuntimeHostClient, operationId: string, evidence?: ConfirmedSendEvidence | null): Promise<{
+export async function confirmJournalDelivery(
+  client: Pick<RuntimeHostClient, "transitionOperation" | "operationStatus">,
+  operationId: string,
+  evidence?: ConfirmedSendEvidence | null,
+  options?: RuntimeWriteOptions,
+): Promise<{
   operationId: string; verdict: JournalVerdict; route: DeliveryRoute | null;
 } | null> {
   let result;
   try {
-    result = await client.transitionOperation(operationId, "delivered", evidence?.turnId ? { turnId: evidence.turnId } : {}, { confirmedDelivery: true, awaitProjection: true });
+    result = await client.transitionOperation(operationId, "delivered", evidence?.turnId ? { turnId: evidence.turnId } : {}, {
+      ...options, confirmedDelivery: true, awaitProjection: true,
+    });
   } catch {
-    result = await client.operationStatus(operationId, { currentRetryLeaf: true });
+    result = await client.operationStatus(operationId, { timeoutMs: options?.timeoutMs, signal: options?.signal, currentRetryLeaf: true });
   }
   const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure);
   return result && verdict && (verdict.state === "delivered" || result.receipt.reason === SEND_DISCARDED_REASON)

@@ -1,6 +1,9 @@
 import { normalizeQueueEntry, type NormalizedQueueEntry, type QueueEntry } from "./engineHost";
 import type { ClaudeDeliveryRecord, ClaudeDeliveryState, ClaudeTranscriptUser } from "./claudeStreamBrokerHost";
 import { structuredContent } from "./structuredContent";
+import { claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
+
+export { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
 
 /** CLI releases covered by the native replay and terminal-membership fixtures. */
 export function supportsClaudeNativeDelivery(version: string | null | undefined): boolean {
@@ -107,10 +110,6 @@ export function nativeMergedMembers(states: readonly ClaudeDeliveryState[], evid
   return nativeMergedContent(members).contentDigest === evidence.mergedContentDigest ? members : null;
 }
 
-export const CLAUDE_NATIVE_INPUT_LIMIT = 3;
-export const claudeNativeUuid = (value: unknown): value is string => typeof value === "string"
-  && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
-
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
@@ -129,11 +128,6 @@ export function nativeInput(value: unknown): ClaudeNativeInput | null {
   const writer = nativeWriter(value);
   return row?.version === 1 && row.intent === "may-have-written" && claudeNativeUuid(row.inputUuid) && writer
     ? { ...writer, version: 1, inputUuid: row.inputUuid, intent: "may-have-written" } : null;
-}
-
-export function nativeUuids(value: unknown): string[] | null {
-  return Array.isArray(value) && value.length > 0 && value.length <= CLAUDE_NATIVE_INPUT_LIMIT
-    && value.every(claudeNativeUuid) && new Set(value).size === value.length ? [...value] : null;
 }
 
 export function nativeResult(value: unknown): ClaudeNativeResult | null {
