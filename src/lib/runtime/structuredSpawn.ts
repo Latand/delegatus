@@ -88,6 +88,7 @@ import { publishFilesRevision } from "./filesRevision";
 import { parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "./structuredContent";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "./telegramConnectorEnv";
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
+import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
 import { AttemptTempStore, type AttemptTempOwner } from "./attemptTempRetention";
@@ -680,7 +681,11 @@ export async function waitForStructuredInitialMessage(
     const status = operation?.receipt.status ?? lastStatus;
     if (status && INITIAL_MESSAGE_DELIVERED.has(status)) return;
     if (status && INITIAL_MESSAGE_FAILED.has(status)) {
-      throw new Error(operation?.receipt.reason ?? `structured initial message ended as ${status}`);
+      const reason = operation?.receipt.reason ?? `structured initial message ended as ${status}`;
+      // Both uncertain and the legacy failed fallback can describe a write
+      // that crossed the wire. Keep the staged host available for its echo.
+      if (reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) throw new StructuredInitialMessageTimeoutError(reason);
+      throw new Error(reason);
     }
     if (now() >= deadline) {
       if (lastReadError) {
@@ -2939,7 +2944,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     const message = delivered?.error ?? "structured spawn first-message delivery was unavailable";
     if (message === ROLE_MEMORY_CHANGED_MESSAGE) throw new RoleMemoryChanged();
     if (delivered?.status === 408) throw stagedLaunchDeadlineError();
-    if (delivered?.transportUncertain) throw new StructuredInitialMessageTimeoutError(message);
+    if (delivered?.transportUncertain || message.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) throw new StructuredInitialMessageTimeoutError(message);
     throw new Error(message);
   }
   if (delivered.outcome === "held") return "held";

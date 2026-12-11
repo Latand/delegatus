@@ -84,9 +84,20 @@ export function runtimeTargetsEqual(a: PipelineRuntimeSeat, b: PipelineRuntimeSe
     && tier(a.serviceTier) === tier(b.serviceTier);
 }
 export function attemptEvidenceFloor(attempt: PipelineStageAttempt): string | null {
-  let floor = attempt.runtimeEvidenceSince ?? attempt.startedAt;
+  const switches = attempt.runtimeSwitches;
+  const savedFloor = attempt.runtimeEvidenceSince;
+  const withoutContinuation = (item: PipelineRuntimeSwitch) => item.inPlace && !item.cutAt && !item.continuationDispatch;
+  // Older controllers stamped the tier settlement as a new turn and copied
+  // it into the evidence floor. Keep any earlier turn boundary that survived.
+  const legacyFloor = savedFloor && switches?.some(item => withoutContinuation(item) && item.continuedAt === savedFloor);
+  const first = switches?.[0];
+  let floor = savedFloor ?? attempt.startedAt;
+  if (legacyFloor) floor = first && first.seq > 1 ? first.requestedAt : attempt.startedAt;
   if (attempt.startedAt && (!floor || Date.parse(attempt.startedAt) > Date.parse(floor))) floor = attempt.startedAt;
-  return attempt.runtimeSwitches?.reduce((floor, item) => item.continuedAt && (!floor || Date.parse(item.continuedAt) > Date.parse(floor)) ? item.continuedAt : floor, floor) ?? floor;
+  for (const item of switches ?? []) {
+    if (!withoutContinuation(item) && item.continuedAt && (!floor || Date.parse(item.continuedAt) > Date.parse(floor))) floor = item.continuedAt;
+  }
+  return floor;
 }
 export function attemptAccountPin(stage: PipelineStage, attempt: PipelineStageAttempt): string | null {
   if (attempt.runtimeAccountPin !== undefined) return attempt.runtimeAccountPin;
@@ -283,17 +294,25 @@ export async function driveRuntimeSwitch(
       const conversationId = record.from.conversationId;
       const tierKey = switchOperationKey(record, "tier");
       const commitInPlace = async (how: NonNullable<PipelineRuntimeSwitch["tierCut"]>) => {
-        record.tierCut = how; record.continuedAt ??= now;
+        record.tierCut = how;
         if (!record.turbo) {
           delete attempt.effectiveRole.preferredServiceTier; delete attempt.effectiveRole.serviceTierSource;
           attempt.effectiveRole.serviceTier = (record.appliedServiceTier === undefined ? record.to.serviceTier : record.appliedServiceTier) ?? undefined;
         }
         if (!record.turbo) attempt.runtimeAccountPin = record.to.accountPinned ? record.to.accountId : null;
-        await settle("committed", `service tier ${record.to.serviceTier ?? "default"} applies from the next turn; the running turn was not cut`);
+        const detail = how === "cut" ? "the interrupted turn already reported its verdict" : "the running turn was not cut";
+        await settle("committed", `service tier ${record.to.serviceTier ?? "default"} applies from the next turn; ${detail}`);
+      };
+      const finishCut = async () => {
+        record.cutAt = now;
+        // The reporting tool can itself be the boundary that cuts the turn.
+        // Let the stage controller settle the saved report on turn end.
+        if (attempt.report) { await commitInPlace("cut"); return; }
+        record.tierCut = "cut"; record.phase = "continuing"; await persist(); await resume(continueKey);
       };
       if (record.phase === "cutting" && record.cutTurnId) {
         const recovered = await ports.runtimeSwitchTierCut?.(conversationId, tierKey, record.cutTurnId) ?? "unknown";
-        if (recovered === "cut") { record.tierCut = "cut"; record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); return; }
+        if (recovered === "cut") { await finishCut(); return; }
         if (recovered === "turn-ended" || recovered === "cancelled") { await commitInPlace(recovered); return; }
         if (!expired) { record.phase = "switching"; await persist(); ports.scheduleTick?.(1000); return; }
         await settle("failed", "the native cut outcome could not be recovered before its deadline"); return;
@@ -301,7 +320,7 @@ export async function driveRuntimeSwitch(
       if (record.phase === "cutting") {
         if (!ports.runtimeSwitchTier) throw new Error("in-place tier switch unavailable");
         let result: Awaited<ReturnType<NonNullable<PipelinePorts["runtimeSwitchTier"]>>>;
-        try { result = await ports.runtimeSwitchTier(conversationId, tierKey, record.to.serviceTier, record.cut ?? "boundary", {
+        try { result = await ports.runtimeSwitchTier(conversationId, tierKey, record.to.serviceTier, attempt.report ? "none" : record.cut ?? "boundary", {
           project: pipeline.project, episode: record.turbo ?? "", expected: { accountId: record.from.accountId, model: record.from.model },
           beforeCut: async turnId => { record.cutTurnId = turnId; record.appliedServiceTier = record.to.serviceTier; await persist(); },
         }); }
@@ -312,21 +331,21 @@ export async function driveRuntimeSwitch(
         if (result.cut === "armed") {
           record.phase = "switching"; pipeline.stateDetail = "speed set; the running tool call finishes first"; await persist(); ports.scheduleTick?.(1000); return;
         }
-        record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); return;
+        await finishCut(); return;
       }
       const state = await ports.runtimeSwitchTierCut?.(conversationId, tierKey, record.cutTurnId) ?? "unknown";
       if (state === "armed") {
         if (expired) {
           await ports.cancelRuntimeSwitchTierCut?.(conversationId, tierKey);
           const afterCancel = await ports.runtimeSwitchTierCut?.(conversationId, tierKey, record.cutTurnId) ?? "unknown";
-          if (afterCancel === "cut") { record.tierCut = "cut"; record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); }
+          if (afterCancel === "cut") await finishCut();
           else if (afterCancel === "cancelled" || afterCancel === "turn-ended") await commitInPlace(afterCancel);
           else { await persist(); ports.scheduleTick?.(1000); }
         }
         else { await persist(); ports.scheduleTick?.(1000); }
         return;
       }
-      if (state === "cut") { record.tierCut = "cut"; record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); return; }
+      if (state === "cut") { await finishCut(); return; }
       if (state === "unknown" && record.cutTurnId && !expired) { await persist(); ports.scheduleTick?.(1000); return; }
       /* The turn ended on its own, the cut was withdrawn or a restart lost it: the tier stands for the next turn. */
       await commitInPlace(state);

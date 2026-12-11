@@ -45,7 +45,7 @@ jobs:
           # The check peaks near 6.5 GB of heap on main, so a 6144 MB limit
           # leaves no room for a pull request head; the runner has 16 GB.
           NODE_OPTIONS: --max-old-space-size=10240
-        run: bunx tsc --noEmit
+        run: bun run typecheck
 
   replay:
     if: github.event_name == 'pull_request'
