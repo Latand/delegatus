@@ -338,3 +338,21 @@ test("retained stage scaffolds receive the correction duty and its write excepti
     expect(role.promptScaffold).toStartWith("A stored scaffold.");
   }
 });
+
+test("stage input supplies the same correction duty with or without a role scaffold", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-correction-"));
+  const unassigned = resolvePipelineRole({}, "run", pipelineRoleLookup).role!;
+  const named = { ...unassigned, roleId: "builder" as const, promptScaffold: OPERATOR_CORRECTION_RULE };
+  const stage: PipelineStage = { id: "work", kind: "run", prompt: "Handle the request", next: null, effectiveRole: unassigned };
+  const pipeline = buildPipeline({ id: "stage-correction", task: "Handle the request", project: "fixture",
+    repoDir: root, stages: [stage], srcPath: null, srcConversationId: null, now: "2026-11-30T12:00:00.000Z" });
+  const assemble = (role: PipelineStage["effectiveRole"]) => composeStageInput(pipeline, { ...stage, effectiveRole: role }, role,
+    "The operator clarified the expected result.", root);
+  try {
+    const withPreset = await assemble(named);
+    const withoutPreset = withPreset.replace(/\nRole preset:[^\n]+\n\nRole prompt scaffold:\n/u, "\n");
+    expect(withoutPreset).not.toBe(withPreset);
+    expect(await assemble(unassigned)).toBe(withoutPreset);
+    expect(await assemble({ ...named, promptScaffold: "" })).toBe(withPreset);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

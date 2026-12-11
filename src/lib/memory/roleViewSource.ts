@@ -733,13 +733,13 @@ function* projectedScopeRowSteps(rowKeys: readonly string[]): Generator<RoleMemo
   const history = db.prepare<{ fields_json: string }, [string]>(`SELECT json_extract(h.value,
     '$.revision', '$.revisionScope', '$.at', '$.by', '$.pass', '$.counts',
     '$.revertedAt', '$.added', '$.merged', '$.rewritten', '$.archived', '$.before',
-    '$.created', '$.restored', '$.moved', '$.split') AS fields_json
+    '$.created', '$.restored', '$.moved', '$.split', '$.undoSkipped') AS fields_json
     FROM state_rows s, json_each(s.value_json, '$.history') h
     WHERE s.collection='role_memory' AND s.row_key=?`);
   const rows = db.prepare<{ fields_json: string }, [string, string]>(`SELECT json_extract(value_json,
     '$.entry.revision', '$.entry.revisionScope', '$.entry.at', '$.entry.by', '$.entry.pass', '$.entry.counts',
     '$.entry.revertedAt', '$.entry.added', '$.entry.merged', '$.entry.rewritten', '$.entry.archived', '$.entry.before',
-    '$.entry.created', '$.entry.restored', '$.entry.moved', '$.entry.split') AS fields_json ${HISTORY_ROWS_SQL}`);
+    '$.entry.created', '$.entry.restored', '$.entry.moved', '$.entry.split', '$.entry.undoSkipped') AS fields_json ${HISTORY_ROWS_SQL}`);
   try {
     for (const rowKey of rowKeys) {
       const header = base.get(rowKey);
@@ -751,14 +751,15 @@ function* projectedScopeRowSteps(rowKeys: readonly string[]): Generator<RoleMemo
       const changes: ScopeHistoryEntry[] = [];
       const change = (fields: string) => {
         const [changeRevision, changeScope, at, by, pass, counts, revertedAt, added, merged, rewritten, archived,
-          before, created, restored, moved, split] = JSON.parse(fields) as unknown[];
+          before, created, restored, moved, split, undoSkipped] = JSON.parse(fields) as unknown[];
         changes.push({ revision: changeRevision as number, ...(changeScope === null ? {} : { revisionScope: changeScope as string }), at: at as string,
           by: by as ScopeHistoryEntry["by"], ...(pass === null ? {} : { pass: pass as string }), ...(counts === null ? {} : { counts: counts as ScopeHistoryEntry["counts"] }),
           ...(revertedAt === null ? {} : { revertedAt: revertedAt as string }), added: added as string[], merged: merged as ScopeHistoryEntry["merged"],
           ...(rewritten === null ? {} : { rewritten: rewritten as ScopeHistoryEntry["rewritten"] }), archived: archived as string[],
           ...(before === null ? {} : { before: before as string[] }), ...(created === null ? {} : { created: created as string[] }),
           ...(restored === null ? {} : { restored: restored as string[] }), ...(moved === null ? {} : { moved: moved as ScopeHistoryEntry["moved"] }),
-          ...(split === null ? {} : { split: split as ScopeHistoryEntry["split"] }) });
+          ...(split === null ? {} : { split: split as ScopeHistoryEntry["split"] }),
+          ...(undoSkipped === null ? {} : { undoSkipped: undoSkipped as string[] }) });
       };
       // Entries moved out of the scope row come first: they are the older ones.
       if (stored) {
