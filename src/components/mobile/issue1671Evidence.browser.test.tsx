@@ -8826,6 +8826,108 @@ describe("Legatus screen on the phone", () => {
   }, 1_800_000);
 });
 
+describe("Legatus «Answered for you» on the phone", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 8, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&answered=<read>`
+   * at 390, 475 and 560 px, uk and en, light and dark: the list under the
+   * Legatus card, with one «Why» open, «Change» open under its row, «Change»
+   * gone to Legatus's chat, «It's mine» saved, and the empty, owner-only and
+   * failed reads. Readings: the state's defining text is whole on screen once
+   * scrolled to, every line is whole inside the column, and «Why», «It's mine»
+   * and «Change» are 44 px tall. Frames go to
+   * `$LLV_EVIDENCE_DIR/legatus-screen/answered/phone/` with `readings-phone.json`.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Answered for you"
+   */
+  browserTest("«Answered for you» under the Legatus card, every state", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "answered", "phone");
+    const bundle = path.resolve(".artifacts/legatus-answered-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const first = "pr_00000000000000000000000000000006";
+    const second = "pr_00000000000000000000000000000005";
+    const states = [["list", "list"], ["why", "list"], ["change", "list"], ["change-other", "list"], ["change-other-comment", "list"], ["change-saved", "list"], ["chat", "list"], ["mine", "list"], ["empty", "empty"], ["owner-only", "owner-only"], ["failed", "failed"]] as const;
+    try {
+      for (const [state, read] of states) for (const width of [390, 475, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-answered-${state}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.goto(`${server.base}?lang=${lang}&legatus=normal&answered=${read}&scenario=forms&forms=2`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector('[data-legatus-screen] [data-legatus-column] [data-decision-tab="answered"]', { timeout: 20_000 });
+          await page.locator('[data-legatus-column] [data-decision-tab="answered"]').evaluate((node) => node.scrollIntoView({ block: "start" }));
+          await page.click('[data-legatus-column] [data-decision-tab="answered"]');
+          await page.waitForSelector("[data-decision-answered] [data-answered-list], [data-decision-answered] [data-answered-state]:not([data-answered-state=loading])", { timeout: 20_000 });
+          const row = (id: string, part: string) => `[data-answered-row="${id}"] ${part}`;
+          /* The list outgrows a screen: its newest row is what the plain list state shows. */
+          let defining = `[data-answered-row="${first}"]`;
+          let expected: string | null = null;
+          if (state === "why") { await page.click(row(second, "[data-answered-why-toggle]")); defining = row(second, "[data-answered-why]"); }
+          if (state === "change") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); defining = row(first, "[data-answered-amend-save]"); }
+          if (state === "change-other") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-other="q"]')); defining = row(first, "[data-answered-amend-hint]"); expected = translate(lang, "proto.q.otherNeedsComment"); }
+          if (state === "change-other-comment") {
+            await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]"));
+            await page.click(row(first, '[data-prototype-other="q"]'));
+            await page.fill(row(first, "[data-answered-amend-comment]"), lang === "uk" ? "Чекаємо вікно підтримки: ввечері команда вже поза зв'язком." : "We wait for the support window: the team is offline tonight.");
+            await page.waitForSelector(`${row(first, "[data-answered-amend-save]")}:not([disabled])`);
+            defining = row(first, "[data-answered-amend-comment]");
+          }
+          if (state === "change-saved") { await page.click(row(first, "[data-answered-change]")); await page.waitForSelector(row(first, "[data-answered-amend]")); await page.click(row(first, '[data-prototype-option="q:1"]')); await page.click(row(first, "[data-answered-amend-save]")); await page.waitForSelector(row(first, "[data-answered-current]")); defining = row(first, "[data-answered-current]"); }
+          if (state === "chat") { await page.click(row(second, "[data-answered-change]")); await page.waitForSelector(row(second, "[data-answered-note]")); defining = row(second, "[data-answered-note]"); expected = translate(lang, "decisions.answered.changeInChat"); }
+          if (state === "mine") { await page.click(row(first, "[data-answered-mine]")); await page.waitForSelector(row(first, "[data-answered-mine-saved]")); defining = row(first, "[data-answered-mine-saved]"); }
+          if (state === "empty") { defining = "[data-decision-answered-empty]"; expected = translate(lang, "decisions.answeredEmpty"); }
+          if (state === "owner-only") { defining = '[data-answered-state="owner-only"]'; expected = translate(lang, "decisions.answered.ownerOnly"); }
+          if (state === "failed") { defining = '[data-answered-state="failed"] p'; expected = translate(lang, "decisions.answered.failed"); }
+          await page.locator(`[data-decision-answered] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const region = document.querySelector<HTMLElement>("[data-decision-answered]")!;
+            const frame = region.getBoundingClientRect();
+            const target = region.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const cut = [...region.querySelectorAll<HTMLElement>("p, span, time, button")].filter((node) => node.children.length === 0 && node.textContent?.trim())
+              .filter((node) => !(node.hasAttribute("data-answered-where") && node.getAttribute("title") === node.textContent))
+              .filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5))
+              .map((node) => node.textContent ?? "");
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= (bar?.bottom ?? 0) && box.bottom <= innerHeight),
+              rows: region.querySelectorAll("[data-answered-row]").length,
+              actions: [...region.querySelectorAll<HTMLElement>("[data-answered-why-toggle], [data-answered-mine], [data-answered-change]")].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut,
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on screen`);
+          if (expected !== null && reading.text !== expected) fail(`«${reading.text}», not «${expected}»`);
+          if (reading.actions.some((height) => height < 44)) fail(`a row action under 44 px ${JSON.stringify(reading.actions)}`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("agent memory isolation", () => {
   browserTest("memory Needs-you row names the stage and limit in en and uk", async () => {
     const out = path.resolve(".artifacts/agent-memory-phone");
