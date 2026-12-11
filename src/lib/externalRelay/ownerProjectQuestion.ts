@@ -10,10 +10,10 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { AnswerCapabilities } from "./answerV2";
 import { submitDirective } from "./dmTask";
 import { liveOwnerRelayRunRecord, OWNER_RELAY_DIRECTIVE } from "./ownerAuthority";
-import { elevatedRequesterFor, ownerBindingRefusal, ownerHandoffFor } from "./profile";
+import { liveOwnerEntry } from "./profile";
 import { ownerRequesterTrigger, type ExternalRelayAnswer, type ExternalRelayRequest } from "./protocol";
 import { labelInWords, messageWords, ownerSpelling, relayLanguage, spokenProjectMatches, type RelayLanguage } from "./spokenProjects";
-import { readRelayStore, withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
+import { withFileLockAsync, writeRelayFile, type PairedRelay, type RunRecord } from "./store";
 import { markRelayServiceReply, relayServiceLanguage } from "./serviceStatus";
 
 /**
@@ -226,20 +226,6 @@ export function openProjectQuestion(relay: Pick<PairedRelay, "id">, request: Ext
   if (own) return own.question;
   const open = liveOpen(record, now);
   return open && open.requestId !== request.request_id ? open : null;
-}
-
-/** The verified owner entry this request comes from now, read from the live settings. */
-function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
-  const { relays } = readRelayStore();
-  const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
-  const target = paired?.targets.find(item => item.id === request.target_id);
-  if (!paired || !target || ownerBindingRefusal(paired, request) || !ownerRequesterTrigger(request.input)) return null;
-  if (request.delivery === "guest") {
-    const instruction = ownerHandoffFor(paired, target, request, relays);
-    return instruction?.entry?.tier === "owner" ? instruction.entry.id : null;
-  }
-  const grant = elevatedRequesterFor(paired, target, request, relays);
-  return grant?.entry.tier === "owner" ? grant.entry.id : null;
 }
 
 const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null);

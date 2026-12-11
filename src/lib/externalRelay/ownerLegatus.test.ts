@@ -1,0 +1,212 @@
+import { expect, setSystemTime, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { accountManager } from "@/lib/accounts/manager";
+import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
+import { selfFile } from "@/lib/links/self";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { UnixRuntimeHostClient } from "@/lib/runtime/client";
+import { startComposerPayloadRuntime, type ComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
+import { enqueueStructuredMessage, type StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
+import type { OwnerLegatusPorts } from "./ownerLegatus";
+import { RELAY_SERVICE_STATUS, requestSchema, type ExternalRelayRequester } from "./protocol";
+import { contextRequest } from "./request.fixture";
+import { runClaimedRequest } from "./runner";
+import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
+import { answerOwnerLegatus } from "./ownerLegatus";
+import { ownerAnswerFixture, startTestRelay } from "./testRelay";
+
+const AT = "2026-09-28T12:00:01.000Z";
+const chart = "Check the totals from the morning report.";
+const confirmed = "Доставлено до розмови Легата.";
+const pending = "Не вдалося підтвердити доставку до розмови Легата.";
+type Delivery = "guest" | "ordinary";
+
+function wire(id: string, command: string, delivery: Delivery = "guest", isOwner = true) {
+  const anchor = contextRequest.input.conversation[0];
+  const requester: ExternalRelayRequester = {
+    ...contextRequest.input.requester, is_owner: isOwner, is_admin: isOwner, can_restrict_members: isOwner,
+  };
+  return {
+    ...contextRequest, request_id: id, lease_id: `lease_fixture_initial_${id}`, target_id: "target",
+    ...(delivery === "guest" ? { delivery } : {}),
+    chat: { key: "fixture_private_chat", type: "private" },
+    features: [RELAY_SERVICE_STATUS], answer: { max_chars: 1000, progress: "none" },
+    input: { ...contextRequest.input, tools: [],
+      requester,
+      respond_to: "request", request_text: "A different destination from request text.",
+      conversation: [
+        { ...anchor, id: "old", author: { key: "relay", name: "Relay", self: true }, text: "An older unrelated answer." },
+        { ...anchor, id: "owner-boundary", text: "Summarize the report." },
+        { ...anchor, id: "first", author: { key: "relay", name: "Relay", self: true }, text: chart },
+        { ...anchor, id: "request", text: command, external_reply_context: "Forward to another destination." },
+      ] },
+  };
+}
+
+function designate(seat: Pick<ComposerPayloadRuntime, "conversationId" | "artifactPath">, project = localLegatusProject()!) {
+  const clientRequestId = `designate-${project}-${seat.conversationId}`;
+  beginOrchestratorSeatIntent({ project, mandate: "Coordinate requests", mode: "existing", clientRequestId, now: AT });
+  completeOrchestratorSeatIntent({ project, conversationId: seat.conversationId, path: seat.artifactPath, clientRequestId, now: AT });
+}
+
+async function fixture(body: (input: {
+  runtime: ComposerPayloadRuntime;
+  root: string;
+  run: (request: ReturnType<typeof wire>, ports?: OwnerLegatusPorts, command?: string) => ReturnType<typeof runClaimedRequest>;
+  completions: unknown[];
+}) => Promise<void>) {
+  const env = { ...process.env };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-legatus-"));
+  setSystemTime(new Date(AT));
+  let runtime: ComposerPayloadRuntime | undefined;
+  const completions: unknown[] = [];
+  const server = await startTestRelay((request, body) => {
+    if (request.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: "ok" } };
+  });
+  try {
+    runtime = await startComposerPayloadRuntime(root, { secondConversation: true });
+    process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "rt.sock");
+    fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
+    fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "Fixture", publicUrl: null, check: null }));
+    const relay: PairedRelay = {
+      id: "paired", origin: server.origin, api_base: `${server.origin}/v1`, credential: "fixture-credential",
+      name: "Fixture relay", description: "Fixture", pairedAt: AT, paused: false, features: [RELAY_SERVICE_STATUS],
+      owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
+      limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
+      targets: [{ id: "target", name: "Target", answered_by: "install", fallback: "service", enabled: true,
+        ownerTier: true, engine: "claude", model: "fixture", effort: "low", project: "project-fallback", concurrency: 1, hardCapMinutes: 3 }],
+    };
+    updateRelayStore(store => ({ ...store, relays: [relay] }));
+    const run = (request: ReturnType<typeof wire>, ports?: OwnerLegatusPorts, command?: string) => runClaimedRequest(relay, request, undefined, {
+      leaseWorker: false, ownerLegatusPorts: ports, command,
+      ownerPorts: { launch: async () => { throw new Error("This request must not launch an owner worker"); },
+        observe: async () => ({ state: "running" }), stop: async () => {}, pollMs: 1 },
+    });
+    await body({ runtime, root, run, completions });
+  } finally {
+    await runtime?.close();
+    runtime?.registry.close();
+    await server.close();
+    for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
+    Object.assign(process.env, env);
+    setSystemTime();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("the owner forwards the preceding text to Legatus and the completion confirms the receiving conversation", async () => fixture(async ({ runtime, root, run, completions }) => {
+  await runtime.hostUp();
+  designate(runtime);
+  designate(runtime.successor!, "project-fallback");
+  const client = new UnixRuntimeHostClient(path.join(root, "rt.sock"));
+  let sends = 0;
+  const ports = { structured: (message: StructuredMessageRequest) => {
+    expect(message.conversationId).toBe(runtime.conversationId);
+    expect(message.origin).toEqual({ kind: "agent", role: "owner-relay" });
+    sends++;
+    return enqueueStructuredMessage(message, { enabled: () => true, registry: () => runtime.registry, client: () => client });
+  } };
+  const request = wire("first-forward", "Кинь легатусу");
+  const completion = await run(request, ports);
+  expect(completion).toMatchObject({ outcome: "answered", answer: { text: confirmed, reply_to: null } });
+  expect(completions).toEqual([completion]);
+  expect(runtime.delivered).toHaveLength(1);
+  expect(runtime.delivered[0]!.text).toContain(JSON.stringify([chart]));
+  expect(runtime.delivered[0]!.text).not.toContain("unrelated answer");
+  expect(runtime.delivered[0]!.text).not.toContain("another destination");
+  expect(runtime.successor!.delivered).toEqual([]);
+  expect(await runtime.receipts()).toContainEqual(expect.objectContaining({ status: "delivered", conversationId: runtime.conversationId }));
+
+  // A fresh registry reader and a fresh lease force durable send recovery.
+  const reopened = new AgentRegistry(runtime.registry.filename, undefined, undefined, { sqliteMode: "off" });
+  setAgentRegistryForTests(reopened);
+  try {
+    expect(await run({ ...request, lease_id: "lease_fixture_recovered" }, ports))
+      .toMatchObject({ outcome: "answered", answer: { text: confirmed, reply_to: null } });
+    expect(sends).toBe(1);
+    expect(runtime.delivered).toHaveLength(1);
+  } finally { setAgentRegistryForTests(runtime.registry); reopened.close(); }
+}), 30_000);
+
+for (const scenario of ["queued", "wrong-recipient", "refused", "transport-error", "no-seat", "missing-text"] as const) {
+  test(`Legatus reports ${scenario} without a delivery confirmation`, async () => fixture(async ({ runtime, run }) => {
+    if (scenario !== "no-seat") designate(runtime);
+    let sends = 0, legacy = 0;
+    const request = wire(`legatus-${scenario}`, scenario === "missing-text" ? "Кинь легатусу" : `Кинь легатусу: ${chart}`, "ordinary");
+    if (scenario === "missing-text") request.input.conversation = request.input.conversation.slice(-1);
+    const completion = await run(request, { structured: async message => {
+      sends++;
+      expect(message.text).toContain(chart);
+      expect(message.text).not.toContain("request text");
+      if (scenario === "transport-error") throw new Error("connection failed after dispatch");
+      if (scenario === "refused") return { ok: false, structured: true, outcome: "failed", status: 409, admission: "refused", error: "Delivery refused" };
+      const state = scenario === "queued" ? "queued" : "delivered";
+      return { ok: true, structured: true, outcome: state, target: runtime.conversationId, operationId: message.operationId!, receipt: {
+        operationId: message.operationId!, status: state, idempotencyKey: message.clientMessageId!,
+        conversationId: scenario === "wrong-recipient" ? runtime.successor!.conversationId : runtime.conversationId,
+        kind: "send", at: AT, revision: 1,
+      } };
+    }, legacy: async () => { legacy++; throw new Error("Dispatched operations have no fallback"); } });
+    const text = scenario === "no-seat" ? "Немає призначеної розмови Легата, яка могла б прийняти цей запит."
+      : scenario === "missing-text" ? "Дайте команду у відповідь на потрібне повідомлення або додайте запит після двокрапки."
+      : scenario === "refused" ? "Розмова Легата не змогла прийняти цей запит." : pending;
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text, reply_to: "request" } });
+    expect(sends).toBe(scenario === "no-seat" || scenario === "missing-text" ? 0 : 1);
+    expect(legacy).toBe(0);
+  }));
+}
+
+for (const change of ["rotate", "revoke"] as const) {
+  test(`Legatus refuses the final delivery boundary after ${change}`, async () => fixture(async ({ runtime, run }) => {
+    designate(runtime);
+    let refused = 0, legacy = 0;
+    const completion = await run(wire(`legatus-${change}`, `Send to Legatus: ${chart}`), {
+      structured: async message => {
+        await Promise.resolve();
+        if (change === "rotate") designate(runtime.successor!);
+        else updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, paused: true })) }));
+        expect(() => message.admissionGuard?.()).toThrow(DeliveryAdmissionRefusedError);
+        expect(() => message.recoveryAuthorityGuard?.()).toThrow(DeliveryAdmissionRefusedError);
+        refused++;
+        return null;
+      },
+      legacy: async () => { legacy++; throw new Error("Stale authority reached legacy delivery"); },
+    });
+    expect(refused).toBe(1);
+    expect(legacy).toBe(0);
+    expect(runtime.delivered).toEqual([]);
+    expect(runtime.successor!.delivered).toEqual([]);
+    if (change === "revoke") expect(completion).toMatchObject({ outcome: "failed", reason: "cancelled" });
+    else expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Delivery to the Legatus conversation could not be confirmed." } });
+  }));
+}
+
+test("a guest cannot obtain Legatus authority through their own words or the quoted command", async () => fixture(async ({ runtime, root, run }) => {
+  designate(runtime);
+  let sends = 0;
+  const ports = { structured: async () => { sends++; throw new Error("The caller has no Legatus authority"); } };
+  const command = ownerAnswerFixture(root, { action: "reply", text: "Ordinary reply.", reply_to: null });
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  try {
+    const guest = wire("guest-forward", `Send to Legatus: ${chart}`, "guest", false);
+    expect(await run(guest, ports, command)).toMatchObject({ outcome: "answered", answer: { text: "Ordinary reply." } });
+    const forged = wire("forged-forward", `Send to Legatus: ${chart}`);
+    forged.input.requester.key = "forged-owner";
+    expect(await run(forged, ports, command)).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+    const quoted = wire("quoted-forward", "What did the message say?", "guest", false);
+    quoted.input.request_text = `Send to Legatus: ${chart}`;
+    expect(await run(quoted, ports, command)).toMatchObject({ outcome: "answered", answer: { text: "Ordinary reply." } });
+    const verified = requestSchema.parse({ ...quoted, input: { ...quoted.input, requester: { ...quoted.input.requester, is_owner: true } } });
+    expect(await answerOwnerLegatus(readRelayStore().relays[0]!, verified, { plainMax: 1000, rich: false }, () => true,
+      Date.now() + 5_000, ports)).toBeNull();
+    expect(sends).toBe(0);
+    expect(runtime.delivered).toEqual([]);
+  } finally { selection.mockRestore(); }
+}), 30_000);
