@@ -52,6 +52,7 @@ async function withRulesWindow(project: string, check: (controls: {
     else Reflect.apply(original.clearTimeout, globalThis, [id]);
   }) as typeof clearTimeout;
   globalThis.fetch = ((url: RequestInfo | URL, init?: RequestInit) => {
+    if (String(url).startsWith("/api/memory-profile")) return Promise.resolve(Response.json({ state: "none", profile: null, pausedBy: null }));
     const requested = new URL(String(url), "http://localhost").searchParams.get("project")!;
     if (init?.method === "POST") posts.push(String(url));
     if (String(url).startsWith("/api/role-memory?")) return new Promise<Response>((resolve, reject) => {
