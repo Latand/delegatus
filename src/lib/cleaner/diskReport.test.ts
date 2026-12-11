@@ -25,6 +25,31 @@ test("a seat lookup with no Cleaner reports leaves the queue absent", async () =
   expect(fs.existsSync(path.dirname(archive))).toBeFalse();
 });
 
+test("a retry metadata rename failure still archives and signals the completed pass", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-retry-write-failure-")); roots.push(root);
+  const env = isolatedEnvironment(root, process.env);
+  process.env.HOME = env.HOME!; process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME!; process.env.TMPDIR = env.TMPDIR!;
+  process.env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state");
+  const id = "00000000-0000-0000-0000-000000000490", project = "repo-retry-write-fixture";
+  const pass: DiskCleanerPass = {
+    id, project, episode: null, mode: "on", startedAt: 1, before: [],
+    finished: { at: 2, after: [], removed: { "attempt-temp": 0, release: 0, evidence: 0 }, uncertain: 0,
+      kept: [], errors: 1, incomplete: true, missingErrorDetails: 1, journalReadFailed: true },
+  };
+  const rename = fs.renameSync, archive = diskCleanerReportsFile();
+  const failure = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === `${archive}.journal-retries`) throw Object.assign(new Error("retry metadata denied"), { code: "EACCES" });
+    rename(from, to);
+  });
+  try {
+    await expect(recordDiskCleanerReport(pass)).resolves.toEqual(pass);
+  } finally { failure.mockRestore(); }
+  expect(JSON.parse(fs.readFileSync(archive, "utf8"))).toEqual([pass]);
+  const [signal] = await diskCleanerSignals(project);
+  expect(signal).toMatchObject({ id: `disk-cleaner:${id}` });
+  expect(signal!.label).toContain(`Журнал disk-cleaner/${id}.ndjson`);
+});
+
 test("Cleaner completions stay pending past 24 later reports until the intended seat receipt appears", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-report-receipts-")); roots.push(root);
   const env = isolatedEnvironment(root, process.env);

@@ -46,7 +46,23 @@ export const requeueWaitingLegatusFormsSql = `INSERT INTO seat_agenda(id, kind, 
     AND json_extract((${existing}), '$.nativeAssociation') IS NULL
   ON CONFLICT(id) DO NOTHING`;
 
+const legatusOutboxTable = `CREATE TABLE IF NOT EXISTS legatus_outbox (
+  operation TEXT PRIMARY KEY, client_key TEXT NOT NULL, text TEXT, failure TEXT
+)`;
+
+// Keep the reservation fact in the registry's own database. The agenda
+// database can acknowledge it after commit, even if the owner was compacted.
+export const legatusReservationSchema = [
+  `CREATE TABLE IF NOT EXISTS registry_legatus_reservations (operation TEXT PRIMARY KEY)`,
+  `CREATE TRIGGER IF NOT EXISTS registry_legatus_reserve AFTER INSERT ON registry_rows
+    WHEN NEW.collection = 'deliveryOperationOwners' AND NEW.row_key GLOB 'legatus_*'
+    BEGIN INSERT OR IGNORE INTO registry_legatus_reservations VALUES (NEW.row_key); END`,
+];
+
 export const seatAgendaSchema = [
+  legatusOutboxTable,
+  `CREATE TABLE IF NOT EXISTS legatus_direct_agenda (id TEXT PRIMARY KEY)`,
+  `CREATE INDEX IF NOT EXISTS legatus_outbox_ready ON legatus_outbox(operation) WHERE text IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS seat_agenda (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL,
     source_project TEXT NOT NULL, ref TEXT NOT NULL, task_id TEXT, text TEXT NOT NULL,
@@ -54,6 +70,17 @@ export const seatAgendaSchema = [
   )`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending ON seat_agenda(target, urgent DESC, seq) WHERE pending = 1`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending_form_ref ON seat_agenda(ref, kind) WHERE pending = 1`,
+  `CREATE INDEX IF NOT EXISTS seat_revocation_identity ON state_rows(json_extract(value_json, '$.value.conversationId'), json_extract(value_json, '$.value.seatEpoch'))
+    WHERE collection = 'orchestrator_seats' AND row_key GLOB 'revocation:*'`,
+  `CREATE TABLE IF NOT EXISTS legatus_relay (
+    seq INTEGER PRIMARY KEY, operation TEXT NOT NULL UNIQUE, sender TEXT NOT NULL, sender_epoch INTEGER NOT NULL,
+    project TEXT NOT NULL, recipient TEXT NOT NULL, recipient_epoch INTEGER NOT NULL, digest TEXT NOT NULL,
+    urgent INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 1
+  )`,
+  `CREATE INDEX IF NOT EXISTS legatus_relay_predecessor ON legatus_relay(sender, project, recipient_epoch, seq) WHERE outstanding = 1`,
+  `CREATE INDEX IF NOT EXISTS legatus_agenda_route ON seat_agenda(sender, target, seq)
+    WHERE kind = 'legatus-message' AND pending IN (1, 2)`,
+  `CREATE INDEX IF NOT EXISTS legatus_agenda_handoff ON seat_agenda(sender, target, seq) WHERE kind = 'legatus-message' AND urgent = 1 AND pending IN (1, 2)`,
   `CREATE TABLE IF NOT EXISTS legatus_agenda_reconciliation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('tasks', 'seat-decisions')

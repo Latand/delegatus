@@ -325,6 +325,18 @@ export function orchestratorSeatFor(project: string): {
   };
 }
 
+/** The project whose seat record holds this designation key — its pending
+    intent, its seat, or its retained history — or null when none does, or
+    the record is unreadable. A key names one designation on one project. */
+export function orchestratorSeatProjectForKey(clientRequestId: string): string | null {
+  const file = readSeatParts(["slots", "history"]);
+  if (!file) return null;
+  for (const seat of [...Object.values(file.pending), ...Object.values(file.seats)]) {
+    if (seat.intent.clientRequestId === clientRequestId) return seat.project;
+  }
+  return file.history.find(entry => entry.seat.intent.clientRequestId === clientRequestId)?.seat.project ?? null;
+}
+
 /** The transcript endpoint needs only the active slot, and its final race
     check needs that slot again. Keep terminalized history out of both reads. */
 export function orchestratorSeatSlotFor(project: string): {
@@ -875,6 +887,9 @@ export function failOrchestratorSeatIntent(
   error: string,
   now?: string,
   launchId?: string,
+  /** The guarded retirement outcome behind this terminalization, when its
+      launch provably never reached a host; see `OrchestratorSeatIntent.launchRetired`. */
+  launchRetired?: OrchestratorSeatIntent["launchRetired"],
 ): OrchestratorSeatTerminalization | null {
   return withAccountMutationLock(() => mutateSeats<OrchestratorSeatTerminalization | null>((file) => {
     const canonical = canonicalOrchestratorProject(project);
@@ -882,6 +897,8 @@ export function failOrchestratorSeatIntent(
     if (!pending || pending.intent.clientRequestId !== clientRequestId) return { write: false, result: null };
     pending.intent.error = error.slice(0, 500);
     if (launchId) pending.intent.launchId = launchId;
+    if (launchRetired) pending.intent.launchRetired = launchRetired;
+    else delete pending.intent.launchRetired;
     const terminalized = recordTerminalization(file, {
       seat: pending,
       reason: "terminal_error",

@@ -20,6 +20,7 @@ import {
 } from "@/lib/state/legacyImport";
 import { stateLockAttempt } from "@/lib/state/lockWait";
 import {
+  sharedStateReadonlyDatabase,
   readStateCollectionRevision,
   readStateCollectionSelection,
   readStateImport,
@@ -1230,4 +1231,13 @@ export function orchestratorSeatCollectionForTests(): SqliteStateCollection<Seat
 /** Test seam: the rows a record would be stored as. */
 export function orchestratorSeatRowsForTests(file: OrchestratorSeatFile): SeatRow[] {
   return importRows(file).map((row) => row.value as SeatRow);
+}
+
+/** A relay binding names the exact retired slot even after later rotations. */
+export function relaySeatRevocation(conversation: string, epoch: number): OrchestratorRevocation | null {
+  const db = sharedStateReadonlyDatabase(storeDatabase(orchestratorSeatsLegacyPath()));
+  const row = db.query<{ value: string }, [string, number]>(`SELECT json_extract(value_json, '$.value') AS value FROM state_rows
+    WHERE collection = 'orchestrator_seats' AND row_key GLOB 'revocation:*'
+      AND json_extract(value_json, '$.value.conversationId') = ? AND json_extract(value_json, '$.value.seatEpoch') = ? LIMIT 1`).get(conversation, epoch);
+  return row ? JSON.parse(row.value) as OrchestratorRevocation : null;
 }

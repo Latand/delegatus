@@ -578,4 +578,3 @@ test("a settings import whose audit record cannot be stored is refused when the 
     expect(append).toThrow(RoleAuditError);
   });
 });
-

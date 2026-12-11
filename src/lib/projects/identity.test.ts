@@ -9,6 +9,7 @@ import {
   projectIdentityFromDirectory,
   projectIdentityFromRemote,
   projectIdentityFromRepositoryRoot,
+  repositoryDisplayName,
   repositoryRootForPath,
 } from "./identity";
 
@@ -98,6 +99,17 @@ test("a local repository without origin still has one stable non-unresolved iden
     canonicalRemote: `local:${root}`,
   });
   expect(first?.project).toMatch(/^repo-[a-f0-9]{32}$/);
+});
+
+test("a repository's display name is its folder on either path platform", () => {
+  expect(repositoryDisplayName("local:C:\\work\\studio\\harbor", path.win32)).toBe("harbor");
+  expect(repositoryDisplayName("file:D:\\mirror\\tool", path.win32)).toBe("tool");
+  expect(repositoryDisplayName("local:\\\\server\\share\\harbor", path.win32)).toBe("harbor");
+  expect(repositoryDisplayName("local:/work/studio/harbor", path.posix)).toBe("harbor");
+  expect(repositoryDisplayName("local:/work/studio/harbor\\tools", path.posix)).toBe("harbor\\tools");
+  expect(repositoryDisplayName("example.invalid/team/repo", path.win32)).toBe("repo");
+  expect(repositoryDisplayName("local:/", path.posix)).toBe("/");
+  expect(repositoryDisplayName("local:D:\\", path.win32)).toBe("D:\\");
 });
 
 test("a vestigial .git directory without HEAD is not a repository", () => {

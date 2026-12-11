@@ -140,10 +140,15 @@ describe("new dictation-cap copy is present and interpolates", () => {
     }
   });
 
-  test("the cap moved to ten minutes in the dictate hint", () => {
-    expect(en["mic.dictateHint"]).toContain("10 min");
-    expect(uk["mic.dictateHint"]).toContain("10 хв");
-    expect(en["mic.dictateHint"]).not.toContain("2 min");
+  test("the cap copy interpolates the recording limit", () => {
+    expect(translate("en", "mic.dictateHint", { minutes: 60 })).toContain("60 min");
+    expect(translate("uk", "mic.dictateHint", { minutes: 60 })).toContain("60 хв");
+    expect(translate("en", "mic.capStopped", { time: "60:00" })).toBe("stopped at 60:00");
+    expect(translate("uk", "mic.capStopped", { time: "60:00" })).toContain("60:00");
+    for (const locale of ["en", "uk"] as const) {
+      expect(translate(locale, "dictation.capStopped", { minutes: 60 })).toContain("60");
+      expect(translate(locale, "dictation.capStopped", { minutes: 60 })).not.toContain("{minutes}");
+    }
   });
 
   test("the countdown copy interpolates the remaining time", () => {
