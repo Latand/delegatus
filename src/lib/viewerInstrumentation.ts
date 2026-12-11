@@ -1449,7 +1449,7 @@ export async function registerViewerRuntime(): Promise<void> {
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
       const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory, request));
-      acknowledgeHotStateFence(hotStateDirectory, request, revisions);
+      acknowledgeHotStateFence(hotStateDirectory, request, revisions, { provisioningStopped: true });
     },
     /* A cancelled deployment restores this release's authority but leaves the
        rollback mirrors writable, so an older release's MCP process could write

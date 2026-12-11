@@ -8,6 +8,7 @@ import { settlePipelineStopReadLanes } from "../controllerStopRead";
 import { defaultPipelinePorts, patchPipeline } from "../engine";
 import { realProvisionExec } from "../git";
 import { findControllerPipeline } from "../store";
+import { acknowledgeHotStateFence, readHotStateAuthority } from "../../state/hotStateAuthority";
 
 export type ProvisionControllerFixture = {
   lane: string; state: string; launches: string; end: string;
@@ -17,6 +18,7 @@ export type ProvisionControllerFixture = {
   transientAdd?: { checkout: string; failures: string };
   diskHold?: { marker: string };
   holdStagedInstall?: string;
+  legacyInstallBarrier?: { checkout: string; held: string; release: string; dispatched: string };
   pauseAndClose?: true;
   wallFile?: string;
   monotonicFile?: string;
@@ -76,6 +78,33 @@ if (input.holdStagedInstall) {
     if (id !== input.lane || type !== "dispatch" || detail !== "private-install") return;
     fs.writeFileSync(marker, "");
     await new Promise(() => {});
+  };
+}
+if (input.legacyInstallBarrier) {
+  const { checkout, held, release, dispatched } = input.legacyInstallBarrier;
+  ports.provisionExec = async (command, args, cwd, signal, options) => {
+    if (command === "bun" && args[0] === "install" && cwd === checkout) {
+      // Pre-v1 has already checked dependency absence before it calls exec.
+      if (fs.existsSync(`${checkout}/node_modules`)) throw new Error("legacy install already has dependencies");
+      fs.writeFileSync(held, "");
+      const deadline = performance.now() + 20_000;
+      let acknowledged = false;
+      while (!fs.existsSync(release)) {
+        if (performance.now() >= deadline) throw new Error("legacy install barrier did not release");
+        const fence = readHotStateAuthority(input.state);
+        if (!acknowledged && fence?.mode === "fencing") {
+          const { checkpointHotStateRollbackMirrorsInWorker } = await import("../../state/durability");
+          // This fixture runs the pre-v1 module, whose second parameter is an optional timeout.
+          const revisions: Awaited<ReturnType<typeof checkpointHotStateRollbackMirrorsInWorker>> =
+            await Reflect.apply(checkpointHotStateRollbackMirrorsInWorker, undefined, [input.state]);
+          acknowledgeHotStateFence(input.state, fence, revisions);
+          acknowledged = true;
+        }
+        await Bun.sleep(15);
+      }
+      fs.appendFileSync(dispatched, "legacy install\n");
+    }
+    return realProvisionExec(command, args, cwd, signal, options);
   };
 }
 if (input.crashBeforeAdd) {

@@ -13,6 +13,8 @@ export type HotStateAuthorityMode = "legacy" | "preparing" | "sqlite" | "fencing
 
 export interface HotStateCheckpoint {
   acknowledgedAt: string;
+  /** The acknowledging Viewer stopped its provisioning controller for this fence. */
+  provisioningStopped?: true;
   revisions: {
     flows: number;
     pipelines: number;
@@ -59,6 +61,7 @@ function validCheckpoint(value: unknown): value is HotStateCheckpoint {
     ? [revisions.flows, revisions.pipelines, revisions.pipelinesArchive, revisions.workflows]
     : [];
   return typeof checkpoint.acknowledgedAt === "string"
+    && (checkpoint.provisioningStopped === undefined || checkpoint.provisioningStopped === true)
     && values.length === 4
     && values.every((revision) => Number.isInteger(revision) && revision >= 0);
 }
@@ -303,7 +306,7 @@ export function acknowledgeHotStateFence(
   directory: string,
   request: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
   revisions: HotStateCheckpoint["revisions"],
-  { wait = true }: { wait?: boolean } = {},
+  { wait = true, provisioningStopped }: { wait?: boolean; provisioningStopped?: true } = {},
 ): HotStateAuthority {
   const transaction = wait ? withFileTransactionSync : withFileTransactionAttempt;
   return transaction(authorityFile(directory), "hot-state authority is busy", () => {
@@ -322,7 +325,7 @@ export function acknowledgeHotStateFence(
     }
     return writeHotStateAuthority(directory, current, "fencing", current.releaseRevision, {
       epoch: current.epoch,
-      checkpoint: { acknowledgedAt: new Date().toISOString(), revisions },
+      checkpoint: { acknowledgedAt: new Date().toISOString(), revisions, ...(provisioningStopped ? { provisioningStopped } : {}) },
       ...(current.activationReadyAt ? { activationReadyAt: current.activationReadyAt } : {}),
       ...(current.releaseReadyAt ? { releaseReadyAt: current.releaseReadyAt } : {}),
     });
