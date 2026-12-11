@@ -258,11 +258,14 @@ test("every shipped role and variant scaffold fits the stage cap untruncated", (
     : roleScaffoldBody(definition, values)) + roleFenceBlock(definition);
   for (const definition of ROLE_DEFAULTS) {
     if (definition.id === "maintainer") continue; // not a pipeline role
-    const options = (key: string) => definition.parameters.find((parameter) => parameter.key === key)?.options ?? [];
+    const options = (key: string): readonly string[] => {
+      const parameter = definition.parameters.find((parameter) => parameter.key === key);
+      return parameter?.kind === "select" ? parameter.options ?? [] : [];
+    };
     const selects = definition.parameters.filter((parameter) => parameter.kind === "select")
       .flatMap((parameter) => (parameter.options ?? []).map((option) => ({ [parameter.key]: option })));
     const modes = definition.id === "builder"
-      ? options("mode").flatMap((mode) => options("domain").map((domain) => ({ mode, domain })))
+      ? options("mode").flatMap((mode: string) => options("domain").map((domain: string) => ({ mode, domain })))
       : [];
     const textKeys = definition.parameters.filter((parameter) => parameter.kind === "text").map((parameter) => parameter.key);
     const short = Object.fromEntries(textKeys.map((key) => [key, "x"]));
