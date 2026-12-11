@@ -33,8 +33,9 @@ The installed binary advanced from 2.1.323 to 2.1.325 during this fix round.
 The gate correctly refused the unverified version. The final campaign uses a
 byte-identical scratch copy of the installed 2.1.325 executable, retaining its
 version and digest with the check receipts. Version 2.1.323 observations below
-remain historical. The 2.1.334 Linux CI job uses the same loopback fixture
-for queued inputs, missing membership and process restart.
+remain historical. Linux CI uses the same loopback fixture on 2.1.334 for
+native queued inputs, missing membership and process restart. The 2.1.337
+cases exercise contained delivery.
 
 ## Reproduce in isolation
 

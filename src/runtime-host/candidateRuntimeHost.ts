@@ -171,9 +171,7 @@ export async function startCandidateRuntimeHost(options: {
         client.once("close", () => open.delete(client));
         const upstream = net.createConnection(hostSocket);
         open.add(upstream);
-        let answered = false;
         let held = false;
-        upstream.once("data", () => { answered = true; });
         upstream.on("error", () => { if (!held) client.destroy(); });
         upstream.once("close", () => {
           open.delete(upstream);
@@ -182,7 +180,10 @@ export async function startCandidateRuntimeHost(options: {
         client.once("close", () => upstream.destroy());
         client.on("data", (chunk) => {
           if (held) return;
-          if (stalling && answered) {
+          // Stall the next request the measured production client sends. Some
+          // runtime operations use one socket per request, so waiting for a
+          // second request on a reused connection never exercised its timeout.
+          if (stalling) {
             held = true;
             stalledCount += 1;
             // Retire the upstream side. The client's real deadline owns its side.

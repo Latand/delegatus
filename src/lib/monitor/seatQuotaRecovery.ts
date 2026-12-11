@@ -10,14 +10,14 @@ import { orchestratorRevocations, orchestratorSeatFor, orchestratorSeatForOrUnkn
 import { agentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { accountProjectBindings, allowedAccountIdsForProject, type BindingEngine } from "@/lib/accounts/projectBindings";
-import { accountQuotaVerdict, seatQuotaFreshWindows, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
+import { accountQuotaVerdict, seatQuotaFreshWindows, seatQuotaUsedPercent, SEAT_QUOTA_ROTATION_PERCENT } from "@/lib/accounts/headlessSelection";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import type { executeOrchestratorRotation, SeatCommandResult } from "@/lib/orchestrator/seatCommand";
-import type { OrchestratorSeat } from "@/lib/orchestrator/seatRecords";
+import type { executeOrchestratorRotation, SeatCommandResult, SeatLaunchAdmission } from "@/lib/orchestrator/seatCommand";
+import { seatLaunchNeverDispatched, type OrchestratorSeat } from "@/lib/orchestrator/seatRecords";
 import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "@/lib/pipelines/durableEvidence";
@@ -79,7 +79,10 @@ export interface SeatQuotaRecoveryPorts {
   delivery?(row: SeatQuotaObligation): "absent" | "pending" | "delivered" | "failed" | "unknown"
     | Promise<"absent" | "pending" | "delivered" | "failed" | "unknown">;
   rotate?: typeof executeOrchestratorRotation;
-  reconcilePendingRotation?(project: string): Promise<void>;
+  reconcilePendingRotation?(project: string, admission?: Pick<SeatLaunchAdmission, "replacementHold">): Promise<void>;
+  /** Wait, bounded by the tick, for the launch a rotation dispatched under
+      this key to settle; {@link awaitQuotaLaunchSettlement} by default. */
+  awaitLaunch?(clientRequestId: string): Promise<void>;
   reportRotationWait?(detail: string, reason: SeatQuotaWaitReason): void;
 }
 
@@ -220,39 +223,123 @@ function obligationId(row: Pick<SeatQuotaObligation, "project" | "seat" | "cutAt
   return `seat-quota-${digest([row.project, row.receiptSeat ?? row.seat, row.cutAt, row.original])}`;
 }
 const quotaRotationPrefix = (row: SeatQuotaObligation) => `quota-rotation-${digest(row.id)}-`;
+/** Fresh keys an automatic quota rotation may spend on one account whose
+ * earlier launches provably never reached a host. */
+export const QUOTA_ROTATION_REDISPATCH_LIMIT = 3;
+
+/** The longest one tick waits for a replacement it dispatched to settle. A
+ * structured launch answers 202 and starts in the background; without this
+ * wait the tick ends with the incumbent seated even when the successor is up
+ * a moment later, and a free target seats only at the next tick. */
+export const QUOTA_LAUNCH_SETTLE_WAIT_MS = 45_000;
+const QUOTA_LAUNCH_SETTLE_POLL_MS = 250;
+
+/** Poll the launch receipt under one deadline inside the tick's own budget:
+ * until it names a transcript, ends, or is left with no dispatcher. */
+export async function awaitQuotaLaunchSettlement(clientRequestId: string): Promise<void> {
+  const remaining = seatTickWorkRemainingMs();
+  const budget = Math.max(0, Math.min(QUOTA_LAUNCH_SETTLE_WAIT_MS, remaining === undefined ? QUOTA_LAUNCH_SETTLE_WAIT_MS : remaining - 2_000));
+  const deadline = performance.now() + budget;
+  const signal = seatTickWorkSignal();
+  for (;;) {
+    const registry = agentRegistry();
+    const receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
+    if (!receipt || receipt.artifactPath || receipt.state === "failed" || receipt.state === "conflicted" || receipt.state === "completed"
+      || registry.spawnReceiptDispatchStranded(receipt)) return;
+    if (signal?.aborted || performance.now() >= deadline) return;
+    await new Promise(resolve => setTimeout(resolve, Math.min(QUOTA_LAUNCH_SETTLE_POLL_MS, Math.max(0, deadline - performance.now()))));
+  }
+}
 
 /** Prepare credential reads outside the seat writer. The returned check joins
- * the original reservation to current account, binding and quota evidence. */
-export async function prepareSeatQuotaTargetCheck(pending: OrchestratorSeat,
+ * an automatic replacement's receipt to its current account, binding and quota evidence. */
+export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorSeat,
   launch: { conversationId: string; launchId?: string | null }) {
   const { intent, project, engine, model } = pending;
-  const legacy = /^quota-(reserve|rotation)-/.test(intent.clientRequestId);
+  const legacyQuota = /^quota-(reserve|rotation)-/.test(intent.clientRequestId);
+  const legacySeatRotation = /^(?:seat-auth-|seat-autorotate-|seat-host-recovery-)/.test(intent.clientRequestId);
   const reservedAccount = intent.automaticReplacement?.quotaAccountId;
-  if (!reservedAccount && !legacy) return null;
+  const recheckCapacity = intent.automaticReplacement?.recheckCapacity === true;
+  if (!reservedAccount && !legacyQuota && !legacySeatRotation && !recheckCapacity) return null;
+  const policy = intent.automaticReplacement?.capacityPolicy ?? (reservedAccount || legacyQuota ? "quota" : "headroom");
+  const ranking = policy === "quota" ? "seat" : "seat-recovery";
   const registry = agentRegistry();
   const initialReceipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
   const target = reservedAccount ?? initialReceipt?.accountId;
+  /* A provisional replacement whose launch names no account yet has nothing
+     to recheck here; its launch's settlement confirms or rolls it back. */
+  if (!target && intent.automaticReplacement?.provisional === true) return null;
   const revision = accountsCollectionRevision();
-  const accounts = !target ? [] : engine === "claude" ? await listClaudeAccountsAsync(new Set([target]))
+  // Re-run the same project selection across its full current pool. Restricting
+  // this to the receipt account would let stale/unknown target evidence pass
+  // while an allowed fallback now has verified headroom.
+  const accounts = !target ? [] : engine === "claude" ? await listClaudeAccountsAsync()
     : engine === "codex" ? listCodexAccounts() : [];
+  /* An automatic replacement chose its target with the incumbent's account
+     (spent, or failing authentication) and every account an earlier launch of
+     this replacement already tried set aside; the check at activation sets the
+     same accounts aside, or one of them that still shows capacity would
+     outrank the target it fell back to forever. */
+  const fence = intent.automaticReplacement;
+  const quotaKeyPrefix = /^quota-(?:rotation|reserve)-.+-[0-9a-f]{24}$/.test(intent.clientRequestId) ? intent.clientRequestId.slice(0, -24) : null;
+  const unavailableIds = !fence ? [] : [
+    registry.conversation(fence.conversationId as Parameters<typeof registry.conversation>[0])?.generations.at(-1)?.accountId ?? null,
+    ...orchestratorSeatFor(project).history.flatMap(entry => {
+      const earlier = entry.seat.intent;
+      // Keys of one obligation share their prefix; a rolled-back activation
+      // can carry its intent without the replacement fence.
+      const sameObligation = quotaKeyPrefix !== null && earlier.clientRequestId !== intent.clientRequestId
+        && earlier.clientRequestId.startsWith(quotaKeyPrefix);
+      const sameFence = earlier.automaticReplacement?.conversationId === fence.conversationId
+        && earlier.automaticReplacement.seatEpoch === fence.seatEpoch;
+      if (!(sameObligation || sameFence) || seatLaunchNeverDispatched(earlier)) return [];
+      const account = earlier.automaticReplacement?.quotaAccountId ?? registry.spawnReceiptForClientAttempt(earlier.clientRequestId)?.accountId;
+      return account ? [account] : [];
+    }),
+  ].filter((id): id is string => !!id && id !== target);
   return (now: number) => {
     const receipt = registry.spawnReceiptForClientAttempt(intent.clientRequestId);
     const sameReceipt = receipt?.launchId === initialReceipt?.launchId && (!receipt || receipt.conversationId === launch.conversationId
       && receipt.engine === engine && receipt.accountId === target && receipt.membershipAdmitted !== false
       && (!launch.launchId || receipt.launchId === launch.launchId));
     const terminal = !!receipt && sameReceipt && receipt.state === "completed";
-    const eligible = !!target && (engine === "claude" || engine === "codex") && sameReceipt
+    const selection = !!target && (engine === "claude" || engine === "codex") && sameReceipt
       && (!receipt || !receipt.rejection && receipt.state !== "failed" && receipt.state !== "conflicted")
       && revision === accountsCollectionRevision()
-      && selectProjectAccount({ project, engine, model, now, ranking: "seat", requestedId: target, requireCapacity: true,
-        accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }).kind === "available";
-    return { eligible, launchId: receipt?.launchId, terminal };
+      ? selectProjectAccount({ project, engine, model, now, ranking, unavailableIds,
+        accounts, observations: registry.quotaObservations(engine), bindings: accountProjectBindings() }) : null;
+    const eligible = selection?.kind === "available" && selection.accountId === target;
+    // Only affirmative evidence ends a launch that already started: another
+    // allowed account is the current pick, the target left the project's
+    // pool, or its own fresh reading is spent. A pool-wide exhaustion is not
+    // enough: it is reached when the target's own window is merely stale. A
+    // stale window or a moved account revision is unverified and is read
+    // again at the next settlement.
+    const observations = engine === "claude" || engine === "codex" ? registry.quotaObservations(engine) : [];
+    const allowed = !!target && (engine === "claude" || engine === "codex")
+      ? allowedAccountIdsForProject(project, engine, accountProjectBindings()) : null;
+    const targetUsed = target ? seatQuotaUsedPercent(observations.find(item => item.accountId === target), now, model) : null;
+    const affirmative = !eligible && !!target && (
+      selection?.kind === "available" && selection.accountId !== null && selection.accountId !== target
+      || allowed !== null && !allowed.includes(target)
+      || accountQuotaVerdict(observations, target, now, model).capacity === "exhausted"
+      || policy === "quota" && targetUsed !== null && targetUsed >= SEAT_QUOTA_ROTATION_PERCENT);
+    return { eligible, launchId: receipt?.launchId, terminal, affirmative };
   };
 }
 function continuationKey(row: SeatQuotaObligation): string {
   const origin = row.receiptSeat ?? row.seat;
   return row.seat.conversationId === origin.conversationId
     ? row.id : `seat-quota-${digest([row.id, row.seat.conversationId])}`;
+}
+/** The pending intent is a quota rotation whose admitted reservation lost
+ * its dispatcher before anything started. */
+function ownUndispatchedRotation(project: string): boolean {
+  const key = orchestratorSeatFor(project).pending?.intent.clientRequestId;
+  if (!key || !/^quota-(?:rotation|reserve)-/.test(key)) return false;
+  const registry = agentRegistry();
+  const receipt = registry.spawnReceiptForClientAttempt(key);
+  return !!receipt && registry.spawnReceiptDispatchStranded(receipt);
 }
 function replacementPending(project: string): boolean {
   const slots = orchestratorSeatForOrUnknown(project);
@@ -434,22 +521,35 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
   if (!sameSeat(ports.seat(project), seat)) return;
   const model = observation.model ?? slots.active?.model;
   const prefix = row ? quotaRotationPrefix(row) : `quota-reserve-${digest([project, seat])}-`;
-  const keyFor = (id: string) => `${prefix}${digest(id).slice(0, 24)}`;
+  /* One key per account and attempt. A launch that provably never reached a
+     host (no admitted reservation, or a reservation nobody dispatched) leaves
+     the account untried, so the next attempt uses a fresh key: the old key's
+     failed receipt would answer every replay of it as failed. Any other
+     terminal outcome under the current key marks the account failed for
+     this obligation. */
+  const attemptKey = (id: string, attempt: number) => `${prefix}${digest(attempt ? `${id}#${attempt}` : id).slice(0, 24)}`;
+  const keyFor = (id: string) => {
+    const history = orchestratorSeatFor(project).history;
+    let attempt = 0;
+    while (attempt < QUOTA_ROTATION_REDISPATCH_LIMIT && history.some(entry => entry.seat.intent.clientRequestId === attemptKey(id, attempt)
+      && seatLaunchNeverDispatched(entry.seat.intent))) attempt += 1;
+    return attemptKey(id, attempt);
+  };
+  const ownsKey = (id: string, key: string) => Array.from({ length: QUOTA_ROTATION_REDISPATCH_LIMIT + 1 }, (_, attempt) => attemptKey(id, attempt)).includes(key);
   // The account catalog can consult credentials. Resolve it before the
   // reservation lock, and refuse a replay of that snapshot after a mutation.
   const accountRevision = accountsCollectionRevision();
   const accounts = engine === "claude" ? await listClaudeAccountsAsync() : listCodexAccounts();
   const pick = (pendingKey?: string) => {
     if (accountRevision !== accountsCollectionRevision()) return null;
-    const requestedId = pendingKey ? accounts.find(account => keyFor(account.id) === pendingKey)?.id : undefined;
+    const requestedId = pendingKey ? accounts.find(account => ownsKey(account.id, pendingKey))?.id : undefined;
     if (pendingKey && !requestedId) return null;
     const history = orchestratorSeatFor(project).history;
     const failed = accounts.filter(account => history.some(entry => entry.seat.intent.clientRequestId === keyFor(account.id)))
       .map(account => account.id);
-    const selection = selectProjectAccount({ project, engine, model, now: ports.now(), ranking: "seat",
+    return selectProjectAccount({ project, engine, model, now: ports.now(), ranking: "seat",
       requestedId, requireCapacity: !!requestedId, accounts,
       observations: agentRegistry().quotaObservations(engine), bindings: accountProjectBindings(), unavailableIds: [accountId, ...failed] });
-    return selection.kind === "available" ? selection.accountId : null;
   };
   const current = () => {
     assertSeatTickWork();
@@ -467,7 +567,8 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     report?.("Another seat replacement is pending.", "pending");
     return;
   }
-  const target = pick(pendingKey);
+  const selection = pick(pendingKey);
+  const target = selection?.kind === "available" ? selection.accountId : null;
   if (forceThreshold) {
     const previous = readProactiveQuotaWait(project);
     const windows = new Map((previous && sameSeat(seat, previous.seat) && previous.accountId === accountId
@@ -482,7 +583,9 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
     }
   }
   if (!target) {
-    report?.(`No allowed account has verified capacity below ${SEAT_QUOTA_ROTATION_PERCENT}% usage. Waiting for fresh capacity or a provider reset.`, "no-candidate");
+    const reset = selection?.kind === "exhausted" && selection.resetsAt !== null
+      ? ` Earliest known reset: ${new Date(selection.resetsAt * 1000).toISOString()}.` : "";
+    report?.(`No allowed account has verified capacity below ${SEAT_QUOTA_ROTATION_PERCENT}% usage. Waiting for fresh capacity or a provider reset.${reset}`, "no-candidate");
     return;
   }
   const clientRequestId = keyFor(target);
@@ -490,11 +593,21 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
   const replacementHold = (phase?: "activation"): SeatCommandResult | null => {
     const authority = orchestratorSeatFor(project);
     const receipt = agentRegistry().spawnReceiptForClientAttempt(clientRequestId);
-    const admitted = phase === "activation" || !!receipt && receipt.membershipAdmitted !== false && receipt.state === "starting";
+    /* A reservation that nothing ever dispatched is about to start from a
+       replay: its target is chosen again, as for a fresh one, before it gains
+       dispatch custody. One that is already dispatching keeps its account. */
+    const undispatched = phase !== "activation" && !!receipt && agentRegistry().spawnReceiptDispatchStranded(receipt);
+    const admitted = phase === "activation" || !!receipt && receipt.membershipAdmitted !== false && receipt.state === "starting" && !undispatched;
     const pending = authority.pending?.intent.clientRequestId;
     if (!sameSeat(ports.seat(project), seat)
-      || !admitted && (!current() || pending && pending !== clientRequestId || pick(pending) !== target)) {
+      || !admitted && (!current() || pending && pending !== clientRequestId)) {
       return { status: 409, body: { code: "quota_rotation_held", error: "seat quota rotation evidence changed" } };
+    }
+    if (!admitted) {
+      const currentSelection = pick(pending);
+      if (currentSelection?.kind !== "available" || currentSelection.accountId !== target) {
+        return { status: 409, body: { code: "quota_rotation_held", error: "seat quota rotation evidence changed" } };
+      }
     }
     const structuredTurn = observation.structuredTurn?.();
     if (observation.transcriptVerified === false || !ports.current(observation) || observation.evidence.turn === "busy" || structuredTurn === "busy") {
@@ -528,6 +641,13 @@ async function rotateQuotaSeat(project: string, seat: Seat, observation: SeatQuo
       if (actual !== target || replacementHold()) throw new StructuredDispatchDeferredError("seat quota rotation account or authority changed before reservation");
     },
   });
+  /* An accepted launch that has not seated yet settles within this tick when
+     it can: wait for its receipt, then reconcile the intent onto it. */
+  if (result.status === 202 && sameSeat(ports.seat(project), seat)
+    && orchestratorSeatFor(project).pending?.intent.clientRequestId === clientRequestId) {
+    await (ports.awaitLaunch ?? awaitQuotaLaunchSettlement)(clientRequestId);
+    if (sameSeat(ports.seat(project), seat)) await ports.reconcilePendingRotation?.(project, { replacementHold });
+  }
   if (!sameSeat(ports.seat(project), seat)) return;
   if (result.body.code === "rotation_turn_unsettled" || result.body.code === "rotation_turn_changed_after_launch") {
     report?.("Waiting for the incumbent turn to finish before replacing the seat.", "turn");
@@ -646,7 +766,10 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
   if (replacementPending(project)) {
     await ports.reconcilePendingRotation?.(project);
     if (!sameSeat(ports.seat(project), seat)) return true;
-    if (replacementPending(project)) {
+    /* This recovery's own reservation that nothing dispatched is not another
+       replacement: only a replay of its key can start it, and that replay is
+       the rotation below, which re-admits its target first. */
+    if (replacementPending(project) && !ownUndispatchedRotation(project)) {
       ports.reportRotationWait?.("Another seat replacement is pending.", "pending");
       return true;
     }

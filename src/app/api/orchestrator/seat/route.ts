@@ -16,7 +16,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isCanonicalProjectId } from "@/lib/projects/identity";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { viewerMcpRegistered } from "@/lib/agent/spawnPolicy";
-import { executeOrchestratorSeatRequest, reconcileOrchestratorSeatLaunch } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, seatTransitionBlocker } from "@/lib/orchestrator/seatCommand";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { deputiesForSeatIn, deputyConversationRefsIn, readDeputyFileOrNull, type OrchestratorDeputy, type RetiredDeputyRef } from "@/lib/orchestrator/deputies";
 import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import { allSeatConversationsIn, orchestratorSeatIn, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
@@ -45,6 +46,8 @@ interface SeatStatus {
   displayName: string;
   seat: OrchestratorSeat | null;
   pending: OrchestratorSeat | null;
+  /** What the pending intent waits on and whether it may be closed; owners only. */
+  pendingBlocker: SeatTransitionBlocker | null;
   /** The latest terminal failure still needing attention. Its durable history
       remains available after host recovery or a later successful designation. */
   lastFailure: SeatFailure | null;
@@ -183,10 +186,16 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
       recoveryAlarm = seatRecoveryAlarmView({ project, state: peekSeatTickState(project), seat: active, registry: agentRegistry(), projectName: displayName, now: Date.now() });
     } catch { /* An unreadable alarm shows nothing here; the board card still stands. */ }
   }
+  let pendingBlocker: SeatTransitionBlocker | null = null;
+  if (pending && pending.intent.error === null && requestWorkspaceScope(req)?.owner !== false) {
+    try { pendingBlocker = seatTransitionBlocker(pending, productionSeatCommandDependencies); }
+    catch { /* An unreadable launch offers no close; the next poll asks again. */ }
+  }
   const status: SeatStatus = {
     project, displayName,
     seat: active,
     pending,
+    pendingBlocker,
     lastFailure: currentSeatFailure(failure, active, hostObservation) ? failure : null,
     settledFailureRequestId: failure?.clientRequestId ?? null,
     hostObservation,

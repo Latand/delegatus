@@ -6,7 +6,6 @@ window.DATA = {
   thisMachine: "studio",
   otherMachine: "field-laptop",
   privateUrl: "https://git.example.com/me/memory-profile.git",
-  otherHostUrl: "https://git.example.org/me/memory-profile.git",
   publicUrl: "https://git.example.com/me/delegatus-memory-garden",
   publicTarget: "git.example.com/me/delegatus-memory-garden",
   publicName: "delegatus-memory-garden",

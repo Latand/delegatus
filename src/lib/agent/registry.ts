@@ -4001,6 +4001,36 @@ function failInitialSpawnReceiptForDelivery(file: RegistryFile, delivery: HeldDe
     || (bound?.structuredHost?.process && bound.structuredHostOperationId === receipt.launchId)) receipt.admissionOwner = null;
 }
 
+/** Fresh spawn admissions running in this process, from the durable
+    reservation through the membership record, by launch id. */
+const spawnAdmissionsInFlight = new Set<string>();
+
+/** How long a reservation whose task membership never committed keeps a live
+    admission owner. The admission's own writer deadline is 30 seconds, after
+    which its owner has recorded membership, failed the receipt or released
+    custody; an owner still recorded past this bound holds nothing. */
+export const UNCONSUMED_ADMISSION_OWNER_BOUND_MS = 2 * 60_000;
+
+/** Whether a reservation whose membership is not yet committed may still be
+    committing it: its admission runs in this process, or a live owner holds it
+    inside the bound. Such a launch is never retired; it admits or fails by
+    itself. */
+export function spawnReceiptAdmissionLive(receipt: SpawnReceipt, ownerAlive: (owner: ProcessIdentity) => boolean,
+  nowMs = Date.now()): boolean {
+  if (receipt.state !== "starting" || receipt.membershipAdmitted !== false || receipt.key || receipt.pane) return false;
+  if (spawnAdmissionsInFlight.has(receipt.launchId)) return true;
+  if (!receipt.admissionOwner || !ownerAlive(receipt.admissionOwner)) return false;
+  const created = Date.parse(receipt.createdAt);
+  return !Number.isFinite(created) || nowMs - created < UNCONSUMED_ADMISSION_OWNER_BOUND_MS;
+}
+
+/** See {@link AgentRegistry.spawnReceiptDispatchStranded}. */
+export function spawnReceiptStranded(receipt: SpawnReceipt, ownerAlive: (owner: ProcessIdentity) => boolean): boolean {
+  return receipt.transport === "structured" && receipt.state === "starting" && !receipt.key && !receipt.pane
+    && !receipt.rejection && receipt.membershipAdmitted !== false && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+    && (!receipt.admissionOwner || !ownerAlive(receipt.admissionOwner));
+}
+
 function markFailedLaunchReporting(receipt: SpawnReceipt, announce = true): void {
   const reporting = receipt.failureReporting;
   if (!reporting || !receipt.membershipAdmitted || receipt.rejection || !announce) receipt.failureAnnouncementSuppressed = true;
@@ -4093,7 +4123,7 @@ function inspectDeliveryReservation(
   // historical sends retain their stamp-upgrade compatibility, but neither an
   // operator nor another sender can acquire a relay's reservation (or vice versa).
   const boundRelay = (command: HeldDeliveryCommand): boolean => command.origin?.kind === "agent"
-    && (command.origin.role === "orchestrator" || command.origin.role === "gateway")
+    && (command.origin.role === "orchestrator" || command.origin.role === "gateway" || command.origin.role === "legatus")
     && Boolean(command.origin.conversationId);
   const sameRelayOwner = (command: HeldDeliveryCommand): boolean =>
     (!boundRelay(command) && !boundRelay(requestedCommand))
@@ -7636,6 +7666,20 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Original relay ids are deterministic. Check their owner before loading any delivery history. */
+  hasDeliveryOperation(operationId: string): boolean {
+    return this.readKeyed(file => !!file.deliveryOperationOwners[operationId], { skipColdKeyInitialization: true });
+  }
+
+  /** A reservation's replay fence outlives terminal owner retention. */
+  hasLegatusReservation(operationId: string): boolean {
+    return this.sqliteStore?.hasLegatusReservation(operationId) === true || this.hasDeliveryOperation(operationId);
+  }
+
+  deliveryRetrySource(operationId: string): string | null {
+    return this.readKeyed(file => file.deliveryOperationOwners[operationId]?.retryOfOperationId ?? null, { skipColdKeyInitialization: true });
+  }
+
   deliverySnapshotForOperation(operationId: string, options: { recipientEvidence?: boolean } = {}): RegistryFile {
     return this.readKeyed(file => {
       const result = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
@@ -8723,6 +8767,9 @@ export class AgentRegistry {
       () => check(`${caller} admission`), { waitMs: remaining() });
     if (!written.acquired) throw busy(`${caller} admission`);
     const result = written.value;
+    // Only this invocation's fresh reservation is its own admission in flight.
+    const inFlight = result.kind === "created" ? result.receipt.launchId : null;
+    if (inFlight) spawnAdmissionsInFlight.add(inFlight);
     try {
       if (result.kind === "created" || result.kind === "replay") {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -8752,12 +8799,17 @@ export class AgentRegistry {
       // Only this invocation's fresh reservation carries dispatch custody.
       // Replays belong to their original dispatcher. Release by exact owner
       // so a later claimant or a settled host keeps its custody.
-      if (result.kind === "created" && result.receipt.admissionOwner) {
-        await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
-          this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+      try {
+        if (result.kind === "created" && result.receipt.admissionOwner) {
+          await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
+            this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+        }
+      } finally {
+        if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
       }
       throw error;
     }
+    if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
     return result;
   }
 
@@ -8920,11 +8972,43 @@ export class AgentRegistry {
   }
 
   /** Terminalize only a reservation whose task membership never committed and
-      which has no host binding. The state check and owner release are one CAS. */
-  retireUnconsumedSpawn(clientAttemptId: string, reason: string): boolean {
+      which has no host binding. The state check and owner release are one CAS.
+      With `fenceLiveAdmission`, a reservation whose admission may still be
+      committing its membership ({@link spawnReceiptAdmissionLive}) is kept, so
+      that launch admits or fails by itself. */
+  retireUnconsumedSpawn(clientAttemptId: string, reason: string, options: { fenceLiveAdmission?: boolean } = {}): boolean {
     return this.mutate((file) => {
       const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
       if (!receipt || receipt.membershipAdmitted !== false || receipt.state !== "starting" || receipt.key || receipt.pane) return false;
+      if (options.fenceLiveAdmission && spawnReceiptAdmissionLive(receipt, this.ownerAlive)) return false;
+      receipt.state = "failed";
+      receipt.error = reason;
+      markFailedLaunchReporting(receipt, false);
+      receipt.admissionOwner = null;
+      terminalizeFailedSpawnDeliveriesInFile(file, receipt.launchId);
+      return true;
+    });
+  }
+
+  /** A reservation whose membership committed but whose dispatch custody is
+      gone: still `starting`, never bound to a host, no queued payload a
+      reaper owns, and no live admission owner. Only a same-key spawn replay
+      can claim it again; nothing else ever dispatches it. */
+  spawnReceiptDispatchStranded(receipt: SpawnReceipt): boolean {
+    return spawnReceiptStranded(receipt, this.ownerAlive);
+  }
+
+  /** See {@link spawnReceiptAdmissionLive}. */
+  spawnReceiptAdmissionLive(receipt: SpawnReceipt): boolean {
+    return spawnReceiptAdmissionLive(receipt, this.ownerAlive);
+  }
+
+  /** Terminalize a stranded reservation under one compare-and-set, so a
+      replay that claimed it in the meantime keeps its launch. */
+  retireStrandedSpawn(clientAttemptId: string, reason: string): boolean {
+    return this.mutate((file) => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt || !spawnReceiptStranded(receipt, this.ownerAlive)) return false;
       receipt.state = "failed";
       receipt.error = reason;
       markFailedLaunchReporting(receipt, false);
@@ -13747,13 +13831,14 @@ export class AgentRegistry {
       caller saw, decided inside the write transaction: a withdrawal that waited
       for the writer can find the row already claimed by an attempt, and then
       it leaves the row as it is (docs/design/delivery-progress-and-drain.md,
-      C2). `too-late` when it was delivered, `unknown` for any other state. */
-  withdrawHeldDelivery(id: string, operationId: string | null, reason: string): "withdrawn" | "too-late" | "unknown" {
+      C2). A seat handoff may also withdraw an exact assignment that has never been claimed. */
+  withdrawHeldDelivery(id: string, operationId: string | null, reason: string, includeUnclaimedAssignment = false): "withdrawn" | "too-late" | "unknown" {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) return "unknown";
       if (delivery.state === "delivered") return "too-late";
-      if (delivery.state !== "held" || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
+      const unclaimed = includeUnclaimedAssignment && operationId !== null && delivery.state === "assigned" && delivery.attempts === 0;
+      if ((!unclaimed && delivery.state !== "held") || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
       terminalizeHeldDelivery(file, delivery, reason);
       return "withdrawn";
     }, { deliveryOnly: true });
