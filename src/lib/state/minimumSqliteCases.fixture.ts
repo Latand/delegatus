@@ -458,3 +458,36 @@ test("the runtime host names an incompatible journal schema without classifying 
   expect(runtimeDataCorruptionCode(caught)).toBeUndefined();
   expect(digest(filename)).toBe(before);
 });
+
+test("operator decisions: the projection triggers and the import run on the minimum SQLite", async () => {
+  const { importOperatorDecisions } = await import("@/lib/decisions/import");
+  const { at, decisionRows, fixtureDecision, fixtureRound, putRow, roundId, scratchState } = await import("@/lib/decisions/decisions.fixture");
+  const { closeStateWriterConnections } = await import("./sqliteStateStore");
+  const { root, file, db } = scratchState(owned);
+  try {
+    expect(db.query("SELECT sqlite_version() AS v").get()).toEqual({ v: "3.39.4" });
+    const answers = [{ questionId: "place", options: [1] }, { questionId: "scope", options: [0] }];
+    // Live writes through the triggers: a seat round and a task round.
+    putRow(db, "seat-decisions", roundId(1), fixtureRound(1));
+    putRow(db, "seat-decisions", roundId(1), { ...fixtureRound(1), decision: fixtureDecision(at(1), { kind: "operator" }, answers) });
+    putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", prototypeReviews: [
+      { ...fixtureRound(2, { taskId: "task-a" }), decision: fixtureDecision(at(2), { kind: "agent", conversationId: "conversation_seat" }, answers) }] });
+    putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", status: "done", prototypeReviews: [
+      { ...fixtureRound(2, { taskId: "task-a" }), decision: fixtureDecision(at(2), { kind: "agent", conversationId: "conversation_seat" }, answers) }] });
+    // A Legatus log row for an evicted round, imported at startup.
+    db.query(`INSERT INTO legatus_decision_log(review_id, at, project, task_id, subject, author, answers, questions)
+      VALUES (?, ?, 'project-a', NULL, 'Evicted', ?, ?, ?)`).run(roundId(3), at(3),
+      JSON.stringify({ kind: "legatus", conversationId: "conversation_legatus" }), JSON.stringify(answers), JSON.stringify(fixtureRound(3).questions));
+    const report = await importOperatorDecisions({ filename: file, snapshotDir: path.join(root, "none"), transcriptIndex: path.join(root, "none.sqlite") });
+    expect(report.sources.find(source => source.source === "legatus-log")!.run.revisions.inserted).toBe(2);
+    expect(decisionRows(db).map(row => [row.decision_key.slice(-6), row.source, row.answered_by, row.choice_json])).toEqual([
+      ["/place", "form", "operator", '["New window"]'], ["/scope", "form", "operator", '["Desktop"]'],
+      ["/place", "form", "seat", '["New window"]'], ["/scope", "form", "seat", '["Desktop"]'],
+      ["/place", "migrated-legatus-log", "legatus", '["New window"]'], ["/scope", "migrated-legatus-log", "legatus", '["Desktop"]'],
+    ]);
+    expect(() => db.query("UPDATE operator_decision_revisions SET outcome = 'x'").run()).toThrow("append-only");
+  } finally {
+    db.close();
+    closeStateWriterConnections();
+  }
+});
