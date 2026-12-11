@@ -39,6 +39,8 @@ export interface GithubEvidenceOptions {
 
 export interface GithubRunnerOptions {
   exec?: GithubRunner;
+  /** Run a recognized read with the full App environment when selected. */
+  readExec?: (args: string[], env?: NodeJS.ProcessEnv) => Promise<string>;
   asApp?: ForgeAppWriter;
   declared?: (repository: string) => boolean;
 }
@@ -96,9 +98,9 @@ export function githubRunner(cwd: string, timeoutMs: number, options: GithubRunn
     const { stdout } = await execFileAsync("gh", args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
     return stdout;
   });
-  const runRead = (args: string[], env?: NodeJS.ProcessEnv) => runGithubCliRead(args, {
+  const runRead = options.readExec ?? ((args: string[], env?: NodeJS.ProcessEnv) => runGithubCliRead(args, {
     cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env,
-  });
+  }));
   const asApp = options.asApp ?? forgeAppWriter(cwd, timeoutMs, { exec: runRead });
   const declared = options.declared ?? isForgeAppRepository;
   return async (args) => {

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${LLV_GATE_PR_COMPARISON:?}" "${LLV_GATE_PR_COMPARISON_TOKEN:?}"
+
+refuse_comparison() {
+  echo "pre-push: publication comparison: $LLV_GATE_PR_COMPARISON_TOKEN $1" >&2
+  exit 1
+}
+
+# Git's advertisement is the destination observation that receive-pack
+# will use for its old-object check, even for pushes without a receipt.
+IFS= read -r update || refuse_comparison "expected exactly one branch update"
+if IFS= read -r extra || [[ -n "$extra" ]]; then
+  refuse_comparison "expected exactly one branch update"
+fi
+read -r local_ref local_sha remote_ref remote_sha extra <<< "$update"
+if [[ -n "$extra" || "$local_sha" != "${LLV_GATE_PUSH_HEAD:-}" ||
+      "$remote_ref" != "${LLV_GATE_PUBLICATION_REF:-}" || "$remote_sha" != "${LLV_GATE_PUBLICATION_REMOTE_HEAD:-}" ]]; then
+  refuse_comparison "publication destination changed; reconcile before retrying"
+fi
+
+# Run the original hook and its receipt protocol before the installed
+# verifier samples the base.
+hook=${LLV_GATE_PR_COMPARISON_HOOK:?}
+if [[ -x "$hook" ]]; then
+  (unset LLV_GATE_PR_COMPARISON LLV_GATE_PR_COMPARISON_HOOK LLV_GATE_PR_COMPARISON_TOKEN; exec "$hook" "$@" <<< "$update")
+elif [[ -n "${LLV_GATE_PUBLICATION_RECEIPT:-}" ]]; then
+  refuse_comparison "the publication gate hook is unavailable"
+fi
+
+tooling_root=$(cd "$(dirname "$0")/.." && pwd)
+gate_bun=bun
+if [[ -f /.dockerenv && -x /usr/local/bin/bun-container && $(command -v bun) == /usr/local/bin/bun ]]; then
+  gate_bun=/usr/local/bin/bun-container
+elif [[ "${LLV_GATE_IMAGE_BUN:-}" == bun-container ]]; then
+  gate_bun=bun-container
+fi
+exec "$gate_bun" --no-env-file "$tooling_root/verify-publication-comparison.ts" "$2"
