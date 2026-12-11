@@ -151,10 +151,18 @@ export interface PrototypeTelegramPoll {
 export interface PrototypeTelegramPost {
   state: "pending" | "sent" | "failed" | "uncertain";
   key: string;
+  /** Previous bot receipt to reconcile after a resend changes the round key. */
+  reconcileClientRequestId?: string;
   at: string;
   reason?: string;
   /** The selection's privacy-safe subreason when reason is no_target. */
   destinationDetail?: OwnerDestinationDetail;
+  /** Fixed diagnostic for a thrown failure. */
+  reasonDetail?: string;
+  /** Identifies a wake-eligible failure occurrence across same-key retries. */
+  failureId?: string;
+  /** The seat wake that carried this failure occurrence to the project seat. */
+  seatNotified?: { at: string; conversationId: string; seatEpoch: number | null };
 }
 export interface PrototypeMediaView extends PrototypeMedia { available: boolean; url: string | null }
 export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicationKey" | "inputDigest" | "critic" | "nativeAssociation" | "priorDelegatedReport" | "decision" | "variants"> {

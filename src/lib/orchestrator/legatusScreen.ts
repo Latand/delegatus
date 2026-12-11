@@ -10,6 +10,7 @@ import { seatTickSettingsAnswer, type SeatTickSettingsAnswer, type SeatTickSetti
 import { seatTickPolicy } from "@/lib/monitor/seatTick";
 import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
+import type { SeatQuotaWaitReason } from "@/lib/monitor/types";
 import { agentRegistry } from "@/lib/agent/registry";
 
 import { localLegatusProject } from "./legatusSeat";
@@ -96,6 +97,7 @@ export interface LegatusScreenRead {
       only, like the seat; every board draws it, so Legatus's silence is seen
       from wherever the operator is. Absent when there is none. */
   recoveryAlarm?: SeatRecoveryAlarmView | null;
+  quotaWait?: SeatQuotaWaitReason | null;
 }
 
 export interface LegatusScreenSources {
@@ -111,6 +113,7 @@ export interface LegatusScreenSources {
   ticks: () => (project: string) => SeatTickSettingsAnswer | null;
   /** The recovery alarm standing for this exact Legatus seat, or null. */
   recoveryAlarm?: (project: string, seat: OrchestratorSeat) => SeatRecoveryAlarmView | null;
+  quotaWait?: (project: string, seat: OrchestratorSeat) => SeatQuotaWaitReason | null;
 }
 
 const GATEWAY_ACTOR = { kind: "gateway", conversationId: null, project: null, seatEpoch: null } as const;
@@ -153,6 +156,10 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
   recoveryAlarm: (project, seat) => seatRecoveryAlarmView({
     project, state: peekSeatTickState(project), seat, registry: agentRegistry(), projectName: "", now: Date.now(),
   }),
+  quotaWait: (project, seat) => {
+    const alarm = peekSeatTickState(project).quotaAlarm;
+    return alarm?.seatEpoch === seat.seatEpoch ? alarm.reason : null;
+  },
 };
 
 function seatView(seat: OrchestratorSeat): LegatusSeatView {
@@ -221,6 +228,8 @@ export function legatusScreenRead(
     orchestrators: [...local, ...remote],
     ...(owner && project && held?.active?.conversationId && sources.recoveryAlarm
       ? { recoveryAlarm: safely(() => sources.recoveryAlarm!(project, held.active!)) } : {}),
+    ...(owner && project && held?.active?.conversationId && sources.quotaWait
+      ? { quotaWait: safely(() => sources.quotaWait!(project, held.active!)) } : {}),
   };
 }
 

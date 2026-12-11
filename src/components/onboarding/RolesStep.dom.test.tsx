@@ -177,14 +177,13 @@ test("the rule over the accounts: the five rows of the design's table, with the 
   expect(codexOnly.waiting).toEqual([{ row: { roleId: "visual-critic" }, engine: "claude" }]);
   for (const change of codexOnly.changes) expect(change.config).toEqual(equivalentConfig(shipped(change.row), "codex", change.row));
 
-  /* Antigravity only: every row moves but the visual critic and the orchestrator, which stay and say what they need. */
+  /* Antigravity only: the rule never lands a row on Gemini by itself (the operator's rule, 2026-12-09), so every row stays
+     where it is, and the rows whose engine is out say what they need. */
   const agyOnly = accountsMove(roles, accounts(false, false, true));
-  expect(agyOnly.count).toBe(ALL_ROWS.length - 2);
-  expect(ids(agyOnly.rows)).toEqual(ids(ALL_ROWS.filter((row) => row.roleId !== "visual-critic" && row.roleId !== "orchestrator")));
-  expect(agyOnly.from).toEqual(["claude", "codex"]);
-  expect(agyOnly.to).toEqual(["antigravity"]);
-  expect(agyOnly.waiting.map((entry) => `${rowId(entry.row)}:${entry.engine}`).sort()).toEqual(["orchestrator:claude", "visual-critic:claude"]);
-  for (const change of agyOnly.changes) expect(change.config?.engine).toBe("antigravity");
+  expect(agyOnly.count).toBe(0);
+  expect(agyOnly.changes).toEqual([]);
+  expect(agyOnly.to).toEqual([]);
+  expect(agyOnly.waiting).toEqual([]);
 
   /* Nothing signed in: the shipped table, nothing moved and nothing said to wait. */
   const nothing = accountsMove(roles, accounts(false, false, false));
@@ -211,10 +210,17 @@ test("a row the install changed stays while its engine is signed in, goes back t
   const back = accountsMove(roles, accounts(false, true, false));
   expect(back.changes.find((change) => rowId(change.row) === "reviewer")).toEqual({ row: reviewer, config: null });
   expect(back.undo.find((change) => rowId(change.row) === "reviewer")).toEqual({ row: reviewer, config: own });
-  /* Neither is: it moves from where it stands to the engine that is signed in. */
-  const onward = accountsMove(roles, accounts(false, false, true));
-  expect(onward.changes.find((change) => rowId(change.row) === "reviewer")!.config).toEqual(equivalentConfig(own, "antigravity", reviewer));
-  expect(onward.undo.find((change) => rowId(change.row) === "reviewer")).toEqual({ row: reviewer, config: own });
+  /* Neither is, and only Antigravity is signed in: the rule does not put the row there, so it stays. */
+  expect(accountsMove(roles, accounts(false, false, true)).rows.map(rowId)).not.toContain("reviewer");
+
+  /* A row the person confirmed onto Antigravity, with that engine signed out and the shipped one too: it moves on from
+     where it stands to the Claude or Codex account that is signed in, and Undo gives the Antigravity row back. */
+  const ownAgy = equivalentConfig(own, "antigravity", reviewer);
+  expect((await serverPut({ overrides: { reviewer: { config: ownAgy } }, confirmAntigravity: ["reviewer"] })).status).toBe(200);
+  const withAgy = (await serverCatalog()).roles;
+  const onward = accountsMove(withAgy, accounts(true, false, false));
+  expect(onward.changes.find((change) => rowId(change.row) === "reviewer")!.config).toEqual(equivalentConfig(ownAgy, "claude", reviewer));
+  expect(onward.undo.find((change) => rowId(change.row) === "reviewer")).toEqual({ row: reviewer, config: ownAgy });
 });
 
 /* ------- the step ------- */
@@ -400,7 +406,15 @@ test("a row pointed at an engine with no account says what it needs, is written 
   expect(host.querySelector("[data-roles-more-needs]")).toBeNull();
   expect(text(host.querySelector("[data-onboarding-roles-lead]"))).toBe(`Only Claude is signed in. ${moved.count - 1} roles that would run on another engine start on Claude. Still needs Antigravity: Builder.`);
 
-  expect(await press()).toBe(true);
+  /* Continue asks before a row goes to Antigravity: it names the row and Gemini, and writes nothing yet. */
+  expect(await press()).toBe(false);
+  expect(puts()).toEqual([]);
+  expect(host.querySelector("[data-mapping-agy-confirm]")!.textContent).toContain("Antigravity (Gemini)");
+  expect(host.querySelector("[data-mapping-agy-rows]")!.textContent).toStartWith("Roles: ");
+  await click(host.querySelector("[data-mapping-agy-yes]"));
+  expect(puts()).toHaveLength(1);
+  expect(puts()[0]!.body).toMatchObject({ confirmAntigravity: ["builder"] });
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
   const picked = (await storedRows()).builder!;
   expect(picked.engine).toBe("antigravity");
   expect(picked).toEqual(equivalentConfig(shippedOf(roles, { roleId: "builder" })!, "antigravity", { roleId: "builder" }));
@@ -545,16 +559,34 @@ test("Codex only and Antigravity only: the rows that cannot move say what they n
   /* The critic's other segments are refused, as in the mapping's table. */
   expect(rowOf(codex.host, "visual-critic").querySelector<HTMLButtonElement>("[data-engine-segment=codex]")!.disabled).toBe(true);
 
+  /* Antigravity alone moves nothing: no row lands on Gemini from the accounts, and every row whose engine is out says what it needs. */
   const agy = await mountStep(accounts(false, false, true));
-  expect(text(agy.host.querySelector("[data-onboarding-roles-lead]"))).toEndWith("start on Antigravity. Still needs Claude: Visual critic, Orchestrator.");
+  const lead = text(agy.host.querySelector("[data-onboarding-roles-lead]"));
+  expect(lead).toStartWith("Only Antigravity is signed in.");
+  expect(lead).not.toContain("start on");
   expect(text(rowOf(agy.host, "orchestrator").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
   expect(text(rowOf(agy.host, "visual-critic").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
-  expect(agy.host.querySelector("[data-roles-more-needs]")).toBeNull();
+  expect(text(rowOf(agy.host, "builder").querySelector("[data-roles-row-note]"))).toBe("needs Codex");
+  expect(agy.host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
   expect(await agy.press()).toBe(true);
+  expect(puts()).toEqual([]);
   const stored = await storedRows();
-  expect(stored["visual-critic"]!.engine).toBe("claude");
-  expect(stored.orchestrator!.engine).toBe("claude");
-  expect(ALL_ROWS.filter((row) => stored[rowId(row)]!.engine === "antigravity")).toHaveLength(ALL_ROWS.length - 2);
+  expect(ALL_ROWS.filter((row) => stored[rowId(row)]!.engine === "antigravity")).toEqual([]);
+});
+
+test("Keep as is on the step's confirmation takes back the pick for Antigravity and writes nothing", async () => {
+  const { host, press, session } = await mountStep(accounts(true, true, true));
+  await click(rowOf(host, "builder").querySelector("[data-engine-segment=antigravity]"));
+  expect(session("edits")).toEqual(["builder"]);
+  expect(await press()).toBe(false);
+  expect(host.querySelector("[data-mapping-agy-confirm]")).not.toBeNull();
+  await click(host.querySelector("[data-mapping-agy-no]"));
+  expect(host.querySelector("[data-mapping-agy-confirm]")).toBeNull();
+  expect(session("edits")).toEqual([]);
+  expect(rowOf(host, "builder").getAttribute("data-roles-row-engine")).not.toBe("antigravity");
+  expect(await press()).toBe(true);
+  expect(puts()).toEqual([]);
+  expect((await storedRows()).builder!.engine).not.toBe("antigravity");
 });
 
 test("on a phone a row is its name and runtime, one row at a time opens for its controls, and an open row's selects carry regular weight", async () => {

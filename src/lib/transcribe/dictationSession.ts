@@ -1,5 +1,5 @@
 import { DictationInput } from "./dictationInput";
-import { applySonioxFrame, sonioxLiveInitialState, sonioxStartRequest, SONIOX_LIVE_WS_URL } from "./sonioxLive";
+import { applySonioxFrame, sonioxLiveInitialState, sonioxStartRequest, SONIOX_FINALIZE_MESSAGE, SONIOX_LIVE_WS_URL } from "./sonioxLive";
 import {
   openAiAppendFrame,
   openAiCommitEvent,
@@ -14,11 +14,14 @@ import {
   reduceOpenAiTranscript,
   type OpenAiTranscript,
 } from "./openaiLive";
-import { publishDictationTrace, type DictationTrace } from "./dictationTrace";
+import { DICTATION_RETIRE_LIMIT, publishDictationTrace, type DictationRetireReason, type DictationTrace } from "./dictationTrace";
 import {
-  DICTATION_ATTEMPT_MS,
   DICTATION_BYTES_PER_SAMPLE,
+  DICTATION_CONNECT_MS,
+  DICTATION_PROBE_MS,
   DICTATION_RECONNECT_MS,
+  DICTATION_SEGMENT_MS,
+  DICTATION_STALL_MS,
   DICTATION_UNCONFIRMED_SECONDS,
   DICTATION_UPLOAD_SAMPLE_RATE,
   dictationBufferSamples,
@@ -27,15 +30,11 @@ import {
 } from "./dictationBuffer";
 import type { TranscriptionLanguage } from "./languages";
 
-export const DICTATION_TOKEN_MS = 10_000;
-export const DICTATION_CONNECT_MS = 10_000;
+export { DICTATION_CONNECT_MS, DICTATION_PROBE_MS, DICTATION_STALL_MS, DICTATION_TOKEN_MS } from "./dictationBuffer";
 export const DICTATION_DRAIN_MS = 8_000;
 export const DICTATION_BATCH_MS = 120_000;
 /** The batch upload that recovers an OpenAI Stop whose live drain did not finish. */
 export const DICTATION_TAIL_BATCH_MS = 20_000;
-/** A live connection that has taken audio and answered nothing for this long is stalled;
- * for OpenAI, also one that leaves its oldest committed turn untranscribed this long. */
-export const DICTATION_STALL_MS = 15_000;
 /** The buffer at the 16 kHz capture rate: every sample of the retry span, never evicted. */
 export const DICTATION_BUFFER_SAMPLES = dictationBufferSamples(16_000);
 const MAX_SOCKET_BYTES = 256 * 1024;
@@ -132,6 +131,11 @@ export class DictationSession {
   private reconnecting = false;
   /** First send the live connection has not answered yet. */
   private unansweredSince: number | null = null;
+  /** When the finalize probe went to a Soniox connection that had stopped answering. */
+  private probeAt: number | null = null;
+  /** When the current live attempt began opening its socket. */
+  private attemptAt = 0;
+  private socketOpen = false;
   /** When the socket's send buffer filled and sending paused. */
   private blockedSince: number | null = null;
   private segment: { abort: AbortController; generation: number } | null = null;
@@ -186,8 +190,9 @@ export class DictationSession {
       // Words the replaced connection heard and never confirmed are recognized again from the resent audio.
       this.callbacks.partial("");
     }
-    this.unansweredSince = null; this.blockedSince = null;
+    this.unansweredSince = null; this.blockedSince = null; this.probeAt = null; this.socketOpen = false;
     const began = Date.now();
+    this.attemptAt = began;
     try {
       const ws = openAi ? new WebSocket(OPENAI_LIVE_WS_URL, openAiLiveProtocols(token)) : new WebSocket(SONIOX_LIVE_WS_URL);
       this.ws = ws;
@@ -197,24 +202,30 @@ export class DictationSession {
         if (this.ws !== ws) return;
         this.trace.connectMs = Date.now() - began;
         this.trace.connectOutcome = "deadline";
-        this.lost();
+        this.lost("connect-deadline");
       }, DICTATION_CONNECT_MS);
       ws.addEventListener("open", () => {
         if (!this.active || this.ws !== ws) return;
         this.clearConnect();
+        this.socketOpen = true;
         this.trace.connectMs = Date.now() - began; this.trace.connectOutcome = "ok";
         // OpenAI's client secret already fixes the session; the update restates its audio format before the first append.
         try { ws.send(JSON.stringify(openAi ? openAiSessionUpdate() : sonioxStartRequest({ token, sampleRate: this.ctx.sampleRate }))); this.flush(); }
-        catch { this.trace.closeReason = "error"; this.lost(); }
+        catch { this.trace.closeReason = "error"; this.lost("send-failed"); }
         publishDictationTrace(this.trace);
       });
       ws.addEventListener("message", event => {
         if (this.ended || this.ws !== ws) return;
-        this.unansweredSince = null;
         if (openAi) { this.onOpenAiFrame(event.data); return; }
+        this.unansweredSince = null; this.probeAt = null;
         const update = applySonioxFrame(this.state, event.data);
         if (!update) return;
-        if (update.error) { this.trace.closeReason = "error"; this.lost(); return; }
+        if (update.error) {
+          this.trace.closeReason = "error";
+          if (update.errorCode !== undefined) this.trace.providerErrorCode = update.errorCode;
+          this.lost(update.errorKind === "identity" ? "identity" : update.errorKind === "limit" ? "frame-limit" : "provider-error");
+          return;
+        }
         this.state = update.state;
         this.trace.finalSegments += update.finalSegments;
         this.trace.replayedFinals += update.replayedFinals;
@@ -223,7 +234,7 @@ export class DictationSession {
           // Missing identities cannot safely advance the recovery seam. Resend the retained audio.
           const end = update.state.committedThroughMs;
           const through = end === undefined ? undefined : this.streamBase + Math.floor(end * this.ctx.sampleRate / 1000);
-          if (!update.stableCommit || through === undefined || through > this.sentSample) { this.trace.closeReason = "error"; this.lost(); return; }
+          if (!update.stableCommit || through === undefined || through > this.sentSample) { this.trace.closeReason = "error"; this.lost("identity"); return; }
           this.trace.commits += update.segments;
           this.confirmed();
           this.trim(through);
@@ -240,7 +251,7 @@ export class DictationSession {
         this.callbacks.partial(update.liveText);
         if (update.finished) {
           // The provider ended the stream on its own (its session cap): continue on a new one.
-          if (!this.inputStopped) { this.lost(); return; }
+          if (!this.inputStopped) { this.lost("provider-finished"); return; }
           this.trace.drainOutcome = "ok";
           this.finish("");
         }
@@ -251,15 +262,15 @@ export class DictationSession {
         if (this.trace.connectOutcome === "pending") this.trace.connectMs = Date.now() - began;
         publishDictationTrace(this.trace);
         if (this.ws !== ws || this.ended) return;
-        this.lost();
+        this.lost("network-close");
       });
       ws.addEventListener("error", () => {
         if (this.ws !== ws || this.ended) return;
         this.trace.closeReason = "error";
         if (this.trace.connectOutcome === "pending") this.trace.connectMs = Date.now() - began;
-        this.lost();
+        this.lost("socket-error");
       });
-    } catch { this.trace.connectOutcome = "error"; this.lost(); }
+    } catch { this.trace.connectOutcome = "error"; this.lost("socket-error"); }
   }
 
   private flush(): void {
@@ -288,22 +299,32 @@ export class DictationSession {
         else if (openAi.turns.push(chunk, pcm!.length) && !this.commitTurn(ws, openAi)) return;
       }
       this.blockedSince = null;
-    } catch { this.trace.closeReason = "error"; this.lost(); }
+    } catch { this.trace.closeReason = "error"; this.lost("send-failed"); }
   }
 
-  /** A connection that stays open but answers nothing, or takes nothing, is replaced like a dropped one.
-   * So is an OpenAI connection whose oldest committed turn stays untranscribed: deltas and later
-   * turns cannot release audio behind it, so their frames do not reset its clock. */
+  /** Soniox can stay quiet through a pause, so it gets a finalize probe before retirement.
+   * OpenAI must answer its oldest commit: later turns cannot release audio ahead of it. */
   private checkStall(): void {
-    if (!this.ws || this.inputStopped) return;
-    const head = this.openAi?.pending[0]?.at ?? Number.POSITIVE_INFINITY;
-    const since = Math.min(this.unansweredSince ?? Number.POSITIVE_INFINITY, this.blockedSince ?? Number.POSITIVE_INFINITY, head);
-    if (!Number.isFinite(since) || Date.now() - since < DICTATION_STALL_MS) return;
-    // The withheld turn failed when it was committed, so a socket that keeps withholding
-    // it spends the reconnect budget and ends in batch recovery instead of looping.
-    if (since === head) this.outageAt ??= since;
+    const ws = this.ws;
+    if (!ws || this.inputStopped) return;
+    const now = Date.now();
+    const head = this.openAi?.pending[0]?.at;
+    if (head !== undefined && now - head >= DICTATION_STALL_MS
+      && (this.blockedSince === null || head <= this.blockedSince)) {
+      this.trace.closeReason = "error"; this.lost("stall", head); return;
+    }
+    if (this.blockedSince !== null && now - this.blockedSince >= DICTATION_STALL_MS) {
+      this.trace.closeReason = "error"; this.lost("socket-full"); return;
+    }
+    if (this.unansweredSince === null || now - this.unansweredSince < DICTATION_STALL_MS) return;
+    if (this.probeAt === null) {
+      this.probeAt = now;
+      try { ws.send(SONIOX_FINALIZE_MESSAGE); } catch { this.trace.closeReason = "error"; this.lost("send-failed"); }
+      return;
+    }
+    if (now - this.probeAt < DICTATION_PROBE_MS) return;
     this.trace.closeReason = "error";
-    this.lost();
+    this.lost("stall");
   }
 
   private trim(through: number): void {
@@ -367,7 +388,7 @@ export class DictationSession {
     }, DICTATION_DRAIN_MS);
     publishDictationTrace(this.trace);
     const openAi = this.openAi;
-    if (!openAi) { try { this.ws.send(""); } catch { void this.recover(); } return; }
+    if (!openAi) { try { this.ws.send(""); } catch { this.lost("send-failed"); } return; }
     // The last turn is committed whatever its length; commitTurn pads a short one to OpenAI's minimum.
     if (openAi.turns.length && !this.commitTurn(this.ws, openAi)) return;
     this.releaseOpenAi(openAi);
@@ -380,7 +401,7 @@ export class DictationSession {
       const padding = OPENAI_MIN_COMMIT_SAMPLES - openAi.turns.transmitted;
       if (padding > 0) ws.send(openAiAppendFrame(new Int16Array(padding)));
       ws.send(JSON.stringify(openAiCommitEvent()));
-    } catch { this.trace.closeReason = "error"; this.lost(); return false; }
+    } catch { this.trace.closeReason = "error"; this.lost("send-failed"); return false; }
     openAi.pending.push({ through: this.sentSample, at: Date.now(), voiced: openAi.turns.voiced, item: null, text: null });
     openAi.turns.reset();
     return true;
@@ -389,7 +410,7 @@ export class DictationSession {
   private onOpenAiFrame(data: unknown): void {
     const openAi = this.openAi;
     if (!openAi) return;
-    if (typeof data !== "string" || data.length > MAX_OPENAI_FRAME) { this.trace.closeReason = "error"; this.lost(); return; }
+    if (typeof data !== "string" || data.length > MAX_OPENAI_FRAME) { this.trace.closeReason = "error"; this.lost("frame-limit"); return; }
     let value: unknown;
     try { value = JSON.parse(data); } catch { return; }
     if (!value || typeof value !== "object") return;
@@ -401,10 +422,10 @@ export class DictationSession {
       // speech keeps its audio: the connection is replaced and the audio resent from the seam,
       // or, after Stop, recovered through batch. Any other error replaces the connection too.
       const entry = event.error?.code === "input_audio_buffer_commit_empty" ? unassigned() : undefined;
-      if (!entry || entry.voiced) { this.trace.closeReason = "error"; this.lost(); return; }
+      if (!entry || entry.voiced) { this.trace.closeReason = "error"; this.lost("provider-error"); return; }
       entry.text = "";
     } else if (event.type === "conversation.item.input_audio_transcription.failed") {
-      this.trace.closeReason = "error"; this.lost(); return;
+      this.trace.closeReason = "error"; this.lost("provider-error"); return;
     } else if (event.type === "input_audio_buffer.committed") {
       const entry = typeof event.item_id === "string" ? unassigned() : undefined;
       if (entry) {
@@ -452,24 +473,28 @@ export class DictationSession {
   }
 
   /** The live connection is gone or unusable: retire it and retry on the budget, keeping every retained sample. */
-  private lost(): void {
+  private lost(reason: DictationRetireReason, failedAt = Date.now()): void {
     if (this.ending || this.ended) return;
-    // A Stop already draining keeps its deadline and recovers what it has.
+    if (this.trace.retireReasons.length < DICTATION_RETIRE_LIMIT) this.trace.retireReasons.push(reason);
+    // A Stop already draining recovers what it has under the provider's tail allowance.
     if (this.inputStopped) { void this.recover(); return; }
+    const began = this.socketOpen
+      ? Math.min(failedAt, this.unansweredSince ?? failedAt, this.blockedSince ?? failedAt)
+      : this.attemptAt;
     this.clearConnect();
     if (this.trace.connectOutcome === "pending") this.trace.connectOutcome = "error";
     const ws = this.ws; this.ws = null;
     try { ws?.close(); } catch { /* Retired. */ }
-    this.unansweredSince = null; this.blockedSince = null;
+    this.unansweredSince = null; this.blockedSince = null; this.probeAt = null;
     if (!this.callbacks.token) { this.fallBack(); return; }
-    this.retry(() => void this.reconnect());
+    this.retry(() => void this.reconnect(), began);
   }
 
-  /** Schedules `run` after the next backoff, or stops and recovers once the budget is spent. */
-  private retry(run: () => void): void {
+  /** Charges the budget from the start of the failing attempt or stall. */
+  private retry(run: () => void, began = Date.now()): void {
     this.clearRetry();
     const now = Date.now();
-    this.outageAt ??= now;
+    this.outageAt ??= Math.min(now, began);
     const remaining = DICTATION_RECONNECT_MS - this.spentMs - (now - this.outageAt);
     if (remaining <= 0) { this.exhausted = true; void this.recover(); return; }
     this.setReconnecting(true);
@@ -519,10 +544,11 @@ export class DictationSession {
 
   private async uploadSegment(through: number): Promise<void> {
     const abort = new AbortController();
+    const began = Date.now();
     const generation = ++this.segmentGeneration;
     const owned = () => this.segment?.generation === generation && !this.ending && !this.ended;
     this.segment = { abort, generation };
-    const timer = window.setTimeout(() => abort.abort(), DICTATION_ATTEMPT_MS);
+    const timer = window.setTimeout(() => abort.abort(), DICTATION_SEGMENT_MS);
     try {
       const form = new FormData(); form.append("file", this.wav(through), "dictation.wav"); form.append("language", this.callbacks.language);
       const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: abort.signal });
@@ -540,7 +566,7 @@ export class DictationSession {
     } catch {
       if (!owned()) return;
       this.segment = null;
-      this.retry(() => this.maybeSegment());
+      this.retry(() => this.maybeSegment(), began);
     } finally { window.clearTimeout(timer); }
   }
 

@@ -37,7 +37,7 @@ const { NextRequest } = await import("next/server");
 const { POST } = await import("@/app/api/spawn/route");
 const credentials = await import("./claudeCredentials");
 const originalReadCredentials = credentials.readClaudeCredentials;
-const originalReplaceCredentials = credentials.replaceClaudeCredentials;
+const originalReplaceCredentials = credentials.replaceClaudeCredentialsAsync;
 const filePorts = { platform: "linux", security: () => { throw new Error("unexpected Keychain access"); } };
 const readFileCredentials = (home: string) => originalReadCredentials(home, filePorts);
 let restoreCredentials = () => {};
@@ -48,9 +48,10 @@ const admissionCleanups: (() => Promise<void>)[] = [];
 // on the runner's Keychain latency, even when the requested item is absent.
 beforeEach(() => {
   const reader = spyOn(credentials, "readClaudeCredentials").mockImplementation(readFileCredentials);
-  const writer = spyOn(credentials, "replaceClaudeCredentials").mockImplementation((home, expected, document) =>
+  const asyncReader = spyOn(credentials, "readClaudeCredentialsAsync").mockImplementation(async home => readFileCredentials(home));
+  const writer = spyOn(credentials, "replaceClaudeCredentialsAsync").mockImplementation((home, expected, document) =>
     originalReplaceCredentials(home, expected, document, filePorts));
-  restoreCredentials = () => { reader.mockRestore(); writer.mockRestore(); };
+  restoreCredentials = () => { reader.mockRestore(); asyncReader.mockRestore(); writer.mockRestore(); };
 });
 
 /** Join outstanding admission work before restoring shared hooks or state.
@@ -211,6 +212,57 @@ test("production Claude health selection keeps fallback behind every healthy pri
   }
 });
 
+test("capacity-ranked Claude context selection keeps verified fallback headroom over stale primary health", async () => {
+  const { createManagedClaudeAccount } = await import("./claude");
+  const { accountProjectBindings, bindAccountToProject } = await import("./projectBindings");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { resolveHealthySpawnAccount } = await import("./manager");
+  removeStateDir();
+  const project = "repo-context-capacity-health";
+  const now = NOW;
+  // The health pass keeps the original Date.now; token expiry follows that clock.
+  const wallClock = Date.now();
+  const nowSpy = spyOn(Date, "now").mockReturnValue(now);
+  let primary!: ClaudeAccount;
+  let fallback!: ClaudeAccount;
+  const fetchBefore = globalThis.fetch;
+  try {
+    primary = createManagedClaudeAccount("account-primary", undefined, { id: "account-primary" });
+    fallback = createManagedClaudeAccount("account-fallback", undefined, { id: "account-fallback" });
+    for (const [candidate, token] of [[primary, "primary-token"], [fallback, "fallback-token"]] as const) {
+      fs.writeFileSync(path.join(candidate.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
+        ["access" + "Token"]: token, expiresAt: Math.max(now, wallClock) + 3_600_000,
+      } }), { mode: 0o600 });
+    }
+    bindAccountToProject("claude", primary.id, project, () => new Date(NOW).toISOString());
+    bindAccountToProject("claude", fallback.id, project, () => new Date(NOW).toISOString(), true);
+    const registry = agentRegistry();
+    const reset = Math.floor(now / 1000) + 3600;
+    const observation = (accountId: string, usedPercent: number, observedAt: number) => ({
+      engine: "claude" as const, accountId, authenticated: true,
+      authCheckedAt: new Date(observedAt).toISOString(), observedAt: new Date(observedAt).toISOString(), bootId: "context-capacity-health",
+      limits: { session: { usedPercent, resetsAt: reset },
+        weekly: { usedPercent, resetsAt: reset + 3600 }, plan: "max", capturedAt: Math.floor(observedAt / 1000) },
+      provenance: { source: "live" as const, reason: null, staleSince: null },
+    });
+    registry.recordQuotaObservations([
+      observation(primary.id, 12, now - 10 * 60_000), observation(fallback.id, 45, now),
+    ]);
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get("authorization");
+      return token === "Bearer primary-token" ? new Response(null, { status: 503 })
+        : Response.json({ five_hour: { utilization: 0.45, resets_at: new Date(reset * 1000).toISOString() },
+          seven_day: { utilization: 0.45, resets_at: new Date((reset + 3600) * 1000).toISOString() } });
+    }) as typeof globalThis.fetch;
+    const selection = await resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery");
+    expect(selection.accountId).toBe(fallback.id);
+  } finally {
+    nowSpy.mockRestore();
+    globalThis.fetch = fetchBefore;
+    removeStateDir();
+  }
+});
+
 for (const primaryHealth of ["current", "last-known", "unavailable"] as const) {
   test(`Claude health ranks a ${primaryHealth} primary before fallback preference`, async () => {
     const primary = account("zzz-primary", NOW + 60_000);
@@ -245,7 +297,7 @@ for (const kind of ["legacy", "managed"] as const) {
   for (const uncertainty of ["discovery", "metadata"] as const) {
     test("production spawn caller refuses " + kind + " requested account uncertainty at " + uncertainty, async () => {
       const store = await import("./claudeCredentials");
-      const read = spyOn(store, "readClaudeCredentials").mockImplementation(readFileCredentials);
+      const read = spyOn(store, "readClaudeCredentialsAsync").mockImplementation(async home => readFileCredentials(home));
       const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
       const { resolveHealthySpawnAccount } = await import("./manager");
       removeStateDir();
@@ -254,11 +306,11 @@ for (const kind of ["legacy", "managed"] as const) {
       const fallback = createManagedClaudeAccount("Account B");
       const document = { claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 3600_000 } };
       let requestedReads = 0;
-      read.mockImplementation((home) => {
+      read.mockImplementation(async home => {
         if (home === requested.home) {
           requestedReads += 1;
-          // The manager discovers the catalog twice before metadata is read.
-          if (uncertainty === "discovery" || requestedReads > 2) return { state: "unknown" };
+          // One catalog discovery precedes the metadata read.
+          if (uncertainty === "discovery" || requestedReads > 1) return { state: "unknown" };
         }
         if (home === requested.home || home === fallback.home) return { state: "present", source: "keychain", document };
         return { state: "absent" };
@@ -271,7 +323,7 @@ for (const kind of ["legacy", "managed"] as const) {
         expect("error" in outcome).toBe(true);
         expect((outcome as { error: Error }).error.name).toBe("ClaudeCredentialUnavailableError");
         expect((outcome as { error: Error }).error.message).toContain("credential store is unavailable");
-        expect(requestedReads).toBe(uncertainty === "discovery" ? 2 : 3);
+        expect(requestedReads).toBe(uncertainty === "discovery" ? 1 : 2);
 
         // Prove the alternate account really can pass the production caller.
         const healthy = await resolveHealthySpawnAccount("claude", fallback.id);
@@ -279,11 +331,11 @@ for (const kind of ["legacy", "managed"] as const) {
         expect(healthy.requestedAdmission).toMatchObject({ kind: "admissible", basis: "current" });
 
         // Proven absence retains the existing fallback behavior.
-        read.mockImplementation((home) => home === fallback.home
+        read.mockImplementation(async home => home === fallback.home
           ? { state: "present", source: "keychain", document } : { state: "absent" });
         expect((await resolveHealthySpawnAccount("claude", requested.id)).accountId).toBe(fallback.id);
 
-        read.mockReturnValue({ state: "unknown" });
+        read.mockResolvedValue({ state: "unknown" });
         await expect(resolveHealthySpawnAccount("claude")).rejects.toThrow("credential store is unavailable");
       } finally {
         read.mockRestore();
@@ -298,7 +350,7 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
   for (const phase of ["discovery", "metadata", "probe", "refresh", "probe-before-refresh"] as const) {
     test("production caller keeps " + healthyKind + " healthy despite unrelated " + kind + " uncertainty at " + phase, async () => {
       const store = await import("./claudeCredentials");
-      const read = spyOn(store, "readClaudeCredentials").mockReturnValue({ state: "absent" });
+      const read = spyOn(store, "readClaudeCredentialsAsync").mockResolvedValue({ state: "absent" });
       const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
       const { resolveHealthySpawnAccount } = await import("./manager");
       removeStateDir();
@@ -315,21 +367,20 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
         ["refresh" + "Token"]: crypto.randomUUID(),
         expiresAt: expiry,
       } };
-      read.mockImplementation((home) => {
+      read.mockImplementation(async home => {
         if (home !== uncertain.home && home !== healthy.home) return { state: "absent" };
         if (home === healthy.home && !healthyPresent) return { state: "absent" };
         const count = (reads.get(home) ?? 0) + 1;
         reads.set(home, count);
-        // Two catalog reads precede metadata. Probe/refresh first re-read the
-        // catalog under the mutation lock, then read this account's store.
-        const threshold = phase === "discovery" ? 0 : phase === "metadata" ? 2 : 3;
+        // Catalog discovery and metadata precede the probe and refresh.
+        const threshold = phase === "discovery" ? 0 : phase === "metadata" ? 1 : 2;
         if (injectUnknown && home === uncertain.home && count > threshold) {
           injectedReads += 1;
           return { state: "unknown" };
         }
         // Expired at metadata, then concurrently rotated before refresh. This
         // exercises the real refresh lock, store read and subsequent live probe.
-        const expired = (phase === "refresh" || (phase === "probe-before-refresh" && home === healthy.home)) && count <= 3;
+        const expired = (phase === "refresh" || (phase === "probe-before-refresh" && home === healthy.home)) && count <= 2;
         return { state: "present", source: "keychain", document: {
           claudeAiOauth: { ...document.claudeAiOauth, expiresAt: expired ? Date.now() - 60_000 : expiry },
         } };
@@ -348,7 +399,8 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
         const selected = await resolve(healthy.id);
         expect(selected.accountId).toBe(healthy.id);
         expect(selected.requestedAdmission).toMatchObject({ kind: "admissible", basis: "current" });
-        if (phase !== "refresh") expect(injectedReads).toBeGreaterThan(0);
+        if (phase === "discovery" || phase === "metadata") expect(injectedReads).toBeGreaterThan(0);
+        else expect(injectedReads).toBe(0);
 
         // Automatic routing exercises the aggregate refresh pass as well as
         // proving the unknown candidate cannot win an unpinned selection.
@@ -384,7 +436,7 @@ for (const state of ["unknown", "unsafe", "absent"] as const) {
       const project = "repo-credential-diagnosis";
       if (scope !== "unbound") expect(bindAccountToProject("claude", scope === "allowed" ? "default" : "not-listed", project,
         () => new Date(NOW).toISOString()).ok).toBe(true);
-      const read = spyOn(credentials, "readClaudeCredentials").mockReturnValue({ state });
+      const read = spyOn(credentials, "readClaudeCredentialsAsync").mockResolvedValue({ state });
       const readsBefore = providerReads;
       try {
         await expect(resolveHealthySpawnAccount("claude", undefined, project)).rejects.toMatchObject({
@@ -766,32 +818,33 @@ test.each(["revision", "busy"] as const)("automatic bound-project admission pres
 test("concurrent admissions coalesce refresh validation for one account", async () => {
   const expired = account("concurrent", NOW - 1);
   let refreshCalls = 0;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
   const dependencies = {
     now: () => NOW,
     probe: async () => unavailable(),
     refresh: async () => {
       refreshCalls += 1;
-      await held;
+      entered.resolve();
+      await held.promise;
       return current();
     },
   };
 
   const first = selectHealthyClaudeAccount([expired], expired.id, dependencies);
   const second = selectHealthyClaudeAccount([expired], expired.id, dependencies);
-  await Promise.resolve();
-  await Promise.resolve();
-
   const cleanup = admissionCleanup(async () => {
-    release();
+    held.resolve();
     await Promise.allSettled([first, second]);
   }, () => {});
   try {
+    await Promise.race([entered.promise, first, second]);
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(refreshCalls).toBe(1);
-    release();
+    held.resolve();
     expect((await first).account.id).toBe(expired.id);
     expect((await second).account.id).toBe(expired.id);
+    expect(refreshCalls).toBe(1);
   } finally { await cleanup(); }
 });
 
@@ -1093,7 +1146,7 @@ for (const change of ["rotation", "removal", "unreadable", "probe unreadable"] a
     claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 },
   } };
   let reachedProbe = false;
-  const reader = spyOn(store, "readClaudeCredentials").mockImplementation(home => {
+  const reader = spyOn(store, "readClaudeCredentialsAsync").mockImplementation(async home => {
     if (change === "probe unreadable" && home === pin.home && new Error().stack?.includes("fetchClaudeLimits")) {
       reachedProbe = true;
       credential = { state: "unknown" };

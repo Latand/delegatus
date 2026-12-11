@@ -363,7 +363,7 @@ test("stall: a committed turn whose transcript never arrives replaces the socket
   second.turn("item_tail", "кінець");
   expect(await stopped).toBe(""); expect(commits).toEqual([...expected, "кінець"]);
   expect(errors).toEqual([]); expect(uploads).toHaveLength(0);
-  expect(traces.at(-1)).toMatchObject({ provider: "openai", path: "live", reconnects: 1, outcome: "complete" });
+  expect(traces.at(-1)).toMatchObject({ provider: "openai", path: "live", reconnects: 1, retireReasons: ["stall"], outcome: "complete" });
 });
 
 test("Stop: a drop while the last turn transcribes recovers that turn's audio through batch", async () => {
@@ -399,7 +399,7 @@ test("reconnect: an error frame replaces the socket, which receives only the aud
   first.turn("item_x", "stale"); expect(commits).toEqual(["перше"]);
   const stopped = current.stop(); await tick(); second.turn("item_c", "друге");
   expect(await stopped).toBe(""); expect(commits).toEqual(["перше", "друге"]); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
-  expect(traces.at(-1)).toMatchObject({ provider: "openai", reconnects: 1, outcome: "complete" });
+  expect(traces.at(-1)).toMatchObject({ provider: "openai", reconnects: 1, retireReasons: ["provider-error"], providerErrorCode: null, outcome: "complete" });
 });
 
 test("fallback: when every socket fails, the retained audio is transcribed through batch once the budget is spent", async () => {

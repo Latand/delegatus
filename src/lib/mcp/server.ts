@@ -16,7 +16,7 @@ import { blockingWaitRole } from "@/lib/blockingWaits";
 import { shortIdsInAnswer, shortenHashesInText } from "@/lib/shortIds";
 import { normalizeShortIdArgs } from "./shortIdArgs";
 import { withMcpPageCursors, bindMcpPageCursorResult, mcpPageCursorCaller, MCP_PAGE_CURSOR_TOOLS, MCP_PAGE_CURSOR_DESCRIPTION, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS } from "./pageCursors";
-import { relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
+import { ownerHistoryFiltersSchema, relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
 import { relayServiceToolsSchema } from "@/lib/externalRelay/ownerServiceTools";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { runWithNativeCallProof } from "@/lib/attention/nativeCallProof";
@@ -37,6 +37,7 @@ import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
+import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
@@ -89,6 +90,29 @@ import { MCP_TOOL_CATALOG_CAPABILITY } from "./toolCatalog";
 import { proposalSchema as voiceToolProposalSchema } from "@/lib/voiceTools/contracts";
 
 export const MCP_SERVER_NAME = "viewer";
+
+/** Durable MCP replies can predate receipt scrubbing. Re-project Telegram
+    failure details on fresh answers and receipt replays alike. */
+function safePrototypeTelegramReceipts(value: unknown, seen = new WeakMap<object, unknown>(), depth = 0): unknown {
+  if (!value || typeof value !== "object" || depth > 32) return value;
+  const prior = seen.get(value);
+  if (prior) return prior;
+  if (Array.isArray(value)) {
+    const output: unknown[] = [];
+    seen.set(value, output);
+    for (const item of value) output.push(safePrototypeTelegramReceipts(item, seen, depth + 1));
+    return output;
+  }
+  const source = value as Record<string, unknown>;
+  const output: Record<string, unknown> = {};
+  seen.set(value, output);
+  for (const [key, item] of Object.entries(source)) {
+    output[key] = key === "telegramPost" && item && typeof item === "object"
+      ? safeTelegramPost(item as import("@/lib/prototypeReview/types").PrototypeTelegramPost)
+      : safePrototypeTelegramReceipts(item, seen, depth + 1);
+  }
+  return output;
+}
 
 /** Flow tools left the tool list with the flow engine. A session that still
     holds the old list gets one clear answer naming the tools that replace
@@ -365,15 +389,33 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
  * never received once (#3786). The cached unknown used to answer every
  * repeat, so the caller never learned what the route already knew.
  *
- * Seat rotation stays out: its project is named by a display name that can
- * come to mean another project between the two calls, so a second dispatch
- * could rotate a seat the first call never addressed.
+ * Seat rotation is not listed: its project is named by a display name that
+ * can come to mean another project between the two calls. It recovers through
+ * {@link rotationOutcomeOpen} instead, where the repeat carries the canonical
+ * project its first answer recorded and the rotation route refuses a key that
+ * already names another project's seat change.
  */
 const VIEWER_CLAIMED_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   "telegram_bot_send",
   "telegram_bot_send_media",
   "telegram_bot_send_document",
 ]);
+
+/**
+ * A rotate_orchestrator answer that settled no rotation yet: an accepted launch
+ * whose successor has not seated, or an interrupted or unknown outcome. Its
+ * same-key repeat asks the Viewer again instead of answering from the cache.
+ * The rotation route replays the durable seat intent under the same key, and
+ * refuses a key that already names another project, so the repeat reaches the
+ * seat the first call addressed or nothing. A refusal and a finished rotation
+ * stay cached; a stuck-intent close is idempotent in the route itself.
+ */
+function rotationOutcomeOpen(args: McpToolArgs, result: McpToolResult): boolean {
+  if (args.closeStuckIntent !== undefined) return false;
+  if (result.ok) return result.pending === true || result.code === "rotation_launch_pending";
+  return result.code === "call_interrupted"
+    || result.code === "outcome_unknown" && isRecord(result.details) && result.details.outcome === "unknown";
+}
 
 function interruptedCallIsRecoverable(toolName: McpToolName, args: McpToolArgs): boolean {
   if (INTERRUPTED_RECOVERABLE_TOOLS.has(toolName)) return true;
@@ -3071,6 +3113,9 @@ export function createMcpToolService(
         ? undefined
         : Math.max(0, context.deadlineAt - Date.now());
       const finish = (result: McpToolResult, outcome: McpTimingOutcome, unfinishedAgeMs?: number): McpToolResult => {
+        if (typedTool === "read_prototype_review" || typedTool === "resend_prototype_review_telegram") {
+          result = safePrototypeTelegramReceipts(result) as McpToolResult;
+        }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can
@@ -3885,14 +3930,18 @@ export function createMcpToolService(
         const appendBinding = claim.kind === "fresh" ? localBinding
           : claim.kind === "pending" && claim.record?.stage === "dispatching" ? claim.record.binding : undefined;
         const appendGeneration = appendCaller && appendBinding?.taskAppendCaller === appendCaller ? appendBinding.claimGeneration : undefined;
-        if (claim.kind === "pending" && !appendGeneration && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
+        // An unsettled rotation recovers through the Viewer under its original
+        // project and seat key; see rotationOutcomeOpen.
+        const rotationRecovery = typedTool === "rotate_orchestrator" && effectiveArgs.closeStuckIntent === undefined
+          && (claim.kind === "pending" || claim.kind === "replay" && rotationOutcomeOpen(effectiveArgs, claim.result));
+        if (claim.kind === "pending" && !appendGeneration && !rotationRecovery && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
           unfinishedAgeMs = claim.unfinishedAgeMs;
           return interruptedAnswer();
         }
         // Historical interruption answers establish no execution outcome, even
         // when an older adapter persisted the answer itself.
-        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted") {
+        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted" && !rotationRecovery) {
           outcome = "pending";
           return interruptedAnswer();
         }
@@ -3927,7 +3976,8 @@ export function createMcpToolService(
             "This legacy file-send approval receipt is retired. Inspect the destination before starting a new send; this replay will not send the file.",
             false, true, { outcome: "unknown", nextAction: "inspect-destination" });
         }
-        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport) {
+        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport
+          && !rotationRecovery) {
           const replayStartedAt = performance.now();
           const replayed = { ...claim.result, replayed: true };
           phaseDurations.replay = performance.now() - replayStartedAt;
@@ -4018,7 +4068,11 @@ export function createMcpToolService(
             }
             return boardReadFailure(typedTool, effectiveArgs, error);
           }
-          const payload = await bindings[typedTool](effectiveArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
+          /* The repeat of an accepted rotation addresses the canonical project
+             its first answer recorded, whatever the name resolves to now. */
+          const dispatchArgs = rotationRecovery && claim.kind === "replay" && claim.result.ok && typeof claim.result.project === "string"
+            ? { ...effectiveArgs, project: claim.result.project } : effectiveArgs;
+          const payload = await bindings[typedTool](dispatchArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
                 && typeof claim.result.deploymentId === "string" && typeof claim.result.revision === "string"
@@ -4432,7 +4486,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   get_orchestrator: "Read a project's designated orchestrator: designation, health and activity, model and prompt version, transcript size, message/tool/compaction counts, context usage against its model's configured window (clearly labelled when estimated), predecessor lineage, and a bounded rotation recommendation — STRONGLY_RECOMMEND_ROTATION once usage reaches the configured threshold. Compact by default: the seat record without its mandate and role table, and counts for intentHistory and lineage; full:true returns them whole. Words only: it never rotates, creates, or interrupts anything itself.",
   create_orchestrator: "Create a project's orchestrator or adopt one eligible registered conversation: designate it as the project's selected orchestrator and deliver the approved versioned mandate (editable). Idempotent by clientRequestId.",
   send_message_to_orchestrator: [
-    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to queue the delivery as the wake.",
+    "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary.",
     "A designated orchestrator seat may relay to another project's designated seat. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
     "Only a live owner-tier relay may omit project. The Viewer uses the project configured for the relay target and requires its designated seat. For explicit cross-project requests or report replies, pass the intended project. When the project cannot be resolved, ask the owner which project should receive the request.",
     "For a shared project, pass machine as the linked machine label, install id or prefix; get_orchestrator names linkedSeats. Both machines must support seat messages. Unshared, revoked, unreachable and older peers are refused with project_not_linked, link_revoked, peer_unreachable or peer_cannot_relay. Only the shared project's seat sends remotely. Replies use the same tool back to the sending machine. A remote operationId has prefix seatmsg_; message_receipt reports queued, accepted or refused.",
@@ -4467,7 +4521,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`overrides` writes, in the shape of the PUT: `{ [roleId]: { config?, variants? } }`, where a full `{ engine, model, effort }` sets a row and `null` resets it to the shipped default; an absent key is left alone, and `promptScaffold: null` restores the shipped prompt text (a scaffold cannot be set from here). Example: `{ builder: { config: { engine: \"claude\", model: \"claude-sonnet-5-5\", effort: \"high\" } }, reviewer: { config: null } }`.",
     "Only the designated orchestrator seat and the operator's own session write; any other caller reads, and its write is refused with `role_presets_write_refused` before anything else is checked.",
     "The whole write is refused, and nothing is stored, when a row names an engine, model or effort outside the launch catalogue (`role_presets_invalid`, with the offending `violations` and `choices`) or when `expectedRevision` is not the current revision (`role_presets_stale_revision`, carrying the current registry to resend against). `expectedRevision` is optional.",
-    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "No role or variant moves onto the Antigravity engine (Gemini) on its own say-so: a write that would is refused whole with `role_presets_antigravity_unconfirmed`, naming the rows. Ask the operator; only after they confirm that move for those rows, resend with `confirmAntigravity` listing them. A row already on Antigravity may change its model or effort without it; moves between Claude and Codex need nothing.",
   ].join(" "),
   voice_tools: "Manage proposed voice-only MCP servers: list, status, propose or remove. Every agent, delegated workers included, may propose. Proposals execute nothing. Credentials are entered only in the voice settings. Only the operator browser may dry-run, approve, reject, configure or remove; MCP remove always refuses with voice_tools_operator_required. After proposing, direct the operator to the voice settings to run and review the probe. Commands are bun or uv; environment variables may not choose the launch (PATH, HOME, LD_*, NODE_OPTIONS, BUN_*, UV_*, PYTHON*, XDG_*); a package launch (bun x, uv tool run) sets no cwd and accepts only a registry package name with an optional version (npm @version or @tag, Python ==version); local scripts require an entryFile pin; HTTP URLs are loopback or HTTPS. Pinned changes return an approved server to pending.",
   grant_agent_browser_access: "Place Delegatus's saved agent browser-check member in the workspace holding your designated seat's own project, with role member, on the operator's authority. Only the currently designated seat itself may call. Identity comes from the server's saved browser login; missing, expired or revoked logins refuse. Omit workspaceId to resolve it automatically, or assert that exact workspace. Another member, workspace or role is refused. Repeats are idempotent and changes are recorded in team activity. Existing workspace managers can reverse the grant through the usual membership controls.",
@@ -4521,8 +4576,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   relay_trusted_requesters: "Manage trusted requesters for one relay target. The installation operator's own conversation can list entries and propose start_enrolment, confirm, decline or remove. Use the exact entry id from list. A proposal returns a single-use path to open on the Delegatus board. The signed-in owner reviews and approves it there. The enrolment code is shown in the owner browser after approval.",
   relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list, create, check status, cancel, generate portraits, and choose a photo. On an open request, avatar takes requestId and an optional prompt and starts a background job. Call avatar with the returned jobId and wait:true to check for ready previews. Use set_photo with requestId and one returned candidate, a file under the Viewer host's document roots, or none:true. Set the photo before giving the owner the Telegram link to confirm. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel, avatar starts and set_photo.",
   relay_owner_history: [
-    "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them; action messages reads one page for chat and today or inclusive from/to dates. The existing owner-tools switch defaults OFF. The operator's stored time zone is sent to Celestia. Messages are oldest first; sentAt is when Celestia stored them. A short page may continue: pass nextCursor alone as cursor, retaining the original dates and zone; nextCursor null ends the range. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
+    "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them. action messages reads one page for chat in the operator's stored time zone. Use inclusive from/to dates, or supply since (inclusive send time) or sinceMessageId (exclusive message ID), one lower bound at a time. Bounds intersect any date range. With a lower bound and no dates, the end time is fixed by the first request. With no dates or lower bound, request today. order defaults to oldest-first; use newest-first to read from the end. topicId selects one forum topic. To continue, pass action messages and nextCursor as cursor. The cursor carries the original filters, dates and time zone. nextCursor null ends the range. The owner-tools switch defaults OFF. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
     "action media takes chat, messageId and optional directory: pass your LLV_EVIDENCE_DIR, an existing directory under the installation's evidence root; the default is evidence/relay-media. It streams one photo, document or video through the paired service, up to 2 GiB, and returns done with path, kind, mimeType, size and SHA-256 only after verification. Repeat the identical call on in_progress to join the same job. not_offered means the paired service must implement relay_owner_media first; too_large names the limit and how to lift it. Files, their contents and original names stay private to this conversation: never copy them into reports, messages to other agents, tasks, commits, pull requests, issues, lessons, Telegram hand-off folders or other chats.",
+    "For messages and media, not_in_owner_chat means the selected Celestia clone is not in the Telegram group.",
     "Use history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A report may say the answer is in this conversation.",
   ].join(" "),
   telegram_bot_reactions: [
@@ -4539,7 +4595,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to allowlisted chats. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
     "`storedSince` is the oldest stored message; nothing older exists locally. Every answer carries `limits` and the chat's `visibilityNote`, which says whether the bot sees every message there.",
   ].join(" "),
-  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically.",
+  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically. With closeStuckIntent it rotates nothing and closes the stuck pending intent instead.",
 };
 
 const clientRequestIdSchema = z.string().min(1).describe("Stable idempotency key for this logical call. Copy it unchanged for uncertain execution and retry with identical arguments or the tool's recovery read. To correct a refused call, change its payload under a new key only after proving no effect. Use a distinct key for each distinct new operation.");
@@ -5453,7 +5509,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     recoveryOnly: recoveryOnlySchema,
     project: z.string().min(1).optional().describe("Project key, display name or repository name. Required except on a verified owner relay using its configured project. Ambiguous or unknown projects are refused."),
     machine: z.string().min(1).optional().describe("Linked machine label, install id or 8-hex prefix for this shared project; omit for the local seat."),
-    urgent: z.boolean().optional().describe("Legatus only. Queue this as the recipient’s next wake. Omit to include it in the ordinary wake agenda."),
+    urgent: z.boolean().optional().describe("Legatus only. Send directly to the seat at its next turn boundary. Omit to include it in the ordinary wake agenda."),
     text: z.string().min(1).describe("The message. The recipient is resolved server-side; a dead session is resumed, a missing one created first."),
   }).passthrough(),
   ask_orchestrator_in_parallel: z.object({
@@ -5474,6 +5530,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     model: z.string().optional(),
     effort: z.string().optional().describe("Reasoning effort for the successor; round-trips into its spawn like create_orchestrator's."),
     accountId: z.string().optional(),
+    closeStuckIntent: z.object({
+      clientRequestId: z.string().min(1).describe("The pending intent's own clientRequestId, from get_orchestrator."),
+      seatEpoch: z.number().int().describe("The pending intent's seatEpoch, from get_orchestrator."),
+      reason: z.string().trim().min(1).max(400).describe("Why it is closed; recorded as the intent's terminal error."),
+    }).strict().optional().describe("Instead of rotating: close the project's stuck pending seat intent, moving it to history as terminal_error with reason. Only the operator, Legatus or the project's own seat; refused while its launch is live."),
   }).passthrough(),
   claude_cloud_task: z.object({ action: z.enum(["read", "prepare"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
@@ -5551,6 +5612,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("The mapping change, keyed by role id. Omit to read the registry. Engine and model must be in the launch catalogue and the effort valid for them, or the whole write is refused."),
     expectedRevision: z.string().trim().min(1).optional()
       .describe("The registry revision this change was made against; a stale one is refused with the current registry. Only with overrides."),
+    confirmAntigravity: z.array(z.string().trim().min(1).max(64)).max(64).optional()
+      .describe("Row keys (builder, builder:frontend) the operator explicitly confirmed moving onto Antigravity (Gemini). Send it only after the operator said yes to that move for those rows; without it a write that moves a row onto Antigravity is refused. Only with overrides."),
     detail: z.boolean().optional()
       .describe("true: a read also carries each role's shipped values, whether its prompt is overridden, and the launch choices. Ignored with overrides."),
   }).passthrough(),
@@ -5664,6 +5727,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     action: z.enum(["groups", "messages", "media"]), chat: z.string().optional(), from: z.string().optional(), to: z.string().optional(),
     messageId: z.number().int().min(1).max(2147483647).optional(), directory: z.string().max(4096).optional(),
     cursor: z.string().max(400).optional(), limit: boundedNumericInput("relay_owner_history", "limit"),
+    ...ownerHistoryFiltersSchema.shape,
   }),
   telegram_bot_messages: z.object({
     clientRequestId: clientRequestIdSchema,

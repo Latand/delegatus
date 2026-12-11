@@ -11,11 +11,26 @@ export const DICTATION_RECONNECT_DELAYS_MS: readonly number[] = [1_000, 2_000, 4
 /** Audio held before the provider confirms it while the connection is healthy:
  * one live utterance still waiting for its endpoint, or one batch segment. */
 export const DICTATION_UNCONFIRMED_SECONDS = 60;
+/** Client deadline for minting a live token. */
+export const DICTATION_TOKEN_MS = 10_000;
+/** Client deadline for a live socket to open. */
+export const DICTATION_CONNECT_MS = 10_000;
+/** Time before probing a quiet Soniox socket or retiring a stalled OpenAI turn. */
+export const DICTATION_STALL_MS = 15_000;
+/** A probed connection that still answers nothing within this long is stalled and replaced. */
+export const DICTATION_PROBE_MS = 5_000;
+/** Client deadline for one batch segment upload. */
+export const DICTATION_SEGMENT_MS = 30_000;
 /** The longest single attempt that can still be running when the budget runs
- * out: a batch segment upload. A live connect has a shorter deadline. */
-export const DICTATION_ATTEMPT_MS = 30_000;
-/** Seconds of audio the buffer holds: the unconfirmed audio at the moment of
- * the drop, the whole retry budget and the last attempt's deadline. */
+ * out: a segment upload, or a live reconnect that mints a token, connects and
+ * then answers nothing through the stall wait and its probe. */
+export const DICTATION_ATTEMPT_MS = Math.max(DICTATION_SEGMENT_MS,
+  DICTATION_TOKEN_MS + DICTATION_CONNECT_MS + DICTATION_STALL_MS + DICTATION_PROBE_MS);
+/** Seconds of audio the buffer holds: the unconfirmed audio when the failure
+ * began, the whole retry budget and the longest attempt that can start inside
+ * it. The outage clock starts when the failing attempt or stall began, so an
+ * attempt starts no later than the budget's end and fails no later than its
+ * own deadline after that, before the buffer fills. */
 export const DICTATION_BUFFER_SECONDS = DICTATION_UNCONFIRMED_SECONDS + (DICTATION_RECONNECT_MS + DICTATION_ATTEMPT_MS) / 1000;
 /** The recorder keeps 16-bit mono PCM: two bytes per sample. */
 export const DICTATION_BYTES_PER_SAMPLE = 2;

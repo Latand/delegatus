@@ -47,7 +47,7 @@ import { codexModelSupportsImages, defaultModelFor, modelFromBody, validateLaunc
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordMessageAuthor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadiness, type EngineReadiness } from "@/lib/accounts/engineConnection";
+import { ENGINE_NOT_CONNECTED, engineNotConnectedDetails, engineNotConnectedMessage, engineReadinessAsync, type EngineReadiness } from "@/lib/accounts/engineConnection";
 import { assertDarwinStructuredRuntime } from "@/lib/proc/darwinIdentity";
 import { spawnAdmissionBodyDigest, spawnContentDigest, spawnParentSelector, spawnRequestDigests } from "@/lib/agent/spawnIdentity";
 import { resolveSpawnLineageOffLoop, SpawnParentError } from "@/lib/agent/spawnParent";
@@ -78,7 +78,8 @@ import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
+import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
@@ -221,7 +222,7 @@ export interface SpawnCommandDependencies {
   /** Whether an engine's command resolves and it has a signed-in account
       (#1876). A role-shaped launch onto an engine that is not ready is refused
       before any receipt exists; absent means no check. */
-  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness;
+  engineReadiness?(engine: AgentEngine, project: string | null): EngineReadiness | Promise<EngineReadiness>;
   /** Why a Copilot launch cannot start here (the CLI is missing), or null.
       Injected by tests; production probes the binary. */
   copilotBinaryGap?(): string | null;
@@ -237,8 +238,11 @@ export interface SpawnCommandDependencies {
   /** Trusted automatic target restriction, checked under the account lock
       immediately before a fresh launch receipt is reserved. */
   assertAccountAdmission?(accountId: string): void;
+  /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
+  seatRecovery?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
+  assertLaunchReservation?(): void;
   prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
 }
 
@@ -268,7 +272,7 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
     .flatMap(pipeline => pipeline.taskIds))],
 
   recordOperatorRequest,
-  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadiness(engine, project) : "connected",
+  engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadinessAsync(engine, project) : "connected",
 };
 
 /** Record a request-bound pre-reservation refusal. The shared durable fence is
@@ -505,9 +509,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (diskCleaner && body.allowSubagents === true) return refuse("disk cleaner cannot enable subagents");
   /* #1876: a role's launch onto an engine nobody is signed in to is refused in
      words, before a receipt exists, and never moved onto the other engine. */
-  const readiness = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
+  const readinessCheck = role.value && (engine === "claude" || engine === "codex" || engine === "antigravity")
     ? dependencies.engineReadiness?.(engine, typeof body.project === "string" ? body.project : null) ?? "connected"
     : "connected";
+  const readiness = readinessCheck instanceof Promise ? await readinessCheck : readinessCheck;
   if (role.value && (engine === "claude" || engine === "codex" || engine === "antigravity") && readiness !== "connected") {
     const refusal = { role: role.value.role, engine, reason: readiness };
     const error = engineNotConnectedMessage(refusal);
@@ -1010,7 +1015,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ...(explicitProject ? { project: explicitProject } : {}),
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
-      try { return await registry.beginSpawnRequestAsync(request, guard); }
+      try { return await registry.beginSpawnRequestAsync(request, () => {
+        dependencies.assertLaunchReservation?.();
+        guard?.();
+      }); }
       catch (error) {
         // Reservation and deferred task membership share the same retryable
         // admission response. Later launch failures keep their own handling.
@@ -1070,11 +1078,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       }
     };
     let account: HealthySpawnAccountResolution;
+    const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
-        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model, launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined);
+        : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking);
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1269,6 +1279,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.accountId !== account.accountId || current.kind !== account.kind
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
+        }
+        if (ranking && (engine === "claude" || engine === "codex")) {
+          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.();
@@ -1584,7 +1600,33 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
             /* The durable registry receipt remains available during runtime resynchronization. */
           }
         }
-        const admission = (await registry.deliveryWriteOrBusy({ label: "registry.claimStartingStructuredSpawn" }, registry.claimStartingStructuredSpawn.bind(registry, receipt.launchId)));
+        /* A reservation nothing ever dispatched starts its launch from here, so
+           it passes the same trusted admission a fresh one did: an account or
+           replacement guard that refused after membership committed must not
+           be skipped by the same-key replay that claims the custody it
+           released. The guard and the claim share the account lock. */
+        const current = registry.spawnReceipt(receipt.launchId) ?? receipt;
+        const fromScratch = (candidate: SpawnReceipt) => registry.spawnReceiptDispatchStranded(candidate);
+        const commitReplayAdmission = fromScratch(current)
+          ? await dependencies.prepareAccountAdmission?.(account.accountId) : undefined;
+        const revalidate = () => {
+          const latest = registry.spawnReceipt(receipt.launchId);
+          if (!latest || !fromScratch(latest)) return;
+          if (!fromScratch(current)) throw new AccountAdmissionChangedError();
+          dependencies.assertLaunchReservation?.();
+          if (ranking && (engine === "claude" || engine === "codex")) {
+            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
+            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+          }
+          dependencies.assertAccountAdmission?.(account.accountId);
+          commitReplayAdmission?.();
+        };
+        const claimed = await registry.accountMutationWrite("spawn replay dispatch admission",
+          () => registry.claimStartingStructuredSpawn(receipt.launchId), revalidate);
+        if (!claimed.acquired) throw new AccountMutationBusyError();
+        const admission = claimed.value;
         receipt = admission.receipt;
         if (admission.claimed) {
           try { receipt = await persistStructuredPayload(receipt); }

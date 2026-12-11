@@ -72,12 +72,15 @@ when that final upload fails too.
 Batch uploads use PCM16 WAV at no more than 16 kHz. The buffer holds only audio
 the provider has not confirmed yet, never the whole recording: a Soniox
 endpoint, an OpenAI turn's final transcript, a transcribed batch segment or a
-pause Soniox has finalised with no word pending releases what came before it. It holds up to 180 seconds at the
-capture rate (2,880,000 samples, 5,760,000 bytes at 16 kHz). That covers one
-minute of unconfirmed audio, the 90-second retry budget and the last attempt's
-30-second deadline. A full buffer still stops with an explicit status.
+pause Soniox has finalised with no word pending releases the preceding audio.
+The buffer holds up to 190 seconds at the capture rate (3,040,000 samples,
+6,080,000 bytes at 16 kHz). That covers one minute of unconfirmed audio, the
+90-second retry budget and the longest attempt that can start inside it (40
+seconds for a Soniox reconnect, including its stall wait and probe). The retry
+budget counts from when the failing attempt began. A full buffer stops capture,
+uploads the retained audio and shows a status message.
 
-A recording runs for the whole hour on each path:
+A recording can run for the whole hour on the Soniox, OpenAI and batch paths:
 
 - **Soniox** documents 300 minutes per real-time stream (an older reference
   page says 65). The temporary key asks for the recording cap plus a minute for
@@ -88,10 +91,12 @@ A recording runs for the whole hour on each path:
   120-second expiry only limits creating the session; a started session
   continues. The session opens after the recording began, so the recording cap
   comes first. Turns are committed at every pause, after ten seconds of
-  silence and at the latest after thirty seconds of speech, so the buffer
-  holds at most one turn and its transcript's round trip, and a recording
-  passes two minutes without stopping. A reconnect mints a new secret.
+  silence and at the latest after thirty seconds of speech. OpenAI releases
+  confirmed turns from the buffer in order. A reconnect mints a new secret.
 - **Batch** segments are separate uploads with no session to expire.
+
+ElevenLabs live dictation stops if its connection drops. Its session limit
+under the one-hour cap is unverified.
 
 The HTTP upload limit remains 16 MB. See [dictation recovery and server
 diagnostics](design/dictation-recovery.md) for deadlines and investigation steps.

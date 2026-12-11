@@ -4,6 +4,7 @@ import {
   applySonioxFrame,
   sonioxLiveInitialState,
   sonioxStartRequest,
+  SONIOX_FINALIZE_MESSAGE,
   SONIOX_LIVE_MODEL,
   SONIOX_LIVE_WS_URL,
 } from "./sonioxLive";
@@ -281,4 +282,30 @@ test("the finalised audio position never passes the start of a non-final word", 
 test.each([undefined, null, -1, "4800", Number.NaN])("a missing or malformed finalised position (%p) moves nothing", value => {
   const update = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ tokens: [], final_audio_proc_ms: value }))!;
   expect(update.finalAudioMs).toBeUndefined();
+});
+
+test("the finalize probe's <fin> marker is never text, never a boundary, and finalised words stay pending", () => {
+  const answer = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ tokens: [
+    { text: " more", is_final: true, start_ms: 100, end_ms: 200 }, { text: "<fin>", is_final: true },
+  ], final_audio_proc_ms: 900 }))!;
+  expect(answer.error).toBeNull(); expect(answer.commit).toBe(""); expect(answer.liveText).toBe("more");
+  expect(answer.state.finalText).toBe(" more"); expect(answer.finalSegments).toBe(0);
+  const closed = applySonioxFrame(answer.state, JSON.stringify({ tokens: [{ text: "<end>", is_final: true }, { text: "<fin>", is_final: true }] }))!;
+  expect(closed.commit).toBe("more");
+  const quiet = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ tokens: [{ text: "<fin>", is_final: true }], final_audio_proc_ms: 4800 }))!;
+  expect(quiet).toMatchObject({ commit: "", liveText: "", error: null, finalAudioMs: 4800 }); expect(quiet.state.finalText).toBe("");
+  expect(JSON.parse(SONIOX_FINALIZE_MESSAGE)).toEqual({ type: "finalize" });
+});
+
+test("a failed frame says whether the provider, a timestamp identity or a client limit failed", () => {
+  const provider = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ error_code: 503, error_message: "overloaded" }))!;
+  expect(provider).toMatchObject({ errorKind: "provider", errorCode: 503 });
+  expect(applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ error_code: "x", error_message: "odd" }))).toMatchObject({ errorKind: "provider" });
+  expect(applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ error_code: "x", error_message: "odd" }))!.errorCode).toBeUndefined();
+  const identity = applySonioxFrame(sonioxLiveInitialState(), JSON.stringify({ tokens: [
+    { text: "a", is_final: true, start_ms: 0, end_ms: 50 }, { text: "b", is_final: true, start_ms: 0, end_ms: 50 }] }))!;
+  expect(identity.errorKind).toBe("identity");
+  expect(applySonioxFrame(sonioxLiveInitialState(), " ".repeat(1048577))!.errorKind).toBe("limit");
+  const healthy = applySonioxFrame(sonioxLiveInitialState(), frame([]))!;
+  expect(healthy.errorKind).toBeUndefined(); expect(healthy.errorCode).toBeUndefined();
 });

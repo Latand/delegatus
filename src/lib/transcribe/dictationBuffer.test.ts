@@ -3,14 +3,18 @@ import {
   DICTATION_ATTEMPT_MS,
   DICTATION_BUFFER_SECONDS,
   DICTATION_BYTES_PER_SAMPLE,
+  DICTATION_CONNECT_MS,
+  DICTATION_PROBE_MS,
   DICTATION_RECONNECT_MS,
+  DICTATION_SEGMENT_MS,
+  DICTATION_STALL_MS,
+  DICTATION_TOKEN_MS,
   DICTATION_UNCONFIRMED_SECONDS,
   DICTATION_UPLOAD_SAMPLE_RATE,
   dictationBufferSamples,
   quietestCut,
   reconnectDelay,
 } from "./dictationBuffer";
-import { DICTATION_CONNECT_MS, DICTATION_TOKEN_MS } from "./dictationSession";
 
 /* The batch route refuses larger files (src/app/api/transcribe/route.ts). */
 const ROUTE_LIMIT_BYTES = 16 * 1024 * 1024;
@@ -25,8 +29,11 @@ test.each([8_000, 16_000, 44_100, 48_000])("the buffer at %i Hz holds the unconf
   expect(samples / rate).toBeCloseTo(DICTATION_BUFFER_SECONDS, 3);
 });
 
-test("the last attempt's deadline covers a token mint plus a connect", () => {
-  expect(DICTATION_ATTEMPT_MS).toBeGreaterThanOrEqual(DICTATION_TOKEN_MS + DICTATION_CONNECT_MS);
+test("the last attempt's allowance covers a segment upload, and a reconnect through its token, connect, stall wait and probe", () => {
+  expect(DICTATION_ATTEMPT_MS).toBeGreaterThanOrEqual(DICTATION_SEGMENT_MS);
+  expect(DICTATION_ATTEMPT_MS).toBeGreaterThanOrEqual(DICTATION_TOKEN_MS + DICTATION_CONNECT_MS + DICTATION_STALL_MS + DICTATION_PROBE_MS);
+  expect(DICTATION_BUFFER_SECONDS * 1000).toBeGreaterThanOrEqual(DICTATION_UNCONFIRMED_SECONDS * 1000 + DICTATION_RECONNECT_MS
+    + DICTATION_TOKEN_MS + DICTATION_CONNECT_MS + DICTATION_STALL_MS + DICTATION_PROBE_MS);
 });
 
 test("at 16 kHz the buffer is 16-bit PCM of the whole span and its upload fits the batch route", () => {

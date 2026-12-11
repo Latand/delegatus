@@ -14,12 +14,19 @@ import type { TranscriptionLanguage } from "./languages";
  *    never change; non-final tokens are re-sent (and rewritten) every frame;
  *  - with endpoint detection on, a finished utterance arrives as its tokens
  *    turning final followed by a final `<end>` token — the segment boundary;
- *  - an empty frame from the client ends the stream, answered by `finished`.
+ *  - an empty frame from the client ends the stream, answered by `finished`;
+ *  - `{"type":"finalize"}` finalises everything sent so far, answered by its
+ *    final tokens and a final `<fin>` marker (docs.soniox.com/stt/rt/manual-finalization).
+ *    The client sends it only as a liveness probe after a long quiet spell.
  */
 
 /** Soniox tokens are sub-word units, so a committed draft segment is only cut
     at the endpoint marker — never per token, which would spell words apart. */
 const ENDPOINT_TOKEN = "<end>";
+/** Answers a finalize probe. A control marker: it is never text and never a segment boundary. */
+const FINALIZE_TOKEN = "<fin>";
+/** The probe sent to a connection that has answered nothing for a while. */
+export const SONIOX_FINALIZE_MESSAGE = JSON.stringify({ type: "finalize" });
 const MAX_TOKENS = 8192;
 /** UTF-16 code units: at most 128 KiB of retained text and a 2 MiB wire string. */
 const MAX_TEXT = 65536;
@@ -96,6 +103,11 @@ export interface SonioxLiveUpdate {
   /** The server closed the stream (our empty frame, or its own session cap). */
   finished: boolean;
   error: string | null;
+  /** Why the frame failed: the provider's own error frame, a timestamp identity
+      the client cannot trust, or a client size limit. Absent without an error. */
+  errorKind?: SonioxFrameFailure;
+  /** The provider's numeric `error_code`, when its error frame carried one. */
+  errorCode?: number;
   /** The frame's `final_audio_proc_ms` (stream audio the provider has turned into
       final tokens), never past the start of a non-final word. With no final text
       pending, everything before it is either committed or silence. */
@@ -105,6 +117,8 @@ export interface SonioxLiveUpdate {
   finalSegments: number;
   stableCommit: boolean;
 }
+
+export type SonioxFrameFailure = "provider" | "identity" | "limit";
 
 export function sonioxLiveInitialState(): SonioxLiveState {
   return { finalText: "" };
@@ -143,9 +157,9 @@ function frameError(frame: SonioxFrame): string | null {
  */
 export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxLiveUpdate | null {
   if (typeof data !== "string") return null;
-  const failed = (error: string): SonioxLiveUpdate => ({ state, commit: "", liveText: state.finalText, finished: false,
-    error, segments: 0, replayedFinals: 0, finalSegments: 0, stableCommit: false });
-  if (data.length > MAX_FRAME) return failed("Soniox frame limit");
+  const failed = (error: string, errorKind: SonioxFrameFailure): SonioxLiveUpdate => ({ state, commit: "", liveText: state.finalText, finished: false,
+    error, errorKind, segments: 0, replayedFinals: 0, finalSegments: 0, stableCommit: false });
+  if (data.length > MAX_FRAME) return failed("Soniox frame limit", "limit");
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);
@@ -154,7 +168,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const frame = parsed as SonioxFrame;
-  if (Array.isArray(frame.tokens) && frame.tokens.length > MAX_TOKENS) return failed("Soniox token limit");
+  if (Array.isArray(frame.tokens) && frame.tokens.length > MAX_TOKENS) return failed("Soniox token limit", "limit");
 
   let finalText = state.finalText;
   let tail = "";
@@ -186,10 +200,10 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
   for (const raw of Array.isArray(frame.tokens) ? frame.tokens : []) {
     if (!raw || typeof raw !== "object") continue;
     const token = raw as SonioxToken;
-    if (typeof token.text !== "string" || !token.text) continue;
+    if (typeof token.text !== "string" || !token.text || token.text === FINALIZE_TOKEN) continue;
     languages.push(token.language);
     if (token.is_final !== true) {
-      if (finalText.length + tail.length + token.text.length > MAX_TEXT) return failed("Soniox text limit");
+      if (finalText.length + tail.length + token.text.length > MAX_TEXT) return failed("Soniox text limit", "limit");
       tail += token.text;
       tailStartMs = Math.min(tailStartMs, typeof token.start_ms === "number" && Number.isFinite(token.start_ms) ? Math.max(0, token.start_ms) : 0);
       continue;
@@ -201,7 +215,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
       if (frameFinalEndMs !== undefined && committedThroughMs !== undefined && frameFinalEndMs <= committedThroughMs) continue;
       // A standalone marker after an earlier commit has no identity tying it
       // to the pending subwords. It may replay the old endpoint: retain PCM.
-      if (finalText && committedThroughMs !== undefined && frameFinalEndMs === undefined) return failed("Soniox endpoint identity is ambiguous");
+      if (finalText && committedThroughMs !== undefined && frameFinalEndMs === undefined) return failed("Soniox endpoint identity is ambiguous", "identity");
       commitSegment();
       continue;
     }
@@ -217,12 +231,12 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
       }
       // A shared timestamp range leaves token identity ambiguous. Recover the
       // uncommitted segment from PCM so distinct subwords retain all letters.
-      if (tokenIds.has(id)) return failed("Soniox token identity is ambiguous");
+      if (tokenIds.has(id)) return failed("Soniox token identity is ambiguous", "identity");
       tokenIds.add(id);
       finalThroughMs = Math.max(finalThroughMs ?? 0, end);
     } else finalIdentityValid = false;
-    if (finalTokenCount >= MAX_TOKENS) return failed("Soniox token limit");
-    if (finalText.length + tail.length + token.text.length > MAX_TEXT) return failed("Soniox text limit");
+    if (finalTokenCount >= MAX_TOKENS) return failed("Soniox token limit", "limit");
+    if (finalText.length + tail.length + token.text.length > MAX_TEXT) return failed("Soniox text limit", "limit");
     finalTokenCount++;
     finalText += token.text;
   }
@@ -230,6 +244,8 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
   if (frame.finished === true && finalText.trim()) { finalSegments++; commitSegment(); }
   const language = transcriptionResult("", languages).language;
   const finalAudio = frame.final_audio_proc_ms;
+  const error = frameError(frame);
+  const code = frame.error_code;
   return {
     ...(language ? { language } : {}),
     ...(typeof finalAudio === "number" && Number.isFinite(finalAudio) && finalAudio >= 0 ? { finalAudioMs: Math.min(finalAudio, tailStartMs) } : {}),
@@ -244,6 +260,8 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
        already puts one between the draft and the overlay. */
     liveText: (finalText + tail).replace(/^\s+/, ""),
     finished: frame.finished === true,
-    error: frameError(frame),
+    error,
+    ...(error ? { errorKind: "provider" as const } : {}),
+    ...(error && typeof code === "number" && Number.isInteger(code) && code > 0 && code <= 9999 ? { errorCode: code } : {}),
   };
 }
