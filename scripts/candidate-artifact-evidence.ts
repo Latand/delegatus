@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { arch, cpus, release, totalmem } from "node:os";
 import path from "node:path";
 import {
@@ -34,9 +34,11 @@ import {
 import { CANDIDATE_CONFIRMATION_PAIRS, candidateTimingComparison, candidateTimingVector, type CandidateBreach } from "../src/runtime-host/candidatePerformanceMetrics";
 
 const QUOTA = { cpus: 4, memoryGiB: 12, network: "none" } as const;
-// Hosted attempts with the indexed delivery census finished in 270–294 seconds
-// (runs 48702705129 and 48729142949). The previous census could exhaust ten minutes.
+// With the indexed delivery census (#4952), the same hosted runner class
+// finished in 199.657 and 209.984 seconds (runs 48697319864 and 48704928129).
+// Run 48743200081 reached three deadlines after task preparation, without a census trace.
 const MEASUREMENT_TIMEOUT_MS = 600_000;
+const SCENARIO_CLEANUP_TIMEOUT_MS = 5_000;
 const PREFLIGHT_TIMEOUT_MS = 600_000;
 const BUILD_TIMEOUT_MS = 1_500_000;
 const REVISION = /^[a-f0-9]{40}$/;
@@ -243,34 +245,62 @@ async function buildImage(binding: CandidateArtifactBinding, scratch: string, sa
 }
 
 export async function runArtifactScenario(
-  argv: string[], output: string, removeContainer: () => Promise<unknown>,
+  argv: string[], output: string, container: { stop(): Promise<unknown>; remove(): Promise<unknown> },
   deadline = AbortSignal.timeout(MEASUREMENT_TIMEOUT_MS),
+  drainTimeoutMs = SCENARIO_CLEANUP_TIMEOUT_MS,
 ): Promise<Pick<Measurement, "report" | "failure">> {
-  // Both attached streams go straight to the attempt file while the container runs.
   const logFd = openSync(output, "w");
+  const expired = Promise.withResolvers<null>();
+  const onDeadline = () => expired.resolve(null);
+  deadline.addEventListener("abort", onDeadline, { once: true });
   try {
-    let exitedCleanly = false;
-    try {
-      const child = Bun.spawn(argv, {
-        stdout: logFd, stderr: logFd, signal: deadline, killSignal: "SIGKILL", env: childEnvironment(),
-      });
-      exitedCleanly = await child.exited === 0;
-    } catch { /* An unsuccessful scenario can still supply an explanatory refusal. */ }
+    const failure = { kind: "deadline", text: "the artifact scenario reached its deadline" } as const;
     if (deadline.aborted) {
-      const failure = { kind: "deadline", text: "the artifact scenario reached its deadline" } as const;
-      try {
-        writeSync(logFd, `\n[candidate artifact] ${failure.text}\n`);
-      } finally {
-        await removeContainer().catch(() => undefined);
-      }
+      writeFileSync(logFd, `[candidate artifact] ${failure.text}\n`);
       return { report: null, failure };
     }
+    const unreadable = { kind: "state", text: "the artifact scenario exited without a readable report" } as const;
+    let child;
+    try { child = Bun.spawn(argv, { stdout: "pipe", stderr: logFd, env: childEnvironment() }); }
+    catch { return { report: null, failure: unreadable }; }
+
+    // Both streams reach the attempt log live. Only stdout carries the report protocol.
+    const capture = new AbortController();
+    const stdout = child.stdout.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        writeFileSync(logFd, chunk);
+        controller.enqueue(chunk);
+      },
+    }), { signal: capture.signal });
+    const finished = Promise.all([child.exited.catch(() => -1), new Response(stdout).text().catch(() => "")]);
+    const outcome = await Promise.race([finished, expired.promise]);
+    if (!outcome) {
+      // Docker drains its attach streams after the container stops. Keep the
+      // client alive for that drain, even when the measurement has expired.
+      await container.stop().catch(() => undefined);
+      const drained = Promise.withResolvers<null>();
+      const timer = setTimeout(() => drained.resolve(null), drainTimeoutMs);
+      try {
+        if (!await Promise.race([finished, drained.promise])) {
+          child.kill("SIGKILL");
+          capture.abort();
+          await finished;
+        }
+      } finally {
+        clearTimeout(timer);
+        await container.remove().catch(() => undefined);
+      }
+      writeFileSync(logFd, `\n[candidate artifact] ${failure.text}\n`);
+      return { report: null, failure };
+    }
+    const [exitCode, reportOutput] = outcome;
     try {
-      const report = parseCandidatePerformanceReport(readFileSync(output, "utf8"));
-      if (exitedCleanly || !report.ok) return { report };
+      const report = parseCandidatePerformanceReport(reportOutput);
+      if (exitCode === 0 || !report.ok) return { report };
     } catch { /* Progress and partial load checkpoints cannot supply a verdict. */ }
-    return { report: null, failure: { kind: "state", text: "the artifact scenario exited without a readable report" } };
+    return { report: null, failure: unreadable };
   } finally {
+    deadline.removeEventListener("abort", onDeadline);
     closeSync(logFd);
   }
 }
@@ -286,7 +316,10 @@ async function runImage(image: GateImage, confirm: boolean, output: string): Pro
   const result = await runArtifactScenario(candidatePerformanceDockerArgs(image.id, [
     "--name", name, "--cpus", String(QUOTA.cpus), "--memory", `${QUOTA.memoryGiB}g`, "--memory-swap", `${QUOTA.memoryGiB}g`,
     "-e", "LLV_CANDIDATE_PERFORMANCE_PROGRESS=1",
-  ]), output, () => command(["docker", "container", "rm", "--force", name]));
+  ]), output, {
+    stop: () => command(["docker", "container", "stop", "--time", "0", name], SCENARIO_CLEANUP_TIMEOUT_MS),
+    remove: () => command(["docker", "container", "rm", "--force", name], SCENARIO_CLEANUP_TIMEOUT_MS),
+  });
   return { startedAt, durationMs: duration(), ...result };
 }
 
