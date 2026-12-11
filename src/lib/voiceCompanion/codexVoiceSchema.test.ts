@@ -40,7 +40,7 @@ const ADDED: VoiceToolSnapshot = { revision: 3, servers: [{ name: "music", title
     { wire: "music__play", tool: "play", description: "Play a song", inputSchema: { type: "object", properties: { song: { type: "string" } }, required: ["song"] }, acts: true },
     { wire: "music__now_playing", tool: "now-playing", description: "What plays", inputSchema: { type: "object" }, acts: false }] }] };
 const codexBinary = codexAccountBinary();
-test.each(["0.172.0", "0.173.0", "0.174.0", "0.175.0"])("voice startup uses the reviewed %s wire shape", version => {
+test.each(["0.172.0", "0.173.0", "0.174.0", "0.175.0", "0.177.1"])("voice startup uses the reviewed %s wire shape", version => {
   const protocol = new CodexPinnedProtocol(version);
   const acceptsVoice = version === "0.172.0" || version === "0.173.0";
   const method = "thread/realtime/start";

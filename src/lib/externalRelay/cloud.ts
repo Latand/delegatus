@@ -1,4 +1,4 @@
-import { CODEX_CLOUD_MODEL_IDS } from "@/lib/agent/models";
+import { CODEX_CLOUD_MODEL_IDS, CODEX_GPT63_ASTRA_MODEL } from "@/lib/agent/models";
 import { collectProviderOpen, providerOpen, type ProviderOpen } from "./providerOpens";
 import WebSocket from "ws";
 import type { EphemeralAgentRun, EphemeralAgentResult } from "@/lib/agent/ephemeral";
@@ -129,7 +129,8 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
           if (!cwd.startsWith("/") || cwd.includes("\0")) throw new CloudFailure(true);
           const response = await rpc("thread/start", {
             ...(request.privateContext ? { ephemeral: true } : {}),
-            model, approvalPolicy: "never", serviceTier: "ultrafast",
+            // 0.177.1 model/list offers gpt-6.3-astra only the Fast (`priority`) tier.
+            model, approvalPolicy: "never", serviceTier: model === CODEX_GPT63_ASTRA_MODEL ? "priority" : "ultrafast",
             environments: [{ environmentConfigId: request.environmentId, cwd }], deferredEnvironment: true,
             sandbox: request.fullAccess ? "danger-full-access" : "read-only",
             config: { ...(request.effort ? { model_reasoning_effort: request.effort } : {}), ...(request.fullAccess ? {} : {

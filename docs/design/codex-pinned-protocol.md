@@ -2,7 +2,7 @@
 
 Delegatus pins the generated app-server schemas for Codex 0.154.0, 0.159.0,
 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0, 0.167.0, 0.168.0, 0.169.0, 0.170.0,
-0.171.0, 0.172.0, 0.173.0, 0.174.0 and 0.175.0.
+0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0 and 0.177.1.
 Each version has the CLI's stable and experimental bundles and their SHA-256 digests under `src/lib/accounts/protocol/`. Each
 schema is read and checked against its digest when a protocol check first
 needs it, then cached for the process. Production server bundles retain the
@@ -27,8 +27,8 @@ the adapter's wire contract.
 
 ## CI coverage
 
-New installs select **0.175.0**. The native CI window covers **0.173.0,
-0.174.0 and 0.175.0**. Compatible 0.172.x patches still compare against 0.172.0.
+New installs select **0.177.1**. The native CI window covers **0.174.0,
+0.175.0 and 0.177.1**. Compatible 0.172.x patches still compare against 0.172.0.
 `src/lib/accounts/codexVersions.ts` selects them numerically from the retained
 protocol manifests. Adding a reviewed pin automatically rotates the oldest
 version out of the window. Historical schemas remain available for exact-version
@@ -350,6 +350,39 @@ remaining release items concern CLI behavior such as terminal presentation,
 plugin hooks, workspace selection, authentication and local exec cancellation.
 Delegatus needs no adapter or launch-flag change for this pin.
 [Codex 0.175.0 release](https://github.com/openai/codex/releases/tag/rust-v0.175.0) · [Tag comparison](https://github.com/openai/codex/compare/rust-v0.174.0...rust-v0.175.0) · [Config flag change](https://github.com/openai/codex/pull/65357)
+
+## Codex 0.177.1 compatibility review
+
+The npm package `@openai/codex@0.177.1`, installed into a scratch prefix,
+reported `codex-cli 0.177.1` and generated the retained stable and
+experimental bundles and their SHA-256 manifest. No 0.176 pin exists; the
+review compares against 0.175.0.
+
+The compatibility checker reports three breaks from 0.175.0 in each bundle,
+so a 0.176.x CLI that already emits these schemas is refused under 0.175.0 and
+0.177.1 needs its exact pin:
+
+| Change | Delegatus handling |
+| --- | --- |
+| `McpElicitationNumberSchema` drops `format: double` from `default`, `minimum` and `maximum` (both bundles). | The elicitation request still carries numbers. Decoding under the 0.177.1 pin accepts the same values. The answer path is unchanged. |
+| Experimental `account/voiceSettings/read` params become optional (`NullableAccountVoiceSettingsReadParams`). | Delegatus does not call this method. |
+
+No client request, server request or notification method was removed or
+renamed in either bundle. The server-request and server-notification sets are
+identical. Additions that the adapter does not use:
+
+| Wire addition | Delegatus handling |
+| --- | --- |
+| Experimental methods `fs/createUniqueDirectory`, `thread/environment/attach` and `thread/metadata/list`. | Not called. |
+| `thread/turns/list` returns `ThreadTurnsListTurn` rows. They have the same required and optional fields as `Turn`. | The history reader, the host's resume probe and the cloud stage client read the same fields. |
+| Optional `DynamicToolSpec.outputSchema` and `DynamicToolNamespaceTool.outputSchema`. | Dynamic tool registration still sends the existing fields. The structured reply format negotiated since 0.174.0 is unchanged. |
+| Optional `Turn.clientTurnId`, `McpServerStatus.httpUrl`, `ConfigRequirements.allowedModelProviders`, voice option `accent`/`description`/`previewUrl`, new `PlanType` values, and `ImageGenerationInputImage.path` typed as a source-computer path string. | Not read, or read as opaque strings. |
+
+The 0.177.1 `model/list` adds `gpt-6.3-astra` (display name GPT-6.3-Astra,
+default effort medium, efforts low through ultra plus `persistent`, Fast
+`priority` tier only, text, image and audio input). Delegatus offers the
+low…ultra scale. The `persistent` effort is not in its effort vocabulary yet,
+and that change is deferred.
 
 ## Claude Code 2.1.337 compatibility review
 
