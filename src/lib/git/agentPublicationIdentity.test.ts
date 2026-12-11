@@ -56,10 +56,11 @@ test.each([{ include_only: ["PATH"] }, { filters: { PATH: "include" } }])("Codex
 });
 
 test("Codex shell inclusion filters preserve shared package cache pins", () => {
-  const source = { NODE_ENV: "test", BUN_INSTALL_CACHE_DIR: "/machine/bun", UV_CACHE_DIR: "/machine/uv", GOMODCACHE: "/machine/go" };
+  const source = { NODE_ENV: "test", BUN_INSTALL_CACHE_DIR: "/machine/bun", UV_CACHE_DIR: "/machine/uv",
+    PIP_CACHE_DIR: "/machine/pip", GOMODCACHE: "/machine/go" };
   const result = agentCodexPublicationPolicy({ include_only: ["PATH", "HOME"] }, source);
   expect(result.set).toMatchObject({ BUN_INSTALL_CACHE_DIR: source.BUN_INSTALL_CACHE_DIR,
-    UV_CACHE_DIR: source.UV_CACHE_DIR, GOMODCACHE: source.GOMODCACHE });
+    UV_CACHE_DIR: source.UV_CACHE_DIR, PIP_CACHE_DIR: source.PIP_CACHE_DIR, GOMODCACHE: source.GOMODCACHE });
   expect(result.include_only).toEqual(expect.arrayContaining(Object.keys(source).filter(key => key !== "NODE_ENV")));
 });
 
@@ -80,6 +81,6 @@ test("Codex filtered shell resolves Bun and uv caches after HOME and XDG isolati
       expect(result.exitCode).toBe(0);
       expect(result.stdout.toString().trim()).toBe(access.env.UV_CACHE_DIR!);
     }
-    expect(policy.include_only).toEqual(expect.arrayContaining(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"]));
+    expect(policy.include_only).toEqual(expect.arrayContaining(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR", "GOMODCACHE"]));
   } finally { access.cleanup(); }
 });

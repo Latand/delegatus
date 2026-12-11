@@ -8,6 +8,7 @@ import * as telegramLaunch from "./telegramConnectorEnv";
 import { hostExitText, readHostExit, withHostStopOrigin } from "./hostExit";
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
+import { packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -2010,6 +2011,13 @@ describe("CodexAppServerHost", () => {
     const prioritySource = JSON.stringify({ database: path.join(metadataState, "tasks.sqlite"), taskIds: ["stage-task"] });
     const root = fs.mkdtempSync(path.join(metadataState, "shell-policy-"));
     const physicalRoot = fs.realpathSync(root);
+    const cacheRoot = path.join(metadataState, "shell-cache");
+    const caches = {
+      BUN_INSTALL_CACHE_DIR: path.join(cacheRoot, ".bun", "install", "cache"),
+      UV_CACHE_DIR: process.platform === "win32" ? path.join(cacheRoot, "uv", "cache") : path.join(cacheRoot, "uv"),
+      PIP_CACHE_DIR: path.join(cacheRoot, "custom-pip"),
+      GOMODCACHE: path.join(cacheRoot, "go", "pkg", "mod"),
+    };
     const { dev, ino } = fs.statSync(physicalRoot);
     const gate = { [GATE_CHECK_LAUNCH_ROOT_ENV]: root, [GATE_CHECK_ROOT_ENV]: physicalRoot, [GATE_CHECK_ROOT_IDENTITY_ENV]: `${dev}:${ino}` };
     const server = new FakeAppServer();
@@ -2019,6 +2027,7 @@ describe("CodexAppServerHost", () => {
     };
     const host = await CodexAppServerHost.start({
       cwd: "/repo", env: { NODE_ENV: "test", LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email,
+        HOME: cacheRoot, XDG_CACHE_HOME: cacheRoot, LOCALAPPDATA: cacheRoot, PIP_CACHE_DIR: caches.PIP_CACHE_DIR,
         LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource, TMPDIR: root, PRIVATE_SETTING: "excluded",
         [GATE_CHECK_LAUNCH_ROOT_ENV]: "unverified", [GATE_CHECK_ROOT_ENV]: "unverified", [GATE_CHECK_ROOT_IDENTITY_ENV]: "unverified" },
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server, captured),
@@ -2028,10 +2037,11 @@ describe("CodexAppServerHost", () => {
         GIT_AUTHOR_NAME: "Build Agent", GIT_COMMITTER_NAME: "Build Agent",
         GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email,
         LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource,
+        ...caches,
         ...gate,
       });
-      const git = agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email });
-      const set = { ...git, LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource, TMPDIR: root, ...gate };
+      const git = agentPublicationIdentityEnv({ NODE_ENV: "test", HOME: cacheRoot, LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email });
+      const set = { ...git, ...caches, LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource, TMPDIR: root, ...gate };
       const params = server.requests.find((request) => request.method === "thread/start")?.params as { config: Record<string, unknown> };
       expect(params.config.shell_environment_policy).toEqual({ set, ...(keyedFilters
         ? { filters: Object.fromEntries(Object.keys(set).map((key) => [key, "include"])) }
@@ -2098,6 +2108,7 @@ describe("CodexAppServerHost", () => {
       XDG_CONFIG_HOME: sandboxConfig,
       LLV_STATE_DIR: path.join(sandboxConfig, "agent-log-viewer", "state"),
       GH_CONFIG_DIR: path.join(os.homedir(), ".config", "gh"),
+      ...packageCacheDefaults({ NODE_ENV: "test" }),
       [GATE_CHECK_ROOT_ENV]: fs.realpathSync(os.tmpdir()),
       [GATE_CHECK_LAUNCH_ROOT_ENV]: os.tmpdir(),
       [GATE_CHECK_ROOT_IDENTITY_ENV]: `${temporaryRootStat.dev}:${temporaryRootStat.ino}`,
