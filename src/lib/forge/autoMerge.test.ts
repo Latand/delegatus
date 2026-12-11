@@ -228,7 +228,8 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     log: (line: string) => { logs.push(line); },
     now: () => clock,
     run,
-    write: async (args: string[], repository: string, beforeDispatch?: () => void) => {
+    write: async (args: string[], repository: string, beforeDispatch?: () => void, verifyRemote?: () => Promise<void>) => {
+      if (verifyRemote) await verifyRemote();
       beforeDispatch?.();
       writes.push({ args, repository });
       if (writeRefusal) throw new ForgeAppWriteRefused(writeRefusal);
@@ -2040,13 +2041,109 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merges()).toEqual([]);
   });
 
-  test("a red required check on the queue-updated head keeps the PR in draft", async () => {
+  test.each([
+    ["red", [red("ci")]],
+    ["green and red", [green("ci"), red("ci")]],
+    ["green and pending", [green("ci"), pending("ci")]],
+  ] as const)("required checks on the queue-updated head keep the PR draft when the rollup is %s", async (_result, checks) => {
     const { h, pr, id } = await draftBlockedAfterQueueUpdate();
-    pr.checks = [red("ci")];
+    pr.checks = [...checks];
+    const writes = h.writes.length;
     await h.sweep();
     expect(pr.isDraft).toBe(true);
+    expect(h.writes.slice(writes)).toEqual([]);
     expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
     expect(h.merges()).toEqual([]);
+  });
+
+  test.each([false, true])("a foreign push at the write boundary leaves the PR draft (queue update: %s)", async queueUpdated => {
+    const record = lane("draft-before-foreign-push");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.publishedCommit = HEAD_A;
+    const fixture = queueUpdated ? await draftBlockedAfterQueueUpdate() : {
+      h: harness({ required: ["ci"], lanes: [record], prs: [openPr(11, { isDraft: true })] }),
+      id: record.id,
+    };
+    const { h, id } = fixture;
+    const pr = h.prs.get(11)!;
+    pr.checks = [green("ci")];
+    const writes = h.writes.length;
+    const write = h.ports.write;
+    h.ports.write = async (args, ...rest) => {
+      if (args[0] === "pr" && args[1] === "ready" && !args.includes("--undo")) pr.head = HEAD_X;
+      return write(args, ...rest);
+    };
+    await h.sweep();
+    expect(pr.head).toBe(HEAD_X);
+    expect(pr.isDraft).toBe(true);
+    expect(h.writes.slice(writes)).toEqual([]);
+    if (queueUpdated) expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+  });
+
+  test("a publication change with the same queue tip defers the ready write to a fresh pass", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [green("ci")];
+    const writes = h.writes.length;
+    const write = h.ports.write;
+    h.ports.write = async (args, repository, beforeDispatch, verifyRemote) => write(args, repository, () => {
+      h.pipeline(id).publishedCommit = HEAD_B;
+      beforeDispatch?.();
+    }, verifyRemote);
+    await h.sweep();
+    expect(h.pipeline(id).publishedCommit).toBe(HEAD_B);
+    expect(h.writes.slice(writes)).toEqual([]);
+    expect(pr.isDraft).toBe(true);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+
+    h.ports.write = write;
+    const states: PipelineMerge["state"][] = [];
+    h.afterMutation(async pipeline => { states.push(pipeline.merge!.state); });
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(pr.isDraft).toBe(false);
+    expect(states).toContain("queued");
+  });
+
+  test("a publication change with the same queue tip defers recovery under the mutation lock", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    Object.assign(pr, { isDraft: false, checks: [green("ci")] });
+    const mutate = h.ports.mutate;
+    h.ports.mutate = (pipelineId, change) => {
+      if (pipelineId === id) h.pipeline(id).publishedCommit = HEAD_B;
+      return mutate(pipelineId, change);
+    };
+    await h.sweep();
+    expect(h.pipeline(id).publishedCommit).toBe(HEAD_B);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+
+    h.ports.mutate = mutate;
+    const states: PipelineMerge["state"][] = [];
+    h.afterMutation(async pipeline => { states.push(pipeline.merge!.state); });
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(states).toContain("queued");
+  });
+
+  test("an unreadable confirmation after a push during dispatch restores draft and leaves the queue blocked", async () => {
+    const { h, pr, id } = await draftBlockedAfterQueueUpdate();
+    pr.checks = [green("ci")];
+    const run = h.ports.run;
+    const write = h.ports.write;
+    const writes = h.writes.length;
+    h.ports.write = (args, repository, beforeDispatch, verifyRemote) => write(args, repository, () => {
+      beforeDispatch?.();
+      if (verifyRemote) pr.head = HEAD_X;
+    }, verifyRemote);
+    h.ports.run = async args => {
+      if (!pr.isDraft && args[0] === "api" && args[1] === "graphql") throw new Error("readiness unavailable");
+      return run(args);
+    };
+    await h.sweep();
+    expect(pr.head).toBe(HEAD_X);
+    expect(pr.isDraft).toBe(true);
+    expect(h.writes.slice(writes).map(write => write.args.includes("--undo"))).toEqual([false, true]);
+    expect(h.merge(id)).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
   });
 
   test("a ready PR returns to draft when its head no longer matches the published lane head", async () => {

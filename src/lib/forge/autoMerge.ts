@@ -635,11 +635,7 @@ async function gitOnlyHostedChecksGreen(repository: string, branch: string, sha:
     .split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as unknown);
   if (!statusPages.length || statusPages.some(page => !Array.isArray(page)
     || page.some(row => !row || typeof row !== "object" || (row as Record<string, unknown>).sha !== sha))) return false;
-  const checks = rollupChecksWithIdentity([...checkRuns, ...statusPages.flatMap(page => page as unknown[])]);
-  return policy.contexts.every(requirement => {
-    const matches = checks.filter(check => matchesRequirement(check, requirement));
-    return matches.length > 0 && matches.every(check => check.verdict === "green");
-  });
+  return allRequiredChecksGreen(rollupChecksWithIdentity([...checkRuns, ...statusPages.flatMap(page => page as unknown[])]), policy.contexts);
 }
 
 /** The PR head before a terminal read-only stage's declared output was
@@ -705,9 +701,11 @@ function blockingCheck(view: PullRequestView, required: readonly CheckRequiremen
     || required.some(requirement => matchesRequirement(check, requirement))));
 }
 
-function requiredChecksGreen(view: PullRequestView, required: readonly CheckRequirement[] | null): boolean {
-  return required !== null && required.length > 0 && view.checks.length > 0
-    && required.every(requirement => view.checks.some(check => matchesRequirement(check, requirement) && check.verdict === "green"));
+function allRequiredChecksGreen(checks: PullRequestView["checks"], required: readonly CheckRequirement[]): boolean {
+  return required.every(requirement => {
+    const matches = checks.filter(check => matchesRequirement(check, requirement));
+    return matches.length > 0 && matches.every(check => check.verdict === "green");
+  });
 }
 
 function draftReadinessHead(pipeline: Pipeline): string | null | undefined {
@@ -718,7 +716,9 @@ function draftReadinessHead(pipeline: Pipeline): string | null | undefined {
   return publishedCommit;
 }
 
-async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | null | undefined, ports: AutoMergePorts): Promise<void> {
+async function restoreDraftBlockedMerge(
+  pipeline: Pipeline, expected: string | null | undefined, samePublication: (live: Pipeline) => boolean, ports: AutoMergePorts,
+): Promise<void> {
   if (!ports.setting(pipeline.project).enabled || !mergeEligible(pipeline) || !pipeline.merge
     || pipeline.merge.state !== "blocked" || pipeline.merge.reason !== MERGE_REASONS.draft
     || !expected || !pipeline.merge.chain.includes(expected)) return;
@@ -726,7 +726,7 @@ async function restoreDraftBlockedMerge(pipeline: Pipeline, expected: string | n
     const merge = live.merge;
     if (!ports.setting(live.project).enabled || !mergeEligible(live) || !merge
       || merge.state !== "blocked" || merge.reason !== MERGE_REASONS.draft
-      || draftReadinessHead(live) !== expected || !merge.chain.includes(expected)) return false;
+      || !samePublication(live) || !merge.chain.includes(expected)) return false;
     merge.state = "queued";
     merge.reason = null;
     merge.nextReadAt = null;
@@ -756,54 +756,67 @@ async function reconcileDraftReadiness(
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
     const expected = draftReadinessHead(observed);
+    const published = observed.publishedCommit;
+    const samePublication = (live: Pipeline) => live.publishedCommit === published && draftReadinessHead(live) === expected;
     const currentOwner = () => {
       const rows = ports.loadPipelines();
       const live = rows.find(pipeline => pipeline.id === observed.id);
       if (!live || live.delivery?.epoch !== observed.delivery?.epoch
         || live.delivery?.target.pr !== number || live.baseBranch !== observed.baseBranch
-        || draftReadinessHead(live) !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
+        || !samePublication(live) || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };
-    const setDraft = (draft: boolean) => ports.write(
+    const beforeDispatch = () => {
+      if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
+    };
+    const setDraft = (draft: boolean, verifyRemote?: () => Promise<void>) => ports.write(
       ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
-      repository, () => {
-        if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
-      },
+      repository, beforeDispatch, verifyRemote,
     );
     try {
       let currentPolicy: RequiredPolicy | null = null;
       try { currentPolicy = await requiredPolicy(repository, observed.baseBranch, ports); }
       catch { ports.log?.(`[auto merge] PR #${number} required checks could not be verified; keeping it draft`); }
+      const required = currentPolicy?.contexts ?? null;
+      const canBeReady = ({ view, baseTip }: Awaited<ReturnType<typeof readMergeReadiness>>) => view.state === "OPEN"
+        && /^[0-9a-f]{40}$/i.test(expected ?? "") && view.headRefOid === expected && view.baseRefName === observed.baseBranch
+        && (!currentPolicy?.baseTip || currentPolicy.baseTip === baseTip)
+        && required !== null && required.length > 0 && allRequiredChecksGreen(view.checks, required);
       const readiness = await readMergeReadiness(repository, number, ports.run);
       const live = currentOwner();
       if (!live) continue;
       if (readiness.view.state !== "OPEN") continue;
-      const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
-        && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
-        && (!currentPolicy?.baseTip || currentPolicy.baseTip === readiness.baseTip);
-      const makeDraft = !targetMatches || !requiredChecksGreen(readiness.view, currentPolicy?.contexts ?? null);
+      const makeDraft = !canBeReady(readiness);
       if (readiness.view.isDraft === makeDraft) {
-        if (!makeDraft) await restoreDraftBlockedMerge(live, expected, ports);
+        if (!makeDraft) await restoreDraftBlockedMerge(live, expected, samePublication, ports);
         continue;
       }
 
-      await setDraft(makeDraft);
-      const after = await readMergeReadiness(repository, number, ports.run);
+      // GitHub's ready mutation takes a PR ID. Read again after write preparation,
+      // then verify the result below because the head can still move on GitHub.
+      await setDraft(makeDraft, makeDraft ? undefined : async () => {
+        const fresh = await readMergeReadiness(repository, number, ports.run);
+        if (!fresh.view.isDraft || !canBeReady(fresh)) throw new Error("PR readiness changed before marking it ready");
+      });
+      let after: Awaited<ReturnType<typeof readMergeReadiness>>;
+      try {
+        after = await readMergeReadiness(repository, number, ports.run);
+      } catch (error) {
+        if (!makeDraft && currentOwner()) await setDraft(true);
+        throw error;
+      }
       const latest = currentOwner();
       if (!latest) continue;
-      const stillReady = after.view.state === "OPEN" && after.view.headRefOid === expected
-        && after.view.baseRefName === observed.baseBranch
-        && (!currentPolicy?.baseTip || currentPolicy.baseTip === after.baseTip)
-        && requiredChecksGreen(after.view, currentPolicy?.contexts ?? null);
-      if (!after.view.isDraft && !stillReady) {
+      if (after.view.isDraft || after.view.state !== "OPEN") continue;
+      if (!canBeReady(after)) {
         await setDraft(true);
         const fenced = await readMergeReadiness(repository, number, ports.run);
         if (fenced.view.state === "OPEN" && !fenced.view.isDraft) {
           ports.log?.(`[auto merge] PR #${number} readiness changed while it was being reconciled`);
         }
-      } else if (stillReady) {
-        await restoreDraftBlockedMerge(latest, expected, ports);
+      } else {
+        await restoreDraftBlockedMerge(latest, expected, samePublication, ports);
       }
     } catch (error) {
       ports.log?.(`[auto merge] PR #${number} draft readiness could not be verified`, error);

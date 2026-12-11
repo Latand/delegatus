@@ -78,6 +78,33 @@ describe("the token the engine holds", () => {
 });
 
 describe("a write by the engine", () => {
+  test.each([false, true])("remote verification precedes the dispatch fence (App route: %s)", async useApp => {
+    const steps: string[] = [];
+    const exec = async () => { steps.push("dispatch"); return "written"; };
+    const asApp = forgeAppWriter(root, 1_000, {
+      source,
+      tokens: new ForgeAppTokenSource(async () => {
+        steps.push("credential");
+        return { token: "fixture", expiresAt: null };
+      }),
+      exec,
+    });
+    const write = forgeWriter(exec, asApp, () => useApp);
+    const beforeDispatch = () => { steps.push("local"); };
+    const verifyRemote = async () => { await Promise.resolve(); steps.push("remote"); };
+    const args = ["pr", "ready", "5", "--repo", REPO];
+    expect(await write(args, REPO, beforeDispatch, verifyRemote)).toBe("written");
+    const credential = useApp ? ["credential"] : [];
+    expect(steps).toEqual([...credential, "remote", "local", "dispatch"]);
+
+    steps.length = 0;
+    await expect(write(args, REPO, beforeDispatch, async () => {
+      await verifyRemote();
+      throw new Error("remote head changed");
+    })).rejects.toThrow("remote head changed");
+    expect(steps).toEqual([...credential, "remote"]);
+  });
+
   test.each([false, true])("authority is checked after credentials arrive, including cached tokens: %s", async cached => {
     let allowed = true;
     let minted = 0;
