@@ -4,7 +4,7 @@ import * as replayWitness from "@/lib/runtime/handoffReplayWitness";
 import * as registryWitness from "./markerNativeSettlement";
 import { artifactKey } from "./deploymentArtifacts";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, systemBootEpoch } from "@/lib/processIdentity";
 import { addStructuredRestartConversation, runtimeJournalClient, activeSeat } from "@/lib/runtime/startupRecipient.fixture";
 import { adoptStructuredHostsAtStartup } from "@/lib/runtime/startup";
 import { bindStructuredDeliveryQueue, registrySessionProjection } from "@/lib/runtime/structuredDeliveryController";
@@ -38,7 +38,10 @@ import { migrateWaitingFormRefsInWorker } from "@/lib/state/durability";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { completeViewerRuntimeActivation } from "@/lib/viewerInstrumentation";
 import { markHotStateActivationReady, markViewerReleaseReady, type HotStateAuthority } from "@/lib/state/hotStateAuthority";
-import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
+import { awaitPromotedHandoff, retiredHandoffHosts, candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffBlockingHosts, candidateHandoffCensus, candidateHandoffMarkers, handoffProcessStatus, observeHistoricalDeaths, readyActivation, readCandidateHandoffRows } from "./candidateLiveHandoff";
+
+// Registry fixtures carry only the fields a test needs; the census reads them as host rows.
+const asRows = (entries: [string, unknown][]) => new Map(entries) as unknown as Parameters<typeof candidateHandoffAtFence>[1];
 
 test.each([false, true])("only a live successor beyond the fenced epoch completes handoff (SQLite %s)", sqlite => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-handoff-"));
@@ -69,7 +72,7 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     put("first", 2, null, 10, 4);
     put("ended", 7, null, 11, 7);
     const census = candidateHandoffAtFence({ hosts: initial, pendingMarkers: {} }, read(), row => row.pid === 11 ? "dead" : "alive");
-    expect(census).toEqual({ hosts: { first: 4, joined: 1 }, pendingMarkers: { ended: 7 } });
+    expect(census).toEqual({ hosts: { first: 4, joined: 1 }, pendingMarkers: { ended: 7 }, markerKeys: { first: 4 } });
     const verifyRows = () => readCandidateHandoffRows(directory, sqlite, { purpose: "adoption" });
     const owns = (owner: string, process: { pid: number }) => owner === "successor" && process.pid !== 11;
     const report = () => candidateHandoffAdopted({ ...census.hosts, ...census.pendingMarkers }, verifyRows(), owns);
@@ -205,7 +208,7 @@ test("only the matching retirement boundary adds processless hosts to the promot
     const released = retiredHandoffHosts(directory, fence);
     const before = { hosts: {}, pendingMarkers: { "codex:released": 6, "codex:old": 2, "codex:pending": 4 } };
     const census = candidateHandoffAtFence(before, new Map(), () => "dead", released);
-    expect(census).toEqual({ hosts: { "codex:released": 7 }, pendingMarkers: { "codex:old": 2, "codex:pending": 4 } });
+    expect(census).toEqual({ hosts: { "codex:released": 7 }, pendingMarkers: { "codex:old": 2, "codex:pending": 4 }, markerKeys: { "codex:released": 6 } });
     for (const mismatch of [{ epoch: 4 }, { revision: "b".repeat(40) }, { activationOwner: { ...owner, bootEpoch: "older" } },
       { hosts: [{ ...host, claimOwner: "other" }] }, { hosts: [{ ...host, claimEpoch: -1 }] }]) {
       fs.writeFileSync(filename, JSON.stringify({ ...report, ...mismatch }));
@@ -214,7 +217,7 @@ test("only the matching retirement boundary adds processless hosts to the promot
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("an old marker alone cannot add a host or erase an unproved obligation at the fence", () => {
+test("ownerless dead markers settle and a missing incumbent obligation stays in the census", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-markers-"));
   const db = new Database(path.join(directory, "agent-registry.sqlite"));
   try {
@@ -227,14 +230,21 @@ test("an old marker alone cannot add a host or erase an unproved obligation at t
     put.run("spawn", JSON.stringify({ status: "dead", pendingAction: "spawn", claimEpoch: 5, claimOwner: "incumbent" }));
     const read = () => readCandidateHandoffRows(directory, true, { purpose: "census", claimOwner: "incumbent" });
     const initial = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), () => "dead", {}, "incumbent");
+    expect(initial).toEqual({ hosts: { spawn: 5 }, pendingMarkers: {}, settledMarkers: { "old-busy": 3, "old-quiet": 3 } });
+    const saved = initial;
+    const keys = [...Object.keys(saved.pendingMarkers), ...Object.keys(saved.settledMarkers ?? {})];
+    const rows = readCandidateHandoffRows(directory, true, { purpose: "adoption", markerKeys: keys });
+    expect(candidateHandoffMarkers({ ...saved.pendingMarkers, ...(saved.settledMarkers ?? {}) }, rows, () => false, () => "dead", new Set()))
+      .toEqual({ total: 2, completed: 2, blockingKeys: [] });
+    expect(candidateHandoffAtFence(saved, read(), () => "dead")).toEqual(initial);
     db.exec("DELETE FROM registry_hot_rows");
     const fenced = candidateHandoffAtFence(initial, read(), () => "dead");
-    expect(fenced).toEqual({ hosts: { spawn: 5 }, pendingMarkers: { "old-busy": 3, "old-quiet": 3 } });
-    expect(candidateHandoffAdopted(fenced.pendingMarkers, read(), () => true)).toEqual({ total: 2, completed: 0 });
+    expect(fenced).toEqual(initial);
+    expect(candidateHandoffAdopted(fenced.hosts, read(), () => true)).toEqual({ total: 1, completed: 0 });
   } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("the incumbent retirement inventory cannot distinguish an ownerless marker with a held delivery", () => {
+test("settling a dead registry marker leaves a held delivery recorded", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-delivery-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   try {
@@ -257,19 +267,135 @@ test("the incumbent retirement inventory cannot distinguish an ownerless marker 
         readCandidateHandoffRows(directory, true, { purpose: "census", includeCold: [sessionKeyId(key)] }), () => "dead");
       const before = inventory();
       expect(before).toEqual({ hosts: [], deliveries: [], launches: [] });
-      expect(fence().pendingMarkers[sessionKeyId(key)]).toBe(4);
+      expect(fence().pendingMarkers).toEqual({});
       const held = registry.holdDelivery(conversation.id, "fixture message", "fixture-reservation");
       expect(registry.snapshot().heldDeliveries[held.id]?.state).toBe("held");
       expect(inventory()).toEqual(before);
-      expect(fence().pendingMarkers[sessionKeyId(key)]).toBe(4);
+      expect(fence().pendingMarkers).toEqual({});
     } finally { reader.close(); }
   } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.each([
+  ["dead", "dead", 0], ["dead", "alive", 1], ["dead", "unverified", 1], ["live", "dead", 1],
+] as const)("a %s marker with a %s claimant leaves %i obligation", (rowStatus, ownerStatus, required) => {
+  const key = "codex:marker";
+  const rows = new Map([[key, { status: rowStatus, pendingAction: "handoff" as const, claimEpoch: 7,
+    claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' }]]);
+  const status = () => ownerStatus;
+  const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: { [key]: 6 } }, rows, status);
+  expect(census).toEqual({ hosts: {}, ...(required ? { pendingMarkers: { [key]: 7 } } : { pendingMarkers: {}, settledMarkers: { [key]: 7 } }) });
+  expect(candidateHandoffMarkers({ [key]: 6 }, rows, () => false, status, new Set()))
+    .toEqual({ total: 1, completed: 1 - required, blockingKeys: required ? [key] : [] });
+});
+
+test.each(["alive", "unverified"] as const)("a marker that settles at the fence blocks if it later acquires a %s claimant", claimantStatus => {
+  const key = "codex:reclaimed-marker";
+  const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    structuredHost: { process: null, exitProcess: null } };
+  const before = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, asRows([[key, orphan]]), () => "dead");
+  expect(before.settledMarkers).toEqual({ [key]: 4 });
+  expect(candidateHandoffMarkers(before.settledMarkers!, asRows([[key, orphan]]), () => false, () => "dead", new Set()))
+    .toMatchObject({ total: 1, completed: 1 });
+  const claimed = { ...orphan, claimEpoch: 5, claimOwner: 'structured-host:{"pid":31,"startIdentity":"fixture","bootEpoch":"fixture"}' };
+  const reclaimed = candidateHandoffAtFence(before, asRows([[key, claimed]]), () => claimantStatus);
+  expect(reclaimed).toMatchObject({ pendingMarkers: { [key]: 5 } });
+  expect(candidateHandoffMarkers(reclaimed.pendingMarkers, asRows([[key, claimed]]), () => false, () => claimantStatus, new Set()))
+    .toEqual({ total: 1, completed: 0, blockingKeys: [key] });
+});
+
+test("same-boot foreign PID namespaces never settle a marker, while a colliding PID in the observer namespace can", () => {
+  const observerEpoch = systemBootEpoch();
+  if (!observerEpoch) throw new Error("the fixture requires a readable boot and PID namespace identity");
+  const observer = /^linux:([^:]+):pidns:(.+)$/.exec(observerEpoch);
+  if (!observer) throw new Error("the fixture requires a Linux PID namespace identity");
+  const [, boot, observerNamespace] = observer;
+  const foreignEpoch = `linux:${boot}:pidns:${observerNamespace}-foreign`;
+  const recorded = { pid: 8, startIdentity: "recorded-start", bootEpoch: foreignEpoch };
+  const foreign = handoffProcessStatus(recorded, () => "dead", observerEpoch);
+  expect(foreign).toBe("unverified");
+  const collision = handoffProcessStatus({ ...recorded, bootEpoch: observerEpoch }, () => "dead", observerEpoch);
+  expect(collision).toBe("dead");
+  const orphan = { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    structuredHost: { process: recorded } };
+  const key = "codex:foreign-pid";
+  const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, asRows([[key, orphan]]),
+    identity => handoffProcessStatus(identity, () => "dead", observerEpoch));
+  expect(fenced.pendingMarkers).toEqual({ [key]: 4 });
+});
+
+test("a dead marker cannot stand in for a recorded delivery witness", () => {
+  const key = "claude:witness";
+  const rows = new Map([[key, { status: "dead" as const, pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: null,
+    hostExitProcess: { pid: 31, startIdentity: "fixture", bootEpoch: "fixture" } }]]);
+  const expected = { [key]: 3 };
+  const status = () => "dead" as const;
+  expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set()).completed).toBe(1);
+  expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set(), { [key]: {} }).blockingKeys).toEqual([key]);
+});
+
+test.each(["omitted", null] as const)("partial persisted process identity stays pending in census and promoted verification (%s)", token => {
+  const captured = captureProcessIdentity(process.pid);
+  const processRecord = token === "omitted"
+    ? { pid: captured.pid, bootEpoch: captured.bootEpoch }
+    : { ...captured, startIdentity: null };
+  expect(processIdentityStatus(captured)).toBe("alive");
+  const key = "codex:partial-identity";
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "partial-marker-identity-"));
+  try {
+    fs.writeFileSync(path.join(directory, "agent-registry.json"), JSON.stringify({ entries: {
+      [key]: { status: "dead", pendingAction: "handoff", claimEpoch: 9, claimOwner: null,
+        structuredHost: { process: processRecord } },
+    } }));
+    const censusRows = readCandidateHandoffRows(directory, false, { purpose: "census" });
+    const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, censusRows, processIdentityStatus);
+    expect(fenced).toEqual({ hosts: {}, pendingMarkers: { [key]: 9 } });
+    const promotedRows = readCandidateHandoffRows(directory, false, { purpose: "adoption", markerKeys: [key] });
+    expect(candidateHandoffMarkers(fenced.pendingMarkers, promotedRows, () => false, processIdentityStatus, new Set()))
+      .toEqual({ total: 1, completed: 0, blockingKeys: [key] });
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a marker bound to a host keeps its key for blocker diagnostics", () => {
+  const key = "codex:bound-marker";
+  const identity = captureProcessIdentity(globalThis.process.pid);
+  const rows = asRows([[key, { status: "live", pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: "incumbent",
+    structuredHost: { process: identity, writerClaimEpoch: 4, releaseHandoffClaimEpoch: 3 } }]]);
+  const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, rows, processIdentityStatus);
+  expect(census).toEqual({ hosts: { [key]: 4 }, pendingMarkers: {}, markerKeys: { [key]: 4 } });
+  expect(candidateHandoffMarkers(census.markerKeys!, rows, () => false, processIdentityStatus, new Set()).blockingKeys).toEqual([key]);
+  expect(candidateHandoffBlockingHosts(census.hosts, rows, () => false)).toEqual([key]);
 });
 
 const readyHealth = {
   checkedAt: "2026-01-01T00:00:00Z", endpoint: "fixture", processReady: true, rootStatus: 200,
   authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: true,
 };
+
+test("handoff phases name the current blockers at the same progress count", async () => {
+  const phases: string[] = [];
+  let waits = 0;
+  const run = awaitPromotedHandoff(async () => readyHealth, () => ({
+    hosts: { total: 1, completed: 1 },
+    markers: { total: 3, completed: 1, blockingKeys: waits ? ["codex:second", "claude:third"] : ["codex:first", "claude:third"] },
+  }), phase => phases.push(phase), async () => {
+    if (++waits === 2) throw new Error("host progress deadline");
+  });
+  await expect(run).rejects.toThrow("host progress deadline");
+  const phase = "waiting for live-work handoff - adopted 1 of 1 - resolved 1 of 3 prior markers - blocking marker keys ";
+  expect(phases).toEqual([phase + "claude:third codex:first", phase + "claude:third codex:second"]);
+});
+
+test("a settled host-bound marker stays in diagnostics while its host adoption blocks", async () => {
+  const key = "codex:host-bound-orphan";
+  const hostBlockers = candidateHandoffBlockingHosts({ [key]: 4 }, new Map(), () => false);
+  const phases: string[] = [];
+  const run = awaitPromotedHandoff(async () => readyHealth, () => ({
+    hosts: { total: 1, completed: 0 }, markers: { total: 1, completed: 1, blockingKeys: hostBlockers },
+  }), phase => phases.push(phase), async () => { throw new Error("blocked by host adoption"); });
+  await expect(run).rejects.toThrow("blocked by host adoption");
+  expect(phases).toEqual([`waiting for live-work handoff - adopted 0 of 1 - resolved 1 of 1 prior markers - blocking marker keys ${key}`]);
+});
 
 test.each(["success", "lost-health", "unreadable-neighbor", "listener-timeout"] as const)(
   "ready web and MCP probes precede a late claim and fresh complete verification (%s)", async scenario => {
@@ -522,7 +648,11 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       const before = observeHistoricalDeaths(read(), authority, status, predecessor, candidate);
       expect(observeHistoricalDeaths(read(), fence, status, predecessor, candidate)).toBeUndefined();
       expect(observeHistoricalDeaths(read(), authority, () => "alive", predecessor, candidate)).toBeUndefined();
-      const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), status);
+      const currentCensus = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, read(), status);
+      expect(currentCensus.pendingMarkers).toEqual({});
+      // An earlier controller could already have recorded this marker and
+      // bound it to a witness before the deployment switched releases.
+      const census = { ...currentCensus, pendingMarkers: { [marker]: 3 } };
       const inventory = new SqliteAgentRegistryStore(path.join(directory, "agent-registry.sqlite"), {
         readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
       });

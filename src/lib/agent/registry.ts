@@ -8,6 +8,7 @@ import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows 
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
 import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
+import { STRUCTURED_CLAIM_PREFIX, structuredClaimIdentity } from "./structuredClaimIdentity";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
 import { assertMemberLaunchAllowed, memberLaunchRevocationId } from "@/lib/team/memberLaunchAuthority";
 import { worktreeProtection, type WorktreeProtection } from "./worktreeProtection";
@@ -233,7 +234,7 @@ export interface StructuredHostColumns {
   releaseHandoffClaimEpoch?: number;
 }
 
-const STRUCTURED_CLAIM_PREFIX = "structured-host:";
+export { structuredClaimIdentity };
 
 function structuredClaimOwner(identity: ProcessIdentity): string {
   // Upgrade only our own verified token; never stamp a foreign legacy identity
@@ -243,22 +244,6 @@ function structuredClaimOwner(identity: ProcessIdentity): string {
     if (current.startIdentity !== null && (identity.startIdentity === null || identity.startIdentity === current.startIdentity)) identity = current;
   }
   return `${STRUCTURED_CLAIM_PREFIX}${JSON.stringify(identity)}`;
-}
-
-export function structuredClaimIdentity(owner: string): ProcessIdentity | null {
-  if (!owner.startsWith(STRUCTURED_CLAIM_PREFIX)) return null;
-  try {
-    const identity = JSON.parse(owner.slice(STRUCTURED_CLAIM_PREFIX.length)) as Partial<ProcessIdentity>;
-    return Number.isInteger(identity.pid) && identity.pid! > 0
-      ? {
-          pid: identity.pid!,
-          startIdentity: typeof identity.startIdentity === "string" ? identity.startIdentity : null,
-          ...(typeof identity.bootEpoch === "string" ? { bootEpoch: identity.bootEpoch } : {}),
-        }
-      : null;
-  } catch {
-    return null;
-  }
 }
 
 /** Indexed by generation; cleanup custody survives any change of claimant. */
