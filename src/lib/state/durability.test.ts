@@ -20,6 +20,7 @@ import {
   SchemaRecoveryError,
   checkDatabaseAtActivation,
   checkStateDatabasesAtActivation,
+  checkpointHotStateRollbackMirrorsInWorker,
   pruneBackups,
   raiseStorageIncidentCard,
   readStorageIncidents,
@@ -34,6 +35,7 @@ import {
 } from "./durability";
 import { readJsonCache, writeJsonDurably } from "./durableJson";
 import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "./hotStateAuthority";
+import { legacyRollbackMirrorBudget } from "./checkpointRollbackMirrors";
 
 /* #1870 slice 10 (docs/design/state-sqlite-migration.md §7). Every case runs in
    an mkdtemp state directory; the damaged database is a copy made here, never
@@ -83,6 +85,53 @@ test.each(["missing", "stale"] as const)("checkpoint worker refuses a %s fence b
   });
   expect(fs.existsSync(path.join(directory, "state.sqlite"))).toBe(false);
 });
+
+test("the legacy allowance counts nested mirrors and grows with the SQLite source", async () => {
+  const directory = sandbox();
+  const mib = 1024 ** 2;
+  const file = (name: string, size: number) => {
+    const filename = path.join(directory, name);
+    fs.writeFileSync(filename, "");
+    fs.truncateSync(filename, size);
+  };
+  file("pipelines-archive.json", 138 * mib);
+  file("board.json", 18 * mib);
+  file("lifecycle-journal.json", 14 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 32 * mib, timeoutMs: 34_000 });
+  const nested = path.join(directory, "bridge-channels", "channel.json");
+  fs.mkdirSync(path.dirname(nested));
+  fs.writeFileSync(nested, "");
+  fs.truncateSync(nested, 128 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
+  file("state.sqlite", 48 * mib);
+  file("state.sqlite-wal", 8 * mib);
+  expect(await legacyRollbackMirrorBudget(directory)).toEqual({ priorBytes: 160 * mib, timeoutMs: 50_000 });
+});
+
+test.each(["legacy", "core", "absolute deadline"] as const)("the checkpoint worker obeys its %s copy allowance", async mode => {
+  const directory = sandbox();
+  const request = publishHotStateAuthority(directory, "fencing", "6".repeat(40));
+  const workerPath = path.join(directory, "fixture-checkpoint.ts");
+  const step = mode === "core" ? "pipelines_archive" : "legacy-mirrors";
+  fs.writeFileSync(workerPath, `
+    await Bun.stdin.text();
+    process.stderr.write("[checkpoint-step] ${step}\\n");
+    await Bun.sleep(2300);
+    console.log(JSON.stringify({ outcomes: [], checkpoint: { flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 } }));
+  `);
+  const checkpoint = checkpointHotStateRollbackMirrorsInWorker(directory, request, {
+    timeoutMs: 2_000,
+    workerDeadline: performance.now() + (mode === "absolute deadline" ? 2_100 : 8_000),
+    mirrorSizes: { pipelines_archive: 138 * 1024 ** 2 },
+    legacy: { priorBytes: 32 * 1024 ** 2, timeoutMs: 5_000 },
+    launch: { executable: process.execPath, workerPath },
+  });
+  if (mode === "legacy") {
+    expect(await checkpoint).toEqual({ flows: 1, pipelines: 2, pipelinesArchive: 3, workflows: 4 });
+  } else {
+    await expect(checkpoint).rejects.toThrow(new RegExp(`collection=${step} elapsed=\\d+ms prior-bytes=${mode === "core" ? 138 * 1024 ** 2 : 32 * 1024 ** 2} outcome=timeout`));
+  }
+}, 15_000);
 
 /** Write tasks through the production store in a child, which exits and
     leaves no connection behind in this process. */
