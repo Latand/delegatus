@@ -113,7 +113,7 @@ test("a measured first pair can reserve a full confirmation beyond the ordinary 
     expect(now()).toBeLessThan(budget.deadline());
     return { base: { report: observation(6_000) }, candidate: { report: observation(13_000) } };
   }, budget.repeatFits, now);
-  expect(deadlines).toEqual([257_500, 475_000]);
+  expect(deadlines).toEqual([420_000, 475_000]);
   expect(result).toMatchObject({
     storage: { ok: true }, board: { ok: true }, retryable: true,
     timing: { ok: false, detail: expect.stringContaining("remaining budget") },
@@ -122,6 +122,37 @@ test("a measured first pair can reserve a full confirmation beyond the ordinary 
       { spoiled: false, signals: [], base: { timings: { coldBoardMs: 6_000 } }, candidate: { timings: { coldBoardMs: 13_000 } } },
     ],
   });
+});
+
+test("a clean first pair can use the full prior window before its duration is known", async () => {
+  let clock = 0;
+  const now = () => clock;
+  const budget = candidateRehearsalBudget(true, 300_000, now);
+  const firstDeadline = budget.deadline();
+  const result = await compareCandidateRehearsal(true, async () => {
+    expect(now()).toBeLessThan(firstDeadline);
+    clock += 160_000;
+    expect(now()).toBeLessThanOrEqual(firstDeadline);
+    return { base: { report: observation(6_000) }, candidate: { report: observation(6_100) } };
+  }, budget.repeatFits, now);
+  expect(result).toMatchObject({ retryable: false, timing: { ok: true } });
+  expect(result.attempts).toHaveLength(1);
+});
+
+test("confirmation is budgeted from a completed clean pair", async () => {
+  let clock = 0;
+  const now = () => clock;
+  const budget = candidateRehearsalBudget(true, 300_000, now);
+  const durations: number[] = [];
+  const result = await compareCandidateRehearsal(true, async () => {
+    const started = now();
+    clock += 80_000;
+    durations.push(clock - started);
+    return { base: { report: observation(6_000) }, candidate: { report: observation(13_000) } };
+  }, budget.repeatFits, now);
+  expect(durations).toEqual([80_000, 80_000, 80_000]);
+  expect(result).toMatchObject({ retryable: false, attempts: [{ spoiled: false }, { spoiled: false }, { spoiled: false }] });
+  expect(result.timing?.detail).toContain("small-machine degradation");
 });
 
 test("a confirmation timeout keeps the clean pair and makes the rehearsal retryable", async () => {

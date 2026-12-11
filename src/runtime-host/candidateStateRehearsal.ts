@@ -122,10 +122,10 @@ const REPEAT_RESERVE_MS = 5_000;
 export function candidateRehearsalBudget(paired: boolean, ceiling: number, now = () => performance.now()) {
   const started = now();
   const ordinaryDeadline = Math.min(started + REHEARSAL_MS, ceiling);
-  // Give a clean first pair enough room to repeat its measured wall time.
-  let deadline = paired
-    ? Math.min(ordinaryDeadline, started + (ceiling - started - REPEAT_RESERVE_MS) / 2)
-    : ordinaryDeadline;
+  // Preserve the first pair's full ordinary window. Confirmation is admitted
+  // afterward from the measured duration, so a healthy pair is never cut off
+  // merely to reserve time for a repeat it may not need.
+  let deadline = ordinaryDeadline;
   return {
     deadline: () => deadline,
     repeatFits(durationMs: number, purpose: "retry" | "confirmation") {

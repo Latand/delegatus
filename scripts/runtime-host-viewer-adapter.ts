@@ -125,7 +125,6 @@ import {
   INCUMBENT_RELEASE_POLL_MS,
   INCUMBENT_RELEASE_TIMEOUT_MS,
   PROMOTE_ACTION_TIMEOUT_MS,
-  PROMOTE_PUBLICATION_BUDGET_MS,
   ROLLBACK_ACTION_TIMEOUT_MS,
   ROLLBACK_READINESS_TIMEOUT_MS,
 } from "../src/runtime-host/deploymentHotState";
@@ -904,7 +903,8 @@ function readHandoff(candidate: ViewerReleaseIdentity, observed?: (bytes: string
   if (value.predecessor === undefined && value.fenceEpoch === undefined && isHandoffEpochMap(value.census)) {
     return { ...value, census: { hosts: value.census, pendingMarkers: {} } };
   }
-  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)) {
+  if (!isHandoffEpochMap(value.census?.hosts) || !isHandoffEpochMap(value.census?.pendingMarkers)
+    || (value.census?.markerKeys !== undefined && !isHandoffEpochMap(value.census.markerKeys))) {
     throw new Error("the saved host census is unreadable");
   }
   const predecessor = value.predecessor === null ? null : release(value.predecessor);
@@ -1508,7 +1508,10 @@ function recoverInterruptedReleaseSwitch(): void {
     const saved = readHandoff(intent.target);
     if (saved?.fenced && saved.fenceEpoch === previous.epoch
       && JSON.stringify(saved.predecessor) === JSON.stringify(intent.previousTarget)) {
-      writeDurableJson(handoffFile(intent.target.container), { ...saved, markerSources: undefined, fenceEpoch: restored.epoch });
+      // The witness belongs to the invalidated fence and cannot settle after
+      // recovery. Retain it as a guard so the orphan shortcut cannot waive
+      // this marker; the successor must adopt it or establish fresh evidence.
+      writeDurableJson(handoffFile(intent.target.container), { ...saved, fenceEpoch: restored.epoch });
     }
   }
   removeDurableFile(releaseSwitchIntentFile);
@@ -1676,13 +1679,14 @@ const CHECKPOINT_REAP_RESERVE_MS = 3_000;
 const MIRROR_BUDGET_UNIT = 8 * 1024 * 1024;
 const MISSING_MIRROR_BYTES = 15 * MIRROR_BUDGET_UNIT; // Rounded up from the observed four-mirror total.
 
-function checkpointFenceDeadline(legacyMs: number): number {
-  const now = performance.now();
+function checkpointFenceDeadline(): number {
   const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
-  const window = Math.min(1, hostActionDeadlineMs() / defaultDeadline)
-    * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS + legacyMs);
-  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
-  return started + window;
+  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : performance.now();
+  const actionWindow = Math.min(hostActionDeadlineMs(), defaultDeadline);
+  // Quiescence may consume most of the former fixed publication window. Keep
+  // the size-based mirror allowance available afterward, under the adapter's
+  // absolute action deadline and its reserved publication tail.
+  return started + Math.max(0, actionWindow - FENCE_PUBLICATION_RESERVE_MS);
 }
 
 async function priorRollbackMirrorSizes() {
@@ -1723,6 +1727,7 @@ async function checkpointHotStateFence(
   deadline: number,
   legacy: Awaited<ReturnType<typeof legacyRollbackMirrorBudget>>,
   candidate?: ViewerReleaseIdentity,
+  retired?: () => void,
 ): Promise<HotStateAuthority> {
   const readFence = () => {
     const current = readHotStateAuthority(stateDir);
@@ -1777,6 +1782,7 @@ async function checkpointHotStateFence(
             } finally { registry.close(); }
           },
         });
+        retired?.();
         break;
       }
       const quiescenceMs = 30_000 + legacy.timeoutMs;
@@ -1838,7 +1844,7 @@ async function fenceCurrentSqliteRelease(
   }
   if (previous.mode === "fencing" && previous.checkpoint) return previous;
   const legacy = await legacyRollbackMirrorBudget(stateDir);
-  const deadline = checkpointFenceDeadline(legacy.timeoutMs);
+  const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
     {
       expectedCurrent: previous,
@@ -1846,12 +1852,14 @@ async function fenceCurrentSqliteRelease(
       ...(previous.releaseReadyAt ? { releaseReadyAt: previous.releaseReadyAt } : {}),
       ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
     });
+  let retired = false;
   try {
-    return await checkpointHotStateFence(request, revision, deadline, legacy, retiringCandidate);
+    return await checkpointHotStateFence(request, revision, deadline, legacy, retiringCandidate, () => { retired = true; });
   } catch (error) {
-    // A failed containment attempt retains the fence. Unknown owner death
-    // cannot restore writer authority or authorize the rollback checkpoint.
-    if (!retiringCandidate) restoreHotStateAuthority(stateDir, previous, request);
+    // Keep the fence only after the old writer has crossed its durable
+    // retirement boundary; before that, the still serving release retains its
+    // original authority and may retry its checkpoint.
+    if (!retired) restoreHotStateAuthority(stateDir, previous, request);
     throw error;
   }
 }
@@ -1962,7 +1970,10 @@ async function promoteTarget(
   phase("fencing the current SQLite release");
   let fence: HotStateAuthority | null = null;
   if (current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision) {
-    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate) : initialAuthority;
+    // The old Viewer may still be running its revision's fixed ten-second
+    // checkpoint. Pass the retiring release so the host can stop that managed
+    // writer after the fence wait and own the complete size-based checkpoint.
+    fence = savedEpoch === undefined ? await fenceCurrentSqliteRelease(current.revision, candidate, current) : initialAuthority;
   }
   if (handoff && current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     && (fence?.mode !== "fencing" || fence.releaseRevision !== current.revision || !fence.checkpoint)) {
@@ -1972,7 +1983,8 @@ async function promoteTarget(
     if (published) throw new Error("the host census was not fenced before publication");
     const retired = fence?.mode === "fencing" ? retiredHandoffHosts(stateDir, fence) : {};
     const claimOwner = fence?.mode === "fencing" && fence.activationOwner ? `structured-host:${JSON.stringify(fence.activationOwner)}` : undefined;
-    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers), ...Object.keys(retired)])];
+    const includeCold = [...new Set([...Object.keys(handoff.census.hosts), ...Object.keys(handoff.census.pendingMarkers),
+      ...Object.keys(handoff.census.markerKeys ?? {}), ...Object.keys(retired)])];
     const census = current ? candidateHandoffAtFence(
       handoff.census, handoffRows(current, { purpose: "census", includeCold, claimOwner }), processIdentityStatus, retired, claimOwner,
     ) : handoff.census;
@@ -2236,7 +2248,7 @@ async function main(): Promise<unknown> {
       const owner = authority?.mode === "sqlite" && authority.releaseRevision === candidate.revision ? authority.activationOwner : null;
       if (record.fenceEpoch !== undefined && candidate.hotStateBackend === HOT_STATE_BACKEND
         && (!owner || processIdentityStatus(owner) !== "alive")) throw new Error("the promoted activation owner is unavailable");
-      const markerKeys = Object.keys(record.census.pendingMarkers);
+      const markerKeys = [...new Set([...Object.keys(record.census.pendingMarkers), ...Object.keys(record.census.markerKeys ?? {})])];
       const pollKeys = poll ? [...Object.keys(record.census.hosts), ...markerKeys] : undefined;
       const rows = handoffRows(candidate, { purpose: "adoption", pollKeys, markerKeys });
       const owns = (claimOwner: string, process: Parameters<typeof processIdentityStatus>[0]) => {
@@ -2246,7 +2258,8 @@ async function main(): Promise<unknown> {
       };
       const hosts = candidateHandoffAdopted(record.census.hosts, rows, owns);
       const settled = new Set(hosts.completed === hosts.total ? settledMarkerKeys(stateDir, candidate, record.predecessor, record.fenceEpoch, record.census, record.markerSources, rows, processIdentityStatus, witness) : []);
-      const markers = candidateHandoffMarkers(record.census.pendingMarkers, rows, owns, processIdentityStatus, settled, record.markerSources?.markers);
+      const markerCensus = { ...record.census.pendingMarkers, ...(record.census.markerKeys ?? {}) };
+      const markers = candidateHandoffMarkers(markerCensus, rows, owns, processIdentityStatus, settled, record.markerSources?.markers);
       const after = readHotStateAuthority(stateDir);
       const unchanged = sameAuthority(after, authority);
       const sameActivationEpoch = candidate.hotStateBackend === HOT_STATE_BACKEND && authority?.mode === "sqlite"

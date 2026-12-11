@@ -66,6 +66,18 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
 
 type ProcessStatus = (identity: ProcessIdentity) => ProcessIdentityStatus;
 
+/** Registry JSON predates the complete process identity. Never pass a partial
+ * record to processIdentityStatus: a missing start token can look like a PID
+ * mismatch and falsely prove that a live marker is dead. */
+function recordedIdentity(value: unknown): ProcessIdentity | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const identity = value as Partial<ProcessIdentity>;
+  if (!Number.isSafeInteger(identity.pid) || identity.pid! < 1
+    || typeof identity.startIdentity !== "string" || !identity.startIdentity
+    || typeof identity.bootEpoch !== "string" || !identity.bootEpoch) return null;
+  return { pid: identity.pid!, startIdentity: identity.startIdentity, bootEpoch: identity.bootEpoch };
+}
+
 export interface HistoricalMarkerIdentity {
   claimEpoch: number;
   markerEpoch: number;
@@ -91,12 +103,16 @@ export function historicalMarkerIdentity(row: HostRow, status: ProcessStatus): H
 function orphanedHandoffMarker(row: HostRow, status: ProcessStatus): boolean {
   if (row.status !== "dead" || row.pendingAction !== "handoff") return false;
   if (row.claimOwner != null) {
-    const owner = typeof row.claimOwner === "string" ? structuredClaimIdentity(row.claimOwner) : null;
-    if (!owner || !Number.isSafeInteger(owner.pid) || status(owner) !== "dead") return false;
+    const owner = typeof row.claimOwner === "string" ? recordedIdentity(structuredClaimIdentity(row.claimOwner)) : null;
+    if (!owner || status(owner) !== "dead") return false;
   }
   const host = row.structuredHost;
   const processes = [host?.process, host?.exitProcess, row.hostExitProcess, row.paneAgent, host?.signalDomain?.native];
-  if (processes.some(process => process && (!Number.isSafeInteger(process.pid) || process.pid < 1 || status(process) !== "dead"))) return false;
+  if (processes.some(process => {
+    if (!process) return false;
+    const identity = recordedIdentity(process);
+    return !identity || status(identity) !== "dead";
+  })) return false;
   return !row.pendingHostExits?.length && !row.structuredTerminationSurvivors?.length;
 }
 
@@ -125,12 +141,13 @@ export function candidateHandoffCensus(
   const census: CandidateHandoffCensus = Object.create(null);
   for (const [key, row] of rows) {
     const host = row.structuredHost;
-    const process = host?.process ?? (row.pendingAction === "handoff" ? host?.exitProcess ?? row.hostExitProcess : null);
-    if (!process) continue;
+    const rawProcess = host?.process ?? (row.pendingAction === "handoff" ? host?.exitProcess ?? row.hostExitProcess : null);
+    if (!rawProcess) continue;
     // Dead markers with unverifiable processes stay in the marker census.
     const deadMarker = row.status === "dead" && row.pendingAction === "handoff";
-    if (deadMarker && (!Number.isSafeInteger(process.pid) || process.pid <= 0)) continue;
-    if (!Number.isSafeInteger(process.pid) || process.pid <= 0) throw new Error("an incumbent host has no verifiable process identity");
+    const process = recordedIdentity(rawProcess);
+    if (deadMarker && !process) continue;
+    if (!process) throw new Error("an incumbent host has no verifiable process identity");
     const disposition = status(process);
     if (disposition === "dead") continue;
     if (deadMarker && disposition === "unverified") continue;
@@ -174,6 +191,8 @@ export function retiredHandoffHosts(directory: string, fence: HotStateAuthority)
 export interface CandidateHandoffFence {
   hosts: CandidateHandoffCensus;
   pendingMarkers: CandidateHandoffCensus;
+  /** Keys merged into host adoption counts, retained for blocker diagnostics. */
+  markerKeys?: CandidateHandoffCensus;
 }
 
 export function isHandoffEpochMap(value: unknown): value is CandidateHandoffCensus {
@@ -188,6 +207,7 @@ export function candidateHandoffAtFence(
 ): CandidateHandoffFence {
   const hosts: CandidateHandoffCensus = Object.assign(Object.create(null), before.hosts);
   const pendingMarkers: CandidateHandoffCensus = Object.assign(Object.create(null), before.pendingMarkers);
+  const markerKeys: CandidateHandoffCensus = Object.assign(Object.create(null), before.markerKeys ?? {});
   for (const observed of [retired, candidateHandoffCensus(rows, status)]) {
     for (const [key, epoch] of Object.entries(observed)) hosts[key] = Math.max(hosts[key] ?? 0, epoch);
   }
@@ -206,14 +226,16 @@ export function candidateHandoffAtFence(
     }
     const required = bound ? hosts : pendingMarkers;
     required[key] = Math.max(required[key] ?? 0, epoch, row.claimEpoch);
+    if (marked && bound) markerKeys[key] = Math.max(markerKeys[key] ?? 0, epoch, row.claimEpoch);
   }
   for (const [key, epoch] of Object.entries(pendingMarkers)) {
     if (Object.hasOwn(hosts, key)) {
       hosts[key] = Math.max(hosts[key]!, epoch);
+      markerKeys[key] = Math.max(markerKeys[key] ?? 0, epoch);
       delete pendingMarkers[key];
     }
   }
-  return { hosts, pendingMarkers };
+  return { hosts, pendingMarkers, ...(Object.keys(markerKeys).length ? { markerKeys } : {}) };
 }
 
 export function candidateHandoffAdopted(

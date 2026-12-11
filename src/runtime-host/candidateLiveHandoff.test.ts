@@ -4,7 +4,7 @@ import * as replayWitness from "@/lib/runtime/handoffReplayWitness";
 import * as registryWitness from "./markerNativeSettlement";
 import { artifactKey } from "./deploymentArtifacts";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { captureProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { addStructuredRestartConversation, runtimeJournalClient, activeSeat } from "@/lib/runtime/startupRecipient.fixture";
 import { adoptStructuredHostsAtStartup } from "@/lib/runtime/startup";
 import { bindStructuredDeliveryQueue, registrySessionProjection } from "@/lib/runtime/structuredDeliveryController";
@@ -69,7 +69,7 @@ test.each([false, true])("only a live successor beyond the fenced epoch complete
     put("first", 2, null, 10, 4);
     put("ended", 7, null, 11, 7);
     const census = candidateHandoffAtFence({ hosts: initial, pendingMarkers: {} }, read(), row => row.pid === 11 ? "dead" : "alive");
-    expect(census).toEqual({ hosts: { first: 4, joined: 1 }, pendingMarkers: { ended: 7 } });
+    expect(census).toEqual({ hosts: { first: 4, joined: 1 }, pendingMarkers: { ended: 7 }, markerKeys: { first: 4 } });
     const verifyRows = () => readCandidateHandoffRows(directory, sqlite, { purpose: "adoption" });
     const owns = (owner: string, process: { pid: number }) => owner === "successor" && process.pid !== 11;
     const report = () => candidateHandoffAdopted({ ...census.hosts, ...census.pendingMarkers }, verifyRows(), owns);
@@ -205,7 +205,7 @@ test("only the matching retirement boundary adds processless hosts to the promot
     const released = retiredHandoffHosts(directory, fence);
     const before = { hosts: {}, pendingMarkers: { "codex:released": 6, "codex:old": 2, "codex:pending": 4 } };
     const census = candidateHandoffAtFence(before, new Map(), () => "dead", released);
-    expect(census).toEqual({ hosts: { "codex:released": 7 }, pendingMarkers: { "codex:old": 2, "codex:pending": 4 } });
+    expect(census).toEqual({ hosts: { "codex:released": 7 }, pendingMarkers: { "codex:old": 2, "codex:pending": 4 }, markerKeys: { "codex:released": 6 } });
     for (const mismatch of [{ epoch: 4 }, { revision: "b".repeat(40) }, { activationOwner: { ...owner, bootEpoch: "older" } },
       { hosts: [{ ...host, claimOwner: "other" }] }, { hosts: [{ ...host, claimEpoch: -1 }] }]) {
       fs.writeFileSync(filename, JSON.stringify({ ...report, ...mismatch }));
@@ -293,6 +293,38 @@ test("a dead marker cannot stand in for a recorded delivery witness", () => {
   const status = () => "dead" as const;
   expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set()).completed).toBe(1);
   expect(candidateHandoffMarkers(expected, rows, () => false, status, new Set(), { [key]: {} }).blockingKeys).toEqual([key]);
+});
+
+test.each(["omitted", null] as const)("partial persisted process identity stays pending in census and promoted verification (%s)", token => {
+  const captured = captureProcessIdentity(process.pid);
+  const processRecord = token === "omitted"
+    ? { pid: captured.pid, bootEpoch: captured.bootEpoch }
+    : { ...captured, startIdentity: null };
+  expect(processIdentityStatus(captured)).toBe("alive");
+  const key = "codex:partial-identity";
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "partial-marker-identity-"));
+  try {
+    fs.writeFileSync(path.join(directory, "agent-registry.json"), JSON.stringify({ entries: {
+      [key]: { status: "dead", pendingAction: "handoff", claimEpoch: 9, claimOwner: null,
+        structuredHost: { process: processRecord } },
+    } }));
+    const censusRows = readCandidateHandoffRows(directory, false, { purpose: "census" });
+    const fenced = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, censusRows, processIdentityStatus);
+    expect(fenced).toEqual({ hosts: {}, pendingMarkers: { [key]: 9 } });
+    const promotedRows = readCandidateHandoffRows(directory, false, { purpose: "adoption", markerKeys: [key] });
+    expect(candidateHandoffMarkers(fenced.pendingMarkers, promotedRows, () => false, processIdentityStatus, new Set()))
+      .toEqual({ total: 1, completed: 0, blockingKeys: [key] });
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a marker bound to a host keeps its key for blocker diagnostics", () => {
+  const key = "codex:bound-marker";
+  const identity = captureProcessIdentity(globalThis.process.pid);
+  const rows = new Map([[key, { status: "live", pendingAction: "handoff" as const, claimEpoch: 4, claimOwner: "incumbent",
+    structuredHost: { process: identity, writerClaimEpoch: 4, releaseHandoffClaimEpoch: 3 } }]]);
+  const census = candidateHandoffAtFence({ hosts: {}, pendingMarkers: {} }, rows, processIdentityStatus);
+  expect(census).toEqual({ hosts: { [key]: 4 }, pendingMarkers: {}, markerKeys: { [key]: 4 } });
+  expect(candidateHandoffMarkers(census.markerKeys!, rows, () => false, processIdentityStatus, new Set()).blockingKeys).toEqual([key]);
 });
 
 const readyHealth = {

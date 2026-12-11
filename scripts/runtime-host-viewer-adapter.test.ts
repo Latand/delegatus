@@ -2979,6 +2979,22 @@ exit 1
     expect(writerReady(previous.revision)).toBe(false);
     expect(writerReady(candidate.revision)).toBe(false);
 
+    const handoffPath = path.join(crashed.state, "deployments", "artifact-evidence", `${artifactKey(candidate.container)}.handoff.json`);
+    fs.mkdirSync(path.dirname(handoffPath), { recursive: true });
+    const intent = JSON.parse(fs.readFileSync(path.join(crashed.state, "viewer-release-switch-intent.json"), "utf8"));
+    const handoff = fs.existsSync(handoffPath) ? JSON.parse(fs.readFileSync(handoffPath, "utf8")) : {
+      revision: candidate.revision, predecessor: previous, census: { hosts: {}, pendingMarkers: {} }, fenced: true,
+      fenceEpoch: intent.previousAuthority.epoch,
+    };
+    handoff.fenced = true;
+    handoff.fenceEpoch = intent.previousAuthority.epoch;
+    handoff.predecessor = previous;
+    handoff.census ??= { hosts: {}, pendingMarkers: {} };
+    handoff.census.pendingMarkers ??= {};
+    handoff.census.pendingMarkers["codex:recovered-witness"] = 4;
+    handoff.markerSources = { markers: { "codex:recovered-witness": {} } };
+    fs.writeFileSync(handoffPath, JSON.stringify(handoff));
+
     expect(previousWriterReady()).toBe(false);
     const recovered = await runAction({
       action: "rollback",
@@ -2996,6 +3012,9 @@ exit 1
       activationReadyAt: originalAuthority!.activationReadyAt,
       releaseReadyAt: originalAuthority!.releaseReadyAt,
     });
+    const recoveredHandoff = JSON.parse(fs.readFileSync(handoffPath, "utf8"));
+    expect(recoveredHandoff.markerSources.markers).toHaveProperty("codex:recovered-witness");
+    expect(recoveredHandoff.fenceEpoch).toBe(intent.previousAuthority.epoch);
     expect(previousWriterReady()).toBe(true);
     expect(writerReady(candidate.revision)).toBe(false);
   } finally {
