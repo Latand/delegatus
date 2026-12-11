@@ -5,6 +5,7 @@ import { currentConversationFile, isArchivedPredecessor } from "@/lib/accounts/i
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
@@ -41,6 +42,8 @@ export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
 export interface OrchestratorSeatStatus {
   seat: OrchestratorSeat | null;
   pending: OrchestratorSeat | null;
+  /** What the pending intent waits on and whether it may be closed. */
+  pendingBlocker?: SeatTransitionBlocker | null;
   /** The latest terminal failure that still needs attention. History remains
       durable after a healthy host or later designation clears this banner. */
   lastFailure?: SeatFailureRecord | null;
@@ -101,6 +104,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   const raw = body as {
     seat?: unknown;
     pending?: unknown;
+    pendingBlocker?: unknown;
     lastFailure?: unknown;
     settledFailureRequestId?: unknown;
     hostObservation?: unknown;
@@ -115,6 +119,7 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   return {
     seat: seatOf(raw?.seat),
     pending: seatOf(raw?.pending),
+    ...(seatTransitionBlockerOf(raw?.pendingBlocker) ? { pendingBlocker: seatTransitionBlockerOf(raw?.pendingBlocker) } : {}),
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
@@ -328,7 +333,13 @@ function seatOf(value: unknown): OrchestratorSeat | null {
  * ambiguous failure whose key the server later reports as landed is history,
  * and must stop riding along as a banner over the conversation it created.
  */
-export type SeatSubmitFailure = { kind: "terminal" | "ambiguous"; error: string; clientRequestId: string };
+export type SeatSubmitFailure = {
+  kind: "terminal" | "ambiguous";
+  error: string;
+  clientRequestId: string;
+  /** Another request's pending intent refused this one: what it is and what clears it. */
+  blockedBy?: SeatTransitionBlocker;
+};
 
 /** A rotation ADVISORY and nothing more (`@/lib/orchestrator/health`): reaching
     the threshold changes what the panel says, never what it does. Slice B reads
@@ -700,7 +711,7 @@ export type OrchestratorPanelState =
       carries a way through instead of spinning forever. */
   | { kind: "creating"; launchId: string | null; clientRequestId: string | null; designatedAt: string }
   /** A durable terminal error on the pending intent, with retry. */
-  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string }
+  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string; blockedBy?: SeatTransitionBlocker }
   | OrchestratorLiveState;
 
 export function deriveOrchestratorPanelState(input: {
@@ -790,7 +801,8 @@ export function deriveOrchestratorPanelState(input: {
     return { kind: "intent-error", error: pendingError, retry: "fresh", designatedAt, ...(failureTime ? { failedAt: failureTime } : {}) };
   }
   if (clientError) {
-    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt };
+    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt,
+      ...(clientError.blockedBy ? { blockedBy: clientError.blockedBy } : {}) };
   }
   if (pending) {
     return {
@@ -864,9 +876,12 @@ export function orchestratorQuietBannerEligible(
 function unsettledClientError(
   status: OrchestratorSeatStatus | null,
   failure: SeatSubmitFailure | null,
-): { error: string; retry: "fresh" | "same" } | null {
+): { error: string; retry: "fresh" | "same"; blockedBy?: SeatTransitionBlocker } | null {
   if (!failure || seatRequestSettled(status, failure.clientRequestId)) return null;
-  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh" };
+  /* A refusal by another request's intent lasts only while that intent holds. */
+  if (failure.blockedBy && status && status.pending?.intent.clientRequestId !== failure.blockedBy.clientRequestId) return null;
+  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh",
+    ...(failure.blockedBy ? { blockedBy: failure.blockedBy } : {}) };
 }
 
 /**
@@ -1086,15 +1101,66 @@ export function newSeatRequestId(): string {
 }
 
 /** How a confirm response that is not a success classifies. A 409 «already in
-    progress» is neither: the transition another request owns will settle on its
-    own, and the seat poll is what reports it. */
+    progress» for this very key is this submission still settling, and the seat
+    poll reports it. Held by ANOTHER request's intent, it is a refusal the
+    operator must see with what holds the seat and what clears it: pressed ten
+    times in silence, it looked like a button that does nothing. Nothing was
+    recorded for this key, so the next attempt takes a fresh one. */
+const BLOCKER_STATES: readonly SeatTransitionBlocker["state"][] = ["stranded", "launching", "unadmitted", "failing", "unknown"];
+
+/** The route's `blockedBy`, read defensively: anything malformed names nothing. */
+export function seatTransitionBlockerOf(raw: unknown): SeatTransitionBlocker | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.clientRequestId !== "string" || !value.clientRequestId) return null;
+  const state = BLOCKER_STATES.find(candidate => candidate === value.state) ?? "unknown";
+  return {
+    clientRequestId: value.clientRequestId,
+    seatEpoch: typeof value.seatEpoch === "number" && Number.isInteger(value.seatEpoch) ? value.seatEpoch : null,
+    launchId: typeof value.launchId === "string" ? value.launchId : null,
+    designatedAt: typeof value.designatedAt === "string" ? value.designatedAt : "",
+    automatic: value.automatic === true,
+    state,
+    clearsAt: typeof value.clearsAt === "string" && Number.isFinite(Date.parse(value.clearsAt)) ? value.clearsAt : null,
+    closable: value.closable === true,
+  };
+}
+
+/** How long a pending intent waits before the panel offers to close it. The
+    seat read retires an unsent launch at two minutes and an unadmitted one at
+    fifteen seconds before it answers, so an offer gated on those bounds would
+    never be seen: from thirty seconds a stranded launch can be closed until
+    the server retires it, and an intent the server cannot retire by itself
+    (a delivery, or a retirement that failed) stays closable for as long as
+    the read still shows it. Earlier than this an ordinary designation is
+    still on its way, so nothing flashes on every seat change. */
+export const STUCK_SEAT_INTENT_AFTER_MS = 30_000;
+
+/**
+ * The pending intent the panel offers to close: no live launch holds it, it
+ * still blocks the seat, and it has waited past {@link STUCK_SEAT_INTENT_AFTER_MS}.
+ * The blocker must name the intent the read still shows.
+ */
+export function stuckSeatIntent(status: OrchestratorSeatStatus | null, now = Date.now()): SeatTransitionBlocker | null {
+  const pending = status?.pending ?? null;
+  const blocker = status?.pendingBlocker ?? null;
+  if (!pending || pending.intent.error !== null || !blocker?.closable) return null;
+  if (blocker.clientRequestId !== pending.intent.clientRequestId || blocker.seatEpoch !== pending.seatEpoch) return null;
+  const age = now - Date.parse(pending.designatedAt);
+  return Number.isFinite(age) && age >= STUCK_SEAT_INTENT_AFTER_MS ? blocker : null;
+}
+
 export function classifySeatFailure(
   status: number,
-  body: { error?: unknown; code?: unknown } | null,
+  body: { error?: unknown; code?: unknown; blockedBy?: unknown } | null,
   clientRequestId: string,
 ): SeatSubmitFailure | null {
   const error = typeof body?.error === "string" && body.error ? body.error : `the seat route answered HTTP ${status}`;
-  if (status === 409 && body?.code === "seat_intent_in_progress") return null;
+  if (status === 409 && body?.code === "seat_intent_in_progress") {
+    const blockedBy = seatTransitionBlockerOf(body.blockedBy);
+    return blockedBy && blockedBy.clientRequestId !== clientRequestId
+      ? { kind: "terminal", error, clientRequestId, blockedBy } : null;
+  }
   /* Every 4xx is a refusal the server recorded (or never started): editing and
      retrying is safe, and must carry a fresh key so the corrected mandate is
      the one delivered. A 5xx or a thrown fetch leaves worker existence unknown. */

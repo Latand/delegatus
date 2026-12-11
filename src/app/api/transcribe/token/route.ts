@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { resolveService } from "@/lib/openaiServices/policy";
 import { TRANSCRIPTION_LANGUAGES } from "@/lib/transcribe/languages";
-import { CAP_SECONDS } from "@/lib/dictationTimer";
+import { SONIOX_SESSION_SECONDS } from "@/lib/transcribe/sonioxLive";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { readElevenLabsApiKey, readSonioxApiKey } from "@/lib/transcribeBackend";
 import type { ApiError } from "@/lib/types";
@@ -20,9 +20,6 @@ const SONIOX_TOKEN_URL = "https://api.soniox.com/v1/auth/temporary-api-key";
 /* Long enough that a prewarmed token survives the hover-to-press gap, short
    enough that a leaked one is worthless within minutes. */
 const SONIOX_TOKEN_TTL_S = 300;
-/* One dictation can run to the recording cap; the margin covers the trailing
-   frames after the client's stop. */
-const SONIOX_SESSION_CAP_S = CAP_SECONDS + 60;
 
 export interface LiveTokenResponse {
   token: string;
@@ -95,7 +92,8 @@ async function sonioxToken(): Promise<NextResponse<LiveTokenResponse | ApiError>
         usage_type: "transcribe_websocket",
         expires_in_seconds: SONIOX_TOKEN_TTL_S,
         single_use: true,
-        max_session_duration_seconds: SONIOX_SESSION_CAP_S,
+        /* The stream length follows the recording cap (sonioxLive.ts). */
+        max_session_duration_seconds: SONIOX_SESSION_SECONDS,
       }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -117,6 +115,10 @@ async function sonioxToken(): Promise<NextResponse<LiveTokenResponse | ApiError>
   }
 }
 
+/* The secret's 120 s expiry only bounds creating the session: OpenAI documents
+   that a started session continues after it. A Realtime session lasts up to 60
+   minutes, and it opens after the recording began, so the recording cap ends
+   the recording first. */
 async function openAiToken(key: string | null): Promise<NextResponse<LiveTokenResponse | ApiError>> {
   if (!key) return NextResponse.json({ error: "missing OpenAI key" }, { status: 503 });
   try {

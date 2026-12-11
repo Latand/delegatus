@@ -39,6 +39,10 @@ export interface SeatHostRecovery {
   /** Host-loss revivals in the current episode, counting this one. Absent on
       records written by the wake recovery paths. */
   attempts?: number;
+  /** A `pending` record whose replacement launch was accepted (202) and has
+      not settled; only such a record is reconciled against the seat's own
+      settlement, never a pending incoming-recovery phase. */
+  launchPending?: true;
   /** The earliest instant the seat tick may attempt the next host-loss revival. */
   retryAt?: string;
   /** Revivals in the current episode whose host was lost again before a check
@@ -159,6 +163,7 @@ export function normalizeSeatHostRecovery(value: unknown): SeatHostRecovery | un
         ...(v.incoming.recovery && typeof v.incoming.recovery.text === "string" && v.incoming.recovery.text.length <= 500
           && parseMessageOrigin(v.incoming.recovery.origin) ? { recovery: { text: v.incoming.recovery.text,
             origin: parseMessageOrigin(v.incoming.recovery.origin)! } } : {}) } } : {}),
+    ...(v.state === "pending" && v.launchPending === true ? { launchPending: true as const } : {}),
     ...(attempts ? { attempts } : {}), ...(retryAt ? { retryAt } : {}), ...(lost ? { lost } : {}), ...(confirmedAt ? { confirmedAt } : {}) };
 }
 

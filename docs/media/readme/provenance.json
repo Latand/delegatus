@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
   "classification": "synthetic",
-  "runId": "llv-readme-SbVgBp",
-  "capturedAt": "2026-12-03T11:48:24.681Z",
+  "runId": "llv-readme-Ws0TsG",
+  "capturedAt": "2026-12-10T12:46:24.730Z",
   "generator": "scripts/capture-readme-media.ts",
   "generatorSha256": "7e3cdba6b687662c4e7ef692719ac36208de578bf7aa7b6dd8b8720e2155395a",
   "seed": "scripts/readme-demo-state.ts",
@@ -30,7 +30,7 @@
         "meanDifference": 0.228,
         "ringsClipped": 1
       },
-      "sha256": "5ef6b18039cdda5114f6a3b38dc268cf54e5bdc2ab160b6b8021b758518a566f"
+      "sha256": "878c4ee722d23997404a830fe47519b0d1948786d3a0ad94127643b5b90b5e34"
     },
     {
       "path": "orchestrator.svg",
@@ -46,14 +46,14 @@
         "height": 898
       },
       "colorScheme": "dark",
-      "rasterTiles": 14,
+      "rasterTiles": 17,
       "renderBack": {
         "worstTileMean": 13.513,
-        "changedTileShare": 0.033,
-        "meanDifference": 0.616,
+        "changedTileShare": 0.034,
+        "meanDifference": 0.621,
         "ringsClipped": 1
       },
-      "sha256": "9501846e62c9acc90f8a55cc34ace4c4f2cb7c11be48d009b475e00a0e39fd11"
+      "sha256": "543a24b0b6dec98827f8f878b8b51892b621baad07b9e7be544791a3cbf31688"
     },
     {
       "path": "conversation.svg",
@@ -69,14 +69,14 @@
         "height": 1016
       },
       "colorScheme": "dark",
-      "rasterTiles": 16,
+      "rasterTiles": 19,
       "renderBack": {
         "worstTileMean": 14.152,
         "changedTileShare": 0.006,
         "meanDifference": 0.351,
         "ringsClipped": 2
       },
-      "sha256": "82bc8b959ae0ac133dc1bc9c6a6becb1882d78fb2d533321da36e9d34462878d"
+      "sha256": "23c8fde127ed812bae37a81b6a1feab2ff235ecac435e961831dcc891d9a72ac"
     },
     {
       "path": "pipeline.svg",
@@ -99,7 +99,7 @@
         "meanDifference": 0.164,
         "ringsClipped": 1
       },
-      "sha256": "cb63f9366c35c05c09a20486c6280c04b942d7beffbbd67de057c497ea77ef98"
+      "sha256": "5be5d4cd8eb8407949c17a9e38749660c239556c45edc6ff60f671f83e814cf3"
     },
     {
       "path": "card-menu.svg",
@@ -122,7 +122,7 @@
         "meanDifference": 0.282,
         "ringsClipped": 1
       },
-      "sha256": "85284c977e8a45d017212928df5072050e193f03eef056e81d0e581fdad32f1c"
+      "sha256": "3f7d0501dd530ab6d2a09b0ac838a59e13e464ad8cd51b94188d948d3b495026"
     },
     {
       "path": "accounts.svg",
@@ -142,10 +142,10 @@
       "renderBack": {
         "worstTileMean": 2.702,
         "changedTileShare": 0,
-        "meanDifference": 0.214,
+        "meanDifference": 0.216,
         "ringsClipped": 1
       },
-      "sha256": "de706c8b88260cb462a11382a36a4dd95c24f34fe44cc277363a1e3a96db00a2"
+      "sha256": "21ee997ead4007b4034c74dc91c53f82dd600abba27b224a1cf0477adca44314"
     },
     {
       "path": "phone-conversation.svg",
@@ -162,7 +162,7 @@
         "meanDifference": 0.735,
         "ringsClipped": 0
       },
-      "sha256": "6e377d5a061b31316407d38d9fb73a8ab67d4862c0e4698ee44b172e7bef4acb"
+      "sha256": "6ac6d8bca50e366e197057fc1f93825cf276c548295fca9eb24b9d3b2b673f6a"
     },
     {
       "path": "phone-board.svg",

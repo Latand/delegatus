@@ -389,15 +389,33 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
  * never received once (#3786). The cached unknown used to answer every
  * repeat, so the caller never learned what the route already knew.
  *
- * Seat rotation stays out: its project is named by a display name that can
- * come to mean another project between the two calls, so a second dispatch
- * could rotate a seat the first call never addressed.
+ * Seat rotation is not listed: its project is named by a display name that
+ * can come to mean another project between the two calls. It recovers through
+ * {@link rotationOutcomeOpen} instead, where the repeat carries the canonical
+ * project its first answer recorded and the rotation route refuses a key that
+ * already names another project's seat change.
  */
 const VIEWER_CLAIMED_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   "telegram_bot_send",
   "telegram_bot_send_media",
   "telegram_bot_send_document",
 ]);
+
+/**
+ * A rotate_orchestrator answer that settled no rotation yet: an accepted launch
+ * whose successor has not seated, or an interrupted or unknown outcome. Its
+ * same-key repeat asks the Viewer again instead of answering from the cache.
+ * The rotation route replays the durable seat intent under the same key, and
+ * refuses a key that already names another project, so the repeat reaches the
+ * seat the first call addressed or nothing. A refusal and a finished rotation
+ * stay cached; a stuck-intent close is idempotent in the route itself.
+ */
+function rotationOutcomeOpen(args: McpToolArgs, result: McpToolResult): boolean {
+  if (args.closeStuckIntent !== undefined) return false;
+  if (result.ok) return result.pending === true || result.code === "rotation_launch_pending";
+  return result.code === "call_interrupted"
+    || result.code === "outcome_unknown" && isRecord(result.details) && result.details.outcome === "unknown";
+}
 
 function interruptedCallIsRecoverable(toolName: McpToolName, args: McpToolArgs): boolean {
   if (INTERRUPTED_RECOVERABLE_TOOLS.has(toolName)) return true;
@@ -3912,14 +3930,18 @@ export function createMcpToolService(
         const appendBinding = claim.kind === "fresh" ? localBinding
           : claim.kind === "pending" && claim.record?.stage === "dispatching" ? claim.record.binding : undefined;
         const appendGeneration = appendCaller && appendBinding?.taskAppendCaller === appendCaller ? appendBinding.claimGeneration : undefined;
-        if (claim.kind === "pending" && !appendGeneration && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
+        // An unsettled rotation recovers through the Viewer under its original
+        // project and seat key; see rotationOutcomeOpen.
+        const rotationRecovery = typedTool === "rotate_orchestrator" && effectiveArgs.closeStuckIntent === undefined
+          && (claim.kind === "pending" || claim.kind === "replay" && rotationOutcomeOpen(effectiveArgs, claim.result));
+        if (claim.kind === "pending" && !appendGeneration && !rotationRecovery && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
           unfinishedAgeMs = claim.unfinishedAgeMs;
           return interruptedAnswer();
         }
         // Historical interruption answers establish no execution outcome, even
         // when an older adapter persisted the answer itself.
-        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted") {
+        if (claim.kind === "replay" && !claim.result.ok && claim.result.code === "call_interrupted" && !rotationRecovery) {
           outcome = "pending";
           return interruptedAnswer();
         }
@@ -3954,7 +3976,8 @@ export function createMcpToolService(
             "This legacy file-send approval receipt is retired. Inspect the destination before starting a new send; this replay will not send the file.",
             false, true, { outcome: "unknown", nextAction: "inspect-destination" });
         }
-        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport) {
+        if (claim.kind === "replay" && !retryPrototypePublication && !retryDeployment && !retryBusyDeployment && !retryViewerClaim && !retryBridgeReport
+          && !rotationRecovery) {
           const replayStartedAt = performance.now();
           const replayed = { ...claim.result, replayed: true };
           phaseDurations.replay = performance.now() - replayStartedAt;
@@ -4045,7 +4068,11 @@ export function createMcpToolService(
             }
             return boardReadFailure(typedTool, effectiveArgs, error);
           }
-          const payload = await bindings[typedTool](effectiveArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
+          /* The repeat of an accepted rotation addresses the canonical project
+             its first answer recorded, whatever the name resolves to now. */
+          const dispatchArgs = rotationRecovery && claim.kind === "replay" && claim.result.ok && typeof claim.result.project === "string"
+            ? { ...effectiveArgs, project: claim.result.project } : effectiveArgs;
+          const payload = await bindings[typedTool](dispatchArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
                 && typeof claim.result.deploymentId === "string" && typeof claim.result.revision === "string"
@@ -4568,7 +4595,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`chat` is the alias or chat id from telegram_bot_chats; reading is not limited to allowlisted chats. Page with `limit` and the answer's `nextCursor`; `since` (ISO time, inclusive) bounds how far back; `maxChars` truncates each text (`truncated: true`). Messages the bot posted appear with direction out and `sentBy` naming the posting conversation.",
     "`storedSince` is the oldest stored message; nothing older exists locally. Every answer carries `limits` and the chat's `visibilityNote`, which says whether the bot sees every message there.",
   ].join(" "),
-  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically.",
+  rotate_orchestrator: "Explicitly hand a project's orchestrator seat to a fresh successor: bounded handoff (predecessor transcript reference, open tasks, optional notes), atomic designation switch, manager-authority-only revocation of the predecessor, bidirectional lineage. Callable from any session, including the seat rotating itself; the answer and the durable record both name who triggered it. Never triggered automatically. With closeStuckIntent it rotates nothing and closes the stuck pending intent instead.",
 };
 
 const clientRequestIdSchema = z.string().min(1).describe("Stable idempotency key for this logical call. Copy it unchanged for uncertain execution and retry with identical arguments or the tool's recovery read. To correct a refused call, change its payload under a new key only after proving no effect. Use a distinct key for each distinct new operation.");
@@ -5503,6 +5530,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     model: z.string().optional(),
     effort: z.string().optional().describe("Reasoning effort for the successor; round-trips into its spawn like create_orchestrator's."),
     accountId: z.string().optional(),
+    closeStuckIntent: z.object({
+      clientRequestId: z.string().min(1).describe("The pending intent's own clientRequestId, from get_orchestrator."),
+      seatEpoch: z.number().int().describe("The pending intent's seatEpoch, from get_orchestrator."),
+      reason: z.string().trim().min(1).max(400).describe("Why it is closed; recorded as the intent's terminal error."),
+    }).strict().optional().describe("Instead of rotating: close the project's stuck pending seat intent, moving it to history as terminal_error with reason. Only the operator, Legatus or the project's own seat; refused while its launch is live."),
   }).passthrough(),
   claude_cloud_task: z.object({ action: z.enum(["read", "prepare"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
