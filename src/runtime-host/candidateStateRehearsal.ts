@@ -1,7 +1,10 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
-import { candidateLoadSignals, startCandidateLoadSampler, type CandidateLoadSummary } from "./candidateLoadSampler";
+import {
+  assessCandidateLoad, candidateMissingLoadDetail, startCandidateLoadSampler,
+  type CandidateLoadSummary, type MissingLoadSensor,
+} from "./candidateLoadSampler";
 import {
   CANDIDATE_CONFIRMATION_PAIRS, MAX_REHEARSAL_ATTEMPTS, candidateTimingComparison, candidateTimingVector,
   type CandidateTiming, type CandidateTimingChange, type CandidateTimingPair,
@@ -107,7 +110,14 @@ function rehearsalTimings(timings: CandidateRehearsalReport["timings"]): Candida
 }
 
 export type CandidateRehearsalRun = { report: CandidateRehearsalReport } | { failed: CandidateLocalCheck; retryable: boolean };
-type Pair = { candidate: CandidateRehearsalReport; base: CandidateRehearsalReport | null; spoiled: boolean; signals: string[] };
+type Pair = {
+  candidate: CandidateRehearsalReport;
+  base: CandidateRehearsalReport | null;
+  spoiled: boolean;
+  signals: string[];
+  missingSensors?: MissingLoadSensor[];
+  baseFailure?: string;
+};
 export interface CandidateRehearsalOutcome {
   storage: CandidateLocalCheck;
   board: CandidateLocalCheck | null;
@@ -149,19 +159,24 @@ export async function compareCandidateRehearsal(
       timing: null, retryable: false,
     } satisfies CandidateRehearsalOutcome;
     if (!candidate.storage.ok || !candidate.board?.ok) return result;
-    const signals = [
-      ...candidateLoadSignals(candidate.load, "local", base?.load),
-      ...(base ? candidateLoadSignals(base.load, "local", candidate.load) : []),
-    ];
-    if (runs.base && "failed" in runs.base) signals.push(runs.base.failed.detail ?? "serving rehearsal did not report");
-    if (signals.length) {
-      pair.spoiled = true;
-      pair.signals = [...new Set(signals)];
+    const candidateLoad = assessCandidateLoad(candidate.load, "local", base?.load);
+    const baseLoad = base && assessCandidateLoad(base.load, "local", candidate.load);
+    const missingSensors = [...new Set([...candidateLoad.missingSensors, ...(baseLoad?.missingSensors ?? [])])];
+    pair.signals = [...new Set([...candidateLoad.signals, ...(baseLoad?.signals ?? [])])];
+    pair.spoiled = pair.signals.length > 0;
+    if (missingSensors.length) pair.missingSensors = missingSensors;
+    if (runs.base && "failed" in runs.base) pair.baseFailure = runs.base.failed.detail ?? "serving rehearsal did not report";
+    if (pair.spoiled || pair.missingSensors || pair.baseFailure !== undefined) {
       if (!retried && repeatFits(now() - started)) {
         retried = true;
         continue;
       }
-      return unavailable(`local rehearsal inconclusive: ${pair.signals.join(", ")}`);
+      const causes = [
+        ...(pair.missingSensors ? [candidateMissingLoadDetail(pair.missingSensors)] : []),
+        ...pair.signals,
+        ...(pair.baseFailure !== undefined ? [pair.baseFailure] : []),
+      ];
+      return unavailable(`local rehearsal inconclusive: ${causes.join(", ")}`);
     }
     if (!base?.storage.ok || !base.board?.ok) {
       if (firstMetrics) return unavailable("local rehearsal inconclusive: confirmation lacks a usable serving baseline");

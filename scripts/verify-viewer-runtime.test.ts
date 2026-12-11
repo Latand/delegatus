@@ -2,11 +2,13 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { CANDIDATE_PERFORMANCE_ENTRY, CANDIDATE_PERFORMANCE_REPORT_PREFIX } from "../src/runtime-host/candidatePerformance";
+import { clean, passingReport } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
 import {
   BUILT_SERVER_DIR,
@@ -44,6 +46,30 @@ function fixtureRoot(files: string[]): string {
   }
   return root;
 }
+
+test.each([
+  [null, false, ["stealPercent"], [], "viewer performance measurement inconclusive: missing load sensors (stealPercent)"],
+  [14, true, [], ["CPU steal averaged 14.0%"], "viewer performance measurement spoiled by outside load: CPU steal averaged 14.0%"],
+] as const)("the performance CLI discriminates steal reading %s", (stealPercent, spoiled, missingSensors, loadSignals, diagnostic) => {
+  const root = fixtureRoot([CANDIDATE_PERFORMANCE_ENTRY, "contained.ts", "tsconfig.json"]);
+  const line = CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify(passingReport({ ...clean, stealPercent }));
+  fs.writeFileSync(path.join(root, CANDIDATE_PERFORMANCE_ENTRY), `console.log(${JSON.stringify(line)});\n`);
+  // The verifier and its short-lived scenario stub inherit the test runner's containment.
+  const preload = path.join(root, "contained.ts");
+  fs.writeFileSync(preload, "process.env.LLV_PORTABLE_TEST_RUNNER_PID = String(process.pid);\n");
+  fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({
+    compilerOptions: { paths: { "@/*": [path.resolve(import.meta.dir, "../src/*")] } },
+  }));
+  const cli = spawnSync(process.execPath, ["--preload", preload, path.join(import.meta.dir, "verify-viewer-runtime.ts"), "--performance"], {
+    cwd: root,
+    env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, XDG_CONFIG_HOME: root, LLV_STATE_DIR: path.join(root, "state") },
+    encoding: "utf8", timeout: 8_000, killSignal: "SIGKILL",
+  });
+  expect(cli.error).toBeUndefined();
+  expect(cli.status, cli.stderr).toBe(1);
+  expect(cli.stderr.trim()).toBe(diagnostic);
+  expect(JSON.parse(cli.stdout)).toMatchObject({ ok: true, spoiled, missingSensors, loadSignals });
+}, 10_000);
 
 test("the probe loads every compiled server runtime and every bundle the build writes", () => {
   const root = fixtureRoot([

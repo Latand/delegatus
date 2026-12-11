@@ -77,7 +77,9 @@ export interface CandidateArtifactEvidence {
   comparison: { regressions: CandidateTimingChange[]; notes: CandidateTimingChange[] };
   verdict: "pass" | "regression" | "failed" | "spoiled" | "missing-load";
   detail: string;
-  cpu: { containerSeconds: (number | null)[]; runnerSeconds: number };
+  cpu: { containerSeconds: (number | null)[] } & (
+    { runnerSeconds: number; runnerIssue?: never } | { runnerSeconds: null; runnerIssue: string }
+  );
 }
 
 interface CandidateArtifactRefusal {
@@ -183,7 +185,11 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
         && JSON.stringify(attempt.timings) === JSON.stringify(run.timings);
     }))) malformed("confirmation.attempt");
   const cpu = fields(evidence.cpu);
-  if (!finite(cpu.runnerSeconds) || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== attempts.length
+  const runnerCpuValid = cpu.runnerSeconds === null
+    ? evidence.verdict !== "pass" && evidence.verdict !== "regression"
+      && typeof cpu.runnerIssue === "string" && cpu.runnerIssue.trim().length > 0
+    : finite(cpu.runnerSeconds) && cpu.runnerIssue === undefined;
+  if (!runnerCpuValid || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== attempts.length
     || cpu.containerSeconds.some(value => value !== null && !finite(value))) malformed("cpu");
   const comparison = fields(evidence.comparison);
   if (!Array.isArray(comparison.regressions) || !Array.isArray(comparison.notes)) malformed("comparison");

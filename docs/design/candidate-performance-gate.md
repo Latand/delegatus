@@ -212,7 +212,7 @@ refuses to publish a larger one; nothing is truncated.
 | `confirmation` | the last complete confirmation pair and its load, or `null`; the reader reconstructs all paired ratios from adjacent clean base and candidate attempts |
 | `comparison` | regressions (metric, class, base, candidate, ratio, increase) and notes |
 | `verdict` | `pass`, `regression`, `failed` (a correctness or sufficiency breach) or `spoiled` (inconclusive after three attempts), with a one-line `detail` |
-| `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job |
+| `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job. A runner accounting failure records `runnerSeconds: null` and a named `runnerIssue` in a nonpassing envelope. |
 
 The envelope names no person, account, host name or local path. Logs stay in
 the workflow artifact.

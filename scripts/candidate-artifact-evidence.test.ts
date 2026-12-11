@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { binding, clean, passingArtifact, passingReport, publishedBoardRegression } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
-import { canReuseCandidateArtifact, measureCandidateArtifact, nearestCandidateArtifactBase, publishCandidateArtifact, type Measurement } from "./candidate-artifact-evidence";
+import {
+  canReuseCandidateArtifact, measureCandidateArtifact, nearestCandidateArtifactBase, publishCandidateArtifact,
+  retainArtifactRunnerCpu, type Measurement,
+} from "./candidate-artifact-evidence";
 import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactVerdict, parseCandidateArtifactEvidence, type CandidateArtifactEvidence } from "../src/runtime-host/candidateArtifactEvidence";
 
 const image = passingArtifact().artifact.image;
@@ -12,6 +15,10 @@ const base = {
   revision: baseImage.revisionLabel, scenarioVersion: 1, runId: 3,
   timings: { "Viewer event-loop delay max": 180 },
 };
+function runnerCpuSnapshot(user: number, steal: number | null): string {
+  const aggregate = `cpu ${user} 0 30 100 0 5 5`;
+  return `${aggregate}${steal === null ? "" : ` ${steal}`}\ncpu0 10 0 3 10 0 0 0 0\n`;
+}
 
 test("an explicit dispatch remeasures a published 9% regression that the reader accepts", () => {
   const published = publishedBoardRegression();
@@ -25,7 +32,8 @@ test("a fresh passing dispatch measurement publishes a successful check for the 
   const measured = await measureCandidateArtifact(image, {
     run: async () => reading(), base: async () => null, buildBase: async () => { throw new Error("unexpected confirmation"); },
   });
-  const evidence = { ...passingArtifact(), ...measured };
+  const evidence = { ...passingArtifact(), ...retainArtifactRunnerCpu(measured, runnerCpuSnapshot(100, 0), runnerCpuSnapshot(350, 0), 100) };
+  expect(evidence.cpu).toEqual({ runnerSeconds: 2.5, containerSeconds: [clean.containerCpuSeconds] });
   evidence.producer = { ...evidence.producer, event: "workflow_dispatch", runId: 32, runAttempt: 1 };
   const requests: Request[] = [];
   const fetcher = (async (url: string, init: RequestInit) => {
@@ -50,6 +58,51 @@ test("a fresh passing dispatch measurement publishes a successful check for the 
 test("an explicit dispatch reuses a validated producer pass", () => {
   const existing = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(passingArtifact())), binding);
   expect(canReuseCandidateArtifact("workflow_dispatch", existing)).toBe(true);
+});
+
+test.each([["starting"], ["ending"]] as const)("incomplete %s runner accounting retains and publishes the missing sensor", async position => {
+  const measured = await measureCandidateArtifact(image, {
+    run: async () => reading(passingReport({ ...clean, stealPercent: null })),
+    base: async () => { throw new Error("a missing sensor cannot be compared"); },
+    buildBase: async () => { throw new Error("a missing sensor cannot start a build"); },
+  });
+  const start = runnerCpuSnapshot(100, position === "starting" ? null : 0);
+  const end = runnerCpuSnapshot(350, position === "ending" ? null : 0);
+  const evidence = { ...passingArtifact(), ...retainArtifactRunnerCpu(measured, start, end, 100) };
+  const runnerIssue = `the artifact job's ${position} /proc/stat CPU counters are missing or incomplete`;
+  expect(evidence).toMatchObject({
+    verdict: "missing-load",
+    detail: `artifact measurement inconclusive: missing load sensors (stealPercent) (${runnerIssue})`,
+    cpu: { runnerSeconds: null, runnerIssue, containerSeconds: [120, 120, 120] },
+  });
+  const text = JSON.stringify(evidence);
+  const parsed = parseCandidateArtifactEvidence(text);
+  expect(parsed).toEqual(evidence);
+  expect(candidateArtifactVerdict(parsed, binding)).toMatchObject({
+    state: "refused", detail: expect.stringContaining(evidence.detail),
+  });
+  const checks: unknown[] = [];
+  const fetcher = (async (_url: string, init: RequestInit) => {
+    checks.push(JSON.parse(String(init.body)));
+    return Response.json({});
+  }) as typeof fetch;
+  await publishCandidateArtifact("example/repo", "fixture", evidence, text, fetcher);
+  expect(checks).toEqual([expect.objectContaining({
+    conclusion: "failure", output: { title: "Candidate artifact performance", summary: evidence.detail, text },
+  })]);
+});
+
+test.each([
+  [350, 0, "the artifact job could not read CLK_TCK"],
+  [50, 100, "the artifact job's /proc/stat busy CPU counter went backwards"],
+] as const)("incomplete runner accounting (%s ticks at %s Hz) refuses an otherwise passing measurement", (endUser, clock, detail) => {
+  const passing = passingArtifact();
+  const evidence = { ...passing, ...retainArtifactRunnerCpu(passing, runnerCpuSnapshot(100, 0), runnerCpuSnapshot(endUser, 0), clock) };
+  expect(evidence).toMatchObject({
+    verdict: "failed", detail, cpu: { runnerSeconds: null },
+  });
+  expect(candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(evidence)), binding).state).toBe("refused");
+  expect(() => parseCandidateArtifactEvidence(JSON.stringify({ ...evidence, verdict: "pass" }))).toThrow("at cpu");
 });
 
 test("a spoiled deadline is repeated and every attempt retains its CPU", async () => {
@@ -260,6 +313,31 @@ test("a spoiled retry, a confirmation breach and an exhausted workflow budget ke
     expect(runs).toHaveLength(0);
     expect(deployEvidence(result).state).toBe("refused");
   }
+});
+
+test("confirmation names the missing base sensor when its retry exceeds the workflow budget", async () => {
+  let budgetChecks = 0;
+  const seen: string[] = [];
+  const result = await measureCandidateArtifact(image, {
+    run: async (member, confirm) => {
+      seen.push(member.revisionLabel);
+      return confirm ? reading(passingReport({ ...clean, stealPercent: null })) : loopReading(420);
+    },
+    base: async () => base,
+    buildBase: async () => baseImage,
+    confirmationFits: () => ++budgetChecks <= 2,
+  });
+  expect(seen).toEqual([image.revisionLabel, baseImage.revisionLabel]);
+  expect(budgetChecks).toBe(3);
+  expect(result).toMatchObject({
+    verdict: "missing-load",
+    detail: "artifact confirmation inconclusive: missing load sensors (stealPercent). The workflow time budget prevented a retry.",
+    confirmation: null,
+  });
+  expect(result.attempts[1]).toMatchObject({
+    phase: "confirmation-base", spoiled: false, signals: [], missingSensors: ["stealPercent"],
+  });
+  expect(deployEvidence(result)).toMatchObject({ state: "refused", detail: expect.stringContaining(result.detail) });
 });
 
 test("a failed, older-scenario or different-runner ancestor is skipped in order", async () => {

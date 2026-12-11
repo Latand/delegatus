@@ -638,7 +638,10 @@ if (import.meta.main) {
     ], { cwd: process.cwd(), stdio: ["ignore", "pipe", "inherit"] });
     let output = "";
     gate.stdout?.on("data", (chunk) => { output += String(chunk); });
-    await new Promise((resolve) => gate.once("exit", resolve));
+    await new Promise<void>((resolve, reject) => {
+      gate.once("close", () => resolve());
+      gate.once("error", reject);
+    });
     const performance = parseCandidatePerformanceReport(output);
     const { missingSensors, signals } = assessCandidateLoad(performance.load, "ci");
     const decisive = candidateArtifactAttemptBreaches(performance).some(
@@ -648,7 +651,7 @@ if (import.meta.main) {
     const missing = !decisive && missingSensors.length > 0;
     console.log(JSON.stringify({ ...performance, spoiled, loadSignals: signals, missingSensors }, null, 2));
     if (missing) console.error(`viewer performance measurement inconclusive: ${candidateMissingLoadDetail(missingSensors)}`);
-    else if (spoiled) console.error(`viewer performance measurement spoiled: ${signals.join(", ")}`);
+    else if (spoiled) console.error(`viewer performance measurement spoiled by outside load: ${signals.join(", ")}`);
     else if (performance.ok) {
       console.error(`viewer performance verified under ${performance.runtime} against ${performance.measurements?.dataset.rows} registry rows`);
     } else console.error(`viewer performance failed under ${performance.runtime}: ${candidatePerformanceDetail(performance)}`);
