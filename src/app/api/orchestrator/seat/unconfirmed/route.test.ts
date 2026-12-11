@@ -33,14 +33,16 @@ test("the owner acknowledges the reviewed operation and a foreign or stale calle
     writeSeatTickState(project, { ...peekSeatTickState(project),
       hostRecoveryAlarm: { reason: "unverified-delivery", conversationId, seatEpoch: seat.seatEpoch, since: at } });
     const url = `http://localhost/api/orchestrator/seat/unconfirmed?project=${project}`;
-    const owner = { cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
+    const owner = { host: "127.0.0.1", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
     const view = await GET(new NextRequest(url, { headers: owner }));
     expect(await view.json()).toMatchObject({ conversationId, seatEpoch: seat.seatEpoch, total: 1, rows: [{ operationId: "review-request" }] });
     const post = (seatEpoch: number, headers: Record<string, string>) => POST(new NextRequest(url, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ conversationId, seatEpoch, operationId: "review-request" }),
     }));
-    expect((await post(seat.seatEpoch, { ...owner, [VIEWER_SPAWN_CAPABILITY_HEADER]: "foreign-caller" })).status).toBe(403);
+    const foreign = await post(seat.seatEpoch, { ...owner, [VIEWER_SPAWN_CAPABILITY_HEADER]: "foreign-caller" });
+    expect(foreign.status).toBe(403);
+    expect(await foreign.json()).toMatchObject({ code: "DISMISS_NOT_PERMITTED" });
     expect((await post(seat.seatEpoch + 1, owner)).status).toBe(409);
     expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
     expect(registry.unconfirmedDeliveryOwners(conversationId)).toHaveLength(1);
