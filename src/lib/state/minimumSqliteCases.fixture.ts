@@ -470,6 +470,11 @@ test("operator decisions: the projection triggers and the import run on the mini
     // Live writes through the triggers: a seat round and a task round.
     putRow(db, "seat-decisions", roundId(1), fixtureRound(1));
     putRow(db, "seat-decisions", roundId(1), { ...fixtureRound(1), decision: fixtureDecision(at(1), { kind: "operator" }, answers) });
+    // An amendment at another time through the same raw UPSERT an older release uses.
+    const amended = { ...fixtureRound(1), decision: fixtureDecision(at(9), { kind: "operator" },
+      [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] }], { revision: 2 }) };
+    putRow(db, "seat-decisions", roundId(1), amended);
+    expect(JSON.parse(db.query<{ v: string }, [string]>("SELECT value_json AS v FROM state_rows WHERE collection = 'seat-decisions' AND row_key = ?").get(roundId(1))!.v)).toEqual(amended);
     putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", prototypeReviews: [
       { ...fixtureRound(2, { taskId: "task-a" }), decision: fixtureDecision(at(2), { kind: "agent", conversationId: "conversation_seat" }, answers) }] });
     putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", status: "done", prototypeReviews: [
@@ -481,11 +486,16 @@ test("operator decisions: the projection triggers and the import run on the mini
     const report = await importOperatorDecisions({ filename: file, snapshotDir: path.join(root, "none"), transcriptIndex: path.join(root, "none.sqlite") });
     expect(report.sources.find(source => source.source === "legatus-log")!.run.revisions.inserted).toBe(2);
     expect(decisionRows(db).map(row => [row.decision_key.slice(-6), row.source, row.answered_by, row.choice_json])).toEqual([
-      ["/place", "form", "operator", '["New window"]'], ["/scope", "form", "operator", '["Desktop"]'],
+      ["/place", "form", "operator", '["New window"]'], ["/place", "form", "operator", '["Existing review"]'],
+      ["/scope", "form", "operator", '["Desktop"]'], ["/scope", "form", "operator", '["Phone"]'],
       ["/place", "form", "seat", '["New window"]'], ["/scope", "form", "seat", '["Desktop"]'],
       ["/place", "migrated-legatus-log", "legatus", '["New window"]'], ["/scope", "migrated-legatus-log", "legatus", '["Desktop"]'],
     ]);
     expect(() => db.query("UPDATE operator_decision_revisions SET outcome = 'x'").run()).toThrow("append-only");
+    // Removing both rows runs the delete triggers and keeps every revision.
+    db.query("DELETE FROM state_rows WHERE (collection = 'seat-decisions' AND row_key = ?) OR (collection = 'tasks' AND row_key = 't:task-a')").run(roundId(1));
+    expect(db.query("SELECT count(*) AS n FROM state_rows WHERE row_key IN (?, 't:task-a')").get(roundId(1))).toEqual({ n: 0 });
+    expect(decisionRows(db)).toHaveLength(8);
   } finally {
     db.close();
     closeStateWriterConnections();

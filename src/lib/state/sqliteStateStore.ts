@@ -381,6 +381,12 @@ function assertSqliteWriteAuthority(filename: string): void {
   }
 }
 
+/** The release check every collection write runs at admission and before
+    commit, for a writer that uses `stateTransactionAsync` directly. */
+export function assertStateWriteAuthority(filename: string): void {
+  assertSqliteWriteAuthority(filename);
+}
+
 function assertSqliteInitializationAuthority(filename: string, allowFencedExisting = false): void {
   if (hotStateSqliteWriterReady(path.dirname(filename))) return;
   if (cutoverReadyDatabases.has(path.resolve(filename))

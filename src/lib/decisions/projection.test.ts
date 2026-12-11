@@ -242,6 +242,23 @@ test("an older release's raw row writes are still projected", () => {
     putRow(db, "seat-decisions", roundId(20), { ...fixtureRound(20), decision: fixtureDecision(at(5), { kind: "member", memberId: "member-b" },
       [{ questionId: "place", options: [1] }, { questionId: "scope", options: [0] }]) });
     expect(count(db, "operator_decision_revisions")).toBe(4);
+    /* An amendment at another time through the same UPSERT: the existing
+       decision heads must not abort the write, and both answers stay. */
+    const amended = { ...fixtureRound(20), decision: fixtureDecision(at(9), { kind: "operator" },
+      [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] }], { revision: 2 }) };
+    putRow(db, "seat-decisions", roundId(20), amended);
+    expect(JSON.parse(db.query<{ v: string }, [string]>("SELECT value_json AS v FROM state_rows WHERE collection = 'seat-decisions' AND row_key = ?").get(roundId(20))!.v)).toEqual(amended);
+    expect(decisionRows(db, roundId(20)).filter(row => row.question_id === "place").map(row => [row.answered_by, row.choice_json, row.form_revision, row.answered_at])).toEqual([
+      ["member", '["New window"]', 1, at(5)], ["operator", '["Existing review"]', 2, at(9)],
+    ]);
+    const task = JSON.parse(db.query<{ v: string }, []>("SELECT value_json AS v FROM state_rows WHERE row_key = 't:task-raw'").get()!.v);
+    const taskAmended = { ...task, prototypeReviews: [{ ...task.prototypeReviews[0], decision: fixtureDecision(at(10), { kind: "operator" },
+      [{ questionId: "place", options: [1] }, { questionId: "scope", options: [1] }], { revision: 2 }) }] };
+    putRow(db, "tasks", "t:task-raw", taskAmended);
+    expect(JSON.parse(db.query<{ v: string }, []>("SELECT value_json AS v FROM state_rows WHERE row_key = 't:task-raw'").get()!.v)).toEqual(taskAmended);
+    expect(decisionRows(db, roundId(21)).filter(row => row.question_id === "place").map(row => [row.choice_json, row.answered_at])).toEqual([
+      ['["Existing review"]', at(6)], ['["New window"]', at(10)],
+    ]);
   } finally { db.close(); }
 });
 
@@ -250,22 +267,54 @@ test("malformed rounds project nothing and the round write still commits", () =>
   try {
     const good = { ...fixtureRound(30, { taskId: "task-bad" }), decision: fixtureDecision(at(1), { kind: "operator" },
       [{ questionId: "place", options: [0] }, { questionId: "scope", options: [0] }]) };
+    const answered = (n: number, answerList: unknown, extra: Record<string, unknown> = {}) =>
+      ({ ...fixtureRound(n, { taskId: "task-bad" }), ...extra, decision: { at: at(n), chosen: [], comment: "", answers: answerList } });
     const value = { id: "task-bad", project: "project-a", prototypeReviews: [
       "not a round", 5, null, { id: 7 }, { id: roundId(31), decision: "oops" },
       { id: roundId(32), questions: "nope", variants: {}, decision: { at: at(2), answers: {} } },
-      { id: roundId(33), questions: [{ id: "q", options: [{ label: "A" }] }], decision: { at: at(3), answers: ["text", { questionId: "q", options: ["a", -1, 99] }] } },
+      // Option indexes that name no labelled option: a string, a negative, past the end.
+      { id: roundId(33), questions: [{ id: "q", options: [{ label: "A" }] }], decision: { at: at(3), answers: [{ questionId: "q", options: ["a", -1, 99] }] } },
+      answered(36, [{ questionId: "place", options: [5] }, { questionId: "scope", options: [0] }]),
+      answered(37, ["text", { questionId: "place", options: [0] }, { questionId: "scope", options: [0] }]),
+      answered(38, [{ questionId: "place", options: "0" }, { questionId: "scope", options: [0] }]),
+      answered(39, [{ questionId: "place", options: [0] }, { questionId: "scope", options: [0] }], { questions: [...fixtureRound(39).questions!, "not a question"] }),
+      { ...fixtureRound(40, { taskId: "task-bad", questions: undefined, variants: [{ number: 1, name: "Compact", description: "", frames: [], videos: [] }] }),
+        decision: { at: at(40), chosen: [2], comment: "" } },
       good,
     ] };
     putRow(db, "tasks", "t:task-bad", value);
     putRow(db, "seat-decisions", roundId(34), [1, 2]);
     putRow(db, "seat-decisions", roundId(35), { id: roundId(35), decision: { at: at(4), answers: "x" }, questions: [{ id: "q" }] });
+    putRow(db, "seat-decisions", roundId(41), answered(41, [{ questionId: "place", options: [-1] }, { questionId: "scope", options: [0] }]));
     expect(JSON.parse(db.query<{ v: string }, []>("SELECT value_json AS v FROM state_rows WHERE row_key = 't:task-bad'").get()!.v)).toEqual(value);
-    expect(db.query("SELECT row_key FROM state_rows WHERE collection = 'seat-decisions' ORDER BY row_key").all()).toEqual([{ row_key: roundId(34) }, { row_key: roundId(35) }]);
-    const keys = decisionRows(db).map(row => row.decision_key);
-    expect(keys).toContain(`form:${roundId(30)}/place`);
-    expect(keys.some(key => [31, 32, 34, 35].some(n => key.includes(roundId(n))))).toBe(false);
-    /* Out-of-range option indexes stay unresolved instead of failing the write. */
-    expect(decisionRows(db, roundId(33)).map(row => row.choice_json)).toEqual(["[null,null,null]"]);
+    expect(db.query("SELECT row_key FROM state_rows WHERE collection = 'seat-decisions' ORDER BY row_key").all())
+      .toEqual([{ row_key: roundId(34) }, { row_key: roundId(35) }, { row_key: roundId(41) }]);
+    /* The valid sibling is projected; nothing else is, decision or revision. */
+    expect(decisionRows(db).map(row => row.decision_key)).toEqual([`form:${roundId(30)}/place`, `form:${roundId(30)}/scope`]);
+    expect(count(db, "operator_decisions")).toBe(2);
+    expect(count(db, "operator_decision_revisions")).toBe(2);
+  } finally { db.close(); }
+});
+
+test("a round with questions and variants has one row per question, and a question may be named variants", () => {
+  const { db } = scratchState(roots);
+  try {
+    const variants = [1, 2].map(number => ({ number, name: number === 1 ? "Compact" : "Roomy", description: "", frames: [], videos: [] }));
+    const questionsWithVariants = [...fixtureRound(42).questions!, { id: "variants", text: "Which variant goes first?", options: [{ label: "Compact first" }, { label: "Roomy first", recommended: true }] }];
+    putRow(db, "seat-decisions", roundId(42), { ...fixtureRound(42, { variants, questions: questionsWithVariants }),
+      decision: fixtureDecision(at(42), { kind: "operator" }, [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] },
+        { questionId: "variants", options: [1] }], { chosen: [2] }) });
+    expect(decisionRows(db, roundId(42)).map(row => [row.question_id, row.question, row.choice_json, row.recommendation, row.chose_recommended])).toEqual([
+      ["place", "Where should this live?", '["Existing review"]', "Existing review", 1],
+      ["scope", "Which surfaces?", '["Phone"]', "Desktop", 0],
+      ["variants", "Which variant goes first?", '["Roomy first"]', "Roomy first", 1],
+    ]);
+    /* An amendment through the UPSERT adds one revision per question and refuses nothing. */
+    putRow(db, "seat-decisions", roundId(42), { ...fixtureRound(42, { variants, questions: questionsWithVariants }),
+      decision: fixtureDecision(at(43), { kind: "operator" }, [{ questionId: "place", options: [1] }, { questionId: "scope", options: [0] },
+        { questionId: "variants", options: [0] }], { chosen: [1], revision: 2 }) });
+    expect(count(db, "operator_decisions")).toBe(3);
+    expect(count(db, "operator_decision_revisions")).toBe(6);
   } finally { db.close(); }
 });
 
@@ -290,11 +339,16 @@ test("a revision is never updated, a live revision is never deleted, and an impo
 test("measurement: 1,000 task updates over 30 decided rounds and 1,000 seat-round decisions, before and after", () => {
   const answers = [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] }];
   const rounds = Array.from({ length: 30 }, (_, i) => ({ ...fixtureRound(100 + i, { taskId: "task-heavy" }), decision: fixtureDecision(at(i), { kind: "operator" }, answers) }));
-  function measure(withTriggers: boolean) {
+  /* `cutover`: the import has not finished, so amendments also keep the
+     answer they replace. `steady`: after the import, the state every later
+     write runs in. */
+  function measure(mode: "before" | "cutover" | "steady") {
     const { db } = scratchState(roots);
     try {
       db.exec("PRAGMA synchronous = OFF");
-      if (!withTriggers) for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`DROP TRIGGER ${name}`);
+      if (mode === "before") for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`DROP TRIGGER ${name}`);
+      if (mode === "steady") db.exec(`INSERT INTO operator_decision_imports(source, version, cursor, scanned, heads, revisions, excluded_json, completed_at)
+        VALUES ('task', 1, '', 0, 0, 0, '{}', '${CREATED}'), ('seat', 1, '', 0, 0, 0, '{}', '${CREATED}')`);
       putRow(db, "tasks", "t:task-heavy", { id: "task-heavy", project: "project-a", text: "note 0", prototypeReviews: rounds });
       putRow(db, "seat-decisions", roundId(200), fixtureRound(200));
       const time = (work: (i: number) => void) => {
@@ -310,9 +364,11 @@ test("measurement: 1,000 task updates over 30 decided rounds and 1,000 seat-roun
       return { taskEdits, roundEdits, seatDecisions, revisions: count(db, "operator_decision_revisions") };
     } finally { db.close(); }
   }
-  const before = measure(false);
-  const after = measure(true);
-  console.log(`[operator-decisions measurement] ${JSON.stringify({ sqlite: new Database(":memory:").query("SELECT sqlite_version() AS v").get(), unit: "ms per 1000 writes", before, after })}`);
+  const before = measure("before");
+  const cutover = measure("cutover");
+  const steady = measure("steady");
+  console.log(`[operator-decisions measurement] ${JSON.stringify({ sqlite: new Database(":memory:").query("SELECT sqlite_version() AS v").get(), unit: "ms per 1000 writes", before, cutover, steady })}`);
   expect(before.revisions).toBe(0);
-  expect(after.revisions).toBe(30 * 2 + 1_000 * 2);
+  expect(cutover.revisions).toBe(30 * 2 + 1_000 * 2);
+  expect(steady.revisions).toBe(30 * 2 + 1_000 * 2);
 });
