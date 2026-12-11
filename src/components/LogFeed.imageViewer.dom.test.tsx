@@ -1,7 +1,8 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
+import { getLocale, setLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 import type { LogTailState } from "@/hooks/useLogTail";
 
@@ -16,19 +17,10 @@ import type { LogTailState } from "@/hooks/useLogTail";
 
 /* A base URL, or a relative picture source cannot parse and fires `error`. */
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
-Object.assign(globalThis, {
-  window: dom, document: dom.document, navigator: dom.navigator,
-  HTMLElement: dom.HTMLElement, Node: dom.Node, Event: dom.Event,
-  CustomEvent: dom.CustomEvent, localStorage: dom.localStorage, sessionStorage: dom.sessionStorage,
-  requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
-  cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
-  ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
-});
-const previousFetch = globalThis.fetch;
 /* What the provenance read answers for the conversation under test; every
    other request finds nothing. */
 let provenance: Record<string, unknown> | null = null;
-globalThis.fetch = (async (input: RequestInfo | URL) => provenance && String(input).startsWith("/api/log/provenance")
+const fetchProvenance = (async (input: RequestInfo | URL) => provenance && String(input).startsWith("/api/log/provenance")
   ? Response.json(provenance)
   : new Response("{}", { status: 404 })) as unknown as typeof fetch;
 const { LogFeed } = await import("./LogFeed");
@@ -96,6 +88,24 @@ async function mount(panes: { path: string; lines: string[]; compact?: boolean }
   return mounted;
 }
 
+const globals = {
+  window: dom, document: dom.document, navigator: dom.navigator,
+  Element: dom.Element, HTMLElement: dom.HTMLElement, Node: dom.Node, Event: dom.Event,
+  CustomEvent: dom.CustomEvent, localStorage: dom.localStorage, sessionStorage: dom.sessionStorage,
+  requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+  cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
+  fetch: fetchProvenance,
+};
+const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
+let previousLocale: ReturnType<typeof getLocale>;
+beforeEach(() => {
+  previousLocale = getLocale();
+  for (const key of Object.keys(globals)) previousGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.assign(globalThis, globals);
+  setLocale("en");
+});
+
 afterEach(async () => {
   for (const root of roots.splice(0)) flushSync(() => root.unmount());
   for (const host of hosts.splice(0)) host.remove();
@@ -104,9 +114,16 @@ afterEach(async () => {
   provenance = null;
   setLogFeedDependenciesForTests(null);
   document.body.replaceChildren();
-  await dom.happyDOM.abort();
+  try {
+    await dom.happyDOM.abort();
+  } finally {
+    setLocale(previousLocale);
+    for (const [key, descriptor] of previousGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
-afterAll(() => { globalThis.fetch = previousFetch; });
 
 const viewer = () => document.querySelector<HTMLElement>("[role=dialog]");
 const isOpen = () => viewer() !== null;
@@ -122,7 +139,10 @@ function press(target: Element, key: string): void {
   fire(target, new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event);
 }
 const pointer = (type: string, x: number, y: number, pointerType = "mouse") =>
-  new dom.PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, pointerType }) as unknown as Event;
+  new dom.PointerEvent(type, {
+    bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, pointerType,
+    button: 0, buttons: type === "pointerup" ? 0 : 1,
+  }) as unknown as Event;
 const clickAt = (x: number, y: number) => new dom.MouseEvent("click", { bubbles: true, cancelable: true, clientX: x, clientY: y }) as unknown as Event;
 
 /* A press and its click, as the browser delivers them. `release` is where the
@@ -195,12 +215,13 @@ test("the edge buttons step like the arrows, and every move resets zoom and pan"
   expect(zoomed()).toEqual(["transform: translate(0px, 0px) scale(1.4);", "140%"]);
   press(document.body, "ArrowRight");
   expect([position(), ...zoomed()]).toEqual(["5 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
+  /* A mouse can pan once the picture is zoomed. */
+  fire(zoomIn, clickAt(0, 0));
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 760, 480));
   fire(area, pointer("pointerup", 760, 480));
-  fire(zoomIn, clickAt(0, 0));
-  expect(zoomed()).toEqual(["transform: translate(56px, 42px) scale(1.4);", "140%"]);
+  expect(zoomed()).toEqual(["transform: translate(40px, 30px) scale(1.4);", "140%"]);
   press(document.body, "ArrowLeft");
   expect([position(), ...zoomed()]).toEqual(["4 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
 });
@@ -364,6 +385,7 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, AFTER);
   const area = shown().parentElement!;
+  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
   tap(shown(), 720, 450, area);
   expect(isOpen()).toBe(true);
   tap(viewer()!.querySelector('[aria-label="Zoom out"]')!, 1300, 20);
@@ -381,6 +403,7 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
 test("a pan that ends off the picture keeps the viewer open, and a still click there then closes it", async () => {
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, FRAME);
+  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 900, 700));
