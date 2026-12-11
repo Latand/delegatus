@@ -39,7 +39,9 @@ afterEach(() => { setSeatCommandDependenciesForTests(null); setAgentRegistryForT
 async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "seat-rotation-spawn-"));
   const previous = process.env.LLV_STATE_DIR;
+  const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
   process.env.LLV_STATE_DIR = directory;
+  process.env.LLV_CLAUDE_HOME = path.join(directory, "legacy-claude");
   setSystemTime(new Date(AT));
   let registry: InstanceType<typeof AgentRegistry> | undefined;
   try {
@@ -53,12 +55,24 @@ async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<vo
     setSystemTime();
     if (previous === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previous;
+    if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME;
+    else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
 async function setup(directory: string, registry: InstanceType<typeof AgentRegistry>) {
   setAgentRegistryForTests(registry);
+  // The successor's account is a real catalog account with fresh capacity, so
+  // the replacement's capacity recheck at activation can admit it.
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const account = createManagedClaudeAccount("rotation-account", undefined, { id: "rotation-account" });
+  fs.writeFileSync(path.join(account.home, ".credentials.json"),
+    JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: "fixture-token", expiresAt: NOW + 3_600_000 } }), { mode: 0o600 });
+  registry.recordQuotaObservation({ engine: "claude", accountId: account.id, authenticated: true, observedAt: AT, authCheckedAt: AT,
+    bootId: "rotation-fixture", provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: { usedPercent: 10, resetsAt: NOW / 1000 + 3600 }, weekly: { usedPercent: 10, resetsAt: NOW / 1000 + 7200 },
+      plan: "max", capturedAt: NOW / 1000 } });
   const transcript = path.join(directory, "incumbent.jsonl");
   fs.writeFileSync(transcript, "");
   const uuid = spyOn(crypto, "randomUUID").mockReturnValue(["11111111", "1111", "4111", "8111", "111111111111"].join("-") as ReturnType<typeof crypto.randomUUID>);
@@ -91,7 +105,7 @@ async function setup(directory: string, registry: InstanceType<typeof AgentRegis
   };
   const sources = { ...defaultSeatTickSources(), registry: () => registry, seatFor: orchestratorSeatFor, now: () => NOW,
     seatContextUsage: () => ({ engine: "claude" as const, model: "opus", tokens: 790_000, windowTokens: 1_000_000, estimated: false }) };
-  return { directory, incumbent, input, command, check: () => runSeatAutoRotation(input, sources, readSeatTickState, writeSeatTickState,
+  return { directory, incumbent, input, command, registry, account, check: () => runSeatAutoRotation(input, sources, readSeatTickState, writeSeatTickState,
     () => true, async () => { throw new Error("unexpected delivery"); }, {
       rotate: (body, _dependencies, actor, admission) => executeOrchestratorRotation(body, command, actor, admission),
     }) };
@@ -101,12 +115,22 @@ async function setup(directory: string, registry: InstanceType<typeof AgentRegis
 // without starting an engine, contacting a runtime host or rotating a live seat.
 test.each(["accepted", "refused", "throws"] as const)("tick auto-rotation outside a request: %s", outcome => fixture(async f => {
   let launches = 0;
-  const spawn = spyOn(spawnCommand, "executeSpawnRequest").mockImplementation(async (_request, dependencies) => {
+  const spawn = spyOn(spawnCommand, "executeSpawnRequest").mockImplementation(async (request, dependencies) => {
     if (outcome === "throws") throw new Error("fixture admission unavailable");
     if (outcome === "refused") return NextResponse.json({ error: "fixture account unavailable" }, { status: 409 });
     dependencies!.defer(async () => { launches++; });
     expect(dependencies!.defer).toBe(startDeferredSpawnWork);
-    return NextResponse.json<SpawnResponse>({ ok: true, state: "settled", conversationId: SUCCESSOR, path: path.join(f.directory, "successor.jsonl"), launchId: "fixture-launch",
+    const cwd = f.directory;
+    const body = await request.json() as { clientAttemptId?: unknown };
+    const { receipt } = await f.registry.beginSpawnRequestAsync({ engine: "claude", cwd,
+      clientAttemptId: String(body.clientAttemptId), transport: "structured", accountId: f.account.id,
+      explicitProject: PROJECT, role: "orchestrator", launchProfile: emptyLaunchProfile({ cwd, model: "opus", title: "Rotation successor" }) });
+    const successorPath = path.join(f.directory, "successor.jsonl");
+    fs.writeFileSync(successorPath, "");
+    f.registry.settleSpawn(receipt.launchId, { key: { engine: "claude", sessionId: "auto-rotation-successor" }, artifactPath: successorPath,
+      cwd, accountId: f.account.id, launchProfile: receipt.launchProfile, status: "live", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    return NextResponse.json<SpawnResponse>({ ok: true, state: "settled", conversationId: receipt.conversationId, path: successorPath, launchId: receipt.launchId,
       target: null, launched: true, retrySafe: false, initialMessage: "delivered" });
   });
   try {
@@ -116,7 +140,7 @@ test.each(["accepted", "refused", "throws"] as const)("tick auto-rotation outsid
     expect(spawn).toHaveBeenCalledTimes(1);
     const attempt = readSeatTickState(PROJECT).autoRotation!.lastAttempt!;
     if (outcome === "accepted") {
-      expect(attempt).toMatchObject({ state: "rotated", successorConversationId: SUCCESSOR });
+      expect(attempt).toMatchObject({ state: "rotated", successorConversationId: orchestratorSeatFor(PROJECT).active?.conversationId });
       expect(detail).toContain("auto-rotation: rotated");
       expect(launches).toBe(1);
       expect(orchestratorSeatFor(PROJECT).active?.predecessorConversationId).toBe(f.incumbent.id);

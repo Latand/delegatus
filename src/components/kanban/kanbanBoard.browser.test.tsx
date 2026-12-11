@@ -504,6 +504,209 @@ describe("a designated seat whose host is gone is replaced only by an explicit r
   }, 600_000);
 });
 
+describe("a replace refused by a stuck pending intent says what holds the seat", () => {
+  /*
+   * Reported 2026-12-10: the operator pressed Replace orchestrator about ten times on a project whose automatic
+   * quota replacement was stuck pending, and saw nothing. The rotate route answered 409 seat_intent_in_progress
+   * each time and the panel dropped it as «the poll reports it». This case serves the seat read with that pending
+   * automatic replacement, a rotate route that refuses with the blocker the seat command names, and the gone-host
+   * status that offers Rotate. At 390x844 (phone, touch) and 1280x800, in uk and en, it opens the rotation draft,
+   * confirms once and reads the refusal: status first, then the reason, then what clears it, every line whole on
+   * screen, the request and launch ids only in the reason's tooltip. On desktop the same intent then ages past
+   * its bound: the live panel names it as stuck, and «Close the stuck change» needs a confirm with its reason
+   * before it sends exactly one close.
+   *
+   *   CHROME_BIN=<absolute chrome path> LLV_KANBAN_BROWSER_TEST=1 \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "stuck pending intent"
+   *
+   * Frames and readings.json go to $LLV_EVIDENCE_DIR/seat-blocked-refusal, or .artifacts/seat-blocked-refusal.
+   */
+  browserTest("390x844 and 1280x800 in uk and en: one confirm, then the refusal names the holder and what clears it", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-blocked-refusal");
+    fs.mkdirSync(out, { recursive: true });
+    const project = "atlas";
+    const incumbentId = "conversation_blocked_seat_fixture";
+    const incumbentPath = "/transcripts/atlas/blocked-seat-fixture.jsonl";
+    const mandate = "Keep the atlas board moving.";
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+    const designatedAt = new Date(Date.now() - 2 * DAY_MS).toISOString();
+    const transcript = `${JSON.stringify({ timestamp: designatedAt, type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Two lanes wait for review." }] } })}\n`;
+    const holderKey = "seat-autorotate-blocked-fixture";
+    const holderLaunch = "launch_blocked_seat_fixture";
+    /* Ages are taken at each answer, as the seat read does, so a later case is
+       not older than the first. The refusal names an intent ten seconds old,
+       inside the panel's settle window; the desktop step shows the same
+       stranded intent one minute old, which the read still returns before it
+       retires it at two, and the panel then offers the close. */
+    const agedAt = (ms: number) => new Date(Date.now() - ms).toISOString();
+    const blockerAt = (at: string) => ({ clientRequestId: holderKey, seatEpoch: 4, launchId: holderLaunch, designatedAt: at, automatic: true,
+      state: "stranded", clearsAt: new Date(Date.parse(at) + 2 * 60_000).toISOString(), closable: true });
+    let phase: "refused" | "stuck" | "closed" = "refused";
+    const closes: Array<Record<string, unknown>> = [];
+    const seat = { project, seatEpoch: 3, conversationId: incumbentId, path: incumbentPath, mandate, promptVersion: null,
+      predecessorConversationId: null, state: "active", intent: { clientRequestId: "fixture-seat-designation-3", mode: "spawn", launchId: null, error: null },
+      designatedAt, activatedAt: designatedAt };
+    const pendingAt = (at: string) => ({ ...seat, seatEpoch: 4, conversationId: null, path: null, state: "pending", designatedAt: at, activatedAt: null,
+      intent: { clientRequestId: holderKey, mode: "spawn", launchId: holderLaunch, error: null,
+        automaticReplacement: { conversationId: incumbentId, seatEpoch: 3 } } });
+    const row = { root: "claude-projects", name: "blocked-seat-fixture.jsonl", engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", path: incumbentPath, project, title: mandate,
+      mtime: Math.floor(Date.parse(designatedAt) / 1_000) + 60, conversationId: incumbentId };
+    const sent: Array<Record<string, unknown>> = [];
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => Response.json({ files: [row], projectCatalog: [{ project, conversations: 1, smt: row.mtime }],
+        projectCwds: { [project]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} }),
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === incumbentPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": () => {
+        const at = agedAt(phase === "stuck" ? 60_000 : 10_000);
+        return Response.json({ seat,
+        pending: phase === "closed" ? null : pendingAt(at),
+        pendingBlocker: phase === "closed" ? null : blockerAt(at),
+        exists: true, lastFailure: null, viewerMcpRegistered: true, previous: [], currentTask: null, all: null });
+      },
+      "/api/orchestrator/seat/status": () => Response.json({
+        project, designated: true, conversationId: incumbentId, predecessorConversationId: null, engine: "claude", model: "claude-opus-4-5",
+        effort: "high", accountId: "default", cwd: "/repo/atlas", transcriptPath: incumbentPath,
+        liveness: { lifecycle: "gone", hostState: "gone", silentForMs: DAY_MS },
+        context: { tokens: 180_000, limit: 1_000_000, percent: 18, estimated: false, basis: "provider-reported usage" },
+        transcriptFacts: null,
+        rotation: { recommended: true, level: "recommend", thresholdUnknown: false, causes: [{ kind: "host_gone" }],
+          reasons: ["the designated conversation's host is gone"] },
+      }),
+      "/api/orchestrator/seat/transcript": () => Response.json({ conversationId: incumbentId, file: row }),
+      "/api/orchestrator/rotate": async (request: Request) => {
+        if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        const posted = await request.json().catch(() => ({})) as Record<string, unknown>;
+        if (posted.closeStuckIntent) {
+          closes.push(posted);
+          phase = "closed";
+          return Response.json({ ok: true, closed: true, project });
+        }
+        sent.push(posted);
+        const at = agedAt(10_000);
+        return Response.json({ error: "an orchestrator seat transition is already in progress for this project (stranded)",
+          code: "seat_intent_in_progress", admission: "refused", seat: pendingAt(at), blockedBy: blockerAt(at) }, { status: 409 });
+      },
+      "/api/runtime/snapshot": () => Response.json({
+        schemaVersion: 1, snapshotSeq: 1, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
+        sessions: [{ conversationId: incumbentId, sessionKey: { engine: "claude", sessionId: `${incumbentId}-session` }, hostKind: "claude-broker", host: "dead",
+          turn: "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [], accountId: "default",
+          parentConversationId: null, flowId: null, workflowId: null, cwd: "/repo/atlas", artifactPath: incumbentPath,
+          capabilities: { steer: false, structuredAttention: true }, activeTurnId: null, pendingReconfigure: null }],
+        attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [], deployments: [],
+      }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      const surfaces = [{ phone: true, width: 390, height: 844 }, { phone: false, width: 1280, height: 800 }] as const;
+      for (const { phone, width, height } of surfaces) for (const lang of ["uk", "en"] as const) {
+        sent.length = 0;
+        closes.length = 0;
+        phase = "refused";
+        const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}`;
+        const reading: Record<string, unknown> = { label, width, height, lang, text: {} };
+        const text = reading.text as Record<string, unknown>;
+        const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${label}: ${what}`); };
+        const words = async (target: Locator) => ((await target.textContent()) ?? "").replace(/\s+/g, " ").trim();
+        const read = async (name: string, target: Locator) => {
+          await target.waitFor({ timeout: 20_000 });
+          const lines = await ink(target);
+          text[name] = lines;
+          if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+            failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+          }
+        };
+        let step = 0;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat-driver=host-gone#p=${project}`,
+          { width, height }, "light", lang, "reduce", phone);
+        const frame = async (name: string) => page.screenshot({ path: path.join(out, `${label}-${++step}-${name}.png`) });
+        try {
+          if (phone) {
+            const card = page.locator(`[data-mobile2-seat-card="${project}"]`);
+            await card.waitFor({ timeout: 30_000 });
+            await card.locator("[data-mobile2-open=seat]").first().click();
+          }
+          const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+          await surface.waitFor({ timeout: 30_000 });
+          await surface.locator("[data-orchestrator-rotate]").first().click();
+          const draft = page.locator(phone ? '[data-mobile2-sheet="rotate"]' : '[data-kanban-seat] [data-orchestrator-draft="rotate"]');
+          await draft.waitFor({ timeout: 20_000 });
+          await draft.locator("[data-orchestrator-confirm]").click();
+          const notice = draft.locator('[data-orchestrator-blocked="stranded"]');
+          await notice.waitFor({ timeout: 15_000 });
+          check(sent.length === 1, `one confirm sent ${sent.length} rotations`);
+          check(await notice.getAttribute("role") === "alert", "the refusal is not announced");
+          const title = notice.locator("p").first();
+          const reason = notice.locator("[data-orchestrator-blocked-reason]");
+          const clears = notice.locator("[data-orchestrator-blocked-clears]");
+          await notice.scrollIntoViewIfNeeded();
+          await read("title", title);
+          await read("reason", reason);
+          await read("clears", clears);
+          check(await words(title) === translate(lang, "orchPanel.blockedTitle"), `the status line reads «${await words(title)}»`);
+          check((await words(reason)).includes(translate(lang, "orchPanel.blocked.stranded")), `the reason reads «${await words(reason)}»`);
+          check(!(await words(notice)).includes(holderKey) && !(await words(notice)).includes(holderLaunch), "the ids are in the text");
+          check(await reason.getAttribute("title") === translate(lang, "orchPanel.blockedIds", { request: holderKey, launch: holderLaunch }),
+            `the tooltip reads «${await reason.getAttribute("title")}»`);
+          check(!(await words(notice)).includes("already in progress"), "the raw route error is shown");
+          check(await notice.locator("[data-orchestrator-close-stuck]").count() === 0, "a close is offered inside the settle window");
+          await frame("refused");
+          if (!phone) {
+            /* The same intent one minute old: the live panel names it as stuck, and the close needs a confirm and a reason. */
+            phase = "stuck";
+            await draft.locator("[data-orchestrator-rotate-cancel]").click();
+            const stuck = page.locator('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+            await stuck.waitFor({ timeout: 30_000 });
+            await read("stuck title", stuck.locator("p").first());
+            check(await words(stuck.locator("p").first()) === translate(lang, "orchPanel.stuckTitle"), "the stuck notice is not titled as stuck");
+            const close = stuck.locator("[data-orchestrator-close-stuck]");
+            await read("close", close);
+            check(await words(close) === translate(lang, "orchPanel.stuckClose"), `the close reads «${await words(close)}»`);
+            await close.click();
+            const reasonField = stuck.locator("[data-orchestrator-close-stuck-reason]");
+            // A textarea carries its prefilled reason as a value, which has no text ink to measure.
+            await reasonField.waitFor({ timeout: 20_000 });
+            const reasonText = (await reasonField.inputValue()).trim();
+            text["close reason"] = reasonText;
+            check(reasonText.length > 0 && await reasonField.isVisible(), "the close confirm has no visible prefilled reason");
+            await read("close confirm", stuck.locator("[data-orchestrator-close-stuck-submit]"));
+            check(closes.length === 0, "opening the confirm closed the intent");
+            await frame("stuck-confirm");
+            await stuck.locator("[data-orchestrator-close-stuck-submit]").click();
+            for (const deadline = Date.now() + 15_000; !closes.length && Date.now() < deadline;) await Bun.sleep(100);
+            const closing = closes[0]?.closeStuckIntent as Record<string, unknown> | undefined;
+            check(closes.length === 1 && closing?.clientRequestId === holderKey && closing.seatEpoch === 4
+              && closing.reason === translate(lang, "orchPanel.stuckReasonDefault"), `the close sent ${JSON.stringify(closes)}`);
+            await page.locator("[data-orchestrator-stuck-intent]").waitFor({ state: "detached", timeout: 30_000 });
+            check(sent.length === 1, `closing sent ${sent.length - 1} more rotations`);
+            await frame("closed");
+          }
+          check(pageErrors.length === 0, `page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+          await page.screenshot({ path: path.join(out, `${label}-failed.png`) }).catch(() => undefined);
+        } finally {
+          readings.push(reading);
+          await context.close();
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(4);
+  }, 600_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };
