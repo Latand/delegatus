@@ -922,21 +922,107 @@ test("scheduled custody does not extend an unadmitted launch or transfer to a re
   } finally { f.registry.close(); }
 });
 
-test.each(["stale-claim", "wrong-writer", "wrong-owner", "missing-start", "marker", "missing-census", "unreadable-ledger"] as const)(
+test.each([59, 60, null])("ordinary reconciliation at the deadline checks durable completion at minute %s", async minute => {
+  const { scheduledCustodyFixture, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
+  const { CURATION_TURN_LIMIT_MS } = await import("./admission");
+  const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
+  fixture(roleScope(CUSTODY_PROJECT, "builder"));
+  const f = scheduledCustodyFixture(dir);
+  try {
+    const { pass } = await f.start();
+    const completedAt = minute === null ? null : new Date(CUSTODY_NOW + minute * 60_000).toISOString();
+    f.setNow(CUSTODY_NOW + CURATION_TURN_LIMIT_MS);
+    const controller = productionCurationController(f.sources, { ...f.ports, observe: run => observeSpawnedTurn(run, {
+      ...f.sources, liveness: async () => [{ conversationId: pass.conversationId, reason: "host_alive_turn_idle",
+        lastRecordAt: completedAt } as AgentLivenessRecord],
+    }, () => ({ text: "Finished.", error: null })) });
+    expect(await controller.reconcile(pass.project)).toContain(minute === 59 ? "settled" : "timed-out");
+    expect(readPass(pass.id)?.state).toBe(minute === 59 ? "succeeded" : "failed");
+    expect(machinePass()).toBeNull();
+    expect(f.launches).toBe(1);
+  } finally { f.registry.close(); }
+});
+
+test.each(["restore", "expire", "expire-after-adoption"] as const)("the first post-cut ledger gap keeps the machine claim until %s", async outcome => {
+  const { scheduledCustodyFixture, planSeatTransfer, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
+  const { curatorRecoveryGuard, CURATION_TURN_LIMIT_MS } = await import("./admission");
+  fixture(roleScope(CUSTODY_PROJECT, "builder"));
+  const other = "eligible-custody-fixture";
+  fixture(roleScope(other, "builder"));
+  const f = scheduledCustodyFixture(dir);
+  try {
+    const { pass } = await f.start();
+    const old = await curatorRecoveryGuard(pass.conversationId!, f.sources);
+    using transfer = planSeatTransfer(f, spyOn);
+    transfer.fence();
+    expect(old).toThrow("waiting for verified");
+    expect(machinePassAuthority()?.seatHandoff).toBeUndefined();
+    transfer.promote();
+    const latest = f.sources.latestDeployment;
+    f.sources.latestDeployment = () => ({ state: "unreadable", error: "fixture" });
+    const successor = productionCurationController(f.sources, f.ports);
+    expect(await successor.reconcile(pass.project)).toContain("waiting for verified");
+    transfer.adopt();
+    await expect(curatorRecoveryGuard(pass.conversationId!, f.sources)).rejects.toThrow("waiting for verified");
+    expect(machinePassAuthority()).toMatchObject({ id: pass.id, launchedAt: pass.launchedAt, state: "running" });
+    expect(curationStatus(other, f.sources.now()).due).toBe(true);
+    writeSeatTickState(other, { ...emptySeatTickState(), seatEpoch: f.seat.seatEpoch, lastWakeAt: new Date(f.sources.now()).toISOString() });
+    expect(await f.launchIfDue(other)).toBeNull();
+    expect(claimPass({ project: other, repoDir: dir, now: f.sources.now() })).toBeNull();
+    expect(machinePassAuthority()?.id).toBe(pass.id);
+    if (outcome === "expire") {
+      f.setNow(CUSTODY_NOW + CURATION_TURN_LIMIT_MS);
+      expect(await successor.reconcile(pass.project)).toContain("timed-out");
+      expect(readPass(pass.id)?.failure).toBe("timed-out");
+      expect(machinePassAuthority()).toBeNull();
+    } else {
+      f.sources.latestDeployment = latest;
+      expect(await successor.reconcile(pass.project)).toContain("waiting for verified");
+      const guard = await curatorRecoveryGuard(pass.conversationId!, f.sources);
+      expect(guard().id).toBe(pass.id);
+      expect(old).toThrow("waiting for verified");
+      const failed = { ...transfer.deployment, deploymentId: "unrelated", phase: "failed" as const, revision: "c".repeat(40),
+        previous: transfer.deployment.candidate, candidate: null, createdAt: new Date(f.sources.now()).toISOString(), error: "candidate health failed" };
+      f.sources.latestDeployment = () => ({ state: "ok", value: failed });
+      expect(guard().id).toBe(pass.id);
+      expect(await successor.reconcile(pass.project)).toBeNull();
+      if (outcome === "expire-after-adoption") {
+        f.setNow(CUSTODY_NOW + CURATION_TURN_LIMIT_MS);
+        expect(guard).toThrow("timed-out");
+        expect(readPass(pass.id)?.failure).toBe("timed-out");
+        expect(machinePassAuthority()).toBeNull();
+      } else {
+        transfer.nextFence();
+        expect(guard).toThrow("waiting for verified");
+        expect(await successor.reconcile(pass.project)).toContain("waiting for verified");
+        expect(machinePassAuthority()?.id).toBe(pass.id);
+      }
+    }
+    expect(f.launches).toBe(1);
+  } finally { f.registry.close(); }
+});
+
+test.each(["stale-claim", "wrong-writer", "wrong-owner", "missing-start", "marker", "missing-census", "unreadable-ledger", "wrong-deployment", "wrong-seat"] as const)(
   "an interrupted pass makes no progress with %s successor evidence", async fault => {
-    const { scheduledCustodyFixture, cutSeatHost, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
+    const { scheduledCustodyFixture, planSeatTransfer, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
     const { curatorRecoveryGuard, CURATION_TURN_LIMIT_MS } = await import("./admission");
     fixture(roleScope(CUSTODY_PROJECT, "builder"));
     const f = scheduledCustodyFixture(dir);
     try {
       const { pass } = await f.start();
-      const transfer = cutSeatHost(f);
+      using transfer = planSeatTransfer(f, spyOn);
+      transfer.fence();
+      expect(await f.controller.reconcile(pass.project)).toContain("waiting for verified");
+      expect(readPassAuthority(pass.id)?.seatHandoff).toBeUndefined();
+      transfer.promote();
       const guard = () => curatorRecoveryGuard(pass.conversationId!, f.sources);
       expect(await f.controller.reconcile(pass.project)).toContain("waiting for verified");
       expect(readPassAuthority(pass.id)?.seatHandoff).toMatchObject({ key: transfer.key, claimEpoch: 3 });
       transfer.adopt();
+      if (fault === "wrong-deployment") f.sources.deployment = () => ({ state: "ok", value: { ...transfer.deployment, deploymentId: "other" } });
+      if (fault === "wrong-seat") f.policy({ seatPid: transfer.predecessor.pid });
       if (fault === "missing-census") fs.unlinkSync(transfer.file);
-      if (fault === "unreadable-ledger") f.sources.latestDeployment = () => ({ state: "unreadable", error: "fixture" });
+      if (fault === "unreadable-ledger") f.sources.deployment = () => ({ state: "unreadable", error: "fixture" });
       f.registry.agentStateWrite(rows => {
         const row = rows.entries[transfer.key]!;
         if (fault === "stale-claim") row.structuredHost!.writerClaimEpoch = row.claimEpoch = 3;
@@ -963,12 +1049,14 @@ test.each(["stale-claim", "wrong-writer", "wrong-owner", "missing-start", "marke
   });
 
 test("a deployment and marker without this seat in the census cannot preserve a lost host", async () => {
-  const { scheduledCustodyFixture, cutSeatHost, CUSTODY_PROJECT } = await import("./custody.fixture");
+  const { scheduledCustodyFixture, planSeatTransfer, CUSTODY_PROJECT } = await import("./custody.fixture");
   fixture(roleScope(CUSTODY_PROJECT, "builder"));
   const f = scheduledCustodyFixture(dir);
   try {
     const { pass } = await f.start();
-    const transfer = cutSeatHost(f);
+    using transfer = planSeatTransfer(f, spyOn);
+    transfer.fence();
+    transfer.promote();
     const record = JSON.parse(fs.readFileSync(transfer.file, "utf8"));
     record.census.hosts = { "codex:other": 3 };
     fs.writeFileSync(transfer.file, JSON.stringify(record));
@@ -982,7 +1070,7 @@ test("a deployment and marker without this seat in the census cannot preserve a 
 });
 
 test("a release cut during observation fences the old result and rechecks the seat after adoption", async () => {
-  const { scheduledCustodyFixture, cutSeatHost, CUSTODY_PROJECT } = await import("./custody.fixture");
+  const { scheduledCustodyFixture, planSeatTransfer, CUSTODY_PROJECT } = await import("./custody.fixture");
   const { curatorRecoveryGuard } = await import("./admission");
   fixture(roleScope(CUSTODY_PROJECT, "builder"));
   const f = scheduledCustodyFixture(dir);
@@ -990,14 +1078,15 @@ test("a release cut during observation fences the old result and rechecks the se
     const { pass } = await f.start();
     patchPass(pass.id, { state: "launching" });
     const before = await curatorRecoveryGuard(pass.conversationId!, f.sources);
-    const cut: { transfer?: ReturnType<typeof cutSeatHost> } = {};
+    using transfer = planSeatTransfer(f, spyOn);
     const old = productionCurationController(f.sources, { ...f.ports, observe: async () => {
-      cut.transfer = cutSeatHost(f);
+      transfer.fence();
       return { state: "ended" };
     } });
     expect(await old.reconcile(pass.project)).toContain("waiting for verified");
-    const { transfer } = cut;
-    if (!transfer) throw Error("missing fixture cut");
+    expect(before).toThrow("waiting for verified");
+    transfer.promote();
+    expect(await f.controller.reconcile(pass.project)).toContain("waiting for verified");
     transfer.adopt();
     expect(before).toThrow("waiting for verified");
     const current = await curatorRecoveryGuard(pass.conversationId!, f.sources);

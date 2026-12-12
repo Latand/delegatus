@@ -3,11 +3,11 @@ import type { SeatTickSources } from "./seatTickSources";
 import { agentRegistry } from "@/lib/agent/registry";
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
 import { activeSeatsByCurrentProject, orchestratorSeatForCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
-import { latestLedgerDeployment } from "@/lib/runtime/deploymentLedger";
+import { latestLedgerDeployment, ledgerDeployment } from "@/lib/runtime/deploymentLedger";
 import { readSeatTickSettings } from "./seatTickSettings";
 
 /** Seat facts shared by the tick and curator admission without loading tick controllers. */
-export type SeatTickAdmissionSources = Pick<SeatTickSources, "now" | "settings" | "seatFor" | "activeSeats" | "registry" | "liveness" | "latestDeployment">;
+export type SeatTickAdmissionSources = Pick<SeatTickSources, "now" | "settings" | "seatFor" | "activeSeats" | "registry" | "liveness" | "latestDeployment" | "deployment">;
 
 export function defaultSeatTickAdmissionSources(): SeatTickAdmissionSources {
   return {
@@ -27,5 +27,6 @@ export function defaultSeatTickAdmissionSources(): SeatTickAdmissionSources {
       return snapshot.conversations;
     },
     latestDeployment: latestLedgerDeployment,
+    deployment: deploymentId => ledgerDeployment(deploymentId),
   };
 }

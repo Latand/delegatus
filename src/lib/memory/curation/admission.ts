@@ -143,8 +143,12 @@ export async function hostAdmission(project: string, ports: CurationAdmissionPor
     const alive = identityAlive(identity, probe);
     if (fresh.incumbent) {
       const current = fresh.incumbent;
-      if (curationTimedOut(current, ports.sources.now())) return { held: "timed-out" } as const;
       const held = seatHandoffHold(current, ports.sources, alive && record?.host.kind === "structured" ? identity : null, proof);
+      // Only ordinary reconciliation may inspect an already finished turn
+      // after the deadline. No caller or pending transfer gets extra time.
+      if ((callerId || current.seatHandoff || held === HANDOFF_PENDING) && curationTimedOut(current, ports.sources.now())) {
+        return { held: "timed-out" } as const;
+      }
       if (held) return { held } as const;
     }
     return alive ? fresh : { held: "designated seat host is not live" } as const;

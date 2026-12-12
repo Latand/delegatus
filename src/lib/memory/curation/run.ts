@@ -150,12 +150,18 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
   if (ineligibleAfterObserve) return handleHostHold(pass, ports, ineligibleAfterObserve);
-  if (pass.seatHandoff && (observed.conversationId && observed.conversationId !== pass.conversationId
+  const expired = curationTimedOut(pass, ports.sources.now());
+  if (expired && observed.state !== "failed") {
+    const completed = Date.parse(observed.completedAt ?? "");
+    if (pass.seatHandoff || observed.state !== "ended" || !(completed >= Date.parse(pass.launchedAt))
+      || curationTimedOut(pass, completed)) return settle(pass, ports, "timed-out");
+  }
+  if ((pass.seatHandoff || expired && pass.conversationId && pass.launchId)
+    && (observed.conversationId && observed.conversationId !== pass.conversationId
     || observed.launchId && observed.launchId !== pass.launchId)) return handleHostHold(pass, ports, "curator receipt changed");
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
   if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
-  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
   return null;
 }
