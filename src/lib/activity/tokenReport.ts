@@ -120,7 +120,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     const meta = store ? usageMeta(store.db) : null;
     // Detail and summary expiry run in separate bounded batches. Readers
     // must use the same boundary while either table still has expired rows.
-    const cutoff = dailyUsageCutoff(now, meta?.zone ?? range.tz);
+    const cutoff = meta ? dailyUsageCutoff(now, meta) : "";
     const storeId = store?.db.query<{ store_id: string }, []>("SELECT store_id FROM activity_meta WHERE singleton=1").get()?.store_id ?? null;
     const key = JSON.stringify([file, storeId, meta, cutoff, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
       search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects]);

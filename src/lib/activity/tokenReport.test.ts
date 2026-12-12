@@ -84,9 +84,11 @@ test("full role reports read the summaries and the partial seat index even when 
     expect(plan).toContain("usage_days_legatus");
   }
 });
-test("partly expired seat detail cannot outlive the summary in any report", async () => {
+test.each(["Europe/Kyiv", "America/New_York"])("partial expiry stays hidden across a promotion to %s", async (zone) => {
   seed("historical", { project: "legatus:one", role: "orchestrator" });
-  const now = USAGE_NOW + 760 * DAY;
+  seed("retained", { at: USAGE_NOW });
+  // Midnight has passed in Kyiv but not in New York.
+  const now = Date.parse("2026-10-17T22:30:00Z") + 760 * DAY;
   const cutoff = "2026-10-18";
   const expired = shiftDay(cutoff, -1);
   const store = ActivityStore.open(file);
@@ -99,13 +101,17 @@ test("partly expired seat detail cannot outlive the summary in any report", asyn
       ) INSERT INTO usage_days
         SELECT host, zone, day, project, role, model, tier, 'historical-' || n, member, engine, week,
           price_key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
-        FROM usage_days CROSS JOIN copies`);
-      maintainUsage(store.db, now, "Europe/Kyiv");
+        FROM usage_days CROSS JOIN copies WHERE role='orchestrator'`);
+      if (zone !== "Europe/Kyiv") {
+        store.db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='copy-summaries', rebuild_since=? WHERE singleton=1")
+          .run(zone, shiftDay(cutoff, 669));
+      }
+      maintainUsage(store.db, now, zone);
     });
-    expect(store.db.query("SELECT count(*) AS n FROM usage_days").get()).toEqual({ n: 1 });
-    expect(store.db.query("SELECT count(*) AS n FROM usage_summaries").get()).toEqual({ n: 0 });
+    expect(store.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_days WHERE day=?").get(expired)).toEqual({ n: 1 });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_summaries WHERE day=?").get(expired)).toEqual({ n: 0 });
   } finally { store.close(); }
-  seed("retained", { at: USAGE_NOW });
   const query = `from=${expired}&to=${cutoff}&stack=role&list=role`;
   const all = await read(query, { now: () => now });
   expect(all.totals.requests).toBe(1);
