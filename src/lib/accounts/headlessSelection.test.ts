@@ -84,7 +84,73 @@ test("equal resets use headroom, routing preference, then stable id", () => {
   expect(selectHeadlessAccount([...accounts].reverse(), samples, null, [], NOW)).toEqual({ kind: "available", accountId: "default" });
 });
 
-test("the tightest window binds; tied windows use the latest reset and unknown stays unknown", () => {
+test.each(["claude", "codex"] as const)("%s ranks by the general week even when the session is tighter", engine => {
+  const a = { ...observation("default", 40, NOW / 1_000 + 3_600), engine };
+  const b = { ...observation("spare", 30, NOW / 1_000 + 7_200), engine };
+  a.limits!.weekly = { usedPercent: 20, resetsAt: RESET + 86_400, windowMinutes: 10_081 };
+  b.limits!.weekly = { usedPercent: 50, resetsAt: RESET };
+  for (const pool of [accounts, [...accounts].reverse()]) {
+    expect(selectHeadlessAccount(pool, [a, b], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+  }
+  expect(selectHeadlessAccount(accounts, [a, b], "spare", ["spare"], NOW)).toEqual({ kind: "available", accountId: "default" });
+  a.limits!.session!.resetsAt = null;
+  expect(selectHeadlessAccount(accounts, [a, b], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+  b.limits!.weekly.observedAt = NOW / 1_000 - 360;
+  expect(selectHeadlessAccount(accounts, [a, b], "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+  b.limits!.weekly.observedAt = NOW / 1_000 - 1;
+  b.limits!.session!.usedPercent = 75;
+  expect(selectHeadlessAccount(accounts, [a, b], "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+});
+
+test("Claude ranks by the general week while the requested model still gates headroom", () => {
+  const a = { ...observation("default", 10, RESET), engine: "claude" as const };
+  const b = { ...observation("spare", 20, RESET), engine: "claude" as const };
+  a.limits!.weekly = { usedPercent: 30, resetsAt: RESET + 86_400 };
+  b.limits!.weekly = { usedPercent: 25, resetsAt: RESET };
+  const opus = { tier: "opus", usedPercent: 60, resetsAt: RESET + 172_800 };
+  b.limits!.tiers = [opus, { tier: "sonnet", usedPercent: 100, resetsAt: RESET }];
+  const pick = (model: string) => selectHeadlessAccount(accounts, [a, b], "default", [], NOW, model);
+  expect(pick("opus")).toEqual({ kind: "available", accountId: "spare" });
+  expect(pick("sonnet")).toEqual({ kind: "available", accountId: "default" });
+  opus.usedPercent = 75;
+  expect(pick("opus")).toEqual({ kind: "available", accountId: "default" });
+});
+
+test("equal weekly resets across plans keep headroom, preference and id order despite divergent session resets", () => {
+  const a = observation("default", 40, NOW / 1_000 + 7_200);
+  const b = observation("spare", 60, NOW / 1_000 + 3_600);
+  b.limits!.plan = "plus";
+  for (const sample of [a, b]) sample.limits!.weekly = { usedPercent: 10, resetsAt: RESET };
+  const pick = (preferred: string | null) => selectHeadlessAccount([...accounts].reverse(), [a, b], preferred, [], NOW);
+  expect(pick("spare")).toEqual({ kind: "available", accountId: "default" });
+  b.limits!.session!.usedPercent = 40;
+  expect(pick("spare")).toEqual({ kind: "available", accountId: "spare" });
+  expect(pick(null)).toEqual({ kind: "available", accountId: "default" });
+});
+
+test("an incomplete weekly group keeps binding order for every candidate", () => {
+  const a = observation("default", 50, NOW / 1_000 + 3_600);
+  const b = observation("spare", 40, NOW / 1_000 + 7_200);
+  const c = observation("third", 30, NOW / 1_000 + 9_000);
+  a.limits!.weekly = { usedPercent: 10, resetsAt: RESET + 86_400 };
+  b.limits!.weekly = { usedPercent: 10, resetsAt: RESET };
+  c.limits!.plan = "plus";
+  const pool = [...accounts, { id: "third", authPresent: true }];
+  for (const weekly of [null, { usedPercent: 10, resetsAt: null }, { usedPercent: 10, resetsAt: NOW / 1_000 },
+    { usedPercent: 10, resetsAt: RESET, windowMinutes: 43_200 }]) {
+    c.limits!.weekly = weekly;
+    for (const order of [pool, [...pool].reverse()]) {
+      expect(selectHeadlessAccount(order, [a, b, c], "third", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+    }
+  }
+  c.limits!.weekly = null;
+  c.limits!.session!.resetsAt = null;
+  expect(selectHeadlessAccount(pool, [a, b, c], "default", [], NOW)).toEqual({ kind: "available", accountId: "third" });
+  c.limits!.session!.usedPercent = 75;
+  expect(selectHeadlessAccount(pool, [a, b, c], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+});
+
+test("without comparable weeks the tightest window binds, with the latest reset on ties", () => {
   const a = observation("default", 5, RESET);
   a.limits!.weekly = { usedPercent: 50, resetsAt: RESET + 86_400 };
   const b = observation("spare", 50, RESET + 3_600);
@@ -96,7 +162,7 @@ test("the tightest window binds; tied windows use the latest reset and unknown s
   expect(pick()).toEqual({ kind: "available", accountId: "default" });
 });
 
-test("only the launch model's own tier can set Claude's binding reset", () => {
+test("without comparable weeks only the launch model's own tier can set Claude's binding reset", () => {
   const a = { ...observation("default", 5, RESET), engine: "claude" as const };
   a.limits!.weekly = { usedPercent: 20, resetsAt: RESET };
   a.limits!.tiers = [{ tier: "opus", usedPercent: 50, resetsAt: RESET + 86_400 }, { tier: "sonnet", usedPercent: 100, resetsAt: RESET }];
@@ -117,9 +183,13 @@ test("stale or cached reset evidence cannot outrank confirmed live headroom; ret
 
 test("reset ranking preserves the paid-credit guard", () => {
   const guarded = observation("spare", 99, RESET);
+  guarded.limits!.weekly = { usedPercent: 10, resetsAt: RESET };
   guarded.limits!.credits = { hasCredits: true, balance: "10", unlimited: false };
-  expect(selectHeadlessAccount(accounts, [observation("default", 50, RESET + 86_400), guarded], "spare", [], NOW))
+  const other = observation("default", 50, RESET + 86_400);
+  other.limits!.weekly = { usedPercent: 30, resetsAt: RESET + 86_400 };
+  expect(selectHeadlessAccount(accounts, [other, guarded], "spare", [], NOW))
     .toEqual({ kind: "available", accountId: "default" });
+  expect(selectHeadlessAccount([accounts[1]!], [guarded], "spare", [], NOW)).toEqual({ kind: "exhausted", resetsAt: RESET });
 });
 
 test("headless selection chooses the authenticated account with the most fresh quota headroom", () => {

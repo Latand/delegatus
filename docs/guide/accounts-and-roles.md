@@ -18,14 +18,14 @@ login.
 - **Remove and Show Main again.** **Remove** takes any account out of
   Delegatus. For the engine's own default account it only forgets it, and
   **Show Main again** brings it back.
-- **Automatic selection.** Unpinned work ranks the project's allowed accounts;
-  an unbound project allows all listed accounts. Among fresh balances above
-  25% remaining in every governing window, the account whose binding window
-  resets soonest goes first. The binding window has the least headroom across
-  session, week and the requested Claude model's tier; tied binding windows
-  use the latest reset. If any adequately provisioned candidate's binding reset
-  is missing or has passed, that group uses most headroom instead. Equal resets
-  use most headroom, then the supplied account preference, then account ID.
+- **Automatic selection.** Unpinned work ranks the project's allowed accounts.
+  An unbound project allows all listed accounts. Among fresh balances with
+  more than 25% left in every governing window, the earliest general weekly
+  reset goes first. If any of those accounts lacks a comparable future weekly
+  reset, the group uses each account's tightest window across the session,
+  week and requested Claude model's tier. Tied windows use the latest reset.
+  If any of these resets is missing or past, the group uses most headroom.
+  Equal resets use most headroom, then the supplied preference, then account ID.
   Smaller balances remain fallbacks in headroom order. On retries, untried
   accounts retain priority. A named account keeps its identity.
 - **Switching.** Switch the active account to change the routing preference,

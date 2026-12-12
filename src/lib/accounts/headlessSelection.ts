@@ -1,6 +1,7 @@
 import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
+import { canonicalWindowMinutes, WEEKLY_WINDOW_MINUTES } from "@/lib/limitWindows";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
 import { currentObservation, liveFreshObservation } from "./accountProjection";
 
@@ -194,6 +195,14 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
       ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null };
 }
 
+/** Capacity already checked the governing windows. The weekly slot can also
+ * carry a different declared duration, such as a monthly quota. */
+function weeklyResetForOrder(weekly: LimitWindow | null | undefined, now: number): number | null {
+  if (weekly?.resetsAt == null || weekly.resetsAt <= now / 1_000) return null;
+  if (weekly.windowMinutes != null && canonicalWindowMinutes(weekly.windowMinutes) !== WEEKLY_WINDOW_MINUTES) return null;
+  return weekly.resetsAt;
+}
+
 /**
  * Selects an authenticated account for an unattended spawn. Confirmed fresh
  * headroom wins, then an account whose quota is unknown. Exhaustion is only
@@ -201,11 +210,10 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
  * a Claude spent window before its reset, or a paid-credit guard hold.
  *
  * Within each retry tier, accounts above the existing balance threshold (25%
- * remaining in EVERY governing window) spend their soonest binding reset first.
- * The binding window has the least headroom; tied binding windows use their
- * latest reset. If any adequately provisioned candidate lacks a future binding
- * reset, that whole group uses headroom order. This is a total order even with
- * three accounts and partial reset data. Equal resets, or no adequate account,
+ * remaining in EVERY governing window) use the earliest general weekly reset.
+ * If any of them lacks a future weekly reset, the whole group falls back to
+ * the least-headroom window (latest reset on ties), then to headroom if any
+ * binding reset is missing or past. Equal resets, or no adequate account,
  * use most headroom, then the routing preference, then account id. No capacity
  * is refused by this ranking; smaller balances remain available fallbacks.
  */
@@ -247,14 +255,19 @@ export function selectHeadlessAccount(
     const pick = (pool: typeof candidates) => {
       for (const attempted of [false, true]) {
         const tier = pool.filter(candidate => excluded.has(candidate.account.id) === attempted);
-        const available = tier.flatMap(candidate => candidate.capacity.kind === "available" ? [{ ...candidate.capacity, account: candidate.account }] : []);
+        const available = tier.flatMap(({ account, capacity }) => {
+          if (capacity.kind !== "available") return [];
+          const weeklyResetsAt = weeklyResetForOrder(byAccount.get(account.id)?.limits?.weekly, now);
+          return [{ ...capacity, account, weeklyResetsAt }];
+        });
         const adequate = available.filter(candidate => candidate.remaining > AUTO_BALANCE_THRESHOLD);
-        const resetOrder = adequate.length > 0 && adequate.every(candidate => candidate.resetsAt !== null);
+        const resetKey = adequate.every(candidate => candidate.weeklyResetsAt !== null) ? "weeklyResetsAt"
+          : adequate.every(candidate => candidate.resetsAt !== null) ? "resetsAt" : null;
         available.sort((left, right) => {
           const leftAdequate = left.remaining > AUTO_BALANCE_THRESHOLD;
           const rightAdequate = right.remaining > AUTO_BALANCE_THRESHOLD;
           return Number(rightAdequate) - Number(leftAdequate)
-            || (resetOrder && leftAdequate && rightAdequate ? left.resetsAt! - right.resetsAt! : 0)
+            || (resetKey && leftAdequate && rightAdequate ? left[resetKey]! - right[resetKey]! : 0)
             || right.remaining - left.remaining
             || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
             || left.account.id.localeCompare(right.account.id);
