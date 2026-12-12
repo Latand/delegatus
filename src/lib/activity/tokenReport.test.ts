@@ -8,7 +8,7 @@ import { usageRecord, USAGE_NOW } from "./tokenUsage.fixture";
 import { addTokens, emptyTokens, type TokenCounts } from "./tokenUsage";
 import { activityTokensResponse } from "./tokenReport";
 import { ActivityMemberForbidden } from "./report";
-import { parseActivityDates } from "./range";
+import { parseActivityDates, shiftDay } from "./range";
 let root: string, file: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "token-report-")); file = path.join(root, "records.sqlite"); });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -16,14 +16,33 @@ const owner = { mode: "team" as const, memberId: "member-a", canChoose: true };
 const deps = () => ({ now: () => USAGE_NOW, file: () => file, tz: () => "Europe/Kyiv", aliases: () => ({ "project-old": "project-new" }),
   canonical: (p: string) => p === "project-old" ? "project-new" : p, projectNames: async () => new Map([["project-new", "Project"]]),
   roster: () => [{ id: "member-a", name: "Member", color: "teal", initials: "M", self: true }], accounts: () => new Map([["account-a", "Account"]]) });
-function seed(id: string, extra: { model?: string; tier?: string; at?: number; project?: string; engine?: "claude" | "codex"; account?: string } = {}) {
+function seed(id: string, extra: { model?: string; tier?: string; at?: number; project?: string; role?: string; engine?: "claude" | "codex"; account?: string } = {}) {
   const store = ActivityStore.open(file);
-  try { store.transaction(() => commitUsage(store.db, { owner: { conversation: id, project: extra.project ?? "project-old", engine: extra.engine ?? "claude", role: "builder", pipelineId: null, stageId: null },
+  try { store.transaction(() => commitUsage(store.db, { owner: { conversation: id, project: extra.project ?? "project-old", engine: extra.engine ?? "claude", role: extra.role ?? "builder", pipelineId: null, stageId: null },
     records: [{ ...usageRecord(id, extra.at), ...(extra.model ? { model: extra.model } : {}), ...(extra.tier ? { tier: extra.tier } : {}) }],
     attribution: () => ({ member: "member-a", account: extra.account ?? "account-a", model: null, tier: null }), malformed: 0, now: USAGE_NOW })); }
   finally { store.close(); }
 }
 const read = (query = "", overrides = {}) => activityTokensResponse(new URLSearchParams(query), owner, { ...deps(), ...overrides });
+test("Legatus usage includes historical seat rows without counting project orchestrators or other workers", async () => {
+  seed("regular", { role: "orchestrator" });
+  seed("old-seat", { project: "legatus:one", role: "orchestrator" });
+  seed("new-seat", { project: "legatus:two", role: "legatus" });
+  seed("worker", { project: "legatus:one", role: "builder" });
+  for (const range of ["from=2026-10-17&to=2026-10-17", "range=7d", "range=365d"]) {
+    const query = `${range}&list=role&stack=role`;
+    const all = await read(query);
+    expect(all.totals.requests).toBe(4);
+    expect(Object.fromEntries(all.list.map(row => [row.key, row.counts.requests])))
+      .toEqual({ legatus: 2, orchestrator: 1, builder: 1 });
+    const seat = await read(`${query}&role=legatus`);
+    expect(seat.totals.requests).toBe(2);
+    expect(seat.series.flatMap(row => row.parts)).toEqual([{ key: "legatus", counts: seat.totals }]);
+    expect((await read(`${query}&role=orchestrator`)).totals.requests).toBe(1);
+    expect((await read(`${query}&role=legatus&project=legatus:one`)).totals.requests).toBe(1);
+    expect(all.series.flatMap(row => row.parts).find(part => part.key === "legatus")?.counts).toEqual(seat.totals);
+  }
+});
 test("presets, invalid calendar dates, future dates, swapped endpoints and 366-day clamp", () => {
   const parsed = (q: string) => parseActivityDates(new URLSearchParams(q), USAGE_NOW, "UTC");
   for (const [range, days] of [["today",1],["7d",7],["30d",30],["90d",90],["365d",365]] as const) expect(parsed(`range=${range}`).days).toHaveLength(days);
@@ -48,6 +67,77 @@ test("queries fold project aliases and preserve model, tier and kind splits for 
   expect(got.previous?.totals.requests).toBe(0);
   expect(JSON.stringify(got)).not.toContain(root);
   expect(JSON.stringify(got)).not.toContain("private response text");
+});
+test("full role reports read the summaries and the partial seat index even when every manager is Legatus", async () => {
+  seed("seat", { project: "legatus:one", role: "orchestrator" });
+  const plans: string[] = [];
+  const report = await read("range=365d&list=role&stack=role", {
+    measured: (name: string, _ms: number, plan: () => Array<{ detail: string }>) => {
+      if (name === "list" || name === "series") plans.push(plan().map(row => row.detail).join("\n"));
+    },
+  });
+  expect(report.list.map(row => row.key)).toEqual(["legatus"]);
+  expect(report.series.flatMap(row => row.parts).map(part => part.key)).toEqual(["legatus"]);
+  expect(plans).toHaveLength(2);
+  for (const plan of plans) {
+    expect(plan).toContain("SEARCH usage_summaries");
+    expect(plan).toContain("usage_days_legatus");
+  }
+});
+test.each(["unchanged", "westward", "legacy"])("partial expiry stays hidden across a promotion (%s)", async (scenario) => {
+  const zone = scenario === "unchanged" ? "Europe/Kyiv" : "America/New_York";
+  seed("historical", { project: "legatus:one", role: "orchestrator" });
+  seed("retained", { at: USAGE_NOW });
+  // Midnight has passed in Kyiv but not in New York.
+  const now = Date.parse("2026-10-17T22:30:00Z") + 760 * DAY;
+  const cutoff = "2026-10-18";
+  const expired = shiftDay(cutoff, -1);
+  const store = ActivityStore.open(file);
+  try {
+    store.transaction(() => {
+      // One more detail row than maintenance can retire. All belong to one
+      // manager, so the role and price summaries fit in the first sweep.
+      store.db.exec(`WITH RECURSIVE copies(n) AS (
+        SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n < ${USAGE_MAINTENANCE_LIMIT}
+      ) INSERT INTO usage_days
+        SELECT host, zone, day, project, role, model, tier, 'historical-' || n, member, engine, week,
+          price_key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
+        FROM usage_days CROSS JOIN copies WHERE role='orchestrator'`);
+      if (scenario === "westward") {
+        store.db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='copy-summaries', rebuild_since=? WHERE singleton=1")
+          .run(zone, shiftDay(cutoff, 669));
+      }
+      maintainUsage(store.db, now, scenario === "legacy" ? "Europe/Kyiv" : zone);
+      if (scenario === "legacy") {
+        // A v3 writer could promote after deleting the day's summaries but
+        // before draining the last detail batch. It stored no expiry date.
+        store.db.exec("ALTER TABLE usage_meta DROP COLUMN expired_before");
+        store.db.query("UPDATE usage_meta SET zones=?, previous_zone=zone, zone=?, zone_since=? WHERE singleton=1")
+          .run(JSON.stringify(["Europe/Kyiv", zone]), zone, shiftDay(cutoff, 669));
+      }
+    });
+    expect(store.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone: scenario === "legacy" ? zone : "Europe/Kyiv" });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_days WHERE day=?").get(expired)).toEqual({ n: 1 });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_summaries WHERE day=?").get(expired)).toEqual({ n: 0 });
+  } finally { store.close(); }
+  const query = `from=${expired}&to=${cutoff}&stack=role&list=role`;
+  const verify = async () => {
+    const all = await read(query, { now: () => now });
+    expect(all.totals.requests).toBe(1);
+    expect(all.list.map(row => row.key)).toEqual(["builder"]);
+    expect(all.series.flatMap(row => row.parts)).toEqual([{ key: "builder", counts: all.totals }]);
+    expect((await read(query + "&role=legatus", { now: () => now })).totals.requests).toBe(0);
+  };
+  await verify();
+  const reopened = ActivityStore.open(file);
+  try {
+    await verify();
+    reopened.transaction(() => maintainUsage(reopened.db, now, zone));
+    expect(reopened.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone });
+    // A rolled-back reader filters the physical rows by project and date.
+    expect(reopened.db.query("SELECT count(*) AS n FROM usage_days WHERE project='legatus:one' AND day>=?").get(expired)).toEqual({ n: 0 });
+  } finally { reopened.close(); }
+  await verify();
 });
 test("owner-only selectors are refused before cache lookup, including empty or hostile selectors", async () => {
   seed("a");

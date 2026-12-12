@@ -1,4 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { conversationDigest, type TurnOwner } from "./store";
 import { shiftDay, weekOfDay } from "./range";
 import { type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
@@ -10,10 +11,13 @@ export const USAGE_MAINTENANCE_LIMIT = 10_000;
 export const USAGE_REBUILD_SCAN_LIMIT = 500;
 const USAGE_REBUILD_COPY_LIMIT = 5_000;
 const columns = "requests, input, cache_read, cache_write, cache_write_1h, output, reasoning";
+export const LEGATUS_SEAT_ROW = `role = 'orchestrator' AND project GLOB '${legatusProjectKey("*")}'`;
+export const SEAT_ADJUSTMENT = columns.split(", ").map(key => `sign * ${key} AS ${key}`).join(", ");
 const increments = columns.split(", ").map(key => `${key} = ${key} + excluded.${key}`).join(", ");
 export const tokenBindings = (c: TokenCounts) => [c.requests, c.input, c.cacheRead, c.cacheWrite, c.cacheWrite1h, c.output, c.reasoning];
 export interface UsageMeta {
   schema: number; version: number; zone: string; zone_since: string | null; previous_zone: string | null;
+  expired_before?: string | null;
   counted_from: number | null; skipped_old: number; malformed: number; branch_skipped: number;
   pending_bytes: number; complete: number; maintenance_day: number; target_zone: string | null; rebuild_cursor: string | null;
   rebuild_phase: string | null; rebuild_final_cursor: string | null; rebuild_since: string | null; zones: string;
@@ -71,6 +75,8 @@ export function migrateUsage(db: Database): void {
       rate_schema INTEGER NOT NULL DEFAULT 3, estimate_version TEXT NOT NULL DEFAULT '', estimate_cursor TEXT)`,
     "INSERT OR IGNORE INTO limit_spend_meta(singleton, schema) VALUES(1, 1)",
     `CREATE TABLE IF NOT EXISTS usage_days (${dayDefinition}) WITHOUT ROWID`,
+    `CREATE INDEX IF NOT EXISTS usage_days_legatus ON usage_days(host, zone, role, day, week, ${columns})
+      WHERE ${LEGATUS_SEAT_ROW}`,
     `CREATE TABLE IF NOT EXISTS usage_days_rebuild (${dayDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries (${summaryDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries_rebuild (${summaryDefinition}) WITHOUT ROWID`,
@@ -112,6 +118,7 @@ export function migrateUsage(db: Database): void {
   if (!cols.has("usage_offset")) db.exec("ALTER TABLE activity_files ADD COLUMN usage_offset INTEGER NOT NULL DEFAULT 0");
   if (!cols.has("usage_facts")) db.exec("ALTER TABLE activity_files ADD COLUMN usage_facts TEXT");
   const metaCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(usage_meta)").all().map(r => r.name));
+  if (!metaCols.has("expired_before")) db.exec("ALTER TABLE usage_meta ADD COLUMN expired_before TEXT");
   if (!metaCols.has("rebuild_phase")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_phase TEXT");
   if (!metaCols.has("rebuild_final_cursor")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_final_cursor TEXT");
   if (!metaCols.has("rebuild_since")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_since TEXT");
@@ -145,6 +152,29 @@ export function usageDay(at: number, zone: string): string {
   let format = dates.get(zone);
   if (!format) { format = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }); if (dates.size >= 8) dates.clear(); dates.set(zone, format); }
   return format.format(at);
+}
+
+export function dailyUsageCutoff(db: Database, now: number, meta: UsageMeta): string {
+  const at = now - 760 * DAY;
+  const day = usageDay(at, meta.zone);
+  // A westward zone change can move the calendar back a day. A partial
+  // sweep in the former zone already made that day unsafe to report.
+  let cutoff = meta.expired_before && meta.expired_before > day ? meta.expired_before : day;
+  // An older writer could promote mid-sweep without recording its boundary.
+  // Look only at the disputed dates in the former zone. Keep intact days.
+  if (meta.previous_zone && !meta.expired_before) {
+    const previous = meta.previous_zone;
+    const previousCutoff = usageDay(at, previous);
+    while (cutoff < previousCutoff) {
+      const counts = db.query(`SELECT
+        (SELECT COALESCE(SUM(requests),0) FROM usage_days WHERE host='' AND zone=? AND day=?) AS detail,
+        (SELECT COALESCE(SUM(requests),0) FROM usage_summaries WHERE host='' AND zone=? AND dimension='all' AND day=?) AS summary`)
+        .get(previous, cutoff, previous, cutoff) as { detail: number; summary: number };
+      if (counts.detail === counts.summary) break;
+      cutoff = shiftDay(cutoff, 1);
+    }
+  }
+  return cutoff;
 }
 
 function addDay(db: Database, table: "usage_days" | "usage_days_rebuild", zone: string, row: HourRow, counts: TokenCounts): void {
@@ -239,9 +269,10 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
   const today = Math.floor(now / DAY);
   if (meta.maintenance_day !== today) {
     let remaining = false;
+    const expiry = dailyUsageCutoff(db, now, meta);
     for (const [table, column, cutoff] of [
       ["usage_hours", "hour", Math.floor((now - 92 * DAY) / HOUR)],
-      ["usage_days", "day", usageDay(now - 760 * DAY, meta.zone)],
+      ["usage_days", "day", expiry],
       ["usage_claude_seen", "at", now - 92 * DAY], ["usage_codex_threads", "at", now - 92 * DAY],
       ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")],
     ] as const) {
@@ -253,17 +284,18 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
       db.query(`DELETE FROM ${table} WHERE (${keys}) IN (SELECT ${keys} FROM ${table} WHERE ${scoped}${column} < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...bindings);
       remaining ||= !!db.query(`SELECT 1 FROM ${table} WHERE ${scoped}${column} < ? LIMIT 1`).get(...bindings);
     }
-    db.query("UPDATE usage_meta SET maintenance_day=?, version=version+1 WHERE singleton=1").run(remaining ? -1 : today);
     const zones=usageZones(meta);
-    const expiry=usageDay(now-760*DAY,meta.zone);
     const dimensions=["all","price","model","role","project","member","account","engine"];
     db.query(`DELETE FROM usage_summaries WHERE (host,zone,dimension,day,key) IN (
       SELECT host,zone,dimension,day,key FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
       AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...zones,...dimensions,expiry);
-    if(db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
-      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry)) {
-      db.exec("UPDATE usage_meta SET maintenance_day=-1 WHERE singleton=1");
-    }
+    remaining ||= !!db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
+      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry);
+    db.query("UPDATE usage_meta SET maintenance_day=?, expired_before=?, version=version+1 WHERE singleton=1")
+      .run(remaining ? -1 : today, expiry);
+    // Finish the old zone's sweep before publishing a new zone. A previous
+    // release can then resume cleanup under the same boundary on rollback.
+    if (remaining && meta.rebuild_phase === "copy-summaries") return;
   }
   if (zone !== meta.zone && !meta.target_zone) {
     db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='prepare-days', rebuild_cursor=NULL, rebuild_final_cursor=NULL, rebuild_since=NULL WHERE singleton=1").run(zone);
