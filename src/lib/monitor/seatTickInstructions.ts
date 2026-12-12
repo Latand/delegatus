@@ -117,7 +117,7 @@ export function previewSeatTickInstructions(settings: Instructions, edit: SeatTi
 
 /** Wakes reserve this section in full. Dates stay on the stored lines and in
  * the panel; the wake groups their text under the authority it actually has. */
-export function seatTickInstructionSections(settings: Instructions): string[] {
+export function seatTickInstructionSections(settings: Instructions, compactSeatLabels = false): string[] {
   const lines = seatTickInstructionLines(settings);
   const operator = lines.filter(line => line.author?.kind === "gateway");
   const notes = lines.filter(line => line.author && line.author.kind !== "gateway" && line.author.kind !== "unidentified");
@@ -126,11 +126,16 @@ export function seatTickInstructionSections(settings: Instructions): string[] {
   if (operator.length) rendered.push("", "Operator instructions for every wake:", ...operator.map(line => line.text));
   if (notes.length) {
     rendered.push("", "Seat notes for every wake:");
+    if (compactSeatLabels) rendered.push("E = seat epoch, A = agent session, L = Legatus");
+    const labels = compactSeatLabels
+      ? { legatus: "L", epoch: "E", agent: "A" }
+      : { legatus: "Legatus", epoch: "Seat epoch ", agent: "Agent session" };
     let previous = "";
     for (const line of notes) {
       const author = line.author!;
-      const label = author.kind === "legatus" ? "Legatus:" : author.kind === "manager" && author.seatEpoch !== null ? `Seat epoch ${author.seatEpoch}:` : "Agent session:";
-      if (label !== previous) rendered.push(label);
+      const label = author.kind === "legatus" ? labels.legatus : author.kind === "manager" && author.seatEpoch !== null
+        ? labels.epoch + author.seatEpoch : labels.agent;
+      if (label !== previous) rendered.push(label + ":");
       rendered.push(`> ${line.text}`);
       previous = label;
     }

@@ -185,6 +185,43 @@ export function seatTickBullet(item: SeatTickItem): string {
   return item.finalMessage ? `${bullet}\n  final message: ${item.finalMessage}` : bullet;
 }
 
+/** An urgent wake carries one agenda row. Its receipt and admission check
+ * require the exact bullet that appears in the frozen message. */
+export function urgentLegatusWakePayload(item: SeatTickItem, instructions: Parameters<typeof seatTickInstructionSections>[0]) {
+  const header = "A queued message from Legatus.\n\nItems:\n";
+  const reserved = (compact = false) => {
+    const sections = seatTickInstructionSections(instructions, compact);
+    return sections.length ? "\n" + redactMonitorText(sections.join("\n")).trimEnd() : "";
+  };
+  let tail = reserved();
+  const bullet = redactMonitorText(seatTickBullet(item));
+  const full = header + bullet;
+  if (full.length + tail.length <= SEAT_TICK_MESSAGE_LIMIT) return { items: [item], text: full + tail };
+
+  // Only shorten the already redacted JSON display. Keep the id, quoting,
+  // redaction markers, complete escapes and whole Unicode code points.
+  const start = bullet.indexOf('"') + 1;
+  const suffix = '…"';
+  const fixed = header.length + start + suffix.length;
+  // Many short lines from different seats can cost more in attribution
+  // than in text. Keep every epoch even when the labels alone fill the wake.
+  if (fixed + tail.length > SEAT_TICK_MESSAGE_LIMIT) {
+    tail = reserved(true);
+    if (full.length + tail.length <= SEAT_TICK_MESSAGE_LIMIT) return { items: [item], text: full + tail };
+  }
+  const available = SEAT_TICK_MESSAGE_LIMIT - fixed - tail.length;
+  let end = start;
+  const tokens = /\[(?:redacted(?:-email|-path)?|withheld|hidden)\]|\\u[\da-f]{4}|\\.|[^\\]/giu;
+  for (const [token] of bullet.slice(start, -1).matchAll(tokens)) {
+    if (end + token.length > start + available) break;
+    end += token.length;
+  }
+  const preview = { ...item, label: 'Legatus message: "' + bullet.slice(start, end) + suffix };
+  const text = header + redactMonitorText(seatTickBullet(preview)) + tail;
+  if (text.length > SEAT_TICK_MESSAGE_LIMIT) throw new Error("urgent Legatus instructions and agenda header exceed wake budget");
+  return { items: [preview], text };
+}
+
 function seatTickItemSummary(item: SeatTickItem, limit: number): SeatTickItem {
   const source = item.kind === "signal" && item.id.startsWith("memory-problem:") ? `seat_tick_settings verbose:true problemId=${item.id}`
     : item.kind === "maintenance" ? "seat_tick_settings verbose:true" : item.kind === "child"

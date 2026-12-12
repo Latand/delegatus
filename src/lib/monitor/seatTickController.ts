@@ -15,7 +15,7 @@ import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemain
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
-import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
+import type { SeatTickInstructionLine } from "./seatTickInstructions";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { pendingAutonomyReports, autonomyActive } from "./autonomy";
@@ -78,7 +78,7 @@ import { SeatTickPendingJournal } from "./seatTickPendingJournal";
 import { redactBounded, redactMonitorText } from "./redact";
 import { seatMcpHealth, type SeatMcpHealth } from "./seatMcpHealth";
 import { withChildFinalMessages } from "./childFinalMessage";
-import { seatTickBullet, seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload } from "./report";
+import { seatTickNoteRevision, seatTickProposalMessage, seatTickWakePayload, urgentLegatusWakePayload } from "./report";
 import { SEAT_TICK_WAKE_INTERVAL_MS, seatTickCatchUpItemCursor, seatTickDecision, seatTickPolicy, seatTickReportRequest, seatTickWakeCommit, seatTickWakeCommitPlan, seatTurnProgressing } from "./seatTick";
 import { seatTickFenceBoundMs, seatTickFenceLapsesAt, seatTickFenceRetirableOnAge, seatTickFenceSentence, seatTickReportedFence, seatTickWakeFence } from "./seatTickFence";
 import { effectiveSeatTickSettings, seatTickDefaultInterval, readSeatTickSettingsFile, readTurboSettings, seatTickSettingsAfterLapse, writeSeatTickSettings } from "./seatTickSettings";
@@ -1766,18 +1766,11 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? {
-      items: renderedVerdict.items,
-      text: redactBounded([
-        "A queued message from Legatus.", "", "Items:",
-        ...renderedVerdict.items.map(seatTickBullet),
-        ...seatTickInstructionSections({
-          reason: input.settings.reason,
-          instructionLines: input.settings.instructionLines,
-          instructionReview: input.instructionReview,
-        }),
-      ].join("\n"), 4_000),
-    }
+    ? urgentLegatusWakePayload(renderedVerdict.items[0], {
+      reason: input.settings.reason,
+      instructionLines: input.settings.instructionLines,
+      instructionReview: input.instructionReview,
+    })
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
