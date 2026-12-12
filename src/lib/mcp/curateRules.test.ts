@@ -338,6 +338,96 @@ test("SDK authority lost after commit withholds contents, then original authorit
   } finally { refresh.mockRestore(); await f.close(); }
 });
 
+test.each(["verified", "revoked"] as const)("SDK interrupted apply keeps one committed result across a %s seat transfer", async outcome => {
+  const { cutSeatHost } = await import("@/lib/memory/curation/custody.fixture");
+  const { productionCurationController } = await import("@/lib/memory/curation/run");
+  const { machinePassAuthority } = await import("@/lib/memory/curation/store");
+  const { roleRowWithHistory } = await import("@/lib/memory/roleViewSource");
+  const sdk = await committedSdkFixture();
+  const { f, pass, args, scope, call } = sdk;
+  const cut: { transfer?: ReturnType<typeof cutSeatHost> } = {};
+  const archived: string[] = [];
+  let observations = 0;
+  const controller = productionCurationController(f.sources, { ...f.ports,
+    archive: settled => { archived.push(settled.id); },
+    observe: async () => { observations++; return { state: "ended" }; },
+  });
+  try {
+    sdk.afterAnswer(() => { cut.transfer = cutSeatHost(f); });
+    const interrupted = await call(args);
+    sdk.afterAnswer();
+    expect(interrupted).toMatchObject({ ok: false, details: { code: "CURATE_CALLER" } });
+    expect(interrupted).not.toHaveProperty("operationId");
+    const receipt = () => curationCollection()!.keyRange("o:", "o;", 2);
+    const saved = receipt();
+    expect(saved).toEqual([expect.objectContaining({ kind: "operation", pass: pass.id, conversationId: pass.conversationId,
+      disposition: "committed", revisions: [{ scope, input: 1, result: 2 }] })]);
+    const committed = roleMemoryCollection()!.snapshot();
+    expect(await controller.reconcile(pass.project)).toContain("waiting for verified");
+    expect(await call(args)).toMatchObject({ ok: false });
+    expect(observations).toBe(0);
+    expect(archived).toEqual([]);
+    expect(machinePassAuthority()).toMatchObject({ id: pass.id, launchedAt: pass.launchedAt, admittedHost: pass.admittedHost,
+      conversationId: pass.conversationId, launchId: pass.launchId, clientAttemptId: pass.clientAttemptId });
+    const { transfer } = cut;
+    if (!transfer) throw Error("fixture did not interrupt acknowledgement");
+    transfer.adopt();
+    if (outcome === "revoked") f.registry.agentStateWrite(rows => { rows.receipts[pass.launchId!]!.state = "failed"; });
+    const recovered = await call(args);
+    if (outcome === "verified") {
+      expect(recovered).toMatchObject({ ok: true, replayed: true, operationId: saved[0].kind === "operation" ? saved[0].id : null,
+        counts: { calls: 1, changed: 1, rewritten: 1 } });
+      expect(await call(args)).toEqual(recovered);
+      expect(await controller.reconcile(pass.project)).toContain("settled");
+      expect(await controller.reconcile(pass.project)).toBeNull();
+      expect(archived).toEqual([pass.id]);
+      expect(observations).toBe(1);
+      expect(machinePassAuthority()).toBeNull();
+      expect(readPass(pass.id)).toMatchObject({ state: "succeeded", counts: { calls: 1, changed: 1, rewritten: 1 } });
+    } else {
+      expect(recovered).toMatchObject({ ok: false });
+      expect(recovered).not.toHaveProperty("operationId");
+      await controller.reconcile(pass.project);
+      expect(observations).toBe(0);
+      expect(readPass(pass.id)?.state).toBe("failed");
+    }
+    expect(receipt()).toEqual(saved);
+    expect(roleMemoryCollection()!.snapshot()).toEqual(committed);
+    expect(roleRowWithHistory("s:" + scope)).toMatchObject({ revision: 2, history: [{ pass: pass.id, revision: 2 }] });
+    expect(f.launches).toBe(1);
+  } finally { await sdk.close(); }
+});
+
+test("a seat cut after request claim cannot manufacture an apply witness", async () => {
+  const { cutSeatHost } = await import("@/lib/memory/curation/custody.fixture");
+  const store = new MemoryMcpReceiptStore();
+  const sdk = await committedSdkFixture(store);
+  const original = store.claim.bind(store);
+  const cut: { transfer?: ReturnType<typeof cutSeatHost> } = {};
+  const claim = spyOn(store, "claim").mockImplementation((...args) => {
+    const result = original(...args);
+    cut.transfer = cutSeatHost(sdk.f);
+    return result;
+  });
+  try {
+    const before = roleMemoryCollection()!.snapshot();
+    expect(await sdk.call(sdk.args)).toMatchObject({ ok: false, details: { code: "CURATE_CALLER" } });
+    claim.mockRestore();
+    const { transfer } = cut;
+    if (!transfer) throw Error("missing fixture cut");
+    transfer.adopt();
+    const { key } = transfer;
+    sdk.f.registry.agentStateWrite(rows => { rows.entries[key]!.structuredHost!.writerClaimEpoch = 3; });
+    expect(await sdk.call({ ...sdk.args, clientRequestId: "unverified" })).toMatchObject({ ok: false, details: { code: "CURATE_CALLER" } });
+    transfer.adopt();
+    expect(await sdk.call(sdk.args)).toMatchObject({ ok: false, code: "outcome_unknown" });
+    expect(curationCollection()!.keyRange("o:", "o;", 2)).toEqual([]);
+    expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+    expect(readPass(sdk.pass.id)?.counts).toMatchObject({ calls: 0, changed: 0 });
+    expect(sdk.f.launches).toBe(1);
+  } finally { claim.mockRestore(); await sdk.close(); }
+});
+
 test("SDK legacy UNKNOWN and missing witnesses remain UNKNOWN without a new apply", async () => {
   const store = new MemoryMcpReceiptStore();
   const f = await committedSdkFixture(store);

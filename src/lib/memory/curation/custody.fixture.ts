@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
+import { HOT_STATE_AUTHORITY_FILENAME, HOT_STATE_BACKEND } from "@/lib/state/hotStateAuthority";
+import { artifactKey } from "@/runtime-host/deploymentArtifacts";
 import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
 import { effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { emptySeatTickState } from "@/lib/monitor/types";
@@ -11,6 +15,7 @@ import { machinePassAuthority } from "./store";
 
 export const CUSTODY_PROJECT = "scheduled-custody-fixture";
 export const CUSTODY_NOW = Date.parse("2026-10-20T12:00:00Z");
+const SEAT_SESSION = [8, 4, 4, 4, 12].map(width => "a".repeat(width)).join("-");
 /** Native registry writers produce both the seat and scheduled curator receipts.
  * Only the engine invocation and seat liveness provider are fixture ports. */
 export function scheduledCustodyFixture(root: string, existing?: { seatId: string; now: number }) {
@@ -32,7 +37,7 @@ export function scheduledCustodyFixture(root: string, existing?: { seatId: strin
     if (settled.kind !== "settled") throw Error("fixture receipt was not settled");
     return { conversationId: conversation.id, launchId: begun.receipt.launchId, path: artifactPath };
   };
-  const seatId = existing?.seatId ?? register("scheduled-seat", "orchestrator", "scheduled-seat-attempt").conversationId;
+  const seatId = existing?.seatId ?? register(SEAT_SESSION, "orchestrator", "scheduled-seat-attempt").conversationId;
   const seat = { conversationId: seatId, seatEpoch: 1, designatedAt: new Date(CUSTODY_NOW - 60_000).toISOString(), path: null };
   if (!existing) writeSeatTickState(CUSTODY_PROJECT, { ...emptySeatTickState(), seatEpoch: seat.seatEpoch, lastWakeAt: new Date(now).toISOString() });
   const base = defaultSeatTickSources();
@@ -41,7 +46,7 @@ export function scheduledCustodyFixture(root: string, existing?: { seatId: strin
     seatFor: () => ({ active: seat, pending: null, history: [] }) as never,
     activeSeats: () => [CUSTODY_PROJECT], pipelines: () => [{ project: CUSTODY_PROJECT, repoDir: root }] as never,
     liveness: async () => [{ conversationId: seatId, host: { state: seatAlive ? "alive" : "gone", pid: seatAlive ? process.pid : null, kind: "structured" }, lifecycle: seatAlive ? "working" : "gone" } as AgentLivenessRecord],
-    latestDeployment: () => ({ state: "ok" as const, value: deployment ? { terminal: false } as never : null }),
+    latestDeployment: (): ReturnType<typeof base.latestDeployment> => ({ state: "ok", value: deployment ? { terminal: false } as ViewerDeploymentStatus : null }),
   };
   let launches = 0, pendingLaunch = false;
   const ports = { archive: () => {}, observe: async () => ({ state: "running" as const }),
@@ -65,4 +70,57 @@ export function scheduledCustodyFixture(root: string, existing?: { seatId: strin
       enabled = value.enabled ?? enabled; curatorEnabled = value.curatorEnabled ?? curatorEnabled;
       deployment = value.deployment ?? deployment; seatAlive = value.seatAlive ?? seatAlive;
     } };
+}
+
+/** Synthetic controller records in the fixture directory only. The test
+ * process supplies the verifiable pid/start/boot tuple for the successor. */
+export function cutSeatHost(f: ReturnType<typeof scheduledCustodyFixture>) {
+  const directory = path.dirname(f.registry.filename);
+  const key = "codex:" + SEAT_SESSION;
+  const current = captureProcessIdentity(process.pid);
+  const release = (container: string, digit: string) => ({
+    container, revision: digit.repeat(40), endpoint: "http://127.0.0.1:1", image: "fixture",
+    artifactEvidence: true, hotStateBackend: HOT_STATE_BACKEND,
+  });
+  const candidate = release("next", "b"), previous = release("previous", "a");
+  const stamp = new Date(f.sources.now()).toISOString();
+  const deployment = { deploymentId: "fixture-transfer", createdAt: stamp, revision: candidate.revision,
+    previous, candidate, terminal: false, phase: "post-promotion-health" } as ViewerDeploymentStatus;
+  f.sources.latestDeployment = () => ({ state: "ok", value: deployment });
+  const evidence = path.join(directory, "deployments", "artifact-evidence");
+  fs.mkdirSync(evidence, { recursive: true });
+  const file = path.join(evidence, artifactKey(candidate.container) + ".handoff.json");
+  fs.writeFileSync(file, JSON.stringify({ revision: candidate.revision, predecessor: previous, fenced: true,
+    fenceEpoch: 7, census: { hosts: { [key]: 3 }, pendingMarkers: {} } }));
+  fs.writeFileSync(path.join(directory, HOT_STATE_AUTHORITY_FILENAME), JSON.stringify({
+    schemaVersion: 1, mode: "sqlite", epoch: 8, releaseRevision: candidate.revision, activationOwner: current,
+    updatedAt: stamp, activationReadyAt: stamp, releaseReadyAt: stamp,
+  }));
+  fs.writeFileSync(path.join(directory, "viewer-release.json"), JSON.stringify(candidate));
+  f.policy({ seatAlive: false });
+  f.registry.agentStateWrite(rows => {
+    const row = rows.entries[key]!;
+    row.status = "dead";
+    row.pendingAction = "handoff";
+    row.claimEpoch = 3;
+    row.structuredHost = { kind: "codex-app-server", endpoint: "fixture", process: null, eventCursor: 0,
+      protocolVersion: "1", writerClaimEpoch: 3, releaseHandoffClaimEpoch: 3,
+      activeTurnRef: null, pendingAttention: [], activeFlags: [] };
+  });
+  return { file, key, adopt() {
+    deployment.terminal = true;
+    deployment.phase = "succeeded";
+    f.registry.agentStateWrite(rows => {
+      const row = rows.entries[key]!;
+      row.status = "idle";
+      row.pendingAction = null;
+      row.claimEpoch = 4;
+      row.claimOwner = "structured-host:" + JSON.stringify(current);
+      const host = row.structuredHost!;
+      host.process = current;
+      host.writerClaimEpoch = 4;
+      delete host.releaseHandoffClaimEpoch;
+    });
+    f.policy({ seatAlive: true });
+  } };
 }

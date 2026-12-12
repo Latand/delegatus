@@ -13,7 +13,7 @@ import { curatableImportId } from "../importSync";
 import { selectImportBatch } from "../importCuration";
 import { withSystemRunTask } from "@/lib/tasks/systemRun";
 import { curatorBrief } from "./brief";
-import { admissionHeld, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
+import { admissionHeld, handleHostHold, hostAdmission, settle, curationTimedOut, type CurationAdmissionPorts } from "./admission";
 import { claimPass, curationStatusCooperatively, currentPassAuthority, machinePassAuthority, patchPass, readPassAuthority, passIsLive, type CuratorPass } from "./store";
 import { outsideSeatTickWork } from "@/lib/monitor/seatTickWork";
 
@@ -91,7 +91,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   if (!sweepIsCurrent()) return null;
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
-  if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
+  if (host.held !== null) return handleHostHold(pass, ports, host.held);
   const held = admissionHeld(pass.project, ports, pass); if (held) return held;
   if (!pass.repoDir) return settle(pass, ports, "no-repository");
   if (!pass.launchBody) {
@@ -117,7 +117,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   const authorize = () => {
     if (!sweepIsCurrent()) throw Error("curation sweep ended");
     const ineligible = host.guard();
-    if (ineligible) { settle(pass, ports, `abandoned: ${ineligible}`); throw Error(`curation admission held: ${ineligible}`); }
+    if (ineligible) { handleHostHold(pass, ports, ineligible); throw Error(`curation admission held: ${ineligible}`); }
     if (admissionHeld(pass.project, ports, pass)) throw Error("curation admission held");
     if (machinePassAuthority()?.id !== pass.id || !passIsLive(readPassAuthority(pass.id))) throw Error("curation pass ended");
   };
@@ -127,7 +127,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
   ]).finally(() => { if (timer) clearTimeout(timer); });
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterLaunch = host.guard();
-  if (ineligibleAfterLaunch) return settle(pass, ports, `abandoned: ${ineligibleAfterLaunch}`);
+  if (ineligibleAfterLaunch) return handleHostHold(pass, ports, ineligibleAfterLaunch);
   if (!passIsLive(readPassAuthority(pass.id))) return null;
   if (!response) return "curation: launch pending";
   if (response.body.code === "AUTO_UPDATE_DRAIN") {
@@ -144,12 +144,14 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   if (!pass || !passIsLive(pass)) return null;
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
-  if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
+  if (host.held !== null) return handleHostHold(pass, ports, host.held);
   if (pass.state === "claimed" || !pass.launchedAt) return launch(pass, ports, sweepIsCurrent);
   const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS)))(pass);
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
-  if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
+  if (ineligibleAfterObserve) return handleHostHold(pass, ports, ineligibleAfterObserve);
+  if (pass.seatHandoff && (observed.conversationId && observed.conversationId !== pass.conversationId
+    || observed.launchId && observed.launchId !== pass.launchId)) return handleHostHold(pass, ports, "curator receipt changed");
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
   if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
