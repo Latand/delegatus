@@ -9457,6 +9457,162 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
   }, 900_000);
 });
 
+describe("phone Decisions sheet", () => {
+  browserTest("touch drags from decision rows reach the open form's Send button", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR || ".artifacts", "decisions-sheet-drag");
+    fs.mkdirSync(out, { recursive: true });
+    const fixture = await serveEvidenceFixture(".artifacts/decisions-sheet-drag", "src/components/attention/needsYouPanel.fixture.tsx");
+    const sockets = ownedBrowserSocketEnvironment();
+    let server: Awaited<ReturnType<typeof chromium.launchServer>> | undefined;
+    const readings: Record<string, unknown>[] = [];
+    try {
+      server = await chromium.launchServer({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+      fs.writeFileSync(path.join(out, "browser.pid"), `${server.process().pid}\n`);
+      const browser = await chromium.connect(server.wsEndpoint());
+      const viewport = { width: 390, height: 844 };
+      for (const [lang, scheme] of [["en", "light"], ["uk", "dark"]] as const) {
+        const url = `${fixture.base}?scenario=forms&forms=36&legatus=not-started&lang=${lang}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, viewport, scheme, lang, "reduce", true, 1, new Date("2026-12-07T12:00:00Z"));
+        try {
+          await page.locator("[data-mobile2-seat-open]").first().tap();
+          const strip = page.locator("[data-decision-strip]");
+          const count = Number(await strip.getAttribute("data-decision-strip"));
+          expect(count).toBeGreaterThanOrEqual(15);
+          await strip.tap();
+          const sheet = page.locator('[data-mobile2-sheet="decisions"]');
+          const list = sheet.locator("[data-decision-list]");
+          await list.locator("[data-decision-send]").waitFor();
+          await page.evaluate(() => document.fonts.ready);
+          expect(Number(await list.getAttribute("data-decision-list"))).toBe(count);
+          const review = await list.getAttribute("data-decision-expanded");
+          expect(await list.locator(":scope > :first-child").getAttribute("data-decision-review")).toBe(review);
+          const send = list.locator(`[data-decision-card="open"][data-decision-review="${review}"] [data-decision-send]`);
+          expect(await send.textContent()).toBe(translate(lang, "proto.answer"));
+          const frame = (name: string) => page.screenshot({ path: path.join(out, `${lang}-${scheme}-${name}.png`) });
+
+          const read = () => send.evaluate(button => {
+            const sheet = button.closest<HTMLElement>("[data-mobile2-sheet]")!;
+            const body = button.closest("[data-mobile2-sheet-body]")!;
+            const list = button.closest("[data-decision-list]")!;
+            const view = body.getBoundingClientRect();
+            const top = Math.max(0, view.top), bottom = Math.min(innerHeight, view.bottom);
+            const whole = (box: DOMRect) => box.top >= top && box.bottom <= bottom &&
+              box.left >= Math.max(0, view.left) && box.right <= Math.min(innerWidth, view.right);
+            const rows = [...list.querySelectorAll<HTMLElement>("[data-decision-row]")].flatMap(row => {
+              const box = row.getBoundingClientRect();
+              if (!whole(box)) return [];
+              const x = box.left + box.width / 2, y = box.top + box.height / 2;
+              // The title span at the centre belongs to the folded row button.
+              if (document.elementFromPoint(x, y)?.closest("[data-decision-row]") !== row) return [];
+              return [{ row: row.dataset.decisionRow!, x, y }];
+            });
+            const box = button.getBoundingClientRect();
+            const label = document.createRange();
+            label.selectNodeContents(button);
+            const hits = [box.left + 8, box.left + box.width / 2, box.right - 8].flatMap(x =>
+              [box.top + 8, box.top + box.height / 2, box.bottom - 8].map(y => button.contains(document.elementFromPoint(x, y))));
+            return {
+              top, bottom, scroll: body.scrollTop, max: body.scrollHeight - body.clientHeight,
+              list: list.scrollTop, listMax: list.scrollHeight - list.clientHeight, overscroll: getComputedStyle(list).overscrollBehaviorY,
+              sheetTop: sheet.getBoundingClientRect().top, transform: sheet.style.transform, pageX: scrollX, pageY: scrollY,
+              first: rows[0], last: rows.at(-1), sendTop: box.top, sendBottom: box.bottom,
+              whole: whole(box) && whole(label.getBoundingClientRect()), hits: hits.filter(Boolean).length,
+            };
+          });
+          const settled = () => sheet.locator("[data-mobile2-sheet-body]").evaluate(async body => {
+            let previous = body.scrollTop, stable = 0;
+            for (let i = 0; i < 60; i++) {
+              await new Promise(requestAnimationFrame);
+              stable = previous === body.scrollTop ? stable + 1 : 0;
+              if (stable === 3) return;
+              previous = body.scrollTop;
+            }
+            throw new Error("Decisions sheet scroll did not settle");
+          });
+          const cdp = await context.newCDPSession(page);
+          const drag = async (x: number, y: number, dy: number) => {
+            const move = async (step: number) => {
+              await Bun.sleep(16);
+              await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + dy * step / 10 }] });
+            };
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+            for (let step = 1; step <= 5; step++) await move(step);
+            const mid = await read();
+            for (let step = 6; step <= 10; step++) await move(step);
+            await Bun.sleep(120);
+            const held = await read();
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+            return { mid, held };
+          };
+
+          await settled();
+          const open = await read();
+          expect(open.scroll).toBe(0);
+          expect(open.max).toBeGreaterThanOrEqual(300);
+          await frame("1-open");
+          const drags: Array<{ row: string; x: number; y: number; dy: number; before: number; mid: number; after: number }> = [];
+          const dragRows = async (phase: "end" | "send") => {
+            const up = phase === "end";
+            // Body scrollTop moves in the opposite direction to the finger.
+            const sign = up ? 1 : -1;
+            for (let i = 0; i < 20; i++) {
+              const before = await read();
+              const start = up ? before.last : before.first;
+              if (!start) throw new Error(`${lang} ${phase}: no whole decision row at ${before.scroll}`);
+              const travel = Math.min(160, (up ? start.y - before.top : before.bottom - start.y) - 8);
+              expect(travel).toBeGreaterThan(0);
+              const { mid, held } = await drag(start.x, start.y, -sign * travel);
+              await settled();
+              const after = await read();
+              const sample = { ...start, dy: -sign * travel, before: before.scroll, mid: mid.scroll, after: after.scroll };
+              drags.push(sample);
+              const detail = `${lang} to ${phase} ${JSON.stringify(sample)}`;
+              expect(sign * (mid.scroll - before.scroll), detail).toBeGreaterThan(0);
+              expect(sign * (after.scroll - mid.scroll), detail).toBeGreaterThanOrEqual(0);
+              for (const state of [before, mid, held, after]) {
+                expect(state, detail).toMatchObject({
+                  list: 0, listMax: 0, overscroll: "auto", sheetTop: open.sheetTop, transform: open.transform, pageX: 0, pageY: 0,
+                });
+              }
+              if (up ? after.scroll === open.max : after.whole && after.hits === 9) return after;
+            }
+            throw new Error(`${lang}: 20 row drags did not reach ${phase}`);
+          };
+
+          // Send starts on screen. Hide it above the body before testing the return trip.
+          const end = await dragRows("end");
+          expect(end.sendBottom).toBeLessThanOrEqual(end.top);
+          await frame("2-end");
+          const reached = await dragRows("send");
+          expect(reached.sendBottom - reached.sendTop).toBeGreaterThanOrEqual(44);
+          expect(await send.isEnabled()).toBe(true);
+          await frame("3-send");
+
+          const grab = (await sheet.locator("[data-mobile2-grab]").boundingBox())!;
+          const pull = (dy: number) => drag(grab.x + grab.width / 2, grab.y + grab.height / 2, dy);
+          const { held } = await pull(40);
+          const shift = held.sheetTop - open.sheetTop;
+          expect(Math.abs(shift - 40)).toBeLessThan(1);
+          await sheet.evaluate(async element => { await Promise.all(element.getAnimations().map(animation => animation.finished)); });
+          expect(await read()).toMatchObject({ sheetTop: open.sheetTop, transform: open.transform, scroll: reached.scroll });
+          await pull(120);
+          await sheet.waitFor({ state: "detached" });
+          await strip.tap();
+          await sheet.waitFor();
+          await page.keyboard.press("Escape");
+          await sheet.waitFor({ state: "detached" });
+          expect(pageErrors).toEqual([]);
+          readings.push({ lang, scheme, ...viewport, count, review, sheetTop: open.sheetTop, top: open.top, bottom: open.bottom,
+            max: open.max, listMax: open.listMax, drags, sendBottomAtEnd: end.sendBottom,
+            sendTop: reached.sendTop, sendBottom: reached.sendBottom, hits: reached.hits, shift });
+        } finally { await context.close(); }
+      }
+      fs.mkdirSync("evidence/decisions-sheet-drag", { recursive: true });
+      fs.writeFileSync("evidence/decisions-sheet-drag/phone.json", JSON.stringify(readings, null, 2) + "\n");
+    } finally { await server?.close(); sockets.close(); fixture.stop(); }
+  }, 90_000);
+});
+
 /*
  * The phone's «Needs you» sheet has two detents (MobileSheet `expandable`):
  * it opens where it always did, the handle pulls it up to nearly the full
