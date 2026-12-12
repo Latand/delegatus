@@ -120,7 +120,7 @@ function useSeatNotes(taskId: string | null, tasks: readonly Pick<BoardTask, "id
     if (!needsFetch || !taskId) return;
     const controller = new AbortController();
     setFetched({ kind: "loading" });
-    fetch("/api/tasks", { signal: controller.signal })
+    fetch(`/api/tasks?id=${encodeURIComponent(taskId)}`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(String(response.status));
         const body = (await response.json()) as { tasks?: Array<{ id?: string; details?: string }> };

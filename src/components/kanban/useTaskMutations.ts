@@ -667,7 +667,7 @@ export const browserTaskMutationPorts: TaskMutationPorts = {
     return { ok: false, status: response.status, error: json?.error ?? `HTTP ${response.status}`, ...(json?.code ? { code: json.code } : {}) };
   },
   async read(id) {
-    const response = await fetch("/api/tasks", { cache: "no-store" });
+    const response = await fetch(`/api/tasks?id=${encodeURIComponent(id)}`, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const json = (await response.json()) as { tasks?: BoardTask[] };
     return json.tasks?.find((task) => task.id === id) ?? null;
