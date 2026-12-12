@@ -6309,18 +6309,55 @@ describe("memory profile kept on this machine", () => {
   ];
 
   /* `fail` answers 503 from one of the list or file routes, as a store or Git that cannot be read does. */
-  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
+  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "rules-once" | "export" | null }
   const none = () => ({ state: "none", profile: null, pausedBy: null });
   const local = (change: Partial<LocalProfile> = {}, pausedBy: "memorySource" | "killSwitch" | null = null) => (uk: boolean) => ({ state: "local", pausedBy, profile: kept(uk, change) });
   const failure = (detail: string) => ({ at: "2026-12-01T14:31:00.000Z", outcome: "failed" as const, detail });
   const retryable = (uk: boolean) => ({ state: "retryable", pausedBy: null, profile: kept(uk, { base: null, commitCount: 0, ruleCount: null, heldBackCount: null, excluded: [], heldBack: [], lastSync: failure("git_deadline"), dirty: true }) });
-  type Act = (page: Page, tools: { press: (selector: string) => Promise<void>; phone: boolean }) => Promise<void>;
+  type Act = (page: Page, tools: { press: (selector: string) => Promise<void>; phone: boolean; mode: Mode }) => Promise<void>;
   const OPEN = '[data-profile-go="panel"]', TITLE = "[data-profile-page] h3", EXPLAIN = "[data-profile-explain]", PRIMARY = "[data-profile-primary]";
   const go = (...pages: string[]): Act => async (_page, { press }) => { for (const page of [OPEN, ...pages.map((page) => page.startsWith("[") ? page : `[data-profile-go="${page}"]`)]) await press(page); };
   const ruleOpen: Act = async (page, { press, phone }) => {
     if (phone) await press('[data-profile-level="role:garden:builder"]');
     await press('[data-learned-rule="r_a1"] button[aria-expanded]');
     await page.locator('[data-rule-sync-toggle="r_a1"]').waitFor();
+  };
+  const excludedRows = ['[data-profile-rule="r_a2"]', '[data-profile-rule="r_d1"]'];
+  const refreshFailed: Act = async (page, tools) => {
+    const lang = tools.mode.uk ? "uk" : "en";
+    const list = "/api/memory-profile/rules?kind=excluded";
+    let reads = 0;
+    page.on("request", request => {
+      if (request.method() === "GET" && request.url().endsWith(list)) reads++;
+    });
+    await go("excluded")(page, tools);
+    for (const selector of excludedRows) await page.locator(selector).waitFor();
+    const rows = page.locator("[data-profile-rule]");
+    const before = await rows.allInnerTexts();
+    expect(reads).toBe(1);
+
+    /* Another window stops a rule without recording a commit. Let the panel's own poll discover it. */
+    tools.mode.panel = local({ dirty: true, excluded: ["r_a2", "r_c1", "r_d1"] });
+    tools.mode.fail = "rules-once";
+    const poll = async () => {
+      const [panel] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith("/api/memory-profile") && response.ok()),
+        page.clock.fastForward(15_000),
+      ]);
+      expect(await panel.json()).toEqual(tools.mode.panel(tools.mode.uk));
+    };
+    const [refresh] = await Promise.all([page.waitForResponse(response => response.url().endsWith(list)), poll()]);
+    expect(refresh.status()).toBe(503);
+    const retry = page.locator("button[data-profile-reload]");
+    await retry.waitFor();
+    /* The same missing rule on the next poll must leave the decision to retry with the reader. */
+    await poll();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    expect(reads).toBe(2);
+    expect(await rows.allInnerTexts()).toEqual(before);
+    expect(await page.locator("[data-profile-page] [role=alert]").innerText()).toBe(translate(lang, "profilePage.list.failed"));
+    expect(await retry.innerText()).toBe(translate(lang, "memoryProfile.retry"));
+    expect(await retry.isEnabled()).toBe(true);
   };
   const STATES: { id: string; panel?: Mode["panel"]; mode?: Partial<Mode>; act?: Act; define: string[]; ruleView?: true }[] = [
     { id: "entry-none", panel: none, define: ["[data-profile-entry] button"], ruleView: true },
@@ -6353,6 +6390,7 @@ describe("memory profile kept on this machine", () => {
     { id: "commit", act: go("history", `commit:${commitId(4)}`), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "commit-latest", act: go("history", `commit:${commitId(6)}`, "[data-settings-details-toggle]"), define: [TITLE, EXPLAIN, "[data-settings-details]"] },
     { id: "not-synced", act: go("excluded"), define: [TITLE, EXPLAIN, '[data-profile-sync-again="r_a2"]', '[data-profile-rule="r_d1"]'] },
+    { id: "not-synced-refresh-failed", act: refreshFailed, define: [TITLE, EXPLAIN, ...excludedRows, "[data-profile-page] [role=alert]", "button[data-profile-reload]"] },
     { id: "held-back", act: go("held", '[data-profile-tick="r_h1"]'), define: [TITLE, EXPLAIN, '[data-profile-rule="r_h1"]', '[data-profile-rule="r_h2"]', PRIMARY] },
     { id: "held-back-stopped", panel: local({ excluded: ["r_a2", "r_d1", "r_h2"] }), act: go("held"), define: [TITLE, EXPLAIN, '[data-profile-stopped="r_h2"]', '[data-profile-sync-again="r_h2"]', PRIMARY] },
     { id: "held-back-failed", mode: { fail: "rules" }, act: go("held"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
@@ -6504,7 +6542,10 @@ describe("memory profile kept on this machine", () => {
       "/api/memory-profile/history": () => mode.fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
       "/api/memory-profile/export": () => mode.fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
       "/api/memory-profile/rules": (request: Request) => {
-        if (mode.fail === "rules") return Response.json({ code: "profile_unavailable" }, { status: 503 });
+        if (mode.fail === "rules" || mode.fail === "rules-once") {
+          if (mode.fail === "rules-once") mode.fail = null;
+          return Response.json({ code: "profile_unavailable" }, { status: 503 });
+        }
         const held = new URL(request.url).searchParams.get("kind") === "heldBack";
         const item = (id: string, reason: string) => { const [, scope, en, uk, why, whyUk] = textOf(id); return { id, reason, rule: mode.uk ? uk : en, why: mode.uk ? whyUk : why, scope, ...(reason === "privacy_hint" ? { review: "a".repeat(64), acknowledged: false } : {}) }; };
         return Response.json({ items: held ? [item("r_h1", "privacy_hint"), item("r_h2", "privacy_hint"), ...(mode.bound ? [item("r_d1", "unsupported_scope")] : [])] : [item("r_a2", "excluded"), item("r_d1", "excluded")], nextCursor: null });
@@ -6521,7 +6562,7 @@ describe("memory profile kept on this machine", () => {
         await page.locator("[data-profile-level]:not(:disabled)").first().waitFor();
         if (mode.status === 200) await page.locator('[data-profile-entry]:not([data-profile-entry="reading"])').waitFor();
         const press = async (selector: string) => { const target = page.locator(selector).first(); await target.waitFor(); await (phone ? target.tap() : target.click()); };
-        await state.act?.(page, { press, phone });
+        await state.act?.(page, { press, phone, mode });
         await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
         await page.waitForTimeout(150);
         await after(page, () => page.evaluate(measure, { touch: phone, define: state.define, ruleView: !!state.ruleView }));
