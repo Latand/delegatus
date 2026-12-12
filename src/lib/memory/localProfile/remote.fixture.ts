@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { connect, createServer, type AddressInfo } from "node:net";
-import type { ProfileTransport } from "./remote";
+import { profilePushUrl, type ProfileTransport } from "./remote";
 import { roleMemoryCollection } from "../roleStore";
 import { PROFILE_REF } from "./format";
 import { FORGE_PUSH_BASE, productionPorts, runGit } from "../../../../bin/forge-app-token.mjs";
@@ -41,7 +41,7 @@ export async function fixtureProxy(authority: string, port: number) {
 
 export function addFixtureRule(letter: string, scope: string) {
   const id = "r_" + letter.repeat(16), at = "2026-01-01T10:00:00.000Z";
-  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+  roleMemoryCollection(true)!.boundedPatch(3, tx => {
     tx.put({ kind: "rule", scope, id, why: "The trays have matching marks.", rule: "Use tray " + letter + ".",
       state: "active", hints: [], source: { project: "tiles", pipelineId: "tile-run", stageId: "arrange", attempt: 1,
       roleId: "builder", fixRound: false, conversationId: "tile-lesson" }, createdAt: at, changedAt: at });
@@ -82,7 +82,7 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     if (!network) return command.call(this, native, args, env, cwd);
     const destination = args.at(args.indexOf("--") + 1);
     const appUrl = FORGE_PUSH_BASE + "/trays/profile.git";
-    if (!destination || (!fixture.route && ![customUrl, forgeUrl, forgeSshUrl, "profile-endpoint", fixture.forgeRouting?.alias, appUrl].includes(destination)))
+    if (!destination || (!fixture.route && ![customUrl, forgeUrl, forgeSshUrl, fixture.forgeRouting?.alias, appUrl].includes(destination)))
       throw Error("Unexpected fixture destination");
     const probe = args.includes("credential.helper=");
     if (probe) {
@@ -102,15 +102,16 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     if (push) await fixture.beforePush?.();
     const routing = fixture.forgeRouting;
     if (push && routing) {
+      if (!cwd || cwd === this.directory) throw Error("Expected a separate transfer repository");
       // Let the shipped wrapper finish its decision, then resolve its actual
       // Git configuration. Both permitted wire destinations are bare fixtures.
       const scope = args.slice(0, args.indexOf("push"));
       const status = await runGit(args, { ...productionPorts(env, cwd), findGit: () => native,
         exec: async (_git: string, pushArgs: string[], pushEnv: NodeJS.ProcessEnv) => {
-          const wire = await command.call(this, native, [...scope, "-c", "remote.wire.url=" + destination,
-            "remote", "get-url", "--push", "wire"], pushEnv, cwd);
-          if (wire.code !== 0 || ![routing.alias, appUrl].includes(wire.text)) throw Error("Unexpected push destination");
-          const local = wire.text === appUrl ? routing.canonicalDirectory : fixture.directory;
+          const wire = await profilePushUrl(cwd, destination, (args, directory) =>
+            command.call(this, native, [...scope, ...args], pushEnv, directory));
+          if (wire !== destination || ![routing.alias, appUrl].includes(wire)) throw Error("Unexpected push destination");
+          const local = wire === appUrl ? routing.canonicalDirectory : fixture.directory;
           const transfer = pushArgs.map(arg => arg === destination ? local : arg);
           return (await command.call(this, native, transfer, { ...pushEnv, GIT_ALLOW_PROTOCOL: "file" }, cwd)).code;
         } });
@@ -119,8 +120,7 @@ export function fixtureCommands(command: ProfileTransport["command"], fixture: F
     const transferTarget = fixture.route?.(destination, env) ?? fixture.directory;
     // Let Git resolve its destination, including any configuration visible
     // at send time. Only file transport is available in this fixture.
-    const url = destination === "profile-endpoint" ? customUrl : destination;
-    const result = await command.call(this, native, ["-c", "url." + transferTarget + ".insteadOf=" + url, ...args],
+    const result = await command.call(this, native, ["-c", "url." + transferTarget + ".insteadOf=" + destination, ...args],
       { ...env, GIT_ALLOW_PROTOCOL: "file" }, cwd);
     if (push) fixture.afterPush?.(result.code === 0);
     return result;

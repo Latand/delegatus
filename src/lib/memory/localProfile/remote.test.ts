@@ -13,6 +13,7 @@ import { getPanel, postAction } from "./http";
 import { inProfileInstall, profileInstallPaths } from "./install.fixture";
 import { createProfile, bindRemote, syncProfile, profilePanel, profileSyncTick } from "./service";
 import { ProfileTransport, remoteAddress } from "./remote";
+import { ProfileRepository } from "./repository";
 import { addFixtureRule, fixtureCommands, fixtureProxy, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
 import { PROFILE_REF } from "./format";
 import { FORGE_PUSH_BASE, FORGE_REPOSITORIES_ENV } from "../../../../bin/forge-app-token.mjs";
@@ -37,6 +38,27 @@ async function api(body?: object, status = 200) {
   expect(res.status).toBe(status);
   return res.json();
 }
+
+test("a fresh bare profile binds and delivers its first commit without storing a remote", () => inProfileInstall(async root => {
+  const directory = remote(root);
+  const profile = (await createProfile("Trays", "en", [])).profile!;
+  const local = new ProfileRepository(profile.profileId).directory;
+  expect(git(local, "rev-parse", "--is-bare-repository")).toBe("true");
+  expect(git(local, "remote")).toBe("");
+  const head = git(local, "rev-parse", PROFILE_REF);
+  expect(head).toBe(profile.base!);
+  expect(git(directory, "for-each-ref")).toBe("");
+  const mock = commands({ directory });
+  try {
+    expect(await api({ action: "bind", url: customUrl, confirmAccess: true })).toMatchObject({
+      state: "remote", profile: { base: head, storage: { url: customUrl, visibility: "owner-confirmed" },
+        lastSync: { origin: "bind", outcome: "synced" } },
+    });
+    expect(git(directory, "rev-parse", "refs/heads/main")).toBe(head);
+    expect(git(local, "remote")).toBe("");
+    expect(mock.mock.calls.filter(([, args]) => args.includes("push"))).toHaveLength(1);
+  } finally { mock.mockRestore(); }
+}), 20_000);
 
 test("public or unverified storage stops before any push and the owner can read the reason", () => inProfileInstall(async root => {
   const directory = remote(root);
@@ -390,17 +412,39 @@ test("restart reconciles a push accepted just before the child lost its response
     await profileSyncTick(Date.now() + 61_000);
     expect(await profilePanel()).toMatchObject({ state: "stopped", profile: { lastSync: { detail: "git_deadline", origin: "bind" } } });
     expect(await syncProfile()).toMatchObject({ state: "remote", profile: { base: profile.base, dirty: false, lastSync: { origin: "owner" } } });
+    expect(mock.mock.calls.some(([, args]) => args.includes("push"))).toBe(false);
+    expect(git(directory, "rev-parse", PROFILE_REF)).toBe(profile.base!);
   } finally { mock.mockRestore(); }
 }), 30_000);
 
-test("a configured push rewrite receives no profile objects", () => inProfileInstall(async root => {
+test("missing or duplicate Git directions stop binding before discovery", () => inProfileInstall(async () => {
+  await createProfile("Trays", "en", []);
+  let directions: string[] = [];
+  const mock = spyOn(ProfileTransport.prototype, "command").mockImplementation(async (file, args) => {
+    if (file !== "git" || !args.includes("remote")) throw Error("Unexpected transport");
+    if (!args.includes("-v")) return { code: 0, text: "" };
+    const name = args.find(arg => arg.startsWith("remote."))!.split(".")[1];
+    return { code: 0, text: directions.map(direction => name + "\t" + customUrl + " (" + direction + ")").join("\n") };
+  });
+  try {
+    for (directions of [["fetch"], ["push"], ["fetch", "fetch", "push"], ["fetch", "push", "push"]]) {
+      expect(await bindRemote(customUrl, true)).toMatchObject({ state: "stopped", profile: { lastSync: { detail: "remote_rewritten" } } });
+    }
+    expect(mock.mock.calls.every(([, args]) => args.includes("remote"))).toBe(true);
+  } finally { mock.mockRestore(); }
+}), 20_000);
+
+test.each(["insteadOf", "pushInsteadOf"])("a configured %s rewrite stops before any network call", rewrite => inProfileInstall(async root => {
   const directory = remote(root);
+  const before = git(directory, "count-objects", "-v");
   const mock = commands({ directory, beforePush: async () => { throw Error("Unexpected push"); } });
   try {
     await createProfile("Trays", "en", []);
-    git(root, "config", "--global", "url.https://elsewhere.invalid/other.pushInsteadOf", customUrl);
+    git(root, "config", "--global", "url.https://elsewhere.invalid/other." + rewrite, customUrl);
     expect(await bindRemote(customUrl, true)).toMatchObject({ state: "stopped", profile: { lastSync: { detail: "remote_rewritten" } } });
+    expect(mock.mock.calls.some(([, args]) => args.some(arg => ["ls-remote", "fetch", "push"].includes(arg)))).toBe(false);
     expect(git(directory, "for-each-ref")).toBe("");
+    expect(git(directory, "count-objects", "-v")).toBe(before);
   } finally { mock.mockRestore(); }
 }), 20_000);
 

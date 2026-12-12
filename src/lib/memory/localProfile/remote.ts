@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import { literalRemoteUrls } from "@/lib/git/literalRemoteUrls";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { appPushDestination, FORGE_AUDIT_ENV, FORGE_DIR_ENV, FORGE_PUSH_BASE, FORGE_REPOSITORIES_ENV, isGitHubHost, parseRepository } from "../../../../bin/forge-app-token.mjs";
 import { mergeManifests, parseManifest, PROFILE_REF, ProfileError } from "./format";
@@ -77,6 +78,19 @@ function credentialHelper(value: string, env: NodeJS.ProcessEnv) {
 }
 
 interface Output { code: number | null; text: string; accessDenied?: boolean }
+
+// A command-scoped remote appears in Git's listing even in a fresh bare
+// repository where get-url requires a stored remote. Reject ambiguous routes.
+export async function profilePushUrl(directory: string, url: string, git: (args: string[], cwd: string) => Promise<Output>) {
+  const urls = await literalRemoteUrls(directory, url, async (_file, args, cwd) => {
+    const { code, text } = await git(args, cwd);
+    return { code, stdout: text, stderr: "" };
+  });
+  if (!urls || urls.fetch.length !== 1 || urls.fetch[0] !== url || urls.push.length !== 1 || !urls.push[0])
+    throw failure("remote_rewritten");
+  return urls.push[0];
+}
+
 /** A single clock covers transport helpers, both privacy checks and CAS retries.
     Child stderr may contain credentials or a private path. Never persist it. */
 export class ProfileTransport {
@@ -167,15 +181,13 @@ export class ProfileTransport {
       GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: os.devNull };
     for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
       "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE"]) delete env[key];
-    const remote = ["--git-dir", this.directory, "-c", "remote.profile-endpoint.url=" + url, "remote", "get-url"];
-    const fetchUrl = await this.command("git", [...remote, "--all", "profile-endpoint"], env);
-    const pushUrl = await this.command("git", [...remote, "--push", "--all", "profile-endpoint"], env);
+    const pushUrl = await profilePushUrl(this.directory, url, (args, cwd) =>
+      this.command("git", ["--git-dir", cwd, ...args], { ...env, LC_ALL: "C" }, cwd));
     const appUrl = FORGE_PUSH_BASE + "/" + address.slug;
     const approved = (target: string) => target === url || (address.github && [appUrl, appUrl + ".git"].includes(target));
-    if (fetchUrl.code !== 0 || fetchUrl.text !== url || pushUrl.code !== 0 || !approved(pushUrl.text))
-      throw failure("remote_rewritten");
-    const destination = pushUrl.text.startsWith(FORGE_PUSH_BASE + "/") ? pushUrl.text
-      : appPushDestination(parseRepository(pushUrl.text), env) ?? pushUrl.text;
+    if (!approved(pushUrl)) throw failure("remote_rewritten");
+    const destination = pushUrl.startsWith(FORGE_PUSH_BASE + "/") ? pushUrl
+      : appPushDestination(parseRepository(pushUrl), env) ?? pushUrl;
     if (!approved(destination)) throw failure("remote_rewritten");
     await this.checkSshAddress(address, env);
     // SSH authentication failures do not establish repository visibility.
