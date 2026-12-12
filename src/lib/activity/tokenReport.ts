@@ -2,6 +2,7 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import type { SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { memberInitials } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
@@ -66,6 +67,10 @@ const LIST_ALL_LIMIT = 500;
 const CACHE_TTL_MS = 60_000;
 const safeValue = (v: string | null) => v && v.length <= 300 && !/[\p{Cc}]/u.test(v) ? v : null;
 const sqlString = (v: string) => `'${v.replaceAll("'", "''")}'`;
+// Older seat records store both kinds of manager as orchestrator. The service
+// project distinguishes them even after the conversation has been retired.
+const usageRole = `CASE WHEN role = 'orchestrator' AND project GLOB ${sqlString(legatusProjectKey("*"))}
+  THEN 'legatus' ELSE role END`;
 type CountRow = { requests: number; input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number };
 type BasisRow = CountRow & { model: string; tier: string; engine: string; key?: string; bucket?: string | number };
 const basis = (r: BasisRow): TokenCostBasis => ({ model: r.model, tier: r.tier, engine: r.engine, counts: countsFromRow(r) });
@@ -110,7 +115,11 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       return structuredClone(cached.body);
     }
     const projectExpression = (column: string) => Object.keys(aliases).length ? `CASE ${column} ${Object.keys(aliases).sort().map(from => `WHEN ${sqlString(from)} THEN ${sqlString(deps.canonical(from))}`).join(" ")} ELSE COALESCE(${column}, '') END` : `COALESCE(${column}, '')`;
-    const dimension = (dim: TokenDimension) => dim === "kind" ? "'all'" : dim === "project" ? projectExpression("project") : dim;
+    const dimension = (dim: TokenDimension) => {
+      if (dim === "role") return usageRole;
+      if (dim === "project") return projectExpression("project");
+      return dim === "kind" ? "'all'" : dim;
+    };
     const summaryRead=!viewer.workspaceProjects&&!hourlyAvailable&&!scoped&&(!member||member==="all")&&Object.keys(filters).length===0;
     const query = <T>(name: "totals" | "series" | "list" | "previous", sql: string, bindings: SQLQueryBindings[]): T[] => {
       const cpu=deps.measured?process.cpuUsage():null;
@@ -157,7 +166,10 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         binds.push(JSON.stringify(filter.allowed));
       }
       if (member && member !== "all") { clauses.push("member = ?"); binds.push(member); }
-      for (const [field, value] of Object.entries(filters)) { clauses.push(`${field} = ?`); binds.push(value); }
+      for (const [field, value] of Object.entries(filters)) {
+        clauses.push(`${field === "role" ? usageRole : field} = ?`);
+        binds.push(value);
+      }
       return { sql: clauses.join(" AND "), binds };
     };
     const totalsRead = (from: string, to: string, name: "totals" | "previous") => {
@@ -180,9 +192,11 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const listRollup=list==="model"||list==="engine"||list==="project";
       const listSource=listRollup ? `(SELECT day, model, engine, project, ${SUM_TOKENS} FROM usage_days WHERE ${w.sql}
         GROUP BY day, price_key${list==="project"?", project":""})` : "usage_days";
-      const listExpression=summaryRead?(list==="project"?projectExpression("key"):"key"):dimension(list);
+      // Precomputed role summaries have discarded the project needed for seat attribution.
+      const listSummary = summaryRead && list !== "role";
+      const listExpression=listSummary?(list==="project"?projectExpression("key"):"key"):dimension(list);
       const listSQL=hourlyAvailable?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_hours WHERE ${w.sql} GROUP BY group_key`
-        :summaryRead?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_summaries WHERE ${w.sql}
+        :listSummary?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_summaries WHERE ${w.sql}
         AND dimension=${sqlString(list)} GROUP BY group_key`:`SELECT ${listExpression} AS group_key, ${SUM_TOKENS} FROM ${listSource}
         ${listRollup?"":`WHERE ${w.sql}`} GROUP BY group_key`;
       const rows = query<CountRow & { group_key: string }>("list",listSQL,w.binds);
@@ -195,7 +209,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const source = rollup
         ? `(SELECT day, week, model, engine, project, ${SUM_TOKENS} FROM usage_days WHERE ${seriesWhere.sql}
           GROUP BY day${stack === "kind" ? "" : ", price_key"}${stack === "project" ? ", project" : ""})` : hours ? "usage_hours" : "usage_days";
-      const seriesSummary=summaryRead&&!hours;
+      const seriesSummary=summaryRead&&!hours&&stack!=="role";
       const seriesExpression=stack==="project"?projectExpression("key"):"key";
       const seriesSQL=seriesSummary?`SELECT ${bucketSQL} AS bucket,${seriesExpression} AS key,${SUM_TOKENS}
         FROM usage_summaries WHERE ${seriesWhere.sql} AND dimension=${sqlString(stack==="kind"?"all":stack)} GROUP BY bucket,${seriesExpression}`

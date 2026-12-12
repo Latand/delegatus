@@ -16,14 +16,33 @@ const owner = { mode: "team" as const, memberId: "member-a", canChoose: true };
 const deps = () => ({ now: () => USAGE_NOW, file: () => file, tz: () => "Europe/Kyiv", aliases: () => ({ "project-old": "project-new" }),
   canonical: (p: string) => p === "project-old" ? "project-new" : p, projectNames: async () => new Map([["project-new", "Project"]]),
   roster: () => [{ id: "member-a", name: "Member", color: "teal", initials: "M", self: true }], accounts: () => new Map([["account-a", "Account"]]) });
-function seed(id: string, extra: { model?: string; tier?: string; at?: number; project?: string; engine?: "claude" | "codex"; account?: string } = {}) {
+function seed(id: string, extra: { model?: string; tier?: string; at?: number; project?: string; role?: string; engine?: "claude" | "codex"; account?: string } = {}) {
   const store = ActivityStore.open(file);
-  try { store.transaction(() => commitUsage(store.db, { owner: { conversation: id, project: extra.project ?? "project-old", engine: extra.engine ?? "claude", role: "builder", pipelineId: null, stageId: null },
+  try { store.transaction(() => commitUsage(store.db, { owner: { conversation: id, project: extra.project ?? "project-old", engine: extra.engine ?? "claude", role: extra.role ?? "builder", pipelineId: null, stageId: null },
     records: [{ ...usageRecord(id, extra.at), ...(extra.model ? { model: extra.model } : {}), ...(extra.tier ? { tier: extra.tier } : {}) }],
     attribution: () => ({ member: "member-a", account: extra.account ?? "account-a", model: null, tier: null }), malformed: 0, now: USAGE_NOW })); }
   finally { store.close(); }
 }
 const read = (query = "", overrides = {}) => activityTokensResponse(new URLSearchParams(query), owner, { ...deps(), ...overrides });
+test("Legatus usage includes historical seat rows without counting project orchestrators or other workers", async () => {
+  seed("regular", { role: "orchestrator" });
+  seed("old-seat", { project: "legatus:one", role: "orchestrator" });
+  seed("new-seat", { project: "legatus:two", role: "legatus" });
+  seed("worker", { project: "legatus:one", role: "builder" });
+  for (const range of ["from=2026-10-17&to=2026-10-17", "range=7d", "range=365d"]) {
+    const query = `${range}&list=role&stack=role`;
+    const all = await read(query);
+    expect(all.totals.requests).toBe(4);
+    expect(Object.fromEntries(all.list.map(row => [row.key, row.counts.requests])))
+      .toEqual({ legatus: 2, orchestrator: 1, builder: 1 });
+    const seat = await read(`${query}&role=legatus`);
+    expect(seat.totals.requests).toBe(2);
+    expect(seat.series.flatMap(row => row.parts)).toEqual([{ key: "legatus", counts: seat.totals }]);
+    expect((await read(`${query}&role=orchestrator`)).totals.requests).toBe(1);
+    expect((await read(`${query}&role=legatus&project=legatus:one`)).totals.requests).toBe(1);
+    expect(all.series.flatMap(row => row.parts).find(part => part.key === "legatus")?.counts).toEqual(seat.totals);
+  }
+});
 test("presets, invalid calendar dates, future dates, swapped endpoints and 366-day clamp", () => {
   const parsed = (q: string) => parseActivityDates(new URLSearchParams(q), USAGE_NOW, "UTC");
   for (const [range, days] of [["today",1],["7d",7],["30d",30],["90d",90],["365d",365]] as const) expect(parsed(`range=${range}`).days).toHaveLength(days);
