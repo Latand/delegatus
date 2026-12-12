@@ -15,7 +15,7 @@ import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemain
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
-import type { SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { pendingAutonomyReports, autonomyActive } from "./autonomy";
@@ -1766,7 +1766,18 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(item => redactMonitorText(seatTickBullet(item))).join("\n")}` }
+    ? {
+      items: renderedVerdict.items,
+      text: redactBounded([
+        "A queued message from Legatus.", "", "Items:",
+        ...renderedVerdict.items.map(seatTickBullet),
+        ...seatTickInstructionSections({
+          reason: input.settings.reason,
+          instructionLines: input.settings.instructionLines,
+          instructionReview: input.instructionReview,
+        }),
+      ].join("\n"), 4_000),
+    }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,

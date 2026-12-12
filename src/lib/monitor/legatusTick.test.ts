@@ -2,6 +2,7 @@
 import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { resumeLegatusMessages } from "@/app/api/conversation-host/legatusSeatMessage";
 import { legatusDispatchAllowed } from "./legatusRelay";
+import type { ConversationMessage } from "@/lib/delivery";
 import { onLegatusRelayChange } from "@/lib/orchestrator/seatChannelSignal";
 import { deliverHeldStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
@@ -359,6 +360,30 @@ test("a tick-owned urgent send is refused at dispatch when its project grant is 
   }
 }));
 
+const inbox = ["", "private-fixture", "inbox"].join("/");
+const legacyNote = "Check the previous shift.";
+const instruction = `Review ${inbox} before closing the hold.`.padEnd(500 - legacyNote.length - 1, "!");
+const standingNote = "Watch the release queue.";
+
+function destinationSettings() {
+  return { ...defaultSeatTickSettings(DESTINATION), reason: `${instruction}\n${legacyNote}`, monitorPrompt: standingNote,
+    instructionLines: [
+      { text: instruction, at: AT, author: { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null } },
+      { text: legacyNote, at: null, author: null },
+    ] };
+}
+
+function expectUrgentWake(message: ConversationMessage, item: string) {
+  expect(message).toMatchObject({ conversationId: destinationWorker, policy: "queue",
+    origin: { role: "legatus", conversationId: LEGATUS } });
+  expect(message.text).toContain(item);
+  expect(message.text).toContain(`Operator instructions for every wake:\n${instruction.replace(inbox, "…/inbox")}`);
+  expect(message.text).toContain(`Instructions — author unknown:\n> ${legacyNote}`);
+  expect(message.text).not.toContain("private-fixture");
+  expect(message.text).not.toContain(standingNote);
+  expect(message.text.length).toBeLessThanOrEqual(4_000);
+}
+
 test("ordinary messages and existing urgent agenda receipts keep their tick wake", () => isolated(async project => {
   designate(project, LEGATUS);
   const destination = designate(DESTINATION, destinationWorker);
@@ -369,7 +394,7 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   };
   const options: Parameters<typeof harness>[0] = { seat: destination, turn: "busy",
     seatActivity: { lifecycle: "running" }, now: NOW + 65 * MINUTE,
-    settings: defaultSeatTickSettings(DESTINATION) };
+    settings: destinationSettings() };
   const rig = withAgenda(harness(options));
   const ordinary = await send("ordinary-message", "Review the approved plan.", false);
   expect(await send("ordinary-message", "Review the approved plan.", false)).toEqual(ordinary);
@@ -382,8 +407,7 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-urgent" };
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(1);
-  expect(rig.sent[0]).toMatchObject({ policy: "queue", origin: { role: "legatus", conversationId: LEGATUS } });
-  expect(rig.sent[0]!.text).toContain("Review the release hold.");
+  expectUrgentWake(rig.sent[0]!, "Review the release hold.");
   expect(legatusMessageReceipt(urgent.operationId)?.state).toBe("queued");
   options.wakeState = "landed";
   await runSeatTickCheck(DESTINATION, rig.deps);
@@ -397,6 +421,7 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(2);
   expect(rig.sent[1]!.text).toContain("Review the approved plan.");
+  expect(rig.sent[1]!.text).toContain(standingNote);
 }));
 
 test("an urgent Legatus message queues while a delivered wake still owes its response", () => isolated(async project => {
@@ -414,28 +439,31 @@ test("an urgent Legatus message queues while a delivered wake still owes its res
   const stateFile = path.join(process.env.LLV_STATE_DIR!, "legatus-existing-wake.json");
   const options: Parameters<typeof harness>[0] = { seat: destination, stateFile, turn: "busy",
     seatActivity: { lifecycle: "running" }, now: NOW + 65 * MINUTE,
-    state: { wakeResponse: priorResponse }, settings: defaultSeatTickSettings(DESTINATION) };
+    state: { wakeResponse: priorResponse }, settings: destinationSettings() };
   writeSeatTickState(DESTINATION, { ...emptySeatTickState(), seatEpoch: destination.seatEpoch, wakeResponse: priorResponse }, stateFile);
   const rig = withAgenda(harness(options));
   rig.deps.sources!.wakeResponse = async () => ({ answered: false });
   const ordinary = await send("pending-ordinary-message", "Review the approved plan.", false);
+  const item = "Review the release hold.".padEnd(1_200, "!");
   const urgent = await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: "pending-urgent-message",
-    text: "Review the release hold.", urgent: true });
+    text: item, urgent: true });
 
   options.delivery = { ok: false, outcome: "failed", status: 503, error: "temporarily unavailable", admission: "refused" };
   options.wakeState = "absent";
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(1);
+  expectUrgentWake(rig.sent[0]!, item);
   expect(readSeatTickState(DESTINATION, stateFile).outstandingWake?.dispatch?.state).toBe("refused");
   expect(legatusMessageReceipt(urgent.operationId)?.state).toBe("queued");
 
   options.now! += 5 * MINUTE;
+  options.settings = defaultSeatTickSettings(DESTINATION);
   options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-pending-urgent" };
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(2);
   expect(rig.sent[1]).toMatchObject({ clientMessageId: rig.sent[0]!.clientMessageId, text: rig.sent[0]!.text,
     policy: "queue", origin: { role: "legatus", conversationId: LEGATUS } });
-  expect(rig.sent[1]!.text).toContain("Review the release hold.");
+  expectUrgentWake(rig.sent[1]!, item);
   expect(readSeatTickState(DESTINATION, stateFile).wakeResponse).toEqual(priorResponse);
   expect(legatusMessageReceipt(urgent.operationId)?.state).toBe("queued");
   expect(legatusMessageReceipt(ordinary.operationId)?.state).toBe("queued");
@@ -644,7 +672,7 @@ for (const direction of ["incoming", "ordinary", "recovered urgent"] as const) {
     const recipient = direction === "incoming" ? seat : destination;
     const stateFile = path.join(process.env.LLV_STATE_DIR!, "scope-race.json");
     const options: Parameters<typeof harness>[0] = { seat: recipient, stateFile, turn: "idle", now: NOW + 65 * MINUTE,
-      settings: defaultSeatTickSettings(target) };
+      settings: direction === "recovered urgent" ? destinationSettings() : defaultSeatTickSettings(target) };
     const rig = withAgenda(harness(options));
     if (direction === "recovered urgent") {
       options.delivery = { ok: false, outcome: "failed", status: 503, error: "temporarily unavailable", admission: "refused" };
