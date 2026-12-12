@@ -10,6 +10,8 @@
  *   ?lang=uk|en           the interface language (uk by default)
  *   &seat=beside          the orchestrator seat open beside the board
  *   &overview=1           the Overview instead of the delegatus board
+ *   &longName=1           the rail's second project carries a name longer than the rail,
+ *                         so the group under Overview is read beside one
  *   &done=1               «Готово» pinned above the decisions and the report log (docs/design/done-section.md):
  *                         a visible change with its before/after, a deploy, a
  *                         publication, ten technical fixes, three without a PR,
@@ -108,6 +110,8 @@ const MIN = 60;
 
 const KEYS = { delegatus: "delegatus", shop: "shop-web", bot: "tg-bot" } as const;
 const NAMES: Record<string, string> = { [KEYS.delegatus]: "delegatus", [KEYS.shop]: "shop-web", [KEYS.bot]: "tg-bot" };
+const LONG_NAME = params.has("longName");
+if (LONG_NAME) NAMES[KEYS.shop] = "shop-web-storefront-checkout-and-fulfilment-service";
 
 let seq = 0;
 const idOf = (path: string) => `conversation_${(path.split("/").pop() ?? "").replace(".jsonl", "")}`;
@@ -116,6 +120,9 @@ function conversation(project: string, title: string, over: Record<string, unkno
   const path = `/repo/${NAMES[project]}-${++seq}.jsonl`;
   files.push({
     path, root: "claude-projects", name: path.split("/").pop(), project, title, engine: "claude", kind: "session",
+    /* The scanner stamps each conversation with its project's name, and the rail and the phone sheet
+       title a project from its conversations; under `longName` the second project's carry the long one. */
+    ...(LONG_NAME && project === KEYS.shop ? { projectName: NAMES[project] } : {}),
     fmt: "claude", parent: null, mtime: now - 900, size: 2_048, activity: "idle", proc: null, pid: null, model: "claude-opus-5-5",
     pendingQuestion: null, waitingInput: null, conversationId: idOf(path), lastAgentWorkAt: (now - 900) * 1_000,
     ...over,

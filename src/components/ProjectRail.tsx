@@ -429,7 +429,7 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
           <span className={SLOT_AGE} />
         </button>
         {system ? (
-          <div role="group" aria-label={t("legatus.rail.groupAria")} data-rail-system="" className="mb-1 flex flex-col gap-0.5">
+          <div role="group" aria-label={t("legatus.rail.groupAria")} data-rail-system="" className="mb-1.5 flex flex-col gap-0.5">
             <button
               type="button"
               data-rail-legatus=""
@@ -455,6 +455,8 @@ export function ProjectRail({ files, projectCatalog, projectDisplayNames = {}, p
             </button>
           </div>
         ) : null}
+        {/* The phone's sheet draws this line under the same group (MobileSheetDivider): the system rows end here and the projects begin. */}
+        {system ? <div data-rail-system-divider="" className="mb-1.5 h-px shrink-0 bg-border" aria-hidden /> : null}
         {crownedRows.length && !sections ? (
           <SectionLabel count={crownedRows.length} icon={<Crown className="h-3 w-3 fill-crown text-crown" aria-hidden data-testid="crown-marker" />}>{t("rail.pinned")}</SectionLabel>
         ) : null}

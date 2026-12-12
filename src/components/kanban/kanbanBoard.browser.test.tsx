@@ -55775,3 +55775,205 @@ describe("relay target project choice in the relay card", () => {
     }
   }, 300_000);
 });
+
+describe("the sidebar group under Overview: Legatus, New agent and the thin line (docs/design/quick-agent-launch.md, B1 and B2)", () => {
+  /*
+   * The desktop rail's three rows and the line that ends them, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&scenario=forms&forms=2&longName=1`
+   * (invented data: Legatus carries the forms waiting for the operator and the
+   * orchestrators working, and the second project has a name longer than the
+   * rail). The layout is the desktop one from 640 px up; 768, 1100 and 1440 px
+   * are drawn here, 390 and 600 px by the phone driver
+   * (`src/components/mobile/issue1671Evidence.browser.test.tsx`).
+   * Three states per frame: a project open, the Overview, and the Legatus screen.
+   *
+   * Each frame is read before it is shot, from text ranges and boxes:
+   *  - Overview, Legatus and New agent have one height and one left edge, and
+   *    their labels start on one edge and are whole;
+   *  - the line is 1 px, drawn in a colour other than the rail's, hidden from
+   *    assistive technology, and stands 6 px under the group and 6 px above the list;
+   *  - the Overview and Legatus numbers stand in the columns the project rows use;
+   *  - `aria-current` is on Overview, or on Legatus, or on neither, and never on New agent;
+   *  - the rail does not scroll sideways, whatever the second project is called.
+   *
+   *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "sidebar group under Overview"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/sidebar-group/` (else `.artifacts/sidebar-group/`)
+   * with `readings-desktop.json`.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "sidebar-group");
+
+  browserTest("the group and its line at 768, 1100 and 1440 px, uk and en, light and dark, with a long project name and Legatus's counts", async () => {
+    const work = path.resolve(".artifacts/sidebar-group-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [768, 1100, 1440] as const) for (const state of ["project", "overview", "legatus"] as const) {
+        const name = `${width}-${lang}-${theme}-${state}`;
+        const query = `lang=${lang}&legatus=normal&scenario=forms&forms=2&longName=1${state === "overview" ? "&overview=1" : ""}`;
+        const opened = await openFixture(browser, `${server.base}?${query}`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          await page.evaluate((frame) => document.documentElement.setAttribute("data-role-frame", frame), DEFAULT_ROLE_FRAME);
+          await page.addStyleTag({ content: roleAvatarDarkCss() });
+          await page.waitForSelector("[data-rail-new-agent]", { timeout: 20_000 });
+          await page.waitForSelector("[data-rail-legatus] [data-rail-needs]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          if (state === "legatus") {
+            await page.click("[data-rail-legatus]");
+            await page.waitForSelector("[data-legatus-screen]", { timeout: 20_000 });
+          }
+          await page.waitForFunction(() => [...document.images].every((image) => image.complete), undefined, { timeout: 10_000 }).catch(() => undefined);
+          await page.waitForTimeout(500);
+          const reading = await page.evaluate(() => {
+            const round = (value: number) => Math.round(value * 10) / 10;
+            const box = (element: Element | null) => {
+              if (!element) return null;
+              const rect = element.getBoundingClientRect();
+              return { left: round(rect.left), right: round(rect.right), top: round(rect.top), bottom: round(rect.bottom), width: round(rect.width), height: round(rect.height) };
+            };
+            /* The label's own text, measured from its range: where it starts, and how far it runs past its box. */
+            const label = (row: Element | null) => {
+              const element = row?.querySelector("[data-rail-label]") ?? null;
+              if (!element) return null;
+              const range = document.createRange();
+              range.selectNodeContents(element);
+              const rects = [...range.getClientRects()];
+              const left = Math.min(...rects.map((rect) => rect.left));
+              const right = Math.max(...rects.map((rect) => rect.right));
+              return { text: element.textContent ?? "", textLeft: round(left), cut: round(right - element.getBoundingClientRect().right) };
+            };
+            const icon = (row: Element | null) => {
+              const mark = row?.querySelector("svg, img") ?? null;
+              const markBox = box(mark);
+              return mark && markBox ? { tag: mark.tagName.toLowerCase(), color: getComputedStyle(mark).color, ...markBox } : null;
+            };
+            const needsLeft = (row: Element | null) => {
+              const slot = row?.querySelector('[data-rail-slot="needs"]') ?? null;
+              return slot ? round(slot.getBoundingClientRect().left) : null;
+            };
+            const row = (selector: string) => {
+              const element = document.querySelector(selector);
+              return {
+                box: box(element), current: element?.getAttribute("aria-current") ?? null, label: label(element), icon: icon(element),
+                needsLeft: needsLeft(element), number: element?.querySelector("[data-rail-needs]")?.textContent?.replace(/\D+/g, "") ?? null,
+              };
+            };
+            const rail = document.querySelector("aside[data-project-rail]")!;
+            const nav = document.querySelector("[data-rail-overview]")?.closest("nav") ?? null;
+            const group = document.querySelector("[data-rail-system]");
+            const line = document.querySelector("[data-rail-system-divider]");
+            const after = line?.nextElementSibling ?? null;
+            const lineStyle = line ? getComputedStyle(line) : null;
+            const names = [...rail.querySelectorAll("[data-rail-name]")];
+            /* The long name's own text, without the numbers that float beside it: each line it wraps to,
+               the row it sits in, the name's clamp box and the numbers' box. */
+            const rectOf = (rect: DOMRect) => ({ left: round(rect.left), right: round(rect.right), top: round(rect.top), bottom: round(rect.bottom) });
+            const longRow = [...rail.querySelectorAll("[data-rail-row]")].find((element) => element.querySelector("[data-rail-name]")?.textContent?.includes("shop-web-storefront")) ?? null;
+            const longRowReading = (() => {
+              const nameElement = longRow?.querySelector("[data-rail-name]") ?? null;
+              const button = longRow?.querySelector("[data-rail-project]") ?? null;
+              if (!longRow || !nameElement || !button) return null;
+              const walker = document.createTreeWalker(nameElement, NodeFilter.SHOW_TEXT);
+              let text: Node | null = null;
+              for (let node = walker.nextNode(); node && !text; node = walker.nextNode()) if (node.textContent?.includes("shop-web-storefront")) text = node;
+              if (!text) return null;
+              const range = document.createRange();
+              range.selectNodeContents(text);
+              const nameBox = box(nameElement)!;
+              const lines = [...range.getClientRects()].filter((rect) => rect.width > 0).map(rectOf);
+              return {
+                row: box(button)!, name: nameBox, lines,
+                numbers: box(longRow.querySelector('[data-rail-slot="age"]')?.parentElement ?? null),
+                title: button.getAttribute("title"),
+                clamped: lines.some((line) => line.bottom > nameBox.bottom + 0.5),
+              };
+            })();
+            return {
+              overview: row("[data-rail-overview]"),
+              legatus: row("[data-rail-legatus]"),
+              newAgent: { ...row("[data-rail-new-agent]"), slots: document.querySelectorAll("[data-rail-new-agent] [data-rail-slot]").length },
+              group: { box: box(group), role: group?.getAttribute("role") ?? null, rows: group?.querySelectorAll("button").length ?? 0 },
+              line: {
+                box: box(line), ariaHidden: line?.getAttribute("aria-hidden") ?? null, background: lineStyle?.backgroundColor ?? null,
+                railBackground: getComputedStyle(rail).backgroundColor,
+                gapAbove: line && group ? round(line.getBoundingClientRect().top - group.getBoundingClientRect().bottom) : null,
+                gapBelow: line && after ? round(after.getBoundingClientRect().top - line.getBoundingClientRect().bottom) : null,
+                count: document.querySelectorAll("[data-rail-system-divider]").length,
+              },
+              projectNeedsLeft: [...rail.querySelectorAll("[data-rail-row]")].filter((element) => element.querySelector("[data-rail-needs]")).map(needsLeft),
+              projectNameLeft: names.length ? round(Math.min(...names.map((element) => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return Math.min(...[...range.getClientRects()].map((rect) => rect.left));
+              }))) : null,
+              longName: names.map((element) => element.textContent ?? "").find((text) => text.includes("shop-web-storefront")) ?? null,
+              longRow: longRowReading,
+              railScrollsSideways: round(Math.max(rail.scrollWidth - rail.clientWidth, nav ? nav.scrollWidth - nav.clientWidth : 0)),
+              sideways: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          readings[name] = { ...reading, pageErrors: opened.pageErrors };
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+          const rows = [reading.overview, reading.legatus, reading.newAgent];
+          if (rows.some((entry) => !entry.box || !entry.label)) fail(`a row is missing ${JSON.stringify(rows.map((entry) => entry.box))}`);
+          else {
+            const spread = (values: number[]) => Math.max(...values) - Math.min(...values);
+            if (spread(rows.map((entry) => entry.box!.height)) > 0.5) fail(`the rows stand ${JSON.stringify(rows.map((entry) => entry.box!.height))} px tall`);
+            if (spread(rows.map((entry) => entry.box!.left)) > 0.5) fail(`the rows start at ${JSON.stringify(rows.map((entry) => entry.box!.left))}`);
+            if (spread(rows.map((entry) => entry.label!.textLeft)) > 0.5) fail(`the labels start at ${JSON.stringify(rows.map((entry) => entry.label!.textLeft))}`);
+            for (const entry of rows) if (entry.label!.cut > 0.5) fail(`«${entry.label!.text}» runs ${entry.label!.cut} px past its box`);
+          }
+          if (reading.group.role !== "group" || reading.group.rows !== 2) fail(`the group ${JSON.stringify(reading.group)}`);
+          /* The three rows read in the page's language. */
+          if (reading.legatus.label?.text !== translate(lang, "legatus.rail.row") || reading.newAgent.label?.text !== translate(lang, "legatus.rail.newAgent")) fail(`the labels read «${reading.legatus.label?.text}» and «${reading.newAgent.label?.text}»`);
+          /* The line: one, 1 px, visible against the rail, 6 px from the group and from the list, as wide as the rows. */
+          if (reading.line.count !== 1 || !reading.line.box) fail(`${reading.line.count} lines`);
+          else {
+            if (Math.abs(reading.line.box.height - 1) > 0.1) fail(`the line is ${reading.line.box.height} px tall`);
+            if (reading.line.ariaHidden !== "true") fail("the line is not hidden from assistive technology");
+            if (!reading.line.background || reading.line.background === "rgba(0, 0, 0, 0)" || reading.line.background === reading.line.railBackground) fail(`the line is drawn ${reading.line.background} on ${reading.line.railBackground}`);
+            if (reading.line.gapAbove === null || Math.abs(reading.line.gapAbove - 6) > 1 || reading.line.gapBelow === null || Math.abs(reading.line.gapBelow - 6) > 1) fail(`the line stands ${reading.line.gapAbove} px under the group and ${reading.line.gapBelow} px over the list`);
+            if (reading.overview.box && Math.abs(reading.line.box.width - reading.overview.box.width) > 1) fail(`the line is ${reading.line.box.width} px wide, the rows ${reading.overview.box.width}`);
+            if (reading.newAgent.box && reading.line.box.top < reading.newAgent.box.bottom) fail("the line stands over New agent");
+          }
+          /* The numbers: Legatus's counts are filled, and Overview, Legatus and every project row mark waiting in one column. */
+          if (!reading.legatus.number || Number(reading.legatus.number) < 1) fail(`Legatus says «${reading.legatus.number}»`);
+          if (reading.newAgent.slots !== 0) fail(`New agent carries ${reading.newAgent.slots} number columns`);
+          const columns = [reading.overview.needsLeft, reading.legatus.needsLeft, ...reading.projectNeedsLeft];
+          if (columns.some((left) => left === null) || Math.max(...columns as number[]) - Math.min(...columns as number[]) > 1) fail(`the waiting numbers stand at ${JSON.stringify(columns)}`);
+          /* The current page. */
+          const current = { overview: reading.overview.current, legatus: reading.legatus.current, newAgent: reading.newAgent.current };
+          const expected = { overview: state === "overview" ? "page" : null, legatus: state === "legatus" ? "page" : null, newAgent: null };
+          if (JSON.stringify(current) !== JSON.stringify(expected)) fail(`aria-current ${JSON.stringify(current)}, expected ${JSON.stringify(expected)}`);
+          /* The long name wraps inside its row and clear of its own numbers. The rail clamps a name at two
+             lines and keeps the whole name in the row's title; `clamped` records whether this one reached it. */
+          if (!reading.longName || !reading.longRow) fail("the long project name is not in the rail");
+          else {
+            const long = reading.longRow;
+            if (long.lines.length < 2) fail(`the long name stands on ${long.lines.length} line(s), so the rail never wrapped it`);
+            for (const line of long.lines) {
+              if (line.left < long.row.left - 0.5 || line.right > long.row.right + 0.5) fail(`a line of the long name runs ${JSON.stringify(line)} outside its row ${JSON.stringify(long.row)}`);
+              const visible = line.top < long.name.bottom - 0.5;
+              const overlaps = long.numbers && line.left < long.numbers.right - 0.5 && line.right > long.numbers.left + 0.5 && line.top < long.numbers.bottom - 0.5 && line.bottom > long.numbers.top + 0.5;
+              if (visible && overlaps) fail(`a line of the long name ${JSON.stringify(line)} runs under its numbers ${JSON.stringify(long.numbers)}`);
+            }
+            if (!long.title?.includes("shop-web-storefront-checkout-and-fulfilment-service")) fail(`the row's title reads «${long.title}»`);
+          }
+          if (reading.railScrollsSideways > 0.5 || reading.sideways > 0) fail(`scrolls sideways: rail ${reading.railScrollsSideways} px, page ${reading.sideways} px`);
+          await page.locator("aside[data-project-rail]").screenshot({ path: path.join(OUT, `rail-${name}.png`) });
+          if (width === 768) await page.screenshot({ path: path.join(OUT, `page-${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});
