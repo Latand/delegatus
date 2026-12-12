@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
 import { normalizeRegistry, readOnlyConversationLookupFromSnapshot, type RegistryFile } from "./registry";
@@ -70,11 +70,48 @@ test("hot registry startup accepts pre-Antigravity agent-state metrics and rejec
   } })).toThrow("invalid agent-state row");
 });
 
+function observeColdReceipt(reader: SqliteAgentRegistryStore) {
+  // Launch 19 has only the baseline grant and no lineage edge naming it as an attestor.
+  const key = "performance-launch-19";
+  const db = (reader as unknown as { db: Database }).db;
+  const cold = db.query<{ archive_id: number; attempt: string }, [string]>(`SELECT c.archive_id,
+      json_extract(a.value_json, '$.clientAttemptId') AS attempt
+    FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id
+    WHERE c.collection='receipts' AND c.row_key=?
+      AND json_extract(a.value_json, '$.launchProfile.mcpServers')='["viewer"]'`).get(key);
+  if (!cold) throw new Error(`Expected an archived baseline receipt for ${key}`);
+  expect(cold.attempt).toBe("performance-attempt-19");
+
+  // Grant resolution and lazy access both fetch by archive id. Attestor
+  // reads use the collection and key. Wrap each cached statement only once.
+  const query = db.query.bind(db);
+  const observed = new WeakSet<object>();
+  let reads = 0;
+  db.query = ((sql: string) => {
+    const statement = query<{ value_json?: string }, SQLQueryBindings[]>(sql);
+    if (!observed.has(statement) && sql.includes("value_json")) {
+      observed.add(statement);
+      const archive = sql.includes("registry_archive");
+      const get = statement.get.bind(statement);
+      statement.get = (...bindings) => {
+        const row = get(...bindings);
+        const target = (archive && bindings[0] === cold.archive_id) || (bindings[0] === "receipts" && bindings[1] === key);
+        if (target && row?.value_json !== undefined) reads++;
+        return row;
+      };
+    }
+    return statement;
+  }) as typeof db.query;
+  return { key, attempt: cold.attempt, reads: () => reads };
+}
+
 function exerciseHistoryViews(observer: FinalizationRegistry<void>) {
   const { dataset, open } = history();
   const writer = open();
   const metrics = { reads: 0 };
   const reader = open(metrics);
+  const cold = observeColdReceipt(reader);
+  expect(dataset.grantSubjects.some(subject => subject.collection === "receipts" && subject.key === cold.key)).toBe(false);
   const conversationKeys = writer.read((file) => Object.keys(file.conversations).slice(-24));
   const deliveryKeys = writer.read((file) => Object.keys(file.heldDeliveries));
   const views: WeakRef<RegistryFile>[] = [];
@@ -100,13 +137,13 @@ function exerciseHistoryViews(observer: FinalizationRegistry<void>) {
     }, false);
     read();
   }
-  return { views, reader, metrics, dataset };
+  return { views, reader, metrics, cold };
 }
 
 test("mixed foreign writes release superseded history views while keeping lazy archive reads", async () => {
   let finalized = 0;
   const observer = new FinalizationRegistry<void>(() => { finalized++; });
-  const { views, reader, metrics, dataset } = exerciseHistoryViews(observer);
+  const { views, reader, metrics, cold } = exerciseHistoryViews(observer);
   expect(views).toHaveLength(37);
 
   // Dereferencing between collections would pin the targets for that job.
@@ -137,22 +174,15 @@ test("mixed foreign writes release superseded history views while keeping lazy a
   }
   expect(views.filter((view) => view.deref()).length).toBeLessThanOrEqual(2);
 
-  const db = new Database(dataset.filename, { readonly: true });
-  try {
-    const cold = db.query<{ row_key: string; attempt: string }, []>(`SELECT c.row_key, json_extract(a.value_json, '$.clientAttemptId') AS attempt
-      FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id
-      WHERE c.collection='receipts' ORDER BY c.row_key LIMIT 1`).get()!;
-    expect(dataset.grantSubjects.some(subject => subject.collection === "receipts" && subject.key === cold.row_key)).toBe(false);
-    const file = reader.readOnlySnapshot().file;
-    expect(file).toBe(views.at(-1)!.deref());
-    const before = metrics.reads;
-    expect(Object.keys(file.receipts)).toContain(cold.row_key);
-    expect(metrics.reads).toBe(before);
-    expect(file.receipts[cold.row_key]?.clientAttemptId).toBe(cold.attempt);
-    expect(metrics.reads).toBe(before + 1);
-  } finally {
-    db.close();
-  }
+  const file = reader.readOnlySnapshot().file;
+  expect(file).toBe(views.at(-1)!.deref());
+  const before = metrics.reads;
+  expect(Object.keys(file.receipts)).toContain(cold.key);
+  expect(metrics.reads).toBe(before);
+  expect(cold.reads()).toBe(0);
+  expect(file.receipts[cold.key]?.clientAttemptId).toBe(cold.attempt);
+  expect(cold.reads()).toBe(1);
+  expect(metrics.reads).toBe(before + 1);
 }, 30_000);
 
 type Grantable = "entries" | "receipts" | "conversations";
