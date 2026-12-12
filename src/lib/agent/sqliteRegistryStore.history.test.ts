@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { fullGC } from "bun:jsc";
 
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
 import { normalizeRegistry, readOnlyConversationLookupFromSnapshot, type RegistryFile } from "./registry";
@@ -71,17 +70,21 @@ test("hot registry startup accepts pre-Antigravity agent-state metrics and rejec
   } })).toThrow("invalid agent-state row");
 });
 
-test("mixed foreign writes release superseded history views while keeping lazy archive reads", async () => {
+function exerciseHistoryViews(observer: FinalizationRegistry<void>) {
   const { dataset, open } = history();
   const writer = open();
-  const reader = open();
+  const metrics = { reads: 0 };
+  const reader = open(metrics);
   const conversationKeys = writer.read((file) => Object.keys(file.conversations).slice(-24));
   const deliveryKeys = writer.read((file) => Object.keys(file.heldDeliveries));
   const views: WeakRef<RegistryFile>[] = [];
   const read = () => {
     const file = reader.readOnlySnapshot().file;
     expect(file).not.toBe(views.at(-1)?.deref());
+    const before = metrics.reads;
     for (const collection of ["entries", "receipts", "conversations", "heldDeliveries"] as const) Object.keys(file[collection]);
+    expect(metrics.reads).toBe(before);
+    observer.register(file, undefined, views);
     views.push(new WeakRef(file));
   };
   read();
@@ -97,13 +100,59 @@ test("mixed foreign writes release superseded history views while keeping lazy a
     }, false);
     read();
   }
-  // WeakRef targets stay alive until this job ends. Collect in later jobs
-  // so the read's stack and job no longer keep a prior view alive.
-  await Bun.sleep(0);
-  fullGC();
-  await Bun.sleep(0);
-  fullGC();
+  return { views, reader, metrics, dataset };
+}
+
+test("mixed foreign writes release superseded history views while keeping lazy archive reads", async () => {
+  let finalized = 0;
+  const observer = new FinalizationRegistry<void>(() => { finalized++; });
+  const { views, reader, metrics, dataset } = exerciseHistoryViews(observer);
+  expect(views).toHaveLength(37);
+
+  // Dereferencing between collections would pin the targets for that job.
+  // Give Bun both an immediate and a timer turn, and count only callbacks.
+  const nextTask = () => new Promise<void>(resolve => setImmediate(resolve));
+  const deadline = performance.now() + 10_000;
+  const waitForRelease = async (maxRounds: number) => {
+    let rounds = 0;
+    while (views.length - finalized > 2 && rounds < maxRounds && performance.now() < deadline) {
+      rounds++;
+      await nextTask();
+      await new Promise<void>(resolve => setTimeout(resolve, 1));
+      Bun.gc(true);
+      await nextTask();
+    }
+    return { released: views.length - finalized <= 2, rounds };
+  };
+
+  // The same barrier must exhaust a short budget with three real roots held.
+  const held = views.slice(-3).map(view => view.deref()).filter(file => file !== undefined);
+  expect(await waitForRelease(2)).toEqual({ released: false, rounds: 2 });
+  expect(new Set(held).size).toBe(3);
+  held.length = 0;
+  const result = await waitForRelease(100);
+  observer.unregister(views);
+  if (!result.released) {
+    throw new Error(`Finalized ${finalized}/${views.length} history views after ${result.rounds} rounds, expected at least ${views.length - 2}`);
+  }
   expect(views.filter((view) => view.deref()).length).toBeLessThanOrEqual(2);
+
+  const db = new Database(dataset.filename, { readonly: true });
+  try {
+    const cold = db.query<{ row_key: string; attempt: string }, []>(`SELECT c.row_key, json_extract(a.value_json, '$.clientAttemptId') AS attempt
+      FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id
+      WHERE c.collection='receipts' ORDER BY c.row_key LIMIT 1`).get()!;
+    expect(dataset.grantSubjects.some(subject => subject.collection === "receipts" && subject.key === cold.row_key)).toBe(false);
+    const file = reader.readOnlySnapshot().file;
+    expect(file).toBe(views.at(-1)!.deref());
+    const before = metrics.reads;
+    expect(Object.keys(file.receipts)).toContain(cold.row_key);
+    expect(metrics.reads).toBe(before);
+    expect(file.receipts[cold.row_key]?.clientAttemptId).toBe(cold.attempt);
+    expect(metrics.reads).toBe(before + 1);
+  } finally {
+    db.close();
+  }
 }, 30_000);
 
 type Grantable = "entries" | "receipts" | "conversations";
