@@ -61,6 +61,8 @@ test("GET derives pipelineIds including closed history and filters stale task id
   const body = await response.json() as { tasks: Array<BoardTask & { pipelineIds: string[] }> };
 
   expect(body.tasks).toEqual([{ ...task, pipelineIds: [pipeline.id] }]);
+  const single = await route.GET(new NextRequest("http://localhost/api/tasks?id=task-read-1"));
+  expect(await single.json()).toEqual(body);
   /* The read model is derived per answer; neither store is written with it. */
   expect((loadTasks()[0] as BoardTask & { pipelineIds?: string[] }).pipelineIds).toBeUndefined();
   expect((loadPipelines()[0] as Pipeline).taskIds).toEqual([task.id, "deleted-task"]);
@@ -81,12 +83,17 @@ test("GET answers from the shared frozen list without writing into it, and a wri
   const read = async (url: string) => (await (await route.GET(new NextRequest(url))).json()) as { tasks: Array<BoardTask & { pipelineIds: string[] }> };
   const first = await read("http://localhost/api/tasks?project=viewer");
   expect(first.tasks.map((task) => [task.id, task.pipelineIds])).toEqual([["shared-1", []]]);
+  expect(await read("http://localhost/api/tasks?id=shared-1")).toEqual(first);
+  expect((await read("http://localhost/api/tasks?id=missing")).tasks).toEqual([]);
+  expect((await read("http://localhost/api/tasks?id=shared-2&project=viewer")).tasks).toEqual([]);
+  expect((await read("http://localhost/api/tasks?id=shared-1&status=done")).tasks).toEqual([]);
   expect(loadTasksForList()).toBe(shared);
   expect(JSON.stringify(loadTasksForList())).toBe(snapshot);
 
   mutateTasks((current) => ({ tasks: current.map((task) => task.id === "shared-1" ? { ...task, text: "Written between reads" } : task), result: null }));
   const second = await read("http://localhost/api/tasks?project=viewer");
   expect(second.tasks[0]?.text).toBe("Written between reads");
+  expect(await read("http://localhost/api/tasks?id=shared-1")).toEqual(second);
   expect(shared[0]?.text).toBe("Shared shared-1");
 });
 
