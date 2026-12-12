@@ -11,7 +11,7 @@ import { ActivityMemberForbidden, catalogProjectNames, type ActivityRequestViewe
 import { readActivitySettings } from "./settings";
 import { parseActivityDates, shiftDay, dateRangeDays, weekOfDay, type TokenPreset } from "./range";
 import { accountKey, addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
-import { countsFromRow, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
+import { countsFromRow, dailyUsageCutoff, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
 
 export const TOKEN_DIMENSIONS = ["kind", "model", "role", "project", "member", "account", "engine"] as const;
 export type TokenDimension = typeof TOKEN_DIMENSIONS[number];
@@ -118,8 +118,11 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     // A single WAL snapshot binds the metadata version to all three queries.
     store?.db.exec("BEGIN");
     const meta = store ? usageMeta(store.db) : null;
+    // Detail and summary expiry run in separate bounded batches. Readers
+    // must use the same boundary while either table still has expired rows.
+    const cutoff = dailyUsageCutoff(now, meta?.zone ?? range.tz);
     const storeId = store?.db.query<{ store_id: string }, []>("SELECT store_id FROM activity_meta WHERE singleton=1").get()?.store_id ?? null;
-    const key = JSON.stringify([file, storeId, meta, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
+    const key = JSON.stringify([file, storeId, meta, cutoff, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
       search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects]);
     const cached = cache.get(key);
     if (cached && now - cached.at >= 0 && now - cached.at < CACHE_TTL_MS) {
@@ -153,7 +156,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         const days = dateRangeDays({ from, to }, range.tz);
         clauses.push("hour >= ? AND hour < ?"); binds.push(Math.floor(days[0]!.start / HOUR), Math.ceil(days.at(-1)!.end / HOUR));
       } else {
-        clauses.push("day >= ? AND day <= ?"); binds.push(from, to);
+        clauses.push("day >= ? AND day <= ?"); binds.push(from < cutoff ? cutoff : from, to);
         const zones=meta?usageZones(meta):[range.tz];
         const zoneTerms: string[] = [];
         for (const zone of zones) {
@@ -229,7 +232,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         :`SELECT ${bucketSQL} AS bucket, ${dimension(stack)} AS key, ${SUM_TOKENS}
         FROM ${source} ${rollup ? "" : `WHERE ${seriesWhere.sql}`} GROUP BY bucket${stack === "kind" ? "" : ", key"}`;
       type SeriesRow = CountRow & { bucket: string | number; key: string };
-      const series = seriesSummary && stack === "role" && bucket !== "hour"
+      const series = seriesSummary && stack === "role"
         ? query<SeriesRow>("series", roleSummary(seriesWhere.sql, bucket), [...seriesWhere.binds, ...seriesWhere.binds])
         : query<SeriesRow>("series", seriesSQL, seriesWhere.binds);
       const ranks = new Map<string, number>();

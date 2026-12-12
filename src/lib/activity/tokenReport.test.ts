@@ -8,7 +8,7 @@ import { usageRecord, USAGE_NOW } from "./tokenUsage.fixture";
 import { addTokens, emptyTokens, type TokenCounts } from "./tokenUsage";
 import { activityTokensResponse } from "./tokenReport";
 import { ActivityMemberForbidden } from "./report";
-import { parseActivityDates } from "./range";
+import { parseActivityDates, shiftDay } from "./range";
 let root: string, file: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "token-report-")); file = path.join(root, "records.sqlite"); });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -83,6 +83,35 @@ test("full role reports read the summaries and the partial seat index even when 
     expect(plan).toContain("SEARCH usage_summaries");
     expect(plan).toContain("usage_days_legatus");
   }
+});
+test("partly expired seat detail cannot outlive the summary in any report", async () => {
+  seed("historical", { project: "legatus:one", role: "orchestrator" });
+  const now = USAGE_NOW + 760 * DAY;
+  const cutoff = "2026-10-18";
+  const expired = shiftDay(cutoff, -1);
+  const store = ActivityStore.open(file);
+  try {
+    store.transaction(() => {
+      // One more detail row than maintenance can retire. All belong to one
+      // manager, so the role and price summaries fit in the first sweep.
+      store.db.exec(`WITH RECURSIVE copies(n) AS (
+        SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n < ${USAGE_MAINTENANCE_LIMIT}
+      ) INSERT INTO usage_days
+        SELECT host, zone, day, project, role, model, tier, 'historical-' || n, member, engine, week,
+          price_key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
+        FROM usage_days CROSS JOIN copies`);
+      maintainUsage(store.db, now, "Europe/Kyiv");
+    });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_days").get()).toEqual({ n: 1 });
+    expect(store.db.query("SELECT count(*) AS n FROM usage_summaries").get()).toEqual({ n: 0 });
+  } finally { store.close(); }
+  seed("retained", { at: USAGE_NOW });
+  const query = `from=${expired}&to=${cutoff}&stack=role&list=role`;
+  const all = await read(query, { now: () => now });
+  expect(all.totals.requests).toBe(1);
+  expect(all.list.map(row => row.key)).toEqual(["builder"]);
+  expect(all.series.flatMap(row => row.parts)).toEqual([{ key: "builder", counts: all.totals }]);
+  expect((await read(query + "&role=legatus", { now: () => now })).totals.requests).toBe(0);
 });
 test("owner-only selectors are refused before cache lookup, including empty or hostile selectors", async () => {
   seed("a");

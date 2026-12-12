@@ -152,6 +152,10 @@ export function usageDay(at: number, zone: string): string {
   return format.format(at);
 }
 
+export function dailyUsageCutoff(now: number, zone: string): string {
+  return usageDay(now - 760 * DAY, zone);
+}
+
 function addDay(db: Database, table: "usage_days" | "usage_days_rebuild", zone: string, row: HourRow, counts: TokenCounts): void {
   const day = usageDay(row.hour * HOUR, zone);
   const week=weekOfDay(day);
@@ -244,9 +248,10 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
   const today = Math.floor(now / DAY);
   if (meta.maintenance_day !== today) {
     let remaining = false;
+    const expiry = dailyUsageCutoff(now, meta.zone);
     for (const [table, column, cutoff] of [
       ["usage_hours", "hour", Math.floor((now - 92 * DAY) / HOUR)],
-      ["usage_days", "day", usageDay(now - 760 * DAY, meta.zone)],
+      ["usage_days", "day", expiry],
       ["usage_claude_seen", "at", now - 92 * DAY], ["usage_codex_threads", "at", now - 92 * DAY],
       ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")],
     ] as const) {
@@ -260,7 +265,6 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
     }
     db.query("UPDATE usage_meta SET maintenance_day=?, version=version+1 WHERE singleton=1").run(remaining ? -1 : today);
     const zones=usageZones(meta);
-    const expiry=usageDay(now-760*DAY,meta.zone);
     const dimensions=["all","price","model","role","project","member","account","engine"];
     db.query(`DELETE FROM usage_summaries WHERE (host,zone,dimension,day,key) IN (
       SELECT host,zone,dimension,day,key FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
