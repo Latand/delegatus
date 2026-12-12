@@ -8,6 +8,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
+import { readReviewRow } from "./localProfile/syncRecords";
 import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
@@ -1185,6 +1186,24 @@ export function storedRuleTexts(): { rule: string; why: unknown }[] {
     return { rule, why };
   });
 }
+/** Include fetched wording held outside the rule store while a review or
+ * folder mapping is pending. Publication must also cover the saved base. */
+export function storedProfileReviewTexts(): { rule: string; why: string }[] {
+  const rows = reader("__llvCurationVersionReader").query<{ row_key: string; value_json: string }, []>(`
+    SELECT row_key, value_json FROM state_rows WHERE collection='memory_profile_sync'
+      AND row_key >= 'conflict:' AND row_key < 'conflict;'
+    UNION ALL
+    SELECT row_key, value_json FROM state_rows WHERE collection='memory_profile_sync'
+      AND row_key >= 'deferred:' AND row_key < 'deferred;'
+  `).all();
+  return rows.flatMap(row => {
+    const saved = readReviewRow(row.row_key, row.value_json);
+    const sides = saved.kind === "deferred" ? [saved.before, saved.remote]
+      : [saved.local, saved.remote, saved.remoteAtLocalId];
+    return sides.flatMap(side => side === null ? [] : [{ rule: side.rule, why: side.why }]);
+  });
+}
+
 /** The decoded rows under one key prefix (`r:` rules, `q:` lesson requests), in key order. */
 export function roleRowsWithPrefix(prefix: "r:" | "q:"): RoleMemoryRow[] {
   const held = roleMemoryCollection();

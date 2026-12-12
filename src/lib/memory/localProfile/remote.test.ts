@@ -11,7 +11,8 @@ import { readStateCollectionSelection } from "@/lib/state/sqliteStateStore";
 import { roleMemoryCollection } from "../roleStore";
 import { getPanel, postAction } from "./http";
 import { inProfileInstall, profileInstallPaths } from "./install.fixture";
-import { createProfile, bindRemote, syncProfile, profilePanel, profileSyncTick } from "./service";
+import { createProfile, bindRemote, getBinding, syncProfile, profilePanel, profileSyncTick, unbindRemote } from "./service";
+import { applyProfileMerge } from "./sync";
 import { ProfileTransport, remoteAddress } from "./remote";
 import { addFixtureRule, fixtureCommands, fixtureProxy, forgeUrl, forgeSshUrl, customUrl, type FixturePorts } from "./remote.fixture";
 import { PROFILE_REF } from "./format";
@@ -384,12 +385,28 @@ test("restart reconciles a push accepted just before the child lost its response
   expect(interrupted.stderr).not.toContain("Missed interruption");
   expect(git(directory, "rev-parse", PROFILE_REF)).toBe(profile.base!);
   expect((await profilePanel()).state).toBe("syncing");
+  const empty = { ref: profile.base!, rules: new Map() };
+  const merge = { base: empty, remote: empty };
   const mock = commands({ directory, beforePush: async () => { throw Error("Repeated delivery"); } });
   try {
     await expect(syncProfile()).rejects.toThrow("sync_in_progress");
+    await expect(applyProfileMerge(merge)).rejects.toThrow("sync_in_progress");
     await profileSyncTick(Date.now() + 61_000);
     expect(await profilePanel()).toMatchObject({ state: "stopped", profile: { lastSync: { detail: "git_deadline", origin: "bind" } } });
+    const pending = await getBinding();
+    expect(pending.pendingPush).toEqual({ head: empty.ref, local: empty.ref });
+    await expect(applyProfileMerge(merge)).rejects.toThrow("sync_in_progress");
+    expect(await getBinding()).toEqual(pending);
     expect(await syncProfile()).toMatchObject({ state: "remote", profile: { base: profile.base, dirty: false, lastSync: { origin: "owner" } } });
+
+    const fetched = "b".repeat(40);
+    await applyProfileMerge({ base: empty, remote: { ...empty, ref: fetched } });
+    mock.mockClear();
+    await expect(syncProfile()).rejects.toThrow("shared_sync_required");
+    await profileSyncTick(Date.now() + 31 * 60_000);
+    expect(mock.mock.calls).toHaveLength(0);
+    expect(await unbindRemote()).toMatchObject({ state: "local", profile: { base: fetched, lastSync: { outcome: "synced" } } });
+    expect((await getBinding()).localHead).toBe(profile.base);
   } finally { mock.mockRestore(); }
 }), 30_000);
 

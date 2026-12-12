@@ -71,3 +71,19 @@ export const postAction = (req: NextRequest) => owner(req, async ({ acknowledgeR
     && typeof body.excluded === "boolean") return keysJson(await setExclusion(body.id, body.excluded));
   return keysJson({ code: "bad_request" }, 400);
 });
+
+export const getConflicts = (req: NextRequest) => owner(req, async () => {
+  const { profileConflicts } = await import("./sync");
+  return keysJson({ items: await profileConflicts() });
+});
+export const resolveConflict = (req: NextRequest) => owner(req, async () => {
+  const body = await readBoundedJson(req, 2048);
+  if (!body || Object.keys(body).some(key => !["id", "choice", "review"].includes(key))
+    || typeof body.id !== "string" || !ruleId.test(body.id)
+    || typeof body.review !== "string" || !/^[a-f0-9]{64}$/u.test(body.review)
+    || !(body.choice === "local" || body.choice === "remote" || body.choice === "both" || body.choice === "keep" || body.choice === "delete")) {
+    return keysJson({ code: "bad_request" }, 400);
+  }
+  const { resolveProfileConflict } = await import("./sync");
+  return keysJson(await resolveProfileConflict(body.id, body.choice, body.review));
+});
