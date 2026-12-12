@@ -15,6 +15,7 @@ import { canonicalSensitiveText, decodeSensitiveText } from "../src/lib/privacy/
 import { mailboxPattern } from "../src/lib/privacy/mailbox";
 import { privacyGeneratorRuntime } from "./privacy-generator-runtime";
 import { staticSensitiveClasses } from "../src/lib/privacy/staticDetectors";
+import { isOwnerNoreplyAddress, ownerNoreplyAddress, readCachedForgeCommitAccount, validRepositoryAuthorName } from "../src/lib/git/forgeCommitAccount";
 
 export { canonicalSensitiveText };
 
@@ -2964,7 +2965,8 @@ function isForgeComposerAddress(address: string, identity: CommitIdentity, signe
 /** Each distinct identity git recorded on the commits the merge will squash. */
 function branchIdentities(repository: string, base: string): CommitIdentity[] | undefined {
   const result = Bun.spawnSync({
-    cmd: ["git", "-C", repository, "log", "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
+    cmd: ["git", "--no-replace-objects", "-C", repository, "log", "--no-use-mailmap", "--no-show-signature",
+      "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", `${base}..HEAD`],
     env: withoutUnsupportedApiCredentials(process.env),
     stderr: "pipe",
     stdout: "pipe",
@@ -2997,6 +2999,68 @@ function branchIdentities(repository: string, base: string): CommitIdentity[] | 
    address as an HTML tag in the rendered-text inspection. */
 function composedAttributionMessage(identity: CommitIdentity): string {
   return `squash merge\n\n${COMPOSED_ATTRIBUTION_TRAILER}: ${identity.name} ${identity.address}\n`;
+}
+
+function ownerNameAccountsForKnownValue(identity: CommitIdentity): boolean {
+  const { name, address } = identity;
+  if (!sensitiveClasses(name).has("known_value")) return false;
+  // Inspect the mailbox on its own. The synthetic attribution can join the
+  // approved name to the account number into a value absent from both fields.
+  if (!sensitiveClasses(address).has("known_value")) return true;
+  // The launcher falls back to the login for the display name. A distinct
+  // protected value in the bound mailbox remains a finding.
+  const [accountId, login, host] = address.split(/[+@]/);
+  if (login !== name || [accountId, host].some(part => sensitiveClasses(part).has("known_value"))) return false;
+  const mailbox = normalizedSensitiveText(maskApprovedPublicValues(address));
+  const label = normalizedSensitiveText(maskApprovedPublicValues(name));
+  const mailboxPlain = mailbox.searchable.toLocaleLowerCase("en-US");
+  const labelPlain = label.searchable.toLocaleLowerCase("en-US");
+  for (const entry of knownValues.values) {
+    const mailboxText = entry.exactOnly ? mailbox.exactSearchable : mailboxPlain;
+    const labelText = entry.exactOnly ? label.exactSearchable : labelPlain;
+    if (mailboxText.includes(entry.primary) && !labelText.includes(entry.primary)) return false;
+  }
+  for (const { length, sha256, exactOnly } of knownValues.fingerprints) {
+    const hash = new Set([sha256]);
+    const mailboxText = exactOnly ? mailbox.exactSearchable : mailbox.compact;
+    const labelText = exactOnly ? label.exactSearchable : label.compact;
+    if (matchesFingerprintWindows(mailboxText, length, hash) && !matchesFingerprintWindows(labelText, length, hash)) return false;
+  }
+  return !matchesContextualIdentity(mailbox.searchable, mailbox.exactSearchable)
+    || matchesContextualIdentity(label.searchable, label.exactSearchable);
+}
+
+function publicationOwner(repository: string): Pick<CommitIdentity, "name" | "address"> | undefined {
+  // The publisher supplies its state directory. The account cache records its
+  // authenticated forge account and the lane launcher uses the same Git name.
+  const stateDirectory = process.env.LLV_GATE_STATE_DIR;
+  if (stateDirectory) {
+    if (!isAbsolute(stateDirectory)) return;
+    const account = readCachedForgeCommitAccount(stateDirectory);
+    if (!account) return;
+    const env = withoutUnsupportedApiCredentials(process.env);
+    for (const key of ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]) delete env[key];
+    const configured = Bun.spawnSync({
+      cmd: ["git", "-C", repository, "config", "--null", "--get", "user.name"],
+      env, stdout: "pipe", stderr: "pipe", timeout: 5_000,
+    });
+    if (configured.exitCode !== 0 && configured.exitCode !== 1) return;
+    const name = configured.stdout.toString().replace(/\0$/, "").trim();
+    return { name: validRepositoryAuthorName(name) ? name : account.login, address: ownerNoreplyAddress(account) };
+  }
+  // Inside a stage the launcher passes its resolved pair in the launch
+  // environment. The checkout and its remote cannot supply owner evidence.
+  try {
+    const binding = JSON.parse(process.env.LLV_REPOSITORY_PUBLICATION_IDENTITY ?? "null");
+    const name = binding?.env?.GIT_AUTHOR_NAME;
+    const address = binding?.env?.GIT_AUTHOR_EMAIL;
+    if (binding?.policy === "repository" && binding.refusal === undefined
+      && typeof name === "string" && validRepositoryAuthorName(name)
+      && typeof address === "string" && isOwnerNoreplyAddress(address)
+      && name === binding.env.GIT_COMMITTER_NAME && address === binding.env.GIT_COMMITTER_EMAIL) {
+      return { name, address };
+    }
+  } catch { /* Missing or invalid owner evidence leaves normal inspection in place. */ }
 }
 
 /**
@@ -3034,12 +3098,13 @@ export function mergeBoundaryReview(repository: string, base: string, signedLand
     notices.push("merge_boundary: range unreadable");
     return { findings, notices };
   }
+  const owner = identities.length ? publicationOwner(repository) : undefined;
   for (const identity of identities) {
     const attribution = composedAttributionMessage(identity);
-    // Names are publication text too. A safe mailbox cannot exempt a private
-    // value in the recorded name when the forge composes its trailer.
     for (const finding of sensitiveClasses(attribution)) {
       if (finding === "email_address" || !commitMessageFindingClasses.has(finding)) continue;
+      if (finding === "known_value" && owner?.name === identity.name && owner.address === identity.address
+        && ownerNameAccountsForKnownValue(identity)) continue;
       addFinding(findings, finding);
       notices.push(`merge_boundary: ${identity.commit.slice(0, 12)} ${identity.field} identity contains ${finding} (value withheld)`);
     }
