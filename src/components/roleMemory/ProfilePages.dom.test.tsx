@@ -35,7 +35,7 @@ interface Server {
   panel: Answer | (() => Promise<Response>);
   act?: (action: ProfileAction, server: Server) => Answer | Promise<Answer>;
   history?: (cursor: string | null) => HistoryPage | null;
-  list?: (kind: string) => RuleListPage;
+  list?: (kind: string) => RuleListPage | Promise<Response>;
   exported?: () => Response;
 }
 const respond = (answer: Answer) => "status" in answer ? Response.json(answer.body, { status: answer.status }) : Response.json(answer);
@@ -58,7 +58,10 @@ async function withWindow(server: Server, check: (screen: Screen) => Promise<voi
     if (url.pathname === "/api/role-memory") return Response.json(rules);
     if (url.pathname === "/api/memory-profile/export") return server.exported!();
     if (url.pathname === "/api/memory-profile/history") { const page = server.history!(url.searchParams.get("cursor")); return page ? Response.json(page) : Response.json({ code: "git_deadline" }, { status: 503 }); }
-    if (url.pathname === "/api/memory-profile/rules") return Response.json(server.list!(url.searchParams.get("kind")!));
+    if (url.pathname === "/api/memory-profile/rules" && (init?.method ?? "GET") === "GET") {
+      const page = await server.list!(url.searchParams.get("kind")!);
+      return page instanceof Response ? page : Response.json(page);
+    }
     if (url.pathname === "/api/memory-profile") {
       if (init?.method !== "POST") { reads++; return typeof server.panel === "function" ? server.panel() : respond(server.panel); }
       const action = JSON.parse(String(init.body)) as ProfileAction;
@@ -449,6 +452,48 @@ test("a rule stopped in another window joins the open list of left-out rules wit
     expect($('[data-profile-sync-again="r_one"]')).not.toBeNull();
   });
 });
+
+for (const [page, kind, locale] of [["excluded", "excluded", "en"], ["held", "heldBack", "uk"]] as const) {
+  test(`the ${kind} list refreshes once for a missing rule and waits for Retry after a 503`, () => {
+    setLocale(locale);
+    const refresh = Promise.withResolvers<Response>();
+    const requests: string[] = [];
+    let ids = ["r_one"];
+    const panel = () => kind === "excluded" ? local({ excluded: ids, dirty: true })
+      : local({ heldBack: ids.map(id => ({ id, reason: "unsupported_scope" as const })), heldBackCount: ids.length });
+    const row = (id: string): RuleListPage["items"][number] => ({
+      id, reason: kind === "excluded" ? "excluded" : "unsupported_scope", rule: `Rule ${id}.`, why: null, scope: null,
+    });
+    return withWindow({
+      panel: panel(),
+      list: (requested) => {
+        requests.push(requested);
+        if (requests.length === 2) return refresh.promise;
+        return { items: ids.map(row), nextCursor: null };
+      },
+    }, async ({ $, press, poll, server }) => {
+      await press(OPEN); await press(`[data-profile-go="${page}"]`);
+      expect(requests).toEqual([kind]);
+      ids = ["r_one", "r_two"];
+      server.panel = panel();
+      await poll();
+      expect(requests).toEqual([kind, kind]);
+      await poll();
+      expect(requests).toEqual([kind, kind]);
+      expect($('[data-profile-rule="r_two"]')).toBeNull();
+      await act(async () => { refresh.resolve(new Response(null, { status: 503 })); });
+      await poll(); await poll();
+      expect(requests).toEqual([kind, kind]);
+      expect($('[data-profile-rule="r_one"]')!.textContent).toContain("Rule r_one.");
+      expect($("[data-profile-page] [role=alert]")!.textContent).toBe(translate(locale, "profilePage.list.failed"));
+      expect($("button[data-profile-reload]")!.textContent).toBe(translate(locale, "memoryProfile.retry"));
+      await press("[data-profile-reload]");
+      expect(requests).toEqual([kind, kind, kind]);
+      expect($('[data-profile-rule="r_two"]')!.textContent).toContain("Rule r_two.");
+      expect($("[data-profile-reload]")).toBeNull();
+    });
+  });
+}
 
 test("the profile is saved as one file, and a refused export saves nothing", () => {
   const saved: { name: string; href: string }[] = [];

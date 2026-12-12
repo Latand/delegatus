@@ -354,12 +354,14 @@ function ListState({ list, mobile }: { list: { items: unknown[] | null; more: bo
 function useNamedRows(list: { items: { id: string }[] | null; more: boolean; busy: boolean; reload: () => void }, ids: readonly string[]) {
   const shown = new Set(list.items?.map((item) => item.id));
   const last = list.items?.at(-1)?.id;
-  const missing = list.items && !list.busy ? ids.filter((id) => !shown.has(id) && (!list.more || (last !== undefined && id < last))).join(" ") : "";
+  /* Only a settled list can show that the missing rows have arrived. */
+  const missing = list.items && !list.busy ? ids.filter((id) => !shown.has(id) && (!list.more || (last !== undefined && id < last))).join(" ") : null;
   const asked = useRef("");
   const { reload } = list;
   useEffect(() => {
-    if (!missing) asked.current = "";
-    else if (missing !== asked.current) { asked.current = missing; reload(); }
+    if (missing === null || missing === asked.current) return;
+    asked.current = missing;
+    if (missing) reload();
   }, [missing, reload]);
 }
 
