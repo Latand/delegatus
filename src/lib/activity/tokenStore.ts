@@ -154,11 +154,27 @@ export function usageDay(at: number, zone: string): string {
   return format.format(at);
 }
 
-export function dailyUsageCutoff(now: number, meta: UsageMeta): string {
-  const day = usageDay(now - 760 * DAY, meta.zone);
+export function dailyUsageCutoff(db: Database, now: number, meta: UsageMeta): string {
+  const at = now - 760 * DAY;
+  const day = usageDay(at, meta.zone);
   // A westward zone change can move the calendar back a day. A partial
   // sweep in the former zone already made that day unsafe to report.
-  return meta.expired_before && meta.expired_before > day ? meta.expired_before : day;
+  let cutoff = meta.expired_before && meta.expired_before > day ? meta.expired_before : day;
+  // An older writer could promote mid-sweep without recording its boundary.
+  // Look only at the disputed dates in the former zone. Keep intact days.
+  if (meta.previous_zone && !meta.expired_before) {
+    const previous = meta.previous_zone;
+    const previousCutoff = usageDay(at, previous);
+    while (cutoff < previousCutoff) {
+      const counts = db.query(`SELECT
+        (SELECT COALESCE(SUM(requests),0) FROM usage_days WHERE host='' AND zone=? AND day=?) AS detail,
+        (SELECT COALESCE(SUM(requests),0) FROM usage_summaries WHERE host='' AND zone=? AND dimension='all' AND day=?) AS summary`)
+        .get(previous, cutoff, previous, cutoff) as { detail: number; summary: number };
+      if (counts.detail === counts.summary) break;
+      cutoff = shiftDay(cutoff, 1);
+    }
+  }
+  return cutoff;
 }
 
 function addDay(db: Database, table: "usage_days" | "usage_days_rebuild", zone: string, row: HourRow, counts: TokenCounts): void {
@@ -253,7 +269,7 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
   const today = Math.floor(now / DAY);
   if (meta.maintenance_day !== today) {
     let remaining = false;
-    const expiry = dailyUsageCutoff(now, meta);
+    const expiry = dailyUsageCutoff(db, now, meta);
     for (const [table, column, cutoff] of [
       ["usage_hours", "hour", Math.floor((now - 92 * DAY) / HOUR)],
       ["usage_days", "day", expiry],
@@ -268,17 +284,18 @@ export function maintainUsage(db: Database, now: number, zone: string): void {
       db.query(`DELETE FROM ${table} WHERE (${keys}) IN (SELECT ${keys} FROM ${table} WHERE ${scoped}${column} < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...bindings);
       remaining ||= !!db.query(`SELECT 1 FROM ${table} WHERE ${scoped}${column} < ? LIMIT 1`).get(...bindings);
     }
-    db.query("UPDATE usage_meta SET maintenance_day=?, expired_before=?, version=version+1 WHERE singleton=1")
-      .run(remaining ? -1 : today, expiry);
     const zones=usageZones(meta);
     const dimensions=["all","price","model","role","project","member","account","engine"];
     db.query(`DELETE FROM usage_summaries WHERE (host,zone,dimension,day,key) IN (
       SELECT host,zone,dimension,day,key FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
       AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...zones,...dimensions,expiry);
-    if(db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
-      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry)) {
-      db.exec("UPDATE usage_meta SET maintenance_day=-1 WHERE singleton=1");
-    }
+    remaining ||= !!db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
+      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry);
+    db.query("UPDATE usage_meta SET maintenance_day=?, expired_before=?, version=version+1 WHERE singleton=1")
+      .run(remaining ? -1 : today, expiry);
+    // Finish the old zone's sweep before publishing a new zone. A previous
+    // release can then resume cleanup under the same boundary on rollback.
+    if (remaining && meta.rebuild_phase === "copy-summaries") return;
   }
   if (zone !== meta.zone && !meta.target_zone) {
     db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='prepare-days', rebuild_cursor=NULL, rebuild_final_cursor=NULL, rebuild_since=NULL WHERE singleton=1").run(zone);

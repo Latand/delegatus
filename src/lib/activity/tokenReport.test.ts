@@ -84,7 +84,8 @@ test("full role reports read the summaries and the partial seat index even when 
     expect(plan).toContain("usage_days_legatus");
   }
 });
-test.each(["Europe/Kyiv", "America/New_York"])("partial expiry stays hidden across a promotion to %s", async (zone) => {
+test.each(["unchanged", "westward", "legacy"])("partial expiry stays hidden across a promotion (%s)", async (scenario) => {
+  const zone = scenario === "unchanged" ? "Europe/Kyiv" : "America/New_York";
   seed("historical", { project: "legatus:one", role: "orchestrator" });
   seed("retained", { at: USAGE_NOW });
   // Midnight has passed in Kyiv but not in New York.
@@ -102,22 +103,41 @@ test.each(["Europe/Kyiv", "America/New_York"])("partial expiry stays hidden acro
         SELECT host, zone, day, project, role, model, tier, 'historical-' || n, member, engine, week,
           price_key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
         FROM usage_days CROSS JOIN copies WHERE role='orchestrator'`);
-      if (zone !== "Europe/Kyiv") {
+      if (scenario === "westward") {
         store.db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='copy-summaries', rebuild_since=? WHERE singleton=1")
           .run(zone, shiftDay(cutoff, 669));
       }
-      maintainUsage(store.db, now, zone);
+      maintainUsage(store.db, now, scenario === "legacy" ? "Europe/Kyiv" : zone);
+      if (scenario === "legacy") {
+        // A v3 writer could promote after deleting the day's summaries but
+        // before draining the last detail batch. It stored no expiry date.
+        store.db.exec("ALTER TABLE usage_meta DROP COLUMN expired_before");
+        store.db.query("UPDATE usage_meta SET zones=?, previous_zone=zone, zone=?, zone_since=? WHERE singleton=1")
+          .run(JSON.stringify(["Europe/Kyiv", zone]), zone, shiftDay(cutoff, 669));
+      }
     });
-    expect(store.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone });
+    expect(store.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone: scenario === "legacy" ? zone : "Europe/Kyiv" });
     expect(store.db.query("SELECT count(*) AS n FROM usage_days WHERE day=?").get(expired)).toEqual({ n: 1 });
     expect(store.db.query("SELECT count(*) AS n FROM usage_summaries WHERE day=?").get(expired)).toEqual({ n: 0 });
   } finally { store.close(); }
   const query = `from=${expired}&to=${cutoff}&stack=role&list=role`;
-  const all = await read(query, { now: () => now });
-  expect(all.totals.requests).toBe(1);
-  expect(all.list.map(row => row.key)).toEqual(["builder"]);
-  expect(all.series.flatMap(row => row.parts)).toEqual([{ key: "builder", counts: all.totals }]);
-  expect((await read(query + "&role=legatus", { now: () => now })).totals.requests).toBe(0);
+  const verify = async () => {
+    const all = await read(query, { now: () => now });
+    expect(all.totals.requests).toBe(1);
+    expect(all.list.map(row => row.key)).toEqual(["builder"]);
+    expect(all.series.flatMap(row => row.parts)).toEqual([{ key: "builder", counts: all.totals }]);
+    expect((await read(query + "&role=legatus", { now: () => now })).totals.requests).toBe(0);
+  };
+  await verify();
+  const reopened = ActivityStore.open(file);
+  try {
+    await verify();
+    reopened.transaction(() => maintainUsage(reopened.db, now, zone));
+    expect(reopened.db.query("SELECT zone FROM usage_meta").get()).toEqual({ zone });
+    // A rolled-back reader filters the physical rows by project and date.
+    expect(reopened.db.query("SELECT count(*) AS n FROM usage_days WHERE project='legatus:one' AND day>=?").get(expired)).toEqual({ n: 0 });
+  } finally { reopened.close(); }
+  await verify();
 });
 test("owner-only selectors are refused before cache lookup, including empty or hostile selectors", async () => {
   seed("a");
