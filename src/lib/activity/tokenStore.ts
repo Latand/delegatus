@@ -1,4 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { conversationDigest, type TurnOwner } from "./store";
 import { shiftDay, weekOfDay } from "./range";
 import { type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
@@ -10,6 +11,8 @@ export const USAGE_MAINTENANCE_LIMIT = 10_000;
 export const USAGE_REBUILD_SCAN_LIMIT = 500;
 const USAGE_REBUILD_COPY_LIMIT = 5_000;
 const columns = "requests, input, cache_read, cache_write, cache_write_1h, output, reasoning";
+export const LEGATUS_SEAT_ROW = `role = 'orchestrator' AND project GLOB '${legatusProjectKey("*")}'`;
+export const SEAT_ADJUSTMENT = columns.split(", ").map(key => `sign * ${key} AS ${key}`).join(", ");
 const increments = columns.split(", ").map(key => `${key} = ${key} + excluded.${key}`).join(", ");
 export const tokenBindings = (c: TokenCounts) => [c.requests, c.input, c.cacheRead, c.cacheWrite, c.cacheWrite1h, c.output, c.reasoning];
 export interface UsageMeta {
@@ -71,6 +74,8 @@ export function migrateUsage(db: Database): void {
       rate_schema INTEGER NOT NULL DEFAULT 3, estimate_version TEXT NOT NULL DEFAULT '', estimate_cursor TEXT)`,
     "INSERT OR IGNORE INTO limit_spend_meta(singleton, schema) VALUES(1, 1)",
     `CREATE TABLE IF NOT EXISTS usage_days (${dayDefinition}) WITHOUT ROWID`,
+    `CREATE INDEX IF NOT EXISTS usage_days_legatus ON usage_days(host, zone, role, day, week, ${columns})
+      WHERE ${LEGATUS_SEAT_ROW}`,
     `CREATE TABLE IF NOT EXISTS usage_days_rebuild (${dayDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries (${summaryDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries_rebuild (${summaryDefinition}) WITHOUT ROWID`,

@@ -68,6 +68,22 @@ test("queries fold project aliases and preserve model, tier and kind splits for 
   expect(JSON.stringify(got)).not.toContain(root);
   expect(JSON.stringify(got)).not.toContain("private response text");
 });
+test("full role reports read the summaries and the partial seat index even when every manager is Legatus", async () => {
+  seed("seat", { project: "legatus:one", role: "orchestrator" });
+  const plans: string[] = [];
+  const report = await read("range=365d&list=role&stack=role", {
+    measured: (name: string, _ms: number, plan: () => Array<{ detail: string }>) => {
+      if (name === "list" || name === "series") plans.push(plan().map(row => row.detail).join("\n"));
+    },
+  });
+  expect(report.list.map(row => row.key)).toEqual(["legatus"]);
+  expect(report.series.flatMap(row => row.parts).map(part => part.key)).toEqual(["legatus"]);
+  expect(plans).toHaveLength(2);
+  for (const plan of plans) {
+    expect(plan).toContain("SEARCH usage_summaries");
+    expect(plan).toContain("usage_days_legatus");
+  }
+});
 test("owner-only selectors are refused before cache lookup, including empty or hostile selectors", async () => {
   seed("a");
   const restricted = { ...owner, canChoose: false };

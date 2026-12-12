@@ -2,7 +2,6 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import type { SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { memberInitials } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
@@ -12,7 +11,7 @@ import { ActivityMemberForbidden, catalogProjectNames, type ActivityRequestViewe
 import { readActivitySettings } from "./settings";
 import { parseActivityDates, shiftDay, dateRangeDays, weekOfDay, type TokenPreset } from "./range";
 import { accountKey, addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
-import { countsFromRow, DAY, HOUR, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
+import { countsFromRow, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
 
 export const TOKEN_DIMENSIONS = ["kind", "model", "role", "project", "member", "account", "engine"] as const;
 export type TokenDimension = typeof TOKEN_DIMENSIONS[number];
@@ -69,8 +68,21 @@ const safeValue = (v: string | null) => v && v.length <= 300 && !/[\p{Cc}]/u.tes
 const sqlString = (v: string) => `'${v.replaceAll("'", "''")}'`;
 // Older seat records store both kinds of manager as orchestrator. The service
 // project distinguishes them even after the conversation has been retired.
-const usageRole = `CASE WHEN role = 'orchestrator' AND project GLOB ${sqlString(legatusProjectKey("*"))}
-  THEN 'legatus' ELSE role END`;
+const usageRole = `CASE WHEN ${LEGATUS_SEAT_ROW} THEN 'legatus' ELSE role END`;
+
+// Keep the daily summary fast path. Transfer just the indexed service-seat
+// counts between the two roles, including for days written by older versions.
+function roleSummary(where: string, bucket?: "week" | "day") {
+  const period = bucket ? `${bucket} AS bucket,` : "";
+  return `SELECT ${period} key AS ${bucket ? "key" : "group_key"}, ${SUM_TOKENS} FROM (
+    SELECT day, week, key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
+      FROM usage_summaries WHERE ${where} AND dimension = 'role'
+    UNION ALL
+    SELECT day, week, adjustment.key, ${SEAT_ADJUSTMENT}
+      FROM usage_days CROSS JOIN (SELECT 'orchestrator' AS key, -1 AS sign UNION ALL SELECT 'legatus', 1) adjustment
+      WHERE ${where} AND ${LEGATUS_SEAT_ROW}
+  ) GROUP BY ${bucket ? "bucket, " : ""}key HAVING SUM(requests) > 0`;
+}
 type CountRow = { requests: number; input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number };
 type BasisRow = CountRow & { model: string; tier: string; engine: string; key?: string; bucket?: string | number };
 const basis = (r: BasisRow): TokenCostBasis => ({ model: r.model, tier: r.tier, engine: r.engine, counts: countsFromRow(r) });
@@ -192,14 +204,15 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const listRollup=list==="model"||list==="engine"||list==="project";
       const listSource=listRollup ? `(SELECT day, model, engine, project, ${SUM_TOKENS} FROM usage_days WHERE ${w.sql}
         GROUP BY day, price_key${list==="project"?", project":""})` : "usage_days";
-      // Precomputed role summaries have discarded the project needed for seat attribution.
-      const listSummary = summaryRead && list !== "role";
-      const listExpression=listSummary?(list==="project"?projectExpression("key"):"key"):dimension(list);
+      const listExpression=summaryRead?(list==="project"?projectExpression("key"):"key"):dimension(list);
       const listSQL=hourlyAvailable?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_hours WHERE ${w.sql} GROUP BY group_key`
-        :listSummary?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_summaries WHERE ${w.sql}
+        :summaryRead?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_summaries WHERE ${w.sql}
         AND dimension=${sqlString(list)} GROUP BY group_key`:`SELECT ${listExpression} AS group_key, ${SUM_TOKENS} FROM ${listSource}
         ${listRollup?"":`WHERE ${w.sql}`} GROUP BY group_key`;
-      const rows = query<CountRow & { group_key: string }>("list",listSQL,w.binds);
+      type ListRow = CountRow & { group_key: string };
+      const rows = summaryRead && list === "role"
+        ? query<ListRow>("list", roleSummary(w.sql), [...w.binds, ...w.binds])
+        : query<ListRow>("list", listSQL, w.binds);
       for (const row of rows) listRows.push({ key: row.group_key, name: null, counts: countsFromRow(row) });
       listRows.sort((a, b) => tokenTotal(b.counts) - tokenTotal(a.counts) || a.key.localeCompare(b.key));
       const hours = bucket === "hour";
@@ -209,13 +222,16 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const source = rollup
         ? `(SELECT day, week, model, engine, project, ${SUM_TOKENS} FROM usage_days WHERE ${seriesWhere.sql}
           GROUP BY day${stack === "kind" ? "" : ", price_key"}${stack === "project" ? ", project" : ""})` : hours ? "usage_hours" : "usage_days";
-      const seriesSummary=summaryRead&&!hours&&stack!=="role";
+      const seriesSummary=summaryRead&&!hours;
       const seriesExpression=stack==="project"?projectExpression("key"):"key";
       const seriesSQL=seriesSummary?`SELECT ${bucketSQL} AS bucket,${seriesExpression} AS key,${SUM_TOKENS}
         FROM usage_summaries WHERE ${seriesWhere.sql} AND dimension=${sqlString(stack==="kind"?"all":stack)} GROUP BY bucket,${seriesExpression}`
         :`SELECT ${bucketSQL} AS bucket, ${dimension(stack)} AS key, ${SUM_TOKENS}
         FROM ${source} ${rollup ? "" : `WHERE ${seriesWhere.sql}`} GROUP BY bucket${stack === "kind" ? "" : ", key"}`;
-      const series = query<CountRow & { bucket: string | number; key: string }>("series",seriesSQL,seriesWhere.binds);
+      type SeriesRow = CountRow & { bucket: string | number; key: string };
+      const series = seriesSummary && stack === "role" && bucket !== "hour"
+        ? query<SeriesRow>("series", roleSummary(seriesWhere.sql, bucket), [...seriesWhere.binds, ...seriesWhere.binds])
+        : query<SeriesRow>("series", seriesSQL, seriesWhere.binds);
       const ranks = new Map<string, number>();
       for (const row of series) ranks.set(row.key, (ranks.get(row.key) ?? 0) + tokenTotal(countsFromRow(row)));
       const leaders = new Set([...ranks].sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12).map(([key]) => key));
