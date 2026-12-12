@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A software factory that learns · Animated guide · Delegatus</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="round.css">
+  <script defer src="player.js"></script>
+</head>
+<body class="scheme">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Navigation"><a href="#board">Interface</a><a href="#install">Install</a>
+      <span class="langs"><a lang="en" hreflang="en" href="scheme.html" aria-current="page">EN</a> <a lang="uk" hreflang="uk" href="scheme-uk.html">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>A software factory <span>that learns</span></h1><p>Your coding agents carry lessons from past mistakes into the next task.</p></div>
+      <section class="guide" aria-label="Animated guide">
+            <div class="scene" >
+                <div class="map">
+                  <svg class="wires" viewBox="0 0 800 360" preserveAspectRatio="none" aria-hidden="true">
+                    <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z"/></marker></defs>
+                    <g fill="none" stroke-width="2" marker-end="url(#arrow)">
+                      <path d="M178 171H330"/>
+                      <path d="M432 161C507 161 515 79 603 79"/>
+                      <path d="M656 137V218"/>
+                      <path d="M605 263C515 263 511 185 432 185"/>
+                    </g>
+                  </svg>
+                  <div class="node orchestrator"><i aria-hidden="true"></i><span>Orchestrator</span></div>
+                  <div class="node board-node"><i aria-hidden="true"></i><span>Board</span></div>
+                  <div class="node builder"><i aria-hidden="true"></i><span>Builder</span></div>
+                  <div class="node reviewer"><i aria-hidden="true"></i><span>Reviewer</span></div>
+                </div>
+                <div class="scene-copy"><h2>Who works on a request</h2><p>The orchestrator takes your request, coordinates the agents and sends you the reviewed change.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/01-project.svg" width="1440" height="660" alt="Set up a project"></div>
+                <div class="scene-copy"><h2>Set up a project</h2><p>Open the code folder and give the project its own orchestrator.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/02-tasks.svg" width="1440" height="660" alt="Plan on the Board"></div>
+                <div class="scene-copy"><h2>Plan on the Board</h2><p>The orchestrator splits a request into tasks. Here, one agent builds the search field and another connects it to the catalog.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/03-legat.svg" width="1440" height="660" alt="Resolve a question"></div>
+                <div class="scene-copy"><h2>Resolve a question</h2><p>An agent needs a decision. You can answer, or let Legatus use a choice you made earlier.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/04-review.svg" width="1440" height="660" alt="Check the change"></div>
+                <div class="scene-copy"><h2>Check the change</h2><p>An independent Reviewer tries the change. After a fix, a fresh Reviewer checks it again.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/05-ticker.svg" width="1440" height="660" alt="Wake the orchestrator"></div>
+                <div class="scene-copy"><h2>Wake the orchestrator</h2><p>Review has passed. The Tick notices the missing report and wakes the orchestrator.</p></div>
+              </div>
+            <div class="scene" hidden>
+                <div class="art"><img src="../../../../../public/brand/schemes/en/06-orchestrator-map.svg" width="1440" height="660" alt="Read the report"></div>
+                <div class="scene-copy"><h2>Read the report</h2><p>The report links to the reviewed pull request. You decide when to merge.</p></div>
+              </div>
+            <div class="scene" hidden>
+              <div class="map lesson-map">
+                <svg class="wires" viewBox="0 0 800 360" preserveAspectRatio="none" aria-hidden="true">
+                  <defs><marker id="lesson-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z"/></marker></defs>
+                  <g fill="none" stroke-width="2" marker-end="url(#lesson-arrow)">
+                    <path d="M200 165H344"/>
+                    <path d="M456 165H600"/>
+                  </g>
+                </svg>
+                <div class="node reviewer"><i aria-hidden="true"></i><span>Reviewer</span></div>
+                <div class="node saved-rule">
+                  <svg width="68" height="68" viewBox="0 0 68 68" aria-hidden="true">
+                    <path d="M18 9h24l8 8v42H18z M42 9v9h8 M26 30h16 M26 39h16 M26 48h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+                  </svg>
+                  <span>Saved rule</span>
+                </div>
+                <div class="node builder"><i aria-hidden="true"></i><span>Next Builder</span></div>
+              </div>
+              <div class="scene-copy"><h2>A rule for the next task</h2><p>After the fix, the check joins the rules for the Builder role.</p></div>
+            </div>
+            <div class="transport"><span>Animated guide</span><div>
+              <button type="button" data-back aria-label="Previous scene">←</button>
+              <output aria-live="off">1 / 8</output>
+              <button type="button" data-next aria-label="Next scene">→</button>
+              <button type="button" data-toggle data-play="Play" data-pause="Pause">Play</button>
+            </div></div></section>
+    </section>
+    <section class="lesson wrap" id="learning">
+      <div class="lesson-intro"><h2>How agents learn from review</h2><p>A curator merges duplicate rules and archives stale ones. Each Builder starts a new task with the current rules for the role.</p></div>
+      <ol class="record">
+        <li><h3>Reviewer’s finding</h3><p>Searching for “Lamp” missed the lamp because of the capital L.</p></li>
+        <li class="rule"><h3>Rule saved by the Builder after the fix</h3><p>Test search with mixed-case input</p></li>
+        <li><h3>Next task · filter a report</h3><p>Another Builder starts with that rule and checks that “Draft” and “draft” find the same reports.</p></li>
+      </ol>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>The project Board</h2><p>Inbox, In progress and Waiting show where each task stands. Cards show the pipeline stages and what a task is waiting for.</p></div>
+        <img class="board" width="1200" height="590" src="board-en.svg" alt="Board with refund tasks in Inbox, In progress and Waiting. The refunds card shows its build, review and verification stages.">
+      </div>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Install Delegatus</h2><p>Install the CLI with Bun, then start Delegatus.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+</body>
+</html>
