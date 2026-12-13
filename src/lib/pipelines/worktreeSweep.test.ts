@@ -3493,7 +3493,14 @@ test("an interrupted trim leaves a trash name the next sweep finishes", async ()
   fs.appendFileSync(path.join(dir, ".gitignore"), ".next/\n");
   const cache = path.join(dir, ".next"); fs.mkdirSync(cache); fs.writeFileSync(path.join(cache, "output"), "disposable");
   const options = ports({ pipelines: [owner] });
-  const interrupted = await sweepMergedWorktrees({ ...options, removeTree: async () => { throw new Error("interrupted"); } });
+  const refused = await sweepMergedWorktrees({ ...options, removeTree: async () => { throw new Error("before dispatch"); } });
+  expect(refused.errors.length).toBeGreaterThan(0);
+  expect(fs.readFileSync(path.join(cache, "output"), "utf8")).toBe("disposable");
+  expect(fs.readdirSync(dir).some(name => name.startsWith(".delegatus-trash-"))).toBeFalse();
+  const interrupted = await sweepMergedWorktrees({ ...options, removeTree: async (_directory, started) => {
+    started();
+    throw new Error("interrupted");
+  } });
   expect(interrupted.errors.length).toBeGreaterThan(0); expect(fs.existsSync(cache)).toBeFalse();
   expect(fs.readdirSync(dir).some(name => name.startsWith(".delegatus-trash-"))).toBeTrue();
   const mounted = await sweepMergedWorktrees({ ...options, mountPoints: target => target === dir ? [path.join(dir, ".next")] : [] });

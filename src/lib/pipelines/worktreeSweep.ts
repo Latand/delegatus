@@ -280,7 +280,7 @@ export type WorktreeSweepPorts = {
   discovery?: WorktreeSweepDiscovery;
   inspect?: typeof inspectTree;
   mountPoints?: (directory: string) => string[];
-  removeTree?: (directory: string) => Promise<void>;
+  removeTree?: (directory: string, mutationStarted: () => void) => Promise<void>;
   /** Release a borrowed host filesystem view after the sweep, even on failure. */
   close?: () => Promise<void>;
   git: GitRun;
@@ -2126,9 +2126,12 @@ function withArchived(hot: readonly SweptPipeline[], archived: readonly SweptPip
 let archivedOwners: { key: string; owners: SweptPipeline[] } | undefined;
 async function loadArchivedOwners(store: typeof import("./store")) {
   const key = () => {
+    // On first use the store imports legacy owners and establishes the
+    // database. Bind its identity only after the owner has opened it.
+    const revision = store.archivedPipelinesRevision();
     const file = statePath("state.sqlite");
     const stat = fs.statSync(file, { bigint: true });
-    return `${file}:${stat.dev}:${stat.ino}:${store.archivedPipelinesRevision()}`;
+    return `${file}:${stat.dev}:${stat.ino}:${revision}`;
   };
   const before = key();
   if (archivedOwners?.key === before) return archivedOwners.owners;
