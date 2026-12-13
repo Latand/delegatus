@@ -2,7 +2,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
-import { reminderStamps, seatTickTaskPage, taskKey } from "./seatTickReminders";
+import { reminderStamps, SEAT_TASK_REPEAT_KEY, seatTickTaskPage, taskKey } from "./seatTickReminders";
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
 import { createHash } from "node:crypto";
@@ -1549,6 +1549,10 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const periodicAskIds = new Set(wakeDue ? seatOwnedLanes.map(lane => lane.id) : []);
   const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
   const taskAskTimes = taskAskKeys.size ? reminderStamps(input.state.itemsShown ?? []) : undefined;
+  // Staggered asks must not create staggered routine wakes. Only delivery
+  // of a repeated decision advances the shared clock, never a fresh event.
+  const lastRepeat = taskAskTimes?.get(SEAT_TASK_REPEAT_KEY);
+  const repeatDue = lastRepeat === undefined || input.now - lastRepeat >= input.settings.wakeIntervalMs;
   const legacyTimes: string[] = [];
   const shownItems = new Set(input.state.itemsShown ?? []);
   const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
@@ -1562,7 +1566,11 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
           // Older receipts carry only the ask hash. Freeze the latest possible
           // delivery once, before an unrelated wake can move lastWakeAt.
           if (last === undefined && Number.isFinite(lastWake)) legacyTimes.push(`${askKey}@${lastWake}`);
-          if (last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs) periodicAskIds.add(item.id);
+          const due = last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs;
+          if (repeatDue && due) {
+            periodicAskIds.add(item.id);
+            item.creditVersions.push(`${SEAT_TASK_REPEAT_KEY}@${input.now}`);
+          }
         }
       }
       return itemVersion ? { ...item, itemVersion } : item;

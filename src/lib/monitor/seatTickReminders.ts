@@ -15,6 +15,7 @@ const STOPPED_SUMMARY_NAMED = 8;
 const STOPPED_PAGE_ROWS = 10;
 const STOPPED_PAGE_CHARS = 1_800;
 const PREFIX = "reminder:";
+export const SEAT_TASK_REPEAT_KEY = `${PREFIX}seat-task-repeat`;
 
 /** The existing delivered-item ledger owns these stamps, including after restart. */
 export function reminderDeliveredVersion(version: string, receivedAt: number): string {

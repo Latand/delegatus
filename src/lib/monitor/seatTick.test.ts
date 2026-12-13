@@ -30,6 +30,7 @@ import {
   seatTickSourceRetryDue,
   seatTickWakeCommit,
   seatTickWakeCommitPlan,
+  seatTickWakeDue,
   seatTurnProgressing,
 } from "./seatTick";
 import { defaultSeatTickSettings, effectiveSeatTickSettings, type SeatTickSettings } from "./seatTickSettings";
@@ -2788,6 +2789,29 @@ describe("seat-owned parked lane wakes", () => {
 describe("waits routed to the seat", () => {
   const ask = { key: "reason:ask-1", id: "conversation_deployer", label: "deploy the release — deployer asks: «Roll out now?»; reply with send_message to conversation_deployer" };
   const lastWakeAt = new Date(NOW - 5 * MINUTE).toISOString();
+
+  test("#2695: staggered decisions share a routine wake and leave the PR scan reachable", () => {
+    const asks = ["a", "b"].map(id => ({ id, key: id, waitingTaskIds: [id], label: `Resume ${id}` }));
+    let state = emptySeatTickState();
+    const wakes: number[] = [];
+    const scans: number[] = [];
+    for (let minute = 0; minute <= 240; minute += 5) {
+      const now = NOW + minute * MINUTE;
+      const scan = minute > 0 && seatTickWakeDue(state.lastWakeAt, now, SEAT_TICK_WAKE_INTERVAL_MS);
+      if (scan) scans.push(minute);
+      const next = seatTickDecision(input({ state, now, workerAsks: asks.slice(0, minute < 30 ? 1 : 2),
+        pullRequests: scan ? [pullRequest()] : [] }));
+      state = next.state;
+      if (next.verdict.kind !== "wake") continue;
+      wakes.push(minute);
+      if (minute === 30) expect(next.verdict.items.map(item => item.id)).toEqual(["b"]);
+      if (minute >= 120) expect(next.verdict.items.map(item => item.id)).toEqual(expect.arrayContaining(["a", "b"]));
+      if (scans.length === 1 && scan) expect(reasonsOf(next.verdict)).toContain("unmerged-pr");
+      state = seatTickWakeCommit(state, plan(next.verdict, "fp-1", 0), now);
+    }
+    expect(wakes).toEqual([0, 30, 60, 120, 180, 240]);
+    expect(scans).toEqual([120, 180, 240]);
+  });
 
   test("#2695: an ask delivered before upgrade keeps its own hour across unrelated wakes", () => {
     const id = "legacy-task";
