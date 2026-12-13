@@ -2,7 +2,7 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { agendaVersionFor, type SeatAgendaEntry } from "./seatAgenda";
 import { seatWakeResponseBound } from "./seatWakeResponse";
 import { seatTickFormPage } from "./seatTickForms";
-import { seatTickTaskPage } from "./seatTickReminders";
+import { reminderStamps, seatTickTaskPage, taskKey } from "./seatTickReminders";
 import { shortId } from "@/lib/shortIds";
 import { autonomyActive, pendingAutonomyReports, autonomyEndInstructions } from "./autonomy";
 import { createHash } from "node:crypto";
@@ -1546,21 +1546,34 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const periodicChildIds = new Set(liveChildren.map(child => child.conversationId));
   // The board can route a wait directly to the seat without a parked lane.
   // Keep that task on the project clock even when a child has a shorter one.
-  const periodicAskIds = new Set(seatOwnedLanes.map(lane => lane.id));
-  if (intervalDue) for (const task of seatOwnedTasks) periodicAskIds.add(task.id);
+  const periodicAskIds = new Set(wakeDue ? seatOwnedLanes.map(lane => lane.id) : []);
+  const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
+  if (taskAskKeys.size) {
+    // An unrelated wake must not postpone a decision it did not show.
+    const shown = reminderStamps(input.state.itemsShown ?? []);
+    for (const [id, key] of taskAskKeys) {
+      const last = shown.get(key);
+      if (last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs) periodicAskIds.add(id);
+    }
+  }
   const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
     || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
-    || (wakeDue && item.kind === "ask" && periodicAskIds.has(item.id));
+    || (item.kind === "ask" && periodicAskIds.has(item.id));
   const hasPeriodicWork = (taskPage?.due ?? 0) > 0 || periodicLaneIds.size > 0 || periodicChildIds.size > 0 || periodicAskIds.size > 0;
   const shownItems = new Set(input.state.itemsShown ?? []);
   const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
     .map(item => {
       const itemVersion = agendaVersion(item, input);
+      const askKey = item.kind === "ask" && taskAskKeys.get(item.id);
+      if (askKey) item.creditVersions = [...(item.creditVersions ?? []), `${askKey}@${input.now}`];
       return itemVersion ? { ...item, itemVersion } : item;
     });
-  const pendingItems = composed.filter(item => !item.itemVersion || !shownItems.has(item.itemVersion)
+  // Routine child status has no version. Keep it with repeats so it cannot
+  // fill every slot ahead of a decision, even with many running children.
+  const pendingItems = composed.filter(item => item.itemVersion ? !shownItems.has(item.itemVersion)
     // A newly owed settlement remains deliverable even if its PR was shown.
-    || (item.laneAnnouncement && !input.state.announcedLanes.includes(item.laneAnnouncement)));
+    || (item.laneAnnouncement && !input.state.announcedLanes.includes(item.laneAnnouncement))
+    : !(item.kind === "child" && periodicItem(item)));
   // Unseen obligations retain their place ahead of routine live-work repeats.
   // Delivery moves a version to the end of itemsShown. Reuse that durable
   // order to rotate repeated lane detail after every never-shown obligation.
@@ -1605,7 +1618,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
        versioned work remains eligible to initialize it past an exhausted
        whole-reason retry guard. */
     const unseenPage = pending.some(item => item.itemVersion && !shownItems.has(item.itemVersion));
-    if (!(reason.kind === "interval" && hasPeriodicWork) && !(reason.kind === "worker-ask" && wakeDue && periodicAskIds.size > 0) && reason.kind !== "autonomy-ended" && !(reason.kind === "autonomy-idle" && !input.state.autonomyShown?.startsWith(`${input.settings.autonomy?.startedAt}:`)) && !unseenPage && guardCount(input.state, reason.kind, input.changeFingerprint) >= input.policy.retryGuard) {
+    if (!(reason.kind === "interval" && hasPeriodicWork) && !(reason.kind === "worker-ask" && periodicAskIds.size > 0) && reason.kind !== "autonomy-ended" && !(reason.kind === "autonomy-idle" && !input.state.autonomyShown?.startsWith(`${input.settings.autonomy?.startedAt}:`)) && !unseenPage && guardCount(input.state, reason.kind, input.changeFingerprint) >= input.policy.retryGuard) {
       guardHeld += 1;
       cards.push({
         ref: seatTickRetryGuardRef(reason.kind),

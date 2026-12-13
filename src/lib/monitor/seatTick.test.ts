@@ -191,6 +191,9 @@ for (const kind of ["limit", "postponed"] as const) {
     expect(check(renewed, renewed, delivered).verdict.kind).toBe("wake");
     const late = deliver(check(NOW, until), until + 1);
     expect(check(until + interval + 1, until, late).verdict.kind).toBe("wake");
+    const firstSeenLapsed = deliver(check(until, until), until);
+    expect(check(until + interval, renewed, firstSeenLapsed).verdict.kind).not.toBe("wake");
+    expect(check(renewed, renewed, firstSeenLapsed).verdict.kind).toBe("wake");
   });
 }
 
@@ -2785,6 +2788,27 @@ describe("seat-owned parked lane wakes", () => {
 describe("waits routed to the seat", () => {
   const ask = { key: "reason:ask-1", id: "conversation_deployer", label: "deploy the release — deployer asks: «Roll out now?»; reply with send_message to conversation_deployer" };
   const lastWakeAt = new Date(NOW - 5 * MINUTE).toISOString();
+
+  test("#2695: five running children cannot reset or crowd out a routed task's hourly reminder", () => {
+    const children = Array.from({ length: 5 }, (_, i) => child({ conversationId: `child-${i}` }));
+    const id = "task-ready";
+    const workerAsks = [{ id, key: "wait-cleared", label: "Resume the release", waitingTaskIds: [id] }];
+    let state = emptySeatTickState();
+    for (const minute of [0, 15, 30, 45, 60, 75, 90, 105, 120]) {
+      const now = NOW + minute * MINUTE;
+      // Include a fresh event between hourly checks in the second hour.
+      const signals = minute === 90 ? [{ id: "disk-space", label: "Low disk space", episode: "pressure" }] : [];
+      const next = seatTickDecision(input({ now, children, workerAsks, state, signals }));
+      if (minute % 60 !== 0 && !signals.length) {
+        expect(next.verdict.kind).toBe("quiet");
+        continue;
+      }
+      if (next.verdict.kind !== "wake") throw new Error(`missed wake at minute ${minute}`);
+      if (signals.length) expect(next.verdict.items[0]?.id).toBe("disk-space");
+      expect(next.verdict.items.some(item => item.id === id)).toBe(minute % 60 === 0);
+      state = JSON.parse(JSON.stringify(seatTickWakeCommit(next.state, plan(next.verdict, "fp-1", 0), now)));
+    }
+  });
 
   test("#2695: an expired hold routed to the seat stays actionable for 23 idle hours", () => {
     const since = new Date(NOW - 60 * MINUTE).toISOString();
