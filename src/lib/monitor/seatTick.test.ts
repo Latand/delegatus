@@ -2789,6 +2789,40 @@ describe("waits routed to the seat", () => {
   const ask = { key: "reason:ask-1", id: "conversation_deployer", label: "deploy the release — deployer asks: «Roll out now?»; reply with send_message to conversation_deployer" };
   const lastWakeAt = new Date(NOW - 5 * MINUTE).toISOString();
 
+  test("#2695: an ask delivered before upgrade keeps its own hour across unrelated wakes", () => {
+    const id = "legacy-task";
+    const workerAsks = [{ id, key: "blocked", label: "Verify the wait", waitingTaskIds: [id] }];
+    const first = seatTickDecision(input({ workerAsks }));
+    let state = seatTickWakeCommit(first.state, plan(first.verdict, "fp-1", 0), NOW);
+    // Older versions persisted the ask hash without a delivery timestamp.
+    state = { ...state, itemsShown: state.itemsShown!.filter(version => !version.startsWith("reminder:seat-ask:")) };
+    expect(state.itemsShown).toHaveLength(1);
+    for (let minute = 30; minute <= 23 * 60; minute += 30) {
+      const now = NOW + minute * MINUTE;
+      const signals = [{ id: "disk-space", label: "Low disk space", episode: `pressure-${minute}` }];
+      const next = seatTickDecision(input({ now, workerAsks, state, signals, changeFingerprint: String(minute) }));
+      if (next.verdict.kind !== "wake") throw new Error(`missed wake at minute ${minute}`);
+      expect(next.verdict.items.some(item => item.id === id)).toBe(minute % 60 === 0);
+      state = JSON.parse(JSON.stringify(seatTickWakeCommit(next.state, plan(next.verdict, String(minute), 0), now)));
+    }
+  });
+
+  test("#2695: already reported child stalls cannot displace an hourly task decision", () => {
+    const children = Array.from({ length: 5 }, (_, i) => child({ conversationId: `orphan-${i}`,
+      activity: { lifecycle: "gone", reason: "host_gone_turn_open" } }));
+    const id = "task-ready";
+    const workerAsks = [{ id, key: "wait-cleared", label: "Resume the release", waitingTaskIds: [id] }];
+    let state = emptySeatTickState();
+    for (const minute of [0, 5, 60, 120]) {
+      const now = NOW + minute * MINUTE;
+      const next = seatTickDecision(input({ now, children, workerAsks, state }));
+      if (next.verdict.kind !== "wake") throw new Error(`missed wake at minute ${minute}`);
+      if (minute === 5) expect(next.verdict.items.filter(item => item.stallToken)).toHaveLength(5);
+      else expect(next.verdict.items.some(item => item.id === id)).toBe(true);
+      state = seatTickWakeCommit(next.state, plan(next.verdict, "fp-1", 0), now);
+    }
+  });
+
   test("#2695: five running children cannot reset or crowd out a routed task's hourly reminder", () => {
     const children = Array.from({ length: 5 }, (_, i) => child({ conversationId: `child-${i}` }));
     const id = "task-ready";

@@ -1548,32 +1548,33 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   // Keep that task on the project clock even when a child has a shorter one.
   const periodicAskIds = new Set(wakeDue ? seatOwnedLanes.map(lane => lane.id) : []);
   const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
-  if (taskAskKeys.size) {
-    // An unrelated wake must not postpone a decision it did not show.
-    const shown = reminderStamps(input.state.itemsShown ?? []);
-    for (const [id, key] of taskAskKeys) {
-      const last = shown.get(key);
-      if (last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs) periodicAskIds.add(id);
-    }
-  }
-  const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
-    || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
-    || (item.kind === "ask" && periodicAskIds.has(item.id));
-  const hasPeriodicWork = (taskPage?.due ?? 0) > 0 || periodicLaneIds.size > 0 || periodicChildIds.size > 0 || periodicAskIds.size > 0;
+  const taskAskTimes = taskAskKeys.size ? reminderStamps(input.state.itemsShown ?? []) : undefined;
+  const legacyTimes: string[] = [];
   const shownItems = new Set(input.state.itemsShown ?? []);
   const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
     .map(item => {
       const itemVersion = agendaVersion(item, input);
       const askKey = item.kind === "ask" && taskAskKeys.get(item.id);
-      if (askKey) item.creditVersions = [...(item.creditVersions ?? []), `${askKey}@${input.now}`];
+      if (askKey) {
+        item.creditVersions = [...(item.creditVersions ?? []), `${askKey}@${input.now}`];
+        if (itemVersion && shownItems.has(itemVersion)) {
+          const last = taskAskTimes?.get(askKey);
+          // Older receipts carry only the ask hash. Freeze the latest possible
+          // delivery once, before an unrelated wake can move lastWakeAt.
+          if (last === undefined && Number.isFinite(lastWake)) legacyTimes.push(`${askKey}@${lastWake}`);
+          if (last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs) periodicAskIds.add(item.id);
+        }
+      }
       return itemVersion ? { ...item, itemVersion } : item;
     });
-  // Routine child status has no version. Keep it with repeats so it cannot
-  // fill every slot ahead of a decision, even with many running children.
-  const pendingItems = composed.filter(item => item.itemVersion ? !shownItems.has(item.itemVersion)
+  if (legacyTimes.length) observed.itemsShown = [...(input.state.itemsShown ?? []), ...legacyTimes];
+  const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
+    || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
+    || (item.kind === "ask" && periodicAskIds.has(item.id));
+  const hasPeriodicWork = (taskPage?.due ?? 0) > 0 || periodicLaneIds.size > 0 || periodicChildIds.size > 0 || periodicAskIds.size > 0;
+  const pendingItems = composed.filter(item => !item.itemVersion || !shownItems.has(item.itemVersion)
     // A newly owed settlement remains deliverable even if its PR was shown.
-    || (item.laneAnnouncement && !input.state.announcedLanes.includes(item.laneAnnouncement))
-    : !(item.kind === "child" && periodicItem(item)));
+    || (item.laneAnnouncement && !input.state.announcedLanes.includes(item.laneAnnouncement)));
   // Unseen obligations retain their place ahead of routine live-work repeats.
   // Delivery moves a version to the end of itemsShown. Reuse that durable
   // order to rotate repeated lane detail after every never-shown obligation.
@@ -1581,7 +1582,11 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const repeats = composed.filter(item => periodicItem(item) && !pendingItems.includes(item));
   const repeatedAsks = repeats.filter(item => item.kind === "ask").sort((a, b) =>
     (detailOrder.get(a.itemVersion ?? "") ?? -1) - (detailOrder.get(b.itemVersion ?? "") ?? -1));
-  const all = [...pendingItems, ...repeatedAsks, ...repeats.filter(item => item.kind !== "ask")];
+  // Only status lines lack child state tokens. A host may have disappeared
+  // while its turn still looks running. Keep fresh stalls and outcomes first.
+  const childStatus = (item: SeatTickItem) => item.kind === "child" && !item.stateTokens?.length;
+  const all = [...pendingItems.filter(item => !childStatus(item)), ...repeatedAsks,
+    ...pendingItems.filter(childStatus), ...repeats.filter(item => item.kind !== "ask")];
   const forReason = (kind: SeatTickWakeReasonKind): SeatTickItem[] => all.filter(item => {
     switch (kind) {
       case "unmerged-pr": return item.kind === "pull-request";
