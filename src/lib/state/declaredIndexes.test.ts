@@ -115,6 +115,7 @@ test("registry reopens with every declared index and preserves all table data", 
 for (const [name, definition] of [
   ["registry_cold_archive", "registry_cold(archive_id)"],
   ["registry_archive_retirements_due", "registry_archive_retirements(observed_at,id)"],
+  ["registry_archive_members_due", "registry_archive_members(generation,observed_at,id)"],
 ] as const) {
   test(`archive retirement indexes survive restricted opens and are repaired by full opens — ${name}`, () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "archive-retirement-indexes-"));

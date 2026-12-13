@@ -26,7 +26,8 @@ This command opens the registry read-only and prints JSON containing:
 - read-only measurements `B1` (terminal reservations past the existing seven-day
   rule) and `B2` (evidence text on delivered owners settled over seven days ago);
 - database `pages` (`pageSize`, `allocated`, `free`), a backup-method explanation,
-  `scope: "listed-versions"`, inclusive `ranges`, the SHA-256 `catchUpDigest` of the eligible archive IDs in order, the report
+  `scope: "listed-versions"`, inclusive ID `ranges`, the SHA-256 `catchUpDigest`
+  of eligible fingerprints in ID order, the decision `predecessor`, the report
   `digest` bound to the target database file, and `approved: false`.
 
 Sum `eligibleRows` and `eligibleBytes` across the collections for category A's
@@ -53,21 +54,36 @@ decision approving the reported category A catch-up set, the seat runs:
 bun scripts/registry-archive-retirement.ts --approve <report-sha256>
 ```
 
-This rechecks the report's aggregate measurements, target file identity and
-eligible archive IDs. A substitution with the same counts and sizes requires a
-fresh dry run and approval. The command writes
-`$STATE/registry-archive-retirement.json` with the report and database file
-identity. The report digest covers the exact inclusive ID ranges, grace and
-caps. The command deletes nothing. The reaper checks membership at observation,
-at writer admission and again for each due version after at least one hour.
-Standing approvals are invalid. Later versions and versions outside the order
-fence at approval require a separate dry run and explicit approval.
-Removing that approval file stops subsequent batches, including
-batches waiting for writer admission. A database file replacement invalidates
-the approval. B1 and B2 have no apply path; each still needs its own approved list.
+The CLI regenerates the report and checks its digest. Each fingerprint covers
+ID, collection, key, order and payload bytes. Staging writes up to 250 members
+at a time under a new generation. The final transaction checks the reviewed
+predecessor and file identity, replaces the SQLite decision and durably writes
+`$STATE/registry-archive-retirement.json` before commit. This small marker
+records the generation, digest, file identity, batch size and active flag.
+The command retires no archive versions. A new approval replaces the entire
+list and restarts the one-hour grace period at each member's first observation.
+
+To withdraw permission, use the coordinated command and check for a successful
+exit with `revoked: true`.
+
+```sh
+bun scripts/registry-archive-retirement.ts --revoke
+```
+
+Approval, withdrawal and each retirement batch take the same SQLite writer.
+A batch already holding it can finish before withdrawal. After acknowledgement
+the superseded generation cannot commit a deletion. A busy or failed command
+does not confirm withdrawal. Leave the marker in place, including after revoke.
+Manual removal cannot fence a running batch. Never copy a marker from a backup.
+If the marker and SQLite decision disagree after interruption or restore,
+retirement stops. A different inode invalidates the grant. An in-place restore
+must still match every reviewed fingerprint at observation and deletion.
+After a schema upgrade, changed report or stale decision, obtain a fresh dry
+run and separate approval. Legacy lists and ledger entries confer no rights.
+B1 and B2 have no apply path.
 
 The seat verifies the next 24 hours of hourly backup sizes, `registry.retire`
-operation spans during busy hours, and the ledger/totals against the approved
+samples during busy hours, and the ledger/totals against the approved
 report. The deployed pass's production behaviour and these observations belong
 to the release/operations owner. A full live-file `VACUUM`, dropping compatibility
 copies, changing backup policy and diagnosing opt-out churn remain deferred.
@@ -79,16 +95,20 @@ copies, changing backup policy and diagnosing opt-out churn remain deferred.
 | `registry_archive` | `archiveInactiveRegistryRows` inserts immutable versions. Retirement is the only product delete path. The guarded trigger requires ledger membership, no mapping of any identity and a lower order than the collection maximum. The immutable update guard remains. |
 | `registry_cold` | The archive writer inserts mappings; compatibility-row promotion/deletion triggers remove them. `registry_records`, lazy readers, projectors and grant readers consume their exact version IDs. `registry_cold_archive(archive_id)` bounds both the guard lookup and SQLite foreign-key child checks. |
 | `registry_rows` | All existing logical writers and compatibility readers retain their existing rows, copies, defaults and promotion triggers. Their maximum order fences retirement; a collection without current rows keeps every archive version because its high-water mark is unknown. |
-| Startup | `installRegistryArchive` installs the ledger, cursor, totals, due index and replacement guard inside the store's existing startup transaction and `assertStateStartupMutation` fence. Added objects invalidate the old name-based installation proof. An older installer using `IF NOT EXISTS` preserves the guard. |
-| Approval | The operator tool writes the separate approval record. The reaper reads it before observation and at every admitted batch. Missing, malformed, wrong-category, wrong-file, undersized-grace or oversized-cap approvals disable retirement. |
-| Observation | One read transaction examines an interval of at most 2,000 IDs outside the writer lock. A short admitted write rechecks candidates and commits their first observation time with the cursor. A stale observer cannot rewind a changed cursor. Empty intervals still advance; the end wraps to zero. A reader with a current logical journal cursor retains its cached view across these commits. |
+| Startup | `installRegistryArchive` installs the decision, members, totals, due index and replacement guard inside the startup transaction and `assertStateStartupMutation` fence. |
+| Approval | The reaper checks the marker against the SQLite decision before preparation and under every admitted writer. Only that generation can supply members. Successful decisions reclaim earlier inactive membership in pages of 250. Interrupted staging or cleanup can leave unreachable rows until another successful decision. |
+| Observation | `registry_archive_members_due(generation,observed_at,id)` selects up to 2,000 unobserved members. A writer rechecks each candidate and records its first observation once. Missing, changed or ineligible versions drop out of the list. An exhausted grant requires no writer. |
 | Retirement | At most four admitted transactions per cycle, each selecting up to 250 due ledger entries through the due index. Eligibility is rechecked; deletes, totals and ledger cleanup commit together. Each transaction releases its lock before the asynchronous yield. The pass writes no logical revision or registry change-journal entry. |
 | Held views | Lazy row reads, grant hydration and batched projections raise `DatabaseReplacedError` on a retired version. Callers request a fresh snapshot. Reopening after a restore clears the caches even if an earlier issued snapshot has expired. Existing SQLite read transactions retain their WAL snapshot. |
 | Backup | The hourly scheduler and worker detect committed deletions through the retired-row totals alongside the logical revision. Observation keeps backups on their ordinary schedule. Retired pages enter the freelist and the next full `VACUUM INTO` omits them. |
 
-The sweep includes ID gaps and retained versions in its bound. Grace plus sweep
-latency determines when approved versions can retire. The pass does not claim
-to shrink the live file. A missing or changed guarded trigger refuses retirement.
+The inventory worker logs `registry.retire` samples for admitted transactions,
+including rollbacks. Each sample records waiting time, transaction time, failure,
+observation and due counts, and committed retirements. The in-process buffer
+keeps 1,024 samples. Check for dropped samples and process restarts. For a busy
+window pool the raw `transactionMs` values and take rank `ceil(0.99 × count)`
+in ascending order. Report `waitMs` and failures separately. A missing or
+changed guarded trigger refuses retirement.
 
 ## Disposable verification
 
@@ -121,7 +141,10 @@ with an operator-shaped disposable home and no owner token preset.
 Collect matched before and after reports on the revised synthetic fixture.
 It checks the three history counts per collection against the design, with
 older IDs for current cold keys, promoted hot keys and deleted keys.
-Record SQLite 3.39, reaper behaviour and state ownership as separate checks.
+Run the approved cycle case in `src/lib/reaperRuntime.performance.test.ts`
+with peer reads and commits. Record SQLite 3.39 including restart children,
+replay, journal evidence, reaper behaviour and state ownership separately.
+Compare failure diagnostics on equivalent base and candidate exports.
 The deployed backup series and busy-hour observations remain outstanding.
 
 ### Historical fixture result

@@ -1,19 +1,19 @@
 import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { AgentRegistry, normalizeRegistry } from "./registry";
 import { SqliteAgentRegistryStore } from "./sqliteRegistryStore";
-import { archiveRetirementReport, RETIREMENT_GRACE_MS, retirementApprovalFile } from "./registryArchiveRetirement";
+import { archiveRetirementReport, RETIREMENT_GRACE_MS, publishRetirement } from "./registryArchiveRetirement";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 
 export const RETIREMENT_NOW = Date.parse("2026-11-18T12:00:00Z");
 export function approveFixture(filename: string, batchSize = 250) {
   const databaseIdentity = databaseFileIdentity(filename);
-  const db = new Database(filename,{ readonly: true });
+  const db = new Database(filename);
   try {
     const report = archiveRetirementReport(db,databaseIdentity,RETIREMENT_NOW,batchSize);
-    fs.writeFileSync(retirementApprovalFile(filename),JSON.stringify({ ...report,databaseIdentity }));
+    publishRetirement(db,report.digest,RETIREMENT_NOW,batchSize);
+    return report;
   } finally { db.close(); }
 }
 
@@ -108,10 +108,16 @@ export async function replayAnswers(filename: string, count: number) {
 
 /** Invoked only by the restart test. SIGKILL follows a durable product commit. */
 async function worker(filename: string, mode: string) {
+  if (process.env.RETIREMENT_REQUIRE_MINIMUM === "1") {
+    const probe = new Database(":memory:");
+    try {
+      const version = probe.query<{ v:string },[]>("SELECT sqlite_version() AS v").get()!.v;
+      if (!version.startsWith("3.39.")) throw new Error(`expected SQLite 3.39 on restart, got ${version}`);
+    } finally { probe.close(); }
+  }
   Date.now = () => RETIREMENT_NOW + (mode === "observe" ? 0 : RETIREMENT_GRACE_MS + 1);
   const registry = new AgentRegistry(path.join(path.dirname(filename),"agent-registry.json"),undefined,undefined,{ sqliteMode: "sqlite",sqliteFilename: filename });
   const store = (registry as unknown as { sqliteStore: SqliteAgentRegistryStore }).sqliteStore;
-  const db = new Database(filename,{ readonly: true });
   let commits = 0;
   const original = store.retireSupersededArchive.bind(store);
   store.retireSupersededArchive = (...args) => {
@@ -122,11 +128,10 @@ async function worker(filename: string, mode: string) {
   try {
     for (let cycle=0;cycle<10_000;cycle++) {
       await registry.retireSupersededArchive();
-      const cursor = db.query<{ value: number }, []>("SELECT value FROM registry_archive_retirement_state WHERE key='cursor'").get()?.value ?? 0;
-      const pending = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM registry_archive_retirements").get()!.count;
-      if (cursor===0 && (mode === "observe" || pending===0)) return;
+      const page = store.prepareArchiveRetirement();
+      if (!page || (mode === "observe" && !page.rows.length)) return;
     }
     throw new Error("retirement did not converge");
-  } finally { db.close(); registry.close(); }
+  } finally { registry.close(); }
 }
 if (import.meta.main) await worker(process.argv[2]!,process.argv[3]!);

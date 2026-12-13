@@ -5,9 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RETIREMENT_NOW, retirementFixture } from "../src/lib/agent/registryArchiveRetirement.fixture";
-import { RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "../src/lib/agent/registryArchiveRetirement";
+import { GUARDED_ARCHIVE_DELETE, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "../src/lib/agent/registryArchiveRetirement";
 import { normalizeRegistry } from "../src/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "../src/lib/agent/sqliteRegistryStore";
+import { minimumSqliteLibrary } from "../src/lib/state/minimumSqlite.fixture";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root,{ recursive: true,force: true }); });
@@ -17,14 +18,26 @@ function fixture() {
   for (const name of ["home","config","tmp"]) fs.mkdirSync(path.join(root,name));
   return { root,filename };
 }
-async function run(root: string, args: string[], explicit = true) {
-  const env = { ...process.env,HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
+async function run(root: string, args: string[], explicit = true, now = RETIREMENT_NOW) {
+  const env = { ...process.env,RETIREMENT_FIXTURE_TIME: String(now),HOME: path.join(root,"home"),XDG_CONFIG_HOME: path.join(root,"config"),
     LLV_STATE_DIR: root,TMPDIR: path.join(root,"tmp"),LLV_STATE_OWNER: undefined,LLV_AGENT_REGISTRY_SQLITE: explicit ? "sqlite" : undefined,DELEGATUS_AGENT_REGISTRY_SQLITE: undefined,
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:9" };
-  const child = Bun.spawn([process.execPath,"scripts/registry-archive-retirement.ts",...args],{ env,stdout: "pipe",stderr: "pipe" });
+  const probe = new Database(":memory:");
+  const minimum = probe.query<{ v: string },[]>("SELECT sqlite_version() AS v").get()!.v.startsWith("3.39.");
+  probe.close();
+  const preload = minimum ? ["--preload","./src/lib/state/minimumSqlite.preload.ts"] : [];
+  const child = Bun.spawn([process.execPath,...preload,"--preload","./scripts/registry-archive-retirement.preload.ts","scripts/registry-archive-retirement.ts",...args],{
+    env: minimum ? { ...env,LLV_MINIMUM_SQLITE_LIBRARY:minimumSqliteLibrary(),RETIREMENT_REQUIRE_MINIMUM:"1" } : env,
+    stdout:"pipe",stderr:"pipe",
+  });
   const [code,out,error] = await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
   return { code,out,error };
 }
+function active(filename: string) {
+  const db = new Database(filename,{ readonly: true });
+  try { return retirementApproval(db); } finally { db.close(); }
+}
+
 function tree(root: string): [string,string][] {
   return fs.readdirSync(root,{ recursive: true,withFileTypes: true }).filter(entry => entry.isFile() && !entry.name.endsWith("-wal") && !entry.name.endsWith("-shm")).map(entry => {
     const full = path.join(entry.parentPath,entry.name);
@@ -36,7 +49,7 @@ test("production command opens read-only before the schema upgrade, reports cate
   const { root,filename } = fixture();
   const db = new Database(filename);
   db.run("DROP INDEX registry_cold_archive");
-  for (const table of ["registry_archive_retirements","registry_archive_retirement_state","registry_archive_retirement_totals"]) db.run(`DROP TABLE ${table}`);
+  for (const table of ["registry_archive_members","registry_archive_decision","registry_archive_retirements","registry_archive_retirement_state","registry_archive_retirement_totals"]) db.run(`DROP TABLE ${table}`);
   db.run("DROP TRIGGER registry_archive_immutable_delete");
   db.run("CREATE TRIGGER registry_archive_immutable_delete BEFORE DELETE ON registry_archive BEGIN SELECT RAISE(ABORT,'no expiry'); END");
   db.run("PRAGMA wal_checkpoint(TRUNCATE)"); db.close();
@@ -49,12 +62,38 @@ test("production command opens read-only before the schema upgrade, reports cate
   expect(report.B1.rows).toBeGreaterThan(0); expect(report.B2.rows).toBeGreaterThan(0);
   expect(report.digest).toMatch(/^[a-f0-9]{64}$/);
   const refused = await run(root,["--approve","0".repeat(64)]);
-  expect(refused.code).toBe(1); expect(refused.error).toContain("report digest changed");
+  expect(refused.code).toBe(1); expect(refused.error).toContain("schema upgrade required");
   expect(tree(root)).toEqual(before);
-  const accepted = await run(root,["--approve",report.digest]);
-  expect(accepted.code,accepted.error).toBe(0);
-  expect(JSON.parse(fs.readFileSync(retirementApprovalFile(filename),"utf8"))).toMatchObject({ category: "A",digest: report.digest });
+  for (const args of [["--approve",report.digest],["--revoke"]]) {
+    const result = await run(root,args);
+    expect(result.code).toBe(1);
+    expect(result.error).toContain("schema upgrade required");
+  }
+  expect(tree(root)).toEqual(before);
 });
+
+test("the seven-day boundary is strict and a repeated review at a fixed clock is stable", async () => {
+  const { root,filename } = fixture();
+  const cutoff = Date.parse("2026-10-08T00:00:00Z");
+  const dry = async (now: number) => JSON.parse((await run(root,["--dry-run"],true,now)).out);
+  for (const now of [Date.parse("2026-10-02T00:00:00Z"),cutoff]) {
+    expect(await dry(now)).toMatchObject({ B1:{ rows:0 },B2:{ rows:0 } });
+  }
+  const now = cutoff+1000;
+  const report = await dry(now);
+  expect(report.B1.rows).toBeGreaterThan(0);
+  expect(report.B2.rows).toBeGreaterThan(0);
+  expect(await dry(now)).toEqual(report);
+  expect((await run(root,["--approve",report.digest],true,now)).code).toBe(0);
+  expect(active(filename)?.digest).toBe(report.digest);
+  expect((await run(root,["--approve",report.digest],true,now)).code).toBe(1);
+  const next = await dry(now);
+  expect(next.catchUpDigest).toBe(report.catchUpDigest);
+  expect((await run(root,["--approve",next.digest],true,now)).code).toBe(0);
+  expect((await run(root,["--revoke"])).code).toBe(0);
+  expect(active(filename)).toBeNull();
+  expect((await run(root,["--approve",next.digest],true,now)).code).toBe(1);
+},30_000);
 
 test("approval binds the target file and exact catch-up set and excludes later versions across cycles", async () => {
   const { root,filename } = fixture();
@@ -77,14 +116,14 @@ test("approval binds the target file and exact catch-up set and excludes later v
   expect(identicalCopy.catchUpDigest).toBe(original.catchUpDigest);
   expect(identicalCopy.digest).not.toBe(original.digest);
   expect((await run(other.root,["--approve",original.digest])).code).toBe(1);
-  expect(retirementApproval(other.filename)).toBeNull();
+  expect(active(other.filename)).toBeNull();
 
   const writer = new Database(filename);
   try {
     writer.transaction(() => {
-      writer.run("INSERT INTO registry_archive_retirements VALUES (800,'receipts',2,0)");
+      writer.run("DROP TRIGGER registry_archive_immutable_delete");
       writer.run("DELETE FROM registry_archive WHERE id=800");
-      writer.run("DELETE FROM registry_archive_retirements WHERE id=800");
+      writer.run(GUARDED_ARCHIVE_DELETE);
       candidate(writer,801);
     })();
   } finally { writer.close(); }
@@ -93,10 +132,10 @@ test("approval binds the target file and exact catch-up set and excludes later v
   expect(changed.counts).toEqual(original.counts);
   expect(changed.catchUpDigest).not.toBe(original.catchUpDigest);
   expect((await run(root,["--approve",original.digest])).code).toBe(1);
-  expect(retirementApproval(filename)).toBeNull();
+  expect(active(filename)).toBeNull();
   const accepted = await run(root,["--approve",changed.digest]);
   expect(accepted.code,accepted.error).toBe(0);
-  expect(retirementApproval(filename)?.digest).toBe(changed.digest);
+  expect(active(filename)?.digest).toBe(changed.digest);
 
   const store = new SqliteAgentRegistryStore(filename,{ normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("already imported"); } });
   const later = new Database(filename);
@@ -105,9 +144,9 @@ test("approval binds the target file and exact catch-up set and excludes later v
     const page = store.prepareArchiveRetirement()!;
     expect(page.rows.map(row => row.id)).toContain(801);
     expect(page.rows.map(row => row.id)).not.toContain(802);
-    page.rows.push({ id: 802, collection: "receipts", bytes: 2 });
+    page.rows.push({ id: 802, fingerprint: page.rows[0]!.fingerprint, bytes: 2 });
     expect(store.retireSupersededArchive(page,RETIREMENT_NOW)).toBe(0);
-    expect(later.query("SELECT id FROM registry_archive_retirements WHERE id=802").get()).toBeNull();
+    expect(later.query("SELECT id FROM registry_archive_members WHERE id=802").get()).toBeNull();
     later.run("INSERT INTO registry_archive_retirements VALUES (802,'receipts',2,0)");
     expect(store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBeGreaterThan(0);
     for (const cycle of [2,3]) {
@@ -118,7 +157,7 @@ test("approval binds the target file and exact catch-up set and excludes later v
   await report(root);
   fs.renameSync(filename,path.join(root,"retired.sqlite"));
   fs.copyFileSync(other.filename,filename);
-  expect(retirementApproval(filename)).toBeNull();
+  expect(active(filename)).toBeNull();
   expect((await run(root,["--approve",changed.digest])).code).toBe(1);
 });
 
@@ -152,3 +191,105 @@ test("a pending JSON import refuses reports and approval in explicit and default
     }
   }
 });
+
+test("restoring an observed generation in place cannot undo an acknowledged revoke", async () => {
+  const { root,filename } = fixture();
+  const db = new Database(filename);
+  db.run("INSERT INTO registry_archive VALUES (801,'receipts','saved','{}',1)");
+  db.close();
+  const dry = JSON.parse((await run(root,["--dry-run"])).out);
+  expect((await run(root,["--approve",dry.digest])).code).toBe(0);
+  const open = () => new SqliteAgentRegistryStore(filename,{
+    normalize:normalizeRegistry,initialSnapshot:() => { throw new Error("already imported"); },
+  });
+  const writer = open();
+  try { writer.retireSupersededArchive(writer.prepareArchiveRetirement(),RETIREMENT_NOW); }
+  finally { writer.close(); }
+  const backup = new Database(filename);
+  backup.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  backup.close();
+  const image = fs.readFileSync(filename);
+  const inode = fs.statSync(filename,{bigint:true}).ino;
+  expect((await run(root,["--revoke"])).code).toBe(0);
+  fs.writeFileSync(filename,image);
+  expect(fs.statSync(filename,{bigint:true}).ino).toBe(inode);
+  expect(active(filename)).toBeNull();
+  const restored = open();
+  try {
+    expect(restored.prepareArchiveRetirement()).toBeUndefined();
+    expect(restored.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBe(0);
+  } finally { restored.close(); }
+  const reader = new Database(filename,{readonly:true});
+  try {
+    expect(reader.query("SELECT observed_at FROM registry_archive_members WHERE id=801").get()).toEqual({observed_at:RETIREMENT_NOW});
+    expect(reader.query("SELECT id FROM registry_archive WHERE id=801").get()).toEqual({id:801});
+  } finally { reader.close(); }
+},30_000);
+
+for (const mode of ["rename","in-place","in-place after observation"] as const) {
+  test(`801 with equal-size replacement content survives restore by ${mode}`, async () => {
+    const { root,filename } = fixture();
+    const checkpoint = path.join(root,"checkpoint.sqlite");
+    const open = () => new SqliteAgentRegistryStore(filename,{
+      normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("already imported"); },
+    });
+    const origin = new Database(filename);
+    origin.run(`INSERT INTO registry_archive VALUES (801,'receipts','unchanged','"one"',1)`);
+    origin.run("INSERT INTO registry_archive_retirements VALUES (801,'receipts',5,0)");
+    expect(() => origin.run("DELETE FROM registry_archive WHERE id=801")).toThrow("retained");
+    origin.close();
+    const dry = async () => JSON.parse((await run(root,["--dry-run"])).out);
+    const original = await dry();
+    expect((await run(root,["--approve",original.digest])).code).toBe(0);
+    const first = open();
+    expect(first.retireSupersededArchive(undefined,RETIREMENT_NOW)).toBe(0);
+    if (mode === "in-place after observation") first.retireSupersededArchive(first.prepareArchiveRetirement(),RETIREMENT_NOW);
+    first.close();
+    const source = new Database(filename);
+    source.run("VACUUM INTO ?",[checkpoint]);
+    source.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    source.close();
+    const replacement = new Database(checkpoint);
+    replacement.run("DROP TRIGGER registry_archive_immutable_delete");
+    replacement.run("DELETE FROM registry_archive WHERE id=801");
+    replacement.run(`INSERT INTO registry_archive VALUES (801,'receipts','unchanged','"two"',1)`);
+    replacement.run(GUARDED_ARCHIVE_DELETE);
+    replacement.close();
+    const identity = () => {
+      const { dev,ino } = fs.statSync(filename,{ bigint:true });
+      return [dev,ino];
+    };
+    const before = identity();
+    if (mode === "rename") {
+      fs.renameSync(checkpoint,filename);
+      expect(identity()).not.toEqual(before);
+      expect(active(filename)).toBeNull();
+    } else {
+      fs.writeFileSync(filename,fs.readFileSync(checkpoint));
+      expect(identity()).toEqual(before);
+      expect(active(filename)?.digest).toBe(original.digest);
+    }
+    const reader = new Database(filename,{ readonly:true });
+    const value = () => reader.query("SELECT value_json FROM registry_archive WHERE id=801").get();
+    const store = open();
+    try {
+      expect(value()).toEqual({ value_json:'"two"' });
+      expect((await dry()).catchUpDigest).not.toBe(original.catchUpDigest);
+      store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW);
+      expect(value()).toEqual({ value_json:'"two"' });
+      for (const delta of [-1,0]) {
+        store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS+delta);
+        expect(value()).toEqual({ value_json:'"two"' });
+      }
+      store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS+1);
+      expect(value()).toEqual({ value_json:'"two"' });
+      const fresh = await dry();
+      expect((await run(root,["--approve",fresh.digest])).code).toBe(0);
+      store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW+RETIREMENT_GRACE_MS+1);
+      store.retireSupersededArchive(undefined,RETIREMENT_NOW+2*RETIREMENT_GRACE_MS);
+      expect(value()).toEqual({ value_json:'"two"' });
+      store.retireSupersededArchive(undefined,RETIREMENT_NOW+2*RETIREMENT_GRACE_MS+1);
+      expect(value()).toBeNull();
+    } finally { store.close(); reader.close(); }
+  },30_000);
+}

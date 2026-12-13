@@ -42,7 +42,7 @@ message text kept on old delivered owners. Neither is built.
   timing is one run on an otherwise busy workstation. No speed claim rests on
   a single timing. Reads 2026-11-17 22:26Z to 22:50Z.
 - Scripts and raw outputs are retained in the stage's evidence directory under
-  `registry-cold-storage/`. The essential SQL is in the appendix.
+  `registry-cold-storage/`. The appendix gives the current measurement SQL.
 
 Commands (`$TMPDIR` is the stage scratch directory, `$E` the retained script copy):
 
@@ -230,17 +230,18 @@ superseded, which reads by id: `sqliteRegistryStore.ts:3562-3568`, `:3938`,
 in `runReaperCycle` (`src/lib/reaperRuntime.ts:579`). It runs under
 `registry.deliveryWrite({ label: "registry.retire" })` through a new
 `AgentRegistry.retireSupersededArchive()`, which calls
-`SqliteRegistryStore.retireSupersededArchive()`. Both start with
+`SqliteAgentRegistryStore.retireSupersededArchive()`. Both use
 `assertStateStartupMutation(path.dirname(filename), "agent registry archive retirement")`,
 as `archiveInactive` does (`sqliteRegistryStore.ts:3223`). The pass does nothing
 until an exact file-bound list has been approved (see Hand-off).
 
 **Schema.** Installed inside `installRegistryArchive`'s startup transaction:
 
-- `registry_archive_retirements(id INTEGER PRIMARY KEY, collection TEXT NOT NULL, bytes INTEGER NOT NULL, observed_at INTEGER NOT NULL)`
-  holds the versions observed and waiting out the grace period.
-- `registry_archive_retirement_state(key TEXT PRIMARY KEY, value INTEGER NOT NULL)`
-  holds the observe cursor.
+- `registry_archive_decision` holds the current generation and marker.
+- `registry_archive_members` keys each immutable fingerprint, byte count and
+  observation time by generation and ID. The due index covers
+  `(generation,observed_at,id)`. The old `registry_archive_retirements` and
+  `registry_archive_retirement_state` tables grant no authority.
 - `registry_archive_retirement_totals(collection TEXT PRIMARY KEY, retired INTEGER NOT NULL, bytes INTEGER NOT NULL)`.
 - `CREATE INDEX registry_cold_archive ON registry_cold(archive_id)`. Measured
   need: the store runs with `foreign_keys = ON`
@@ -249,57 +250,50 @@ until an exact file-bound list has been approved (see Hand-off).
   163,118 mappings: 13.7 ms per deleted row, 3.4 s per 250-row batch. With it,
   0.365 ms.
 - `registry_archive_immutable_delete` is replaced under the same name by a
-  guarded trigger. It aborts unless the version is in the ledger **and** no
-  mapping names it. A live version therefore cannot be deleted by any caller,
-  whatever its SQL. The update trigger stays as it is.
+  guarded trigger. It requires a member marked for deletion in the current
+  transaction, no referencing mapping and order below the collection maximum.
+  The update trigger stays as it is.
 
 The installed-schema check compares object names only
 (`registryArchiveSchemaInstalled`, `sqliteRegistryStore.ts:75-97`). The new
 tables are what make an upgraded file read as not yet installed, so the trigger
-replacement runs exactly once, together with them. Older releases keep the
-guarded trigger, because they only run `CREATE TRIGGER IF NOT EXISTS`; they
-never retire anything. The retirement step refuses to run while the installed
-trigger text is not the guarded one.
+replacement runs together with them. Retirement verifies the installed
+trigger text before modifying the queue.
 
-**Eligibility.** One exported predicate, named in code beside the archive
-candidate rules (`registryArchive.ts`):
+**Eligibility.** `SUPERSEDED_ARCHIVE` in `registryArchiveRetirement.ts` applies
+the following predicate.
 
 ```sql
 NOT EXISTS (SELECT 1 FROM registry_cold c
-            WHERE c.collection=a.collection AND c.row_key=a.row_key AND c.archive_id=a.id)
+            WHERE c.archive_id=a.id)
 AND a.row_order < (SELECT MAX(r.row_order) FROM registry_rows r WHERE r.collection=a.collection)
 ```
 
 The second clause keeps each collection's order high-water mark, so row-order
 allocation (`sqliteRegistryStore.ts:6218-6224`) never reuses a value. On the copy
-it keeps 0 versions. Query plans on the full schema: the dry-run walks
-`registry_archive_order`, the observe step seeks the primary key (`rowid>?`), the
-mapping check uses `sqlite_autoindex_registry_cold_1`, and the high-water mark
-uses the covering `registry_rows_collection_order`. Product code must use
+it kept 0 versions. The mapping lookup uses `registry_cold_archive(archive_id)`
+even for a different collection or key. Each physical version counts once
+regardless of duplicate references. The collection maximum has the covering
+index `registry_rows_collection_order`. Product code must use
 `length(CAST(value_json AS BLOB))`. The prototype's `octet_length` needs SQLite
 3.43, and macOS ships 3.39 (`AGENTS.md`).
 
-**Observe step.** Eligibility only ever grows: a version, once unmapped, stays
-unmapped. Observation therefore runs in a read transaction, outside the write
-lock, as the archive candidates do (`registryArchive.ts:187-197`). It examines at
-most 2,000 existing archive rows after the persisted cursor (`id > cursor
-ORDER BY id LIMIT 2000`) and records only eligible listed versions with `observed_at` in a
-short write. The bound counts existing rows examined, including retained rows;
-deleted AUTOINCREMENT gaps do not consume the page or delay discovery. The
-cursor advances to the last examined id and wraps when the page is short or
-empty. The prototype counted eligible rows found, and a cycle with nothing to
-find then held the lock for 620 ms. Newly superseded versions require another approved list.
+**Observe step.** The worker reads up to 2,000 unobserved members of the
+active generation in ID order. Under the SQLite writer it checks the marker
+and generation again, validates eligibility and hashes the current ID,
+collection, key, order and value. A mismatch drops the member. A match gets
+its first observation time once. An exhausted generation takes no writer.
+Newly superseded versions require another approved list.
 
 **Retire step.** In each `BEGIN IMMEDIATE` transaction:
 
-1. Take up to 250 ledger rows with `observed_at` older than the grace period
-   (default one hour).
-2. Recheck membership in the approved list and eligibility. The trigger checks eligibility again.
+1. Select up to 250 members observed at least one hour ago in this generation.
+2. Recheck the fingerprint and eligibility. The trigger checks eligibility again.
 3. Delete the versions, add them to the totals, and drop the ledger rows.
 
 At most four such transactions run per reaper cycle, with a yield to the event
 loop between them. Nothing visible changes, so the step writes no
-`registry_changes` entry and does not bump the revision. Measured on the copy
+`registry_changes` entry and does not bump the revision. The historical prototype ran on the copy
 with batches of 250: delete lock p50 42.3 ms, p99 104.9 ms, max 147.1 ms over
 1,282 batches; observe lock p99 12.5 ms. The archive pass keeps 250 rows per pass
 because 1,000 rows held the lock about 160 ms idle and 0.8 s loaded
@@ -338,7 +332,7 @@ registry read-only. It prints a report:
 - B1 and B2 counts and bytes, read-only;
 - the report's SHA-256.
 
-It takes 6.0 s on the copy and writes nothing.
+The historical prototype took 6.0 s on the copy.
 
 ## Categories that need a separate decision (measured only)
 
@@ -422,7 +416,7 @@ Then create superseded versions three ways:
 **Which branch must fail.** Dropping the mapping clause makes the trigger refuse,
 so the apply fails; with the trigger also removed, check 1 fails. Ignoring the
 grace makes the held-view case delete inside the grace and fail. Not persisting
-the cursor or the ledger makes the restart's totals disagree with the dry run.
+the generation and observations makes the restart's totals disagree with the dry run.
 Throwing a plain `Error` for a missing version fails the held-view case.
 
 Prototype demonstration on the copy: the first apply was killed with `SIGKILL`
@@ -444,16 +438,17 @@ pending). A dry run on the killed file reported 320,490 eligible and totals of
      production installation (read-only). On the copy it reported 321,240
      versions and 543,975,136 payload bytes, about 817 MB less per hourly backup,
      plus B1 = 27,398 rows / 34.3 MB and B2 = 32,376 owners / 326 MB.
-  2. Present the report to the operator. Category A is approved by its report
-     digest: `--approve <sha256>` writes
-     `$STATE/registry-archive-retirement.json`, holding the file identity and
-     approved report with exact ID ranges, grace and per-cycle cap. The
-     reaper may retire only listed versions. Removing the file stops it.
+  2. Present the report to the operator. After explicit approval,
+     `--approve <sha256>` compares the reviewed predecessor under the same
+     SQLite writer as deletion. Only a committed generation with its matching
+     file marker authorizes the listed fingerprints. Use `--revoke` for a
+     coordinated withdrawal. Leave the marker in place. See the
+     [operator procedure](../registry-archive-retirement.md).
   3. Verify on production across the next 24 hours:
      - hourly backup sizes, which should fall by the reported amount after the
        backlog clears;
-     - the `registry.retire` spans in the loop monitor during busy hours, with a
-       per-transaction p99 bound of 150 ms;
+     - the inventory worker's `registry.retire` transaction samples during
+       busy hours, with a per-transaction p99 bound of 150 ms and separate waits;
      - the dry-run totals against the retired totals.
   B1 and B2 stay off until a separately approved list exists.
 
@@ -489,10 +484,14 @@ pending). A dry run on the killed file reported 320,490 eligible and totals of
 
 ## Appendix: measurement SQL
 
+The historical prototype also matched collection and key. Current measurement
+and retention protect any mapping by ID, including a mismatched one.
+
 ```sql
 -- live vs superseded archive versions per collection
 SELECT a.collection, COUNT(*),
-  SUM(EXISTS (SELECT 1 FROM registry_cold k WHERE k.collection=a.collection AND k.row_key=a.row_key AND k.archive_id=a.id)) AS live,
+  SUM(EXISTS (SELECT 1 FROM registry_cold k WHERE k.archive_id=a.id)) AS live,
+  SUM(NOT EXISTS (SELECT 1 FROM registry_cold k WHERE k.archive_id=a.id)) AS superseded,
   SUM(length(CAST(a.value_json AS BLOB))) AS bytes
 FROM registry_archive a GROUP BY a.collection;
 -- hot vs compatibility copies

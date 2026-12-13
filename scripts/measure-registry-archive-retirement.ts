@@ -2,9 +2,9 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizeRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, normalizeRegistry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
-import { archiveRetirementReport, RETIREMENT_GRACE_MS } from "@/lib/agent/registryArchiveRetirement";
+import { archiveRetirementReport, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS } from "@/lib/agent/registryArchiveRetirement";
 import { approveFixture, preservation, RETIREMENT_NOW, retirementFixture } from "@/lib/agent/registryArchiveRetirement.fixture";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 
@@ -63,13 +63,13 @@ try {
             count(*)-count(r.row_key) AS deleted
           FROM registry_archive a LEFT JOIN registry_rows r USING(collection,row_key)
           LEFT JOIN registry_cold c USING(collection,row_key)
-          WHERE a.collection=? AND c.archive_id IS NOT a.id`).get(collection)!;
+          WHERE a.collection=? AND NOT EXISTS (SELECT 1 FROM registry_cold k WHERE k.archive_id=a.id)`).get(collection)!;
         if (split.replaced!==replaced || split.promoted!==promoted || split.deleted!==deleted) {
           throw new Error(`unexpected superseded history for ${collection}`);
         }
       }
     })();
-    console.log("fixture seeded");
+    console.error("fixture seeded");
     const identity = databaseFileIdentity(filename);
     const before = archiveRetirementReport(db,identity,RETIREMENT_NOW), preserved = preservation(db);
     const io = () => {
@@ -80,36 +80,56 @@ try {
       const target = path.join(root,name); const start = io();
       db.run("VACUUM INTO ?",[target]);
       const copy = new Database(target);
-      try { copy.run("PRAGMA journal_mode=DELETE");
-        if (JSON.stringify(copy.query("PRAGMA integrity_check").all()) !== '[{"integrity_check":"ok"}]') throw new Error("backup integrity failed");
+      try {
+        copy.run("PRAGMA journal_mode=DELETE");
+        const evidence = preservation(copy);
+        if (JSON.stringify(evidence.integrity) !== '[{"integrity_check":"ok"}]' || evidence.foreignKeys.length
+          || JSON.stringify(evidence)!==JSON.stringify(preserved)) throw new Error("backup preservation failed");
       } finally { copy.close(); }
       const end = io();
       return { fileBytes: fs.statSync(target).size,processWriteBytes: start===null || end===null ? null : end-start };
     };
     const backupBefore = [backup("before-1.sqlite"),backup("before-2.sqlite")];
-    approveFixture(filename);
-    for (let pass=0;pass<1000;pass++) {
-      store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW);
-      await new Promise<void>(resolve => setImmediate(resolve));
-      if ((db.query("SELECT value FROM registry_archive_retirement_state WHERE key='cursor'").get() as { value: number }).value===0) break;
-      if (pass===999) throw new Error("observation did not converge");
-    }
-    const timings: number[] = [];
-    for (let batch=0;batch<10000;batch++) {
-      const start = performance.now();
-      const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS+1);
-      timings.push(performance.now()-start);
-      await new Promise<void>(resolve => setImmediate(resolve));
-      if (!retired) break;
-      if (batch===9999) throw new Error("retirement did not converge");
-    }
+    const writeStart = io();
+    const approval = approveFixture(filename);
+    if (approval.digest!==before.digest) throw new Error("approved report differs from the measured list");
+    let now = RETIREMENT_NOW;
+    const registry = new AgentRegistry(path.join(root,"agent-registry.json"),undefined,undefined,{ sqliteMode:"sqlite",sqliteFilename:filename,now:() => now });
+    const samples = [];
+    try {
+      for (const phase of ["observe","retire"]) {
+        now = RETIREMENT_NOW + (phase==="observe" ? 0 : RETIREMENT_GRACE_MS+1);
+        for (let cycle=0;cycle<10000;cycle++) {
+          const prior = retirementSampleSequence();
+          await registry.retireSupersededArchive();
+          const diagnostic = retirementDiagnostics(prior);
+          if (diagnostic.dropped || !diagnostic.records.length) throw new Error("missing transaction sample");
+          samples.push(...diagnostic.records);
+          const page = store.prepareArchiveRetirement();
+          if (!page || (phase==="observe" && !page.rows.length)) break;
+          if (cycle===9999) throw new Error("retirement did not converge");
+        }
+      }
+    } finally { registry.close(); }
+    const writeEnd = io();
+    const timings = samples.map(row => row.transactionMs);
     if (JSON.stringify(preservation(db))!==JSON.stringify(preserved)) throw new Error("preservation mismatch");
     const after = archiveRetirementReport(db,identity,RETIREMENT_NOW+RETIREMENT_GRACE_MS+1);
     if (after.collections.some(row => row.supersededRows || row.supersededBytes)) throw new Error("superseded history remains");
+    const expected = before.collections.reduce((n,r) => n+r.eligibleRows,0);
+    const expectedBytes = before.collections.reduce((n,r) => n+r.eligibleBytes,0);
+    const total = db.query("SELECT SUM(retired) AS rows,SUM(bytes) AS bytes FROM registry_archive_retirement_totals").get();
+    if (JSON.stringify(total)!==JSON.stringify({rows:expected,bytes:expectedBytes})
+      || samples.reduce((sum,row) => sum+row.retired,0)!==expected) throw new Error("retired totals mismatch");
+    for (const row of before.collections) {
+      const actual = after.retired.find(item => item.collection===row.collection);
+      if ((actual?.retired ?? 0)!==row.eligibleRows || (actual?.bytes ?? 0)!==row.eligibleBytes) throw new Error(`totals mismatch for ${row.collection}`);
+    }
     const backupAfter = [backup("after-1.sqlite"),backup("after-2.sqlite")];
     timings.sort((a,b) => a-b);
     console.log(JSON.stringify({ fixture: "Synthetic production distribution; no production input",before,after,
-      backupBefore,backupAfter,preservation: preserved,
-      batchMs: { count: timings.length,p50: timings[Math.floor(timings.length*.5)],p99: timings[Math.floor(timings.length*.99)],max: timings.at(-1) } },null,2));
+      backupBefore,backupAfter,preservation: preserved,samples,
+      maintenanceWriteBytes: writeStart===null || writeEnd===null ? null : writeEnd-writeStart,
+      batchMs: { count: timings.length,p50: timings[Math.ceil(timings.length*.5)-1],p99: timings[Math.ceil(timings.length*.99)-1],max: timings.at(-1) } },null,2));
   } finally { db.close(); store.close(); templates.close(); }
 } finally { fs.rmSync(root,{ recursive: true,force: true }); }

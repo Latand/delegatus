@@ -8,8 +8,9 @@ import { registryRowProjection, SqliteAgentRegistryStore } from "./sqliteRegistr
 import { installRegistryArchive } from "./registryArchive";
 import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/currentDatabase";
 import { backupsDue, runBackupPass } from "@/lib/state/durability";
+import { minimumSqliteLibrary } from "@/lib/state/minimumSqlite.fixture";
 import { pinnedPathsFor } from "@/lib/scanner";
-import { archiveRetirementReport, installArchiveRetirement, observeSupersededArchive, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "./registryArchiveRetirement";
+import { archiveRetirementReport, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "./registryArchiveRetirement";
 import { approveFixture, preservation, replayAnswers, RETIREMENT_NOW, retirementFixture } from "./registryArchiveRetirement.fixture";
 
 const roots: string[] = [];
@@ -36,8 +37,9 @@ function child(filename: string, mode: string) {
   const version = new Database(":memory:");
   const minimum = String(version.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()?.version).startsWith("3.39."); version.close();
   const preload = minimum ? ["--preload",path.join(import.meta.dir,"../state/minimumSqlite.preload.ts")] : [];
-  const process = Bun.spawn([Bun.which("bun")!,...preload,path.join(import.meta.dir,"registryArchiveRetirement.fixture.ts"),filename,mode],{ env: { ...Bun.env },stdout: "pipe",stderr: "pipe" });
-  return Promise.all([process.exited,new Response(process.stdout).text(),new Response(process.stderr).text()]);
+  const env = minimum ? { ...Bun.env,LLV_MINIMUM_SQLITE_LIBRARY:minimumSqliteLibrary(),RETIREMENT_REQUIRE_MINIMUM:"1" } : { ...Bun.env };
+  const worker = Bun.spawn([process.execPath,...preload,path.join(import.meta.dir,"registryArchiveRetirement.fixture.ts"),filename,mode],{ env,stdout: "pipe",stderr: "pipe" });
+  return Promise.all([worker.exited,new Response(worker.stdout).text(),new Response(worker.stderr).text()]);
 }
 
 test("dry run is read-only, counts logical cold rows once, and requires a valid separate approval", () => {
@@ -54,10 +56,10 @@ test("dry run is read-only, counts logical cold rows once, and requires a valid 
   expect(preservation(db)).toEqual(before);
   for (const value of [{}, { category: "B1" }, { category: "A",digest: "invalid" }]) {
     fs.writeFileSync(retirementApprovalFile(filename),JSON.stringify(value));
-    expect(retirementApproval(filename)).toBeNull();
+    expect(retirementApproval(db)).toBeNull();
     expect(store.prepareArchiveRetirement()).toBeUndefined();
   }
-  approveFixture(filename); expect(retirementApproval(filename)).not.toBeNull();
+  approveFixture(filename); expect(retirementApproval(db)).not.toBeNull();
   const valid = JSON.parse(fs.readFileSync(retirementApprovalFile(filename),"utf8"));
   const legacy = { category: "A",digest: valid.digest,databaseIdentity: valid.databaseIdentity,
     graceMs: RETIREMENT_GRACE_MS,batchSize: 250,cycleBatches: 4 };
@@ -65,11 +67,11 @@ test("dry run is read-only, counts logical cold rows once, and requires a valid 
   expect(store.prepareArchiveRetirement()).toBeUndefined();
   expect(store.retireSupersededArchive()).toBe(0);
   for (const patch of [
-    { ranges: undefined },{ ranges: [[1,802]] },{ scope: "recurring" },{ digest: "a".repeat(64) },
+    { generation: undefined },{ ranges: [[1,802]] },{ scope: "recurring" },{ digest: "a".repeat(64) },
     { graceMs: 0 },{ batchSize: 251 },{ cycleBatches: 5 },{ databaseIdentity: "another-file" },
   ]) {
     fs.writeFileSync(retirementApprovalFile(filename),JSON.stringify({ ...valid,...patch }));
-    expect(retirementApproval(filename)).toBeNull();
+    expect(retirementApproval(db)).toBeNull();
   }
 });
 
@@ -97,27 +99,114 @@ test("grace, immutable mapped versions, high-water marks and atomic rollback are
   expect(db.query("SELECT MAX(seq) AS n FROM registry_changes").get()).toEqual(journal);
   db.run("INSERT INTO registry_archive(collection,row_key,value_json,row_order) VALUES ('receipts','high-water','{}',999999)");
   expect(archiveRetirementReport(db,null,RETIREMENT_NOW).collections.some(r => r.highWaterRows>0)).toBe(true);
-  expect(observeSupersededArchive(db,retirementApproval(filename)!).rows.some(r => r.id === Number(db.query<{ id: number }, []>("SELECT last_insert_rowid() AS id").get()?.id))).toBe(false);
+  expect(observeSupersededArchive(db,retirementApproval(db)!)).toBeUndefined();
 });
 
-test("replacing a wider grant fences a prepared page and its already due rows", () => {
+for (const withdraw of ["narrow","revoke"] as const) {
+  test(`a paused wide publisher and a prepared page lose to ${withdraw} across restart`, async () => {
+    const { filename,db,store } = fixture(8);
+    db.run("INSERT INTO registry_archive VALUES (801,'receipts','first','{}',1),(802,'receipts','second','{}',900)");
+    const maximum = (order: number) => db.run("UPDATE registry_rows SET row_order=? WHERE collection='receipts' AND row_key='retention-launch-0'",[order]);
+    maximum(901);
+    approveFixture(filename);
+    const wide = store.prepareArchiveRetirement()!;
+    store.retireSupersededArchive(wide,RETIREMENT_NOW);
+    const report = archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW);
+    // Barrier after staging and before the publication transaction.
+    const resume = prepareRetirementDecision(db,report.digest,RETIREMENT_NOW);
+    maximum(10);
+    if (withdraw === "narrow") approveFixture(filename);
+    else publishRetirement(db,null);
+    const decision = fs.readFileSync(retirementApprovalFile(filename),"utf8");
+    maximum(901);
+    expect(resume).toThrow("decision changed");
+    expect(fs.readFileSync(retirementApprovalFile(filename),"utf8")).toBe(decision);
+    expect(store.retireSupersededArchive(wide,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBe(0);
+    if (withdraw === "revoke") {
+      expect(await child(filename,"resume")).toEqual([0,"",""]);
+      expect(db.query("SELECT id FROM registry_archive WHERE id>=801 ORDER BY id").all()).toEqual([{id:801},{id:802}]);
+      maximum(10);
+      approveFixture(filename);
+      maximum(901);
+    }
+    expect(store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBe(0);
+    expect(await child(filename,"observe")).toEqual([0,"",""]);
+    expect(await child(filename,"resume")).toEqual([0,"",""]);
+    expect(db.query("SELECT id FROM registry_archive WHERE id>=801").all()).toEqual([{id:802}]);
+  },30_000);
+}
+
+test("a failed decision commit after marker replacement disables both generations across restart", async () => {
   const { filename,db,store } = fixture(8);
   approveFixture(filename);
-  const narrow = fs.readFileSync(retirementApprovalFile(filename));
-  db.run("INSERT INTO registry_archive(id,collection,row_key,value_json,row_order) VALUES (802,'receipts','later','{}',1)");
-  approveFixture(filename);
-  const wide = store.prepareArchiveRetirement()!;
-  expect(wide.rows.map(row => row.id)).toContain(802);
-  fs.writeFileSync(retirementApprovalFile(filename),narrow);
-  expect(store.retireSupersededArchive(wide,RETIREMENT_NOW)).toBe(0);
-  expect(db.query("SELECT id FROM registry_archive_retirements WHERE id=802").get()).toBeNull();
-  approveFixture(filename);
   store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW);
-  expect(db.query("SELECT id FROM registry_archive_retirements WHERE id=802").get()).toEqual({ id: 802 });
-  fs.writeFileSync(retirementApprovalFile(filename),narrow);
-  expect(store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBeGreaterThan(0);
-  expect(db.query("SELECT id FROM registry_archive WHERE id=802").get()).toEqual({ id: 802 });
+  const previous = retirementApproval(db)!;
+  const before = eligible(db);
+  db.run("CREATE TABLE refusal (id INTEGER REFERENCES registry_archive(id) DEFERRABLE INITIALLY DEFERRED)");
+  db.run(`CREATE TRIGGER refuse_decision AFTER INSERT ON registry_archive_decision
+    BEGIN INSERT INTO refusal VALUES (-1); END`);
+  expect(() => publishRetirement(db,null)).toThrow(/foreign key/i);
+  if (db.inTransaction) db.exec("ROLLBACK");
+  expect(db.query("SELECT generation FROM registry_archive_decision").get()).toEqual({ generation:previous.generation });
+  expect(JSON.parse(fs.readFileSync(retirementApprovalFile(filename),"utf8")).active).toBe(false);
+  expect(retirementApproval(db)).toBeNull();
+  expect(await child(filename,"resume")).toEqual([0,"",""]);
+  expect(eligible(db)).toEqual(before);
+  db.run("DROP TRIGGER refuse_decision");
+  approveFixture(filename);
+  expect(store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS)).toBe(0);
+  expect(eligible(db)).toEqual(before);
 });
+
+for (const first of ["batch","withdrawal"]) for (const change of ["revoke","narrow"]) {
+  test(`${change} and due 801/802 serialize across restart, first commit is ${first}`, async () => {
+    const { filename,db,store } = fixture(8);
+    db.run("PRAGMA busy_timeout=0");
+    db.run("INSERT INTO registry_archive VALUES (801,'receipts','first','{}',1),(802,'receipts','second','{}',900)");
+    const maximum = (order: number) => db.run("UPDATE registry_rows SET row_order=? WHERE collection='receipts' AND row_key='retention-launch-0'",[order]);
+    maximum(901);
+    approveFixture(filename);
+    const page = store.prepareArchiveRetirement()!;
+    store.retireSupersededArchive(page,RETIREMENT_NOW);
+    if (change==="narrow") maximum(10);
+    const reviewed = change==="narrow" ? archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW).digest : null;
+    const withdraw = prepareRetirementDecision(db,reviewed,RETIREMENT_NOW);
+    maximum(901);
+    const ids = (connection: Database) => connection.query("SELECT id FROM registry_archive WHERE id IN (801,802) ORDER BY id").all();
+    const both = [{id:801},{id:802}];
+    expect(ids(db)).toEqual(both);
+    const owner = store as unknown as { db: Database };
+    const writer = owner.db;
+    let blocked = 0;
+    // Intercept the next statement on the actual writer after the first DELETE.
+    owner.db = new Proxy(writer,{
+      get(target,key) {
+        if (key === "query" && target.inTransaction && !blocked && ids(target).length === 1) {
+          expect(ids(target)).toEqual([{id:802}]);
+          expect(ids(db)).toEqual(both);
+          expect(withdraw).toThrow(/locked|busy/i);
+          expect(retirementApproval(db)?.generation).toBe(page.generation);
+          blocked++;
+        }
+        return Reflect.get(target,key);
+      },
+    });
+    try {
+      if (first === "withdrawal") withdraw();
+      const count = store.retireSupersededArchive(page,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
+      expect(count).toBe(first === "batch" ? page.rows.length : 0);
+      expect(blocked).toBe(first === "batch" ? 1 : 0);
+      if (first === "batch") {
+        expect(ids(db)).toEqual([]);
+        withdraw();
+      }
+    } finally { owner.db = writer; }
+    expect(retirementApproval(db)?.digest ?? null).toBe(reviewed);
+    expect(await child(filename,"observe")).toEqual([0,"",""]);
+    expect(await child(filename,"resume")).toEqual([0,"",""]);
+    expect(ids(db)).toEqual(first === "batch" ? [] : change==="narrow" ? [{id:802}] : both);
+  },30_000);
+}
 
 test("a fresh reaper preserves later versions and versions excluded at approval by the order fence", async () => {
   const { filename,db } = fixture(8);
@@ -126,11 +215,11 @@ test("a fresh reaper preserves later versions and versions excluded at approval 
   db.run("INSERT INTO registry_archive(id,collection,row_key,value_json,row_order) VALUES (802,'receipts','later','{}',1)");
   db.run("UPDATE registry_rows SET row_order=901 WHERE collection='receipts' AND row_key='retention-launch-0'");
   expect(await child(filename,"observe")).toEqual([0,"",""]);
-  expect(db.query("SELECT id FROM registry_archive_retirements WHERE id>=799").all()).toEqual([{ id: 801 }]);
+  expect(db.query("SELECT id FROM registry_archive_members WHERE observed_at>=0 AND id>=799").all()).toEqual([{ id: 801 }]);
   for (const mode of ["resume","observe","resume"]) {
     expect(await child(filename,mode)).toEqual([0,"",""]);
     expect(db.query("SELECT id FROM registry_archive WHERE id>=799 ORDER BY id").all()).toEqual([{ id: 799 },{ id: 802 }]);
-    expect(db.query("SELECT id FROM registry_archive_retirements WHERE id>=799").all()).toEqual([]);
+    expect(db.query("SELECT id FROM registry_archive_members WHERE observed_at>=0 AND id>=799").all()).toEqual([]);
   }
 },30_000);
 
@@ -139,12 +228,12 @@ test("SIGKILL after the second committed batch resumes the durable ledger and pr
   const expected = eligible(db), before = preservation(db), replay = await replayAnswers(filename,160);
   for (const name of ["pending","openOwners","uncertainOwners","openReceipts","switches","intents","compactions"] as const) expect(before[name].count).toBeGreaterThan(0);
   expect(await child(filename,"observe")).toEqual([0,"",""]);
-  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_retirements").get() as { n: number }).n).toBe(expected.rows);
+  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE observed_at>=0").get() as { n: number }).n).toBe(expected.rows);
   const killed = await child(filename,"kill"); expect(killed[0]).toBe(137);
   expect(killed[2]).toBe("");
   const retired = db.query<{ n: number }, []>("SELECT SUM(retired) AS n FROM registry_archive_retirement_totals").get()!.n;
   expect(retired).toBe(14);
-  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_retirements").get() as { n: number }).n+retired).toBe(expected.rows);
+  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE observed_at>=0").get() as { n: number }).n+retired).toBe(expected.rows);
   expect(preservation(db)).toEqual(before);
   expect(await child(filename,"complete")).toEqual([0,"",""]);
   expect(eligible(db)).toEqual({ rows: 0,bytes: 0 });
@@ -203,6 +292,26 @@ test("restoring a backup expires an old mutable snapshot and keeps same-instance
     await new Promise<void>(resolve => setImmediate(resolve));
   }
   expect(() => held.receipts[old.launchId]).toThrow(DatabaseReplacedError);
+});
+
+test("one mismatched mapping or several protect a physical version exactly once", () => {
+  const { filename,db,store } = fixture(8);
+  const report = () => archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW);
+  const before = report();
+  const receipts = before.collections.find(row => row.collection==="receipts")!;
+  db.run("INSERT INTO registry_archive VALUES (801,'receipts','former','{}',1)");
+  expect(report().catchUpDigest).not.toBe(before.catchUpDigest);
+  for (const key of ["alias-1","alias-2"]) {
+    db.run("INSERT INTO registry_cold VALUES ('other',?,801)",[key]);
+    const mapped = report();
+    expect(mapped.catchUpDigest).toBe(before.catchUpDigest);
+    expect(mapped.collections.find(row => row.collection==="receipts")).toEqual({
+      ...receipts,liveArchiveBytes:receipts.liveArchiveBytes+2,
+    });
+  }
+  approveFixture(filename);
+  expect(store.prepareArchiveRetirement()!.rows.some(row => row.id===801)).toBe(false);
+  expect(() => db.run("DELETE FROM registry_archive WHERE id=801")).toThrow("retained");
 });
 
 test("duplicate cold mappings share one archive fetch and stay readable after restart and retirement", () => {
@@ -404,18 +513,10 @@ test("sparse AUTOINCREMENT history counts retained rows and resumes across a pro
   installArchiveRetirement(db);
   approveFixture(filename);
 
-  const page = observeSupersededArchive(db,retirementApproval(filename)!);
-  expect(page.rows).toEqual([]);
-  expect(page.nextCursor).toBe(2_019_000_000);
-  expect(db.query("SELECT COUNT(*) AS n FROM registry_archive_retirements").get()).toEqual({ n: 0 });
-  const store = new SqliteAgentRegistryStore(filename,{
-    initialSnapshot: () => { throw new Error("sparse retirement fixture must already be imported"); },
-    normalize: normalizeRegistry,
-  }); handles.push(store);
-  store.retireSupersededArchive(page,RETIREMENT_NOW); // Persist the page before the reader process restarts.
-  expect(observeSupersededArchive(db,retirementApproval(filename)!).cursor).toBe(2_019_000_000);
+  const page = observeSupersededArchive(db,retirementApproval(db)!)!;
+  expect(page.rows.map(r => r.id)).toEqual([2_020_000_000]);
   expect(await child(filename,"observe")).toEqual([0,"",""]);
-  expect(db.query("SELECT id FROM registry_archive_retirements").all()).toEqual([{ id: 2_020_000_000 }]);
+  expect(db.query("SELECT id FROM registry_archive_members WHERE observed_at>=0").all()).toEqual([{ id: 2_020_000_000 }]);
   expect(db.query("SELECT COUNT(*) AS n FROM registry_archive").get()).toEqual({ n: 2_001 });
 });
 
@@ -425,15 +526,15 @@ test("revoking approval during writer admission or after a committed batch stops
   const original = registry.deliveryWrite.bind(registry);
   const before = db.query("SELECT * FROM registry_archive_retirement_state").all();
   const admission = spyOn(registry,"deliveryWrite").mockImplementation(async (label,write) => {
-    fs.unlinkSync(retirementApprovalFile(filename)); return original(label,write);
+    publishRetirement(db,null); return original(label,write);
   });
   expect(await registry.retireSupersededArchive()).toBe(0);
   expect(db.query("SELECT * FROM registry_archive_retirement_state").all()).toEqual(before);
   admission.mockRestore(); approveFixture(filename,1);
   expect(await child(filename,"observe")).toEqual([0,"",""]);
-  db.run("UPDATE registry_archive_retirements SET observed_at=0");
+  db.run("UPDATE registry_archive_members SET observed_at=0 WHERE observed_at IS NOT NULL");
   const afterBatch = spyOn(registry,"deliveryWrite").mockImplementation(async (label,write) => {
-    const result = await original(label,write); fs.rmSync(retirementApprovalFile(filename),{ force: true }); return result;
+    const result = await original(label,write); publishRetirement(db,null); return result;
   });
   try { expect(await registry.retireSupersededArchive()).toBe(1); }
   finally { afterBatch.mockRestore(); }
@@ -446,7 +547,7 @@ test("mapped and high-water versions cannot retire after observation, and a miss
   const candidate = observation.rows[0]!;
   db.run("INSERT INTO registry_cold(collection,row_key,archive_id) VALUES ('damaged','identity',?)",[candidate.id]);
   store.retireSupersededArchive(observation,RETIREMENT_NOW);
-  expect(db.query("SELECT id FROM registry_archive_retirements WHERE id=?").get(candidate.id)).toBeNull();
+  expect(db.query("SELECT id FROM registry_archive_members WHERE id=?").get(candidate.id)).toBeNull();
   db.run("INSERT OR IGNORE INTO registry_archive_retirements VALUES (?,'damaged',0,0)",[candidate.id]);
   expect(() => db.run("DELETE FROM registry_archive WHERE id=?",[candidate.id])).toThrow("retained");
   store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS+1);
@@ -461,14 +562,118 @@ test("mapped and high-water versions cannot retire after observation, and a miss
   expect(db.query("SELECT * FROM registry_archive_retirement_state").all()).toEqual(state);
 });
 
+test("fragmented membership pages allow peer progress and exhaustion takes no writer", async () => {
+  const { root,filename,db,store } = fixture(8);
+  const archive = db.query("INSERT INTO registry_archive VALUES (?,'receipts',?,'{}',1)");
+  const map = db.query("INSERT INTO registry_cold VALUES ('receipts',?,?)");
+  db.transaction(() => {
+    for (let n=0;n<2003;n++) {
+      const id = 10000+n*2;
+      archive.run(id,`old-${n}`);
+      archive.run(id+1,`current-${n}`);
+      map.run(`current-${n}`,id+1);
+    }
+  })();
+  const registry = new AgentRegistry(path.join(root,"agent-registry.json"),undefined,undefined,{ sqliteMode:"sqlite",sqliteFilename:filename });
+  handles.push(registry);
+  const report = archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW);
+  expect(report.ranges.length).toBeGreaterThan(2000);
+  const abandoned = prepareRetirementDecision(db,report.digest,RETIREMENT_NOW);
+  expect(store.prepareArchiveRetirement()).toBeUndefined();
+  approveFixture(filename);
+  expect(abandoned).toThrow("decision changed");
+  expect(db.query("SELECT COUNT(DISTINCT generation) AS n FROM registry_archive_members").get()).toEqual({n:1});
+  const expected = eligible(db).rows;
+  const start = retirementSampleSequence();
+  const reader = new Database(filename,{readonly:true}); handles.push(reader);
+  reader.exec("BEGIN");
+  const count = () => reader.query("SELECT COUNT(*) AS n FROM registry_archive WHERE id>=10000").get();
+  expect(count()).toEqual({n:4006});
+  const original = registry.deliveryWrite.bind(registry);
+  let commits = 0;
+  const admissions = spyOn(registry,"deliveryWrite").mockImplementation(async (label,write) => {
+    const result = await original(label,write);
+    db.transaction(() => db.run("INSERT OR REPLACE INTO registry_archive_retirement_state VALUES ('peer',?)",[++commits])).immediate();
+    return result;
+  });
+  try {
+    for (const size of [2000,expected-2000]) {
+      expect(store.prepareArchiveRetirement()!.rows).toHaveLength(size);
+      expect(await registry.retireSupersededArchive()).toBe(0);
+    }
+    db.run("UPDATE registry_archive_members SET observed_at=0");
+    let removed = 0;
+    for (let cycle=0;cycle<3;cycle++) removed += await registry.retireSupersededArchive();
+    expect(removed).toBe(expected);
+    const samples = retirementDiagnostics(start);
+    expect(samples.records).toHaveLength(commits);
+    expect(samples.records.every(row => row.observed<=2000 && row.due<=250 && !row.failed)).toBe(true);
+    expect(samples.records.reduce((n,row) => n+row.due,0)).toBe(expected);
+    expect(count()).toEqual({n:4006});
+    reader.exec("COMMIT");
+    expect(count()).toEqual({n:2003});
+    expect(store.prepareArchiveRetirement()).toBeUndefined();
+    expect(await registry.retireSupersededArchive()).toBe(0);
+    expect(admissions).toHaveBeenCalledTimes(commits);
+    expect(retirementSampleSequence()).toBe(samples.sequence);
+  } finally { admissions.mockRestore(); }
+},30_000);
+
+test("a contended admission records the wait separately and a rollback gets one failed sample", async () => {
+  const { root,filename,db } = fixture(8);
+  const registry = new AgentRegistry(path.join(root,"agent-registry.json"),undefined,undefined,{ sqliteMode:"sqlite",sqliteFilename:filename });
+  handles.push(registry);
+  approveFixture(filename);
+  const store = (registry as unknown as { sqliteStore:{ tryBeginWrite():boolean } }).sqliteStore;
+  const attempt = store.tryBeginWrite.bind(store);
+  const start = retirementSampleSequence();
+  db.exec("BEGIN IMMEDIATE");
+  const barrier = spyOn(store,"tryBeginWrite").mockImplementation(() => {
+    const acquired = attempt();
+    if (!acquired && db.inTransaction) db.exec("ROLLBACK");
+    return acquired;
+  });
+  try {
+    expect(await registry.retireSupersededArchive()).toBe(0);
+    expect(barrier).toHaveBeenCalledTimes(2);
+  } finally { barrier.mockRestore(); }
+  db.run("UPDATE registry_archive_members SET observed_at=0");
+  db.run("CREATE TRIGGER refuse_batch BEFORE DELETE ON registry_archive BEGIN SELECT RAISE(ABORT,'rollback batch'); END");
+  await expect(registry.retireSupersededArchive()).rejects.toThrow("rollback batch");
+  const { records } = retirementDiagnostics(start);
+  expect(records).toHaveLength(2);
+  expect(records[0]!.waitMs).toBeGreaterThan(0);
+  expect(records[0]!.failed).toBe(false);
+  expect(records[1]).toMatchObject({failed:true,due:1,retired:0});
+  expect(records.every(row => row.transactionMs>=0)).toBe(true);
+  db.run("DROP TRIGGER refuse_batch");
+  expect(await registry.retireSupersededArchive()).toBeGreaterThan(0);
+});
+
+test("diagnostics retain the last 1024 admissions and use nearest-rank transaction p99", () => {
+  const start = retirementSampleSequence();
+  for (let n=1;n<=1025;n++) recordRetirementSample({ waitMs:5000,transactionMs:n,failed:false,observed:0,due:0,retired:0 });
+  const result = retirementDiagnostics(start);
+  expect(result.records).toHaveLength(1024);
+  expect(result.dropped).toBe(1);
+  expect(result.records[0]!.sequence).toBe(start+2);
+  expect(result.p99Ms).toBe(1015);
+  expect(retirementDiagnostics(result.sequence).p99Ms).toBeNull();
+});
+
 test("the real controller admits at most four transactions and 1000 retirements per cycle", async () => {
   const { filename,db } = fixture(600); approveFixture(filename);
   expect(await child(filename,"observe")).toEqual([0,"",""]);
-  db.run("UPDATE registry_archive_retirements SET observed_at=0");
+  db.run("UPDATE registry_archive_members SET observed_at=0 WHERE observed_at IS NOT NULL");
   const registry = new AgentRegistry(path.join(path.dirname(filename),"agent-registry.json"),undefined,undefined,{ sqliteMode: "sqlite",sqliteFilename: filename }); handles.push(registry);
-  const pending = (db.query("SELECT COUNT(*) AS n FROM registry_archive_retirements").get() as { n: number }).n;
+  const pending = (db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE observed_at>=0").get() as { n: number }).n;
   expect(pending).toBeGreaterThan(1000);
+  const start = retirementSampleSequence();
   expect(await registry.retireSupersededArchive()).toBe(1000);
-  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_retirements").get() as { n: number }).n).toBe(pending-1000);
+  const samples = retirementDiagnostics(start);
+  expect(samples.records).toHaveLength(4);
+  expect(samples.records.every(row => !row.failed && row.waitMs>=0)).toBe(true);
+  expect(samples.p99Ms).toBe(Math.max(...samples.records.map(row => row.transactionMs)));
+  expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE observed_at>=0").get() as { n: number }).n).toBe(pending-1000);
   expect(await registry.retireSupersededArchive()).toBe(pending-1000);
 });

@@ -1,3 +1,4 @@
+import { retirementDiagnostics, retirementSampleSequence } from "@/lib/agent/registryArchiveRetirement";
 import { registryLivenessRows, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import fs from "node:fs";
 import path from "node:path";
@@ -642,10 +643,13 @@ export async function runReaperCycle(options: {
   } catch (error) {
     console.error("[reaper] registry archive convergence failed",error);
   }
+  const prior = retirementSampleSequence();
   try {
     await registry.retireSupersededArchive();
   } catch (error) {
     console.error("[reaper] registry archive retirement failed",error);
+  } finally {
+    if (retirementSampleSequence() !== prior) console.info("registry.retire",JSON.stringify(retirementDiagnostics(prior)));
   }
   const cycle: CycleEvidence = { authored: new Set(), scanned: new Map() };
   const report = evaluateReaper(await makeInput(registry, options.files, cycle, now, options.actuation));

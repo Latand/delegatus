@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +8,8 @@ import { performance } from "node:perf_hooks";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { MIGRATION_INTENT_PROGRESS_TIMEOUT_MS } from "@/lib/accounts/migration/intentLiveness";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { approveFixture, preservation, RETIREMENT_NOW } from "@/lib/agent/registryArchiveRetirement.fixture";
+import { RETIREMENT_GRACE_MS, retirementDiagnostics, retirementSampleSequence } from "@/lib/agent/registryArchiveRetirement";
 import { buildMigrationStopFixture } from "@/lib/agent/registry.migrationStop.fixture";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import type { FileEntry } from "@/lib/types";
@@ -94,6 +96,74 @@ test("a sticky owner-authored verdict prevents later full transcript rescans (is
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("approved reaper cycles observe and retire receipt history with intervening peer writes", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),"reaper-approved-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  let now = RETIREMENT_NOW;
+  const seed = () => {
+    const clock = spyOn(Date,"now").mockReturnValue(RETIREMENT_NOW);
+    try {
+      return buildRegistryPerformanceDataset(directory,{
+        ...scaledRegistryPerformanceShape(0.1),receipts:2500,activeEntries:0,workers:0,
+        outstandingReceipts:0,uncertainDeliveries:0,hotTerminalRows:0,
+      });
+    } finally { clock.mockRestore(); }
+  };
+  const { filename } = seed();
+  const registry = new AgentRegistry(path.join(directory,"agent-registry.json"),undefined,undefined,{
+    sqliteMode:"sqlite",sqliteFilename:filename,now:() => now,
+  });
+  const peer = new Database(filename);
+  const original = registry.deliveryWrite.bind(registry);
+  let peerCommits = 0;
+  const admission = spyOn(registry,"deliveryWrite").mockImplementation(async (label,write,correlate) => {
+    const result = await original(label,write,correlate);
+    if (label.label==="registry.retire" && result.acquired) {
+      peer.transaction(() => {
+        const row = peer.query("SELECT value_json FROM registry_records WHERE collection='receipts' AND row_key=?").get(`performance-launch-${peerCommits}`);
+        if (!row) throw new Error("peer lost a reachable receipt");
+        peer.run("INSERT OR REPLACE INTO registry_archive_retirement_state VALUES ('peer',?)",[++peerCommits]);
+      }).immediate();
+    }
+    return result;
+  });
+  try {
+    peer.run(`INSERT INTO registry_archive(collection,row_key,value_json,row_order)
+      SELECT collection,row_key,json_set(value_json,'$.older',1),row_order FROM registry_rows
+      WHERE collection='receipts' ORDER BY row_order LIMIT 1200`);
+    const before = preservation(peer);
+    const replay = () => registry.spawnReceiptForClientAttempt("performance-attempt-12");
+    const receipt = replay();
+    expect(receipt).toBeTruthy();
+    approveFixture(filename);
+    for (const [phase,expected] of [["observe",0],["due",1000],["tail",200],["exhausted",0]] as const) {
+      const prior = retirementSampleSequence();
+      const started = performance.now();
+      await runReaperCycle({ registry,files:[],now,actuation:{
+        runtimeClient:() => null,terminalizeStaleSpawns:async () => ({examined:0,terminalized:[],recovered:[]}),
+      } });
+      const ms = performance.now()-started;
+      const samples = retirementDiagnostics(prior);
+      console.log(JSON.stringify({ probe:"approved-reaper",phase,ms,peerCommits,samples }));
+      expect(samples.dropped).toBe(0);
+      expect(samples.records.every(row => !row.failed)).toBe(true);
+      expect(samples.records.reduce((n,row) => n+row.retired,0)).toBe(expected);
+      if (phase==="observe") expect(samples.records[0]?.observed).toBe(1200);
+      if (phase==="exhausted") expect(samples.records).toHaveLength(0);
+      now += RETIREMENT_GRACE_MS;
+    }
+    expect(peerCommits).toBe(6);
+    expect(preservation(peer)).toEqual(before);
+    expect(replay()).toEqual(receipt);
+  } finally {
+    admission.mockRestore();
+    peer.close();
+    registry.close();
+    fs.rmSync(directory,{recursive:true,force:true});
+  }
+},120_000);
 
 test("a hygiene pass converges a stale migration in a production-shaped SQLite registry", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-migration-scale-"));

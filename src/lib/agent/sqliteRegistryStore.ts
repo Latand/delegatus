@@ -126,7 +126,7 @@ import { sessionKeyId } from "./sessionKey";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
 import { archiveCandidates, archiveInactiveRegistryRows, installRegistryArchive } from "./registryArchive";
-import { observeSupersededArchive, retirementApproval, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
+import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
 
 /** Whether every named table, view, index and trigger exists; a plain read. */
@@ -4210,22 +4210,28 @@ export class SqliteAgentRegistryStore {
 
   prepareArchiveRetirement(): RetirementObservation | undefined {
     if (!this.changesReady) return;
-    const approval = retirementApproval(this.filename);
+    const approval = retirementApproval(this.db);
     if (approval) return observeSupersededArchive(this.db,approval);
   }
 
-  retireSupersededArchive(observation?: RetirementObservation, now = Date.now(), batchIndex = 0): number {
+  archiveRetirementDue(generation: string, now: number) {
+    return retirementDue(this.db,generation,now);
+  }
+
+  retireSupersededArchive(observation?: RetirementObservation, now = Date.now(), batchIndex = 0,
+    generation = observation?.generation, work?: { observed: number; due: number }): number {
     assertStateStartupMutation(path.dirname(this.filename), "agent registry archive retirement");
     const held = this.writerHeld;
     if (!held) this.db.exec("BEGIN IMMEDIATE");
     try {
-      const approval = retirementApproval(this.filename);
-      if (!this.changesReady || !approval || batchIndex >= approval.cycleBatches) {
-        if (!held) this.db.exec("ROLLBACK");
+      const approval = retirementApproval(this.db);
+      if (!this.changesReady || !approval || (generation && approval.generation !== generation) || batchIndex >= RETIREMENT_CYCLE_BATCHES) {
+        this.writerHeld = false;
+        this.db.exec("ROLLBACK");
         return 0;
       }
       this.writerHeld = false;
-      const retired = retireSupersededArchiveBatch(this.db,approval,now,observation);
+      const retired = retireSupersededArchiveBatch(this.db,approval,now,observation,work);
       this.db.exec("COMMIT");
       return retired;
     } catch (error) {
