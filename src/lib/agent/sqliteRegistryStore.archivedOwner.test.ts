@@ -64,6 +64,9 @@ async function checkRearchivedDeliveryOwner(prepared: boolean) {
 
   peer.mutate(file => { file.heldDeliveries[deliveryId]!.contentDigest = "rearchived-delivery-digest"; }, false);
   expect(archivedVersion(dataset.filename, "heldDeliveries", deliveryId)).toBeNull();
+  const promoted = reader.snapshot();
+  expect(promoted.file.deliveryOperationOwners[operationId]!.contentDigest).toBe("rearchived-delivery-digest");
+  expect(held.file.deliveryOperationOwners[operationId]!.contentDigest).toBe(previousDigest);
   expect(peer.archiveInactive(10_000)).toBeGreaterThan(0);
   const currentDeliveryVersion = archivedVersion(dataset.filename, "heldDeliveries", deliveryId);
   expect(typeof currentDeliveryVersion).toBe("number");
@@ -101,6 +104,36 @@ async function checkHeldColdSnapshotAfterDatabaseReplacement(prepared: boolean) 
   expect(heldFirst.file.deliveryOperationOwners[operationId]).toBeDefined();
   expect(heldCached.file.deliveryOperationOwners[operationId]).toBeDefined();
 }
+
+test("settled owners beyond the stamped cache survive unrelated commits without archive reads", () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const data = buildRegistryPerformanceDataset(directory(), shape);
+  let reads = 0, parses = 0;
+  const store = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("fixture already imported"); }, normalize: normalizeRegistry,
+    onRowPayloadRead: (collection, n) => { if (collection === "deliveryOperationOwners") reads += n; },
+    onRowPayloadParse: (collection, n) => { if (collection === "deliveryOperationOwners") parses += n; },
+  });
+  stores.push(store);
+  const peer = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("fixture already imported"); }, normalize: normalizeRegistry,
+  });
+  stores.push(peer);
+  const keys = [data.coldOperationIds[0]!, ...Array.from({ length: 160 },
+    (_, i) => `performance-operation-${shape.heldDeliveries + i}`)];
+  const held = store.snapshot().file;
+  reads = parses = 0;
+  const expected = keys.map(key => held.deliveryOperationOwners[key]!.settledAt);
+  expect(reads).toBe(keys.length);
+  expect(parses).toBe(keys.length);
+  const changed = data.pendingDeliveryIds[0]!;
+  peer.mutate(file => { file.heldDeliveries[changed]!.text = "unrelated change"; }, false);
+  const next = store.snapshot().file;
+  expect(next.heldDeliveries[changed]!.text).toBe("unrelated change");
+  reads = parses = 0;
+  expect(keys.map(key => next.deliveryOperationOwners[key]!.settledAt)).toEqual(expected);
+  expect([reads, parses]).toEqual([0, 0]);
+});
 
 test("writer snapshots refresh archived owner defaults after delivery re-archive", async () => {
   await checkRearchivedDeliveryOwner(false);

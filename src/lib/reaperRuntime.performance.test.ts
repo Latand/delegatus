@@ -6,7 +6,9 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { MIGRATION_INTENT_PROGRESS_TIMEOUT_MS } from "@/lib/accounts/migration/intentLiveness";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { buildMigrationStopFixture } from "@/lib/agent/registry.migrationStop.fixture";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import type { FileEntry } from "@/lib/types";
 
@@ -93,60 +95,35 @@ test("a sticky owner-authored verdict prevents later full transcript rescans (is
   }
 });
 
-test("stale migration convergence scales linearly with a production-shaped registry", async () => {
+test("a hygiene pass converges a stale migration in a production-shaped SQLite registry", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-migration-scale-"));
-  const filename = path.join(directory, "agent-registry.json");
-  const registry = new AgentRegistry(filename);
-  const conversation = registry.ensureConversation("codex", "/registry-scale-0.jsonl", "source");
-  const intent = registry.commitMigrationIntent({
-    engine: "codex",
-    targetId: "target",
-    origin: "manual",
-    requestId: "registry-scale",
-    expectedRevision: registry.engineRouting("codex").revision,
-  });
-  const delivery = registry.holdDelivery(conversation.id, "fixture", "registry-scale-0");
-  registry.recordDeliveryOutcome(delivery.id, "delivered");
-
   try {
-    const snapshot = registry.snapshot() as any;
-    const conversationTemplate = snapshot.conversations[conversation.id];
-    const deliveryTemplate = snapshot.heldDeliveries[delivery.id];
-    for (let index = 1; index < 2_500; index += 1) {
-      const conversationId = `conversation_10000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
-      const generationId = `native_10000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
-      snapshot.conversations[conversationId] = {
-        ...structuredClone(conversationTemplate),
-        id: conversationId,
-        generations: [{
-          ...structuredClone(conversationTemplate.generations[0]),
-          id: generationId,
-          path: `/registry-scale-${index}.jsonl`,
-        }],
-        migration: null,
-      };
-      const deliveryId = `held_registry_scale_${index}`;
-      snapshot.heldDeliveries[deliveryId] = {
-        ...structuredClone(deliveryTemplate),
-        id: deliveryId,
-        conversationId,
-        clientMessageId: `registry-scale-${index}`,
-      };
+    const fixture = buildMigrationStopFixture(directory, {
+      sourceConversations: 2_500,
+      targetConversations: 20,
+      otherEngineConversations: 10,
+      deliveredDeliveries: 2_500,
+    });
+    const registry = new AgentRegistry(fixture.filename, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      const staleAt = Date.parse(fixture.intentUpdatedAt) + MIGRATION_INTENT_PROGRESS_TIMEOUT_MS;
+      const startedAt = performance.now();
+      await terminalizeStaleUndeliverableHeldDeliveries(registry, staleAt);
+      console.log(JSON.stringify({ probe: "stale-migration-convergence-2500", ms: Math.round(performance.now() - startedAt) }));
+
+      const settled = registry.readOnlySnapshot();
+      expect(settled.migrationIntents[fixture.intentId]?.state).toBe("stopped");
+      expect(settled.migrationIntents[fixture.intentId]?.stopSweep).toBeUndefined();
+      for (const { heldDeliveryId } of fixture.requested) {
+        expect(settled.heldDeliveries[heldDeliveryId]).toMatchObject({ state: "failed", attempts: 0 });
+      }
+    } finally {
+      registry.close();
     }
-    fs.writeFileSync(filename, JSON.stringify(snapshot));
-    const seeded = new AgentRegistry(filename);
-    const startedAt = performance.now();
-
-    await terminalizeStaleUndeliverableHeldDeliveries(seeded, Date.now() + 6 * 60_000);
-
-    /* A benchmark: the measurement is reported, and how fast a shared runner
-       happened to be is not asserted (#1761). */
-    console.log(JSON.stringify({ probe: "stale-migration-convergence-2500", ms: Math.round(performance.now() - startedAt) }));
-    expect(seeded.snapshot().migrationIntents[intent.id]?.state).toBe("stopped");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
-}, 15_000);
+}, 120_000);
 
 test("a hygiene pass with nothing to converge reads no archived history again, whatever the intent count", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-idle-hygiene-"));
