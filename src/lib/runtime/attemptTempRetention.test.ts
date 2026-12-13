@@ -2649,7 +2649,12 @@ test("checkout progress above the old per-checkout cap reloads after a store res
     expect(Buffer.byteLength(JSON.stringify([...reads]))).toBeGreaterThan(32 * 1024 ** 2);
     store.saveCheckoutLinks(repository, NOW, reads);
     store.close(); store = new AttemptTempStore(filename);
-    expect(store.loadCheckoutLinks(repository, NOW).size).toBe(reads.size);
+    const replayed = store.loadCheckoutLinks(repository, NOW);
+    expect(replayed.size).toBe(reads.size);
+    for (const index of [0, 9000, 17999]) {
+      const key = path.join(repository, String(index).padStart(5, "0") + "-" + "p".repeat(1_800));
+      expect(replayed.get(key)).toEqual(reads.get(key));
+    }
   } finally { store.close(); }
 });
 

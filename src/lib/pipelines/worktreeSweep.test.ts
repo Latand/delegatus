@@ -46,6 +46,7 @@ import {
   startWorktreeSweep,
   stopWorktreeSweep,
   sweepMergedWorktrees,
+  sweepOwner,
   measureKeptWorktreeAllocation,
   worktreeSweepForeign,
   worktreeSweepMode,
@@ -57,7 +58,7 @@ import {
 } from "./worktreeSweep";
 import { readWorktreeProvenance, recordWorktreeProvenance, WORKTREE_PROVENANCE_FILE } from "./worktreeProvenance";
 import { WorktreeSweepCache } from "./worktreeSweepCache";
-import { archiveSettledPipelines, savePipelines } from "./store";
+import { archiveSettledPipelines, savePipelines, worktreeOwnerReader } from "./store";
 import { finishedLane } from "../runtime/attemptTempRetention.testSupport";
 
 /* Every repository here is a throwaway under the test's temp root, and the
@@ -170,6 +171,20 @@ test("retained worktree accounting waits for a root change or its bounded audit"
     at += 4 * WORKTREE_SWEEP_INTERVAL_MS;
     expect((await visit()).measured).toBeTrue();
   } finally { read.mockRestore(); }
+});
+
+test("the compact sweep projection reloads a changed owner before dispatch", () => {
+  const repo = repository();
+  const owner = finishedLane(repo, "2031-01-01T00:00:00Z");
+  savePipelines([owner]);
+  const read = worktreeOwnerReader(sweepOwner);
+  const first = read();
+  expect(first[0]?.archiveFacts?.activitySettled).toBeTrue();
+  expect(first[0]?.runs).toBeUndefined();
+  expect(read()).toBe(first);
+  savePipelines([{ ...owner, state: "paused", pausedState: "running", closedAt: null }]);
+  expect(read()[0]?.state).toBe("paused");
+  expect(first[0]?.state).not.toBe("paused");
 });
 
 test("production worktree sweeps read archived ownership without retaining attempt history", async () => {
@@ -3694,6 +3709,17 @@ test.each([false, true])("sweep continuation uses the persisted completion flag 
   expect(delays).toEqual([100, complete ? 60_000 : 5000]);
 });
 
+
+test("a missing continuation reply retries once without restarting a tight loop", async () => {
+  const callbacks: Array<() => void> = [], delays: number[] = [];
+  let calls = 0;
+  startWorktreeSweep({ env: {}, previous: null, firstDelayMs: 100, intervalMs: 60_000,
+    schedule: (callback, delay) => { callbacks.push(callback); delays.push(delay); return { unref() {} } as ReturnType<typeof setTimeout>; },
+    sweep: async () => ++calls === 1 ? { progress: { complete: false, visited: 4 } } : null,
+  });
+  for (let i = 0; i < 3; i++) { callbacks[i]!(); await new Promise(resolve => setImmediate(resolve)); }
+  expect(delays).toEqual([100, 5000, 30_000, 60_000]);
+});
 
 test("repository rotation and independent cursors prevent unchanged repositories starving peers", async () => {
   const roots = [path.join(caseDir, "repo-a"), path.join(caseDir, "repo-b")];

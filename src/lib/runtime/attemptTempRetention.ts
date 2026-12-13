@@ -243,14 +243,35 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     } catch (error) { this.db.close(); this.releaseMemoryTracking(); this.releaseMemoryTracking = undefined; throw error; }
   }
   loadCheckoutLinks(repository: string, now: number): ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> {
-    const chunks = this.db.query<{ reads: string }, [string, number, number]>(
+    // A single checkout may exceed the aggregate eviction target. Keep only
+    // one encoded chunk beside its decoded entries, never the entire result
+    // set, a flattened copy and a Map at the same time.
+    const reads: ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> = new Map();
+    const empty: string[] = [];
+    const append = (encoded: string) => {
+      for (const [key, row] of JSON.parse(encoded)) {
+        if (typeof key !== "string" || key !== row.version.path || !Array.isArray(row.children)
+          || !Array.isArray(row.links)) throw new Error("invalid checkout checkpoint");
+        row.version.path = key;
+        if (!row.links.length) row.links = empty;
+        if (!row.children.length) row.children = empty;
+        reads.set(key, row);
+      }
+    };
+    let loaded = false;
+    for (const chunk of this.db.query<{ reads: string }, [string, number, number]>(
       "SELECT reads FROM checkout_link_progress_chunks WHERE repository=? AND at>=? AND at<=? ORDER BY chunk"
-    ).all(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    const legacy = chunks.length ? null : this.db.query<{ reads: string }, [string, number, number]>(
-      "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
-    ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    try { return new Map((chunks.length ? chunks.flatMap(chunk => JSON.parse(chunk.reads)) : legacy ? JSON.parse(legacy.reads) : [])); }
-    catch { return new Map(); } // A rebuildable cache whose bytes could not be decoded.
+    ).iterate(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now)) {
+      try { append(chunk.reads); } catch { return new Map(); }
+      loaded = true;
+    }
+    if (!loaded) {
+      const legacy = this.db.query<{ reads: string }, [string, number, number]>(
+        "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
+      ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
+      if (legacy) try { append(legacy.reads); } catch { return new Map(); }
+    }
+    return reads;
   }
   saveCheckoutLinks(repository: string, now: number, reads: Parameters<CheckoutLinkProgress["saveCheckoutLinks"]>[2]) {
     try {
@@ -260,17 +281,17 @@ export class AttemptTempStore implements CheckoutLinkProgress {
         this.db.query("DELETE FROM checkout_link_progress_chunks WHERE at<? OR at>? OR repository=?")
           .run(now - CHECKOUT_PROGRESS_MAX_AGE_MS, now, repository);
         const insert = this.db.query("INSERT INTO checkout_link_progress_chunks VALUES(?,?,?,?,?)");
-        let rows: Array<[string, unknown]> = [], size = 2, chunk = 0;
+        let rows: string[] = [], size = 2, chunk = 0;
         const flush = () => {
           if (!rows.length) return;
-          const encoded = JSON.stringify(rows), batchBytes = Buffer.byteLength(encoded);
-          insert.run(repository, chunk++, now, batchBytes, encoded);
+          const encoded = "[" + rows.join(",") + "]";
+          insert.run(repository, chunk++, now, Buffer.byteLength(encoded), encoded);
           rows = []; size = 2;
         };
         for (const row of reads) {
           const encodedRow = JSON.stringify(row), rowBytes = Buffer.byteLength(encodedRow) + (rows.length ? 1 : 0);
           if (rows.length && size + rowBytes > 512 * 1024) flush();
-          rows.push(row as [string, unknown]); size += rowBytes;
+          rows.push(encodedRow); size += rowBytes;
         }
         flush();
         const total = this.db.query<{ bytes: number }, []>("SELECT COALESCE(SUM(bytes),0) AS bytes FROM checkout_link_progress_chunks").get()!.bytes;

@@ -2955,6 +2955,23 @@ export class SqliteStateCollection<T> {
     return decoded === null ? null : this.options.clone(decoded);
   }
 
+  /** A synchronous guard needs a fresh snapshot but only a few facts from each
+   * row. Stream one statement, never load the full history into the list cache.
+   * An opaque row may still own a checkout, so reject the entire projection. */
+  projectOwners<R>(project: (record: T) => R): R[] {
+    const context = this.refreshReadCache();
+    const rows: R[] = [];
+    for (const row of this.readDb.query<{ value_json: string }, [string]>(
+      "SELECT value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
+    ).iterate(this.options.collection)) {
+      const record = this.decodeRow(row.value_json);
+      if (record === null) throw new Error("cannot verify ownership of an unreadable state row");
+      rows.push(project(record));
+    }
+    this.assertReadContext(context);
+    return rows;
+  }
+
   /** Cold history never warms the full collection cache. Pages are pinned by
       one read transaction; a callback may select a bounded subset. */
   async selectReadonlyAsync(select: (record: T) => boolean, limit: number): Promise<T[]> {

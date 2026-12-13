@@ -136,6 +136,18 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       phase, class: "attempt-temp", path: dirs.get(name), bytes: expect.any(Number), proof: expect.stringContaining("settled lane"),
     }))));
     expect(rows.slice(4)).toEqual(["intent", "refused"].map(phase => expect.objectContaining({ phase, path: movingRoot })));
+    // A new installation pass admits a proven foreign owner, while an
+    // unbound launch and an open lane stay protected.
+    const next = createHash("sha256").update("installation scope").digest("hex").slice(0, 36);
+    createCleanerJournal(next);
+    writeJsonDurably(diskCleanerStateFile(), { id: next, startedAt: now, project: "fixture", mode: "on",
+      scratchScope: "installation", episode: null, before: [] });
+    expect(diskCleanerAllowed(next, { project: "fixture", mode: "on" })).toBeFalse();
+    const all = await runCleanerSweep({ id: next, class: "attempt-temp", after: "" },
+      { scan: () => scan, now: () => now, containerReferences: async () => true });
+    expect(fs.existsSync(dirs.get("foreign")!), JSON.stringify(all.kept)).toBeFalse();
+    for (const name of ["unknown", "live", "open-fd", "keep", "git"] as const)
+      expect(fs.existsSync(dirs.get(name)!)).toBeTrue();
   } finally {
     if (openFd !== undefined) fs.closeSync(openFd);
     closeAgentRegistryForTests();

@@ -201,6 +201,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       const run: DiskCleanerPass = pass && !pass.finished
         ? { ...pass, deferredAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
         : { id: randomUUID(), project, mode: mode!, episode: pressure.episode, startedAt: now(), before,
+          scratchScope: "installation",
           // A pass that ended before the last scratch page hands its place on,
           // so every page gets its turn across capped passes.
           scratchCursor: pass?.project === project && pass.mode === mode ? pass.scratchCursor ?? "" : "",
@@ -277,7 +278,8 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           const reason = cleanerErrorReason(error);
           await recordErrors(name, 1, [{ reason }]);
           incomplete = true;
-          failure = error instanceof SweepMemoryCapExceeded ? "memory-cap" : error instanceof SweepTimeCapExceeded ? "time-cap" : "failed";
+          failure = error instanceof SweepMemoryCapExceeded && error.termination === "rss" ? "memory-cap"
+            : error instanceof SweepTimeCapExceeded ? "time-cap" : "failed";
           console.error("[disk cleaner] sweep failed", reason);
           return null;
         }
@@ -296,6 +298,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         const slice = await attempt("evidence retention", () => ports.sweep({ id: run.id, class: "evidence" }));
         if (slice) {
           run.evidenceSlices = page + 1;
+          if (slice.deferred) incomplete = true;
           if (!slice.more) { run.phase = "scratch"; evidenceMore = false; }
           writeJsonDurably(file, run);
         }
