@@ -11,6 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
 const exec = promisify(execFile);
@@ -41,6 +42,14 @@ const directoryVersionHolds = (directory: RepositoryDirectoryVersion, current: f
   && `${current.dev}:${current.ino}` === directory.identity
   && (directory.mount || current.mtimeMs === directory.mtimeMs && current.ctimeMs === directory.ctimeMs);
 type CheckoutDirectoryRead = { version: RepositoryDirectoryVersion; birthtimeMs: number; children: string[]; links: string[] };
+/** A large synchronous replay can allocate several generations of stat
+ * objects before the runtime collects them. Let the dedicated Bun helper
+ * recycle that storage between batches, before its RSS checkpoint yields. */
+export function checkoutMemoryCheckpoint(count: number) {
+  if (count > 0 && count % 65536 === 0 && typeof Bun !== "undefined" && process.memoryUsage.rss() >= SWEEP_RECYCLE_RSS_BYTES)
+    Bun.gc(true);
+}
+
 /** A checkpoint stores directory listings, including the edges that let the
  * reader reconstruct the walk. Every reused listing is checked against disk. */
 export type CheckoutLinkProgress = {
@@ -294,13 +303,14 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   // the result after it is returned.
   const walk = () => new Promise<void>((resolve, reject) => {
     const pending = [directory];
-    let running = 0, failed = false, failure: unknown;
+    let running = 0, failed = false, failure: unknown, visited = 0;
     const pump = () => {
       while (!failed && running < REPOSITORY_WALK_CONCURRENCY && pending.length) {
         const current = pending.pop()!;
         // A validated directory listing has no asynchronous work. Replaying
         // hundreds of thousands through a promise chain per directory can
         // exhaust the worker before it reaches the first new listing.
+        checkoutMemoryCheckpoint(++visited);
         const cached = saved?.get(current);
         if (cached && !cached.version.mount) {
           try {
@@ -367,7 +377,9 @@ async function repositoryLinkTargets(repository: string, timeout?: number, toler
   // remainder of this checkout is still being traversed. Revalidate the full
   // inventory at the authority boundary so that such a late link cannot turn
   // an earlier negative into deletion permission.
+  let verified = 0;
   for (const directory of tolerateChange ? [] : inventory.directories) {
+    checkoutMemoryCheckpoint(++verified);
     if (attemptTempRemaining(deadline - performance.now()) <= 0)
       throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
     const current = fs.lstatSync(directory.path, { throwIfNoEntry: false });
@@ -426,7 +438,8 @@ export class RepositoryLinkInventory {
   }
   private now() { return (this.options.now ?? Date.now)(); }
   private directoriesUnchanged(directories: readonly RepositoryDirectoryVersion[]) {
-    return directories.every(directory => {
+    return directories.every((directory, index) => {
+      checkoutMemoryCheckpoint(index);
       checkAttemptTempDeadline();
       return directoryVersionHolds(directory, fs.lstatSync(directory.path, { throwIfNoEntry: false }));
     });
