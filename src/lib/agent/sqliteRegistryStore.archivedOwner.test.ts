@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
+import { cacheSizes } from "../cacheTelemetry";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "./registryPerformanceDataset";
 import { normalizeRegistry, type RegistryFile } from "./registry";
 import { registryHotKeysMatching, registryStartupSelectionUnchanged, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
@@ -64,6 +65,9 @@ async function checkRearchivedDeliveryOwner(prepared: boolean) {
 
   peer.mutate(file => { file.heldDeliveries[deliveryId]!.contentDigest = "rearchived-delivery-digest"; }, false);
   expect(archivedVersion(dataset.filename, "heldDeliveries", deliveryId)).toBeNull();
+  const promoted = reader.snapshot();
+  expect(promoted.file.deliveryOperationOwners[operationId]!.contentDigest).toBe("rearchived-delivery-digest");
+  expect(held.file.deliveryOperationOwners[operationId]!.contentDigest).toBe(previousDigest);
   expect(peer.archiveInactive(10_000)).toBeGreaterThan(0);
   const currentDeliveryVersion = archivedVersion(dataset.filename, "heldDeliveries", deliveryId);
   expect(typeof currentDeliveryVersion).toBe("number");
@@ -92,15 +96,240 @@ async function checkHeldColdSnapshotAfterDatabaseReplacement(prepared: boolean) 
   const heldCached = store.snapshot();
   const replacement = `${dataset.filename}.replacement`;
   fs.copyFileSync(dataset.filename, replacement);
+  setFixtureOwner(replacement, operationId, "$.terminalReason", "replacement");
   fs.renameSync(replacement, dataset.filename);
 
   // The snapshot has not read its archived owner yet. Reopening the current
   // store must leave this already-issued mutable view readable and closeable.
-  expect(store.snapshot().file.deliveryOperationOwners[operationId]).toBeDefined();
+  expect(store.snapshot().file.deliveryOperationOwners[operationId]!.terminalReason).toBe("replacement");
   expect(() => store.close()).not.toThrow();
-  expect(heldFirst.file.deliveryOperationOwners[operationId]).toBeDefined();
+  expect(heldFirst.file.deliveryOperationOwners[operationId]!.terminalReason).not.toBe("replacement");
   expect(heldCached.file.deliveryOperationOwners[operationId]).toBeDefined();
 }
+
+// Edit an offline synthetic fixture, preserving the real immutable-update trigger.
+function setFixtureOwner(filename: string, key: string, field: string, value: string | null) {
+  const id = archivedVersion(filename, "deliveryOperationOwners", key)!;
+  const db = new Database(filename);
+  try {
+    return db.transaction(() => {
+      const trigger = db.query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE name='registry_archive_immutable_update'",
+      ).get()!;
+      db.exec("DROP TRIGGER registry_archive_immutable_update");
+      db.run("UPDATE registry_archive SET value_json=json_set(value_json, ?, ?) WHERE id=?", [field, value, id]);
+      db.exec(trigger.sql);
+      return db.query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?")
+        .get(id)!.value_json.length * 2;
+    })();
+  } finally { db.close(); }
+}
+
+test("stable cache charges UTF-16, evicts before admission and skips oversized owners across prepared generations", async () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const data = buildRegistryPerformanceDataset(directory(), shape);
+  const keys = [0, 1, 2].map(n => `performance-operation-${shape.heldDeliveries + n}`);
+  const reasons = ["подія".repeat(300), "відповідь".repeat(200), "🚲".repeat(9000)];
+  const costs = keys.map((k, i) => setFixtureOwner(data.filename, k, "$.terminalReason", reasons[i]!));
+  const store = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+  });
+  stores.push(store);
+  const cache = (store as unknown as { coldStable: { bytes: number; limit: number;
+    rows: Map<unknown, { bytes: number; owner?: { deliveryId: string } }> } }).coldStable;
+  expect(cache.limit).toBe(48 * 1024 * 1024);
+  cache.limit = Math.max(costs[0]!, costs[1]!);
+  const writer = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+  });
+  stores.push(writer);
+  const internal = store as unknown as { preparedReader: { coldStable: typeof cache } };
+  const old = (await store.prepareReadOnlySnapshot()).file;
+  const firstReader = internal.preparedReader;
+  const conversation = Object.keys(old.conversations).at(-1)!;
+  writer.mutate(file => {
+    file.conversations[conversation]!.generations.at(-1)!.launchProfile.title = "force a new reader";
+  }, false);
+  const next = (await store.prepareReadOnlySnapshot()).file;
+  const secondReader = internal.preparedReader;
+  expect(firstReader).not.toBe(secondReader);
+  expect(firstReader.coldStable).toBe(cache);
+  expect(secondReader.coldStable).toBe(cache);
+  const telemetry = () => cacheSizes().caches.find(row =>
+    row.name === "cold-stable" && row.owner === "agent/sqliteRegistryStore")!.bytes;
+  const baseline = telemetry() - cache.bytes;
+  const read = (file: RegistryFile, index: number, retained: number) => {
+    expect(file.deliveryOperationOwners[keys[index]!]!.terminalReason).toBe(reasons[index]!);
+    const total = [...cache.rows.values()].reduce((sum, item) => sum + item.bytes, 0);
+    expect(cache.bytes).toBe(total);
+    expect(total).toBe(costs[retained]!);
+    expect(total).toBeLessThanOrEqual(cache.limit);
+    expect(telemetry() - baseline).toBe(total);
+  };
+  expect(costs[2]!).toBeGreaterThan(cache.limit);
+  read(old, 0, 0);
+  read(next, 1, 1);
+  read(old, 2, 1);
+  read(next, 2, 1);
+  read(next, 0, 0);
+  read(old, 1, 1);
+});
+
+test("malformed archived owner falls back to the matching delivery without stable admission", () => {
+  const data = buildRegistryPerformanceDataset(directory(), scaledRegistryPerformanceShape(0.02));
+  const key = data.coldOperationIds[0]!;
+  setFixtureOwner(data.filename, key, "$.deliveryId", null);
+  const store = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+  });
+  stores.push(store);
+  const snapshot = store.snapshot().file;
+  const owner = snapshot.deliveryOperationOwners[key]!;
+  expect(snapshot.heldDeliveries[owner.deliveryId]!.command.operationId).toBe(key);
+  const cache = (store as unknown as { coldStable: { rows: Map<unknown, { owner?: { deliveryId: string } }> } }).coldStable;
+  expect([...cache.rows.values()].some(entry => entry.owner?.deliveryId === owner.deliveryId)).toBe(false);
+});
+
+test("an absent delivery appearing and changing refreshes a settled owner without changing earlier snapshots", () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const data = buildRegistryPerformanceDataset(directory(), shape);
+  const key = `performance-operation-${shape.heldDeliveries}`;
+  setFixtureOwner(data.filename, key, "$.contentDigest", null);
+  const open = () => {
+    const store = new SqliteAgentRegistryStore(data.filename, {
+      initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+    });
+    stores.push(store);
+    return store;
+  };
+  const reader = open(), writer = open();
+  const first = reader.snapshot().file.deliveryOperationOwners[key]!;
+  const id = first.deliveryId;
+  expect(reader.snapshot().file.heldDeliveries[id]).toBeUndefined();
+  const prior = first.contentDigest;
+  writer.mutate(file => {
+    const seed = file.heldDeliveries[file.deliveryOperationOwners[data.coldOperationIds[0]!]!.deliveryId]!;
+    file.heldDeliveries[id] = { ...seed, id, command: { ...seed.command, operationId: key },
+      requestDigest: first.requestDigest, contentDigest: "first" };
+  }, false);
+  const second = reader.snapshot().file.deliveryOperationOwners[key]!;
+  expect(second.contentDigest).toBe("first");
+  writer.mutate(file => { file.heldDeliveries[id]!.contentDigest = "second"; }, false);
+  expect(reader.snapshot().file.deliveryOperationOwners[key]!.contentDigest).toBe("second");
+  expect(first.contentDigest).toBe(prior);
+  expect(second.contentDigest).toBe("first");
+});
+
+test("sharing an archive id never substitutes a different operation key in either read order", () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const data = buildRegistryPerformanceDataset(directory(), shape);
+  const a = data.coldOperationIds[0]!, b = data.coldOperationIds[1]!;
+  const seed = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+  });
+  const deliveryId = seed.snapshot().file.deliveryOperationOwners[a]!.deliveryId;
+  seed.mutate(file => { file.heldDeliveries[deliveryId]!.contentDigest = "hot-linked"; }, false);
+  seed.close();
+  expect(archivedVersion(data.filename, "heldDeliveries", deliveryId)).toBeNull();
+  const version = archivedVersion(data.filename, "deliveryOperationOwners", a)!;
+  const db = new Database(data.filename);
+  try {
+    expect(version).toBeNumber();
+    db.run("UPDATE registry_cold SET archive_id=? WHERE collection='deliveryOperationOwners' AND row_key=?", [version,b]);
+    expect(archivedVersion(data.filename, "deliveryOperationOwners", b)).toBe(version);
+    const observer = () => db.query("PRAGMA data_version").get();
+    for (const order of [[a,b,a],[b,a,b]]) {
+      const reader = new SqliteAgentRegistryStore(data.filename, {
+        initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      });
+      stores.push(reader);
+      const file = reader.snapshot().file;
+      expect(file.heldDeliveries[deliveryId]!.contentDigest).toBe("hot-linked");
+      const stamped = (reader as unknown as { coldReaderRows: Map<unknown, { stamp: string; row: { command?: { operationId?: string } } }> }).coldReaderRows;
+      const initial = observer();
+      let stamp: string | undefined;
+      for (const key of order) {
+        const owner = reader.snapshot().file.deliveryOperationOwners[key]!;
+        expect(owner.command.operationId).toBe(key);
+        expect(owner.deliveryId).toBe(deliveryId);
+        const cached = [...stamped.values()].find(item => item.row.command?.operationId === key);
+        expect(cached).toBeDefined();
+        stamp ??= cached!.stamp;
+        expect(cached!.stamp).toBe(stamp);
+      }
+      expect(file.deliveryOperationOwners[a]!.command.operationId).toBe(a);
+      expect(observer()).toEqual(initial);
+    }
+  } finally { db.close(); }
+});
+
+test("stable owners sharing an archive id without a delivery preserve both operation keys", () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const { filename } = buildRegistryPerformanceDataset(directory(), shape);
+  const a = `performance-operation-${shape.heldDeliveries}`;
+  const b = `performance-operation-${shape.heldDeliveries + 1}`;
+  const deliveryId = `performance-delivery-${shape.heldDeliveries}`;
+  const version = archivedVersion(filename, "deliveryOperationOwners", a)!;
+  expect(version).toBeNumber();
+  expect(archivedVersion(filename, "deliveryOperationOwners", b)).toBeNumber();
+  const db = new Database(filename);
+  try {
+    db.run("UPDATE registry_cold SET archive_id=? WHERE collection='deliveryOperationOwners' AND row_key=?", [version, b]);
+    expect(archivedVersion(filename, "deliveryOperationOwners", b)).toBe(version);
+    const observer = () => db.query("PRAGMA data_version").get();
+    for (const order of [[a, b, a], [b, a, b]]) {
+      const reader = new SqliteAgentRegistryStore(filename, {
+        initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+      });
+      stores.push(reader);
+      const file = reader.snapshot().file;
+      expect(file.heldDeliveries[deliveryId]).toBeUndefined();
+      expect(file.heldDeliveries[`performance-delivery-${shape.heldDeliveries + 1}`]).toBeUndefined();
+      const initial = observer();
+      const stable = (reader as unknown as {
+        coldStable: { rows: Map<unknown, { row: { command?: { operationId?: string } }; owner?: { deliveryId: string } }> };
+      }).coldStable.rows;
+      for (const key of order) {
+        const owner = reader.snapshot().file.deliveryOperationOwners[key]!;
+        expect(owner.command.operationId).toBe(key);
+        expect(owner.deliveryId).toBe(deliveryId);
+        expect(owner.terminalState).toBe("delivered");
+        expect([...stable.values()].some(entry => entry.owner?.deliveryId === deliveryId && entry.row.command?.operationId === key)).toBe(true);
+        expect(observer()).toEqual(initial);
+      }
+    }
+  } finally { db.close(); }
+});
+
+test("settled owners beyond the stamped cache survive unrelated commits without archive reads", () => {
+  const shape = { ...scaledRegistryPerformanceShape(0.02), hotTerminalRows: 0 };
+  const data = buildRegistryPerformanceDataset(directory(), shape);
+  let reads = 0, parses = 0;
+  const store = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("fixture already imported"); }, normalize: normalizeRegistry,
+    onRowPayloadRead: (collection, n) => { if (collection === "deliveryOperationOwners") reads += n; },
+    onRowPayloadParse: (collection, n) => { if (collection === "deliveryOperationOwners") parses += n; },
+  });
+  stores.push(store);
+  const peer = new SqliteAgentRegistryStore(data.filename, {
+    initialSnapshot: () => { throw new Error("fixture already imported"); }, normalize: normalizeRegistry,
+  });
+  stores.push(peer);
+  const keys = [data.coldOperationIds[0]!, ...Array.from({ length: 160 },
+    (_, i) => `performance-operation-${shape.heldDeliveries + i}`)];
+  const held = store.snapshot().file;
+  reads = parses = 0;
+  const expected = keys.map(key => held.deliveryOperationOwners[key]!.settledAt);
+  expect(reads).toBe(keys.length);
+  expect(parses).toBe(keys.length);
+  const changed = data.pendingDeliveryIds[0]!;
+  peer.mutate(file => { file.heldDeliveries[changed]!.text = "unrelated change"; }, false);
+  const next = store.snapshot().file;
+  expect(next.heldDeliveries[changed]!.text).toBe("unrelated change");
+  reads = parses = 0;
+  expect(keys.map(key => next.deliveryOperationOwners[key]!.settledAt)).toEqual(expected);
+  expect([reads, parses]).toEqual([0, 0]);
+});
 
 test("writer snapshots refresh archived owner defaults after delivery re-archive", async () => {
   await checkRearchivedDeliveryOwner(false);

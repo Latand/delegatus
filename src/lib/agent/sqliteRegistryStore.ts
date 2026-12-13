@@ -1683,6 +1683,17 @@ type MergedRows = { archived: ArchivedRows; rows: Record<string, unknown>; keys:
 const mergedRows = new WeakMap<object, MergedRows>();
 /** The deliveries and store stamp an operation owner of one view reads against. */
 type OwnerView = { deliveries: { read: () => RegistryFile["heldDeliveries"] }; stamp: string };
+type OwnerDependency = { operationId: string; deliveryId: string; version: number | null };
+
+// An archived delivery has an immutable version. Absence is stable too
+// (null), but a hot delivery (undefined) must be read in its own snapshot.
+function ownerDeliveryVersion(view: OwnerView, id: string): number | null | undefined {
+  const deliveries = view.deliveries.read();
+  const version = mergedRows.get(deliveries)?.archived.ids.get(id);
+  if (version !== undefined) return version;
+  return id in deliveries ? undefined : null;
+}
+
 const ownerViews = new WeakMap<object, OwnerView>();
 type MergedArchiveReader = (() => Record<string, unknown>) & { primeSteps: () => Generator<void> };
 
@@ -1836,14 +1847,15 @@ export class SqliteAgentRegistryStore {
   private writerSnapshotStarted = false;
   private snapshotChangeId = 0;
   private readOnlyHotFile: RegistryFile | null = null;
-  private readonly coldReaderRows = new MeasuredCache<number, { stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
+  private readonly coldReaderRows = new MeasuredCache<number, { key: string; stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
   /** Normalized archived rows whose reading depends on nothing but their
-      immutable version and, for a grant-bearing row, the decision pinned on
-      it. They outlive commits, which the stamped cache above cannot: one
+      immutable version and the pinned grant decision or delivery version.
+      They outlive commits, which the stamped cache above cannot: one
       writer committing every few dozen milliseconds left every pass over the
       history parsing all of it again (#2761). Bounded by stored bytes. */
   private coldStable = {
-    rows: new MeasuredCache<number, { identity: string | null; pinned: (string[] | undefined)[] | undefined; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes * 2, "source-utf16"),
+    limit: COLD_STABLE_ROW_BYTES,
+    rows: new MeasuredCache<number, { identity: string | null; pinned: (string[] | undefined)[] | undefined; owner?: OwnerDependency; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes, "source-utf16"),
     bytes: 0,
   };
   /** Immutable grant/operation projections only, never archived payloads.
@@ -4453,23 +4465,21 @@ export class SqliteAgentRegistryStore {
     if (!this.snapshotReadDatabase && this.fileIdentityThisTurn() !== identity) {
       throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
     }
-    /* An operation owner normalizes against its delivery, which commits
-       can change; every other archived row reads the same until its
-       pinned grant decision is replaced. */
-    const stable = collection !== "deliveryOperationOwners";
-    if (stable) {
-      const kept = this.coldStable.rows.get(id);
-      if (kept && kept.identity === identity && (kept.pinned === pinnedGrants
+    // Keep only the delivery version, never a reference to an older view.
+    const kept = this.coldStable.rows.get(id);
+    if (kept && kept.identity === identity
+      && (kept.owner ? view && kept.owner.operationId === key
+        && ownerDeliveryVersion(view, kept.owner.deliveryId) === kept.owner.version : !view)
+      && (kept.pinned === pinnedGrants
         || kept.pinned?.length === pinnedGrants?.length && kept.pinned?.every((list, index) => {
           const other = pinnedGrants![index];
           return list === other || list?.length === other?.length && list?.every((server, at) => server === other![at]);
         }))) {
-        this.coldStable.rows.delete(id); this.coldStable.rows.set(id,kept);
-        return kept.row;
-      }
+      this.coldStable.rows.delete(id); this.coldStable.rows.set(id,kept);
+      return kept.row;
     }
     const cached = this.coldReaderRows.get(id);
-    if (cached?.stamp === stamp) {
+    if (cached?.stamp === stamp && cached.key === key) {
       this.coldReaderRows.delete(id); this.coldReaderRows.set(id,cached);
       return cached.row;
     }
@@ -4491,6 +4501,15 @@ export class SqliteAgentRegistryStore {
     const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: value },
       ...(delivery ? { heldDeliveries: { [delivery.id]: delivery } } : {}) });
     let row = (normalized[collection] as Record<string, unknown>)[key];
+    // The fallback below searches all deliveries and cannot use this key.
+    let owner: OwnerDependency | undefined;
+    if (view && typeof value.deliveryId === "string" && value.deliveryId && row) {
+      const state = (row as RegistryFile["deliveryOperationOwners"][string]).terminalState;
+      if (state === "delivered" || state === "failed") {
+        const version = ownerDeliveryVersion(view, value.deliveryId);
+        if (version !== undefined) owner = { operationId: key, deliveryId: value.deliveryId, version };
+      }
+    }
     if (row === undefined && collection === "deliveryOperationOwners" && deliveries) {
       // The complete loader also synthesizes an owner from its delivery
       // when an archived legacy owner is malformed. Keep that behavior for
@@ -4509,20 +4528,23 @@ export class SqliteAgentRegistryStore {
       }
     }
     row = deepFreeze(row);
-    if (stable) {
-      const previous = this.coldStable.rows.get(id);
-      if (previous) { this.coldStable.bytes -= previous.bytes; this.coldStable.rows.delete(id); }
-      this.coldStable.rows.set(id,{ identity,pinned: pinnedGrants,row,bytes: raw.value_json.length });
-      this.coldStable.bytes += raw.value_json.length;
-      while (this.coldStable.bytes > COLD_STABLE_ROW_BYTES && this.coldStable.rows.size > 1) {
-        const [oldest,evicted] = this.coldStable.rows.entries().next().value!;
-        this.coldStable.rows.delete(oldest);
-        this.coldStable.bytes -= evicted.bytes;
+    if (!view || owner) {
+      const cache = this.coldStable;
+      const bytes = raw.value_json.length * 2; // Same UTF-16 charge as the cache metric.
+      if (bytes > cache.limit) return row;
+      const previous = cache.rows.get(id);
+      if (previous) { cache.bytes -= previous.bytes; cache.rows.delete(id); }
+      while (cache.bytes + bytes > cache.limit && cache.rows.size) {
+        const [oldest, evicted] = cache.rows.entries().next().value!;
+        cache.rows.delete(oldest);
+        cache.bytes -= evicted.bytes;
       }
+      cache.rows.set(id, { identity, pinned: pinnedGrants, owner, row, bytes });
+      cache.bytes += bytes;
       return row;
     }
     this.coldReaderRows.delete(id);
-    this.coldReaderRows.set(id,{ stamp,row });
+    this.coldReaderRows.set(id,{ key,stamp,row });
     while (this.coldReaderRows.size > 128) this.coldReaderRows.delete(this.coldReaderRows.keys().next().value!);
     return row;
   }
