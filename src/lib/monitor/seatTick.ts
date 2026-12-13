@@ -1336,7 +1336,9 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const endReports = pendingAutonomyReports(input.settings, input.now);
   const reminders = seatTickReminders(input);
   const stoppedLanes = seatTickStoppedLanes(input, reminders);
-  const seatOwnedLanes = (input.workerAsks ?? []).flatMap(ask => ask.seatOwnedLane ? [ask.seatOwnedLane] : [])
+  const asks = input.workerAsks ?? [];
+  const seatOwnedTasks = asks.filter(ask => !ask.seatOwnedLane && ask.waitingTaskIds?.includes(ask.id));
+  const seatOwnedLanes = asks.flatMap(ask => ask.seatOwnedLane ? [ask.seatOwnedLane] : [])
     .sort((a, b) => (a.sinceMs ?? Number.POSITIVE_INFINITY) - (b.sinceMs ?? Number.POSITIVE_INFINITY) || a.id.localeCompare(b.id));
   const overdueIds = new Set((input.overdueTasks ?? []).map(task => task.id));
   const unstarted = input.tasks.filter((task) => !overdueIds.has(task.id) && !taskIsOverdue(task, input.now) && (isUnstarted(task, input.now, input.policy.backlogAfterMs)
@@ -1345,7 +1347,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const intervalDue = seatTickWakeDue(input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
   const taskPageDue = seatTickWakeDue(input.state.lastTaskWakeAt ?? input.state.lastWakeAt, input.now, input.settings.wakeIntervalMs);
   const taskPage = taskPageDue ? seatTickTaskPage(input, unstarted) : undefined;
-  const openWork = hasOpenWork(input) || seatOwnedLanes.length > 0 || (taskPage?.due ?? 0) > 0;
+  const openWork = hasOpenWork(input) || seatOwnedLanes.length > 0 || seatOwnedTasks.length > 0 || (taskPage?.due ?? 0) > 0;
   /* The bound shortens while the seat's own children are moving (#1881): a
      child that settled or stalled since the last wake is due at the next
      check, and running children bring the lane news interval to a quarter of
@@ -1452,11 +1454,9 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
      due on the next check like a settled child. The delivered-item ledger
      suppresses duplicate first alerts; lanes still owned by the seat repeat
      at cadence until the board routes them elsewhere or clears them. */
-  const asks = input.workerAsks ?? [];
   if (asks.length > 0) {
     const more = asks.length > 1 ? ` and ${asks.length - 1} more` : "";
-    const taskAsk = asks.some(ask => ask.waitingTaskIds?.includes(ask.id) && !ask.seatOwnedLane);
-    candidates.push({ kind: "worker-ask", detail: taskAsk
+    candidates.push({ kind: "worker-ask", detail: seatOwnedTasks.length > 0
       ? "A task or agent needs the seat’s next step. Follow the action on each Waiting on seat line."
       : `a worker or stage waits on you first and is off the operator's list${more}: answer each where it asked, ${autonomous ? "decide yourself and record the decision with an undo path" : "or ask the operator in a decision form (publish_prototype_review) and dismiss_attention escalate {reviewId}"}` });
   }
@@ -1544,8 +1544,10 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
 
   const periodicLaneIds = new Set(input.pipelines.filter(lane => isOpenLane(lane) && !lane.pausedBy).map(lane => lane.id));
   const periodicChildIds = new Set(liveChildren.map(child => child.conversationId));
-  // Showing a lane's detail cannot discharge a wait the board still owns.
+  // The board can route a wait directly to the seat without a parked lane.
+  // Keep that task on the project clock even when a child has a shorter one.
   const periodicAskIds = new Set(seatOwnedLanes.map(lane => lane.id));
+  if (intervalDue) for (const task of seatOwnedTasks) periodicAskIds.add(task.id);
   const periodicItem = (item: SeatTickItem) => (item.kind === "pipeline" && periodicLaneIds.has(item.id) && !item.stallToken)
     || (item.kind === "child" && periodicChildIds.has(item.id) && !item.outcomeIds?.length && !item.stallToken)
     || (wakeDue && item.kind === "ask" && periodicAskIds.has(item.id));

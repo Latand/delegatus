@@ -236,7 +236,14 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
   waiting.sort((a, b) => compareWaiting(position(a), position(b)));
   const cursor = waitingSweep(input.state.itemsShown ?? [])?.cursor;
   const ordered = cursor ? [...waiting.filter(task => compareWaiting(position(task), cursor) > 0), ...waiting.filter(task => compareWaiting(position(task), cursor) <= 0)] : waiting;
-  for (const task of ordered) all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title, itemVersion: `${taskKey(task.id, "waiting")}@${input.now}` });
+  for (const task of ordered) {
+    // A row composed before expiry can land afterwards. Credit the state the
+    // seat actually saw, with a separate reminder for each elapsed deadline.
+    const until = Date.parse(task.hold?.until ?? "");
+    const deadline = until <= input.now ? `:${until}` : "";
+    all.push({ kind: "task", reminderKind: "waiting", id: task.id, label: task.title,
+      itemVersion: `${taskKey(task.id, "waiting")}${deadline}@${input.now}` });
+  }
   const knownOverdue = [...tasks.values()].filter(task => taskIsOverdue(task, input.now));
   if (!all.length && !knownOverdue.length) return undefined;
   const shown = new Set((input.state.itemsShown ?? []).filter(version => recentReminderVersion(version, input.now)).map(version => version.split("@")[0]));

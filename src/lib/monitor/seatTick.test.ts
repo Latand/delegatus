@@ -165,6 +165,35 @@ test("a shortened accepted-work reminder keeps its id and waiting duration befor
   expect(seatTickDecision(input({ tasks: [task], state: landed, now: NOW + 2 * 60 * MINUTE })).verdict.kind).toBe("quiet");
 });
 
+for (const kind of ["limit", "postponed"] as const) {
+  test(`#2695: a delivered waiting row cannot hide a lapsed ${kind} hold after restart`, () => {
+    const interval = 20 * MINUTE;
+    const settings = { ...input().settings, wakeIntervalMs: interval };
+    const check = (now: number, until: number, state = emptySeatTickState()) => seatTickDecision(input({
+      now, settings, state, tasks: [card({ status: "blocked", hold: {
+        kind, by: "agent", note: "scheduled retry", since: new Date(NOW).toISOString(), until: new Date(until).toISOString(),
+      } })],
+    }));
+    const deliver = (decision: ReturnType<typeof seatTickDecision>, at: number): SeatTickProjectState => {
+      if (decision.verdict.kind !== "wake") throw new Error("expected a waiting task");
+      expect(decision.verdict.taskPage?.rows.map(row => row.item.id)).toEqual([card().id]);
+      return JSON.parse(JSON.stringify(seatTickWakeCommit(decision.state, plan(decision.verdict, "fp-1", 0), at)));
+    };
+    const until = NOW + 2 * interval;
+    const waiting = deliver(check(NOW, until), NOW);
+    expect(check(until - 1, until, waiting).verdict.kind).not.toBe("wake");
+    const expired = check(until, until, waiting);
+    expect(expired.verdict.kind).toBe("wake");
+    const delivered = deliver(check(until, until, expired.state), until);
+    expect(check(until + interval, until, delivered).verdict.kind).not.toBe("wake");
+    const renewed = until + 2 * interval;
+    expect(check(renewed - 1, renewed, delivered).verdict.kind).not.toBe("wake");
+    expect(check(renewed, renewed, delivered).verdict.kind).toBe("wake");
+    const late = deliver(check(NOW, until), until + 1);
+    expect(check(until + interval + 1, until, late).verdict.kind).toBe("wake");
+  });
+}
+
 test("held accepted work is reviewed as waiting; owned and remote work is excluded", () => {
   const updatedAt = new Date(NOW - 4 * 24 * 60 * MINUTE).toISOString();
   const tasks = [
@@ -2689,6 +2718,28 @@ describe("seat-owned parked lane wakes", () => {
     expect(payload.text).toContain(seatTickBullet(heldDetail));
   });
 
+  test("#2695: three newly blocked stages reach an idle seat and stay visible for ten hours", () => {
+    let state = stateWith({ lastWakeAt: new Date(NOW - MINUTE).toISOString() });
+    const lanes: Pipeline[] = [];
+    for (const [index, minute] of [0, 4, 134].entries()) {
+      const now = NOW + minute * MINUTE;
+      const row = parked(index * 2);
+      lanes.push(row);
+      const fresh = seatTickDecision(input({ now, state, workerAsks: agenda(lanes),
+        events: [event({ seq: 42 + index, pipelineId: row.id, at: new Date(now).toISOString() })] }));
+      expect(reasonsOf(fresh.verdict)).toContain("lane-event");
+      expect(render(fresh, now).text).toContain(row.id);
+      state = deliver(fresh, now);
+    }
+    for (let hour = 1; hour <= 10; hour++) {
+      const now = NOW + 134 * MINUTE + hour * SEAT_TICK_WAKE_INTERVAL_MS;
+      const next = seatTickDecision(input({ now, state, workerAsks: agenda(lanes) }));
+      const { text } = render(next, now);
+      for (const row of lanes) expect(text).toContain(row.id);
+      state = JSON.parse(JSON.stringify(deliver(next, now)));
+    }
+  });
+
   test("an unchanged parked seat-owned lane keeps waking at the project cadence", async () => {
     const asks = agenda([parked(0)]);
     const settings = { ...input().settings, wakeIntervalMs: 20 * MINUTE };
@@ -2734,6 +2785,28 @@ describe("seat-owned parked lane wakes", () => {
 describe("waits routed to the seat", () => {
   const ask = { key: "reason:ask-1", id: "conversation_deployer", label: "deploy the release — deployer asks: «Roll out now?»; reply with send_message to conversation_deployer" };
   const lastWakeAt = new Date(NOW - 5 * MINUTE).toISOString();
+
+  test("#2695: an expired hold routed to the seat stays actionable for 23 idle hours", () => {
+    const since = new Date(NOW - 60 * MINUTE).toISOString();
+    const row: BoardTask = { id: "task-lapsed", project: PROJECT, status: "blocked", text: "Resume the release",
+      placement: "unplaced", assignments: [], createdAt: since, updatedAt: since,
+      hold: { kind: "limit", by: "agent", note: "Wait for reset", since, until: new Date(NOW).toISOString() } };
+    const tasks = [card({ id: row.id, status: row.status, hold: row.hold })];
+    let state = stateWith({ lastWakeAt });
+    const check = (now: number) => seatTickDecision(input({ now, tasks, state,
+      workerAsks: seatAgendaAsks({ files: [], tasks: [row], pipelines: [] }, now / 1000, PROJECT) }));
+    for (let hour = 0; hour <= 23; hour++) {
+      const now = NOW + hour * SEAT_TICK_WAKE_INTERVAL_MS;
+      if (hour) expect(check(now - 1).verdict.kind).not.toBe("wake");
+      const next = check(now);
+      if (next.verdict.kind !== "wake") throw new Error(`missed wake at hour ${hour}`);
+      expect(next.verdict.items.map(item => item.id)).toEqual([row.id]);
+      expect(next.verdict.taskPage).toBeUndefined();
+      state = JSON.parse(JSON.stringify(seatTickWakeCommit(next.state, plan(next.verdict, "fp-1", 0), now)));
+    }
+    expect(seatTickDecision(input({ now: NOW + 24 * SEAT_TICK_WAKE_INTERVAL_MS, state,
+      tasks: [card({ id: row.id, status: "done" })] })).verdict.kind).not.toBe("wake");
+  });
 
   test("a Waiting task takes one worker-ask line instead of a sweep row", () => {
     const since = new Date(NOW - 2 * 86_400_000).toISOString();
