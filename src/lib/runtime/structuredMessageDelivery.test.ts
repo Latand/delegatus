@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -441,6 +443,45 @@ test("Claude image-only admission stores refs and journals their content digest"
     images: [imageRef],
     contentDigest: structuredContentDigest({ text: "", images: [imageRef] }),
   });
+});
+
+test("warm archived owner without a reservation replays through structured delivery without writes or resends", async () => {
+  const { registry, conversation } = registryWithConversation("default", "codex", "sqlite");
+  const text = "settled request";
+  const clientMessageId = "archived-replay";
+  const held = registry.holdDelivery(conversation.id, text, clientMessageId, "text", [],
+    structuredContentDigest({ text, images: [] }));
+  const operationId = held.command.operationId;
+  registry.beginDeliveryAttempt(held.id, conversation.generations.at(-1)!.id);
+  registry.recordDeliveryOutcome(held.id, "delivered");
+  registry.discardDelivery(held.id);
+  registry.archiveInactiveRows(10_000);
+  const observer = new Database(defaultRegistrySqliteFilename(registry.filename), { readonly: true });
+  try {
+    expect(observer.query("SELECT archive_id FROM registry_cold WHERE collection='deliveryOperationOwners' AND row_key=?")
+      .get(operationId)).not.toBeNull();
+    expect(registry.snapshot().heldDeliveries[held.id]).toBeUndefined();
+    expect(registry.snapshot().deliveryOperationOwners[operationId]!.terminalState).toBe("delivered");
+    const store = (registry as unknown as {
+      sqliteStore: { coldStable: { rows: Map<unknown, { owner?: { deliveryId: string } }> } };
+    }).sqliteStore;
+    expect([...store.coldStable.rows.values()].some(entry => entry.owner?.deliveryId === held.id)).toBe(true);
+    let sends = 0;
+    const client = {
+      readSession: sessionReader(async () => snapshot(conversation.id)),
+      command: async () => { sends++; throw new Error("unexpected send"); },
+    } as unknown as RuntimeHostClient;
+    const send = (body: string) => enqueueStructuredMessage({
+      path: artifactPath, conversationId: conversation.id, clientMessageId, operationId, text: body,
+    }, { enabled: () => true, registry: () => registry, client: () => client, kick: () => { sends++; } });
+    const version = () => observer.query("PRAGMA data_version").get();
+    const before = version();
+    expect(await send(text)).toMatchObject({ ok: true, outcome: "delivered", operationId, receipt: { operationId } });
+    expect(version()).toEqual(before);
+    expect(await send("other content")).toMatchObject({ ok: false, outcome: "failed", status: 409 });
+    expect(sends).toBe(0);
+    expect(version()).toEqual(before);
+  } finally { observer.close(); registry.close(); }
 });
 
 test("a changed-image replay of one client message id maps to a 409 reservation conflict", async () => {
