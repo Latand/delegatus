@@ -2790,6 +2790,34 @@ describe("waits routed to the seat", () => {
   const ask = { key: "reason:ask-1", id: "conversation_deployer", label: "deploy the release — deployer asks: «Roll out now?»; reply with send_message to conversation_deployer" };
   const lastWakeAt = new Date(NOW - 5 * MINUTE).toISOString();
 
+  test("#2695: task pages and a later seat decision share one cadence across a day", () => {
+    const tasks = Array.from({ length: 300 }, (_, i) => card({ id: `queued-${i}`, accepted: true,
+      updatedAt: new Date(NOW - 3 * 86_400_000).toISOString() }));
+    const id = "release";
+    const asks = [{ id, key: "expired", label: "Verify the wait", waitingTaskIds: [id] }];
+    let state = emptySeatTickState();
+    const pages = new Set<string>();
+    let scans = 0;
+    for (let minute = 0; minute <= 24 * 60; minute += 30) {
+      const now = NOW + minute * MINUTE;
+      const scan = minute > 0 && seatTickWakeDue(state.lastWakeAt, now, SEAT_TICK_WAKE_INTERVAL_MS);
+      const next = seatTickDecision(input({ now, state, tasks, workerAsks: minute < 30 ? [] : asks,
+        pullRequests: scan ? [pullRequest()] : [] }));
+      if (minute > 30 && minute % 60 !== 0) {
+        expect(next.verdict.kind).toBe("quiet");
+        state = next.state;
+        continue;
+      }
+      if (next.verdict.kind !== "wake") throw new Error(`missed wake at minute ${minute}`);
+      if (scan && ++scans === 1) expect(reasonsOf(next.verdict)).toContain("unmerged-pr");
+      expect(next.verdict.items.some(item => item.id === id)).toBe(minute === 30 || minute >= 120);
+      for (const row of next.verdict.taskPage?.rows ?? []) pages.add(row.item.id);
+      state = JSON.parse(JSON.stringify(seatTickWakeCommit(next.state, plan(next.verdict, "fp-1", 0), now)));
+    }
+    expect(scans).toBe(23);
+    expect(pages.size).toBeGreaterThanOrEqual(240);
+  });
+
   test("#2695: staggered decisions share a routine wake and leave the PR scan reachable", () => {
     const asks = ["a", "b"].map(id => ({ id, key: id, waitingTaskIds: [id], label: `Resume ${id}` }));
     let state = emptySeatTickState();

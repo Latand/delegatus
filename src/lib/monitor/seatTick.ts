@@ -1549,10 +1549,6 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const periodicAskIds = new Set(wakeDue ? seatOwnedLanes.map(lane => lane.id) : []);
   const taskAskKeys = new Map(seatOwnedTasks.map(task => [task.id, taskKey(task.id, "seat-ask")]));
   const taskAskTimes = taskAskKeys.size ? reminderStamps(input.state.itemsShown ?? []) : undefined;
-  // Staggered asks must not create staggered routine wakes. Only delivery
-  // of a repeated decision advances the shared clock, never a fresh event.
-  const lastRepeat = taskAskTimes?.get(SEAT_TASK_REPEAT_KEY);
-  const repeatDue = lastRepeat === undefined || input.now - lastRepeat >= input.settings.wakeIntervalMs;
   const legacyTimes: string[] = [];
   const shownItems = new Set(input.state.itemsShown ?? []);
   const composed = wakeItems({ input, ownLanes, stalled: persistedStalls, stalledChildren: persistedChildStalls, harvest, runningChildren, laneEvents, unstarted: [], reminders: reminders.filter(item => item.kind !== "task"), stoppedSummary: stoppedLanes.summary })
@@ -1567,7 +1563,9 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
           // delivery once, before an unrelated wake can move lastWakeAt.
           if (last === undefined && Number.isFinite(lastWake)) legacyTimes.push(`${askKey}@${lastWake}`);
           const due = last === undefined ? intervalDue : input.now - last >= input.settings.wakeIntervalMs;
-          if (repeatDue && due) {
+          // Repeat on the same cadence as task pages. Alternating the two
+          // would keep lastWakeAt too recent for the pull request scan.
+          if (taskPageDue && due) {
             periodicAskIds.add(item.id);
             item.creditVersions.push(`${SEAT_TASK_REPEAT_KEY}@${input.now}`);
           }
@@ -2551,7 +2549,8 @@ export function seatTickWakeCommit(
   const carried = commit.reasons;
   const agendaVersions = visibleAgendaVersions(state, commit);
   // A mixed wake spends the task interval only when a task row reached the seat.
-  const deliveredTaskPage = agendaVersions.some(version => /^reminder:(task|overdue|waiting):/.test(version));
+  const deliveredTaskReminder = agendaVersions.some(version =>
+    /^reminder:(task|overdue|waiting):/.test(version) || version.startsWith(`${SEAT_TASK_REPEAT_KEY}@`));
   /* A wake that changed nothing, counted the same way the guard reads it — an
      hour whose pull-request half was unreadable is an hour that showed no
      movement, so it accrues rather than resetting (#1298). A blind source
@@ -2570,7 +2569,7 @@ export function seatTickWakeCommit(
     unreachableSince: clearsOutage ? null : state.unreachableSince,
     unreachableBacklogSince: clearsOutage ? null : state.unreachableBacklogSince,
     lastWakeAt: received,
-    lastTaskWakeAt: deliveredTaskPage ? received : state.lastTaskWakeAt ?? state.lastWakeAt ?? received,
+    lastTaskWakeAt: deliveredTaskReminder ? received : state.lastTaskWakeAt ?? state.lastWakeAt ?? received,
     lastWakeReasons: carried,
     lastWakeFingerprint: commit.fingerprint,
     wakesWithoutChange,

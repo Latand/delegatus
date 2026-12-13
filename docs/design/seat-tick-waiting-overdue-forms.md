@@ -332,8 +332,8 @@ then id.
   while the next expiry can still surface. A delayed pre-expiry row only
   credits the original key.
 - A task routed directly to the seat occupies one ask line. New decisions
-  arrive immediately. Unresolved decisions share a repeat window at the
-  configured project interval. Each visible line also records its own last
+  arrive immediately. Unresolved decisions share the task page schedule
+  at the configured project interval. Each visible line records its own last
   delivery to prevent early repeats. Other events cannot reset these clocks.
   For older delivered lines without a timestamp the last wake provides a
   one-time upper bound. Fresh outcomes and stalls precede repeat decisions,
