@@ -10,7 +10,9 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { readEnvelope } from "@/lib/recordedChecks/wire";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { restoreRefusedAttemptTrash } from "@/lib/pipelines/retirementClaim";
-import { RepositoryLinkInventory, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { RepositoryLinkInventory, type RetainedCheckoutReads, type CheckoutLinkProgress } from "./attemptTempFilesystem";
+import { attemptTempRemaining } from "./attemptTempDeadline";
+import { AttemptTempBudgetDeferred, attemptTempDeferralCode } from "./attemptTempDiagnostics";
 import { TemporaryDataStore, type TemporaryDataCandidate } from "./temporaryDataStore";
 import { assertRetentionTestPath, RetentionTestSafetyError } from "@/lib/retentionTestSafety";
 
@@ -28,6 +30,7 @@ export type TemporaryDataPorts = {
   now?: () => number; clock?: () => number; budgetMs?: number; mode?: "on" | "dry-run";
   onRemoved?: (row: TemporaryDataCandidate) => void;
   checkoutReads?: RetainedCheckoutReads;
+  checkoutProgress?: CheckoutLinkProgress;
   taskReferences?: (row: TemporaryDataCandidate, authority: TemporaryDataAuthority, current: string) => boolean;
   cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; processClear: (directory: string, target: string) => boolean;
     onError?: (directory: string, reason: string) => void };
@@ -268,7 +271,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
   assertRetentionTestPath(admission);
   return withFileTransactionAsync(admission, "temporary data retention", async () => {
     const now = ports.now ?? Date.now, clock = ports.clock ?? (() => performance.now());
-    const deadline = clock() + (ports.budgetMs ?? 5000), mounts = ports.mounts ?? mountPointsUnder;
+    const deadline = clock() + attemptTempRemaining(ports.budgetMs ?? 5000), mounts = ports.mounts ?? mountPointsUnder;
+    // The parent can stop a walk before the local time limit, e.g. for RSS.
+    // Do not admit another row or issue a mutation after that checkpoint.
+    const remaining = () => attemptTempRemaining(deadline - clock());
     const retained: RetainedCheckoutReads = ports.checkoutReads ?? new Map();
     const repositories = new Set<string>(), discoveries = new Set<string>();
     // Keep the watch inputs local to this consumer; the shared inventory's
@@ -287,15 +293,21 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         repositories.add(repository);
         return super.targets(repository, discovered);
       }
-    }({ now: clock, budgetMs: Math.max(0, deadline - clock()), retained, freshMs: ports.checkoutReads ? undefined : 10000 });
+    }({ now: ports.checkoutProgress ? Date.now : clock, budgetMs: remaining(), retained, progress: ports.checkoutProgress,
+      freshMs: ports.checkoutReads ? undefined : 10000 });
     const keptRows: CleanerHold[] = [];
-    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0, kept: {} as Record<string, number>, errors: 0, keptRows };
+    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0,
+      kept: {} as Record<string, number>, errors: 0, deferred: 0, keptRows };
     const cleaner = ports.cleaner;
-    for (const row of cleaner ? store.dueEvidence(now()) : store.due(now(), 128)) {
+    const page = cleaner ? store.dueEvidence(now()) : store.due(now(), 128);
+    for (const [index, row] of page.entries()) {
+      // Unvisited rows keep their due position. A partially checked row is
+      // already rotated behind them by the durable pending marker below.
+      if (remaining() <= 0) { report.deferred += page.length - index; break; }
       assertRetentionTestPath(row.directory);
       assertRetentionTestPath(row.scope);
       if (cleaner && (row.directory !== path.resolve(row.directory) || !row.directory.startsWith(row.scope + path.sep))) continue;
-      if (clock() >= deadline || cleaner && !cleaner.allowed()) break;
+      if (cleaner && !cleaner.allowed()) break;
       report.checked++;
       store.record(row.directory, now() + 60000, row.bytes, "pending");
       let release: (() => void) | undefined;
@@ -420,7 +432,7 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
             files.push(statePath("state.sqlite"), statePath("state.sqlite-wal"), statePath("tasks.json"));
           }
           let admitted = false;
-          try { admitted = mutationCurrent(files, directories, () => clock() < deadline
+          try { admitted = mutationCurrent(files, directories, () => remaining() > 0
             && store.get(row.directory)?.identity === row.identity
             && mounts(current).length === 0
             && inventory.unchangedAll()
@@ -428,7 +440,7 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
             && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current)) && !taskHeld(currentAuthority, current)
             // Authority may change during the final filesystem snapshot reads.
             // Keep its current check adjacent to the native removal edge.
-            && due(), performance.now() + Math.max(0, deadline - clock()));
+            && remaining() > 0 && due(), performance.now() + remaining());
           } catch { reason = "mutation-fence-unavailable"; return false; }
           if (!admitted) reason = "fence-changed";
           return admitted;
@@ -510,7 +522,13 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           try { await restore(); }
           catch (restoreError) { reason += `; restoration: ${restoreError instanceof Error ? restoreError.message : "unavailable"}`; }
         }
-        if (reason !== "git-data" && !keptOnPurpose) recordError(reason);
+        // A time slice ending before dispatch is normal. A failed restore,
+        // an unresolved journal or a partially executed delete still fails.
+        if (error instanceof AttemptTempBudgetDeferred && !mutationStarted
+          && reason === error.message && !fs.existsSync(journal)) {
+          report.deferred++;
+          reason = attemptTempDeferralCode(reason, "tick_budget");
+        } else if (reason !== "git-data" && !keptOnPurpose) recordError(reason);
       }
       finally {
         try { release?.(); } catch (error) { recordError(`release retirement claim: ${cleanerErrorReason(error)}`); }

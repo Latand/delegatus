@@ -22,6 +22,8 @@ export type PassResult = {
   errors: number;
   durationMs?: number;
   peakRssBytes?: number;
+  deferred?: number;
+  termination?: "rss" | "SIGKILL" | "exit-137";
 };
 export type PassState = {
   last: PassResult | null;
