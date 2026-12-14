@@ -22,6 +22,9 @@ export type PassResult = {
   errors: number;
   durationMs?: number;
   peakRssBytes?: number;
+  generation?: number;
+  trigger?: string;
+  reason?: string;
   deferred?: number;
   termination?: "rss" | "SIGKILL" | "exit-137";
 };
@@ -41,6 +44,8 @@ export type PassWaiting = "memory" | "busy";
 
 /** 1 h, then 4 h, then 16 h, then once a day. */
 export const BACKOFF_STEPS_MS = [3_600_000, 4 * 3_600_000, 16 * 3_600_000, 24 * 3_600_000] as const;
+
+const SCAN_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 600_000] as const;
 
 export function passBacksOff(result: Pick<PassResult, "outcome" | "removed" | "errors">): boolean {
   return result.removed === 0 && (result.errors > 0 || result.outcome !== "done");
@@ -124,10 +129,11 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
     const failed = options.backoff !== false && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
-    const disk = failed ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;
+    const disk = failed && kind !== "file-scan" ? options.disk ?? shared.__delegatusDiskObservation : undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + BACKOFF_STEPS_MS[Math.min(failures, BACKOFF_STEPS_MS.length) - 1]! : null,
+      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]! : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),
     };

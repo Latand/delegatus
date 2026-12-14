@@ -6,8 +6,15 @@ import { NextRequest } from "next/server";
 import { POST } from "@/app/api/pipelines/tick/route";
 import { controllerFileScan, FlowPipelineController } from "@/lib/pipelines/controller";
 import { statePath } from "@/lib/configDir";
+import { passState } from "@/lib/maintenance/passLedger";
+import { coordinatedFileScan } from "./scanCoordinator";
 import {
+  cachedFileScan,
   completedFileScan,
+  currentFileScan,
+  currentResourceFileScan,
+  fileScanCacheStatus,
+  refreshFileCatalogMembership,
   type FileScanSnapshot,
   resetFilesRouteCacheForTests,
   setFileCatalogMembershipProbeForTests,
@@ -49,10 +56,29 @@ test("a failed membership generation keeps an owned copy of the last good invent
     membership = "second";
     now += 10_000;
     await expect(completedFileScan()).rejects.toBe(failure);
-    now += 10_000;
+    expect(passState("file-scan")).toMatchObject({
+      last: { generation: 2, trigger: "membership", outcome: "failed" }, failures: 1, notBefore: 140_000,
+    });
+    now += 29_999;
     const retained = await controllerFileScan();
     expect(retained).toMatchObject({ complete: true, files: [{ title: "Retained" }] });
     retained.files[0]!.title = "Caller edit";
+    for (const read of [
+      () => cachedFileScan(),
+      () => cachedFileScan(undefined, "/sessions/pin.jsonl"),
+      () => cachedFileScan(undefined, undefined, now, 12),
+      () => cachedFileScan(undefined, undefined, now, undefined, 2),
+    ]) {
+      expect(await read()).toMatchObject({ generation: 1, cacheStatus: "stale", snapshot: { files: [{ title: "Retained" }] } });
+    }
+    await refreshFileCatalogMembership();
+    for (const read of [() => currentFileScan({ fresh: true }), currentResourceFileScan, () => completedFileScan()]) {
+      await expect(read()).rejects.toMatchObject({ code: "FILE_SCAN_INCOMPLETE" });
+    }
+    expect(scans).toBe(2);
+    expect(fileScanCacheStatus().inFlight).toBe(false);
+    now++;
+    await controllerFileScan();
     await started.promise;
     expect(await controllerFileScan()).toMatchObject({ complete: true, files: [{ title: "Retained" }] });
     expect(scans).toBe(3);
@@ -118,7 +144,7 @@ test("a retained scan failure stays diagnostic while controller ticks succeed an
     expect(errors).toEqual([]);
     expect(scans).toBe(1);
 
-    now += 3_000;
+    now += 28_000;
     expect((await tick()).status).toBe(200);
     await ready.promise;
     expect(scans).toBe(2);
@@ -126,7 +152,7 @@ test("a retained scan failure stays diagnostic while controller ticks succeed an
     expect((await tick()).status).toBe(200);
     expect(scans).toBe(2);
     await expect(completedFileScan({ wait: false })).rejects.toMatchObject({
-      generation: 1, ageMs: 5_000, refreshingGeneration: 2,
+      generation: 1, ageMs: 30_000, refreshingGeneration: 2,
     });
     expect(errors).toEqual([]);
     const completed = completedFileScan();
@@ -172,13 +198,13 @@ test("an aborted replacement preserves failure age without poisoning the next co
   });
   try {
     await expect(completedFileScan()).rejects.toBe(failure);
-    now += 5_000;
+    now += 30_000;
     await expect(completedFileScan()).rejects.toBe(cancellation);
     expect(scans).toBe(2);
     // The aborted generation must neither reset the original failure's age
     // nor prevent the next controller wake from completing a fresh scan.
     const pending = completedFileScan({ wait: false });
-    await expect(pending).rejects.toMatchObject({ generation: 1, failedAt: 100_000, ageMs: 5_000 });
+    await expect(pending).rejects.toMatchObject({ generation: 1, failedAt: 100_000, ageMs: 30_000 });
     await completedFileScan();
     await controller.tick();
     expect(scans).toBe(3);
@@ -187,5 +213,42 @@ test("an aborted replacement preserves failure age without poisoning the next co
     expect(controller.idle()).toBe(true);
   } finally {
     clock.mockRestore();
+  }
+});
+
+test("a controller failure during the membership probe keeps a browser read on the validated generation", async () => {
+  const previous = process.env.LLV_STATE_DIR;
+  fs.mkdirSync(statePath(), { recursive: true });
+  const directory = fs.mkdtempSync(path.join(statePath(), "scan-probe-"));
+  process.env.LLV_STATE_DIR = directory;
+  const probe = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<void>();
+  let scans = 0;
+  setFileCatalogMembershipProbeForTests(async () => "initial");
+  setFileScanRunnerForTests(async () => {
+    scans++;
+    return { files: [], projectCatalog: [], complete: true };
+  });
+  try {
+    const initial = await cachedFileScan();
+    setFileCatalogMembershipProbeForTests(() => {
+      started.resolve();
+      return probe.promise;
+    });
+    const read = cachedFileScan();
+    await started.promise;
+    await expect(coordinatedFileScan({ persist: true }, async () => {
+      throw new Error("controller scan failed");
+    })).rejects.toThrow("controller scan failed");
+    probe.resolve("changed");
+    expect(await read).toMatchObject({ generation: initial.generation, cacheStatus: "stale" });
+    expect(fileScanCacheStatus().inFlight).toBe(false);
+    expect(scans).toBe(1);
+    expect(passState("file-scan")).toMatchObject({ failures: 1, last: { trigger: "controller" } });
+  } finally {
+    probe.resolve("changed");
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
