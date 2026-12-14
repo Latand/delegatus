@@ -37,7 +37,7 @@ function child(filename: string, mode: string) {
   const version = new Database(":memory:");
   const minimum = String(version.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()?.version).startsWith("3.39."); version.close();
   const preload = minimum ? ["--preload",path.join(import.meta.dir,"../state/minimumSqlite.preload.ts")] : [];
-  const env = minimum ? { ...Bun.env,LLV_MINIMUM_SQLITE_LIBRARY:minimumSqliteLibrary(),RETIREMENT_REQUIRE_MINIMUM:"1" } : { ...Bun.env };
+  const env = minimum ? { ...process.env,LLV_MINIMUM_SQLITE_LIBRARY:minimumSqliteLibrary(),RETIREMENT_REQUIRE_MINIMUM:"1" } : { ...process.env };
   const worker = Bun.spawn([process.execPath,...preload,path.join(import.meta.dir,"registryArchiveRetirement.fixture.ts"),filename,mode],{ env,stdout: "pipe",stderr: "pipe" });
   return Promise.all([worker.exited,new Response(worker.stdout).text(),new Response(worker.stderr).text()]);
 }
