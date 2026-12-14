@@ -29,6 +29,7 @@ import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { offersRelayServiceStatus } from "./serviceStatus";
+import { declineHeldRelayRequests } from "./hold";
 import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
@@ -81,6 +82,7 @@ type PollerController = {
   forcedDescriptorRefreshes?: Map<string, TargetRefresh>;
   prunedAt?: number;
   pollDiagnostics?: Map<string, RelayPollDiagnostics>;
+  exitReleaseInstalled?: boolean;
 };
 const globalRelay = globalThis as typeof globalThis & {
   __llvExternalRelayPoller?: PollerController;
@@ -779,6 +781,29 @@ export function stopExternalRelayPollers(): void {
     loop.wake?.();
     if (loop.finished) loops.delete(id);
   }
+}
+/** The launcher stops a Viewer with SIGTERM and kills it two seconds later
+    (`stopChild` in `bin/cli.mjs`); an in-place relaunch for a deploy does the
+    same. Such a Viewer never reaches demotion, and the requests it holds live
+    only in its memory, so without this they would end in the relay service's
+    silent fallback. It stops claiming and sends each held request one `busy`
+    attempt within a bound that leaves room before the kill. */
+export const EXTERNAL_RELAY_EXIT_RELEASE_MS = 1_500;
+export function releaseExternalRelayForExit(timeoutMs = EXTERNAL_RELAY_EXIT_RELEASE_MS): Promise<void> {
+  stopExternalRelayPollers();
+  return declineHeldRelayRequests(timeoutMs);
+}
+type ExitSignalTarget = Pick<NodeJS.Process, "once" | "listenerCount" | "exit">;
+/** Installed once per Viewer process. Next's own SIGTERM handler normally ends
+    the process; when no other handler remains, this one exits after the release. */
+export function installExternalRelayExitRelease(target: ExitSignalTarget = process): void {
+  if (controller.exitReleaseInstalled) return;
+  controller.exitReleaseInstalled = true;
+  target.once("SIGTERM", () => {
+    void releaseExternalRelayForExit()
+      .catch(error => console.error("[external relay] exit release failed", error instanceof Error ? error.name : "unknown"))
+      .finally(() => { if (target.listenerCount("SIGTERM") === 0) target.exit(143); });
+  });
 }
 export function externalRelayRows() {
   return readRelayStore().relays.map((relay) => ({

@@ -190,10 +190,16 @@ function retainOwnerReplyChain(request: ExternalRelayRequest, ownerMessageId: st
 export function runningCount(relayId: string, targetId: string): number {
   return active.get(countKey(relayId, targetId)) ?? 0;
 }
+/** Slots stay truthful during an update drain. The relay service holds a
+    request while every poll lists its target with `free: 0` and then falls
+    back at its own deadline without a word from this install; on 2026-12-14
+    that silenced every request of a release succession. A request claimed
+    during a drain enters the runner's drain hold instead: it runs once the
+    drain ends inside its window, or is declined `busy` with
+    `UPDATE_BUSY_DETAIL` at its bound or when this Viewer stops. */
 export function advertisedSlots(
   relay: PairedRelay,
 ): { target_id: string; free: number }[] {
-  const drainHeld = !!activeDrain();
   const held = readRunLedger().runs;
   return relay.targets
     .filter((target) => target.enabled && target.engine && target.model)
@@ -201,9 +207,9 @@ export function advertisedSlots(
       const running = runningCount(relay.id, target.id);
       const retained = held.filter(run => run.relayId === relay.id && run.targetId === target.id && runHoldsCapacity(run)).length;
       const waiting = capacityWaiters(relay.id, target.id);
-      const free = drainHeld ? 0 : Math.max(0, target.concurrency - Math.max(running, retained) - waiting);
+      const free = Math.max(0, target.concurrency - Math.max(running, retained) - waiting);
       if (free === 0) console.info("External relay target capacity", {
-        target: target.id, free, concurrency: target.concurrency, running, retained, waiting, reason: drainHeld ? "drain" : "full",
+        target: target.id, free, concurrency: target.concurrency, running, retained, waiting, reason: "full",
       });
       return { target_id: target.id, free };
     });
@@ -217,6 +223,10 @@ function free(relay: PairedRelay, target: RelayTargetSettings) {
   const key = countKey(relay.id, target.id);
   active.set(key, Math.max(0, (active.get(key) ?? 1) - 1));
 }
+/** The reason a request held by an update drain carries on its `busy` decline. */
+export const UPDATE_BUSY_DETAIL = "install update in progress";
+const holdBusyDetail = (cause: RelayHoldCause | null): string | null =>
+  cause === "chat" ? "chat busy" : cause === "drain" ? UPDATE_BUSY_DETAIL : null;
 const declined = (
   lease_id: string,
   reason: string,
@@ -1078,7 +1088,7 @@ export async function runClaimedRequest(
       while (!leaseUnavailable) {
         if (!requesterLeaseAllowsAdmission()) { loseLease(); return false; }
         if (Date.now() >= admissionCutoff()) {
-          admissionDecline = declined(leaseId, "busy", null, lastCause === "chat" ? "chat busy" : null);
+          admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(lastCause));
           return false;
         }
         let resolved: RelayConversation | null = null;
@@ -1098,7 +1108,7 @@ export async function runClaimedRequest(
         }
         cause ??= resolved?.state === "running" ? "chat" :
           olderCapacityWaiter(relay.id, target.id, requestId, deadline) ? "capacity" : null;
-        if (releaseRequested || releasingRelayHolds()) { admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null); releaseRequested = true; return false; }
+        if (releaseRequested || releasingRelayHolds()) { admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause)); releaseRequested = true; return false; }
         if (!cause) {
           try {
             const admission = await reserveRunAsync(record, target.concurrency, admissionCutoff(), !!recovery);
@@ -1114,7 +1124,7 @@ export async function runClaimedRequest(
               }
               if (Date.now() >= admissionCutoff()) {
                 await releaseAdmission();
-                admissionDecline = declined(leaseId, "busy", null, lastCause === "chat" ? "chat busy" : null);
+                admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(lastCause));
                 return false;
               }
             }
@@ -1127,7 +1137,7 @@ export async function runClaimedRequest(
         if (leaseUnavailable) return false;
         if (releaseRequested || releasingRelayHolds()) {
           releaseRequested = true;
-          admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null);
+          admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause));
           return false;
         }
         if (!cause) {
@@ -1144,7 +1154,7 @@ export async function runClaimedRequest(
         enterRelayHold({ requestId, relayId: relay.id, targetId: target.id, cause, deadline,
           release: () => { releaseRequested = true; wakeHold?.(); return released; } });
         steps?.observe({ queued: true });
-        if (Date.now() >= admissionCutoff()) { admissionDecline = declined(leaseId, "busy", null, cause === "chat" ? "chat busy" : null); return false; }
+        if (Date.now() >= admissionCutoff()) { admissionDecline = declined(leaseId, "busy", null, holdBusyDetail(cause)); return false; }
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => { wakeHold = null; resolve(); }, Math.min(1000, admissionCutoff() - Date.now()));
           timer.unref();

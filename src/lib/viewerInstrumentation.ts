@@ -1413,6 +1413,9 @@ export async function registerViewerRuntime(): Promise<void> {
       },
       startControllers: async () => {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
+        // A launcher stop (SIGTERM) skips demotion; held relay requests still get their busy answer.
+        try { (await import("@/lib/externalRelay/poller")).installExternalRelayExitRelease(); }
+        catch (error) { console.error("[external relay] exit release unavailable", error instanceof Error ? error.name : "unknown"); }
         const { startRecordedCheckObserver } = await import("@/lib/recordedChecks/observer");
         await startRecordedCheckObserver();
         startProfileTicks();

@@ -2122,6 +2122,14 @@ an already finished local result keeps its answer and outcome, with delivery
 expired answer records once an hour. Runs
 owned by a live Viewer are left alone. A
 new generation does not take over another generation's run; that is deferred.
+An update drain leaves the advertised `slots` unchanged. A request claimed
+during it waits in the drain hold and is declined `busy` with the detail
+`install update in progress` at its bound, at demotion, or when the launcher
+stops the Viewer; it runs if the drain ends first
+(`docs/design/relay-request-deadline.md` §4.5). While no generation polls,
+between the launcher's stop of one and the first claim of the next, the
+relay service keeps the request queued under its own rules (§A.6), and the
+next generation's first claim can take it.
 **[rc]** The hourly record sweep also reconciles unfinished records without a
 ledger entry, including a failed archive write followed by successful ledger
 cleanup. It snapshots record files before reading the active ledger, preserves

@@ -115,10 +115,10 @@ its lane is still being built):
   explicit early outcomes (§4.6).
 
 The pre-claim waiting matters for the install. The service already holds requests
-before the claim whenever our poll advertises `free: 0` (drain, full target)
-or the chat has a live lease (F7). Requests reach the install-side hold only
-through races: a poll opened before a drain began, two Viewer generations
-polling during a release succession, a slot advertised free in a poll that
+before the claim whenever our poll advertises `free: 0` (a full target)
+or the chat has a live lease (F7), and falls back at its own deadline when no
+claim takes them. Requests reach the install-side hold through a drain
+(§4.5) and through races: a slot advertised free in a poll that
 was opened before another claim filled it, or a chat whose previous turn's
 lease ended a few milliseconds before our runner released its conversation
 record (`runner.ts:617-623` runs after the completion is accepted).
@@ -307,9 +307,8 @@ former runs to `answered`, the latter immediately completes `declined` /
 | target concurrency full | `store.ts:254-261` through `runner.ts:301` | none |
 | chat already has a running turn | `conversations.ts:58` through `runner.ts:433` | yes |
 
-`advertisedSlots` (`runner.ts:74-94`) advertises `free: 0` for every target
-during a drain and stays that way; the service then holds requests before
-the claim (§1.2).
+`advertisedSlots` advertised `free: 0` for every target during a drain
+until 2026-12-14; see §4.5 for why it no longer does.
 
 ### 4.2 New order inside `runClaimedRequest`
 
@@ -388,15 +387,16 @@ Rules:
   them.
 - **Advertised slots.** `advertisedSlots` subtracts this process's capacity
   waiters for the target, so a poll reopened after a run ends does not hand a
-  newer request the slot the oldest waiter is about to take. During a drain
-  it still advertises 0.
+  newer request the slot the oldest waiter is about to take. A drain changes
+  nothing in the advertised slots (§4.5).
 - **Steps.** `RelayStepObservation` gains `queued?: boolean` and
   `relayStepFor` returns `queued` first when it is set. The 3 s step debounce is
   unchanged, so a hold that clears within 3 s of `accepted` never shows
   `queued`, and the step after admission is `thinking` (or what the run
   reports).
-- **Detail and retry hint on the bound's decline** are today's: drain
-  `null`, capacity `null`, chat `chat busy`; `retry_after_s` is `null`.
+- **Detail and retry hint on the bound's decline**: drain
+  `install update in progress` (`UPDATE_BUSY_DETAIL`), capacity `null`, chat
+  `chat busy`; `retry_after_s` is `null`.
 - **Pause or disable during a hold** is not re-read (today's checks also run
   only at the claim); see Deferred.
 
@@ -436,9 +436,32 @@ holds the request in the gate. Three endings:
    resolves when they settle or after 5 s, whichever is first. Then demotion
    continues and the process exits. The chat gets the busy error at that
    moment, without waiting for the service's deadline.
-3. **The process dies without demotion** (crash, kill). Held requests vanish
+3. **The launcher stops the process** (SIGTERM, then SIGKILL after 2 s,
+   `stopChild` in `bin/cli.mjs`), as an in-place relaunch for a deploy and a
+   service stop do. That path never reaches `onDemoted`, so the Viewer
+   installs `installExternalRelayExitRelease` (`poller.ts`) once its
+   controllers start: on SIGTERM it stops claiming and runs the same
+   `declineHeldRelayRequests` within 1.5 s. Next's own SIGTERM handler still
+   owns the exit; the release is one attempt per request and can lose that
+   race when Next finishes closing first.
+4. **The process dies without either** (crash, SIGKILL). Held requests vanish
    without a completion, and the service posts its generic error at its
    deadline. Durable holds are under Deferred.
+
+**Why a drain keeps claiming (incident 2026-12-14).** Until then
+`advertisedSlots` listed every target with `free: 0` while a drain was held.
+The apply writes its drain just before it dispatches the in-place relaunch
+and releases it only after verifying the new release, so both generations
+advertised no capacity through the whole succession. In the incident the
+drain appeared between the old Viewer's claims of 21:05:14 and 21:05:43 UTC
+(the latter listed `free: 0`); the launcher then stopped that Viewer, the new one
+spent about 100 s starting up, and its claims at 21:07:23, 21:07:49 and
+21:08:14 still listed `free: 0`. The apply finished at 21:08:17. An owner
+request queued at 21:05:47 was never offered to a claim, and the service
+fell back at 21:07:51 with its generic error. With truthful slots the claim of
+21:07:23 takes such a request into the drain hold, which declines it `busy`
+with `install update in progress` at its bound, inside the service's window,
+or answers it if the drain ends first.
 
 Holding never delays the exit or the drain. The drain's quiet probe does not
 read the external relay run ledger (`selfUpdate/quiet.ts`; its "relay" fields
