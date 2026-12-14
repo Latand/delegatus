@@ -5,7 +5,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RETIREMENT_NOW, retirementFixture } from "../src/lib/agent/registryArchiveRetirement.fixture";
-import { GUARDED_ARCHIVE_DELETE, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "../src/lib/agent/registryArchiveRetirement";
+import { GUARDED_ARCHIVE_DELETE, RETIREMENT_GRACE_MS, SUPERSEDED_ARCHIVE, archiveRetirementReport, retirementApproval, retirementApprovalFile } from "../src/lib/agent/registryArchiveRetirement";
+import { databaseFileIdentity } from "../src/lib/state/currentDatabase";
 import { normalizeRegistry } from "../src/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "../src/lib/agent/sqliteRegistryStore";
 import { minimumSqliteLibrary } from "../src/lib/state/minimumSqlite.fixture";
@@ -293,3 +294,117 @@ for (const mode of ["rename","in-place","in-place after observation"] as const) 
     } finally { store.close(); reader.close(); }
   },30_000);
 }
+
+/** Synthetic A/B: one archive version 801 with the same ID, key, order and
+ * length and different content. Everything the old approval could touch is
+ * read by a fresh reader after every step and compared with B as it stood
+ * immediately after the replacement, at one fixed report time. */
+function restoreCounters(filename: string) {
+  const db = new Database(filename,{ readonly:true });
+  try {
+    const all = (sql: string) => db.query(sql).all();
+    const report = archiveRetirementReport(db,databaseFileIdentity(filename),RETIREMENT_NOW);
+    const keys = ["logicalRows","coldRows","hotBytes","compatibilityBytes","liveArchiveBytes","supersededRows",
+      "supersededBytes","eligibleRows","eligibleBytes","highWaterRows"] as const;
+    return {
+      archive: all("SELECT * FROM registry_archive ORDER BY id"),
+      collections: report.collections,
+      totals: Object.fromEntries(keys.map(key => [key,report.collections.reduce((sum,row) => sum+Number(row[key]),0)])),
+      retired: report.retired, ranges: report.ranges, catchUpDigest: report.catchUpDigest, B1: report.B1, B2: report.B2,
+      changes: all("SELECT * FROM registry_changes ORDER BY seq"),
+      ledger: all("SELECT * FROM registry_archive_retirements ORDER BY id"),
+      members: all("SELECT generation,id,fingerprint,bytes,observed_at FROM registry_archive_members ORDER BY generation,id") as
+        { generation: string; id: number; fingerprint: string; bytes: number; observed_at: number | null }[],
+    };
+  } finally { db.close(); }
+}
+
+test("4154 restore-counters", async () => {
+  const matrix: string[] = [];
+  for (const mode of ["rename","in-place"] as const) {
+    for (const timing of ["before observation","after observation"] as const) {
+      const { root,filename } = fixture();
+      const checkpoint = path.join(root,"checkpoint.sqlite");
+      const open = () => new SqliteAgentRegistryStore(filename,{
+        normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("already imported"); },
+      });
+      const origin = new Database(filename);
+      // Only the synthetic version is eligible: the old approval lists 801 alone.
+      origin.run("DROP TRIGGER registry_archive_immutable_delete");
+      origin.run(`DELETE FROM registry_archive AS a WHERE ${SUPERSEDED_ARCHIVE}`);
+      origin.run(GUARDED_ARCHIVE_DELETE);
+      origin.run(`INSERT INTO registry_archive VALUES (801,'receipts','unchanged','"one"',1)`);
+      // A legacy ID-only ledger timestamp must not authorize anything.
+      origin.run("INSERT INTO registry_archive_retirements VALUES (801,'receipts',5,0)");
+      origin.close();
+      const original = JSON.parse((await run(root,["--dry-run"])).out);
+      expect(original.ranges).toEqual([[801,801]]);
+      expect((await run(root,["--approve",original.digest])).code).toBe(0);
+      const generation = active(filename)!.generation;
+      // The writer opens once before the image in every case, so B already
+      // carries whatever an open writes; only the observation differs.
+      const observer = open();
+      try {
+        expect(observer.retireSupersededArchive(timing === "after observation" ? observer.prepareArchiveRetirement() : undefined,RETIREMENT_NOW)).toBe(0);
+      } finally { observer.close(); }
+      const source = new Database(filename);
+      source.run("VACUUM INTO ?",[checkpoint]);
+      source.run("PRAGMA wal_checkpoint(TRUNCATE)");
+      source.close();
+      const replacement = new Database(checkpoint);
+      replacement.run("DROP TRIGGER registry_archive_immutable_delete");
+      replacement.run("DELETE FROM registry_archive WHERE id=801");
+      replacement.run(`INSERT INTO registry_archive VALUES (801,'receipts','unchanged','"two"',1)`);
+      replacement.run(GUARDED_ARCHIVE_DELETE);
+      replacement.close();
+      const identity = () => { const { dev,ino } = fs.statSync(filename,{ bigint:true }); return [dev,ino]; };
+      const before = identity();
+      if (mode === "rename") {
+        fs.renameSync(checkpoint,filename);
+        expect(identity()).not.toEqual(before);
+        expect(active(filename)).toBeNull();
+      } else {
+        fs.writeFileSync(filename,fs.readFileSync(checkpoint));
+        expect(identity()).toEqual(before);
+        expect(active(filename)?.digest).toBe(original.digest);
+      }
+      // Reference B, read immediately after the replacement.
+      const b = restoreCounters(filename);
+      const row801 = b.archive.filter(row => (row as { id: number }).id === 801);
+      expect(row801).toHaveLength(1);
+      expect(Object.values(row801[0] as object)).toContain('"two"');
+      expect('"two"'.length).toBe('"one"'.length);
+      expect(b.ranges).toEqual([[801,801]]);
+      expect(b.totals.eligibleRows).toBe(1);
+      expect(b.members.filter(row => row.generation === generation).map(row => [row.id,row.observed_at]))
+        .toEqual([[801,timing === "after observation" ? RETIREMENT_NOW : null]]);
+      const without801 = b.members.filter(row => !(row.generation === generation && row.id === 801));
+      // Rename disables the old approval. In place it stays active: the content
+      // mismatch discards 801 when it is observed or when it falls due.
+      const keeps801 = (step: string) => mode === "rename"
+        || (timing === "after observation" && (step === "first pass" || step === "grace-1"));
+      const check = (step: string) => {
+        const state = restoreCounters(filename);
+        expect(state).toEqual({ ...b,members: keeps801(step) ? b.members : without801 });
+        matrix.push(`${mode} | ${timing} | ${step} | deletions=0 | B unchanged | member801=${keeps801(step) ? "kept" : "discarded"}`);
+      };
+      const store = open();
+      try {
+        const steps: [string,number][] = [["first pass",RETIREMENT_NOW],["grace-1",RETIREMENT_NOW+RETIREMENT_GRACE_MS-1],
+          ["grace",RETIREMENT_NOW+RETIREMENT_GRACE_MS],["grace+1",RETIREMENT_NOW+RETIREMENT_GRACE_MS+1]];
+        for (const [step,now] of steps) {
+          expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),now)).toBe(0);
+          check(step);
+        }
+      } finally { store.close(); }
+      const reopened = open();
+      try {
+        expect(reopened.retireSupersededArchive(reopened.prepareArchiveRetirement(),RETIREMENT_NOW+RETIREMENT_GRACE_MS+1)).toBe(0);
+        expect(reopened.retireSupersededArchive(undefined,RETIREMENT_NOW+2*RETIREMENT_GRACE_MS+1)).toBe(0);
+      } finally { reopened.close(); }
+      check("reopen");
+    }
+  }
+  console.log(`4154 restore-counters matrix ${matrix.length} checks\n${matrix.join("\n")}`);
+  expect(matrix).toHaveLength(20);
+},180_000);

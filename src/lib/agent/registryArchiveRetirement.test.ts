@@ -10,7 +10,7 @@ import { databaseFileIdentity, DatabaseReplacedError } from "@/lib/state/current
 import { backupsDue, runBackupPass } from "@/lib/state/durability";
 import { minimumSqliteLibrary } from "@/lib/state/minimumSqlite.fixture";
 import { pinnedPathsFor } from "@/lib/scanner";
-import { archiveRetirementReport, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile } from "./registryArchiveRetirement";
+import { archiveRetirementReport, GUARDED_ARCHIVE_DELETE, installArchiveRetirement, observeSupersededArchive, prepareRetirementDecision, publishRetirement, recordRetirementSample, retirementDiagnostics, retirementSampleSequence, RETIREMENT_GRACE_MS, retirementApproval, retirementApprovalFile, SUPERSEDED_ARCHIVE } from "./registryArchiveRetirement";
 import { approveFixture, preservation, replayAnswers, RETIREMENT_NOW, retirementFixture } from "./registryArchiveRetirement.fixture";
 
 const roots: string[] = [];
@@ -677,3 +677,101 @@ test("the real controller admits at most four transactions and 1000 retirements 
   expect((db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE observed_at>=0").get() as { n: number }).n).toBe(pending-1000);
   expect(await registry.retireSupersededArchive()).toBe(pending-1000);
 });
+
+
+test("4154 grant-interleavings", async () => {
+  const kinds = ["revoke","narrow","missing file","false file","stale file"] as const;
+  const points = ["before observation","between observation and due","prepared before write",
+    "between 801/802, batch first","between 801/802, withdrawal first","after restart"] as const;
+  // The old generation is observed one grace before NOW and falls due exactly at NOW.
+  // Any observation after a withdrawal is later, so no new consent is due in phase 1.
+  const O1 = RETIREMENT_NOW-RETIREMENT_GRACE_MS, W = O1+1, L1 = O1+RETIREMENT_GRACE_MS;
+  const matrix: string[] = [];
+  for (const kind of kinds) for (const point of points) {
+    const setup = fixture(8);
+    const { filename,db } = setup;
+    let store = setup.store;
+    const maximum = (order: number) => db.run("UPDATE registry_rows SET row_order=? WHERE collection='receipts' AND row_key='retention-launch-0'",[order]);
+    maximum(901);
+    db.run("DROP TRIGGER registry_archive_immutable_delete");
+    db.run(`DELETE FROM registry_archive AS a WHERE ${SUPERSEDED_ARCHIVE}`);
+    db.run(GUARDED_ARCHIVE_DELETE);
+    db.run("INSERT INTO registry_archive VALUES (799,'receipts','protected','{}',950),(801,'receipts','first','{}',1),(802,'receipts','second','{}',900)");
+    const ids = () => db.query("SELECT id FROM registry_archive WHERE id IN (799,801,802) ORDER BY id").all();
+    const marker = () => fs.readFileSync(retirementApprovalFile(filename),"utf8");
+    approveFixture(filename,1);
+    const stale = marker();
+    approveFixture(filename,1);
+    const g1 = retirementApproval(db)!;
+    expect(db.query("SELECT id FROM registry_archive_members WHERE generation=? ORDER BY id").all(g1.generation)).toEqual([{id:801},{id:802}]);
+    const withdraw = () => {
+      if (kind === "revoke") publishRetirement(db,null);
+      else if (kind === "narrow") { maximum(10); approveFixture(filename,1); maximum(901); }
+      else if (kind === "missing file") fs.rmSync(retirementApprovalFile(filename));
+      else if (kind === "false file") fs.writeFileSync(retirementApprovalFile(filename),JSON.stringify({ ...JSON.parse(marker()),digest:"f".repeat(64) }));
+      else fs.writeFileSync(retirementApprovalFile(filename),stale);
+    };
+    // Phase 1: the withdrawal at its point, then every write the old generation could still reach.
+    if (point === "before observation") {
+      withdraw();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),W)).toBe(0);
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    } else if (point === "between observation and due") {
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),O1)).toBe(0);
+      withdraw();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),W)).toBe(0);
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    } else if (point === "prepared before write") {
+      const page = store.prepareArchiveRetirement()!;
+      expect(page.generation).toBe(g1.generation);
+      expect(page.rows.map(row => row.id)).toEqual([801,802]);
+      withdraw();
+      expect(store.retireSupersededArchive(page,O1)).toBe(0);
+      expect(db.query("SELECT COUNT(*) AS n FROM registry_archive_members WHERE generation=? AND observed_at IS NOT NULL").get(g1.generation)).toEqual({n:0});
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    } else if (point === "between 801/802, batch first") {
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),O1)).toBe(0);
+      expect(store.retireSupersededArchive(undefined,L1)).toBe(1);
+      expect(ids()).toEqual([{id:799},{id:802}]);
+      withdraw();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    } else if (point === "between 801/802, withdrawal first") {
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),O1)).toBe(0);
+      withdraw();
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    } else {
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),O1)).toBe(0);
+      store = new SqliteAgentRegistryStore(filename,{
+        normalize: normalizeRegistry,initialSnapshot: () => { throw new Error("retirement fixture must already be imported"); },
+      }); handles.push(store);
+      withdraw();
+      expect(await child(filename,"observe")).toEqual([0,"",""]);
+      expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),L1)).toBe(0);
+    }
+    const committed = point === "between 801/802, batch first";
+    const kept = committed ? [{id:799},{id:802}] : [{id:799},{id:801},{id:802}];
+    // The old generation is blocked in this process and in a new one.
+    expect(retirementApproval(db)?.generation ?? null).not.toBe(g1.generation);
+    expect(store.retireSupersededArchive(undefined,L1,0,g1.generation)).toBe(0);
+    expect(await child(filename,"observe")).toEqual([0,"",""]);
+    expect(ids()).toEqual(kept);
+    // Phase 2: a renewed consent for 801 alone counts its full grace from its own observation.
+    maximum(10); approveFixture(filename,1); maximum(901);
+    const g3 = retirementApproval(db)!;
+    expect(g3.generation).not.toBe(g1.generation);
+    expect(db.query("SELECT id FROM registry_archive_members WHERE generation=? ORDER BY id").all(g3.generation)).toEqual(committed ? [] : [{id:801}]);
+    expect(await child(filename,"observe")).toEqual([0,"",""]);
+    if (!committed) expect(db.query("SELECT observed_at FROM registry_archive_members WHERE generation=? AND id=801").get(g3.generation)).toEqual({observed_at:RETIREMENT_NOW});
+    // The old observation would be due here; the new one is not.
+    expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW+RETIREMENT_GRACE_MS-1)).toBe(0);
+    expect(ids()).toEqual(kept);
+    expect(store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS+1,0,g1.generation)).toBe(0);
+    expect(await child(filename,"resume")).toEqual([0,"",""]);
+    // Positive control: only the allowed 801 retires, 799 and 802 stay.
+    expect(ids()).toEqual([{id:799},{id:802}]);
+    expect(db.query("SELECT SUM(retired) AS n FROM registry_archive_retirement_totals").get()).toEqual({n:1});
+    matrix.push(`${kind} | ${point} | 801 by ${committed ? "earlier commit" : "renewed consent after full grace"} | 799,802 kept | old generation blocked`);
+  }
+  console.log(`4154 grant-interleavings matrix ${matrix.length} cases\n${matrix.join("\n")}`);
+  expect(matrix).toHaveLength(30);
+},600_000);
