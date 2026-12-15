@@ -302,6 +302,38 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
           bun scripts/ci-test.ts src/runtime-host/candidateLiveHandoff.test.ts -- --timeout=60000
 
+      - name: Verify candidate MCP readiness deadlines
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/mcp.XXXXXX")"
+          export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/config" LLV_STATE_DIR="$scratch/state" TMPDIR="$scratch/tmp"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$LLV_STATE_DIR" "$TMPDIR"
+          export LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1
+          spec=src/runtime-host/mcpRuntimeProbe.test.ts
+          bun scripts/ci-test.ts "$spec"
+
+          probe=src/runtime-host/mcpRuntimeProbe.ts
+          cp "$probe" "$scratch/probe.ts"
+          trap 'cp "$scratch/probe.ts" "$probe"' EXIT
+          rejects() {
+            local original="$1" replacement="$2" case_name="$3" status=0
+            sed "s|$original|$replacement|" "$scratch/probe.ts" > "$probe"
+            if cmp -s "$scratch/probe.ts" "$probe"; then
+              echo "MCP probe control did not change the source" >&2
+              return 1
+            fi
+            bun scripts/ci-test.ts "$spec" -- -t "^$case_name$" 2>&1 | tee "$scratch/control.log" || status=$?
+            test "$status" -eq 1
+            grep -Fq "(fail) $case_name" "$scratch/control.log"
+          }
+          rejects 'const boardTimeout = options.candidateReadiness ? readinessBudget : timeout;' \
+            'const boardTimeout = timeout;' \
+            'candidate boardSnapshot can answer after the usual MCP request timeout'
+          rejects 'const readinessDeadline = options.candidateReadiness ? probeDeadline : boardStartedAt + readinessBudget;' \
+            'const readinessDeadline = boardStartedAt + readinessBudget;' \
+            'candidate boardSnapshot times out at the shared deadline'
+
       # Cache compiler work only; every run still builds and verifies its own
       # output. Dependency, interpreter and build-config changes fence reuse.
       - name: Verify cleaner filesystem isolation on the current Codex pin

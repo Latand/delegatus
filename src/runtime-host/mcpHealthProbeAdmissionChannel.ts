@@ -54,38 +54,57 @@ export interface McpHealthProbeAdmissionChannel {
  * child receives a duplicated raw descriptor, so Bun owns no parent-side
  * stdio watcher whose descriptor can race with later process launches.
  */
-export async function createMcpHealthProbeAdmissionChannel(): Promise<McpHealthProbeAdmissionChannel> {
+export async function createMcpHealthProbeAdmissionChannel(signal?: AbortSignal): Promise<McpHealthProbeAdmissionChannel> {
+  signal?.throwIfAborted();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-health-channel-"));
   const socketPath = path.join(directory, "channel.sock");
   const server = net.createServer({ pauseOnConnect: true });
-  let accepted: net.Socket | null = null;
-  let client: net.Socket | null = null;
+  let accepted: net.Socket | undefined;
+  let client: net.Socket | undefined;
   let childFd: number | null = null;
+  let stopped = false;
+  let onAbort: (() => void) | undefined;
+  let onConnect: (() => void) | undefined;
   try {
-    const acceptedPromise = new Promise<net.Socket>((resolve) => {
-      server.once("connection", resolve);
-    });
-    await new Promise<void>((resolve, reject) => {
+    const endpoints = await new Promise<{ accepted: net.Socket; client: net.Socket }>((resolve, reject) => {
+      let connected = false;
+      const checkConnected = () => {
+        if (connected && accepted && client) resolve({ accepted, client });
+      };
+      onAbort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
       server.once("error", reject);
-      server.listen(socketPath, resolve);
+      server.once("connection", (socket) => {
+        if (stopped) {
+          socket.destroy();
+          return;
+        }
+        accepted = socket;
+        checkConnected();
+      });
+      server.listen(socketPath, () => {
+        if (stopped || signal?.aborted) return;
+        try {
+          client = net.createConnection(socketPath);
+          onConnect = () => {
+            connected = true;
+            checkConnected();
+          };
+          client.once("connect", onConnect);
+          client.once("error", reject);
+        } catch (error) {
+          reject(error);
+        }
+      });
     });
-    client = net.createConnection(socketPath);
-    const [endpoint] = await Promise.all([
-      acceptedPromise,
-      new Promise<void>((resolve, reject) => {
-        client!.once("connect", resolve);
-        client!.once("error", reject);
-      }),
-    ]);
-    accepted = endpoint;
-    const handle = (client as net.Socket & { _handle?: { fd?: unknown } })._handle;
+    signal?.throwIfAborted();
+    const handle = (endpoints.client as net.Socket & { _handle?: { fd?: unknown } })._handle;
     if (!handle || !Number.isInteger(handle.fd) || Number(handle.fd) < 0) {
       throw new Error("MCP health admission channel descriptor is unavailable");
     }
     childFd = duplicateDescriptor(Number(handle.fd));
     if (childFd < 0) throw new Error("MCP health admission channel descriptor duplication failed");
-    client.destroy();
-    client = null;
+    endpoints.client.destroy();
     fs.unlinkSync(socketPath);
     server.close();
     fs.rmdirSync(directory);
@@ -98,23 +117,27 @@ export async function createMcpHealthProbeAdmissionChannel(): Promise<McpHealthP
     };
     const close = () => {
       closeChildFd();
-      if (accepted && !accepted.destroyed) accepted.destroy();
+      if (!endpoints.accepted.destroyed) endpoints.accepted.destroy();
     };
     return {
       childFd,
-      channel: accepted,
+      channel: endpoints.accepted,
       closeChildFd,
       close,
     };
   } catch (error) {
+    stopped = true;
     if (childFd !== null) {
       try { fs.closeSync(childFd); } catch { /* already closed */ }
     }
+    if (onConnect) client?.off("connect", onConnect);
     client?.destroy();
     accepted?.destroy();
     server.close();
     fs.rmSync(directory, { recursive: true, force: true });
     throw error;
+  } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
 }
 

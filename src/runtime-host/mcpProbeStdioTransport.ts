@@ -4,6 +4,7 @@ import {
   type SpawnOptions,
   type StdioOptions,
 } from "node:child_process";
+import { once } from "node:events";
 import { PassThrough, type Stream } from "node:stream";
 
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -23,6 +24,7 @@ export interface McpProbeStdioParameters {
   cwd: string;
   env: Record<string, string>;
   healthAdmissions?: McpHealthProbeAdmissionConsumer;
+  startup?: { signal: AbortSignal; deadline: number };
 }
 
 /**
@@ -54,60 +56,63 @@ export class McpProbeStdioTransport implements Transport {
 
   async start(): Promise<void> {
     if (this.child) throw new Error("MCP probe transport already started");
-    const admissionChannel = this.parameters.healthAdmissions
-      ? await createMcpHealthProbeAdmissionChannel()
+    const { command, args, cwd, env, healthAdmissions, startup } = this.parameters;
+    const checkStartup = () => {
+      startup?.signal.throwIfAborted();
+      if (startup && performance.now() >= startup.deadline) {
+        throw new Error("MCP probe transport startup deadline elapsed");
+      }
+    };
+    checkStartup();
+    const admissionChannel = healthAdmissions
+      ? await createMcpHealthProbeAdmissionChannel(startup?.signal)
       : null;
-    await new Promise<void>((resolve, reject) => {
-      const healthAdmission = admissionChannel?.childFd ?? "ignore";
-      const stdio: StdioOptions = ["pipe", "pipe", "pipe", healthAdmission];
+    let child: ChildProcess;
+    try {
+      checkStartup();
+      const stdio: StdioOptions = ["pipe", "pipe", "pipe", admissionChannel?.childFd ?? "ignore"];
       const spawnOptions: SpawnOptions = {
-        cwd: this.parameters.cwd,
-        env: { ...getDefaultEnvironment(), ...this.parameters.env } as NodeJS.ProcessEnv,
+        cwd,
+        env: { ...getDefaultEnvironment(), ...env } as NodeJS.ProcessEnv,
         stdio,
         shell: false,
         windowsHide: process.platform === "win32",
       };
-      let child: ChildProcess;
-      try {
-        child = spawn(this.parameters.command, this.parameters.args, spawnOptions);
-      } catch (error) {
-        admissionChannel?.close();
-        throw error;
-      } finally {
-        admissionChannel?.closeChildFd();
-      }
-      this.child = child;
-      if (this.parameters.healthAdmissions && admissionChannel) {
-        const closeServing = serveMcpHealthProbeAdmissionChannel(
-          admissionChannel.channel,
-          this.parameters.healthAdmissions,
-        );
-        this.closeHealthAdmission = () => {
-          closeServing();
-          admissionChannel.close();
-        };
-      }
-      child.once("error", (error) => {
-        this.closeHealthAdmission?.();
-        this.closeHealthAdmission = undefined;
-        reject(error);
-        this.onerror?.(error);
-      });
-      child.once("spawn", resolve);
-      child.once("close", () => {
-        this.closeHealthAdmission?.();
-        this.closeHealthAdmission = undefined;
-        this.child = undefined;
-        this.onclose?.();
-      });
-      child.stdin?.on("error", (error) => this.onerror?.(error));
-      child.stdout?.on("data", (chunk: Buffer) => {
-        this.readBuffer.append(chunk);
-        this.processReadBuffer();
-      });
-      child.stdout?.on("error", (error) => this.onerror?.(error));
-      child.stderr?.pipe(this.stderrStream);
+      child = spawn(command, args, spawnOptions);
+    } catch (error) {
+      admissionChannel?.close();
+      throw error;
+    } finally {
+      admissionChannel?.closeChildFd();
+    }
+    this.child = child;
+    if (healthAdmissions && admissionChannel) {
+      const closeServing = serveMcpHealthProbeAdmissionChannel(admissionChannel.channel, healthAdmissions);
+      this.closeHealthAdmission = () => {
+        closeServing();
+        admissionChannel.close();
+      };
+    }
+    child.once("error", (error) => {
+      this.closeHealthAdmission?.();
+      this.closeHealthAdmission = undefined;
+      this.onerror?.(error);
     });
+    child.once("close", () => {
+      this.closeHealthAdmission?.();
+      this.closeHealthAdmission = undefined;
+      this.child = undefined;
+      this.onclose?.();
+    });
+    child.stdin?.on("error", (error) => this.onerror?.(error));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      this.readBuffer.append(chunk);
+      this.processReadBuffer();
+    });
+    child.stdout?.on("error", (error) => this.onerror?.(error));
+    child.stderr?.pipe(this.stderrStream);
+    await once(child, "spawn", { signal: startup?.signal });
+    checkStartup();
   }
 
   close(): Promise<void> {

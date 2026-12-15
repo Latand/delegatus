@@ -1295,6 +1295,7 @@ async function verify(
     cwd: mcpRuntimeRoot,
     env: probeEnvironment,
     runtime: candidate.mcpRuntime,
+    candidateReadiness: !promoted,
     ...(options.healthProbeCapability ? { healthProbeCapability: options.healthProbeCapability } : {}),
     ...(options.healthProbeAdmissions ? { healthProbeAdmissions: options.healthProbeAdmissions } : {}),
   });
