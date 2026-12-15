@@ -9,6 +9,24 @@ function vanished(error: unknown): boolean {
   return code === "ENOENT" || code === "ESRCH";
 }
 
+/** A session scope alone also contains ordinary user commands. Stop at
+ * the first root-owned ancestor. Losing a parent cannot prove the original
+ * process exited, so even ENOENT on that separate lookup fails closed. */
+async function sshLoginSession(pid: string, uid: number, status: string): Promise<boolean> {
+  const group = await fs.promises.readFile(`/proc/${pid}/cgroup`, "utf8");
+  const session = /^0::\/user\.slice\/user-(\d+)\.slice\/session-\d+\.scope\n?$/.exec(group);
+  if (session?.[1] !== String(uid)) return false;
+  for (let hop = 0; hop < 32; hop++) {
+    const parent = Number(/^PPid:[ \t]+(\d+)$/m.exec(status)?.[1]);
+    if (!Number.isSafeInteger(parent) || parent <= 1) return false;
+    status = await fs.promises.readFile(`/proc/${parent}/status`, "utf8").catch(() => "");
+    const owner = /^Uid:[ \t]+(\d+)\s/m.exec(status);
+    if (!owner) return false;
+    if (owner[1] === "0") return /^Name:[ \t]+sshd(?:-session)?$/m.test(status);
+  }
+  return false;
+}
+
 /** Before native setup, structuredSpawn rotates the receipt's digest and
  * passes its marker to the child. Unlike a PPID, it survives reparenting.
  * Inspect the launch user's processes once per page, outside the writer.
@@ -45,12 +63,8 @@ export async function setupMarkerCensus(launches: { digest: string; roots: Proce
       let env: Buffer;
       try { env = await fs.promises.readFile(`/proc/${pid}/environ`); }
       catch (error) {
-        // Non-dumpable login processes can belong to the same user. Only
-        // the exact logind session scope excludes them from agent launch.
-        if ((error as NodeJS.ErrnoException).code !== "EACCES") return vanished(error);
-        const group = await fs.promises.readFile(`/proc/${pid}/cgroup`, "utf8").catch(() => "");
-        const session = /^0::\/user\.slice\/(?:user-(\d+)\.slice\/)?session-\d+\.scope\n?$/.exec(group);
-        return !!session && (!session[1] || session[1] === String(uid));
+        if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+        return sshLoginSession(pid, uid, status);
       }
       if (env.length && env.at(-1) !== 0) return false;
       // Hash only exact, NUL-delimited values. Never stringify or log the environment.

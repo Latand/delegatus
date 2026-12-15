@@ -105,24 +105,41 @@ for (const source of ["stat", "status", "environ"]) for (const code of ["ENOENT"
   });
 }
 
-for (const scope of ["session-42.scope", "delegatus-agent-work.scope", "session-42.scope/child", "unreadable"]) {
-  linux(`an inaccessible environment in ${scope} requires positive login-session evidence`, async () => {
+for (const [kind, complete] of [
+  ["sshd", true], ["sshd-session", true], ["32 hops", true], ["33 hops", false],
+  ["other root before sshd", false], ["missing ancestor", false], ["parent is init", false],
+  ["unreadable cgroup", false], ["agent scope", false], ["nested scope", false], ["different user", false],
+] as const) {
+  linux(`an inaccessible environment requires both a login scope and SSH ancestry (${kind})`, async () => {
     const { launchId } = failedSetup();
     const read = files.readFile.bind(files);
     const denied = Object.assign(new Error("access denied"), { code: "EACCES" });
+    const uid = process.getuid!();
+    const status = (name: string, owner: number, parent: number) => `Name:\t${name}\nUid:\t${owner}\nPPid:\t${parent}\n`;
     const spy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
+      if (file === `/proc/${process.pid}/status`) return status("login", uid, kind === "parent is init" ? 1 : 5_000_001);
       if (file === `/proc/${process.pid}/environ`) throw denied;
       if (file === `/proc/${process.pid}/cgroup`) {
-        if (scope === "unreadable") throw denied;
-        return `0::/user.slice/user-${process.getuid!()}.slice/${scope}\n`;
+        if (kind === "unreadable cgroup") throw denied;
+        const scope = kind === "agent scope" ? "delegatus-agent-work.scope"
+          : kind === "nested scope" ? "session-42.scope/child" : "session-42.scope";
+        return `0::/user.slice/user-${kind === "different user" ? uid + 1 : uid}.slice/${scope}\n`;
+      }
+      const parent = /^\/proc\/(50000\d\d)\/status$/.exec(file);
+      if (parent) {
+        if (kind === "missing ancestor") throw Object.assign(new Error("parent exited"), { code: "ENOENT" });
+        const pid = Number(parent[1]);
+        const hop = pid - 5_000_000;
+        if (kind === "other root before sshd" && hop === 1) return status("shell", 0, pid + 1);
+        if (hop < (kind === "32 hops" ? 32 : kind === "33 hops" ? 33 : 2)) return status("shell", 100, pid + 1);
+        return status(kind === "sshd-session" ? kind : "sshd", 0, 1);
       }
       return read(file, encoding);
     });
     try { await registry.reconcileFailedLaunchSetup(Date.now() + 5_000); }
     finally { spy.mockRestore(); }
-    const login = scope === "session-42.scope";
-    expect(registry.launchSetupBlocker()).toBe(login ? null : launchId);
-    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(login ? true : undefined);
+    expect(registry.launchSetupBlocker()).toBe(complete ? null : launchId);
+    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(complete ? true : undefined);
   });
 }
 
