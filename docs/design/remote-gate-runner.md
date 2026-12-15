@@ -528,9 +528,13 @@ Reads of this revision, 13:20Z to 13:50Z, read-only in the same way:
 A command goes remote when all of these hold:
 
 1. **Call.** It reaches `scripts/gate-slot.sh` as a top-level call (no
-   inherited slot), `LLV_GATE_RUNNER` is not `off`, and `NODE_ENV` is not
-   `test`. `bun test` sets `NODE_ENV=test`, so a caller with that value is
-   inside a test run and its wrapper calls are fixtures.
+   inherited slot) with `LLV_GATE_RUNNER` other than `off`. Unrecorded
+   calls with `NODE_ENV=test` stay local. For `--record LOG COMMAND`, the
+   recorder uses the test preload's `LLV_TEST_STARTUP_HOME` to identify
+   fixtures because lanes also set `NODE_ENV=test`. Manifest recordings
+   require local supervisor receipts and stay local. The remote start
+   record marks `LOG.gate/running`, and the recorder publishes the client's
+   exit after the stream closes, including exit 75 for a missing verdict.
 2. **Tree.** The tree is the nearest ancestor of the working directory that
    contains `scripts/gate-slot.sh` and `scripts/gate-runner/`, and it is one
    of:
