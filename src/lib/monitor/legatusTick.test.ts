@@ -391,13 +391,15 @@ test("a 3000-character ordinary message survives agenda delivery and acknowledge
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(1);
   const file = checkLinkedMessage(rig.sent[0]!.text);
+  // The next check reconciles landed credits before reading its agenda.
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
   const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
     workspaceProject: () => DESTINATION,
     callerAttribution: () => ({ kind: "agent", conversationId: destinationWorker, role: "orchestrator" }),
   }), new MemoryMcpReceiptStore());
   expect(await reader.callTool("get_orchestrator", { project: DESTINATION, seatTextPath: file }))
     .toMatchObject({ ok: true, text: longMessage, nextByteOffset: null });
-  expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
 }));
 
 test("a failed file write leaves no agenda item and the original key can retry", () => isolated(async project => {
@@ -432,6 +434,7 @@ test("a redacted inline message still links the original and a conflicting repla
   const wake = rig.sent[0]!.text;
   expect(wake).not.toContain(location);
   expect(fs.readFileSync(/^full text: (.+)$/m.exec(wake)![1]!, "utf8")).toBe(text);
+  await runSeatTickCheck(DESTINATION, rig.deps);
   expect(legatusMessageReceipt(queued.operationId)?.state).toBe("delivered");
 }));
 
@@ -518,6 +521,9 @@ test("crowded wakes defer complete messages without showing an uncredited fragme
       expect(wake).toContain(body);
       delivered.push(body);
     }
+    // Reconcile on a check before the next ordinary wake is due.
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect(rig.sent).toHaveLength(i + 1);
     expect(pendingSeatAgenda(DESTINATION, 10).map(item => item.text)).toEqual(bodies.slice(delivered.length));
     options.now! += 65 * MINUTE;
   }
