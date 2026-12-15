@@ -167,6 +167,50 @@ test("an answered batch only commits the consumers of its operation ids, includi
   }
 });
 
+test("a slow poll can close an accepted send and trigger one recipient check across multiple ticks", async () => {
+  const { DELIVERY_PROGRESS_POLL_MS, useOperatorMessage } = await import("./useDeliveryProgress");
+  const originalInterval = globalThis.setInterval;
+  const originalFetch = globalThis.fetch;
+  let tick: (() => void) | undefined;
+  const requests: Array<{ poll: boolean; finish: (value: Response) => void }> = [];
+  globalThis.setInterval = ((callback: () => void, ms: number) => {
+    if (ms !== DELIVERY_PROGRESS_POLL_MS) return originalInterval(callback, ms);
+    tick = callback;
+    return originalInterval(callback, 100_000);
+  }) as typeof setInterval;
+  globalThis.fetch = ((input: RequestInfo | URL) => new Promise<Response>(finish => {
+    const url = new URL(String(input), "http://localhost");
+    requests.push({ poll: url.searchParams.get("poll") === "1", finish });
+  })) as typeof fetch;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const ref = { conversationId: "conversation_slow", submissionId: "slow" };
+  function Reading() {
+    const { delivery } = useOperatorMessage(ref.conversationId, ref.submissionId, "one");
+    return <output>{delivery.state}</output>;
+  }
+  const answer = (index: number, value: object) => act(async () => requests[index]!.finish(
+    Response.json({ operatorMessages: [{ ...ref, ...value }] })));
+  try {
+    await act(async () => root.render(<Reading />));
+    await answer(0, { state: "accepted" });
+    expect(container.textContent).toBe("accepted");
+    tick!();
+    tick!();
+    expect(requests.map(r => r.poll)).toEqual([false, true]);
+    await answer(1, { state: "unknown" });
+    expect(requests.map(r => r.poll)).toEqual([false, true, false]);
+    await answer(2, { state: "confirmed", proof: "claude-echo" });
+    tick!();
+    expect(container.textContent).toBe("confirmed");
+    expect(requests).toHaveLength(3);
+  } finally {
+    globalThis.setInterval = originalInterval;
+    globalThis.fetch = originalFetch;
+    await act(async () => root.unmount());
+  }
+});
+
 test("late answers cannot overwrite a newer check or move to another conversation with the same key", async () => {
   const { useOperatorMessage } = await import("./useDeliveryProgress");
   const pending: Array<(value: Response) => void> = [];

@@ -171,7 +171,7 @@ interface MessageWatch {
   key: string;
   operationId?: string;
   value: OperatorMessageState;
-  version: number;
+  pending?: symbol;
   listeners: Set<() => void>;
 }
 
@@ -183,7 +183,9 @@ let messageTimer: ReturnType<typeof setInterval> | undefined;
 function queryMessages(rows: MessageWatch[], poll = false) {
   const conversations = new Map<string, MessageWatch[]>();
   for (const row of rows) {
-    if (!row.listeners.size || poll && row.value.state !== "accepted") continue;
+    // A slow response can span two ticks. Only an explicit refresh may
+    // supersede it, otherwise every tick could discard the previous answer.
+    if (!row.listeners.size || poll && (row.pending || row.value.state !== "accepted")) continue;
     const group = JSON.stringify([row.conversation, !!row.operationId]);
     const batch = conversations.get(group) ?? [];
     batch.push(row);
@@ -192,10 +194,12 @@ function queryMessages(rows: MessageWatch[], poll = false) {
   for (const batch of conversations.values()) {
     const conversation = batch[0]!.conversation;
     for (let offset = 0; offset < batch.length; offset += 64) {
-      const current = batch.slice(offset, offset + 64).map(row => ({ row, version: ++row.version }));
+      const current = batch.slice(offset, offset + 64);
+      const request = Symbol();
       const params = new URLSearchParams({ conversationId: conversation });
       if (poll) params.set("poll", "1");
-      for (const { row } of current) {
+      for (const row of current) {
+        row.pending = request;
         params.append("submissionId", row.key);
         if (row.operationId) params.append("operationId", row.operationId);
       }
@@ -209,8 +213,9 @@ function queryMessages(rows: MessageWatch[], poll = false) {
           }
         } catch { /* Missing evidence leaves the outcome unknown. */ }
         const closed: MessageWatch[] = [];
-        for (const { row, version } of current) {
-          if (!row.listeners.size || row.version !== version) continue;
+        for (const row of current) {
+          if (!row.listeners.size || row.pending !== request) continue;
+          row.pending = undefined;
           const matches = messages.filter(m => m?.conversationId === conversation && m.submissionId === row.key && m.operationId === row.operationId);
           row.value = matches.length === 1 ? parseOperatorState(matches[0]) : unconfirmed;
           if (poll && matches.length === 1 && row.value.state === "unknown") closed.push(row);
@@ -232,7 +237,7 @@ export function useOperatorMessage(conversation: string | undefined, key: string
     return {
       subscribe(listener: () => void) {
         if (!conversation || !key || typeof document === "undefined") return () => {};
-        const row = watched.get(identity) ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: unconfirmed, version: 0 };
+        const row = watched.get(identity) ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: unconfirmed };
         row.listeners.add(listener);
         watched.set(identity, row);
         if (!messageTimer) {
