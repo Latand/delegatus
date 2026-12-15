@@ -1708,6 +1708,7 @@ export async function terminalizeStaleStructuredSpawns(
   client: RuntimeHostClient | null,
   options: StructuredSpawnRecoveryOptions & {
     reconcile?: typeof reconcileStructuredSpawnReplay;
+    pageRegistry?: boolean;
   } = {},
 ): Promise<{ examined: number; terminalized: string[]; recovered: string[] }> {
   const assertActive = () => { options.signal?.throwIfAborted(); options.assertActive?.(); };
@@ -1786,10 +1787,9 @@ export async function terminalizeStaleStructuredSpawns(
   await registry.deliveryWrite({ label: "spawn.orphan-hygiene" }, () => {
     options.assertActive?.();
     options.signal?.throwIfAborted();
-    return registry.terminalizeAbandonedSpawnEntries({ now: now(), timeoutMs, limit: actuationCap });
+    return registry.terminalizeAbandonedSpawnEntries({ now: now(), timeoutMs, limit: actuationCap, paged: options.pageRegistry });
   });
-  const openReceipts = registry.openSpawnReceipts();
-  const snapshot = registry.spawnRecoverySnapshot(openReceipts.map(receipt => receipt.launchId));
+  const openReceipts = options.pageRegistry ? registry.reaperOpenSpawnReceipts() : registry.openSpawnReceipts();
   const terminalized = deferred.terminalized;
   const recovered: string[] = [];
   let examined = deferred.examined;
@@ -1804,7 +1804,7 @@ export async function terminalizeStaleStructuredSpawns(
       if (receipt.transport === "structured" && !client) continue;
       examined += 1;
       try {
-        const supersededReason = supersededQueuedSpawnReason(snapshot, receipt);
+        const supersededReason = supersededQueuedSpawnReason(registry.spawnRecoverySnapshot([receipt.launchId]), receipt);
         const recoveredReceipt = supersededReason
           ? await failQueuedPinnedSpawn(registry, receipt, supersededReason)
           : await actuateQueuedPinnedSpawn(registry, client, receipt, options);

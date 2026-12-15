@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 
 import type { FileEntry } from "@/lib/types";
 
@@ -20,11 +21,18 @@ process.env.CODEX_HOME = path.join(home, ".codex");
 process.env.CLAUDE_CONFIG_DIR = path.join(home, ".claude");
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
-const { reconcileMigrationInventory } = await import("./coordinator");
+const { boardFor, mutateBoard, setBoardFileForTests } = await import("@/lib/board/store");
+const { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } = await import("@/lib/agent/registryPerformanceDataset");
+const { emptyLaunchProfile } = await import("./contracts");
+const { INVENTORY_PAGE_SIZE, reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
+  reconcilePagedMigrationInventory } = await import("./coordinator");
+const { pagedInventoryPoll } = await import("./controller");
+const { publishInventoryCatalog } = await import("@/lib/scanner/inventoryCatalog");
 
 const sandboxes: string[] = [];
 
 afterEach(() => {
+  setBoardFileForTests(null);
   for (const sandbox of sandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
@@ -44,14 +52,14 @@ function record(type: string, payload: Record<string, unknown>, timestamp: strin
 }
 
 /** A finished Codex turn: the transcript's tail says the composer is free. */
-function finishedRollout(pathname: string) {
+function finishedRollout(pathname: string, mtime = Date.now() - 10 * 60_000) {
   fs.writeFileSync(pathname, [
     record("session_meta", { id: SESSION_ID, cwd: path.dirname(pathname), timestamp: "2026-09-22T10:00:00.000Z" }, "2026-09-22T10:00:00.000Z"),
     record("event_msg", { type: "task_started" }, "2026-09-22T10:00:01.000Z"),
     record("event_msg", { type: "agent_message", message: "done" }, "2026-09-22T10:00:02.000Z"),
     record("event_msg", { type: "task_complete" }, "2026-09-22T10:00:03.000Z"),
   ].join(""));
-  const past = new Date(Date.now() - 10 * 60_000);
+  const past = new Date(mtime);
   fs.utimesSync(pathname, past, past);
 }
 
@@ -93,6 +101,305 @@ function fixture() {
   finishedRollout(transcript);
   return { registry, transcript };
 }
+
+test("a cold inventory pass reads a bounded working set over retained registry history", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paged-inventory-"));
+  sandboxes.push(root);
+  const history = buildRegistryPerformanceDataset(root, scaledRegistryPerformanceShape(0.15));
+  expect(history.rows).toBeGreaterThan(7_000);
+  expect(history.coldRows).toBeGreaterThan(1_000);
+  const files = Array.from({ length: 10 * INVENTORY_PAGE_SIZE + 1 }, (_, index) => {
+    // Unknown paths used to force the full registry fallback.
+    const pathname = path.join(root, `transcript-${index}.jsonl`);
+    finishedRollout(pathname, Date.parse("2026-09-22T10:00:04.000Z"));
+    return entry(pathname, { engine: "claude", fmt: "claude" });
+  });
+  const run = async (count: number, replaceDuringWrite = false) => {
+    let rowsRead = 0;
+    let largestRead = 0;
+    let snapshots = 0;
+    const registry = new AgentRegistry(path.join(root, "agent-registry.json"), undefined, undefined, {
+      sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+      onSqliteSnapshotLoad: () => { snapshots++; },
+      onSqliteRowPayloadRead: (_, count) => { rowsRead += count; largestRead = Math.max(largestRead, count); },
+    });
+    const full = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw new Error("whole registry read"); });
+    const writer = spyOn(registry, "reconcileConversations");
+    const readFile = fs.readFileSync;
+    const wholeCatalog = spyOn(fs, "readFileSync").mockImplementation(((filename: string, ...args: unknown[]) => {
+      if (typeof filename === "string" && /files-(scan-snapshot\.json|inventory-catalog\.jsonl)$/.test(filename)) {
+        throw new Error("whole catalog read");
+      }
+      return Reflect.apply(readFile, fs, [filename, ...args]);
+    }) as typeof fs.readFileSync);
+    try {
+      publishInventoryCatalog(files.slice(0, count));
+      let pending = 0;
+      const poll = pagedInventoryPoll(registry, () => {
+        expect(++pending - writer.mock.calls.reduce((total, [page]) => total + page.length, 0)).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
+        if (replaceDuringWrite && pending === INVENTORY_PAGE_SIZE + 1) publishInventoryCatalog([]);
+      });
+      await poll();
+      expect(writer.mock.calls.map(([page]) => page.length)).toEqual(
+        Array.from({ length: Math.ceil(count / INVENTORY_PAGE_SIZE) }, (_, index) =>
+          Math.min(INVENTORY_PAGE_SIZE, count - index * INVENTORY_PAGE_SIZE)),
+      );
+      expect(snapshots).toBe(0);
+      expect(largestRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
+      expect(rowsRead).toBeLessThan(count * 30);
+      return files.slice(0, count).map(file => registry.inventoryPathFacts("claude", file.path, null).conversation?.id);
+    } finally { wholeCatalog.mockRestore(); full.mockRestore(); writer.mockRestore(); registry.close(); }
+  };
+  const first = await run(2 * INVENTORY_PAGE_SIZE + 1);
+  expect(first.every(Boolean)).toBe(true);
+  expect(new Set(first).size).toBe(first.length);
+  const grown = await run(files.length, true);
+  expect(grown.slice(0, first.length)).toEqual(first);
+  expect(grown.every(Boolean)).toBe(true);
+}, 60_000);
+
+test("paged inventory produces the same observations and rows as whole-snapshot inventory", async () => {
+  const { registry: whole, transcript } = fixture();
+  const root = path.dirname(transcript);
+  const paged = new AgentRegistry(path.join(root, "paged.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-22T11:00:00.000Z"));
+  try {
+    const child = path.join(root, "child.jsonl");
+    const mtime = new Date("2026-09-22T10:00:04.000Z");
+    fs.utimesSync(transcript, mtime, mtime);
+    finishedRollout(child);
+    const files = [entry(transcript), entry(child, { parent: transcript, title: "Child transcript" })];
+    for (const registry of [whole, paged]) {
+      // This launch has a receipt and path, but no materialized conversation.
+      registry.beginSpawnRequest({ engine: "codex", cwd: root, accountId: "test-account",
+        expectedArtifactPath: transcript,
+        launchProfile: emptyLaunchProfile({ cwd: root, model: "receipt-model", title: "Receipt profile" }),
+      });
+    }
+    const wholeWriter = spyOn(whole, "reconcileConversations");
+    const pagedWriter = spyOn(paged, "reconcileConversations");
+    try {
+      await reconcileMigrationInventory(whole, files, { readOnlySnapshot: true, deferBoardRepair: true });
+      await reconcilePagedMigrationInventory(paged, files);
+      expect(pagedWriter.mock.calls.flatMap(([observations]) => observations))
+        .toEqual(wholeWriter.mock.calls.flatMap(([observations]) => observations));
+      for (const registry of [whole, paged]) {
+        const snapshot = registry.readOnlySnapshot();
+        const parent = Object.values(snapshot.conversations).find(row => row.generations.at(-1)?.path === transcript)!;
+        const descendant = Object.values(snapshot.conversations).find(row => row.generations.at(-1)?.path === child)!;
+        expect(parent.generations.at(-1)?.launchProfile.model).toBe("receipt-model");
+        expect(snapshot.lineageEdges[descendant.id]?.parentConversationId).toBe(parent.id);
+      }
+    } finally { wholeWriter.mockRestore(); pagedWriter.mockRestore(); }
+  } finally { clock.mockRestore(); paged.close(); whole.close(); }
+});
+
+test("the published order keeps the existing native path current across inventory pages", async () => {
+  const { registry: whole, transcript } = fixture();
+  const directory = path.dirname(transcript);
+  const paged = new AgentRegistry(path.join(directory, "paged.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-22T11:00:00.000Z"));
+  try {
+    const duplicate = path.join(directory, `copy-${SESSION_ID}.jsonl`);
+    finishedRollout(duplicate);
+    const gap = Array.from({ length: INVENTORY_PAGE_SIZE - 1 }, (_, index) => {
+      const filename = path.join(directory, `gap-${index}.jsonl`);
+      finishedRollout(filename);
+      return entry(filename);
+    });
+    const files = [entry(transcript), ...gap, entry(duplicate)];
+    for (const registry of [whole, paged]) await reconcileMigrationInventory(registry, [files[0]!]);
+    await reconcileMigrationInventory(whole, files, { readOnlySnapshot: true, deferBoardRepair: true });
+    publishInventoryCatalog(files);
+    await pagedInventoryPoll(paged)();
+    const expected = whole.conversationForPath(transcript)!;
+    const actual = paged.conversationForPath(transcript)!;
+    expect(expected.generations.at(-1)?.path).toBe(transcript);
+    expect(actual.generations.at(-1)?.path).toBe(transcript);
+    expect(actual.continuityPaths).toEqual(expected.continuityPaths);
+    expect(actual.continuityPaths).toContain(duplicate);
+  } finally { clock.mockRestore(); paged.close(); whole.close(); }
+});
+
+test("one inventory item bounds hydration for path owners, alias fan-out and deep lineage", async () => {
+  for (const size of [32, 1_024]) {
+    const { registry, transcript: child } = fixture();
+    const directory = path.dirname(child);
+    const parent = path.join(directory, "parent.jsonl");
+    const shared = path.join(directory, "shared.jsonl");
+    finishedRollout(parent);
+    finishedRollout(shared);
+    const childId = registry.ensureConversation("codex", child, "child-account").id;
+    const parentId = registry.ensureConversation("codex", parent, "parent-account").id;
+    const sharedOwner = registry.ensureConversation("codex", shared, "first-account");
+    registry.close();
+    const filename = registry.filename.replace(/\.json$/, ".sqlite");
+    const db = new Database(filename);
+    const leaf = "conversation_chain-0";
+    try {
+      const insert = db.query("INSERT INTO registry_rows(collection,row_key,value_json,row_order) VALUES (?,?,?,?)");
+      db.transaction(() => {
+        let next: string = childId;
+        for (let index = 0; index < size; index++) {
+          const owner = `conversation_shared-${index}`;
+          const edge = `conversation_chain-${index}`;
+          insert.run("conversations", owner, JSON.stringify({
+            ...sharedOwner, id: owner, generations: sharedOwner.generations.map(generation => ({ ...generation, accountId: "other-account" })),
+          }), 1_000 + index);
+          insert.run("conversationAliases", `conversation_alias-${index}`, JSON.stringify(childId), index);
+          insert.run("lineageEdges", edge, JSON.stringify({ childConversationId: edge, parentConversationId: next }), index);
+          next = edge;
+        }
+        insert.run("lineageEdges", parentId, JSON.stringify({ childConversationId: parentId, parentConversationId: next }), size);
+      })();
+    } finally { db.close(); }
+    let read = 0;
+    const reopened = new AgentRegistry(registry.filename, undefined, undefined, {
+      sqliteMode: "sqlite", deferColdKeyInitialization: true,
+      onSqliteSnapshotLoad: () => { throw new Error("whole registry load"); },
+      onSqliteRowPayloadRead: (_, count) => { read += count; },
+    });
+    try {
+      publishInventoryCatalog([entry(shared), entry(child, { parent })]);
+      await pagedInventoryPoll(reopened)();
+      expect(reopened.inventoryPathFacts("codex", shared, null).accountId).toBe("first-account");
+      expect(reopened.inventoryPathFacts("codex", child, null).conversation?.generations.at(-1)?.launchProfile.parentConversationId).toBeNull();
+      expect(read).toBeLessThan(80);
+    } finally { reopened.close(); }
+    const repaired = new Database(filename);
+    try { repaired.run("DELETE FROM registry_rows WHERE collection='lineageEdges' AND row_key=?", [leaf]); }
+    finally { repaired.close(); }
+    const final = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite", deferColdKeyInitialization: true });
+    try {
+      await pagedInventoryPoll(final)();
+      expect(final.inventoryPathFacts("codex", child, null).conversation?.generations.at(-1)?.launchProfile.parentConversationId).toBe(parentId);
+    } finally { final.close(); }
+  }
+}, 60_000);
+
+for (const archiveOnly of [false, true]) {
+  test(`paged inventory refreshes turns from mapped alias deliveries (archive only: ${archiveOnly})`, async () => {
+    const { registry, transcript } = fixture();
+    const clock = spyOn(Date, "now");
+    const start = Date.parse("2026-09-22T11:00:00.000Z");
+    const deliveredAt = new Date(start + 60_000).toISOString();
+    const alias = "conversation_former-delivery-owner";
+    let deliveryId: string;
+    let owner: string;
+    try {
+      clock.mockReturnValue(start - 1_000);
+      fs.utimesSync(transcript, new Date(start - 5_000), new Date(start - 5_000));
+      await reconcileMigrationInventory(registry, [entry(transcript)]);
+      const conversation = registry.conversationForPath(transcript)!;
+      owner = conversation.id;
+      const held = registry.holdDelivery(conversation.id, "settled archived turn");
+      registry.beginDeliveryAttempt(held.id, held.generationId!);
+      registry.recordDeliveryOutcome(held.id, "delivered");
+      deliveryId = held.id;
+    } finally { registry.close(); }
+    // The full snapshot enumerates compatibility keys. Give it the same
+    // delivered event in a hot row even when the paged side has no copy.
+    const wholeFilename = path.join(path.dirname(transcript), "whole.json");
+    const reference = wholeFilename.replace(/\.json$/, ".sqlite");
+    fs.copyFileSync(registry.filename.replace(/\.json$/, ".sqlite"), reference);
+    const hot = new Database(reference);
+    try {
+      hot.run("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,0)", [alias, JSON.stringify(owner)]);
+      hot.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.conversationId',?,'$.deliveredAt',?)
+        WHERE collection='heldDeliveries' AND row_key=?`, [alias, deliveredAt, deliveryId]);
+    } finally { hot.close(); }
+    const db = new Database(registry.filename.replace(/\.json$/, ".sqlite"));
+    try {
+      db.run("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,0)", [alias, JSON.stringify(owner)]);
+      const version = db.query<{ id: number }, [string, string, string]>(`INSERT INTO registry_archive(collection,row_key,value_json,row_order)
+        SELECT collection,row_key,json_set(value_json,'$.conversationId',?,'$.deliveredAt',?),row_order
+        FROM registry_rows WHERE collection='heldDeliveries' AND row_key=? RETURNING id`).get(alias, deliveredAt, deliveryId)!.id;
+      if (archiveOnly) db.run("DELETE FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?", [deliveryId]);
+      db.run("INSERT INTO registry_cold VALUES ('heldDeliveries',?,?)", [deliveryId, version]);
+    } finally { db.close(); }
+    const whole = new AgentRegistry(wholeFilename, undefined, undefined, { sqliteMode: "sqlite" });
+    const paged = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      clock.mockReturnValue(start + 120_000);
+      expect(paged.inventoryPathFacts("codex", transcript, null).lastDeliveredAt).toBe(Date.parse(deliveredAt));
+      const baselineTurn = paged.conversationForPath(transcript)!.turn.observedAt;
+      await reconcilePagedMigrationInventory(paged, [entry(transcript)]);
+      const actual = paged.conversationForPath(transcript)!.turn.observedAt;
+      expect(Date.parse(actual!)).toBeGreaterThan(Date.parse(baselineTurn!));
+      await reconcileMigrationInventory(whole, [entry(transcript)]);
+      expect(whole.conversationForPath(transcript)!.turn.observedAt).toBe(actual);
+    } finally { whole.close(); paged.close(); clock.mockRestore(); }
+  });
+}
+
+test("a cold catalog repair commits the fork and replays its board placement after interruption", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-catalog-repair-"));
+  sandboxes.push(root);
+  setBoardFileForTests(path.join(root, "board.json"));
+  const history = buildRegistryPerformanceDataset(root, scaledRegistryPerformanceShape(0.15));
+  const source = path.join(root, `rollout-${SESSION_ID}.jsonl`);
+  finishedRollout(source);
+  const forkId = ["019900ab", "0000", "7000", "8000", "000000001990"].join("-");
+  const fork = path.join(path.dirname(source), `rollout-2026-09-22T10-00-00-${forkId}.jsonl`);
+  finishedRollout(fork);
+  const files = [entry(fork, { nativeForkSourceThreadId: SESSION_ID }), entry(source)];
+  publishInventoryCatalog(files);
+  mutateBoard("viewer", boardFor("viewer").revision, [{ kind: "restore", path: fork, placement: "manual" }]);
+  const filename = path.join(root, "agent-registry.json");
+  let maxRead = 0;
+  const open = () => new AgentRegistry(filename, undefined, undefined, {
+    sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+    onSqliteSnapshotLoad: () => { throw new Error("whole registry load"); },
+    onSqliteRowPayloadRead: (collection, count) => {
+      if (count > INVENTORY_PAGE_SIZE) throw new Error(`unbounded read of ${count} ${collection} rows`);
+      maxRead = Math.max(maxRead, count);
+    },
+  });
+  const registry = open();
+  let provisional: `conversation_${string}`;
+  try {
+    await pagedInventoryPoll(registry)();
+    expect(registry.inventoryAdoptedFork(fork)).toBeNull();
+  } finally { registry.close(); }
+  const setup = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: history.filename });
+  try {
+    provisional = setup.ensureConversation("codex", fork, "fixture").id;
+    const original = setup.inventoryPathFacts("codex", source, null).conversation!.id;
+    for (const [id, operationId] of [[original, "source-unconfirmed"], [provisional, "fork-unconfirmed"]] as const) {
+      const delivery = setup.holdDelivery(id, operationId, operationId, "text", [], null, { operationId });
+      setup.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
+    }
+  } finally { setup.close(); }
+  const db = new Database(history.filename);
+  try {
+    const alias = db.query("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,?)");
+    db.transaction(() => {
+      for (let index = 0; index < 257; index++) alias.run(`conversation_old-fork-${index}`, JSON.stringify(provisional), 10_000 + index);
+      // Older adoptions left the uncertainty on the operation owner alone.
+      db.run(`UPDATE registry_rows SET value_json=json_remove(value_json,'$.incomingDeliveryHealth')
+        WHERE collection='conversations' AND row_key=?`, [provisional]);
+    })();
+  } finally { db.close(); }
+  const repairing = open();
+  const interrupt = spyOn(repairing, "inventoryAdoptedFork").mockImplementation(() => { throw new Error("interrupted before board placement"); });
+  try {
+    await expect(reconcileInventoryCatalogRepairs(repairing)).rejects.toThrow("interrupted before board placement");
+    expect(boardFor("viewer").pathAliases?.[fork]).toBeUndefined();
+  } finally { interrupt.mockRestore(); repairing.close(); }
+  const restarted = open();
+  try {
+    await reconcileInventoryCatalogRepairs(restarted);
+    const owner = restarted.inventoryPathFacts("codex", source, null).conversation;
+    if (!owner) throw new Error("Missing fork source after reopening the registry");
+    expect(owner.providerForkPaths).toEqual([fork]);
+    expect(owner.incomingDeliveryHealth?.uncertain).toBe(2);
+    expect(restarted.inventoryPathFacts("codex", fork, null).conversation?.id).toBe(owner.id);
+    expect(restarted.canonicalConversationId("conversation_old-fork-256")).toBe(owner.id);
+    expect(restarted.canonicalConversationId(provisional)).toBe(owner.id);
+    expect(boardFor("viewer").pathAliases?.[fork]).toBe(source);
+    expect(maxRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
+  } finally { restarted.close(); }
+}, 60_000);
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 

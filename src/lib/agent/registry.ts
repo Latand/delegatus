@@ -99,7 +99,10 @@ import {
   type IdentityWaveSeat,
 } from "./identityWaveMigration";
 import { mcpServersForStoredSession, reboundAssembledMcpGrants, reboundEntryMcpGrant, reboundStoredMcpGrants, storedTelegramSeatGrantFor, type McpGrantPolicy } from "./mcpAllowlist";
-import { accountHasLiveSessions, liveAccountConversationIds, staleUndeliverableHeldDeliveryIds, type AccountLivenessOptions } from "./accountLiveness";
+import {
+  accountHasLiveSessions, conversationIsLive, entryIsLive, liveAccountConversationIds, livenessProbe, receiptIsLive,
+  staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
+} from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
 import {
   SpawnAdmissionError,
@@ -1426,11 +1429,45 @@ const SYSTEM_LOCK_TIMING: RegistryLockTiming = {
 };
 
 /** A provider-history fork observation, which groups by walking every Codex conversation. */
-function providerForkObservation(observation: ConversationObservation): boolean {
+function providerForkObservation(observation: Pick<ConversationObservation, "engine" | "forkSourceThreadId" | "forkIntent">): boolean {
   return observation.engine === "codex"
     && typeof observation.forkSourceThreadId === "string"
     && observation.forkSourceThreadId.length > 0
     && (observation.forkIntent ?? "provider-history") === "provider-history";
+}
+
+/** Global merges and the matching of ambiguous path-pending launches need
+    the complete scan. A paged writer must leave those decisions to the
+    catalog reconciler, including when a peer introduced new work. */
+type InventoryCandidate = Pick<ConversationObservation, "engine" | "path" | "forkSourceThreadId" | "startedAt" | "parentArtifactPath">;
+const INVENTORY_PENDING_RECEIPTS_PER_PATH = 4;
+type InventoryWriteOptions = { snapshot: false; inventoryPage?: true; firstNativePaths?: ReadonlySet<string>; correlatePending?: true };
+
+function inventoryNeedsCatalog(file: RegistryFile, observation: InventoryCandidate, store: SqliteAgentRegistryStore,
+  pathPending: boolean, correlatePending = false): boolean {
+  const nativeId = sessionKeyFromTranscript(observation.engine, observation.path)?.sessionId;
+  const pendingReceipts = store.inventoryPendingArtifactReceipts(
+    observation.path, observation.engine, INVENTORY_PENDING_RECEIPTS_PER_PATH + 1,
+  );
+  if (store.inventoryPathIsAmbiguous(observation.path)
+    || (observation.parentArtifactPath && store.inventoryPathIsAmbiguous(observation.parentArtifactPath))
+    || pendingReceipts.length > INVENTORY_PENDING_RECEIPTS_PER_PATH
+    || (nativeId && store.inventoryNativeOwnerIsAmbiguous(`${observation.engine}:${nativeId}`))) return true;
+  const exact = registryConversationsForPath(file, observation.path)
+    .filter(row => row.engine === observation.engine);
+  if (providerForkObservation(observation) && !exact.some(row => row.providerForkPaths.includes(observation.path))) return true;
+  if (!correlatePending && observation.engine === "codex" && pathPending && observation.startedAt
+    && !exact.some(row => !scannerAllocatedProvisionalOwner(row, observation.path))
+    && store.inventoryHasRecentPathPending(Date.parse(observation.startedAt), PATH_CORRELATION_WINDOW_MS)) return true;
+  const provisional = exact.filter(row => scannerAllocatedProvisionalOwner(row, observation.path));
+  if (!provisional.length) return false;
+  if (!nativeId) return false;
+  return registryConversationsForEntryKey(file, `${observation.engine}:${nativeId}`)
+    .some(row => row.id !== provisional[0]!.id);
+}
+
+function inventoryHasPathPending(file: RegistryFile): boolean {
+  return registryCollectionPage(file, "receipts", "", 1, { field: "state", value: "path-pending" }).length > 0;
 }
 
 function correlatePathPendingReceipts(file: RegistryFile, observations: ConversationObservation[], keyed = false): Map<string, string> {
@@ -1806,7 +1843,7 @@ function pendingStopSweeps(file: RegistryFile, engine: AgentEngine): MigrationIn
  */
 function standingMigrationOptOut(
   conversation: RegistryConversation,
-  sweeps: readonly MigrationIntent[],
+  sweeps: Iterable<MigrationIntent>,
 ): RegistryConversation["migrationOptOut"] {
   let standing = conversation.migrationOptOut;
   for (const intent of sweeps) {
@@ -1825,8 +1862,11 @@ function standingMigrationOptOut(
  * decided over it. With no stop writing there is nothing to be placed behind,
  * and the conversation is stored without a place.
  */
-function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<RegistryConversation, "stopsSettledThrough"> {
-  return pendingStopSweeps(file, engine).length ? { stopsSettledThrough: file.conversationRevision[engine] } : {};
+function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, engine)): Pick<RegistryConversation, "stopsSettledThrough"> {
+  const iterator = sweeps[Symbol.iterator]();
+  try { return iterator.next().done ? {} : { stopsSettledThrough: file.conversationRevision[engine] }; }
+  finally { iterator.return?.(); }
 }
 
 /**
@@ -1839,10 +1879,18 @@ function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<Regis
  * placed behind every stop there is ({@link stopSweepCovers}). One
  * conversation, read by key.
  */
-function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation): void {
-  const sweeps = pendingStopSweeps(file, conversation.engine);
-  if (!sweeps.length) return;
-  conversation.migrationOptOut = standingMigrationOptOut(conversation, sweeps);
+function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, conversation.engine)): void {
+  let hasSweep = false;
+  const observed = function* () {
+    for (const sweep of sweeps) {
+      hasSweep = true;
+      yield sweep;
+    }
+  };
+  const standing = standingMigrationOptOut(conversation, observed());
+  if (!hasSweep) return;
+  conversation.migrationOptOut = standing;
   conversation.stopsSettledThrough = file.conversationRevision[conversation.engine];
 }
 
@@ -3930,13 +3978,27 @@ function recordIncomingDeliveryOwner(file: RegistryFile, owner: DeliveryOperatio
 /** Older fork adoption could move a counted owner without its contribution.
     Retained owners establish a floor, and the stored count can include older
     owners whose records were compacted. */
-function incomingHealthWithAdoptedOwners(file: RegistryFile, conversation: RegistryConversation): IncomingDeliveryHealth | undefined {
+function* adoptedDeliveryOwners(file: RegistryFile, id: ViewerConversationId, indexed?: SqliteAgentRegistryStore) {
+  if (!indexed) {
+    const ids = conversationIdentities(file, id);
+    if (ids.length > 1) yield* registryRowsMatching(file, "deliveryOperationOwners", "conversationId", ids);
+    return;
+  }
+  if (!registryKeysMatchingBounded(file, "conversationAliases", [{ field: "alias", value: id }], 1).length) return;
+  for (const value of indexed.inventoryIdentities(id)) {
+    for (const key of indexed.reaperMatchingKeys("deliveryOperationOwners", { field: "conversationId", value })) {
+      const owner = indexed.reaperRow("deliveryOperationOwners", key);
+      if (owner) yield owner;
+    }
+  }
+}
+
+function incomingHealthWithAdoptedOwners(file: RegistryFile, conversation: RegistryConversation,
+  indexed?: SqliteAgentRegistryStore): IncomingDeliveryHealth | undefined {
   const health = conversation.incomingDeliveryHealth;
-  const ids = conversationIdentities(file, conversation.id);
-  if (ids.length === 1) return health;
   let retained = 0;
   let lastAt: string | null = null;
-  for (const owner of registryRowsMatching(file, "deliveryOperationOwners", "conversationId", ids)) {
+  for (const owner of adoptedDeliveryOwners(file, conversation.id, indexed)) {
     if (!owner.incomingUncertaintyObserved) continue;
     retained++;
     const at = owner.settledAt ?? owner.createdAt;
@@ -4099,11 +4161,12 @@ function markFailedLaunchReporting(receipt: SpawnReceipt, announce = true): void
     Only attempts-zero held/assigned rows are failed from receipt evidence. An
     attempted/uncertain delivery keeps its ambiguity and settles from its own
     journal outcome. Returns changed delivery ids and is idempotent. */
-function terminalizeFailedSpawnDeliveriesInFile(file: RegistryFile, onlyLaunchId?: string): string[] {
+function terminalizeFailedSpawnDeliveriesInFile(file: RegistryFile, onlyLaunchId?: string, onlyDeliveryId?: string): string[] {
   const changed: string[] = [];
   /* A launch's first message carries its launch in its operation id, so one
      launch's failure reads that row by index, not every retained delivery. */
-  const deliveries = onlyLaunchId === undefined
+  const selected = onlyDeliveryId === undefined ? undefined : file.heldDeliveries[onlyDeliveryId];
+  const deliveries = onlyDeliveryId !== undefined ? (selected ? [selected] : []) : onlyLaunchId === undefined
     ? Object.values(file.heldDeliveries)
     : registryRowsMatching(file, "heldDeliveries", "command.operationId", `spawn_message_${onlyLaunchId}`);
   for (const delivery of deliveries) {
@@ -4914,8 +4977,10 @@ function stageOrRecordSupersedenceInFile(
  * same transaction. A still-live chain end keeps its edge pending; a vanished
  * party or a would-be cycle resolves the intent as unrecordable.
  */
-function commitPendingSupersedenceInFile(file: RegistryFile): void {
-  for (const [key, pending] of Object.entries(file.pendingSupersedence)) {
+function commitPendingSupersedenceInFile(file: RegistryFile, keys = Object.keys(file.pendingSupersedence)): void {
+  for (const key of keys) {
+    const pending = file.pendingSupersedence[key];
+    if (!pending) continue;
     const predecessor = resolveConversationAlias(file, pending.predecessorConversationId);
     const successor = resolveConversationAlias(file, pending.successorConversationId);
     if (!file.conversations[predecessor] || !file.conversations[successor]) {
@@ -5032,16 +5097,27 @@ function snapshotConversationLookup(
   };
 }
 
+function mergedIncomingHealth(file: RegistryFile, target: RegistryConversation, owner: RegistryConversation,
+  indexed?: SqliteAgentRegistryStore): IncomingDeliveryHealth | undefined {
+  const targetHealth = incomingHealthWithAdoptedOwners(file, target, indexed);
+  const ownerHealth = incomingHealthWithAdoptedOwners(file, owner, indexed);
+  if (!targetHealth && !ownerHealth?.uncertain) return;
+  return { ...(targetHealth ?? ownerHealth!),
+    uncertain: (targetHealth?.uncertain ?? 0) + (ownerHealth?.uncertain ?? 0) };
+}
+
 function adoptProvisionalOwner(
   file: RegistryFile,
   owner: RegistryConversation,
   target: RegistryConversation,
   pathname: string,
+  indexed?: { store: SqliteAgentRegistryStore; health: IncomingDeliveryHealth | undefined },
 ): boolean {
   if (!scannerAllocatedProvisionalOwner(owner, pathname)) return false;
   /* The owner's opt-out can still be on its way from a stop's sweep, and the
      sweep will not find the owner once it is adopted. */
-  const ownerOptOut = standingMigrationOptOut(owner, pendingStopSweeps(file, owner.engine));
+  const ownerOptOut = standingMigrationOptOut(owner, indexed
+    ? indexed.store.inventoryStopSweeps(owner.engine) : pendingStopSweeps(file, owner.engine));
   if (ownerOptOut && (!target.migrationOptOut || migrationDecidedBefore(target.migrationOptOut, ownerOptOut))) {
     target.migrationOptOut = { ...ownerOptOut };
   }
@@ -5053,39 +5129,57 @@ function adoptProvisionalOwner(
   if (!owner.deliveryEvidenceTracked) target.deliveryEvidenceTracked = false;
   const admissionSeq = Math.max(target.deliveryAdmissionSeq ?? 0, owner.deliveryAdmissionSeq ?? 0);
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
-  const targetHealth = incomingHealthWithAdoptedOwners(file, target);
-  const ownerHealth = incomingHealthWithAdoptedOwners(file, owner);
-  if (targetHealth || ownerHealth?.uncertain) {
-    target.incomingDeliveryHealth = { ...(targetHealth ?? ownerHealth!),
-      uncertain: (targetHealth?.uncertain ?? 0) + (ownerHealth?.uncertain ?? 0) };
-  }
-  for (const receipt of registryReceiptsReferencing(file, owner.id)) {
-    if (receipt.conversationId === owner.id) receipt.conversationId = target.id;
-    if (receipt.parentConversationId === owner.id) receipt.parentConversationId = target.id;
-    if (receipt.launchProfile.parentConversationId === owner.id) {
-      receipt.launchProfile = { ...receipt.launchProfile, parentConversationId: target.id };
+  const health = indexed ? indexed.health : mergedIncomingHealth(file, target, owner);
+  if (health) target.incomingDeliveryHealth = health;
+  if (!indexed) reassignProvisionalReferences(file, owner.id, target.id);
+  file.conversationAliases[owner.id] = target.id;
+  delete file.conversations[owner.id];
+  file.conversationRevision[target.engine] += 1;
+  file.engineRouting[target.engine].revision += 1;
+  return true;
+}
+
+type AdoptionCollection = "receipts" | "lineageEdges" | "memberships" | "heldDeliveries" | "deliveryOperationOwners"
+  | "entries" | "conversations" | "conversationAliases";
+
+function reassignProvisionalReferences(file: RegistryFile, ownerId: ViewerConversationId, targetId: ViewerConversationId,
+  indexed?: Partial<Record<AdoptionCollection, string[]>>): void {
+  const rows = <C extends AdoptionCollection>(collection: C) => {
+    const data = file[collection] as Record<string, RegistryFile[C][string]>;
+    const keys = indexed ? indexed[collection] ?? [] : Object.keys(data);
+    return keys.flatMap(key => data[key] === undefined ? [] : [[key, data[key]!] as const]);
+  };
+  const receipts = indexed ? rows("receipts").map(([, row]) => row) : registryReceiptsReferencing(file, ownerId);
+  for (const receipt of receipts) {
+    if (receipt.conversationId === ownerId) receipt.conversationId = targetId;
+    if (receipt.parentConversationId === ownerId) receipt.parentConversationId = targetId;
+    if (receipt.launchProfile.parentConversationId === ownerId) {
+      receipt.launchProfile = { ...receipt.launchProfile, parentConversationId: targetId };
     }
   }
   const reassignedEdges: RegistryFile["lineageEdges"] = {};
-  for (const edge of Object.values(file.lineageEdges)) {
+  for (const [, edge] of rows("lineageEdges")) {
     const reassigned = {
       ...edge,
-      childConversationId: edge.childConversationId === owner.id ? target.id : edge.childConversationId,
-      parentConversationId: edge.parentConversationId === owner.id ? target.id : edge.parentConversationId,
-      reviewsConversationId: edge.reviewsConversationId === owner.id ? target.id : edge.reviewsConversationId,
+      childConversationId: edge.childConversationId === ownerId ? targetId : edge.childConversationId,
+      parentConversationId: edge.parentConversationId === ownerId ? targetId : edge.parentConversationId,
+      reviewsConversationId: edge.reviewsConversationId === ownerId ? targetId : edge.reviewsConversationId,
     };
     if (reassigned.childConversationId === reassigned.parentConversationId) continue;
     const existing = reassignedEdges[reassigned.childConversationId];
-    if (!existing || edge.childConversationId === target.id) reassignedEdges[reassigned.childConversationId] = reassigned;
+    if (!existing || edge.childConversationId === targetId) reassignedEdges[reassigned.childConversationId] = reassigned;
   }
-  file.lineageEdges = reassignedEdges;
+  if (indexed) {
+    for (const key of indexed.lineageEdges ?? []) if (!reassignedEdges[key]) delete file.lineageEdges[key];
+    Object.assign(file.lineageEdges, reassignedEdges);
+  } else file.lineageEdges = reassignedEdges;
   const reassignedMemberships: RegistryFile["memberships"] = {};
-  for (const [conversationId, memberships] of Object.entries(file.memberships)) {
-    const reassignedConversationId = conversationId === owner.id ? target.id : conversationId as ViewerConversationId;
+  for (const [conversationId, memberships] of rows("memberships")) {
+    const reassignedConversationId = conversationId === ownerId ? targetId : conversationId as ViewerConversationId;
     const rows = memberships.map((membership) => ({
       ...membership,
       conversationId: reassignedConversationId,
-      parentConversationId: membership.parentConversationId === owner.id ? target.id : membership.parentConversationId,
+      parentConversationId: membership.parentConversationId === ownerId ? targetId : membership.parentConversationId,
     }));
     const destination = reassignedMemberships[reassignedConversationId] ?? [];
     for (const row of rows) {
@@ -5095,35 +5189,33 @@ function adoptProvisionalOwner(
     }
     reassignedMemberships[reassignedConversationId] = destination;
   }
-  file.memberships = reassignedMemberships;
-  for (const delivery of Object.values(file.heldDeliveries)) {
-    if (delivery.conversationId === owner.id) delivery.conversationId = target.id;
+  if (indexed) {
+    if (indexed.memberships?.includes(ownerId)) delete file.memberships[ownerId];
+    Object.assign(file.memberships, reassignedMemberships);
+  } else file.memberships = reassignedMemberships;
+  for (const [, delivery] of rows("heldDeliveries")) {
+    if (delivery.conversationId === ownerId) delivery.conversationId = targetId;
   }
-  for (const operationOwner of Object.values(file.deliveryOperationOwners)) {
-    if (operationOwner.conversationId === owner.id) {
-      operationOwner.conversationId = target.id;
+  for (const [, operationOwner] of rows("deliveryOperationOwners")) {
+    if (operationOwner.conversationId === ownerId) {
+      operationOwner.conversationId = targetId;
     }
   }
-  for (const entry of Object.values(file.entries)) {
-    if (entry.launchProfile?.parentConversationId === owner.id) {
-      entry.launchProfile = { ...entry.launchProfile, parentConversationId: target.id };
+  for (const [, entry] of rows("entries")) {
+    if (entry.launchProfile?.parentConversationId === ownerId) {
+      entry.launchProfile = { ...entry.launchProfile, parentConversationId: targetId };
     }
   }
-  for (const conversation of Object.values(file.conversations)) {
+  for (const [, conversation] of rows("conversations")) {
     for (const generation of conversation.generations) {
-      if (generation.launchProfile.parentConversationId === owner.id) {
-        generation.launchProfile = { ...generation.launchProfile, parentConversationId: target.id };
+      if (generation.launchProfile.parentConversationId === ownerId) {
+        generation.launchProfile = { ...generation.launchProfile, parentConversationId: targetId };
       }
     }
   }
-  for (const [alias, destination] of Object.entries(file.conversationAliases)) {
-    if (destination === owner.id) file.conversationAliases[alias] = target.id;
+  for (const [alias, destination] of rows("conversationAliases")) {
+    if (destination === ownerId) file.conversationAliases[alias] = targetId;
   }
-  file.conversationAliases[owner.id] = target.id;
-  delete file.conversations[owner.id];
-  file.conversationRevision[target.engine] += 1;
-  file.engineRouting[target.engine].revision += 1;
-  return true;
 }
 
 /**
@@ -6992,6 +7084,7 @@ export class AgentRegistry {
 
   private mutate<T>(fn: (file: RegistryFile) => T, options: {
     deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
     skipColdKeyInitialization?: boolean;
     spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
   } = {}): T {
@@ -7010,6 +7103,7 @@ export class AgentRegistry {
 
   private mutateStorage<T>(fn: (file: RegistryFile) => T, options: {
     deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
     skipColdKeyInitialization?: boolean;
     spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
   }): T {
@@ -7017,18 +7111,19 @@ export class AgentRegistry {
        their own writes, so whichever transition marks a predecessor host dead —
        terminate, recovery, reconcile — retires its round in that same
        transaction, and an operator's discard within `fn` is final. */
+    const maintenanceWorker = this.sqliteMode === "sqlite" && process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1";
     const mutator = (file: RegistryFile): T => {
       const result = fn(file);
       // Delivery-only transitions cannot change the host eligibility used by
       // supersedence. Host mutations still settle every staged edge atomically.
-      if (!options.deliveryOnly) commitPendingSupersedenceInFile(file);
+      if (!options.deliveryOnly && !options.deferPendingSupersedence && !maintenanceWorker) commitPendingSupersedenceInFile(file);
       return result;
     };
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
       const operationName = new Error().stack?.split("\n")[3]?.match(/at (\w+)/)?.[1] ?? "anonymous";
       const mutation = this.sqliteStore!.mutate(mutator, false, {
         operationName, noWait: accountMutationHeld(),
-        skipColdKeyInitialization: options.skipColdKeyInitialization,
+        skipColdKeyInitialization: options.skipColdKeyInitialization ?? maintenanceWorker,
         spawnMarkerRepair: options.spawnMarkerRepair,
       });
       if (this.sqliteMode === "read") {
@@ -7350,7 +7445,9 @@ export class AgentRegistry {
 
   private readKeyed<T>(reader: (file: RegistryFile) => T, options: { skipColdKeyInitialization?: boolean } = {}): T {
     return measureRegistryRead("registry.keyed", () => this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
-      ? this.sqliteStore.read(reader, options) : reader(this.readOnlySnapshot()), true);
+      ? this.sqliteStore.read(reader, {
+        skipColdKeyInitialization: options.skipColdKeyInitialization ?? process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1",
+      }) : reader(this.readOnlySnapshot()), true);
   }
 
   /** Ordered controller discovery, with predicates applied before payloads are
@@ -7479,6 +7576,44 @@ export class AgentRegistry {
       receipts. It must not hydrate unrelated retained history. */
   activityConversationSnapshot(artifactPath: string): RegistryFile {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
+  }
+
+  /** The inventory sidecar can write pages without maintaining a JSON mirror
+      only when the authoritative store is SQLite. */
+  usesPagedInventory(): boolean {
+    return this.sqliteMode === "sqlite";
+  }
+
+  /** One path's inventory facts from the same read transaction. In particular,
+      an unknown path can still have a receipt and a registered host. */
+  inventoryPathFacts(engine: MigrationEngine, artifactPath: string, parentPath: string | null) {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new Error("paged inventory requires the SQLite registry");
+    return this.readKeyed(file => {
+      const owner = store.inventoryPathOwner(artifactPath);
+      const conversation = owner ? file.conversations[owner] ?? null : null;
+      const generation = conversation?.generations.at(-1);
+      const entry = generation?.path === artifactPath ? file.entries[`${engine}:${generation.id}`] : undefined;
+      const parent = parentPath ? store.inventoryPathOwner(parentPath) : undefined;
+      const profile = conversation?.generations.find(row => row.path === artifactPath)?.launchProfile
+        ?? (conversation?.continuityPaths.includes(artifactPath) ? generation?.launchProfile : undefined);
+      const receipt = profile ? undefined : registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath },
+      ], 1)[0];
+      return {
+        conversation,
+        accountId: store.inventoryPathAccountId(artifactPath, engine),
+        parentId: parent ? file.conversations[parent]?.id ?? null : null,
+        profile: profile ?? (receipt ? file.receipts[receipt]?.launchProfile : undefined),
+        hosted: store.inventoryHasActiveHost(artifactPath),
+        pendingArtifactReceipt: store.inventoryPendingArtifactReceipts(artifactPath, engine, 1)[0] ?? null,
+        terminalHost: entry?.artifactPath === artifactPath
+          && (entry.status === "dead" || entry.status === "unhosted")
+          && entry.host === null && (entry.structuredHost?.process ?? null) === null
+          && entry.claimOwner === null && entry.pendingAction === null,
+        lastDeliveredAt: conversation ? store.inventoryLastDeliveredAt(conversation.id) : null,
+      };
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Liveness needs every generation and artifact-path owner for one
@@ -8142,7 +8277,7 @@ export class AgentRegistry {
   }
 
   spawnReceipt(launchId: string): SpawnReceipt | null {
-    return this.readKeyed(file => clone(file.receipts[launchId] ?? null));
+    return this.readKeyed(file => clone(file.receipts[launchId] ?? null), { skipColdKeyInitialization: true });
   }
 
   /** Active disk cleaner host generations keep their source launch receipt
@@ -8388,13 +8523,156 @@ export class AgentRegistry {
   }
 
   /** Existing reaper hygiene owns these bounded storage-only moves. */
-  archiveInactiveRows(limit?: number): number {
+  archiveInactiveRows(limit?: number, bounded = false): number {
     assertStateStartupMutation(path.dirname(this.filename),"agent registry archive");
-    return this.sqliteMode === "sqlite" ? this.sqliteStore!.archiveInactive(limit) : 0;
+    return this.sqliteMode === "sqlite" ? this.sqliteStore!.archiveInactive(limit, bounded) : 0;
   }
 
   openSpawnReceipts(): SpawnReceipt[] {
     return this.readKeyed(file => clone(registryOpenSpawnReceipts(file)));
+  }
+
+  *reaperKeys(kind: Parameters<SqliteAgentRegistryStore["reaperKeys"]>[0]): Generator<string> {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) return;
+    let after = "";
+    for (;;) {
+      const keys = store.reaperKeys(kind, after, 32);
+      if (!keys.length) return;
+      yield* keys;
+      after = keys.at(-1)!;
+    }
+  }
+
+  reaperEntry(key: string): AgentRegistryEntry | undefined {
+    return this.sqliteStore?.reaperRow("entries", key);
+  }
+
+  reaperDelivery(key: string): HeldDelivery | undefined {
+    return this.sqliteStore?.reaperRow("heldDeliveries", key);
+  }
+
+  reaperIntent(key: string): MigrationIntent | undefined {
+    return this.sqliteStore?.reaperRow("migrationIntents", key);
+  }
+
+  reaperConversation(key: string): RegistryConversation | undefined {
+    return this.sqliteStore?.reaperRow("conversations", key);
+  }
+
+  *reaperMigrationConversations(intentId: string): Generator<RegistryConversation> {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("conversations", { field: "migration.intentId", value: intentId })) {
+      const conversation = store.reaperRow("conversations", key);
+      if (conversation?.migration?.intentId === intentId) yield conversation;
+    }
+  }
+
+  *reaperMigrationDeliveries(conversationId: ViewerConversationId): Generator<HeldDelivery> {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value: conversationId },
+      ["held", "assigned", "delivery-uncertain"])) {
+      const delivery = store.reaperRow("heldDeliveries", key);
+      if (delivery?.conversationId === conversationId && ["held", "assigned", "delivery-uncertain"].includes(delivery.state)) yield delivery;
+    }
+  }
+
+  reaperMigrationView(conversation: RegistryConversation): RegistryFile {
+    const view = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
+    const source = conversation.generations.find(generation => generation.id === conversation.migration?.sourceGenerationId);
+    if (source) {
+      const key = `${conversation.engine}:${source.id}`;
+      const entry = this.reaperEntry(key);
+      if (entry) view.entries[key] = entry;
+    }
+    return view;
+  }
+
+  reaperHasLiveEntry(path: string, engine: AgentEngine, probe: ReturnType<typeof livenessProbe>): boolean {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("entries", { field: "artifactPath", value: path }, ["starting", "live", "idle", "handoff"])) {
+      const entry = store.reaperRow("entries", key);
+      if (entry?.key.engine === engine && entryIsLive(entry, probe)) return true;
+    }
+    return false;
+  }
+
+  reaperHasLiveReceipt(id: string, probe: ReturnType<typeof livenessProbe>, engine?: AgentEngine): boolean {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("receipts", { field: "conversationId", value: id })) {
+      if (!engine && !store.reaperReceiptHasLiveness(key)) continue;
+      const receipt = store.reaperRow("receipts", key);
+      if (!receipt || (engine && receipt.engine !== engine)) continue;
+      const entryKey = receipt.key && sessionKeyId(receipt.key);
+      const entry = entryKey && store.reaperRow("entries", entryKey);
+      if (receiptIsLive({ entries: entryKey && entry ? { [entryKey]: entry } : {} }, receipt, probe)) return true;
+    }
+    return false;
+  }
+
+  *reaperOpenSpawnReceipts(): Generator<SpawnReceipt> {
+    for (const id of this.reaperKeys("open")) {
+      const receipt = this.spawnReceipt(id);
+      if (receipt) yield receipt;
+    }
+  }
+
+  reaperFailedSpawnDelivery(key: string): void {
+    this.mutate(file => terminalizeFailedSpawnDeliveriesInFile(file, undefined, key),
+      { skipColdKeyInitialization: true, deferPendingSupersedence: true });
+  }
+
+  reaperCancelLostSourceDelivery(expected: HeldDelivery, reason: string, canCancel: () => boolean): void {
+    this.mutate(file => {
+      const current = file.heldDeliveries[expected.id];
+      if (!current || current.command.operationId !== expected.command.operationId || current.state !== expected.state
+        || current.attempts !== expected.attempts || current.assignedAt !== expected.assignedAt
+        || current.generationId !== expected.generationId || !canCancel()) return;
+      terminalizeHeldDelivery(file, current, reason);
+      for (const other of this.reaperMigrationDeliveries(current.conversationId)) {
+        if (other.id !== current.id) return;
+      }
+      this.rollbackConversationMigrationInFile(file, current.conversationId);
+    }, { skipColdKeyInitialization: true, deferPendingSupersedence: true });
+  }
+
+  /** The liveness predicate retains only the selected delivery's owner.
+      Each witness is decoded transiently while the writer holds its fence. */
+  private reaperStaleDelivery(file: RegistryFile, delivery: HeldDelivery, options: AccountLivenessOptions): boolean {
+    const store = this.sqliteStore!;
+    const probe = livenessProbe(options);
+    if (!uncertainDeliveryPastGrace(delivery, probe)) return false;
+    const canonical = store.inventoryCanonicalId(delivery.conversationId);
+    const conversation = file.conversations[canonical];
+    if (!conversation) return false;
+    return !conversationIsLive(file, conversation, new Set(), probe, "current", undefined, {
+      hasLivePath: () => {
+        function* paths() {
+          for (const generation of conversation!.generations) yield generation.path;
+          yield* conversation!.continuityPaths;
+        }
+        for (const value of paths()) {
+          if (this.reaperHasLiveEntry(value, conversation.engine, probe)) return true;
+        }
+        return false;
+      },
+      *deliveries() {
+        for (const value of store.inventoryIdentities(canonical)) {
+          for (const field of ["conversationId", "runtimeConversationId"] as const) {
+            for (const key of store.reaperMatchingKeys("heldDeliveries", { field, value }, ["held", "assigned", "delivery-uncertain"])) {
+              const row = store.reaperRow("heldDeliveries", key);
+              if (row) yield row;
+            }
+          }
+        }
+      },
+      hasLiveReceipt: () => {
+        for (const value of store.inventoryIdentities(canonical)) {
+          if (this.reaperHasLiveReceipt(value, probe)) return true;
+        }
+        return false;
+      },
+    });
   }
 
   private deferredSetupFailureDirectory(): string {
@@ -8804,25 +9082,32 @@ export class AgentRegistry {
     });
   }
 
-  terminalizeAbandonedSpawnEntries(options: { now: number; timeoutMs: number; limit: number }): string[] {
+  terminalizeAbandonedSpawnEntries(options: { now: number; timeoutMs: number; limit: number; paged?: boolean }): string[] {
+    const store = options.paged && this.usesPagedInventory() ? this.sqliteStore : null;
     return this.mutate(file => {
       const terminalized: string[] = [];
-      for (const entry of registryRowsMatching(file,"entries","status","starting")) {
+      const candidates = store ? this.reaperKeys("starting")
+        : registryKeysMatching(file, "entries", "status", "starting");
+      for (const key of candidates) {
         if (terminalized.length >= options.limit) break;
+        const entry = store ? store.reaperRow("entries", key) : file.entries[key];
+        if (!entry || entry.status !== "starting") continue;
         const updatedAt = Date.parse(entry.updatedAt);
         if (!Number.isFinite(updatedAt) || options.now-updatedAt < options.timeoutMs
           || entry.pendingAction !== "spawn" || entry.host || entry.structuredHost || entry.structuredHostOperationId || entry.claimOwner
           || entry.structuredTerminationSurvivors?.length) continue;
-        const receipts = [...registryRowsMatching(file,"receipts","artifactPath",entry.artifactPath),
-          ...registryRowsMatching(file,"receipts","key.sessionId",entry.key.sessionId).filter(receipt => receipt.key?.engine === entry.key.engine)];
-        if (receipts.length) continue;
-        entry.status = "dead";
-        entry.pendingAction = null;
-        entry.updatedAt = new Date(options.now).toISOString();
+        const hasReceipt = store ? store.reaperHasStartingReceipt(entry.artifactPath, entry.key)
+          : registryRowsMatching(file,"receipts","artifactPath",entry.artifactPath).length > 0
+          || registryRowsMatching(file,"receipts","key.sessionId",entry.key.sessionId).some(receipt => receipt.key?.engine === entry.key.engine);
+        if (hasReceipt) continue;
+        const current = file.entries[key]!;
+        current.status = "dead";
+        current.pendingAction = null;
+        current.updatedAt = new Date(options.now).toISOString();
         terminalized.push(sessionKeyId(entry.key));
       }
       return terminalized;
-    });
+    }, { skipColdKeyInitialization: Boolean(store), deferPendingSupersedence: Boolean(store) });
   }
 
   rotateSpawnCapabilityForReceipt(launchId: string): string {
@@ -11689,10 +11974,47 @@ export class AgentRegistry {
   /** One inventory transaction owns identity allocation, launch-profile
       backfill, account provenance, and authoritative turn observations. */
   reconcileConversations(observations: ConversationObservation[]): RegistryFile;
-  reconcileConversations(observations: ConversationObservation[], options: { snapshot: false }): void;
-  reconcileConversations(observations: ConversationObservation[], options?: { snapshot: false }): RegistryFile | void {
+  reconcileConversations(observations: ConversationObservation[], options: InventoryWriteOptions): void;
+  reconcileConversations(observations: ConversationObservation[], options?: InventoryWriteOptions): RegistryFile | void {
     return this.mutate((file) => {
+      const store = options?.inventoryPage ? this.sqliteStore : null;
+      if (options?.inventoryPage) {
+        if (!store || !this.usesPagedInventory() || !registryHasPathIndex(file) || !registryHasEntryKeyIndex(file)) {
+          throw new RegistryReadError("paged inventory requires the indexed SQLite registry");
+        }
+        const pathPending = inventoryHasPathPending(file);
+        if (options.correlatePending && registryCollectionPage(file, "receipts", "", 33, { field: "state", value: "path-pending" }).length > 32) return;
+        // Correlation needs the whole candidate set, including ambiguous
+        // artifacts, before any individual observation can be admitted.
+        if (options.correlatePending && observations.some(observation =>
+          inventoryNeedsCatalog(file, observation, store, pathPending, true))) return;
+        if (!options.correlatePending) {
+          observations = observations.filter(observation => !inventoryNeedsCatalog(file, observation, store, pathPending));
+        }
+        if (!observations.length) return;
+      }
       const scopeChanged = new Set<AgentEngine>();
+      const observedLineage = new Map<string, string>();
+      const canonical = (id: ViewerConversationId) => store
+        ? store.inventoryCanonicalId(id) as ViewerConversationId : resolveConversationAlias(file, id);
+      const lineageWouldCycle = (child: string, parent: string): boolean => {
+        const next = (id: string) => {
+          const target = observedLineage.get(id) ?? (store
+            ? store.inventoryLineageParent(id) : file.lineageEdges[id]?.parentConversationId);
+          return target ? canonical(target as ViewerConversationId) : undefined;
+        };
+        // Walk from both ends of a cycle detector without retaining the
+        // ancestors in the transaction's lazy row cache.
+        let current: string | undefined = parent;
+        let fast: string | undefined = parent;
+        while (current) {
+          if (current === child) return true;
+          current = next(current);
+          fast = fast ? next(next(fast) ?? "") : undefined;
+          if (current && current === fast) return true;
+        }
+        return false;
+      };
       const firstPathByNativeSession = new Map<string, string>();
       /* Over a store with path and generation identity indexes, each
          observation reads its owners and receipts by index. Indexing every
@@ -11701,8 +12023,9 @@ export class AgentRegistry {
          Provider-fork grouping still walks the collection, so a batch that
          carries a fork takes the complete index. */
       const keyed = registryHasPathIndex(file) && registryHasEntryKeyIndex(file)
-        && !observations.some(providerForkObservation);
-      const pathPendingLaunches = correlatePathPendingReceipts(file, observations, keyed);
+        && (options?.inventoryPage || !observations.some(providerForkObservation));
+      const pathPendingLaunches = options?.inventoryPage && !options.correlatePending
+        ? new Map<string, string>() : correlatePathPendingReceipts(file, observations, keyed);
       const conversationsByPath = new Map<string, RegistryConversation[]>();
       const conversationsByNativeSession = new Map<string, RegistryConversation[]>();
       const pathOwnersOf = (pathname: string): RegistryConversation[] => keyed
@@ -11711,6 +12034,8 @@ export class AgentRegistry {
       const nativeOwnersOf = (nativeSessionId: string): RegistryConversation[] => keyed
         ? registryConversationsForEntryKey(file, nativeSessionId)
         : conversationsByNativeSession.get(nativeSessionId) ?? [];
+      const preferredOwner = (rows: RegistryConversation[]) => options?.inventoryPage
+        ? (rows.length === 1 ? rows[0]! : null) : preferredConversationOwner(file, rows);
       const indexConversation = (conversation: RegistryConversation) => {
         if (keyed) return;
         for (const generation of conversation.generations) {
@@ -11731,7 +12056,7 @@ export class AgentRegistry {
       /* Provider-fork history is grouped before identity allocation (#708):
          once the fork is a continuity path of its source conversation, the
          path index below finds an owner and no lookalike root is minted. */
-      if (adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
+      if (!options?.inventoryPage && adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
       const resumeReceiptsByConversation = new Map<ViewerConversationId, SpawnReceipt[]>();
       const resumeReceiptsOf = (conversationId: ViewerConversationId): SpawnReceipt[] => keyed
         ? registryRowsMatching(file, "receipts", "conversationId", conversationIdsResolvingTo(file, conversationId))
@@ -11750,10 +12075,15 @@ export class AgentRegistry {
       };
       refreshResumeReceiptIndex();
       const migrationReceiptByPath = new Map<string, SpawnReceipt>();
-      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
+      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => {
+        if (store) {
+          const key = store.inventoryMigrationReceipt(pathname, engine);
+          return key ? file.receipts[key] : undefined;
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
           && receipt.purpose === "migration-successor" && receipt.state !== "failed" && receipt.state !== "conflicted")
-        : migrationReceiptByPath.get(`${engine}:${pathname}`);
+          : migrationReceiptByPath.get(`${engine}:${pathname}`);
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         const receiptPath = receipt.artifactPath ? `${receipt.engine}:${receipt.artifactPath}` : null;
         if (receiptPath && receipt.purpose === "migration-successor"
@@ -11763,10 +12093,15 @@ export class AgentRegistry {
         }
       }
       const pendingStructuredReceiptsByPath = new Map<string, SpawnReceipt[]>();
-      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
+      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => {
+        if (store) {
+          return store.inventoryPendingArtifactReceipts(pathname, engine, INVENTORY_PENDING_RECEIPTS_PER_PATH)
+            .flatMap(key => file.receipts[key]?.artifactLifecycle === "pending" ? [file.receipts[key]!] : []);
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
           && receipt.transport === "structured" && receipt.artifactLifecycle === "pending")
-        : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+          : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         if (receipt.transport !== "structured" || receipt.artifactLifecycle !== "pending" || !receipt.artifactPath) continue;
         const pathKey = `${receipt.engine}:${receipt.artifactPath}`;
@@ -11804,10 +12139,11 @@ export class AgentRegistry {
           file.conversations[candidate.id] === candidate
           && candidate.engine === observation.engine
           && conversationOwnsPath(candidate, observation.path));
-        let exactOwner = preferredConversationOwner(file, exactOwners);
+        if (options?.inventoryPage && exactOwners.length > 1) continue;
+        let exactOwner = preferredOwner(exactOwners);
         if (exactOwner) {
           let ownerAdopted = false;
-          for (const duplicate of exactOwners) {
+          for (const duplicate of options?.inventoryPage ? [] : exactOwners) {
             if (duplicate.id !== exactOwner.id && scannerAllocatedProvisionalOwner(duplicate, observation.path)) {
               ownerAdopted = adoptProvisionalOwner(file, duplicate, exactOwner, observation.path) || ownerAdopted;
             }
@@ -11817,15 +12153,18 @@ export class AgentRegistry {
         const nativeSessionId = nativeId ? `${observation.engine}:${nativeId}` : null;
         const firstObservedPath = nativeSessionId ? firstPathByNativeSession.get(nativeSessionId) : undefined;
         if (nativeSessionId && firstObservedPath === undefined) firstPathByNativeSession.set(nativeSessionId, observation.path);
-        const nativeOwner = nativeId ? preferredConversationOwner(file, nativeOwnersOf(`${observation.engine}:${nativeId}`)
+        const nativeOwners = nativeId ? nativeOwnersOf(`${observation.engine}:${nativeId}`)
           .filter((candidate) => file.conversations[candidate.id] === candidate
-            && candidate.generations.some((generation) => generation.id === nativeId))) : null;
+            && candidate.generations.some((generation) => generation.id === nativeId)) : [];
+        if (options?.inventoryPage && nativeOwners.length > 1) continue;
+        const nativeOwner = preferredOwner(nativeOwners);
         const resumeInventoryFenced = nativeOwner !== null
           && !resumeCanRebaseMigration(nativeOwner.migration)
-          && resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor);
+          && (store ? store.inventoryAwaitsResume(nativeOwner.id)
+            : resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor));
         let conversation = exactOwner ?? nativeOwner ?? null;
         let adoptedSuccessorPath = false;
-        if (!resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
+        if (!options?.inventoryPage && !resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
           && adoptProvisionalOwner(file, exactOwner, nativeOwner, observation.path)) {
           exactOwner = nativeOwner;
           conversation = nativeOwner;
@@ -11851,7 +12190,9 @@ export class AgentRegistry {
           && nativeGeneration) {
           const generation = nativeGeneration;
           if (generation.path !== observation.path) {
-            if (firstObservedPath === undefined || firstObservedPath === observation.path) {
+            if (options?.firstNativePaths
+              ? options.firstNativePaths.has(observation.path)
+              : firstObservedPath === undefined || firstObservedPath === observation.path) {
               if (!nativeOwner.continuityPaths.includes(generation.path)) nativeOwner.continuityPaths.push(generation.path);
               generation.path = observation.path;
               nativeOwner.continuityPaths = nativeOwner.continuityPaths.filter((pathname) => pathname !== generation.path);
@@ -11887,6 +12228,7 @@ export class AgentRegistry {
               accountId: observation.accountId,
               launchProfile: emptyLaunchProfile({
                 ...observation.launchProfile,
+                ...(store ? { parentConversationId: null } : {}),
                 title: durableSemanticTitle(observation.launchProfile.title),
               }),
               historyHash: null,
@@ -11906,13 +12248,13 @@ export class AgentRegistry {
             delegationDepth: null,
             turn: { ...observation.turn, observedAt: observation.observedAt },
             deliveryEvidenceTracked: true,
-            ...stopsPassedAtBirth(file, observation.engine),
+            ...stopsPassedAtBirth(file, observation.engine, store?.inventoryStopSweeps(observation.engine)),
             createdAt,
             updatedAt: createdAt,
           };
           file.conversations[conversation.id] = conversation;
           indexConversation(conversation);
-          recordObservedLineage(file, conversation, observation.path, observation.observedAt);
+          if (!store) recordObservedLineage(file, conversation, observation.path, observation.observedAt);
           scopeChanged.add(observation.engine);
           continue;
         }
@@ -11930,7 +12272,9 @@ export class AgentRegistry {
           // this whole custody interval, even if inventory later returns to it.
           generation.quotaCustody = { ...generation.quotaCustody, endedAt: observation.observedAt };
         }
-        if (observedAccountId !== generation.accountId) settleStopOptOuts(file, conversation);
+        if (observedAccountId !== generation.accountId) {
+          settleStopOptOuts(file, conversation, store?.inventoryStopSweeps(conversation.engine));
+        }
         generation.accountId = observedAccountId;
         generation.launchProfile = {
           ...generation.launchProfile,
@@ -11947,12 +12291,12 @@ export class AgentRegistry {
           project: observation.launchProfile.project ?? generation.launchProfile.project,
           parentConversationId: lineage?.source === "viewer-spawn"
             ? lineage.parentConversationId
-            : observedParentConversationId ?? generation.launchProfile.parentConversationId,
+            : (store ? null : observedParentConversationId) ?? generation.launchProfile.parentConversationId,
           role: generation.launchProfile.role === "root" || observation.launchProfile.role === "root" ? "root" : "worker",
           goal: observation.launchProfile.goal ?? generation.launchProfile.goal,
           plan: observation.launchProfile.plan ?? generation.launchProfile.plan,
         };
-        recordObservedLineage(file, conversation, observation.path, observation.observedAt);
+        if (!store) recordObservedLineage(file, conversation, observation.path, observation.observedAt);
         const turnBaseStillCurrent = observation.expectedTurnObservedAt === undefined
           || observation.expectedTurnObservedAt === conversation.turn.observedAt;
         if (turnBaseStillCurrent && observationIsCurrent(conversation.turn.observedAt, observation.observedAt)) {
@@ -11973,28 +12317,19 @@ export class AgentRegistry {
          atomically. Authoritative viewer-spawn edges are preserved; self-edges
          and cycles are refused. */
       const ownerForPath = (pathname: string, engine: AgentEngine): RegistryConversation | null =>
-        preferredConversationOwner(file, pathOwnersOf(pathname).filter((candidate) =>
+        preferredOwner(pathOwnersOf(pathname).filter((candidate) =>
           file.conversations[candidate.id] === candidate
           && candidate.engine === engine
           && conversationOwnsPath(candidate, pathname)));
-      const lineageWouldCycle = (childId: ViewerConversationId, parentId: ViewerConversationId): boolean => {
-        const seen = new Set<ViewerConversationId>();
-        let current: ViewerConversationId | undefined = parentId;
-        while (current && !seen.has(current)) {
-          if (current === childId) return true;
-          seen.add(current);
-          const next: ViewerConversationId | undefined = file.lineageEdges[current]?.parentConversationId;
-          current = next ? resolveConversationAlias(file, next) : undefined;
-        }
-        return false;
-      };
       for (const observation of observations) {
-        if (!observation.parentArtifactPath) continue;
+        if (!observation.parentArtifactPath && !(store && observation.launchProfile.parentConversationId)) continue;
         const child = ownerForPath(observation.path, observation.engine);
         if (!child || file.lineageEdges[child.id]?.source === "viewer-spawn") continue;
-        const parent = ownerForPath(observation.parentArtifactPath, observation.engine);
-        if (!parent) continue;
-        const parentId = resolveConversationAlias(file, parent.id);
+        const candidate = observation.parentArtifactPath
+          ? ownerForPath(observation.parentArtifactPath, observation.engine)?.id
+          : observation.launchProfile.parentConversationId;
+        if (!candidate) continue;
+        const parentId = canonical(candidate);
         if (parentId === child.id || lineageWouldCycle(child.id, parentId)) continue;
         const generation = child.generations.find((candidate) => candidate.path === observation.path)
           ?? child.generations.at(-1);
@@ -12004,6 +12339,7 @@ export class AgentRegistry {
         }
         const beforeParent = file.lineageEdges[child.id]?.parentConversationId ?? null;
         recordObservedLineage(file, child, observation.path, observation.observedAt);
+        if (file.lineageEdges[child.id]) observedLineage.set(child.id, file.lineageEdges[child.id]!.parentConversationId);
         if ((file.lineageEdges[child.id]?.parentConversationId ?? null) !== beforeParent) {
           scopeChanged.add(observation.engine);
         }
@@ -12013,7 +12349,97 @@ export class AgentRegistry {
         file.engineRouting[engine].revision += 1;
       }
       return options?.snapshot === false ? undefined : clone(file);
-    });
+    }, { skipColdKeyInitialization: options?.inventoryPage, deferPendingSupersedence: options?.inventoryPage });
+  }
+
+  /** Inventory pages leave this corpus-wide repair to registry maintenance.
+      The ordinary host mutations still settle their edges atomically. */
+  async reconcilePendingSupersedence(): Promise<void> {
+    let after = "";
+    for (;;) {
+      const keys = this.readKeyed(file => registryCollectionPage(file, "pendingSupersedence", after, 32),
+        { skipColdKeyInitialization: true });
+      if (!keys.length) return;
+      const written = await this.deliveryWrite({ label: "registry.pending-supersedence" }, () => this.mutate(file =>
+        commitPendingSupersedenceInFile(file, keys), { deferPendingSupersedence: true, skipColdKeyInitialization: true }));
+      if (!written.acquired) return;
+      after = keys.at(-1)!;
+      await yieldToRuntime();
+    }
+  }
+
+  inventoryCatalogCandidates<T extends InventoryCandidate>(observations: readonly T[]): T[] {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair selection requires the SQLite registry");
+    return this.readKeyed(file => {
+      const pathPending = inventoryHasPathPending(file);
+      return observations.filter(observation => inventoryNeedsCatalog(file, observation, store, pathPending));
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** One fork is durable before board placement is attempted. A fresh worker
+      can rediscover the marker and finish the board write independently. */
+  repairInventoryProviderFork(observation: InventoryCandidate & { observedAt: string }): void {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory() || !providerForkObservation(observation)) return;
+    const mutation = { skipColdKeyInitialization: true, deferPendingSupersedence: true };
+    // Both the reference rewrites and the canonical alias commit together.
+    // An interrupted repair leaves all raw references on their original ID.
+    store.withMutationBatch(() => {
+      const selected = this.readKeyed(file => {
+        const sourceId = store.inventoryForkSource(observation.forkSourceThreadId!);
+        if (!sourceId || store.inventoryPathIsAmbiguous(observation.path)) return;
+        const source = file.conversations[sourceId];
+        if (!source || source.engine !== "codex"
+          || source.generations.some(generation => generation.path === observation.path)
+          || source.providerForkPaths.includes(observation.path)) return;
+        const nativeId = sessionKeyFromTranscript("codex", observation.path)?.sessionId;
+        if (nativeId && store.inventoryNativeOwnerIsAmbiguous(`codex:${nativeId}`)) return;
+        const seat = nativeId ? registryConversationsForEntryKey(file, `codex:${nativeId}`)[0] : undefined;
+        if (seat && seat.id !== source.id && !scannerAllocatedProvisionalOwner(seat, observation.path)) return;
+        const ownerId = store.inventoryPathOwner(observation.path);
+        const owner = ownerId ? file.conversations[ownerId] : undefined;
+        if (owner && owner.id !== source.id && (owner.engine !== "codex" || !scannerAllocatedProvisionalOwner(owner, observation.path))) return;
+        // Count each side before the first page moves owners or aliases.
+        const merge = owner && owner.id !== source.id ? owner : undefined;
+        return { sourceId: source.id, mergeId: merge?.id,
+          health: merge ? mergedIncomingHealth(file, source, merge, store) : undefined };
+      }, mutation);
+      if (!selected) return;
+      const { sourceId, mergeId } = selected;
+      if (mergeId) {
+        for (const keys of store.inventoryAdoptionReferencePages(mergeId, sourceId)) {
+          this.mutate(file => reassignProvisionalReferences(file, mergeId, sourceId, keys), mutation);
+        }
+      }
+      this.mutate(file => {
+        const source = file.conversations[sourceId]!;
+        if (mergeId && !adoptProvisionalOwner(file, file.conversations[mergeId]!, source, observation.path,
+          { store, health: selected.health })) {
+          throw new RegistryReadError("provisional fork owner changed during repair");
+        }
+        addProviderForkHistoryPath(source, observation.path);
+        if (observationIsCurrent(source.updatedAt, observation.observedAt)) source.updatedAt = observation.observedAt;
+        file.conversationRevision.codex += 1;
+        file.engineRouting.codex.revision += 1;
+      }, mutation);
+    }, true);
+  }
+
+  inventoryAdoptedFork(path: string): RegistryConversation | null {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) return null;
+    return this.readKeyed(file => {
+      const owner = store.inventoryPathOwner(path);
+      const conversation = owner ? file.conversations[owner] : undefined;
+      return conversation?.providerForkPaths.includes(path) ? { ...conversation, providerForkPaths: [path] } : null;
+    }, { skipColdKeyInitialization: true });
+  }
+
+  inventoryPathPendingStamp(): string {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair stamp requires the SQLite registry");
+    return store.inventoryPathPendingStamp();
   }
 
   conversationForPath(artifactPath: string, options?: { skipColdKeyInitialization?: boolean }): RegistryConversation | null {
@@ -12057,7 +12483,9 @@ export class AgentRegistry {
   }
 
   canonicalConversationId(id: ViewerConversationId): ViewerConversationId {
-    return this.readKeyed(file => resolveConversationAlias(file, id), { skipColdKeyInitialization: true });
+    const store = this.usesPagedInventory() ? this.sqliteStore : null;
+    return this.readKeyed(file => store ? store.inventoryCanonicalId(id) as ViewerConversationId
+      : resolveConversationAlias(file, id), { skipColdKeyInitialization: true });
   }
 
   /** Records the terminal predecessor → successor edge (issue #383) outside
@@ -12182,10 +12610,11 @@ export class AgentRegistry {
           if (current?.accountId) return current.accountId;
         }
       }
-      const receipt = registryRowsMatching(file, "receipts", "artifactPath", artifactPath)
-        .find((item) => item.engine === engine);
-      return receipt?.accountId ?? null;
-    });
+      const key = registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath }, { field: "engine", value: engine },
+      ], 1)[0];
+      return key ? file.receipts[key]?.accountId ?? null : null;
+    }, { skipColdKeyInitialization: true });
   }
 
   updateConversationLaunchProfile(
@@ -12519,7 +12948,15 @@ export class AgentRegistry {
 
   /** Both compatibility routes from one read transaction. */
   engineRoutingSnapshot(): RegistryFile["engineRouting"] {
-    return this.readKeyed(file => clone(file.engineRouting));
+    return this.readKeyed(file => clone(file.engineRouting), { skipColdKeyInitialization: true });
+  }
+
+  hasViewerWorkerLaunchPrompt(path: string): boolean {
+    const store = this.usesPagedInventory() ? this.sqliteStore : null;
+    if (store) return store.inventoryHasWorkerLaunchPrompt(path);
+    return this.readKeyed(file => registryRowsMatching(file, "receipts", "artifactPath", path).some(receipt =>
+      receipt.purpose === "launch" && receipt.launchProfile.role === "worker" && receipt.state === "completed"),
+    { skipColdKeyInitialization: true });
   }
 
   migrationScope(engine: MigrationEngine, targetId: string): MigrationScopeCounts {
@@ -13492,6 +13929,45 @@ export class AgentRegistry {
     return stopped;
   }
 
+  /** Hygiene records the stop before sweeping owners, using the same marker
+   * that fences new delivery and migration writes during an interrupted stop. */
+  async reaperStopMigrationIntent(id: string, revision: number, reason: string, canStop: () => boolean): Promise<boolean> {
+    const stopped = await this.deliveryWrite({ label: "migration.stop" }, () => this.mutate(file => {
+      const intent = file.migrationIntents[id];
+      if (intent?.state !== "draining" || intent.revision !== revision || !canStop()) return false;
+      stopMigrationIntentInFile(file, id, revision, reason, []);
+      return true;
+    }, { skipColdKeyInitialization: true, deferPendingSupersedence: true }));
+    if (stopped.acquired && stopped.value) await this.reaperContinueMigrationStop(id);
+    return stopped.acquired && stopped.value;
+  }
+
+  async reaperContinueMigrationStop(id: string): Promise<void> {
+    const intent = this.reaperIntent(id);
+    if (intent?.state !== "stopped" || !intent.stopSweep) return;
+    const sweepKey = stopSweepKey(intent.stopSweep);
+    const mutation = { deliveryOnly: true, skipColdKeyInitialization: true };
+    const store = this.sqliteStore!;
+    let slice: ViewerConversationId[] = [];
+    const write = async (rows: ViewerConversationId[]) => {
+      const result = await this.deliveryWrite({ label: "migration.stop.sweep" }, () => this.mutate(file =>
+        sweepStoppedMigrationIntentInFile(file, id, sweepKey, rows, STOPPED_MIGRATION_DELIVERY_REASON), mutation));
+      await yieldToRuntime();
+      return result.acquired && result.value;
+    };
+    for (const key of store.reaperMatchingKeys("conversations", { field: "engine", value: intent.engine })) {
+      const conversation = store.reaperRow("conversations", key);
+      if (!conversation || !stopSweepOwes(conversation, intent, intent.stopSweep)) continue;
+      slice.push(conversation.id);
+      if (slice.length < MIGRATION_STOP_SWEEP_ROWS) continue;
+      if (!await write(slice)) return;
+      slice = [];
+    }
+    if (slice.length && !await write(slice)) return;
+    await this.deliveryWrite({ label: "migration.stop.sweep" }, () => this.mutate(file =>
+      finishStoppedMigrationSweepInFile(file, id, sweepKey), mutation));
+  }
+
   /**
    * Writes what a stopped intent's sweep still owes. Answers false when the
    * write lock was refused before the sweep ended, or no current view of the
@@ -14004,10 +14480,12 @@ export class AgentRegistry {
       if (!delivery || delivery.command.operationId !== expected.command.operationId
         || delivery.attempts !== expected.attempts || delivery.assignedAt !== expected.assignedAt
         || delivery.generationId !== expected.generationId
-        || !staleUndeliverableHeldDeliveryIds(file, options).includes(expected.id)) return null;
+        || !(this.usesPagedInventory() ? this.reaperStaleDelivery(file, delivery, options)
+          : staleUndeliverableHeldDeliveryIds(file, options).includes(expected.id))) return null;
       return this.recordDeliveryOutcomeInFile(file, delivery.id, "failed",
-        "delivery-uncertain abandoned: owning migration settled with no live host or receipt (#652)");
-    }, { deliveryOnly: true });
+        "delivery-uncertain abandoned: owning migration settled with no live host or receipt (#652)",
+        undefined, undefined, undefined, this.usesPagedInventory());
+    }, { deliveryOnly: true, skipColdKeyInitialization: this.usesPagedInventory() });
   }
 
   /** Ends a reservation only while it is still `held` under the operation the
@@ -14538,26 +15016,34 @@ export class AgentRegistry {
     disposition?: DeliveryTerminalDisposition,
     route?: DeliveryRoute | null,
     primaryFailure?: RuntimeDeliveryFailure,
+    boundedHygiene = false,
   ): HeldDelivery {
     const delivery = file.heldDeliveries[id];
     if (!delivery) throw new Error("held delivery is unknown");
     if (delivery.state === "delivered" || terminalDeliveryFailureIsAbsorbing(delivery)) {
       return clone(delivery);
     }
-    const conversation = file.conversations[resolveConversationAlias(file, delivery.conversationId)];
+    const conversation = file.conversations[boundedHygiene
+      ? this.sqliteStore!.inventoryCanonicalId(delivery.conversationId) : resolveConversationAlias(file, delivery.conversationId)];
     const paths = new Set([conversation?.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
-    const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";
+    const signature = conversation && !boundedHygiene ? migrationReadinessSignature(file, conversation.engine, paths) : "";
     delivery.state = state;
     delivery.deliveredAt = state === "delivered" ? now() : null;
     delivery.error = error?.slice(0, 240) ?? null;
     delivery.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
     if (state === "delivered") delivery.text = "";
     if (state === "failed") failInitialSpawnReceiptForDelivery(file, delivery);
-    if (conversation) advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+    if (conversation) {
+      if (!boundedHygiene) advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+      else if (conversation.engine === "codex" || conversation.engine === "claude") {
+        file.conversationRevision[conversation.engine] += 1;
+        file.engineRouting[conversation.engine].revision += 1;
+      }
+    }
     syncDeliveryOperationOwnerState(file, delivery, disposition, true);
     if (state === "delivered") recordDeliveryRoute(deliveryOwner(file, delivery), route);
     const settled = clone(delivery);
-    if (state === "delivered" || state === "failed") compactDeliveryReservations(file, delivery.conversationId, this.now());
+    if (!boundedHygiene && (state === "delivered" || state === "failed")) compactDeliveryReservations(file, delivery.conversationId, this.now());
     return settled;
   }
 
@@ -14877,35 +15363,37 @@ export class AgentRegistry {
   }
 
   rollbackConversationMigration(id: ViewerConversationId, expectedRevision?: number): RegistryConversation {
-    return this.mutate((file) => {
-      const canonicalId = resolveConversationAlias(file, id);
-      const conversation = file.conversations[canonicalId];
-      settleStoppedMigration(file, conversation);
-      if (!conversation?.migration) throw new Error("conversation has no migration");
-      if (expectedRevision !== undefined && conversation.migration.revision !== expectedRevision) throw new Error("migration revision is stale");
-      const paths = new Set([conversation.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
-      const signature = migrationReadinessSignature(file, conversation.engine, paths);
-      const rolledAt = now();
-      queueAbandonedMigrationCleanup(file, conversation, rolledAt);
-      const route = file.engineRouting[conversation.engine];
-      if (route.activeAccountId === conversation.migration.targetId) {
-        conversation.migrationOptOut = {
-          targetId: conversation.migration.targetId,
-          updatedAt: rolledAt,
-          order: nextMigrationDecisionOrder(file, conversation.engine),
-        };
-      }
-      const deliveryIds = registryOpenDeliveryKeys(file, conversation.id,
-        ["held", "assigned", "delivery-uncertain"], "", 100);
-      // The admission path caps live deliveries for one conversation at 100;
-      // indexed state selection keeps retained terminal history out of this
-      // transaction and gives the follow-on work a hard row bound.
-      rearmRolledBackMigrationDeliveries(file, conversation, rolledAt, deliveryIds);
-      conversation.migration = { ...conversation.migration, phase: "rolled-back", error: null, errorCode: null, updatedAt: rolledAt };
-      conversation.updatedAt = rolledAt;
-      advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
-      return clone(conversation);
-    });
+    return this.mutate(file => this.rollbackConversationMigrationInFile(file, id, expectedRevision));
+  }
+
+  private rollbackConversationMigrationInFile(file: RegistryFile, id: ViewerConversationId, expectedRevision?: number): RegistryConversation {
+    const canonicalId = resolveConversationAlias(file, id);
+    const conversation = file.conversations[canonicalId];
+    settleStoppedMigration(file, conversation);
+    if (!conversation?.migration) throw new Error("conversation has no migration");
+    if (expectedRevision !== undefined && conversation.migration.revision !== expectedRevision) throw new Error("migration revision is stale");
+    const paths = new Set([conversation.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
+    const signature = migrationReadinessSignature(file, conversation.engine, paths);
+    const rolledAt = now();
+    queueAbandonedMigrationCleanup(file, conversation, rolledAt);
+    const route = file.engineRouting[conversation.engine];
+    if (route.activeAccountId === conversation.migration.targetId) {
+      conversation.migrationOptOut = {
+        targetId: conversation.migration.targetId,
+        updatedAt: rolledAt,
+        order: nextMigrationDecisionOrder(file, conversation.engine),
+      };
+    }
+    const deliveryIds = registryOpenDeliveryKeys(file, conversation.id,
+      ["held", "assigned", "delivery-uncertain"], "", 100);
+    // The admission path caps live deliveries for one conversation at 100;
+    // indexed state selection keeps retained terminal history out of this
+    // transaction and gives the follow-on work a hard row bound.
+    rearmRolledBackMigrationDeliveries(file, conversation, rolledAt, deliveryIds);
+    conversation.migration = { ...conversation.migration, phase: "rolled-back", error: null, errorCode: null, updatedAt: rolledAt };
+    conversation.updatedAt = rolledAt;
+    advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+    return clone(conversation);
   }
 
   /** Disarms rolled-back residue (#972) after its delivery fence is no longer
@@ -14918,15 +15406,26 @@ export class AgentRegistry {
       settleStoppedMigration(file, conversation);
       const migration = conversation?.migration;
       if (!conversation || !migration || migration.phase !== "rolled-back" || migration.intentId !== intentId) return false;
-      const hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
-        resolveConversationAlias(file, delivery.conversationId) === conversation.id
-        && ["held", "assigned", "delivery-uncertain"].includes(delivery.state));
-      if (hasPendingDelivery) return false;
+      const store = this.usesPagedInventory() ? this.sqliteStore : null;
+      const states = ["held", "assigned", "delivery-uncertain"];
+      if (store) {
+        for (const value of store.inventoryIdentities(conversation.id)) {
+          for (const key of store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value }, states)) {
+            // The stop above may have cancelled a delivery before SQLite sees the write.
+            const delivery = file.heldDeliveries[key];
+            if (delivery && states.includes(delivery.state)) return false;
+          }
+        }
+      } else {
+        const hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
+          resolveConversationAlias(file, delivery.conversationId) === conversation.id && states.includes(delivery.state));
+        if (hasPendingDelivery) return false;
+      }
       conversation.migration = null;
       conversation.updatedAt = now();
       file.conversationRevision[conversation.engine] += 1;
       return true;
-    });
+    }, { skipColdKeyInitialization: this.usesPagedInventory(), deferPendingSupersedence: this.usesPagedInventory() });
   }
 }
 

@@ -122,10 +122,10 @@ function rowForStorage(collection: RowCollection, row: unknown): unknown {
 import { reboundAssembledMcpGrants, rowClaimsBeyondBaselineGrant, type McpGrantPolicy } from "./mcpAllowlist";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { AgentRegistryEntry, ConversationAuthorityFacts, McpCallerRegistryRows, RegistryFile, SeatChildrenAnchor, SeatChildrenPage, SnapshotSpawnProjection, SnapshotTitleConversationProjection } from "./registry";
-import { sessionKeyId } from "./sessionKey";
+import { sessionKeyId, type SessionKey } from "./sessionKey";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
-import { archiveCandidates, archiveInactiveRegistryRows, installRegistryArchive } from "./registryArchive";
+import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive } from "./registryArchive";
 import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
 
@@ -543,6 +543,10 @@ const registryLivenessIndexes = declaredIndexes([
 ]);
 const registryConversationPathIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_conversation_paths_owner ON registry_conversation_paths(conversation_id)",
+  "CREATE INDEX IF NOT EXISTS registry_conversation_paths_session_suffix ON registry_conversation_paths(lower(substr(path,-42,36)),conversation_id)",
+]);
+const registryInventoryIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS registry_inventory_alias_children ON registry_rows(json_extract(value_json,'$'),row_key) WHERE collection='conversationAliases'",
 ]);
 const registryEvidenceIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_lookup_evidence_launchId ON registry_rows(collection, json_extract(value_json, '$.evidence.launchId'), row_order)",
@@ -1829,7 +1833,7 @@ export class SqliteAgentRegistryStore {
   private readonly writerClock: () => number;
   /** Set while {@link withWriter} holds an open write transaction for the next {@link mutate}. */
   private writerHeld = false;
-  private mutationBatch = false;
+  private mutationBatch: false | "ordinary" | "inventory" = false;
   private onSnapshotLoad: (() => void) | undefined;
   private onRowPayloadRead: ((collection: RowCollection, count: number) => void) | undefined;
   private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
@@ -2211,6 +2215,7 @@ export class SqliteAgentRegistryStore {
       );
     `);
     registryConversationPathIndexes.install(this.db, path.dirname(filename));
+    registryInventoryIndexes.install(this.db, path.dirname(filename));
     // The outer UPSERT's conflict policy overrides a trigger's OR IGNORE.
     // Explicit UPSERT clauses keep overlapping generation/continuity paths
     // harmless, including writes from a predecessor release during handover.
@@ -4176,14 +4181,14 @@ export class SqliteAgentRegistryStore {
   /* 250 rows per pass keeps the write lock short: a 1,000-row pass held it for
      about 160 ms on an idle machine and 0.8 s on a loaded one, and every
      writer waits that long synchronously (#2761). */
-  archiveInactive(limit = 250): number {
+  archiveInactive(limit = 250, bounded = false): number {
     if (!this.changesReady) return 0;
     assertStateStartupMutation(path.dirname(this.filename), "agent registry archive");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("invalid registry archive batch limit");
     const held = this.writerHeld;
     /* Found before the lock is taken and confirmed under it: the search is
        most of a pass, and a pass with nothing to move takes no lock at all. */
-    const preselected = held ? undefined : archiveCandidates(this.db,limit);
+    const preselected = bounded ? boundedArchiveCandidates(this.db, limit) : held ? undefined : archiveCandidates(this.db,limit);
     if (preselected && !preselected.length) return 0;
     this.writerHeld = false;
     if (!held) beginRegistryTransaction(this.db, true);
@@ -4197,7 +4202,7 @@ export class SqliteAgentRegistryStore {
       }
       this.db.exec("COMMIT");
       if (moved) {
-        this.refreshColdKeys();
+        if (!bounded) this.refreshColdKeys();
         this.readOnlyCache = null;
         this.readOnlyHotFile = null;
         this.readerViews.clear();
@@ -5453,6 +5458,355 @@ export class SqliteAgentRegistryStore {
     return undefined;
   }
 
+  private inventoryAliasParent(id: string): string | undefined {
+    return this.db.query<{ target: string }, [string]>(`SELECT json_extract(value_json,'$') AS target
+      FROM registry_rows WHERE collection='conversationAliases' AND row_key=?`).get(id)?.target;
+  }
+
+  inventoryCanonicalId(id: string): string {
+    const next = (key: string) => this.inventoryAliasParent(key);
+    let slow = id;
+    let fast = id;
+    for (;;) {
+      const step = next(slow);
+      if (!step) return slow;
+      slow = step;
+      fast = next(next(fast) ?? "") ?? "";
+      if (!fast || fast !== slow) continue;
+      // Match the ordinary resolver's first repeated ID on malformed cycles.
+      while (id !== slow) {
+        id = next(id)!;
+        slow = next(slow)!;
+      }
+      return id;
+    }
+  }
+
+  inventoryLineageParent(id: string): string | undefined {
+    return this.db.query<{ parent: string }, [string]>(`SELECT json_extract(value_json,'$.parentConversationId') AS parent
+      FROM ${this.recordsSource} WHERE collection='lineageEdges' AND row_key=?`).get(id)?.parent;
+  }
+
+  /** Reverse aliases form a tree at a canonical ID. Follow its indexed
+   * child, sibling and parent links with constant space, even at a wide node. */
+  *inventoryIdentities(root: string): Generator<string> {
+    if (this.inventoryAliasParent(root)) return;
+    const childAfter = this.db.query<{ row_key: string }, [string, string]>(`SELECT row_key FROM registry_rows
+      WHERE collection='conversationAliases' AND json_extract(value_json,'$')=? AND row_key>?
+      ORDER BY row_key LIMIT 1`);
+    let current = root;
+    for (;;) {
+      yield current;
+      const child = childAfter.get(current, "");
+      if (child) { current = child.row_key; continue; }
+      while (current !== root) {
+        const parent = this.inventoryAliasParent(current)!;
+        const sibling = childAfter.get(parent, current);
+        current = sibling?.row_key ?? parent;
+        if (sibling) break;
+      }
+      if (current === root) return;
+    }
+  }
+
+  /** Visit only canonical hot rows and the archive versions named by their
+   * current mappings. The compatibility copy can legitimately be stale. */
+  inventoryLastDeliveredAt(conversationId: string): number | null {
+    const statement = this.db.prepare<{ delivered_at: string | null }, [string]>(`
+      SELECT json_extract(value_json,'$.deliveredAt') AS delivered_at FROM ${this.recordsSource}
+      WHERE collection='heldDeliveries' AND json_extract(value_json,'$.conversationId')=?
+        AND json_extract(value_json,'$.state')='delivered'
+    `);
+    try {
+      let latest: number | null = null;
+      for (const id of this.inventoryIdentities(conversationId)) {
+        for (const row of statement.iterate(id)) {
+          const time = row.delivered_at ? Date.parse(row.delivered_at) : NaN;
+          if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
+        }
+      }
+      return latest;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathOwner(path: string): string | undefined {
+    return this.db.query<{ conversation_id: string }, [string]>(
+      `${conversationPathSql(this.recordsSource)} LIMIT 1`).get(path)?.conversation_id;
+  }
+
+  inventoryPathAccountId(path: string, engine: string): string | null {
+    const account = this.db.query<{ account_id: string | null; row_order: number }, [string, string, string]>(`
+      SELECT r.row_order, COALESCE((
+        SELECT NULLIF(json_extract(g.value,'$.accountId'),'') FROM json_each(r.value_json,'$.generations') g
+        WHERE json_extract(g.value,'$.path')=?1 LIMIT 1
+      ), CASE WHEN EXISTS (SELECT 1 FROM json_each(r.value_json,'$.continuityPaths') WHERE value=?1)
+        THEN NULLIF(json_extract(r.value_json,'$.generations[#-1].accountId'),'') END) AS account_id
+      FROM ${this.recordsSource} r WHERE r.collection='conversations' AND r.row_key=?2
+        AND json_extract(r.value_json,'$.engine')=?3
+    `);
+    const owners = this.stepStatement<{ conversation_id: string }, [string]>(
+      "SELECT conversation_id FROM registry_conversation_paths WHERE path=?");
+    let first: { account_id: string; row_order: number } | null = null;
+    for (const { conversation_id } of owners.iterate(path)) {
+      const row = account.get(path, conversation_id, engine);
+      if (row?.account_id && (!first || row.row_order < first.row_order)) first = { account_id: row.account_id, row_order: row.row_order };
+    }
+    if (first) return first.account_id;
+    return this.db.query<{ account_id: string | null }, [string, string]>(`
+      SELECT json_extract(value_json,'$.accountId') AS account_id FROM ${this.recordsSource}
+      WHERE collection='receipts' AND json_extract(value_json,'$.artifactPath')=?
+        AND json_extract(value_json,'$.engine')=? ORDER BY row_order LIMIT 1
+    `).get(path, engine)?.account_id ?? null;
+  }
+
+  inventoryPathIsAmbiguous(path: string): boolean {
+    return this.db.query("SELECT 1 FROM registry_conversation_paths WHERE path=? LIMIT 1 OFFSET 1").get(path) !== null;
+  }
+
+  inventoryNativeOwnerIsAmbiguous(entryKey: string): boolean {
+    return this.db.query(`SELECT DISTINCT conversation_id FROM registry_generation_identities
+      WHERE entry_key=? LIMIT 1 OFFSET 1`).get(entryKey) !== null;
+  }
+
+  inventoryForkSource(threadId: string): string | undefined {
+    const nativeKey = `codex:${threadId.toLowerCase()}`;
+    const native = this.db.query<{ conversation_id: string }, [string]>(`
+      SELECT conversation_id FROM (
+        SELECT i.conversation_id, (SELECT r.row_order FROM ${this.recordsSource} r
+          WHERE r.collection='conversations' AND r.row_key=i.conversation_id) AS row_order
+        FROM registry_generation_identities i WHERE i.entry_key=?
+      ) WHERE row_order IS NOT NULL ORDER BY row_order DESC LIMIT 1
+    `).get(nativeKey);
+    if (native) return native.conversation_id;
+    return this.db.query<{ conversation_id: string }, [string]>(`
+      SELECT conversation_id FROM (
+        SELECT p.conversation_id, (SELECT r.row_order FROM ${this.recordsSource} r
+          WHERE r.collection='conversations' AND r.row_key=p.conversation_id
+            AND json_extract(r.value_json,'$.engine')='codex') AS row_order
+        FROM registry_conversation_paths p
+        WHERE lower(substr(p.path,-42,36))=? AND substr(p.path,-6)='.jsonl'
+      ) WHERE row_order IS NOT NULL ORDER BY row_order LIMIT 1
+    `).get(threadId.toLowerCase())?.conversation_id;
+  }
+
+  /** References changed by a provisional adoption. Each cursor advances
+   * while the admitted SQLite transaction keeps the ownership proof stable. */
+  *inventoryAdoptionReferencePages(id: string, target: string) {
+    const conditions = {
+      receipts: "json_extract(value_json,'$.conversationId')=?2 OR json_extract(value_json,'$.parentConversationId')=?2 OR json_extract(value_json,'$.launchProfile.parentConversationId')=?2",
+      lineageEdges: "row_key=?2 OR json_extract(value_json,'$.parentConversationId')=?2 OR json_extract(value_json,'$.reviewsConversationId')=?2",
+      memberships: "row_key=?2 OR EXISTS (SELECT 1 FROM json_each(value_json) WHERE json_extract(value,'$.parentConversationId')=?2)",
+      heldDeliveries: "json_extract(value_json,'$.conversationId')=?2",
+      deliveryOperationOwners: "json_extract(value_json,'$.conversationId')=?2",
+      entries: "json_extract(value_json,'$.launchProfile.parentConversationId')=?2",
+      conversations: "EXISTS (SELECT 1 FROM json_each(value_json,'$.generations') WHERE json_extract(value,'$.launchProfile.parentConversationId')=?2)",
+      conversationAliases: "json_extract(value_json,'$')=?2",
+    };
+    // Merge the two identity rows together before visiting incoming edges.
+    const identityRows = this.db.query<{ row_key: string }, [string, string, string]>(`
+      SELECT row_key FROM ${this.recordsSource} WHERE collection=? AND row_key IN (?,?) ORDER BY row_order
+    `);
+    yield {
+      lineageEdges: identityRows.all("lineageEdges", id, target).map(row => row.row_key),
+      memberships: identityRows.all("memberships", id, target).map(row => row.row_key),
+    };
+    for (const collection of Object.keys(conditions) as (keyof typeof conditions)[]) {
+      const skipIdentity = collection === "lineageEdges" || collection === "memberships" ? "AND row_key NOT IN (?2,?4)" : "AND ?4 IS NOT NULL";
+      const select = this.db.query<{ row_key: string }, [string, string, string, string]>(`
+        SELECT row_key FROM ${this.recordsSource} WHERE collection=?1 AND (${conditions[collection]})
+          AND row_key>?3 ${skipIdentity} ORDER BY row_key LIMIT 32
+      `);
+      let after = "";
+      for (;;) {
+        const keys = select.all(collection, id, after, target).map(row => row.row_key);
+        if (!keys.length) break;
+        yield { [collection]: keys };
+        after = keys.at(-1)!;
+      }
+    }
+  }
+
+  reaperKeys(kind: "uncertain" | "initial" | "structured" | "starting" | "open" | "intents", after: string, limit: number): string[] {
+    const [collection, predicate] = {
+      uncertain: ["heldDeliveries", "json_extract(value_json,'$.state')='delivery-uncertain'"],
+      initial: ["heldDeliveries", `json_extract(value_json,'$.clientMessageId') GLOB 'spawn_*'
+        AND EXISTS (SELECT 1 FROM ${this.recordsSource} s WHERE s.collection='receipts'
+          AND s.row_key=substr(json_extract(r.value_json,'$.clientMessageId'),7)
+          AND json_extract(s.value_json,'$.purpose')='launch'
+          AND ((json_extract(r.value_json,'$.state')='failed'
+            AND json_extract(s.value_json,'$.state') NOT IN ('completed','failed','conflicted'))
+          OR (COALESCE(json_extract(r.value_json,'$.attempts'),0)=0
+            AND json_extract(r.value_json,'$.state') IN ('held','assigned')
+            AND json_extract(s.value_json,'$.state') IN ('failed','conflicted'))))`],
+      structured: ["entries", "json_type(value_json,'$.structuredHost.process')='object'"],
+      starting: ["entries", "json_extract(value_json,'$.status')='starting'"],
+      open: ["receipts", "json_extract(value_json,'$.state') IN ('starting','pane-bound','host-verified','prompt-delivered','path-pending')"],
+      intents: ["migrationIntents", `json_extract(value_json,'$.state') IN ('draining','stopped','complete')
+        AND (json_extract(value_json,'$.state')='draining' OR json_type(value_json,'$.stopSweep')='object'
+          OR EXISTS (SELECT 1 FROM registry_hot_rows c WHERE c.collection='conversations'
+            AND json_extract(c.value_json,'$.migration.intentId')=+r.row_key
+            AND json_extract(c.value_json,'$.migration.phase')='rolled-back'))`],
+    }[kind];
+    return this.db.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM ${kind === "initial" ? this.recordsSource : "registry_hot_rows"} r
+      WHERE collection=? AND row_key>? AND (${predicate}) ORDER BY row_key LIMIT ?
+    `).all(collection!, after, limit).map(row => row.row_key);
+  }
+
+  *reaperMatchingKeys(collection: RowCollection, filter: RegistryKeyFilter, states?: readonly string[]): Generator<string> {
+    let after = "";
+    const values = typeof filter.value === "string" ? [filter.value] : filter.value;
+    if (!values.length) return;
+    const page = this.db.query<{ row_key: string }, (string | number)[]>(`
+      SELECT row_key FROM ${this.recordsSource} WHERE collection=? AND row_key>?
+        AND ${lookupSql(filter.field)} IN (${values.map(() => "?").join(",")})
+        ${states ? `AND json_extract(value_json,'${collection === "entries" ? "$.status" : "$.state"}') IN (${states.map(() => "?").join(",")})` : ""}
+      ORDER BY row_key LIMIT 32`);
+    for (;;) {
+      const keys = page.all(collection, after, ...values, ...(states ?? [])).map(row => row.row_key);
+      if (keys.length === 0) return;
+      yield* keys;
+      after = keys.at(-1)!;
+    }
+  }
+
+  reaperReceiptHasLiveness(launchId: string): boolean {
+    return this.db.query("SELECT 1 FROM registry_liveness_receipts WHERE row_key=?").get(launchId) !== null;
+  }
+
+  reaperHasStartingReceipt(artifactPath: string, key: SessionKey): boolean {
+    return this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+      AND json_extract(value_json,'$.artifactPath')=? LIMIT 1`).get(artifactPath) !== null
+      || this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+        AND json_extract(value_json,'$.key.sessionId')=? AND json_extract(value_json,'$.key.engine')=? LIMIT 1`)
+        .get(key.sessionId, key.engine) !== null;
+  }
+
+  inventoryHasWorkerLaunchPrompt(path: string): boolean {
+    return this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection='receipts'
+      AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.state')='completed'
+      AND COALESCE(json_extract(value_json,'$.purpose'),'launch')='launch'
+      AND COALESCE(json_extract(value_json,'$.launchProfile.role'),'worker')='worker' LIMIT 1`).get(path) !== null;
+  }
+
+  /** Hygiene probes may visit several witnesses but only the selected row
+   * belongs to the write set. Decode such witnesses outside the write cache. */
+  reaperRow<C extends RowCollection>(collection: C, key: string): RegistryFile[C][string] | undefined {
+    const row = this.db.query<Pick<StoredRow, "row_key" | "value_json">, [string, string]>(`
+      SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get(collection, key);
+    if (!row) return undefined;
+    this.onRowPayloadRead?.(collection, 1);
+    const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
+    input[collection] = { [key]: this.parseRow(collection, key, row.value_json, false) };
+    return this.normalize(input)[collection][key] as RegistryFile[C][string] | undefined;
+  }
+
+  inventoryAwaitsResume(conversationId: string): boolean {
+    const statement = this.db.query(`
+      SELECT 1 FROM ${this.recordsSource}
+      WHERE collection='receipts' AND json_extract(value_json,'$.conversationId')=?
+        AND json_extract(value_json,'$.purpose')='resume-successor'
+        AND json_extract(value_json,'$.state') IS NOT 'failed'
+        AND (json_extract(value_json,'$.state') IS NOT 'completed'
+          OR json_type(value_json,'$.resumeSourcePath') IS NOT 'text'
+          OR json_extract(value_json,'$.artifactPath')=json_extract(value_json,'$.resumeSourcePath'))
+      LIMIT 1
+    `);
+    for (const id of this.inventoryIdentities(conversationId)) {
+      if (statement.get(id)) return true;
+    }
+    return false;
+  }
+
+  inventoryMigrationReceipt(path: string, engine: string): string | undefined {
+    return this.db.query<{ row_key: string }, [string, string]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.purpose')='migration-successor'
+        AND json_extract(value_json,'$.state') IS NOT 'failed'
+        AND json_extract(value_json,'$.state') IS NOT 'conflicted'
+      ORDER BY row_order LIMIT 1
+    `).get(path, engine)?.row_key;
+  }
+
+  inventoryPendingArtifactReceipts(path: string, engine: string, limit: number): string[] {
+    return this.db.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.artifactPath')=? AND json_extract(value_json,'$.engine')=?
+        AND json_extract(value_json,'$.transport')='structured'
+        AND json_extract(value_json,'$.artifactLifecycle') IS NOT 'materialized'
+      ORDER BY row_order LIMIT ?
+    `).all(path, engine, limit).map(row => row.row_key);
+  }
+
+  inventoryHasActiveHost(path: string): boolean {
+    const statement = this.db.prepare<Pick<StoredRow, "row_key" | "value_json">, [string]>(`
+      SELECT row_key,value_json FROM registry_rows WHERE collection='entries'
+        AND json_extract(value_json,'$.artifactPath')=?
+        AND json_extract(value_json,'$.status') IN ('starting','live','idle','handoff')
+    `);
+    try {
+      for (const row of statement.iterate(path)) {
+        this.onRowPayloadRead?.("entries", 1);
+        this.onRowPayloadParse?.("entries", 1);
+        const entry = this.normalizePartial({ version: 2, receipts: {},
+          entries: { [row.row_key]: parseSqliteJson(row.value_json, this.db) } }).entries[row.row_key];
+        if (entry && ["starting", "live", "idle", "handoff"].includes(entry.status)
+          && (entry.host !== null || entry.structuredHost !== null)) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  *inventoryStopSweeps(engine: string): IterableIterator<RegistryFile["migrationIntents"][string]> {
+    const statement = this.db.prepare<Pick<StoredRow, "value_json">, [string]>(`
+      SELECT value_json FROM registry_rows WHERE collection='migrationIntents'
+        AND json_extract(value_json,'$.state')='stopped'
+        AND json_extract(value_json,'$.engine')=?
+        AND json_type(value_json,'$.stopSweep.optOut')='true'
+      ORDER BY row_order
+    `);
+    try {
+      for (const row of statement.iterate(engine)) {
+        yield parseSqliteJson(row.value_json, this.db) as RegistryFile["migrationIntents"][string];
+      }
+    } finally { statement.finalize(); }
+  }
+
+  inventoryHasRecentPathPending(observedAt: number, windowMs: number): boolean {
+    const statement = this.db.prepare<{ started_at: string | null }, []>(`
+      SELECT json_extract(value_json,'$.pathCorrelation.startedAt') AS started_at
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+    `);
+    try {
+      for (const row of statement.iterate()) {
+        const startedAt = row.started_at ? Date.parse(row.started_at) : NaN;
+        if (observedAt >= startedAt - 1_000 && observedAt <= startedAt + windowMs) return true;
+      }
+      return false;
+    } finally { statement.finalize(); }
+  }
+
+  inventoryPathPendingStamp(): string {
+    const statement = this.db.prepare<{ input: string }, []>(`
+      SELECT json_array(row_key, json_extract(value_json,'$.accountId'),
+        json_extract(value_json,'$.pathCorrelation')) AS input
+      FROM registry_rows WHERE collection='receipts'
+        AND json_extract(value_json,'$.state')='path-pending'
+        AND json_extract(value_json,'$.engine')='codex'
+        AND json_type(value_json,'$.artifactPath')='null'
+      ORDER BY row_key
+    `);
+    const digest = crypto.createHash("sha256");
+    try {
+      for (const row of statement.iterate()) digest.update(row.input);
+      return digest.digest("hex");
+    } finally { statement.finalize(); }
+  }
+
   /** A bounded indexed selection used where even counting retained rows must
    * stop at the caller's refusal threshold. It reads row keys only. */
   private matchingRowKeysBounded(collection: RowCollection, filters: readonly RegistryKeyFilter[], limit: number, unbounded = false): string[] {
@@ -6339,23 +6693,29 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Keep one admitted writer through a synchronous group. Each successful
-   * mutation keeps its existing durability semantics if a later step throws;
-   * a failed mutation rolls back only its own savepoint. No callback is replayed. */
-  withMutationBatch<T>(operation: () => T): T {
+  /** Keep one admitted writer through a synchronous group. Ordinary groups
+   * preserve successful members on failure. Inventory groups roll back all
+   * members together and avoid caching the slice they just persisted. */
+  withMutationBatch<T>(operation: () => T, inventory = false): T {
     if (this.mutationBatch) return operation();
     if (!this.writerHeld) throw new Error("registry mutation batch needs an admitted writer");
-    this.mutationBatch = true;
-    try { return operation(); }
+    this.mutationBatch = inventory ? "inventory" : "ordinary";
+    let completed = false;
+    try {
+      const result = operation();
+      completed = true;
+      return result;
+    }
     finally {
       this.mutationBatch = false;
-      try { this.db.exec("COMMIT"); }
+      try { this.db.exec(completed || !inventory ? "COMMIT" : "ROLLBACK"); }
       catch (error) {
         try { this.db.exec("ROLLBACK"); } catch { /* SQLite may already have ended the transaction. */ }
         // Batch reads may have cached drafts of earlier successful members.
         this.onDatabaseReopened(this.db);
         throw error;
       } finally { this.writerHeld = false; }
+      if (inventory) this.localRows.clear();
       this.rememberRevision(Number(this.meta("revision") ?? 0));
     }
   }
@@ -6368,7 +6728,8 @@ export class SqliteAgentRegistryStore {
     let revision: number;
     const stamps = { before: "", after: "" };
     try {
-      current = this.loadLazyInTransaction();
+      const bounded = this.mutationBatch === "inventory";
+      current = this.loadLazyInTransaction(true, !bounded, false, bounded);
       result = operation(current.file);
       changes = current.changes();
       const changed = changes.rows.size > 0 || changes.meta.size > 0 || changes.order.size > 0
@@ -6386,11 +6747,12 @@ export class SqliteAgentRegistryStore {
       this.db.exec("RELEASE registry_admitted_mutation");
       throw error;
     }
-    if (stamps.after) {
+    if (stamps.after && this.mutationBatch !== "inventory") {
       this.secureFiles();
       this.updateCachesAfterCommit(changes, revision, stamps);
       this.rememberRevision(revision);
     }
+    if (stamps.after && this.mutationBatch === "inventory") this.localRows.clear();
     const guardChanged = changes.meta.has("quotaObservations") || [...changes.rows.keys(), ...changes.order]
       .some(collection => ["entries", "conversations", "conversationAliases", "heldDeliveries", "deliveryOperationOwners", "memberships"].includes(collection));
     if (guardChanged) this.onCreditGuardChange?.();
