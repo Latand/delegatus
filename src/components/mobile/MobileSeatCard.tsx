@@ -298,6 +298,7 @@ export function MobileSeatCard({
     file,
     surface,
     incumbent,
+    incumbentFresh: !readStale,
     hostLive: !readStale && incumbentHostLive(incumbent),
     unboundForMs,
     transcriptMissing,
