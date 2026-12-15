@@ -359,6 +359,172 @@ test("a tick-owned urgent send is refused at dispatch when its project grant is 
   }
 }));
 
+const longMessage = "Review 🧭 first.\r\n".padEnd(2_991, "ї") + " end here";
+
+function checkLinkedMessage(text: string) {
+  expect(text).toContain("Review 🧭 first.");
+  const file = /^full text: (.+)$/m.exec(text)?.[1];
+  expect(path.dirname(file!)).toBe(path.join(process.env.LLV_STATE_DIR!, "seat-text"));
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(longMessage));
+  return file!;
+}
+
+test("a 3000-character ordinary message survives agenda delivery and acknowledgement", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const bindings = viewerMcpBindings(undefined, { post: async (target, body) => {
+    const response = await messagePOST(request(target, "POST", body));
+    expect(response.status).toBe(202);
+    return response.json();
+  } }, { ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: LEGATUS, role: "legatus" }),
+  });
+  const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+  expect(longMessage.length).toBe(3_000);
+  const result = await service.callTool("send_message_to_orchestrator",
+    { clientRequestId: "ordinary-long", project: DESTINATION, text: longMessage });
+  expect(result).toMatchObject({ ok: true, state: "queued" });
+  const rig = withAgenda(harness({ seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } }));
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  const file = checkLinkedMessage(rig.sent[0]!.text);
+  const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    workspaceProject: () => DESTINATION,
+    callerAttribution: () => ({ kind: "agent", conversationId: destinationWorker, role: "orchestrator" }),
+  }), new MemoryMcpReceiptStore());
+  expect(await reader.callTool("get_orchestrator", { project: DESTINATION, seatTextPath: file }))
+    .toMatchObject({ ok: true, text: longMessage, nextByteOffset: null });
+  expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
+}));
+
+test("a failed file write leaves no agenda item and the original key can retry", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const { seatTextPath } = await import("@/lib/orchestrator/seatText");
+  const { legatusMessageDigest } = await import("./seatAgenda");
+  const input = { conversationId: LEGATUS, project: DESTINATION, clientMessageId: "blocked-file", text: "z".repeat(1_201), urgent: false };
+  const file = seatTextPath(DESTINATION, legatusMessageDigest(input));
+  fs.mkdirSync(file, { recursive: true });
+  try {
+    await expect(queueLegatusMessage(input)).rejects.toThrow();
+    expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
+  } finally { fs.rmdirSync(file); }
+  expect((await queueLegatusMessage(input)).state).toBe("queued");
+  expect(fs.readFileSync(file, "utf8")).toBe(input.text);
+}));
+
+test("a redacted inline message still links the original and a conflicting replay cannot replace it", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const location = path.join(process.env.LLV_STATE_DIR!, "private", "note");
+  const text = `Read ${location} before deciding.`;
+  const input = { conversationId: LEGATUS, project: DESTINATION, clientMessageId: "redacted-message", text, urgent: false };
+  const queued = await queueLegatusMessage(input);
+  expect(await queueLegatusMessage(input)).toEqual(queued);
+  await expect(queueLegatusMessage({ ...input, text: text + " changed" })).rejects.toThrow(SeatAgendaRefusal);
+  const rig = withAgenda(harness({ seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } }));
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  const wake = rig.sent[0]!.text;
+  expect(wake).not.toContain(location);
+  expect(fs.readFileSync(/^full text: (.+)$/m.exec(wake)![1]!, "utf8")).toBe(text);
+  expect(legatusMessageReceipt(queued.operationId)?.state).toBe("delivered");
+}));
+
+test("only the current seat can page its project’s linked text, including across a rename", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const body = "opening" + "🧭".repeat(4_000) + "\r\nend";
+  const { saveSeatText } = await import("@/lib/orchestrator/seatText");
+  const predecessor = "agenda-before-text-rename";
+  const file = await saveSeatText(predecessor, body);
+  const outside = await saveSeatText(project, body);
+  let caller = destinationWorker;
+  const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    workspaceProject: () => DESTINATION,
+    callerAttribution: () => ({ kind: "agent", conversationId: caller, role: "orchestrator" }),
+  }), new MemoryMcpReceiptStore());
+  const read = (seatTextPath: string, byteOffset = 0) => reader.callTool("get_orchestrator",
+    { project: DESTINATION, seatTextPath, byteOffset, clientRequestId: "seat-text-page" });
+  const denied = { ok: false, code: "seat_text_unavailable" };
+  expect(await read(file)).toMatchObject(denied);
+  expect(persistProjectAliases([{ source: predecessor, target: DESTINATION, displayName: "Destination" }])).toBe(true);
+  const page = await read(file);
+  if (!page.ok) throw new Error(page.error);
+  expect(page.nextByteOffset).toBe(8_191);
+  const rest = await read(file, Number(page.nextByteOffset));
+  if (!rest.ok) throw new Error(rest.error);
+  expect(rest.nextByteOffset).toBeNull();
+  expect(String(page.text) + rest.text).toBe(body);
+  expect(await read(file, 8_192)).toMatchObject(denied);
+  expect(await read(outside)).toMatchObject(denied);
+  expect(await read(file + "/../" + path.basename(file))).toMatchObject(denied);
+  expect(await read(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"))).toMatchObject(denied);
+  caller = "conversation_restricted_reader";
+  expect(await read(file)).toMatchObject(denied);
+  caller = destinationWorker;
+  fs.unlinkSync(file);
+  expect(await read(file)).toMatchObject(denied);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(outside, file);
+    expect(await read(file)).toMatchObject(denied);
+  }
+}));
+
+test("the urgent relay persists the same complete original and rejects a different tail under its key", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  await agentRegistry().prepareRecoveryIndexes();
+  const writes: string[] = [];
+  setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
+    message.admissionGuard?.();
+    writes.push(message.text);
+    return { ok: true, structured: true, target: destinationWorker, outcome: "held", operationId: message.operationId! };
+  } });
+  try {
+    const send = (text: string) => messagePOST(request("/api/orchestrator/message", "POST",
+      { project: DESTINATION, urgent: true, clientMessageId: "urgent-long", text }));
+    expect((await send(longMessage)).status).toBe(202);
+    expect(writes).toHaveLength(1);
+    const file = checkLinkedMessage(writes[0]!);
+    expect((await send(longMessage + "changed")).status).toBe(409);
+    expect(writes).toHaveLength(1);
+    expect(fs.readFileSync(file)).toEqual(Buffer.from(longMessage));
+  } finally { setConversationHostDependenciesForTests(null); }
+}));
+
+test("crowded wakes defer complete messages without showing an uncredited fragment", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const bodies = Array.from({ length: 5 }, (_, i) => `item-${i} `.padEnd(1_100, "x"));
+  for (const [index, text] of bodies.entries()) {
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `crowded-${index}`, text, urgent: false });
+  }
+  const options: Parameters<typeof harness>[0] = { seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } };
+  const rig = withAgenda(harness(options));
+  const delivered: string[] = [];
+  for (let i = 0; i < bodies.length && delivered.length < bodies.length; i++) {
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const wake = rig.sent[i]!.text;
+    expect(wake).not.toContain("full text: ");
+    for (const body of bodies) {
+      if (!wake.includes(body.slice(0, 7))) continue;
+      expect(wake).toContain(body);
+      delivered.push(body);
+    }
+    expect(pendingSeatAgenda(DESTINATION, 10).map(item => item.text)).toEqual(bodies.slice(delivered.length));
+    options.now! += 65 * MINUTE;
+  }
+  expect(rig.sent.length).toBeGreaterThan(1);
+  expect(delivered).toEqual(bodies);
+}));
+
 test("ordinary messages and existing urgent agenda receipts keep their tick wake", () => isolated(async project => {
   designate(project, LEGATUS);
   const destination = designate(DESTINATION, destinationWorker);
