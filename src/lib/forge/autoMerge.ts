@@ -609,7 +609,7 @@ function gitOnlyDeliveryReady(pipeline: Pipeline): boolean {
   return Boolean(delivery && publicationSettled && delivery.disposition === "owner"
     && delivery.ownerId === pipeline.id && delivery.target.remote && delivery.target.branch
     && pipeline.publication !== "internal" && pipeline.publishedCommit === head && /^[0-9a-f]{40}$/i.test(head)
-    && operation?.state === "settled" && operation.passedStage === true && operation.epoch === delivery.epoch
+    && operation?.state === "settled" && operation.policy !== "light" && operation.passedStage === true && operation.epoch === delivery.epoch
     && operation.sha === head && operation.result?.ok === true && operation.result.remote === "published"
     && gitOnlyReviewBindsHead(pipeline));
 }

@@ -1672,6 +1672,7 @@ export function buildPipeline(input: {
     baseRef: "",
     baseRefPinned: false,
     lastPassedCommit: "",
+    publishAfterReview: true,
     ...(input.publication ? { publication: input.publication } : {}),
     publishedCommit: null,
     stages: (JSON.parse(JSON.stringify(input.stages)) as PipelineStage[]).map((stage) => ({

@@ -1167,6 +1167,7 @@ export type PipelineDelivery = {
     epoch: number;
     sha: string;
     requestKey?: string;
+    policy?: "light" | "full";
     /** This reservation continues the committing pass. False records that its
         successful push reached a later refusal, which needs an explicit retry. */
     passedStage?: boolean;
@@ -1334,6 +1335,8 @@ export type Pipeline = {
   lastPassedCommit: string;
   /** Omitted publishes when the owner delivery has a remote; otherwise local-only. See {@link PipelinePublication}. */
   publication?: PipelinePublication;
+  /** Absent on lanes created under the per-pass publisher. */
+  publishAfterReview?: true;
   /** The revision the orchestrator last published to the delivery branch under
       the `remote-branch` policy. Under that policy the review layer fences
       every round on the published head, so publication is the pipeline's job,

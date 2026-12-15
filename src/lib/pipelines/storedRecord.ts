@@ -851,6 +851,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
   if (delivery.active && delivery.publish !== "enabled") return false;
   const operation = delivery.operation;
   const operationValid = !operation || (typeof operation.id === "string" && typeof operation.sha === "string"
+    && (operation.policy === undefined || operation.policy === "light" || operation.policy === "full")
     && Number.isSafeInteger(operation.epoch) && operation.epoch === delivery.epoch
     && (operation.fence === undefined || (typeof operation.fence === "string" && /^[0-9a-f]{64}$/.test(operation.fence)))
     && (operation.app403Deadline === undefined || typeof operation.app403Deadline === "string" && Number.isFinite(Date.parse(operation.app403Deadline)))
@@ -1096,6 +1097,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
     typeof pipeline.baseRef === "string" &&
     (pipeline.baseRefPinned === undefined || typeof pipeline.baseRefPinned === "boolean") &&
     typeof pipeline.lastPassedCommit === "string" &&
+    (pipeline.publishAfterReview === undefined || pipeline.publishAfterReview === true) &&
     (pipeline.publication === undefined || pipeline.publication === "internal" || pipeline.publication === "remote-branch") &&
     (pipeline.publishedCommit === undefined || isNullableString(pipeline.publishedCommit)) &&
     (pipeline.publicationProducerRepairs === undefined

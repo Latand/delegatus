@@ -26,7 +26,7 @@ export const stages = [
 ];
 export const current = () => loadPipelines()[0]!;
 
-export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "foreign", stageList = stages) {
+export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "foreign", stageList = stages, schedule: "retained" | "new" = "retained") {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "publication-recovery-"));
   const repo = path.join(root, "repo"), remote = path.join(root, "remote.git"), hooks = path.join(root, "hooks");
@@ -94,6 +94,12 @@ export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "fo
   const created = await createPipelineFromRequest({ task: "Recover stage publication", repoDir: repo, baseRef: await git(repo, "rev-parse", "HEAD"),
     publication: "remote-branch", stages: stageList as never }, h.ports);
   expect(created.error).toBeUndefined();
+  // Recovery suites exercise durable per-pass reservations from older lanes.
+  if (schedule === "retained") {
+    const original = current();
+    delete original.publishAfterReview;
+    savePipelines([original]);
+  }
   await tickPipelines([], h.ports); await tickPipelines([], h.ports);
   expect(current().cursor, current().stateDetail ?? "").toMatchObject({ stageId: "build", state: "running" });
   const commit = async (text: string) => {

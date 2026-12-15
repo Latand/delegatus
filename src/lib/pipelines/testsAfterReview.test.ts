@@ -1,11 +1,25 @@
-import { expect, test, tickPipelines } from "./engine.fixture";
-import { current, fixture, isolatePublicationGit } from "./publicationRecovery.fixture";
+import { expect, test, fs, path, tickPipelines } from "./engine.fixture";
+import { current, fixture, isolatePublicationGit, stages } from "./publicationRecovery.fixture";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 
 isolatePublicationGit();
 
+function observePush(f: Awaited<ReturnType<typeof fixture>>, refusal = "") {
+  const log = path.join(f.hooks, "plans");
+  fs.writeFileSync(path.join(f.hooks, "pre-push"), `#!/bin/sh
+echo "$LLV_GATE_PUBLICATION_POLICY $(git rev-parse HEAD)" >> "$(dirname "$0")/plans"
+${refusal}
+`, { mode: 0o700 });
+  return () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : [];
+}
+
+function loop(maxRounds: number) {
+  return [stages[0]!, { ...stages[1]!, onFail: { to: "fix", maxRounds, onExhausted: "advance" } },
+    { ...stages[0]!, id: "fix", prompt: "Fix the findings" }];
+}
+
 async function reviewing() {
-  const f = await fixture();
+  const f = await fixture(undefined, undefined, "new");
   try {
     const sha = await f.commit("implementation");
     await f.finish();
@@ -47,3 +61,49 @@ test("a concurrent commit during review parks with the expected and observed hea
     expect(lane.runs[1]!.attempts[0]!.reviewHeadSha).toBeNull();
   } finally { f.close(); }
 });
+
+test.each([1, 2])("the last pass alone publishes with a review budget of %i", async rounds => {
+  const f = await fixture(undefined, loop(rounds), "new");
+  try {
+    const pushes = observePush(f);
+    const branch = current().delivery!.target.branch;
+    await f.commit("implementation");
+    await f.finish();
+    await tickPipelines([], f.h.ports);
+    expect(current().delivery!.target.pr).toBeUndefined();
+    expect(await f.git(f.remote, "branch", "--list", current().branch)).toBe("");
+    await tickPipelines([f.h.finish("/codex/stage-2.jsonl", "fail", "repair required")], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    expect(current().cursor?.stageId, current().stateDetail ?? "").toBe("fix");
+    const final = await f.commit("corrected implementation");
+    expect(pushes()).toEqual([]);
+    await f.finish(3);
+    if (rounds === 2) {
+      await tickPipelines([], f.h.ports);
+      expect(pushes()).toEqual([]);
+      expect(await f.git(f.remote, "branch", "--list", current().branch)).toBe("");
+      await f.finish(4);
+      expect(current().runs[1]!.attempts.at(-1)?.reviewHeadSha).toBe(final);
+    }
+    expect(current().state, current().stateDetail ?? "").toBe("completed");
+    expect(pushes()).toEqual([`full ${final}`]);
+    expect(current().publishedCommit).toBe(final);
+    expect(await f.git(f.remote, "rev-parse", branch)).toBe(final);
+    expect(current().delivery!.target.pr).toBe(17);
+  } finally { f.close(); }
+}, 30_000);
+
+test("a retained lane still publishes before its local review", async () => {
+  const f = await fixture();
+  try {
+    const pushes = observePush(f);
+    const sha = await f.commit("implementation");
+    await f.finish();
+    expect(current().publishedCommit).toBe(sha);
+    expect(pushes()).toEqual([`full ${sha}`]);
+    await tickPipelines([], f.h.ports);
+    await f.finish(2);
+    expect(current().state).toBe("completed");
+    expect(pushes()).toHaveLength(1);
+  } finally { f.close(); }
+}, 30_000);

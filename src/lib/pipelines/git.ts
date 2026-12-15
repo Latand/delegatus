@@ -2161,6 +2161,7 @@ async function readRemotePipelineBranch(
 }
 
 export interface PipelinePublishRequest {
+  policy?: "light" | "full";
   /** The immutable revision the pipeline accepted. This exact object is what
       gets pushed and what the publication is revalidated against. */
   acceptedSha: string;
@@ -2226,7 +2227,7 @@ export function pipelinePublicationFence(pipeline: Pipeline): string {
     branch: pipeline.branch, worktree: pipeline.worktreeDir,
     attempt: attempt ? { n: attempt.n, state: attempt.state, launch: attempt.launchId, conversation: attempt.conversationId } : null,
     delivery: delivery ? { target: delivery.target, epoch: delivery.epoch, owner: delivery.ownerId,
-      active: delivery.active, disposition: delivery.disposition, publish: delivery.publish, operation: delivery.operation?.id, app403Deadline: delivery.operation?.app403Deadline } : null })).digest("hex");
+      active: delivery.active, disposition: delivery.disposition, publish: delivery.publish, operation: delivery.operation?.id, policy: delivery.operation?.policy, app403Deadline: delivery.operation?.app403Deadline } : null })).digest("hex");
 }
 
 /**
@@ -2327,6 +2328,11 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       }
       // Reservations written before the deadline field still carry the
       // automatic retry's attempt counter and per-head refusal observation.
+      if (previous?.state === "pending" && (previous.sha !== request.acceptedSha
+        || request.policy && request.policy !== (previous.policy ?? "full"))) return { error: "publication reservation changed" };
+      const policy = previous?.state === "pending" ? previous.policy ?? "full" : request.policy ?? "full";
+      if (policy === "light" && (!current.publishAfterReview || current.lastPassedCommit !== request.acceptedSha
+        || current.state === "completed")) return { error: "interim publication requires an active accepted head" };
       const retry = current.runs.find(run => run.stageId === current.cursor?.stageId)?.attempts.at(-1)?.publicationRetry;
       const since = current.publicationRecovery?.[request.acceptedSha]?.app403Since;
       const app403Deadline = previous?.app403Deadline ?? (previous?.state === "pending" && retry?.sha === request.acceptedSha
@@ -2337,6 +2343,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       if (!tryLockFenceExclusive({ fd: runDescriptor, filename: runLock })) throw new Error("publication run fence unavailable");
       const runIdentity = publicationLockIdentity(runDescriptor);
       current.delivery.operation = { id: operationId, epoch: current.delivery.epoch, sha: request.acceptedSha,
+        ...(current.publishAfterReview ? { policy } : {}),
         ...(previous?.state === "pending" ? { reservationId: previous.id, requestKey: previous.requestKey, app403Deadline, ...(previous.passedStage ? { passedStage: true } : {}) } : {}), state: "running",
       executor: { pid: process.pid, identity: procBackend.processIdentity(process.pid), lock, lockIdentity, runLock: { path: runLock, identity: runIdentity } } };
       fs.futimesSync(descriptor, new Date(), new Date());
@@ -2468,6 +2475,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
         if (command === "git" && args[0] === "push") {
+          if ((env?.LLV_GATE_PUBLICATION_POLICY === "light") !== (reservation.pipeline!.delivery?.operation?.policy === "light"))
+            return { code: 1, stdout: "", stderr: "interim publication lost its reservation" };
           if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
             return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
           }
@@ -2671,7 +2680,10 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       const failure = retained?.failure ? { ...retained.failure,
         outputTail: redactPublicationText(retained.failure.outputTail).slice(-4000) } : undefined;
       const phaseTimings = retained?.phaseTimings;
+      // An interim push can already have placed the final SHA on the remote.
+      // A matching ref alone cannot attest to a later full run.
       const result: PipelinePublishResult = remote.sha === operation.sha
+        && (!operation.policy || retained?.ok && (retained.remote === "published" || retained.uncertain))
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
         : retained
           ? { ok: false, error: failure ? publicationFailureDetail(failure)
@@ -2772,7 +2784,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   if (capability === 2) return { ok: false, error: "publication capability 2 is retired; update the checkout to current main" };
   const hasCandidateGate = fs.existsSync(path.join(pipeline.worktreeDir, "scripts/local-gate.ts"));
   const preparation = hasCandidateGate ? capability : undefined;
-  if (request.publishedSha && request.publishedSha === acceptedSha) return { ok: true, sha: acceptedSha, remote: "published" };
+  const policy = pipeline.delivery?.operation?.policy;
+  const light = policy === "light";
+  if (!policy && request.publishedSha && request.publishedSha === acceptedSha) return { ok: true, sha: acceptedSha, remote: "published" };
 
   const origin = pipeline.delivery
     ? { code: 0, stdout: pipeline.delivery.target.remote, stderr: "" }
@@ -2791,7 +2805,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   const probe = await readRemotePipelineBranch(pipeline, exec, "checking the remote pipeline branch", `refs/heads/${base}`, baseRemote);
   if (!probe.ok) return { ok: true, sha: acceptedSha, remote: "unreachable", detail: probe.error };
   const remoteSha = probe.sha;
-  if (remoteSha === acceptedSha) return { ok: true, sha: acceptedSha, remote: "published" };
+  if (!policy && remoteSha === acceptedSha) return { ok: true, sha: acceptedSha, remote: "published" };
   if (remoteSha) {
     if (!/^[0-9a-f]{40}$/i.test(remoteSha)) return { ok: false, error: "the remote pipeline branch has no exact commit SHA" };
     /* A revision pushed from another checkout is not in this worktree's object
@@ -2826,14 +2840,14 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
-  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
+  const ciDecides = !light && githubCiDecidesSetting(pipeline.project).enabled;
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
   // fenced executor retains setup failures and cancels them on supersession.
   // Verify even an existing installation: an interrupted install may have
   // left node_modules incomplete, or a merged lockfile may have moved on.
-  if (!ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
+  if (!light && !ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
     && ["bun.lock", "bun.lockb"].some((file) => fs.existsSync(path.join(pipeline.worktreeDir, file)))) {
     try {
       // The shared graph installer calls Bun through the same fenced executor.
@@ -2885,7 +2899,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
   const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
     && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
-  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  const needsLightGate = light && hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "interimPrivacy");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsLightGate) && fs.existsSync(canonicalGate);
+  if (needsLightGate && !canonicalTools) return { ok: false, error: "interim privacy gate unavailable" };
   if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
     return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
   }
@@ -2897,10 +2913,10 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
     LLV_GATE_PUBLICATION_PRIVACY_ADMITTED: undefined,
-    LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
+    LLV_GATE_PUBLICATION_POLICY: light ? "light" : ciDecides ? "github-ci" : "full",
     // On a cold checkout Bun can resolve the privacy scanner's imports
     // from the publisher's installed tools without installing the project.
-    ...(ciDecides ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
+    ...(ciDecides || light ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",
@@ -2970,6 +2986,13 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
       const current = await currentPipelineBranchHead(pipeline, exec);
       if (!current.ok) return current;
       if (current.sha !== acceptedSha) return { ok: false, error: "the accepted revision changed after publication checks; nothing was published" };
+      // Git sends no update for an already-current ref. Its pre-push hook
+      // cannot observe a ref in that case. Preparation still ran the plan.
+      if (policy && remoteSha === acceptedSha) {
+        const confirmed = await readRemotePipelineBranch(pipeline, exec, "confirming the checked pipeline branch");
+        if (!confirmed.ok || confirmed.sha !== acceptedSha) return { ok: false, error: "remote changed during publication checks" };
+        return { ok: true, sha: acceptedSha, remote: "published", phaseTimings };
+      }
       if (privacySlot) {
         writePublicationCheckReceipt(receiptFile, binding, checkReceipt.inputs, checkReceipt.components, checkReceipt.checksMs,
           checkReceipt.peakRssBytes, checkReceipt.incompleteTestFiles);

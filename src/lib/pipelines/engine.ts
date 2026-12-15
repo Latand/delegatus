@@ -5253,6 +5253,18 @@ function publishesRemoteBranch(pipeline: Pick<Pipeline, "publication" | "deliver
   return pipelinePublishesRemoteBranch(pipeline);
 }
 
+/** Follow the same spent-budget and outstanding-critic edges as advancePipeline.
+ * A local pass leaves the delivery journal untouched. */
+function passPublicationPolicy(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): "light" | "full" | null {
+  if (!publishesRemoteBranch(pipeline)) return null;
+  if (!pipeline.publishAfterReview) return "full";
+  const successor = passSuccessor(pipeline, stage, attempt);
+  const next = outstandingCriticBefore(pipeline, successor.next)?.id ?? successor.next;
+  if (next === null) return "full";
+  const target = pipeline.stages.find(candidate => candidate.id === next);
+  return target && isCloudRuntime(target.runtime) ? "light" : null;
+}
+
 /** Advance along the pass edge, persisting the relay record: the completed
     attempt's output is the next activation's `{{prev.output}}`, written in the
     same mutation as the verdict/commit that produced it (exactly-once, #353). */
@@ -5611,11 +5623,12 @@ async function keepPassedStageUnpublished(
     committing cursor becomes a publication retry seam, so later ticks never
     rerun or reset stage work. An internal pipeline has nothing to wait for:
     a pass an older build left waiting here closes on its own record. */
-function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
+function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; policy?: "light" | "full"; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
   if (!pipeline.delivery) {
     return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "awaiting durable delivery admission" };
   }
   const delivery = pipeline.delivery!;
+  const policy = request.policy ?? "full";
   const requestKey = `${request.publishedSha === undefined ? "review" : "pass"}:${pipeline.cursor?.stageId ?? "manual"}:${pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId)?.n ?? 0 : 0}`;
   const error = deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }) ?? pipeline);
   if (error) return { ok: false, error };
@@ -5631,14 +5644,15 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   }
   if (operation?.state === "running") return pipelinePublicationInFlight(pipeline);
   if (request.unchangedHead && !recheckSettled) {
-    const published = settledPublicationForHead(pipeline, request.acceptedSha);
+    const published = settledPublicationForHead(pipeline, request.acceptedSha, policy);
     if (published) return published;
   }
-  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && operation.epoch === delivery.epoch) {
+  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && (operation.policy ?? "full") === policy && operation.epoch === delivery.epoch) {
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
     if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
   }
   delivery.operation = { id: crypto.randomUUID(), epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
+    ...(pipeline.publishAfterReview ? { policy } : {}),
     ...(request.app403Deadline ? { app403Deadline: request.app403Deadline } : {}) };
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
@@ -5872,7 +5886,7 @@ async function retryRefusedPublication(
   if (wait <= 0) {
     delete pipeline.delivery!.operation;
     pipeline.publishedCommit = null;
-    const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: pipeline.lastPassedCommit, publishedSha: null,
+    const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: pipeline.lastPassedCommit, publishedSha: null, policy: operation.policy,
       ...(appDeadline !== null ? { app403Deadline: new Date(appDeadline).toISOString() } : {}) });
     if (!reserved.ok) return false;
     await keepPassedStageUnpublished(pipeline, attempt, reserved.remote === "unreachable" ? reserved.detail : "publication retry reserved");
@@ -6108,13 +6122,14 @@ async function retryTerminalStagePublication(
     await park(pipeline, detail);
     return;
   }
-  if (!publishesRemoteBranch(pipeline)) {
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (!policy) {
     attempt.error = null;
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
   }
   const published = queuePipelinePublication(pipeline, ports.exec, {
-    acceptedSha: pipeline.lastPassedCommit,
+    acceptedSha: pipeline.lastPassedCommit, policy,
     publishedSha: pipeline.publishedCommit ?? null,
     unchangedHead: true,
   });
@@ -7419,7 +7434,7 @@ async function commitPassedStage(
     && result.sha !== pipeline.lastPassedCommit) {
     attempt.outputBaseHead = pipeline.lastPassedCommit;
   }
-  const terminalLocalOutput = pipeline.publication === undefined && stage.kind === "run" && !allowCommit
+  const terminalLocalOutput = !pipeline.publishAfterReview && pipeline.publication === undefined && stage.kind === "run" && !allowCommit
     && stage.next === null && !!attemptStage(stage, attempt).outputs?.length;
   if (terminalLocalOutput && publishesRemoteBranch(pipeline)) {
     const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () =>
@@ -7442,24 +7457,15 @@ async function commitPassedStage(
   }
   await retireAttemptGitBinding(pipeline, attempt.launchId);
   pipeline.lastPassedCommit = result.sha;
-  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput) {
-    attempt.state = "passed";
-    attempt.completedAt = ports.now();
+  attempt.state = "passed";
+  attempt.completedAt = ports.now();
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (!policy || terminalLocalOutput) {
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
   }
-  /* Under `remote-branch`, publish before the next stage can gate on the
-     publication (#729). A review stage then fences every round on
-     `origin/<branch>` through captureReviewHead, so a builder that produced a
-     usable head strands the whole handoff unless the orchestrator itself
-     pushes it — waiting for a stage to have run `git push` is what left
-     pipeline 2ae14391 parked for over seven hours. Publication failure is its
-     own recoverable class: the commit is already durable in
-     `lastPassedCommit`, so nothing is lost while the operator resolves it. */
-  attempt.state = "passed";
-  attempt.completedAt = ports.now();
   const published = queuePipelinePublication(pipeline, ports.exec, {
-    acceptedSha: result.sha,
+    acceptedSha: result.sha, policy,
     publishedSha: pipeline.publishedCommit ?? null,
     unchangedHead,
   });
@@ -10901,9 +10907,10 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // base through the normal custody journal before the remote checkout.
         const missing = !remote.ok ? await execute("git", ["ls-remote", "--heads", pipeline.delivery!.target.remote,
           pipeline.delivery!.target.branch], pipeline.worktreeDir) : null;
-        if (head.ok && head.sha === cloud.headSha && missing?.code === 0 && !missing.stdout.trim()) {
+        if (head.ok && head.sha === cloud.headSha && ((missing?.code === 0 && !missing.stdout.trim())
+          || (pipeline.publishAfterReview && remote.ok && remote.sha !== cloud.headSha))) {
           assertCurrent();
-          const published = await publishPipelineBranch(pipeline, execute, { acceptedSha: cloud.headSha, now: ports.now });
+          const published = await publishPipelineBranch(pipeline, execute, { acceptedSha: cloud.headSha, policy: pipeline.publishAfterReview ? "light" : "full", now: ports.now });
           if (!published.ok) throw new Error(`${label} lane publication failed: ${published.error}`);
           assertCurrent();
           remote = await currentPipelineRemoteBranchHead(pipeline, execute);
@@ -14369,12 +14376,13 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
   attempt.output = attempt.acceptedSkipSha ? `Skipped by ${attribution}; accepted commit ${sha}.` : sha !== previousHead
     ? `Skipped by ${attribution}; current head ${shortId(sha)} was accepted as its result.`
     : `Skipped by ${attribution}.`;
-  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha) {
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (policy && (pipeline.publishedCommit !== sha || (pipeline.publishAfterReview && !settledPublicationForHead(pipeline, sha, policy)))) {
     pipeline.state = "running";
     pipeline.pausedState = null;
     setCursorState(pipeline, stage.id, "committing");
     const published = queuePipelinePublication(pipeline, ports.exec, {
-      acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
+      acceptedSha: sha, policy, publishedSha: pipeline.publishedCommit ?? null,
     }, true);
     if (!published.ok) {
       await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
@@ -14554,7 +14562,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           pipeline.pausedState = null;
           setCursorState(pipeline, stage.id, "pending");
           recordHandLaunch(pipeline, action.actor, ports.now());
-          if (publishesRemoteBranch(pipeline)) {
+          if (!pipeline.publishAfterReview && publishesRemoteBranch(pipeline)) {
             const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null });
             if (!reserved.ok) { pipeline.stateDetail = reserved.error; await persist(); return; }
             pipeline.publishedCommit = reserved.remote === "published" ? reserved.sha : null;
@@ -15496,7 +15504,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         const deliveryRefusalCleared = pipeline.delivery
           && pipeline.stateDetail?.startsWith("publishing the passed stage: Viewer publication denied:")
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit
+        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit && operation.policy !== "light"
           && operation.state === "settled" && operation.result?.ok && operation.result.remote === "published"
           && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
