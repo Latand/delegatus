@@ -9,9 +9,11 @@ function vanished(error: unknown): boolean {
   return code === "ENOENT" || code === "ESRCH";
 }
 
-/** A session scope alone also contains ordinary user commands. Stop at
- * the first root-owned ancestor. Losing a parent cannot prove the original
- * process exited, so even ENOENT on that separate lookup fails closed. */
+/** Only the launch-setup census uses this to exclude a process from the
+ * launch's descendants. SSH sessions can run heavy work and remain subject
+ * to all heavy-work, admission and thermal checks. Stop at the first
+ * root-owned ancestor. Losing a parent cannot prove the original process
+ * exited, so even ENOENT on that separate lookup fails closed. */
 async function sshLoginSession(pid: string, uid: number, status: string): Promise<boolean> {
   const group = await fs.promises.readFile(`/proc/${pid}/cgroup`, "utf8");
   const session = /^0::\/user\.slice\/user-(\d+)\.slice\/session-\d+\.scope\n?$/.exec(group);
