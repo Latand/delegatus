@@ -10382,6 +10382,11 @@ function suspensionStopKey(pipeline: Pipeline, stage: PipelineStage, attempt: Pi
 async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   const suspension = attempt.suspension!;
+  // The attempt keeps its stable recovery reason across resume. Only the
+  // paused lane's display includes the actor who requested the stop.
+  const detail = suspension.reason === "pause" && pipeline.state === "paused"
+    ? pauseResumeDetail("paused", pipeline.pause?.actor ?? null) ?? suspension.detail
+    : suspension.detail;
   await persist();
   const withdraw = async (): Promise<string | undefined> => {
     try {
@@ -10424,19 +10429,19 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
       }
       if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
         if (stopped.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, ports.now());
-        pipeline.stateDetail = `${suspension.detail}; waiting for host termination: ${"error" in stopped ? stopped.error : stopped.detail ?? stopped.outcome}`;
+        pipeline.stateDetail = `${detail}; waiting for host termination: ${"error" in stopped ? stopped.error : stopped.detail ?? stopped.outcome}`;
         await persist(); ports.scheduleTick?.(1_000); return false;
       }
       const standing = unresolvedTerminationRefusal(attempt);
       if (standing) {
-        pipeline.stateDetail = `${suspension.detail}; waiting for host termination: ${standing}`;
+        pipeline.stateDetail = `${detail}; waiting for host termination: ${standing}`;
         await persist(); ports.scheduleTick?.(1_000); return false;
       }
       suspension.stoppedAt = ports.now();
-      if (pipeline.state === "paused") pipeline.stateDetail = `${suspension.detail}; host stopped`;
+      if (pipeline.state === "paused") pipeline.stateDetail = `${detail}; host stopped`;
       await persist();
     } catch (error) {
-      pipeline.stateDetail = `${suspension.detail}; stop pending: ${redactBounded(String(error), 300)}`;
+      pipeline.stateDetail = `${detail}; stop pending: ${redactBounded(String(error), 300)}`;
       await persist(); ports.scheduleTick?.(1_000); return false;
     }
     return true;
@@ -10446,12 +10451,12 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   if (!await stop()) return false;
   const withdrawalFailure = await withdraw();
   if (withdrawalFailure !== undefined) {
-    pipeline.stateDetail = `${suspension.detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
+    pipeline.stateDetail = `${detail}; host stopped, waiting to withdraw queued continuation: ${withdrawalFailure}`;
     await persist(); ports.scheduleTick?.(1_000); return false;
   }
   if (!await stop()) return false;
   if (pipelineSurvivorRefusal(pipeline) || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
-    pipeline.stateDetail = `${suspension.detail}; host stopped, waiting for pending delivery settlement`;
+    pipeline.stateDetail = `${detail}; host stopped, waiting for pending delivery settlement`;
     await persist(); ports.scheduleTick?.(1_000); return false;
   }
   return true;
@@ -18985,7 +18990,7 @@ async function applyPipelinePatch(
               : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null) !== false;
         } catch { /* Unknown liveness still requires confirmed termination. */ }
         if (working) {
-          attempt.suspension ??= { reason: "pause", detail: pauseResumeDetail("paused", actor) ?? "pipeline paused", requestedAt: pipeline.pausedAt ?? ports.now() };
+          attempt.suspension ??= { reason: "pause", detail: "pipeline paused", requestedAt: pipeline.pausedAt ?? ports.now() };
           await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
         }
       }

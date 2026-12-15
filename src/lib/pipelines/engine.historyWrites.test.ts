@@ -184,23 +184,26 @@ test("a failed fresh stop keeps its operation key for recovery", async () => {
 test.each(["host", "pane"])("a reappearing %s invalidates the retained stop before stopping it", async kind => {
   const f = await pausedLane();
   const before = loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!;
-  if (kind === "host") f.h.ports.stageHostResident = async () => true;
+  // The controller snapshots its ports at tick start. Change the observed
+  // residency so the post-withdrawal probe sees the completed stop too.
+  if (kind === "host") f.h.setHostsResident(true);
   else f.h.setPaneAlive(true);
-  let stops = 0;
+  const stops: Array<{ stoppedAt?: string; revision?: number; operationId?: string; pause?: boolean }> = [];
   f.h.ports.stopStageAgent = async (_target, options) => {
-    stops++;
     const durable = loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!;
-    expect(durable.stoppedAt).toBeUndefined();
-    expect(durable.stopRevision).toBe((before.stopRevision ?? 0) + 1);
-    expect(options?.operationId).toEndWith(`-${durable.stopRevision}`);
-    f.h.ports.stageHostResident = async () => false;
+    stops.push({ stoppedAt: durable.stoppedAt, revision: durable.stopRevision,
+      operationId: options?.operationId, pause: options?.pause });
+    f.h.setHostsResident(false);
     f.h.setPaneAlive(false);
     return { outcome: "stopped" };
   };
   f.advance();
   await tickPipelines([], f.h.ports);
-  expect(stops).toBe(1);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!.stoppedAt).not.toBe(before.stoppedAt);
+  expect(stops).toHaveLength(1);
+  const revision = (before.stopRevision ?? 0) + 1;
+  expect(stops[0]).toMatchObject({ stoppedAt: undefined, revision, pause: true });
+  expect(stops[0]!.operationId).toEndWith(`-${revision}`);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!.stoppedAt).toBe(f.h.ports.now());
   await tickPipelines([], f.h.ports);
-  expect(stops).toBe(1);
+  expect(stops).toHaveLength(1);
 });
