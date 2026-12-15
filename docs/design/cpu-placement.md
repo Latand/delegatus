@@ -762,15 +762,16 @@ The same final claim transaction rejects a drain observation if another caller
 admitted work during the check.
 
 Managed Linux stages supply the installed gate helper through a host-local Bun
-launcher in `LLV_GATE_BUN`. The launcher retains an explicit interpreter;
-without one it runs `bun` from the caller's `PATH`, as gate-slot does, so a
-host agent bridged from the image never receives the container-only
-interpreter. Ordinary hook commands resolve Bun through their own `PATH`.
-Check keys and Cloud check inputs read the interpreter the launcher recorded,
-never its per-release path, so routing neither refuses Cloud publication nor
-changes a check's reuse key across releases. Wrappers send
+launcher in `LLV_GATE_BUN`. Generation pins the absolute path of the explicit
+interpreter or the installation's Bun. For host agents it resolves host Bun
+before leaving the image, skipping the namespace shim and other launchers.
+The launcher refuses a target on its own inode or a second entry in the same
+process. Ordinary hook commands resolve Bun through their own `PATH`.
+The `interpreter` file records only the caller's explicit choice, so a local
+default stays out of Cloud inputs and check keys across releases. Wrappers send
 both readiness and final claim through the installed helper, including from
-older checkouts. Each new engine launch receives this routing automatically.
+older checkouts. Other modes, including `--reuse-slot`, keep the checkout's
+helper and broker protocol. Each new engine launch receives this routing automatically.
 An already-running waiter keeps its launch environment and completes under the
 helper it started with. Slotless wrappers retain their original claim format.
 Wrappers from #3353 up to #4174 pass their queue start after
