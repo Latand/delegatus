@@ -8,6 +8,9 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { pinnedBunVersion } from "../gate-plan";
+import { api, cloudInit, connection, overloaded, reconcile, schedule, settings, type Connection, type Settings } from "./hetzner";
 import { machineHome } from "../../src/lib/runtime/cpuAdmission";
 import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
 import { envClass } from "./env-classes";
@@ -34,7 +37,7 @@ export function configFile(env: Env): string {
   return env.LLV_GATE_RUNNER_CONFIG || path.join(machineHome(), ".config", "delegatus", "gate-runner.json");
 }
 
-export type Target = { alias: string } | { off: string } | null;
+export type Target = { alias: string } | { hetzner: Settings } | { off: string } | null;
 /** LLV_GATE_RUNNER, then LLV_GATE_RUNNER_CONFIG, then the passwd-home file. */
 export function resolveTarget(env: Env): Target {
   const value = env.LLV_GATE_RUNNER?.trim();
@@ -44,7 +47,8 @@ export function resolveTarget(env: Env): Target {
   let text: string;
   try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
   try {
-    const alias = (JSON.parse(text) as { ssh?: unknown }).ssh;
+    const { ssh: alias, hetzner } = JSON.parse(text);
+    if (hetzner !== undefined) return { hetzner: settings(hetzner) };
     if (typeof alias === "string" && validAlias(alias)) return { alias };
   } catch { /* malformed below */ }
   return { off: `${file} does not name an SSH alias` };
@@ -240,18 +244,20 @@ export function parseProbe(output: string, bunVersion: string): Omit<Health, "ch
   return { healthy: reasons.length === 0, ...(reasons.length ? { reason: reasons.join("; ") } : {}), ...(main ? { main } : {}), runs: Number(fields.runs) || 0 };
 }
 
-function sshCommand(env: Env): string { return env.LLV_GATE_RUNNER_SSH || "ssh"; }
+type Endpoint = string | Connection;
+function sshCommand(env: Env, alias: Endpoint): string { return typeof alias === "string" ? env.LLV_GATE_RUNNER_SSH || "ssh" : "/usr/bin/ssh"; }
 /** Never starts a connection master: a forked master would outlive this
  * command, and the caller's cleanup counts every survivor as a leak. */
-function sshArgs(alias: string, command: string, extra: string[] = []): string[] {
-  return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=no", ...extra, alias, command];
+function sshArgs(alias: Endpoint, command: string, extra: string[] = []): string[] {
+  const target = typeof alias === "string" ? [alias] : [...alias.options, alias.host];
+  return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=no", ...extra, ...target, command];
 }
 
 export function health(env: Env, alias: string, now = Date.now()): Health {
   const cached = readHealth(env);
   if (cached?.unhealthyUntil && cached.unhealthyUntil > now) return { ...cached, healthy: false, reason: `marked unhealthy after a failed run (${cached.reason ?? "no reason recorded"}) until ${new Date(cached.unhealthyUntil).toISOString().slice(11, 16)}Z` };
   if (cached && !cached.unhealthyUntil && now - cached.checkedAt < HEALTH_TTL_MS && now >= cached.checkedAt) return cached;
-  const result = spawnSync(sshCommand(env), sshArgs(alias, PROBE), { encoding: "utf8", timeout: 10_000, env: process.env });
+  const result = spawnSync(sshCommand(env, alias), sshArgs(alias, PROBE), { encoding: "utf8", timeout: 10_000, env: process.env });
   const answer: Health = result.status === 0
     ? { checkedAt: now, ...parseProbe(result.stdout ?? "", Bun.version) }
     : { checkedAt: now, healthy: false, reason: sshFailure(result.status, String(result.stderr ?? ""), !!result.error) };
@@ -532,13 +538,17 @@ function scanShipment(tree: Tree, shipment: Shipment, env: Env, until: number, b
 
 // ---------------------------------------------------------------- the stream
 
-export type Control = { kind: "started" } | { kind: "setup-failed"; step: string; detail: string } | { kind: "end"; code: number; tree: string } | { kind: "no-verdict"; reason: string };
+export type Control = { kind: "started" } | { kind: "setup-failed"; step: string; detail: string } | { kind: "end"; code: number; tree: string; timing?: { start: number; end: number; peakLoad1: number } } | { kind: "no-verdict"; reason: string };
 export function parseControl(text: string): Control | null {
   if (text === "started") return { kind: "started" };
   let match = /^setup-failed (\S+(?: check)?) ?(.*)$/.exec(text);
   if (match) return { kind: "setup-failed", step: match[1]!, detail: match[2] ?? "" };
-  match = /^end (\d{1,3}) ([0-9a-f]{40,64})$/.exec(text);
-  if (match) return { kind: "end", code: Number(match[1]), tree: match[2]! };
+  match = /^end (\d{1,3}) ([0-9a-f]{40,64})(?: (\d{13}) (\d{13}) (\d+(?:\.\d+)?))?$/.exec(text);
+  if (match) {
+    const timing = match[3] && { start: Number(match[3]), end: Number(match[4]), peakLoad1: Number(match[5]) };
+    if (timing && (timing.start > timing.end || !Number.isFinite(timing.peakLoad1))) return null;
+    return { kind: "end", code: Number(match[1]), tree: match[2]!, ...(timing ? { timing } : {}) };
+  }
   match = /^no-verdict (.+)$/.exec(text);
   if (match) return { kind: "no-verdict", reason: match[1]! };
   return null;
@@ -749,12 +759,13 @@ const write = (fd: number, bytes: Buffer) => { try { fs.writeSync(fd, bytes); } 
 
 interface Session { child: ChildProcess; started: boolean; ended: Control | null; startedAt: number }
 
-async function remoteRun(alias: string, env: Env, id: string, treeId: string, onSession: (child: ChildProcess) => void): Promise<{ started: boolean; end: Control | null; setup: Control | null; sshCode: number | null; seconds: number }> {
+async function remoteRun(alias: Endpoint, env: Env, id: string, treeId: string, onSession: (child: ChildProcess) => void): Promise<{ started: boolean; end: Control | null; setup: Control | null; sshCode: number | null; seconds: number }> {
   const nonce = randomBytes(32).toString("hex");
-  const command = `~/.bun/bin/bun ~/runs/${id}/serve.ts run ~/runs/${id}`;
+  const lock = typeof alias === "string" ? "" : "flock -w 3600 ~/.runner.lock ";
+  const command = `${lock}~/.bun/bin/bun ~/runs/${id}/serve.ts run ~/runs/${id}`;
   // LogLevel=QUIET: ssh's own lines (a lost connection names the host) would
   // reach the caller mixed into the command's standard error.
-  const child = spawn(sshCommand(env), sshArgs(alias, command, ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=QUIET"]), { stdio: ["pipe", "pipe", "pipe"], env: process.env });
+  const child = spawn(sshCommand(env, alias), sshArgs(alias, command, ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=QUIET"]), { stdio: ["pipe", "pipe", "pipe"], env: process.env });
   onSession(child);
   const session: Session = { child, started: false, ended: null, startedAt: Date.now() };
   let setup: Control | null = null;
@@ -783,16 +794,48 @@ async function remoteRun(alias: string, env: Env, id: string, treeId: string, on
 /** Tests shorten the wait for `serve.ts remove`; nothing else sets it. */
 const removeTimeout = (env: Env) => Math.min(60_000, Number(env.LLV_GATE_RUNNER_REMOVE_TIMEOUT_MS) || 60_000);
 
-function sshSync(env: Env, alias: string, command: string, timeout: number, input?: Buffer) {
-  return spawnSync(sshCommand(env), sshArgs(alias, command), { input, timeout, maxBuffer: MAX_RETURN_BYTES + 1024 * 1024, env: process.env });
+function sshSync(env: Env, alias: Endpoint, command: string, timeout: number, input?: Buffer) {
+  return spawnSync(sshCommand(env, alias), sshArgs(alias, command), { input, timeout, maxBuffer: MAX_RETURN_BYTES + 1024 * 1024, env: process.env });
+}
+
+function controller(c: Settings, file: string) {
+  return {
+    request: api(c), now: Date.now,
+    timer: (enable: boolean) => schedule(c, file, import.meta.path, enable),
+    report: (line: string) => say("gate-runner: " + line),
+  };
+}
+
+/** Check the immutable snapshot, including deleted files retained in the
+ * bundle's history. A dirty checkout must never silently test another tree. */
+export function cloudVersion(shipment: Shipment, head: string): string {
+  const read = (...args: string[]) => gitOrThrow("cloud snapshot", ["--git-dir", shipment.gitDir, ...args]);
+  if (read("rev-parse", head + "^{tree}") !== shipment.tree) throw new Error("cloud runner requires a clean commit");
+  const rejectEnv = (names: string) => {
+    if (names.split("\0").some(name => /(^|\/)\.env(?:$|[./])/i.test(name))) throw new Error("cloud shipment contains an environment file");
+  };
+  rejectEnv(read("ls-tree", "-r", "-z", "--name-only", shipment.tree));
+  rejectEnv(read("log", "-z", "--format=", "--name-only", "-m", "--no-renames", shipment.commit,
+    ...(shipment.base ? [shipment.base] : []), "--not", shipment.prerequisite));
+  return pinnedBunVersion(read("show", shipment.tree + ":Dockerfile"));
 }
 
 async function main(argv: string[]): Promise<number> {
   const env = process.env;
+  if (argv.length === 2 && (argv[0] === "--hetzner-sweep" || argv[0] === "--hetzner-delete")) {
+    const file = argv[1];
+    const c = settings(JSON.parse(fs.readFileSync(file, "utf8")).hetzner);
+    return reconcile(c, controller(c, file), argv[0] === "--hetzner-delete" ? "delete" : "sweep");
+  }
   const cwd = process.cwd();
   const wrapper = path.join(path.dirname(import.meta.dir), "gate-slot.sh");
-  let shapeName = "-", kind = "-";
+  let shapeName = "-", kind = "-", selected = false;
   const here = (reason: string | null, decision: "here" | "ineligible"): number => {
+    if (selected) {
+      say(`gate-runner: no verdict: ${redact(reason ?? "cloud run failed")}`);
+      logDecision(env, "remote", reason ?? "no verdict", shapeName, kind);
+      return 75;
+    }
     logDecision(env, decision, reason ?? "", shapeName, kind);
     if (reason && decision === "here") say(`gate-runner: running here: ${redact(reason)}`);
     if (env.LLV_GATE_RUNNER_DECISION) { fs.writeFileSync(env.LLV_GATE_RUNNER_DECISION, "here\n"); return 0; }
@@ -815,14 +858,24 @@ async function main(argv: string[]): Promise<number> {
   const remoteEnv = remoteEnvironment(env, tree.root, cwd);
   if (refused(remoteEnv)) return here(remoteEnv.reason, "ineligible");
 
-  const status = health(env, target.alias);
-  if (!status.healthy) return here(`the runner is unavailable: ${status.reason}`, "here");
-
-  // Fresh load, independent of the health cache, before capture or dispatch.
-  const load = sshSync(env, target.alias, LOAD_PROBE, 10_000);
-  if (load.status !== 0) return here(`the runner is unavailable: ${sshFailure(load.status, String(load.stderr ?? ""), !!load.error)}`, "here");
-  const saturated = saturationReason(parseLoad(String(load.stdout ?? "")), () => localAdmission(env));
-  if (saturated) return here(saturated, "here");
+  const cloud = "hetzner" in target ? target.hetzner : null;
+  let alias: Endpoint = "alias" in target ? target.alias : "";
+  let main: string | undefined;
+  if (cloud) {
+    if (!overloaded(cloud)) {
+      await reconcile(cloud, controller(cloud, configFile(env)), "sweep");
+      return here("below cloud thresholds", "ineligible");
+    }
+    selected = true;
+  } else {
+    const status = health(env, alias);
+    if (!status.healthy) return here(`the runner is unavailable: ${status.reason}`, "here");
+    main = status.main;
+    const load = sshSync(env, alias, LOAD_PROBE, 10_000);
+    if (load.status !== 0) return here(`the runner is unavailable: ${sshFailure(load.status, String(load.stderr ?? ""), !!load.error)}`, "here");
+    const saturated = saturationReason(parseLoad(String(load.stdout ?? "")), () => localAdmission(env));
+    if (saturated) return here(saturated, "here");
+  }
 
   const scratch = fs.mkdtempSync(path.join(env.TMPDIR && fs.existsSync(env.TMPDIR) ? env.TMPDIR : "/tmp", "gate-runner-"));
   const id = randomBytes(6).toString("hex");
@@ -833,10 +886,10 @@ async function main(argv: string[]): Promise<number> {
    * runner's sweep removes them once the lease is 30 minutes old. */
   const remove = (): string | null => {
     if (!uploaded) return null;
-    const result = sshSync(env, target.alias, `~/.bun/bin/bun ~/runs/${id}/serve.ts remove ~/runs/${id}`, removeTimeout(env));
+    const result = sshSync(env, alias, `~/.bun/bin/bun ~/runs/${id}/serve.ts remove ~/runs/${id}`, removeTimeout(env));
     if (result.status === 0) return null;
     const cause = result.status === null ? "it did not finish in time" : `it exited ${result.status}`;
-    markUnhealthy(env, "cleanup on the runner failed");
+    if (!cloud) markUnhealthy(env, "cleanup on the runner failed");
     say(`gate-runner: cleanup on the runner was not confirmed (${cause}); run ${id} stays there until the runner's sweep removes it`);
     return cause;
   };
@@ -856,7 +909,7 @@ async function main(argv: string[]): Promise<number> {
       fs.rmSync(scratch, { recursive: true, force: true });
       if (cleanup) {
         say("gate-runner: no verdict: cancellation was not confirmed on the runner");
-        markUnhealthy(env, "cancellation was not confirmed");
+        if (!cloud) markUnhealthy(env, "cancellation was not confirmed");
         settle?.(75); return;
       }
       settle?.(code); return;
@@ -870,14 +923,37 @@ async function main(argv: string[]): Promise<number> {
   process.on("SIGTERM", () => cancel("SIGTERM"));
   process.on("SIGINT", () => cancel("SIGINT"));
 
-  const work = (async (): Promise<number> => {
+  const work = async (): Promise<number> => {
     let shipment: Shipment;
-    try { shipment = ship(tree, scratch, status.main); }
+    try { shipment = ship(tree, scratch, main); }
     catch (error) { return here(`capturing the tree failed: ${(error as Error).message}`, "here"); }
     if (cancelled) return -1;
     const verdict = await privacy(tree, shipment, env, admission.signal);
     if (cancelled) return -1;
     if (!verdict.ok) return here(verdict.unfinished ? `the privacy scan did not finish: ${verdict.line}` : `the privacy scan refused the tree: ${verdict.line}`, "here");
+    if (!cloud) return dispatch(shipment);
+    const head = tree.kind === "git" ? shipment.head! : tree.record.head;
+    const version = cloudVersion(shipment, head);
+    return reconcile(cloud, controller(cloud, configFile(env)), {
+      init: () => cloudInit(cloud, version),
+      run: async server => {
+        alias = connection(cloud, server);
+        const deadline = Date.now() + 10 * 60_000;
+        while (!cancelled && Date.now() < deadline) {
+          const ready = sshSync(env, alias, "test -e ~/.ready && (" + PROBE + ")", 10_000);
+          if (ready.status === 0) {
+            const status = parseProbe(String(ready.stdout), version);
+            if (!status.healthy) return here(status.reason ?? "runner probe failed", "here");
+            return dispatch(shipment);
+          }
+          await delay(3000);
+        }
+        throw new Error("cloud runner did not become ready");
+      },
+    });
+  };
+
+  const dispatch = async (shipment: Shipment): Promise<number> => {
     const manifest = {
       version: 1, id, kind: tree.kind, tree: shipment.tree,
       ...(tree.kind === "git" ? { head: shipment.head, base: shipment.base } : { parent: shipment.parent }),
@@ -889,28 +965,30 @@ async function main(argv: string[]): Promise<number> {
     fs.mkdirSync(upload);
     fs.writeFileSync(path.join(upload, "manifest.json"), JSON.stringify(manifest));
     fs.renameSync(shipment.bundle, path.join(upload, "run.bundle"));
-    fs.copyFileSync(path.join(import.meta.dir, "serve.ts"), path.join(upload, "serve.ts"));
+    if (cloud) fs.writeFileSync(path.join(upload, "serve.ts"), gitOrThrow("cloud snapshot",
+      ["--git-dir", shipment.gitDir, "show", shipment.tree + ":scripts/gate-runner/serve.ts"]));
+    else fs.copyFileSync(path.join(import.meta.dir, "serve.ts"), path.join(upload, "serve.ts"));
     const archive = spawnSync("tar", ["-cf", "-", "-C", upload, "manifest.json", "run.bundle", "serve.ts"], { maxBuffer: 1024 * 1024 * 1024 });
     if (archive.status !== 0) return here("packing the upload failed", "here");
     uploaded = true;
-    const sent = sshSync(env, target.alias, `mkdir -p ~/runs/${id} && tar -xf - -C ~/runs/${id}`, 120_000, archive.stdout);
+    const sent = sshSync(env, alias, `mkdir -p ~/runs/${id} && tar -xf - -C ~/runs/${id}`, 120_000, archive.stdout);
     if (cancelled) return -1;
     if (sent.status !== 0) {
-      markUnhealthy(env, "the upload failed");
+      if (!cloud) markUnhealthy(env, "the upload failed");
       remove();
       return here(`upload failed: ssh exited ${sent.status ?? "on timeout"}`, "here");
     }
     phase = "run";
-    const result = await remoteRun(target.alias, env, id, shipment.tree, child => { session = child; });
+    const result = await remoteRun(alias, env, id, shipment.tree, child => { session = child; });
     if (cancelled) return -1;
     if (!result.started) {
-      markUnhealthy(env, "a run failed before it started");
+      if (!cloud) markUnhealthy(env, "a run failed before it started");
       remove();
       const setup = result.setup as Extract<Control, { kind: "setup-failed" }> | null;
       return here(setup ? `${setup.step} failed: ${setup.detail}` : `the runner session failed before the command started (ssh exited ${result.sshCode})`, "here");
     }
     if (result.end?.kind === "no-verdict") {
-      markUnhealthy(env, "a run gave no verdict");
+      if (!cloud) markUnhealthy(env, "a run gave no verdict");
       remove();
       say(`gate-runner: no verdict: ${redact(result.end.reason)}; nothing was judged`);
       logDecision(env, "remote", "no verdict", shapeName, kind);
@@ -918,17 +996,26 @@ async function main(argv: string[]): Promise<number> {
     }
     const end = result.end as Extract<Control, { kind: "end" }> | null;
     if (!end || end.tree !== shipment.tree) {
-      markUnhealthy(env, "a run lost its verdict");
+      if (!cloud) markUnhealthy(env, "a run lost its verdict");
       remove();
       say(`gate-runner: no verdict: the connection to the runner was lost after ${result.seconds} s; nothing was judged`);
       logDecision(env, "remote", "no verdict", shapeName, kind);
       return 75;
     }
+    if (cloud && !end.timing) {
+      remove();
+      return here("missing remote timing", "here");
+    }
+    if (cloud && end.timing) say("gate-runner: receipt " + JSON.stringify({
+      worker: "hetzner", run: id, commit: shipment.head ?? (tree.kind === "export" ? tree.record.head : undefined),
+      tree: end.tree, start: new Date(end.timing.start).toISOString(), end: new Date(end.timing.end).toISOString(),
+      exit: end.code, peakLoad1: end.timing.peakLoad1,
+    }));
     if (shape.driver) {
       phase = "outputs";
-      const returned = returnOutputs(env, target.alias, id, tree.root, remoteEnv.outputs);
+      const returned = returnOutputs(env, alias, id, tree.root, remoteEnv.outputs);
       if (returned) {
-        markUnhealthy(env, "outputs were not returned");
+        if (!cloud) markUnhealthy(env, "outputs were not returned");
         remove();
         say(`gate-runner: no verdict: outputs were not returned (${redact(returned)})`);
         logDecision(env, "remote", "outputs refused", shapeName, kind);
@@ -945,14 +1032,13 @@ async function main(argv: string[]): Promise<number> {
     }
     logDecision(env, "remote", `exit ${end.code}${cleanup ? ", cleanup not confirmed" : ""}`, shapeName, kind);
     return end.code;
-  })();
-  const code = await Promise.race([work.then(value => value < 0 ? outcome : value), outcome]);
-  fs.rmSync(scratch, { recursive: true, force: true });
-  return code;
+  };
+  try { return await Promise.race([work().then(value => value < 0 ? outcome : value), outcome]); }
+  finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
 /** Fetches, checks and writes the driver's outputs; returns a refusal or null. */
-function returnOutputs(env: Env, alias: string, id: string, root: string, outputs: Record<string, string>): string | null {
+function returnOutputs(env: Env, alias: Endpoint, id: string, root: string, outputs: Record<string, string>): string | null {
   const result = sshSync(env, alias, `~/.bun/bin/bun ~/runs/${id}/serve.ts pack-outputs ~/runs/${id}`, 300_000);
   const limit = returnLimit(env);
   if (result.error && (result.error as NodeJS.ErrnoException).code === "ENOBUFS") return `the outputs exceed ${limit} bytes`;
@@ -971,6 +1057,9 @@ function returnOutputs(env: Env, alias: string, id: string, root: string, output
 }
 
 if (import.meta.main) {
-  const code = await main(process.argv.slice(2));
-  process.exit(code);
+  try { process.exit(await main(process.argv.slice(2))); }
+  catch (error) {
+    say("gate-runner: " + redact((error as Error).message));
+    process.exit(75);
+  }
 }

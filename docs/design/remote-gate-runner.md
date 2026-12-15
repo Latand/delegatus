@@ -620,6 +620,52 @@ These stay here:
 The resolution order is `LLV_GATE_RUNNER`, then `LLV_GATE_RUNNER_CONFIG`, then
 the passwd-home file.
 
+#### On-demand Hetzner runner
+
+On Linux the machine file can contain a single `hetzner` object. Keep it
+private, outside all checkouts. Use one stable installation of the client
+and one private state directory for all callers on the machine. The fields
+below are required.
+
+| Field | Value |
+| --- | --- |
+| `api` | Official Hetzner Cloud API base URL through `/v1`, without a trailing slash. The client verifies its SHA-256 before reading the credential and refuses redirects. |
+| `tokenFile` | Absolute path to a private file containing the provider's `HCLOUD_TOKEN` assignment. The client reads this line without evaluating the file. |
+| `identityFile`, `sshKey` | Absolute SSH private key path with a matching `.pub` file and the numeric identifier of that key in the cloud project. |
+| `repository`, `bunPackage` | Public HTTPS clone URL and official x64 Linux Bun npm tarball URL with `{version}` in place of its version number. Neither URL can contain credentials. |
+| `serverType`, `location`, `label` | Lowercase API names and a dedicated `key=value` selector reserved for disposable test machines. |
+| `stateDir`, `lockFile` | Absolute paths to the private runner directory and the machine's heavy-command lock. |
+| `loadAbove`, `waitersAbove`, `idleSeconds` | One-minute load threshold, integer blocked-process threshold and idle lifetime in seconds. |
+
+The trigger is strict. Either local load or the number of distinct processes
+waiting on the configured flock must exceed its threshold. Below both limits
+the normal local admission path applies. The cloud path accepts the command
+shapes in §8.1 and requires a clean commit. It scans the bundle locally and
+rejects environment files even in intermediate commits. The server clones
+public main and verifies the received tree before starting the command.
+An unavailable cloud runner or a missing completion record returns 75.
+The existing static SSH mode retains its local fallback.
+
+A machine flock serializes listing, creation, execution and deletion. The
+controller lists again before creating a server with a stable unique name.
+An independent systemd user timer checks once a minute while the server
+exists. An active run keeps the lock and records activity on disk. After a
+crash, the next check uses the last recorded activity or the provider's
+creation time. Keep the settings and client in place until teardown.
+
+Run `bun scripts/gate-runner/client.ts --hetzner-sweep FILE` at controller
+startup to reconcile idle machines even without new work. Each eligible
+gate call also reconciles the server. For immediate teardown run
+`bun scripts/gate-runner/client.ts --hetzner-delete FILE`. Both commands
+use the same configuration file. Removal waits for the labelled server
+to disappear and removes its dedicated SSH host file.
+
+The usual `gate-slot.sh --record` log includes the command's output and a
+`gate-runner: receipt` JSON line with the worker, run, commit, tree, UTC
+start and end, command exit status and peak one-minute load sampled at
+both ends and once per second. The recorder's exit file remains decisive
+if output transfer or cleanup fails.
+
 ### 8.3 One remote run, client side
 
 `scripts/gate-slot.sh` gets one branch between `:96` and `:97`, after the
