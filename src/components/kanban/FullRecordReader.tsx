@@ -8,7 +8,7 @@ export function TaskReadNotice({ failed, retry }: { failed: boolean; retry: () =
   const { t } = useLocale();
   return failed ? (
     <div role="alert" data-task-read="failed" className="notice error flex flex-wrap items-center justify-center gap-2 px-2 py-1 text-ui text-danger">
-      <span>{t("kanban.taskReadFailed")}</span>
+      <span className="msg">{t("kanban.taskReadFailed")}</span>
       <button type="button" className="min-h-11 px-3 font-semibold underline" onClick={retry}>{t("kanban.retry")}</button>
     </div>
   ) : (

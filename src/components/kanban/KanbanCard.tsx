@@ -844,7 +844,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             />
           ) : detailsShown && detailsOmitted ? (
             fullTask.read === "failed"
-              ? <p className="notice error" role="alert" data-details-read="failed">{t("kanban.detailsReadFailed")}</p>
+              ? <div className="notice error" role="alert" data-details-read="failed">
+                  <span className="msg">{t("kanban.detailsReadFailed")}</span>
+                </div>
               : <p className="details-text" aria-busy="true" data-details-read="loading">{t("common.loadingCap")}</p>
           ) : detailsShown ? (
             <button
