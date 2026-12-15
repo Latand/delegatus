@@ -113,6 +113,25 @@ function refusedIndexLock(result: ExecResult): string | undefined {
   if (lock && path.isAbsolute(lock) && path.basename(lock) === "index.lock") return lock;
 }
 
+function unchangedLock(file: string, expected: fs.BigIntStats): boolean {
+  const actual = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return !!actual && sameInode(actual, expected) && actual.ctimeNs === expected.ctimeNs
+    && actual.mtimeNs === expected.mtimeNs && actual.size === expected.size && actual.nlink === expected.nlink;
+}
+
+// A Git writer can claim the name as soon as our fence is gone. link fails
+// atomically on an occupied destination, leaving the quarantine for inspection.
+function restoreQuarantine(quarantine: string, lock: string, expected: fs.BigIntStats): boolean {
+  if (!unchangedLock(quarantine, expected)) return false;
+  try { fs.linkSync(quarantine, lock); }
+  catch { return false; }
+  // Creating the link changes ctime and the link count on the original inode.
+  const restored = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+  if (!restored || !sameInode(restored, expected) || !unchangedLock(quarantine, restored)) return false;
+  fs.unlinkSync(quarantine);
+  return true;
+}
+
 function reconcileRecoveryJournal(gitDir: string, journalPath: string, operation: string, authorized: () => boolean): string | null {
   if (!fs.existsSync(journalPath)) return null;
   let entries: Array<Record<string, unknown>>;
@@ -140,9 +159,9 @@ function reconcileRecoveryJournal(gitDir: string, journalPath: string, operation
         if (!held.isFile() || String(held.dev) !== intent.dev || String(held.ino) !== intent.ino) {
           return "an interrupted index.lock recovery quarantine no longer matches its journal; preserve it for inspection";
         }
-        const current = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-        if (current) return "an interrupted index.lock recovery left a quarantined lock and a replacement; preserve both and inspect the worktree";
-        fs.renameSync(quarantine, lock);
+        if (!restoreQuarantine(quarantine, lock, held)) {
+          return "index.lock recovery could not restore the interrupted quarantine; preserve both paths and inspect the worktree";
+        }
         detail = "restored interrupted index.lock recovery";
       } else {
         const current = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
@@ -216,8 +235,7 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
         // Durably record intent before changing the Git lock name. The rename
         // closes the pathname to new openers; scan the quarantined inode after
         // the move so a writer arriving at the former scan boundary is seen.
-        const current = fs.lstatSync(anchored, { bigint: true, throwIfNoEntry: false });
-        if (!current || !sameInode(index, current) || current.ctimeNs !== index.ctimeNs || current.mtimeNs !== index.mtimeNs) {
+        if (!unchangedLock(anchored, index)) {
           return "index.lock changed during recovery; retry with fresh evidence";
         }
         if (authority?.aborted || !ownsRegistration()) return refused;
@@ -227,52 +245,61 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
         fs.writeFileSync(journal, JSON.stringify(intent) + "\n");
         await syncFile(journal);
         if (authority?.aborted || !ownsRegistration()) return refused;
-        fs.renameSync(anchored, `/proc/self/fd/${dirFd}/${quarantineName}`);
+        if (!unchangedLock(anchored, index)) return "index.lock changed during recovery; retry with fresh evidence";
+        const quarantined = `/proc/self/fd/${dirFd}/${quarantineName}`;
+        const unresolved = `index.lock recovery left an unresolved quarantine ${quarantineName}; inspect both paths`;
+        const movedLock = () => {
+          const moved = fs.lstatSync(quarantined, { bigint: true, throwIfNoEntry: false });
+          // rename changes ctime. Keep the new value for the second scan.
+          return moved && sameInode(index, moved) && moved.mtimeNs === index.mtimeNs
+            && moved.size === index.size && moved.nlink === index.nlink ? moved : null;
+        };
+        fs.renameSync(anchored, quarantined);
         // Reclaim Git's conventional exclusion name before inspecting the
         // quarantined inode. A concurrent writer either won the tiny rename
         // window (and makes O_EXCL fail) or sees this fence and cannot write.
         let fenceFd: number;
         try { fenceFd = fs.openSync(anchored, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); }
         catch (error) {
-          if (!fs.existsSync(anchored)) fs.renameSync(`/proc/self/fd/${dirFd}/${quarantineName}`, anchored);
+          const moved = movedLock();
+          if (!moved || !restoreQuarantine(quarantined, anchored, moved)) return unresolved;
           return `index.lock recovery could not establish the Git writer fence: ${(error as NodeJS.ErrnoException).code ?? "error"}`;
         }
-        const fenceIdentity = fs.fstatSync(fenceFd, { bigint: true });
-        fs.closeSync(fenceFd);
+        let fenceIdentity: fs.BigIntStats;
+        try { fenceIdentity = fs.fstatSync(fenceFd, { bigint: true }); }
+        finally { fs.closeSync(fenceFd); }
         const releaseFence = () => {
-          const currentFence = fs.lstatSync(anchored, { bigint: true, throwIfNoEntry: false });
-          if (currentFence && sameInode(fenceIdentity, currentFence)) fs.unlinkSync(anchored);
+          if (!unchangedLock(anchored, fenceIdentity)) return false;
+          fs.unlinkSync(anchored);
+          return true;
         };
-        const restoreLock = () => {
-          const quarantined = `/proc/self/fd/${dirFd}/${quarantineName}`;
-          if (fs.existsSync(quarantined)) fs.renameSync(quarantined, anchored);
-          else releaseFence();
-        };
-        const moved = fs.lstatSync(`/proc/self/fd/${dirFd}/${quarantineName}`, { bigint: true });
-        if (!sameInode(index, moved) || moved.mtimeNs !== index.mtimeNs || moved.size !== index.size) {
-          restoreLock();
-          return "index.lock changed during recovery; preserve the quarantined file and inspect the worktree";
-        }
-        let movedHolder: string | null;
-        try { movedHolder = await indexLockHolder(gitDir, worktree, index, exec, authority, dirFd); }
-        catch (error) {
-          restoreLock();
-          throw error;
-        }
-        if (movedHolder) {
-          restoreLock();
-          return `index.lock recovery blocked: ${movedHolder}`;
-        }
-        if (authority?.aborted || !ownsRegistration()) {
-          restoreLock();
-          return refused;
-        }
+        const moved = movedLock();
+        if (!moved) return unresolved;
+        let refusal: string | null = null;
         try {
-          fs.unlinkSync(`/proc/self/fd/${dirFd}/${quarantineName}`);
+          const movedHolder = await indexLockHolder(gitDir, worktree, index, exec, authority, dirFd);
+          if (movedHolder) refusal = `index.lock recovery blocked: ${movedHolder}`;
+          else if (authority?.aborted || !ownsRegistration()) refusal = refused;
+        } catch {
+          refusal = "index.lock recovery could not verify or record the worktree lock state";
+        }
+        // Both names can change during the scan, including on cancellation.
+        // Keep the unresolved intent and both paths intact on a conflict.
+        if (refusal) {
+          if (!unchangedLock(quarantined, moved) || !releaseFence() || !restoreQuarantine(quarantined, anchored, moved)) {
+            return `${refusal}; ${unresolved}`;
+          }
+          return refusal;
+        }
+        if (!unchangedLock(anchored, fenceIdentity) || !unchangedLock(quarantined, moved)) return unresolved;
+        let released: boolean;
+        try {
+          fs.unlinkSync(quarantined);
           fs.writeFileSync(journal, JSON.stringify({ at: new Date().toISOString(), operation, detail: "removed stale index.lock",
             quarantine: quarantineName, dev: String(index.dev), ino: String(index.ino) }) + "\n");
           await syncFile(journal);
-        } finally { releaseFence(); }
+        } finally { released = releaseFence(); }
+        if (!released) return "index.lock changed while recording removal; inspect the worktree before retrying";
       } finally { fs.closeSync(journal); }
     } finally { fs.closeSync(dirFd); }
     return null;

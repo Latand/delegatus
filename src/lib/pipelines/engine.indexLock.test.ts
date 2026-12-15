@@ -279,6 +279,89 @@ linuxTest.each(["index.lock", "the worktree Git directory"] as const)("catches a
   }
 });
 
+linuxTest.each(["live writer", "closed writer", "cancelled scan", "claim during restore", "quarantine replacement", "metadata change"] as const)(
+  "refuses to retry Git after a second-scan conflict (%s)", async conflict => {
+    const box = await realWorktreeLane("index-lock-second-scan", stages);
+    const list = fs.promises.readdir;
+    const unlink = fs.unlinkSync;
+    let writer: number | undefined;
+    try {
+      const lane = loadPipelines().find(row => row.id === box.id)!;
+      const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+      const lock = path.join(gitDir, "index.lock");
+      const journal = path.join(pipelineArtifactsDir(box.id), "git-recovery.ndjson");
+      fs.writeFileSync(lock, "original lock\n", { flag: "wx" });
+      const original = fs.lstatSync(lock, { bigint: true });
+      const next = path.join(gitDir, "index.lock.next");
+      fs.writeFileSync(next, "writer lock\n", { flag: "wx" });
+      const replacement = fs.lstatSync(next, { bigint: true });
+      expect(replacement.ino).not.toBe(original.ino);
+      const controller = new AbortController();
+      const aside = path.join(gitDir, "index.lock.aside");
+      let scans = 0;
+      fs.promises.readdir = new Proxy(list, {
+        apply(target, receiver, args) {
+          if (args[0] === "/proc" && ++scans === 2) {
+            const quarantine = path.join(gitDir, JSON.parse(fs.readFileSync(journal, "utf8")).quarantine);
+            if (conflict === "quarantine replacement") {
+              fs.renameSync(quarantine, aside);
+              fs.renameSync(next, quarantine);
+            } else if (conflict === "metadata change") {
+              fs.utimesSync(quarantine, 1, 1);
+            } else if (conflict === "claim during restore") {
+              fs.unlinkSync = file => {
+                unlink(file);
+                if (path.basename(String(file)) === "index.lock") fs.renameSync(next, lock);
+              };
+              controller.abort();
+            } else {
+              if (conflict === "live writer") writer = fs.openSync(next, "r+");
+              fs.renameSync(next, lock);
+              if (conflict === "cancelled scan") controller.abort();
+            }
+          }
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+      const exits: Array<number | null> = [];
+      const recover = withLaneIndexLockRecovery(lane, async (command, args, cwd, env, options) => {
+        const result = await box.h.ports.exec(command, args, cwd, env, options);
+        if (command === "git" && args[0] === "reset") exits.push(result.code);
+        return result;
+      });
+      const result = await recover("git", ["reset", "--quiet", "HEAD", "--", "stage.txt"], box.worktree,
+        undefined, { signal: controller.signal });
+      expect(scans).toBe(2);
+      expect(exits).toEqual([128]);
+      expect(result.code).toBe(128);
+      if (conflict === "live writer") expect(result.stderr).toContain(`PID ${process.pid} holds the worktree Git directory`);
+      if (conflict === "closed writer") {
+        const replay = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "journal replay");
+        expect(replay).toContain("preserve both paths");
+      }
+      const rows = fs.readFileSync(journal, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ detail: "index.lock removal intent", dev: String(original.dev), ino: String(original.ino) });
+      expect(result.stderr).toContain(`unresolved quarantine ${rows[0].quarantine}`);
+      const quarantine = path.join(gitDir, rows[0].quarantine);
+      const preserved = conflict === "quarantine replacement" ? aside : quarantine;
+      expect(fs.lstatSync(preserved, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino });
+      expect(fs.readFileSync(preserved, "utf8")).toBe("original lock\n");
+      if (conflict === "metadata change") {
+        expect(fs.lstatSync(quarantine).mtimeMs).toBe(1000);
+      } else {
+        const claimed = conflict === "quarantine replacement" ? quarantine : lock;
+        expect(fs.lstatSync(claimed, { bigint: true })).toMatchObject({ dev: replacement.dev, ino: replacement.ino });
+        expect(fs.readFileSync(claimed, "utf8")).toBe("writer lock\n");
+      }
+    } finally {
+      fs.promises.readdir = list;
+      fs.unlinkSync = unlink;
+      if (writer !== undefined) fs.closeSync(writer);
+      fs.rmSync(box.root, { recursive: true, force: true });
+    }
+  });
+
 linuxTest("restores the original inode when lane authority is superseded at the rename boundary", async () => {
   const box = await realWorktreeLane("index-lock-superseded", stages);
   const controller = new AbortController();
