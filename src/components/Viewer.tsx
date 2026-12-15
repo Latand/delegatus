@@ -16,7 +16,7 @@ import { useProjectCuration } from "@/hooks/useProjectCuration";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { useEffectiveFlows } from "@/components/flows/flowModel";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
-import { useFiles } from "@/hooks/useFiles";
+import { useFiles, useTaskRecord } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -719,6 +719,13 @@ function ViewerApp() {
     applyProject(nextProject);
     recordProjectNavigation(projectUrl(nextProject));
   }, [applyProject]);
+  /* A link to a task the board summary left out (an older finished one):
+     its full record is read and this document treats it as carried, so the
+     link lands where the full catalog would have put it
+     (docs/design/board-cold-load-summary.md). */
+  const linkMissing = Boolean(!isMobile && pendingTaskLink && loaded && !tasks.some(row => row.id === pendingTaskLink));
+  useTaskRecord(linkMissing ? pendingTaskLink : null, linkMissing);
+
   const openLegatus = useCallback(() => {
     applyProject(OVERVIEW);
     recordProjectNavigation(projectUrl(OVERVIEW));

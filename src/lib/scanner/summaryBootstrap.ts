@@ -5,8 +5,10 @@ import path from "node:path";
 import { boardCursorScope } from "@/lib/boardEncoding";
 import { gzipBody } from "@/lib/http/gzipBody";
 
-/** Increment when the operator summary schema changes incompatibly. */
-const VERSION = 1;
+/** Increment when the operator summary schema changes incompatibly. Version 2
+    is the board-sized summary (docs/design/board-cold-load-summary.md): a
+    saved full-catalog body from version 1 is never served by this build. */
+const VERSION = 2;
 export const SUMMARY_BOOTSTRAP_FILE = "board-summary-bootstrap.bin";
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 4096;

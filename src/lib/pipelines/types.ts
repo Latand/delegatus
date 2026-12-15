@@ -1445,6 +1445,11 @@ export type Pipeline = {
   taskFinishWaits?: PipelineTaskFinishWait[];
   /** The conflict and base movement this successor was created to refresh. */
   refreshOf?: PipelineRefreshOf;
+  /** Board summary only: the stored lane's revision, the value
+      `GET /api/pipelines/:id` answers as `revision`. Never stored. */
+  boardRevision?: string;
+  /** Board summary only: long texts and attempt bodies were left out. */
+  omitted?: { texts: true };
 };
 
 export type PipelineTaskFinish = {

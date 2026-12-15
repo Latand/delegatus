@@ -344,7 +344,9 @@ test.each(["completed", "needs_decision"] as const)("Timeline expands resumed wo
   expect(q(host, '[data-timeline-task="resumed"]')?.getAttribute("data-expanded")).toBe("1");
   expect(qa(host, '[data-live="1"] [data-timeline-bar]')).toHaveLength(1);
   expect(qa(host, '[data-live="0"] [data-timeline-bar]')).toHaveLength(1);
-  expect(qa(host, '[data-timeline-strip]')).toHaveLength(2);
+  // Only the resumed turn has a recorded interval. The completed attempt
+  // ended ten minutes ago, before the current turn began.
+  expect(qa(host, '[data-timeline-strip]')).toHaveLength(1);
 });
 
 test("a card opens its task, and a row no task owns opens its conversation", () => {
@@ -950,8 +952,53 @@ test("a phone card with a shown lane and stopped work with no reason keeps its s
     runs: [{ stageId: "implement", attempts: [{ n: 1, state: "passed", startedAt: new Date((NOW - 2_460) * 1000).toISOString(), completedAt: new Date((NOW - 600) * 1000).toISOString(), effectiveRole: {} }] }],
     createdAt: "2026-09-14T10:00:00.000Z",
   } as unknown as Pipeline;
-  const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [finished] });
+  // A terminal lane sends an ordinary assignment back to Inbox. Exercise
+  // the stopped state on a task that the operator explicitly blocked.
+  const { host } = mount({ files, tasks: [task("t1", "blocked", [files[0]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [finished] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
   expect(q(card, '[data-density="card"]')).not.toBeNull();
   expect(q(card, "[data-card-state-text]")!.textContent).toMatch(/^Stopped, no reason given/);
+});
+
+/* The board summary leaves older finished tasks out and counts them
+   (docs/design/board-cold-load-summary.md): ⋯ › Hidden tasks counts them too
+   and pages them in from /api/tasks. */
+test("⋯ › Hidden tasks counts the finished tasks the summary left out and pages them in", async () => {
+  const { resetFilesClientCacheForTests, useFiles } = await import("@/hooks/useFiles");
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = ((input: string) => {
+    const url = String(input);
+    asked.push(url);
+    if (url.startsWith("/api/files")) return Promise.resolve(Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      boardWindow: { retainedAt: "2026-11-28T12:00:00.000Z", textClip: 600, omitted: { fixture: { tasks: 2 }, elsewhere: { tasks: 9 } } } }, { headers: { ETag: '"summary"' } }));
+    return Promise.resolve(Response.json({ tasks: [{ ...task("old1", "done", [], "Finished long ago"), doneAt: "2026-11-01T00:00:00.000Z" }], nextCursor: null }));
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const feedHost = dom.document.createElement("div");
+  const feed = createRoot(feedHost as unknown as Element);
+  roots.push(feed);
+  function Feed() { useFiles(); return null; }
+  try {
+    flushSync(() => feed.render(<Feed />));
+    await sleep(30);
+    const counts: number[] = [];
+    const { nav } = mount({ files: [], tasks: [], onHiddenCount: (count) => counts.push(count) });
+    await sleep(10);
+    // This project's count only; another project's omissions are not this board's.
+    expect(counts.at(-1)).toBe(2);
+    flushSync(() => nav.openSheet("hidden"));
+    await sleep(20);
+    const older = q(dom.document.body as unknown as HTMLElement, "[data-phone-older]")!;
+    expect(older.getAttribute("data-phone-older")).toBe("2");
+    expect(older.textContent).toContain(en("kanban.trayOlderCount", { count: 2 }));
+    expect(asked.filter((url) => url.startsWith("/api/tasks"))).toEqual(["/api/tasks?status=done&doneBefore=2026-11-28T12%3A00%3A00.000Z&limit=50&project=fixture"]);
+    expect(qa(older, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"))).toEqual(["old1"]);
+    expect(q(older, "[data-phone-older-more]")).toBeNull();
+    // Every target on the row is a phone-sized control.
+    expect(q(older, "[data-phone-hidden-show]")!.className).toContain("min-h-11");
+  } finally {
+    globalThis.fetch = realFetch;
+    resetFilesClientCacheForTests();
+  }
 });

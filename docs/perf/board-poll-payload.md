@@ -244,7 +244,9 @@ overlap their parent totals and must not be added twice.
 | `files[].agentActivity` | 110,961 |
 
 `filesReadSummary` only removes flow specs and nulls pipeline cursor/attempt
-input and attempt output (`src/lib/filesReadSummary.ts:8`). Tasks only lose
+input and attempt output (`src/lib/filesReadSummary.ts:8`; historical: the
+board summary in `src/lib/boardSummary.ts` replaced it, see
+[board-cold-load-summary.md](../design/board-cold-load-summary.md)). Tasks only lose
 full prototype histories in favor of summaries
 (`src/lib/prototypeReview/read.ts:14`). Scaffolds and historical findings
 therefore survive the summary transformation. Dropping task details alone

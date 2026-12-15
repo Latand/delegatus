@@ -44,6 +44,8 @@ import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText";
 import { CardDrafts } from "./KanbanDrafts";
+import { FullRecordReader } from "./FullRecordReader";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
 import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
@@ -512,6 +514,13 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const editingDetails = editing?.field === "details";
   const detailsShown = detailsOpen || editingDetails;
+  /* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
+     an opened card reads its full record, and until it arrives the row says
+     it is loading and takes no edit, so a save can never start from an empty
+     draft. */
+  const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
+  const detailsOmitted = Boolean(card.task?.omitted?.details);
+  const partialLanes = collapsed ? [] : card.pipelines.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
   /* A completed lane whose merge still moves or stopped on the operator is
      not folded with the finished ones (#2187 §6). */
   const folds = (summary: KanbanPipeline) => ENDED_PIPELINE_STATES.has(summary.pipeline.state) && !laneMergeUnsettled(summary.pipeline);
@@ -810,7 +819,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {/* The agent's context, folded away: one row while closed, the whole text
           scrolling inside itself while open, and nothing at all when the task
           has no details (#1834). */}
-      {!collapsed && (card.details || editingDetails) ? (
+      {partialLanes.length ? <FullRecordReader pipelineIds={partialLanes} /> : null}
+      {!collapsed && (card.details || editingDetails || detailsOmitted) ? (
         <div className="details" data-details={card.id}>
           <button
             type="button"
@@ -831,6 +841,10 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
               onCommit={() => props.onCommitEdit(card.id)}
               onCancel={() => props.onCancelEdit(card.id)}
             />
+          ) : detailsShown && detailsOmitted ? (
+            fullTask.read === "failed"
+              ? <p className="details-text notice error" role="alert" data-details-read="failed">{t("kanban.detailsReadFailed")}</p>
+              : <p className="details-text" aria-busy="true" data-details-read="loading">{t("common.loadingCap")}</p>
           ) : detailsShown ? (
             <button
               type="button"
