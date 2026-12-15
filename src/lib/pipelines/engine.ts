@@ -5253,12 +5253,21 @@ function publishesRemoteBranch(pipeline: Pick<Pipeline, "publication" | "deliver
   return pipelinePublishesRemoteBranch(pipeline);
 }
 
+function awaitsHeadAcceptance(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  handoff: ReturnType<typeof passSuccessor>["handoff"]) {
+  return handoff?.source.onFail && failEdgeExhaustion(handoff.source.onFail) === "stop-after-fix"
+    && handoff.attempt?.reviewedHead !== pipeline.lastPassedCommit
+    && !pipeline.reviewAcceptances?.some(row => row.stageId === handoff.source.id && row.attempt === handoff.attempt?.n
+      && row.fixStageId === stage.id && row.fixAttempt === attempt.n && row.currentHead === pipeline.lastPassedCommit);
+}
+
 /** Follow the same spent-budget and outstanding-critic edges as advancePipeline.
  * A local pass leaves the delivery journal untouched. */
 function passPublicationPolicy(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): "light" | "full" | null {
   if (!publishesRemoteBranch(pipeline)) return null;
   if (!pipeline.publishAfterReview) return "full";
   const successor = passSuccessor(pipeline, stage, attempt);
+  if (awaitsHeadAcceptance(pipeline, stage, attempt, successor.handoff)) return null;
   const next = outstandingCriticBefore(pipeline, successor.next)?.id ?? successor.next;
   if (next === null) return "full";
   const target = pipeline.stages.find(candidate => candidate.id === next);
@@ -5286,9 +5295,7 @@ async function advancePipeline(
     !accepted
     && successor.handoff
     && attempt
-    && successor.handoff.source.onFail
-    && failEdgeExhaustion(successor.handoff.source.onFail) === "stop-after-fix"
-    && successor.handoff.attempt?.reviewedHead !== pipeline.lastPassedCommit
+    && awaitsHeadAcceptance(pipeline, stage, attempt, successor.handoff)
   ) {
     await parkForReview(pipeline, stage, attempt, successor.handoff, ports);
     return;
@@ -5648,7 +5655,7 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
     const published = settledPublicationForHead(pipeline, request.acceptedSha, policy);
     if (published) return published;
   }
-  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && (operation.policy ?? "full") === policy && operation.epoch === delivery.epoch) {
+  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && (operation.policy ?? (pipeline.publishAfterReview ? undefined : "full")) === policy && operation.epoch === delivery.epoch) {
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
     if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
   }
@@ -9480,7 +9487,7 @@ async function spawnCorrelatedRunStage(
         }
       }
       if (attempt.activation?.prepareInput || prepareInput) {
-        if (restartStagePrompt(renderStagePrompt(pipeline, bound, attempt.effectiveRole, previousOutput, effectiveWorkerLimit(pipeline.project).value, resolveStageTestGuidance(undefined, pipeline)), attempt) !== spawnInput.prompt) throw new ActivationSuperseded();
+        if (restartStagePrompt(renderStagePrompt(pipeline, bound, attempt.effectiveRole, previousOutput, effectiveWorkerLimit(pipeline.project).value, resolveStageTestGuidance()), attempt) !== spawnInput.prompt) throw new ActivationSuperseded();
         const expected = JSON.stringify(pipeline);
         const abort = new AbortController();
         const revalidate = pipelineRecordRevalidator(pipeline.id, (current) => {
@@ -11604,7 +11611,7 @@ async function tickRunStage(
         attempt.effectiveRole,
         attempt.activatedBy ? attempt.input ?? "" : attempt.input ?? normalizedOutput(pipeline),
         effectiveWorkerLimit(pipeline.project).value,
-        resolveStageTestGuidance(undefined, pipeline),
+        resolveStageTestGuidance(),
       );
       const prompt = restartStagePrompt(stagePrompt, attempt);
       /* The retried attempt supersedes its predecessor's round (issue #383):
@@ -17973,7 +17980,15 @@ async function acceptHead(
   };
   pipeline.reviewAcceptances = [...(pipeline.reviewAcceptances ?? []), acceptance];
   pipeline.reviewPending = pending;
-  await advancePipeline(pipeline, fixStage, ports, fix, true);
+  const policy = pipeline.publishAfterReview && !pending.terminalRecheck && passPublicationPolicy(pipeline, fixStage, fix);
+  if (policy) {
+    // Defer execution to the same committing cursor as an ordinary pass.
+    // The exact acceptance above prevents the replay from parking again.
+    pipeline.cursor = { stageId: fixStage.id, state: "committing", activatedBy: fix.activatedBy, input: fix.input };
+    pipeline.state = "running";
+    pipeline.stateDetail = "accepted head awaiting publication";
+    ports.scheduleTick?.(0);
+  } else await advancePipeline(pipeline, fixStage, ports, fix, true);
   delete pipeline.reviewPending;
   recordHandLaunch(pipeline, actor, acceptance.at);
   return { pipeline, reviewAcceptance: acceptance, replayed: false };

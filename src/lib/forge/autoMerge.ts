@@ -142,10 +142,10 @@ function checkedRepairOf(pipeline: Pipeline, review: PipelineStageAttempt): bool
     || !operation.result?.ok || operation.result.remote !== "published" || operation.epoch !== pipeline.delivery?.epoch
     || operation.sha !== pipeline.lastPassedCommit || pipeline.publishedCommit !== operation.sha || operation.result.sha !== operation.sha) return false;
   let head = operation.sha;
-  let worker = pipeline.runs.flatMap(run => run.attempts).findLast(attempt =>
+  let worker: PipelineStageAttempt | undefined = pipeline.runs.flatMap(run => run.attempts).findLast(attempt =>
     !attempt.historical && attempt.state === "passed" && attempt.repairedHeadSha === head);
   for (let n = 0; n < 2; n++) {
-    const from = worker?.publicationRepairFrom;
+    const from: PipelineStageAttempt["publicationRepairFrom"] = worker?.publicationRepairFrom;
     if (!worker || worker.state !== "passed" || worker.historical || worker.repairedHeadSha !== head || !from?.finalHead) return false;
     head = from.finalHead;
     worker = pipeline.runs.find(run => run.stageId === from.stageId)?.attempts.find(attempt => attempt.n === from.attempt);
@@ -202,6 +202,8 @@ function reviewHasReadOnlySuffix(pipeline: Pipeline, stage: PipelineStage): bool
  */
 export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipeline.merge?.prNumber)): boolean {
   if (pipeline.state !== "completed") return false;
+  if (pipeline.publishAfterReview && (pipeline.delivery?.operation?.policy === "light"
+    || pipeline.delivery?.untestedSha || hasExplicitReviewHeadMismatch(pipeline))) return false;
   let reviewed = false;
   let implementedHeadCovered = !pipeline.proactiveTaskIds?.length;
   for (const stage of pipeline.stages) {

@@ -1,3 +1,4 @@
+import { ownedTestCleanupRefusal } from "./touched-test-output";
 import { retainForegroundCheckTiming } from "../src/lib/recordedChecks/timing";
 // One background recorder, any number of resumable foreground waits. Admission
 // and descendant cleanup remain with the unmodified command path in gate-slot.
@@ -113,7 +114,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     const child = spawn("bash", [path.join(import.meta.dir, "gate-slot.sh"), ...command], {
       stdio: ["ignore", fd, "pipe"],
       env: { ...process.env, LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
-        ...(recordPass ? { LLV_GATE_RUNNER: "off", LLV_GATE_RECORD_STEP: runId,
+        ...(recordPass ? { LLV_GATE_RECORD_STEP: runId,
           LLV_OWNED_RUN_COMPLETION_RECEIPT: receipt, LLV_OWNED_RUN_COMPLETION_TOKEN: token } : {}),
         LLV_GATE_TIMING_DIRECTORY: dir, LLV_GATE_TIMING_DIRECTORY_IDENTITY: physical(dir),
         LLV_GATE_RECORD_WAIT_REQUEST: recorder ? waitOnly : undefined,
@@ -207,15 +208,18 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
       dispatch: fs.existsSync(path.join(dir, "running")) || report || reports.length ? "started" : "not-started" } satisfies Terminal);
   }
   retainForegroundCheckTiming(dir, closedQueueSpans(queueTiming));
+  // Never publish a reusable pass before the terminal exit is durable.
+  publishGateExit(dir, code);
   if (recordPass && confirmed && code === 0 && !wrapperSignal && !cancellation && custodyClock() < deadlineUptimeMs) {
     try {
       // The comparator can return zero with a partial verdict. A missing,
       // oversized or ambiguous log never supplies a reusable result.
-      if (fs.readFileSync(receipt, "utf8") === token && fs.statSync(log).size <= 8 * 1024 * 1024
-        && !/touched-tests: warning:|deferred to|no verdict|missing cleanup receipt/i.test(fs.readFileSync(log, "utf8"))) recordPass(runId);
+      if (fs.readFileSync(receipt, "utf8") === token && fs.statSync(log).size <= 8 * 1024 * 1024) {
+        const output = fs.readFileSync(log, "utf8");
+        if (!ownedTestCleanupRefusal(output) && !/touched-tests: warning:|deferred to|no verdict/i.test(output)) recordPass(runId);
+      }
     } catch { /* Optional evidence. A failed write must leave the check usable. */ }
   }
-  publishGateExit(dir, code);
   return code;
 }
 

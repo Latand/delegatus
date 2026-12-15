@@ -101,7 +101,7 @@ export async function fixture(prelaunchPrefix?: "unrecorded" | "hooks-off" | "fo
     savePipelines([original]);
   }
   await tickPipelines([], h.ports); await tickPipelines([], h.ports);
-  expect(current().cursor, current().stateDetail ?? "").toMatchObject({ stageId: "build", state: "running" });
+  expect(current().cursor, current().stateDetail ?? "").toMatchObject({ stageId: stageList[0]!.id, state: "running" });
   const commit = async (text: string) => {
     fs.writeFileSync(path.join(lane, "file.txt"), `${text}\n`);
     await git(lane, "add", "file.txt"); await git(lane, "commit", "-m", text);

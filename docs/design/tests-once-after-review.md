@@ -44,8 +44,8 @@ Per lane with one fix round, then:
 - **Full pre-push runs.** One per head-changing pass: the build, then each fix.
   Each run happens before the review that judges that head.
 - **In-stage runs.** Whatever the builder and each fixer run by hand. These
-  wait for machine windows; lane 0102d2b9's first fix attempt stopped to ask
-  for a test window (§2.3).
+  wait for machine windows. The first fix attempt in one observed lane
+  stopped to request a test window (§2.3).
 - **Hosted runs.** Required checks on every push to a PR into main:
   `typecheck`, `privacy-publication`, `privacy-tracker-audit` and
   `runtime-gate`, with strict up-to-date branches (branch protection read on
@@ -166,7 +166,12 @@ Keep the existing publisher, admission, deadline retries and repair budget.
 A reservation identifies its plan. Interim delivery runs privacy only,
 with no whitespace, lint, type or test step. The final publication uses
 the normal project plan even when the interim remote already has the SHA.
-A light receipt cannot satisfy a full reservation.
+A light receipt cannot satisfy a full reservation. For repositories without
+a prepared hook, the controller runs its installed added-line and commit
+privacy scanner, requires a clean checkout still at the accepted revision,
+and uses `git push --no-verify` for that interim transfer alone. A missing
+scanner or failed check blocks the transfer. Full transfers use the native
+hook. The merge queue controls when a draft becomes ready.
 
 ### 3.5 Hosted CI
 
@@ -218,8 +223,8 @@ start a review.
 ### 4.2 A reviewer on a head that later changes
 
 - **The head moves during the review.** The read-only settlement refuses it
-  (`git.ts:1085`, `:1099`), and slice 1 adds the explicit head comparison. The
-  review re-runs on the new head.
+  (`git.ts:1085`, `:1099`). The lane parks with the expected and observed heads
+  for reconciliation before the next review.
 - **A fix after a passing review.** This only happens through a later gate's
   fail edge. That gate re-reviews its own scope, and publication waits for the
   lane's last gate (§3.1).
@@ -250,7 +255,9 @@ effect. The publication reservation is fenced (`queuePipelinePublication`,
 
 ### 4.4 Early publication
 
-The creator, project seat or operator can request early publication. Use
+The creator, project seat or operator can request early publication through
+`pipeline_action publish-early`. An ordinary `publish` request during an
+active review uses the same policy. Use
 the same interim policy as a Cloud handoff. Keep the untested marker on
 the draft until the full checks for its final head succeed.
 
@@ -281,7 +288,7 @@ Acceptance:
 §3.1. The reservation carries the plan (`light` or `full`), and the publisher
 selects privacy alone for `light` (`git.ts:2829`, `:2900`, `:2471`). The
 Cloud start path (`engine.ts:10878-10891`) reserves a light interim
-publication. An interim draft becomes ready after the final publication.
+publication. The final publication clears the draft’s untested marker.
 
 Acceptance:
 - Lane `build → review(fail) → fix → review(pass)` on a bare remote: the

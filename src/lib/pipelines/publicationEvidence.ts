@@ -9,7 +9,7 @@ export function settledPublicationForHead(pipeline: Pipeline, sha: string, polic
   const operation = delivery?.operation;
   const result = operation?.result;
   return delivery?.ownerId === pipeline.id && operation?.state === "settled"
-    && (operation.policy ?? "full") === policy
+    && (operation.policy ?? (pipeline.publishAfterReview ? undefined : "full")) === policy
     && operation.epoch === delivery.epoch && operation.sha === sha
     && result?.ok === true && result.remote === "published" && result.sha === sha
     ? result : null;

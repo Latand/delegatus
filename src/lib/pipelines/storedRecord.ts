@@ -855,6 +855,8 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
   const operation = delivery.operation;
   const operationValid = !operation || (typeof operation.id === "string" && typeof operation.sha === "string"
     && (operation.policy === undefined || operation.policy === "light" || operation.policy === "full")
+    && (operation.executor?.draftNumber === undefined || operation.policy === "light"
+      && Number.isSafeInteger(operation.executor.draftNumber) && operation.executor.draftNumber > 0)
     && Number.isSafeInteger(operation.epoch) && operation.epoch === delivery.epoch
     && (operation.fence === undefined || (typeof operation.fence === "string" && /^[0-9a-f]{64}$/.test(operation.fence)))
     && (operation.app403Deadline === undefined || typeof operation.app403Deadline === "string" && Number.isFinite(Date.parse(operation.app403Deadline)))

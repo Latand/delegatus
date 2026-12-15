@@ -3,6 +3,7 @@ import { current, fixture, isolatePublicationGit, stages } from "./publicationRe
 import { reconcileDraftLabel } from "./stagePullRequest";
 import { withDeliveryPublicationDetail } from "./store";
 import { settledPublicationForHead } from "./publicationEvidence";
+import { realExec } from "@/lib/workflows/provision";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 
 isolatePublicationGit();
@@ -44,6 +45,8 @@ test("settlement records the exact input tree and merge eligibility reads the du
     expect(review).toMatchObject({ reviewHeadSha: f.sha, reviewTreeSha: tree });
     expect(lane.lastPassedCommit).toBe(f.sha);
     expect(mergeEligible(lane)).toBe(true);
+    review.reviewHeadSha = "f".repeat(40);
+    expect(mergeEligible(lane)).toBeFalse();
     delete review.reviewHeadSha;
     delete review.reviewTreeSha;
     expect(mergeEligible(lane)).toBe(true);
@@ -93,6 +96,42 @@ test.each([1, 2])("the last pass alone publishes with a review budget of %i", as
     expect(current().publishedCommit).toBe(final);
     expect(await f.git(f.remote, "rev-parse", branch)).toBe(final);
     expect(current().delivery!.target.pr).toBe(17);
+  } finally { f.close(); }
+}, 30_000);
+
+test("internal lanes finish locally, even after the last review", async () => {
+  const f = await fixture(undefined, stages, "new");
+  try {
+    const row = current();
+    row.publication = "internal";
+    savePipelines([row]);
+    const pushes = observePush(f);
+    const sha = await f.commit("local implementation");
+    await f.finish();
+    await tickPipelines([], f.h.ports);
+    await f.finish(2);
+    expect(current().state, current().stateDetail ?? "").toBe("completed");
+    expect(current().lastPassedCommit).toBe(sha);
+    expect(current().delivery?.operation).toBeUndefined();
+    expect(pushes()).toEqual([]);
+  } finally { f.close(); }
+}, 30_000);
+
+test("a conflict refresh leaves its merger cursor before a single final publication", async () => {
+  const f = await fixture(undefined, [{ ...stages[0]!, id: "refresh" }, stages[1]!], "new");
+  try {
+    const row = current();
+    row.refreshOf = { pipelineId: "prior-lane", base: row.baseRef };
+    savePipelines([row]);
+    const pushes = observePush(f);
+    const sha = await f.commit("resolution");
+    await f.finish();
+    expect(current().cursor?.stageId, current().stateDetail ?? "").toBe("review");
+    expect(pushes()).toEqual([]);
+    await tickPipelines([], f.h.ports);
+    await f.finish(2);
+    expect(pushes()).toEqual([`full ${sha}`]);
+    expect(current().state).toBe("completed");
   } finally { f.close(); }
 }, 30_000);
 
@@ -163,6 +202,36 @@ test("two failed final repairs exhaust the durable budget with the hook diagnost
   } finally { f.close(); }
 }, 30_000);
 
+test("a comparator deadline retains the reviewed head and retry across a process restart", async () => {
+  const f = await reviewing();
+  try {
+    f.h.ports.now = () => "2026-11-06T10:00:00.000Z";
+    const pushes = observePush(f, `echo 'pre-push: touched tests' >&2
+echo 'touched-tests: no verdict: head: test run exceeded its 15 minute budget; 58 of 70 files completed; nothing was judged' >&2
+echo 'pre-push: touched tests: failed (75)' >&2
+exit 75`);
+    await f.finish(2);
+    const lane = current();
+    expect(lane.publicationRecovery?.[f.sha]?.history[0]).toMatchObject({
+      cause: "infrastructure-deadline", retryAt: "2026-11-06T10:01:00.000Z",
+    });
+    const reopened = await realExec(process.execPath, ["-e", `
+      const { loadPipelines } = await import("./src/lib/pipelines/store.ts");
+      const lane = loadPipelines()[0];
+      console.log(JSON.stringify([lane.publishAfterReview, lane.delivery.operation, lane.publicationRecovery]));
+    `], process.cwd(), { ...process.env }, { timeoutMs: 30_000 });
+    expect(reopened.code, reopened.stderr).toBe(0);
+    expect(JSON.parse(reopened.stdout)).toEqual([true, lane.delivery!.operation, lane.publicationRecovery]);
+    observePush(f);
+    f.h.ports.now = () => "2026-11-06T10:01:00.000Z";
+    await tickPipelines([], f.h.ports);
+    expect(current().publishedCommit, current().stateDetail ?? "").toBe(f.sha);
+    expect(pushes()).toEqual([`full ${f.sha}`, `full ${f.sha}`]);
+    expect(current().runs[1]!.attempts).toHaveLength(1);
+    expect(current().publicationProducerRepairs).toBeUndefined();
+  } finally { f.close(); }
+}, 45_000);
+
 function observePrivacy(f: Awaited<ReturnType<typeof fixture>>) {
   const calls: string[][] = [];
   const execute = f.h.ports.exec;
@@ -190,17 +259,34 @@ test("early publication is authorized, privacy checked and cannot satisfy final 
     await tickPipelines([], f.h.ports);
     const interim = current();
     expect(interim.delivery?.operation?.result).toMatchObject({ ok: true, remote: "published" });
-    expect(pushes()).toEqual([`light ${f.sha}`]);
+    expect(pushes()).toEqual([]);
     expect(privacy).toHaveLength(1);
+    expect(interim.delivery?.operation?.policy).toBe("light");
+    expect(await f.git(f.remote, "rev-parse", interim.delivery!.target.branch)).toBe(f.sha);
     expect(privacy[0]).toContain("--added-lines");
     expect(interim.delivery?.target.pr).toBe(17);
     expect(withDeliveryPublicationDetail(interim).stateDetail).toContain("not tested yet");
     expect(settledPublicationForHead(interim, f.sha)).toBeNull();
     await f.finish(2);
     expect(current().state, current().stateDetail ?? "").toBe("completed");
-    expect(pushes()).toEqual([`light ${f.sha}`, `full ${f.sha}`]);
+    expect(pushes()).toEqual([`full ${f.sha}`]);
     expect(settledPublicationForHead(current(), f.sha)).toMatchObject({ remote: "published" });
-    expect(withDeliveryPublicationDetail(current()).stateDetail).not.toContain("not tested yet");
+    expect(withDeliveryPublicationDetail(current()).stateDetail ?? "").not.toContain("not tested yet");
+  } finally { f.close(); }
+}, 30_000);
+
+test("interim privacy refusal prevents both remote transfer and draft creation", async () => {
+  const f = await reviewing();
+  try {
+    const execute = f.h.ports.exec;
+    f.h.ports.exec = async (command, args, ...rest) => args[0]?.endsWith("privacy-publication-gate.ts")
+      ? { code: 1, stdout: "", stderr: "publication refused" } : execute(command, args, ...rest);
+    const request = await rawPatchPipeline(current().id, { action: "publish-early" }, f.h.ports);
+    expect(request.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current().delivery?.operation?.result).toMatchObject({ ok: false });
+    expect(current().delivery?.target.pr).toBeUndefined();
+    expect(await f.git(f.remote, "branch", "--list", current().branch)).toBe("");
   } finally { f.close(); }
 }, 30_000);
 
@@ -214,7 +300,9 @@ test("a Cloud successor receives a light push before it can start", async () => 
     const privacy = observePrivacy(f);
     const sha = await f.commit("implementation");
     await f.finish();
-    expect(pushes(), current().stateDetail ?? "").toEqual([`light ${sha}`]);
+    expect(pushes(), current().stateDetail ?? "").toEqual([]);
+    expect(current().delivery?.operation?.policy).toBe("light");
+    expect(await f.git(f.remote, "rev-parse", current().delivery!.target.branch)).toBe(sha);
     expect(privacy).toHaveLength(1);
     expect(current().publishedCommit).toBe(sha);
     expect(current().cursor?.stageId).toBe("review");

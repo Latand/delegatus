@@ -1181,6 +1181,8 @@ export type PipelineDelivery = {
     app403Deadline?: string;
     state: "pending" | "running" | "settled";
     executor?: { pid: number; identity: string | null; lock: string; lockIdentity?: string; finished?: boolean;
+      /** Exact draft verified alongside the executor's interim result. */
+      draftNumber?: number;
       /** Current child's execution limit; its private ledger credits admission
           waits even when the Viewer generation has exited. */
       command?: { deadline: string; waitRoot: string };

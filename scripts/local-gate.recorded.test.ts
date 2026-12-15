@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { publicationCheckBinding } from "../src/lib/git/publicationCheckReceipt";
 import { ciPublicationPlan, gatePlan } from "./gate-plan";
 import { createHookFixture } from "./local-gate.fixture";
 import { recordedPublicationStep, stepPasses } from "./local-gate";
@@ -18,8 +19,10 @@ function setup() {
   writeFileSync(f.writablePath("example.ts"), "export const value = 2;\n");
   f.git("add", "example.ts");
   f.git("commit", "-m", "change");
-  const env = { ...f.env, PATH: f.git("--exec-path").toString().trim() + path.delimiter + f.env.PATH,
+  const env: NodeJS.ProcessEnv = { ...f.env, PATH: f.git("--exec-path").toString().trim() + path.delimiter + f.env.PATH,
     NODE_OPTIONS: "--max-old-space-size=11264", LC_CTYPE: "C.UTF-8" };
+  for (const key of ["LLV_GATE_PLAN_HANDOFF", "LLV_GATE_PUSH_HEAD", "LLV_GATE_CANONICAL_TOOLS", "LLV_GATE_CANONICAL_COMPARATOR",
+    "LLV_GATE_PUBLICATION_RECEIPT", "LLV_GATE_PUBLICATION_POLICY", "LLV_GATE_RECORD_STEP"]) delete env[key];
   const graph = gatePlan(f.dir, { profile: "pre-push" }, env);
   return { ...f, env, base: graph.base, steps: graph.checks.map(check => check.step) };
 }
@@ -29,6 +32,9 @@ test("a privacy-only reservation leaves every other publication check outstandin
   expect(ciPublicationPlan(f.dir, undefined, f.env, true).checks.map(row => row.step.name)).toEqual(["privacy"]);
   expect(ciPublicationPlan(f.dir, undefined, f.env).checks.map(row => row.step.name)).toEqual(["privacy", "publication whitespace"]);
   expect(f.steps.map(step => step.name)).toContain("touched tests");
+  const binding = { LLV_GATE_PUBLICATION_EPOCH: "1", LLV_GATE_PUBLICATION_ID: "draft", LLV_GATE_PUBLICATION_FENCE: "owned",
+    LLV_GATE_PUBLICATION_REF: "refs/heads/lane", LLV_GATE_PUBLICATION_REMOTE_HEAD: "0".repeat(40), LLV_GATE_PUSH_HEAD: "a".repeat(40) };
+  expect(publicationCheckBinding({ ...binding, LLV_GATE_PUBLICATION_POLICY: "light" })).not.toBe(publicationCheckBinding(binding));
 }, 30_000);
 
 test("only complete, exact recorded checks cover the hook, including current privacy data", () => {
@@ -45,6 +51,8 @@ test("only complete, exact recorded checks cover the hook, including current pri
   expect(open().reused(privacy)).toBeFalse();
   finish("b".repeat(64));
   expect(open().reused(privacy)).toBeTrue();
+  expect(stepPasses(f.dir, f.base, f.steps, () => {}, { ...env, LLV_GATE_PUSH_HEAD: "f".repeat(40) }).reused(privacy)).toBeFalse();
+  expect(stepPasses(f.dir, "d".repeat(40), f.steps, () => {}, env).reused(privacy)).toBeFalse();
   expect(stepPasses(f.dir, f.base, f.steps, () => {}, { ...env, LLV_PRIVACY_KNOWN_VALUES: "changed" }).reused(privacy)).toBeFalse();
   const directory = path.join(f.dir, ".git/delegatus-gate/passes");
   for (const name of readdirSync(directory)) writeFileSync(path.join(directory, name), "{}");
@@ -55,18 +63,34 @@ test("only complete, exact recorded checks cover the hook, including current pri
   expect(open().reused(privacy)).toBeFalse();
 }, 30_000);
 
+test("a different compiler or invocation cannot inherit a recorded type pass", () => {
+  const f = setup();
+  const tools = f.writablePath(".git/fixture-tools");
+  mkdirSync(tools);
+  const executable = f.writablePath(".git/fixture-tools/bunx");
+  writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const env = { ...f.env, PATH: f.env.PATH!.replace(path.delimiter, path.delimiter + tools + path.delimiter) };
+  const types = f.steps.find(item => item.name === "types")!;
+  expect(recordedPublicationStep(f.dir, [...types.command, "--skipLibCheck"], env)).toBeUndefined();
+  const finish = recordedPublicationStep(f.dir, types.command, env)!;
+  finish("d".repeat(64));
+  expect(stepPasses(f.dir, f.base, f.steps, () => {}, env).reused(types)).toBeTrue();
+  writeFileSync(executable, "#!/bin/sh\nexit 1\n");
+  expect(stepPasses(f.dir, f.base, f.steps, () => {}, env).reused(types)).toBeFalse();
+}, 30_000);
+
 test("recorded types, added-line privacy and the complete comparator survive a new hook process", () => {
   const f = setup();
   const logs = mkdtempSync(path.join(tmpdir(), "check-logs-"));
   directories.push(logs);
-  const ids = [];
+  const ids: string[] = [];
   for (const name of ["types", "privacy", "touched tests"]) {
     const step = f.steps.find(item => item.name === name)!;
     const log = path.join(logs, name + ".log");
     const result = spawnSync(process.execPath, [path.join(root, "scripts/gate-wait.ts"), "--record", log, ...step.command],
       { cwd: f.dir, env: f.env, encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
-    expect(readFileSync(log + ".gate/exit", "utf8").trim()).toBe("0");
+    expect(readFileSync(log + ".gate/exit", "utf8").trim(), readFileSync(log, "utf8").slice(-500)).toBe("0");
     const id = /runId=([a-f0-9]{64})/.exec(result.stdout)?.[1];
     expect(id).toBeDefined();
     ids.push(id!);
@@ -75,7 +99,7 @@ test("recorded types, added-line privacy and the complete comparator survive a n
   const before = f.calls().length;
   const first = push();
   expect(first.status, first.stderr).toBe(0);
-  for (const id of ids) expect(first.stderr).toContain("runId=" + id);
+  for (const id of ids) expect(first.stderr, first.stderr).toContain("runId=" + id);
   expect(f.calls().slice(before).map(call => call.args[0])).toEqual(["scripts/eslint-changes.ts"]);
   writeFileSync(f.writablePath("example.ts"), "export const value = 3;\n");
   f.git("add", "example.ts");

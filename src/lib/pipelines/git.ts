@@ -2231,11 +2231,8 @@ export function pipelinePublicationFence(pipeline: Pipeline): string {
 }
 
 /**
- * Publishes the accepted pipeline revision so the review layer can fence on the
- * exact revision it reviews. The orchestrator owns this step: a builder that
- * commits a usable head without pushing it must still hand off
- * deterministically, and every review round fences on `origin/<branch>`
- * (captureReviewHead), so a branch nobody published strands the handoff.
+ * Publish the exact accepted revision for a final check or a Cloud handoff.
+ * Retained lanes also publish before each local review.
  *
  * The accepted SHA is an input, never re-derived here, and the push source is
  * that immutable object rather than `refs/heads/<branch>`. A branch ref is a
@@ -2570,6 +2567,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         const draft = await ensureStagePullRequest(snapshot, producer, fencedExec, result.sha, undefined,
           { authorize: () => { revalidate(); return !abort.signal.aborted; } });
         if (!draft.ok) result = { ok: false, error: draft.error };
+        else if (snapshot.delivery!.target.pr === undefined) result = { ok: false, error: "early publication requires a verified draft" };
         else draftNumber = snapshot.delivery!.target.pr;
       }
       // A refusal of a head that changes nothing cannot be the stage's doing.
@@ -2605,6 +2603,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       const current = tx.get(pipeline.id);
       if (current?.delivery?.operation?.id === reservation.operationId
         && current.delivery.epoch === reservation.pipeline.delivery!.epoch && current.delivery.operation.executor) {
+        if (draftNumber !== undefined) current.delivery.operation.executor.draftNumber = draftNumber;
         current.delivery.operation.executor.result = result;
         current.delivery.operation.executor.finished = true;
         tx.put(current);
@@ -2706,17 +2705,23 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       const phaseTimings = retained?.phaseTimings;
       // An interim push can already have placed the final SHA on the remote.
       // A matching ref alone cannot attest to a later full run.
-      const result: PipelinePublishResult = remote.sha === operation.sha
-        && (!operation.policy || retained?.ok && (retained.remote === "published" || retained.uncertain))
+      const draftNumber = current.delivery.operation.executor?.draftNumber;
+      const draftConfirmed = operation.policy !== "light"
+        || (operation.sha === current.baseRef && current.delivery.target.pr === undefined)
+        || draftNumber !== undefined && (current.delivery.target.pr === undefined || current.delivery.target.pr === draftNumber);
+      const confirmed = !current.publishAfterReview || operation.policy && retained?.ok
+        && retained.remote === "published" && retained.sha === operation.sha && draftConfirmed;
+      const result: PipelinePublishResult = remote.sha === operation.sha && confirmed
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
         : retained
           ? { ok: false, error: failure ? publicationFailureDetail(failure)
+            : retained.ok && !confirmed ? "publication interrupted before its checks and delivery were confirmed"
             : retained.ok ? "publication did not leave its accepted head on the remote; the executor completed without confirmation"
               : redactBounded(redactPublicationText(retained.error), 4500),
             ...(failure ? { failure } : {}), ...(!retained.ok && retained.outcome ? { outcome: retained.outcome } : {}),
             ...(phaseTimings ? { phaseTimings } : {}) }
           : { ok: false, error: "interrupted publication did not leave its accepted head on the remote" };
-      if (!result.ok && (!retained || (retained.ok && retained.uncertain))) result.outcome = "not-landed";
+      if (!result.ok && (!retained || (retained.ok && (retained.uncertain || !draftConfirmed)))) result.outcome = "not-landed";
       const attempt = current.runs.find((run) => run.stageId === current.cursor?.stageId)?.attempts.at(-1);
       const publicationPark = current.stateDetail?.startsWith("publishing the passed stage:") === true
         || current.stateDetail?.startsWith("the worktree moved ") === true
@@ -2737,7 +2742,10 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       current.delivery.operation = { ...current.delivery.operation, state: "settled", result };
       if (result.ok) {
         current.publishedCommit = operation.sha;
-        if (operation.policy === "light") current.delivery.untestedSha = operation.sha;
+        if (operation.policy === "light") {
+          current.delivery.untestedSha = operation.sha;
+          if (draftNumber !== undefined) current.delivery.target.pr = draftNumber;
+        }
       }
       else if ((current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
         && current.lastPassedCommit === operation.sha) current.stateDetail = result.error;
@@ -2959,8 +2967,8 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   let privacySlot: PublicationPrivacySlot | undefined;
   try {
     if (light && !receiptFile) {
-      // Projects without the prepared hook still get the installed privacy
-      // scanner. Their native hook receives the same light policy.
+      // An unversioned native hook cannot select privacy alone. Run the
+      // installed scanner against the accepted checkout before transport.
       const scanner = path.join(canonicalRoot, "scripts/privacy-publication-gate.ts");
       const checked = await exec(canonicalRuntime, [scanner, "--repository", pipeline.worktreeDir, "--base", pipeline.baseRef,
         "--require-known-values", "--check-commits", "--added-lines"], pipeline.worktreeDir, pushEnv, { timeoutMs: budget.ms });
@@ -3038,7 +3046,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
       pushEnv.LLV_GATE_PUSH_DEADLINE = String(publicationHookDeadline(transportBudgetMs, Date.now()));
     }
     const transportStarted = performance.now();
-    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms,
+    // Only the successful standalone scan above authorizes bypass of an
+    // unversioned hook. Prepared and final pushes always retain their hook.
+    push = await exec("git", ["push", ...(light && !receiptFile ? ["--no-verify"] : []), pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms,
       ...(privacySlot ? { additionalInheritedFds: [privacySlot.fd] } : {}) });
     phaseTimings.transportMs = Math.max(0, Math.round(performance.now() - transportStarted));
   } finally {

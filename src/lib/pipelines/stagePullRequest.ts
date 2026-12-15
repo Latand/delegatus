@@ -224,6 +224,12 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     && pipeline.lastPassedCommit === proofTarget.lastPassedCommit
     && pipeline.publishedCommit === acceptedHead && !!settledPublicationForHead(pipeline, acceptedHead, interim ? "light" : "full")
     && (recovery.authorize?.() ?? true);
+  const verifyMarker = async (number: number): Promise<StagePullRequestResult> => {
+    if (!reconcileLabel) return { ok: true };
+    const marker = await reconcileDraftLabel(repository, number, acceptedHead, interim, pipeline.worktreeDir, exec, ownsPublication);
+    if (marker.ok && !interim) delete delivery.untestedSha;
+    return marker;
+  };
   const gitProvesPublication = async (staleHead?: string, staleHeadIsAncestor = false): Promise<boolean> => {
     if (!ownsPublication()
       || !/^[0-9a-f]{40}$/.test(acceptedHead)
@@ -285,7 +291,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     // A stale PR head can remain unchanged across every retry. If the exact
     // published branch and its ancestry already prove the delivery, hand the
     // result to the Git-evidence path without spending the retry budget.
-    if (found.staleHead) {
+    if (!reconcileLabel && found.staleHead) {
       const proven = await gitProvesPublication(found.staleHead);
       if (proven || !ownsPublication()) return found;
     }
@@ -471,12 +477,16 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
             const checked = await inspectPullRequestText("title/body", text);
             if (!checked.ok) return checked;
           }
+          const marker = await verifyMarker(existing.number);
+          if (!marker.ok) return marker;
           delivery.target.pr = existing.number;
           attempt.error = inspection.error;
           delete attempt.pullRequestInspection;
           return { ok: true };
         }
         if ((incomplete && !pendingRefresh) || alreadyUpdated) {
+          const marker = await verifyMarker(number!);
+          if (!marker.ok) return marker;
           delivery.target.pr = number!;
           if (incomplete) attempt.error = `pull request publication privacy gate inspection-error: existing PR inputs ${JSON.stringify({
             body: typeof found.body === "string" ? "available" : "missing", title: typeof found.title === "string" ? "available" : "missing" })}`;
@@ -514,11 +524,8 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         if (refresh) delete delivery.pendingPullRequestRefresh;
       } finally { await fs.rm(directory, { recursive: true, force: true }); }
     }
-    if (reconcileLabel) {
-      const marker = await reconcileDraftLabel(repository, number, acceptedHead, interim, pipeline.worktreeDir, exec, ownsPublication);
-      if (!marker.ok) return marker;
-      if (!interim) delete delivery.untestedSha;
-    }
+    const marker = await verifyMarker(number);
+    if (!marker.ok) return marker;
     delivery.target.pr = number;
     delete delivery.pendingFirstPullRequest;
     if (refresh) delete delivery.pendingPullRequestRefresh;
@@ -558,6 +565,9 @@ export async function reconcileDraftLabel(repository: string, number: number, he
       if (interim) {
         // Creation without --force preserves any existing repository label.
         await call(["label", "create", marker, "--repo", repository, "--color", "FBCA04"]);
+        status = await read();
+        if (!status?.draft) return refused;
+        if (status.labelled) return { ok: true };
       }
       await call(["pr", "edit", String(number), "--repo", repository, interim ? "--add-label" : "--remove-label", marker]);
       status = await read();
