@@ -184,6 +184,7 @@ linuxTest("does not attribute a live Git process in a nested repository to the l
     fs.writeFileSync(path.join(nested, "object.txt"), "nested object\n");
     const sha = await box.git(nested, "hash-object", "-w", "object.txt");
     child = spawn("git", ["cat-file", "--batch-check"], { cwd: nested, stdio: ["pipe", "pipe", "inherit"] });
+    if (!child.stdin || !child.stdout) throw new Error("Missing Git fixture pipes");
     child.stdin.write(`${sha}\n`);
     const [reply] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
     expect(reply.toString()).toContain(`${sha} blob`);
