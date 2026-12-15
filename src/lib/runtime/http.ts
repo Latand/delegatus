@@ -26,6 +26,7 @@ import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { readRuntimeSession, isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { parseRuntimeCommand, parseRuntimeCommandSubject } from "./commands";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
+import { canRecoverIdleCodexSend } from "@/lib/agentState/control";
 import { runtimePresentationReceipt, terminalRetryOperationId, type RuntimeOperationCommand, type RuntimeOperationKind } from "./contracts";
 import { runtimeEventsEnabled, runtimeEventsRolledBack, structuredHostsEnabled, RUNTIME_PLANE_ABSENT } from "./flags";
 import { readEvidence, type Evidence } from "./evidence";
@@ -315,7 +316,9 @@ async function dispatchRuntimeCommand(
       try { session = await readRuntimeSession(client, { conversationId: command.conversationId }); }
       catch { session = null; }
       const specific = command.kind === "inject" || command.policy === "idle-only" || command.policy === "replace-turn";
-      if (specific || session?.sessionKey.engine === "codex") {
+      const recoverIdle = command.kind === "send" && command.policy === "idle-only" && command.turnId === null
+        && canRecoverIdleCodexSend(session);
+      if (!recoverIdle && (specific || session?.sessionKey.engine === "codex")) {
         const idle = command.turnId === null && (command.kind === "inject" || command.policy === "idle-only");
         if (!session || session.host !== "hosted" || session.sessionKey.engine !== "codex"
           || (idle ? session.turn !== "idle" || session.activeTurnId !== null

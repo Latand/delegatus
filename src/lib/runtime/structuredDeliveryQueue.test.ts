@@ -1574,12 +1574,12 @@ test("a Codex thread/read timeout retries within the bounded drain", async () =>
   ]);
 });
 
-test("an exhausted thread/read budget stays queued for automatic delivery", async () => {
+test("a host using send for untargeted steering retries thread/read under the original key", async () => {
   const transitions: Array<[string, string, string | null | undefined]> = [];
-  let attempts = 0;
+  const attempts: string[] = [];
   let retries = 0;
-  const slowHost = host(async () => {
-    attempts += 1;
+  const slowHost = host(async entry => {
+    attempts.push(entry.id);
     throw new Error("Codex app-server request timed out: thread/read");
   });
   slowHost.health = async () => ({ ...idleState(), status: "active", activeTurnRef: "turn-slow-read" });
@@ -1602,7 +1602,7 @@ test("an exhausted thread/read budget stays queued for automatic delivery", asyn
 
   await queue.drain();
 
-  expect(attempts).toBe(2);
+  expect(attempts).toEqual(["op-slow-read-retry", "op-slow-read-retry"]);
   expect(retries).toBe(1);
   expect(transitions).toEqual([
     ["op-slow-read-retry", "delivering", deliveringOwner],

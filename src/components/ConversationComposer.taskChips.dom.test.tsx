@@ -63,6 +63,8 @@ function structuredView(conversationId: string): RuntimeSessionView {
       conversationId,
       hostKind: "codex-app-server",
       host: "hosted",
+      turn: "idle",
+      activeTurnId: null,
       capabilities: { imageInput: { supported: true }, runtimeSettings: { perTurnEffort: false, perTurnModel: false } },
       recentReceipts: [],
     },
@@ -455,7 +457,7 @@ test("a seat rotation is observed after the identity TTL even when the chip list
 
 for (const refused of [false, true]) {
   test(`parallel ask carries task references and ${refused ? "restores a refused snapshot" : "keeps later chips"}`, async () => {
-    installConversationComposerRuntimeForTests({ useRuntimeView: (file) => ({ ...structuredView(file.conversationId!), session: { ...structuredView(file.conversationId!).session, turn: "running" } }) as RuntimeSessionView });
+    installConversationComposerRuntimeForTests({ useRuntimeView: (file) => ({ ...structuredView(file.conversationId!), session: { ...structuredView(file.conversationId!).session, turn: "running", activeTurnId: "task-turn" } }) as RuntimeSessionView });
     publishSeatProject(COMPOSING, "atlas");
     let resolveGhost!: (response: Response) => void;
     let ask: { text: string } | null = null;

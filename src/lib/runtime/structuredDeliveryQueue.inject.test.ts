@@ -518,6 +518,18 @@ test("a missing receiver capability cannot turn explicit steering into a send", 
   expect([run.steers, run.interrupts, run.sends]).toEqual([[], [], []]);
 });
 
+test("a steer timeout leaves the targeted input uncertain without replay", async () => {
+  const run = operatorQueue("steer-if-active", "turn-A", "turn-A");
+  Object.assign(run.host, { steer: async (entry: QueueEntry) => {
+    run.steers.push(entry);
+    throw new Error("Codex app-server request timed out: thread/read");
+  } });
+  await run.create().drain();
+  expect(run.steers).toMatchObject([{ id: "send-one", expectedTurnId: "turn-A" }]);
+  expect(run.transitions.map(row => row.status)).toEqual(["delivering", "uncertain"]);
+  expect([run.interrupts, run.sends]).toEqual([[], []]);
+});
+
 test("steering uses the target and operation from admission and cannot fall back to a turn start", async () => {
   const run = operatorQueue("steer-if-active", "turn-A", "turn-A");
   await run.create().drain();

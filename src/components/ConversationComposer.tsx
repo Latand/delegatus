@@ -37,6 +37,7 @@ import { getLocale, useLocale } from "@/lib/i18n";
 import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
+import { canRecoverIdleCodexSend } from "@/lib/agentState/control";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
 import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/injectionReasons";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
@@ -2361,9 +2362,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const [injectsPending, setInjectsPending] = useState(0);
   const [reconcilingSend, setReconcilingSend] = useState(() =>
     typeof window !== "undefined" && readPendingDeliveries(cardId).some((entry) => entry.reconciling));
-  const contextEngine = structuredSession?.session.sessionKey?.engine ?? file.engine;
+  const contextEngine = deliveryRoute?.session.sessionKey?.engine ?? file.engine;
   const contextOffered = contextEngine === "codex" && (caps.surface === "structured" || caps.surface === "dead");
-  const codexSession = contextOffered ? structuredSession?.session : undefined;
+  const codexSession = contextOffered && structuredSession?.session.host === "hosted" ? structuredSession.session : undefined;
   const clickTarget = codexSession?.turn === "idle" && codexSession.activeTurnId === null ? null
     : codexSession?.turn === "running" && codexSession.activeTurnId?.trim() ? codexSession.activeTurnId : undefined;
   const contextSupported = Boolean(codexSession?.capabilities?.inject && clickTarget !== undefined
@@ -3713,7 +3714,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active" | "replace-turn"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
     const policy = options?.policy ?? (contextOffered ? "idle-only" : "interrupt-active");
-    const turnId = contextOffered ? clickTarget : undefined;
+    const recoverIdle = policy === "idle-only" && canRecoverIdleCodexSend(deliveryRoute?.session);
+    const turnId = recoverIdle ? null : contextOffered ? clickTarget : undefined;
     if (contextOffered) {
       if ((policy === "idle-only" ? turnId !== null : !turnId)
         || (policy === "steer-if-active" && !codexSession?.capabilities.steer)) {
@@ -4274,8 +4276,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const submitted = durable?.submission ?? (outboxId ? readOutbox(cardId).find(entry => entry.id === outboxId) : undefined);
     const submissionPolicy = submitted?.policy ?? "interrupt-active";
     if ((contextOffered || submitted?.turnId !== undefined)
-      && (!structuredSession || (submissionPolicy === "idle-only" ? submitted?.turnId !== null
-        : (submissionPolicy !== "steer-if-active" && submissionPolicy !== "replace-turn") || !submitted?.turnId))) {
+      && (!deliveryRoute || (submissionPolicy === "idle-only" ? submitted?.turnId !== null
+        : !structuredSession || (submissionPolicy !== "steer-if-active" && submissionPolicy !== "replace-turn") || !submitted?.turnId))) {
       const reason = t("composer.context.targetUnavailable");
       settleOutbox("failed", reason);
       setStatus({ kind: "err", text: reason });

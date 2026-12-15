@@ -55,6 +55,8 @@ const structuredView: RuntimeSessionView = {
     conversationId: "conv-stale-key",
     hostKind: "codex-app-server",
     host: "hosted",
+    turn: "idle",
+    activeTurnId: null,
     capabilities: { imageInput: { supported: true }, runtimeSettings: { perTurnEffort: true, perTurnModel: false } },
     recentReceipts: [],
   },

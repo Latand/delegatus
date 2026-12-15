@@ -1637,7 +1637,7 @@ test("structured ownership recovery revokes startup-failure fallback authorizati
   )).toMatchObject({ ok: false, structured: true, status: 503 });
 });
 
-test("dead structured composer send is durable before recovery and delivers after claim", async () => {
+test.each([false, true])("dead structured composer send is durable before recovery and delivers after claim (idle fence %s)", async idleFence => {
   const { registry, conversation } = registryWithConversation();
   const deadSnapshot = snapshot(conversation.id);
   deadSnapshot.sessions[0] = { ...deadSnapshot.sessions[0]!, host: "dead" };
@@ -1645,7 +1645,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   let durableBeforeRecovery = false;
   const commands: unknown[] = [];
   const client = {
-    readSession: sessionReader(async () => deadSnapshot),
+    readSession: sessionReader(async () => recovered ? snapshot(conversation.id) : deadSnapshot),
     command: async (command: {
       kind: "send";
       operationId?: string;
@@ -1677,6 +1677,7 @@ test("dead structured composer send is durable before recovery and delivers afte
       path: artifactPath,
       conversationId: conversation.id,
       clientMessageId: "recovered-message-one",
+      ...(idleFence ? { kind: "send" as const, policy: "idle-only" as const, turnId: null } : {}),
       text: "continue after host loss",
       hasImages: false,
     },
@@ -1698,6 +1699,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   expect(durableBeforeRecovery).toBe(true);
   expect(recovered).toBe(true);
   expect(commands).toHaveLength(1);
+  if (idleFence) expect(commands[0]).toMatchObject({ kind: "send", policy: "idle-only", turnId: null });
   expect(result).toMatchObject({
     ok: true,
     structured: true,
@@ -1708,7 +1710,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   });
 });
 
-test("a send resumes a reclaimed conversation after reserving the instruction and delivers it once", async () => {
+test.each([false, true])("a reclaimed conversation reserves before recovery and delivers once (idle fence %s)", async idleFence => {
   const { registry, conversation } = registryWithConversation();
   const generation = conversation.generations.at(-1)!;
   registry.upsert({
@@ -1738,11 +1740,13 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
   let durableBeforeRecovery = false;
   let recoveryCalls = 0;
   let drainRequests = 0;
+  const reclaimed = snapshot(conversation.id);
+  if (idleFence) {
+    reclaimed.sessions[0] = { ...reclaimed.sessions[0]!, host: "unhosted", hostKind: "unhosted", turn: "unknown" };
+  } else reclaimed.sessions = [];
   const commands: Array<{ operationId: string; idempotencyKey: string; text: string }> = [];
   const client = {
-    readSession: sessionReader(async () => recovered
-      ? snapshot(conversation.id)
-      : { ...snapshot(conversation.id), sessions: [] }),
+    readSession: sessionReader(async () => recovered ? snapshot(conversation.id) : reclaimed),
     command: async (command: { operationId: string; idempotencyKey: string; text: string }) => {
       commands.push(command);
       return {
@@ -1780,6 +1784,7 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
     path: artifactPath,
     conversationId: conversation.id,
     clientMessageId: "reclaimed-host-message",
+    ...(idleFence ? { kind: "send" as const, policy: "idle-only" as const, turnId: null } : {}),
     text: "continue after the host was reclaimed",
     hasImages: false,
   }, {
@@ -1828,6 +1833,7 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
 
   expect(delivered).toBe("delivered");
   expect(commands).toHaveLength(1);
+  if (idleFence) expect(commands[0]).toMatchObject({ kind: "send", policy: "idle-only", turnId: null });
   expect(commands[0]).toMatchObject({
     operationId: reservation.command.operationId,
     idempotencyKey: "reclaimed-host-message",

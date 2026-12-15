@@ -1107,6 +1107,8 @@ test("a stranded uncertain structured send releases the queue, keeps its payload
       conversationId,
       hostKind: "codex-app-server",
       host: "hosted",
+      turn: "idle",
+      activeTurnId: null,
       capabilities: { imageInput: { supported: true } },
       recentReceipts: [],
     },
@@ -1163,7 +1165,7 @@ test("a stranded uncertain structured send releases the queue, keeps its payload
      — with a later submission waiting behind it. */
   sessionStorage.setItem(`llvOutbox:${conversationId}`, JSON.stringify([
     { id: strandedKey, text: strandedText, images: 1, at: 1_000, echoBaseline: 0, state: "delivering", dispatchedAt: 1_001, deliveryUncertain: true },
-    { id: followUpKey, text: followUpText, images: 0, at: 2_000, echoBaseline: 0, state: "queued" },
+    { id: followUpKey, text: followUpText, policy: "idle-only", turnId: null, images: 0, at: 2_000, echoBaseline: 0, state: "queued" },
   ]));
   /* The stored generation carries a VALID selected-context reference, exactly
      as the real record does. Omitting it is not a smaller fixture: the reader
@@ -1327,7 +1329,7 @@ test.each([
   let releaseSeat!: () => void;
   const lateSeat = new Promise<void>(resolve => { releaseSeat = resolve; });
   const view = {
-    session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+    session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
       capabilities: { imageInput: { supported: true } }, recentReceipts: [] },
     uiState: {}, attentions: [], receipts: [], legacy: false, structuredControlsEnabled: true,
   } as unknown as RuntimeSessionView;
@@ -1427,7 +1429,7 @@ test.each([
   const prompt = "preserve this submission";
   const sends: Parameters<ReturnType<typeof import("./conversationComposerRuntime").conversationComposerRuntimeDependencies>["sendRuntimeMessage"]>[0][] = [];
   const structuredView = {
-    session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+    session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
       capabilities: { imageInput: { supported: true } }, recentReceipts: [] },
     uiState: {}, attentions: [], receipts: [], legacy: false, structuredControlsEnabled: true,
   } as unknown as RuntimeSessionView;
@@ -1643,7 +1645,8 @@ test.each(([["en", "switching-accounts", "receipt.human.switchingAccounts"], ["u
   const sends: string[] = [];
   let answer!: (result: { ok: boolean; held?: true; operationId: string; receipt: RuntimeReceipt }) => void;
   const view = {
-    session: { conversationId, hostKind: "claude-broker", host: "hosted", turn: "idle",
+    session: { conversationId, sessionKey: { engine: "claude", sessionId: "switch-session" },
+      hostKind: "claude-broker", host: "hosted", turn: "idle", activeTurnId: null,
       capabilities: { imageInput: { supported: true } }, recentReceipts: [] },
     uiState: {}, attentions: [], receipts: [], legacy: false, structuredControlsEnabled: true,
   } as unknown as RuntimeSessionView;

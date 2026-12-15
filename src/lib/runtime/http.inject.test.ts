@@ -56,7 +56,7 @@ interface Chain {
   ledger: FakeDeliveryLedger;
   journal: RuntimeJournal;
   host: FakeEngineHost;
-  conversationId: string;
+  conversationId: `conversation_${string}`;
   drain(): Promise<void>;
 }
 
@@ -522,6 +522,38 @@ test("a lost injection response is resolved through its original admission key w
   await link.drain();
   expect(await (await lookup()).json()).toMatchObject({ outcome: "admitted", receipt: { kind: "inject", status: "delivered" } });
   expect(link.ledger.injections).toHaveLength(1);
+});
+
+test.each([null, "turn-b"])("ordinary send keeps its idle fence when a dead host returns with %s", async active => {
+  const link = chain("recover-idle", { activeTurnRef: active });
+  const client = link.dependencies.client()!;
+  let recoveries = 0;
+  try {
+    const deps = {
+      ...link.dependencies,
+      client: () => ({ ...client, readSession: async identity => {
+        const session = await client.readSession!(identity);
+        return session && !recoveries
+          ? { ...session, host: "dead" as const, turn: "idle" as const, activeTurnId: null } : session;
+      } }),
+      enqueue: (input, ports) => enqueueStructuredMessage(input, { ...ports, recover: async () => {
+        recoveries++;
+        return { target: null, path: "", conversationId: link.conversationId, spawned: true };
+      } }),
+    } satisfies RuntimeHttpDependencies;
+    const context = await handleRuntimeCommand(request({ conversationId: link.conversationId,
+      idempotencyKey: "dead-context", text: "context" }), "inject", deps);
+    expect(context.status).toBe(409);
+    expect(recoveries).toBe(0);
+    expect(link.registry.pendingDeliveries(link.conversationId)).toHaveLength(0);
+    const send = await handleRuntimeCommand(request({ conversationId: link.conversationId,
+      idempotencyKey: "recover-idle", policy: "idle-only", turnId: null, text: "ordinary message" }), "send", deps);
+    expect(recoveries).toBe(1);
+    expect(send.status).toBe(active ? 409 : 202);
+    await link.drain();
+    expect(link.ledger.injections).toEqual([]);
+    expect(link.ledger.writes).toHaveLength(active ? 0 : 1);
+  } finally { link.journal.close(); }
 });
 
 test("no reservation or host action for absent and changed Codex click targets", async () => {

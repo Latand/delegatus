@@ -313,8 +313,7 @@ for (const action of ["queue.queueMessage", "queue.steerMessage"] as const) {
   });
 }
 
-test("Enter still sends, and a send still interrupts the running turn", async () => {
-  /* The default the operator asked to keep. Nothing about the queue changes it. */
+test("Enter on an idle Codex session sends with an idle fence", async () => {
   const { host, root } = await mount();
   const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
   await settle(() => appendComposerDraft(CARD, "ordinary send"));
@@ -323,7 +322,7 @@ test("Enter still sends, and a send still interrupts the running turn", async ()
   expect(readOutbox(CARD).map((entry) => entry.text)).toEqual(["ordinary send"]);
   expect(queueWrites).toEqual([]);
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-  expect(sends[0]).toMatchObject({ policy: "interrupt-active", text: "ordinary send" });
+  expect(sends[0]).toMatchObject({ policy: "idle-only", turnId: null, text: "ordinary send" });
   await act(async () => root.unmount());
 });
 
@@ -607,8 +606,8 @@ test("an explicit steer on a running turn asks for steer-if-active, not an inter
     ?.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  expect(readOutbox(CARD)[0]).toMatchObject({ text: "add to the running turn", policy: "steer-if-active" });
-  expect(sends[0]).toMatchObject({ policy: "steer-if-active" });
+  expect(readOutbox(CARD)[0]).toMatchObject({ text: "add to the running turn", policy: "steer-if-active", turnId: "turn-live" });
+  expect(sends[0]).toMatchObject({ policy: "steer-if-active", turnId: "turn-live" });
   await act(async () => root.unmount());
 });
 
@@ -972,7 +971,7 @@ test("a held large acknowledgement leaves Enter working for the next ordinary co
     await settle(() => press(host.querySelector("textarea") as HTMLTextAreaElement, "Enter"));
     expect(readOutbox(CARD).map((entry) => entry.text)).toEqual(["small command"]);
     await until(() => sends.length === 1, "the ordinary command to be sent");
-    expect(sends[0]).toMatchObject({ text: "small command", policy: "interrupt-active" });
+    expect(sends[0]).toMatchObject({ text: "small command", policy: "idle-only", turnId: null });
     expect(queueWrites).toHaveLength(1);
     expect(composerSubmissionSaving(CARD)).toBeFalse();
 

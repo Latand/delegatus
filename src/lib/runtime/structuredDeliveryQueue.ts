@@ -315,6 +315,7 @@ interface SendSettlementContext {
   priorDeliveryUnverified: boolean;
   steerOrQueue: boolean;
   steersIntoTurn: boolean;
+  usedSteerRpc: boolean;
   steerByInterrupt: boolean;
   activeTurnRef: string | null;
   interruptedTurnId: string | null;
@@ -2829,6 +2830,7 @@ export class StructuredDeliveryQueue {
          recorded before this message went back to the queue. */
       const settlement: SendSettlementContext = {
         priorDeliveryUnverified,
+        usedSteerRpc: false,
         steerOrQueue, steersIntoTurn, steerByInterrupt, activeTurnRef: health.turnId, clearedRoute,
         interruptedTurnId: routedTurnId
           ?? (recordsRoute && durable?.delivery === "interrupt-then-turn-started" ? durable.interruptedTurnId ?? null : null),
@@ -2908,6 +2910,7 @@ export class StructuredDeliveryQueue {
         this.firstDispatches.delete(effect.operationId);
         if (steersIntoTurn && host.steer) {
           authorize();
+          settlement.usedSteerRpc = true;
           const outcome = await host.steer(entry, firstDispatch, authorize);
           const settling = this.settleObservedSteer(effect, outcome).finally(() => {
             this.activeSteers.delete(effect.operationId);
@@ -3034,7 +3037,10 @@ export class StructuredDeliveryQueue {
       const hostIsGone = !afterFailure.readable
         || afterFailure.value.status === "dead"
         || afterFailure.value.status === "unhosted";
-      if (!hostIsGone && !context.steersIntoTurn && effect.policy !== "replace-turn" && isThreadReadTimeout(error)) {
+      // Older hosts can join a running turn through sendWithReadRetry.
+      // Never replay a steer RPC or a targeted input after a timeout.
+      if (!hostIsGone && !context.usedSteerRpc && (!context.steersIntoTurn || effect.turnId === undefined)
+        && effect.policy !== "replace-turn" && isThreadReadTimeout(error)) {
         /* The one resend this path issues, and the host dedupes it by
            queue-entry id: it reads the thread back and returns the confirmed
            receipt rather than writing a second message. Its own operation is

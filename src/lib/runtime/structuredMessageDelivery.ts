@@ -19,6 +19,7 @@ import {
   type RegistryConversation,
 } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
+import { canRecoverIdleCodexSend } from "@/lib/agentState/control";
 import { structuredHostsEnabled } from "./flags";
 import { readRetiredAccountIds } from "@/lib/accounts/accountsStore";
 import type { AgentEngine } from "@/lib/agent/cli";
@@ -704,7 +705,9 @@ async function holdDuringRuntimeSynchronization(
    * exists, so nothing is written and the operator can inject again once the
    * runtime is reachable.
    */
-  if (request.kind === "inject" || request.policy === "replace-turn" || request.policy === "idle-only"
+  if (request.kind === "inject" || request.policy === "replace-turn"
+    || (request.policy === "idle-only" && (!allowReclaimed || request.kind !== "send" || request.turnId !== null
+      || conversation.engine !== "codex" || deliveryFence(conversation) === "held"))
     || (conversation.engine === "codex" && request.origin?.kind === "operator"
       && (!request.policy || request.policy === "interrupt-active" || request.policy === "steer-if-active" || request.kind === "steer"))) {
     return refusedBeforeReservation({
@@ -776,6 +779,9 @@ async function holdDuringRuntimeSynchronization(
     const generation = conversation.generations.at(-1);
     const activeAccountId = deliveryRoutingAccountId(registry, conversation.engine);
     const needsAccountReseat = activeAccountId && generation?.accountId && generation.accountId !== activeAccountId;
+    if (needsAccountReseat && request.policy === "idle-only") {
+      return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
+    }
     /* The registry write lock is waited for off the event loop. */
     const place = async (): Promise<HeldDelivery> => {
       const held = await registry.holdDeliveryOffLoop(
@@ -1675,7 +1681,9 @@ export async function enqueueStructuredMessage(
   const boundPlacement = request.kind === "inject" || request.policy === "idle-only" || request.policy === "replace-turn"
     || ((request.kind === "steer" || request.policy === "steer-if-active")
       && (session?.hostKind === "codex-app-server" || (!session && request.turnId !== undefined)));
-  if (boundPlacement && (!session || session.hostKind !== "codex-app-server")) {
+  const recoverIdle = request.kind === "send" && request.policy === "idle-only" && request.turnId === null
+    && canRecoverIdleCodexSend(session);
+  if (boundPlacement && !recoverIdle && (!session || session.hostKind !== "codex-app-server")) {
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
   }
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
@@ -1868,12 +1876,13 @@ export async function enqueueStructuredMessage(
   const activeAccountId = deliveryRoutingAccountId(registry, conversation.engine);
   const needsAccountReseat = activeAccountId && generation?.accountId && generation.accountId !== activeAccountId;
   if (boundPlacement) {
-    // The session may have changed since HTTP intake. Never recover a
-    // missing recipient or migrate this input to a successor on its behalf.
+    // Recheck the target after HTTP intake. Recovery preserves the idle
+    // requirement through admission at the journal and dispatch to the host.
     const idle = request.turnId === null && (request.policy === "idle-only" || request.kind === "inject");
-    if (session.host !== "hosted" || needsAccountReseat || deliveryFence(conversation) === "held"
-      || (idle ? session.turn !== "idle" || session.activeTurnId !== null
-        : !request.turnId || session.turn !== "running" || request.turnId !== session.activeTurnId)
+    const matchesTurn = idle ? session.turn === "idle" && session.activeTurnId === null
+      : !!request.turnId && session.turn === "running" && request.turnId === session.activeTurnId;
+    if (needsAccountReseat || deliveryFence(conversation) === "held"
+      || (!recoverIdle && (session.host !== "hosted" || !matchesTurn))
       || (request.kind === "inject" && !session.capabilities.inject)
       || (!idle && request.policy !== "replace-turn" && !session.capabilities.steer)) {
       return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
