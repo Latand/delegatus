@@ -1,0 +1,357 @@
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { GET } from "@/app/api/runtime/delivery-progress/route";
+import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
+import { encodeCodexStructuredUserText } from "./codexStructuredUserText.server";
+import { deliveryDedupToken } from "./deliveryDedup";
+import { DeliveryProgressStore, setDeliveryProgressStoreForTests } from "./deliveryProgress";
+import { runtimeJournalPath } from "./deploymentLedger";
+import { composeBatch } from "./inboxBatch";
+import { operatorMessageDelivery } from "./operatorMessageDelivery";
+import { SEND_LOST_REASON } from "./sendSettlement";
+import { structuredContent } from "./structuredContent";
+
+const at = "2026-12-10T12:00:00Z";
+const input = structuredContent("Check the queue", []);
+const origin = { kind: "operator" } as const;
+const uuid = (n: number) => [8, 4, 4, 4, 12].map(length => String(n).padStart(length, "0")).join("-");
+const sessionId = uuid(1);
+const prior = process.env.LLV_STATE_DIR;
+let root: string, registry: AgentRegistry, history: string;
+let progress: DeliveryProgressStore;
+function open() {
+  registry = new AgentRegistry(path.join(root, "registry.json"), () => false, undefined, { sqliteMode: "off" });
+  setAgentRegistryForTests(registry);
+}
+
+beforeEach(() => {
+  setSystemTime(new Date(at));
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "operator-receipts-"));
+  process.env.LLV_STATE_DIR = root;
+  history = path.join(root, sessionId + ".jsonl");
+  progress = new DeliveryProgressStore(null);
+  setDeliveryProgressStoreForTests(progress);
+  open();
+});
+afterEach(() => {
+  setAgentRegistryForTests(null);
+  setDeliveryProgressStoreForTests(null);
+  registry.close();
+  progress.close();
+  if (prior === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = prior;
+  setSystemTime();
+  fs.rmSync(root, { force: true, recursive: true });
+});
+
+function reserve(operationId: string, engine: "claude" | "codex" = "claude", turnId?: string | null) {
+  const { id } = registry.ensureConversation(engine, history, null);
+  return registry.holdDelivery(id, input.content.text, "key-" + operationId, "text", [], input.contentDigest, {
+    operationId, origin, policy: "queue", ...(turnId !== undefined ? { kind: "inject", turnId } : {}),
+  });
+}
+async function read(...ids: string[]) {
+  return operatorMessageDelivery(registry, ids.map(operationId => ({ operationId })));
+}
+const get = (params: string) => GET(new Request("http://localhost/api/runtime/delivery-progress?" + params));
+
+test("an open claim belongs to its own queue and current turn wait, then expires without proof", async () => {
+  const row = reserve("claim");
+  registry.beginDeliveryAttempt(row.id, sessionId);
+  expect(await read("claim")).toEqual([{ operationId: "claim", state: "accepted" }]);
+  progress.note("claim", row.conversationId, { kind: "send", originalKey: row.clientMessageId, waitReason: "awaiting-turn" });
+  expect(await read("claim")).toMatchObject([{ state: "accepted", wait: "awaiting-turn" }]);
+  progress.deadline("claim", new Date(Date.parse(at) + 60_000).toISOString(), "settlement-window");
+  setSystemTime(new Date(Date.parse(at) + 10_000));
+  expect(await read("claim")).toEqual([{ operationId: "claim", state: "accepted" }]);
+  progress.stalled("claim");
+  expect(await read("claim")).toEqual([{ operationId: "claim", state: "accepted" }]);
+  setSystemTime(new Date(Date.parse(at) + 3601_000));
+  expect(await read("claim")).toMatchObject([{ state: "unknown" }]);
+  expect(registry.heldDeliveryById(row.id)?.state).toBe("delivery-uncertain");
+});
+
+test("stored success and failure buckets require evidence, including copied fence reasons", async () => {
+  const ledger = new FileClaudeDeliveryLedger();
+  const reasons = ["live-context-placement-unavailable", "live-context-not-acknowledged", "host did not answer",
+    SEND_LOST_REASON, "other failure", "delivery started", "unanswered host", null];
+  const ids = reasons.map((reason, i) => {
+    const id = "audit-" + i;
+    const row = reserve(id);
+    registry.recordDeliveryOutcome(row.id, i < 5 ? "failed" : "delivered", reason, i === 3 ? "lost" : undefined);
+    ledger.recordQueued(sessionId, { id, origin, ...input }, "turn-started");
+    return id;
+  });
+  const before = fs.readFileSync(registry.filename, "utf8");
+  expect((await read(...ids)).map(r => r.state)).toEqual(ids.map(() => "unknown"));
+  for (const [i, id] of ids.entries()) ledger.confirmDelivered(sessionId, id, uuid(i + 2), i === 4 ? "inferred" : "operation-bound");
+  expect((await read(...ids)).map(r => r.state)).toEqual(ids.map((_, i) => i === 4 ? "unknown" : "confirmed"));
+  expect(fs.readFileSync(registry.filename, "utf8")).toBe(before);
+});
+
+test("queued consumption survives interruption, requires its own canonical prompt and never claims turn completion", async () => {
+  const row = reserve("queued");
+  registry.recordDeliveryOutcome(row.id, "failed", "interrupted", "unverified");
+  const ledger = new FileClaudeDeliveryLedger();
+  const writer = { version: 1 as const, writerId: uuid(2), sessionId, process: { pid: 123, startIdentity: "writer" } };
+  const inputUuid = uuid(3);
+  await ledger.recordNativeIntent(sessionId, { id: "queued", ...input, origin }, "queued-next-turn",
+    { ...writer, inputUuid, intent: "may-have-written" });
+  const consumed = { ...writer, entryId: "queued", inputUuid, canonicalUuid: inputUuid, contentDigest: input.contentDigest, turnId: null };
+  expect(await ledger.recordNativeConsumed(sessionId, { ...consumed, writerId: uuid(4) })).toBe("refused");
+  expect(await ledger.recordNativeConsumed(sessionId, consumed)).toBe("accepted");
+  const prompt = (source: string, text: string) => fs.writeFileSync(history, JSON.stringify({
+    sessionId, type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", source_uuid: source, prompt: text },
+  }) + "\n");
+  prompt(uuid(4), input.content.text);
+  expect(await read("queued")).toMatchObject([{ state: "unknown" }]);
+  prompt(inputUuid, "Other input");
+  expect(await read("queued")).toMatchObject([{ state: "unknown" }]);
+  prompt(inputUuid, input.content.text);
+  expect(await read("queued")).toEqual([{ operationId: "queued", state: "confirmed", proof: "claude-input" }]);
+  expect(ledger.load(sessionId)[0]?.nativeConsumed?.turnId).toBeNull();
+});
+
+test("batch membership and retry links cannot borrow a different input's echo", async () => {
+  const a = reserve("member"), b = reserve("missing");
+  const ledger = new FileClaudeDeliveryLedger();
+  const { entry } = composeBatch(["member", "other"].map((id, eventSeq) => ({
+    eventSeq, admittedAt: at, priority: true, entry: { id, origin, ...input },
+  })));
+  expect(await registry.bindDeliveryBatchOffLoop(entry.id, ["member", "missing"], sessionId)).toBe(true);
+  ledger.recordQueued(sessionId, entry, "turn-started");
+  ledger.confirmDelivered(sessionId, entry.id, uuid(3));
+  registry.recordDeliveryOutcome(a.id, "failed", "timeout", "unverified");
+  registry.recordDeliveryOutcome(b.id, "failed", "timeout", "unverified");
+  expect(await read("member", "missing")).toMatchObject([{ state: "confirmed" }, { state: "unknown" }]);
+  expect(registry.recordDeliveryRetryAttempt("missing", "again")).toBe(true);
+  registry.settleDeliveryRetryAttempt("again", "failed", SEND_LOST_REASON, "lost");
+  expect(await read("again")).toMatchObject([{ state: "unknown" }]);
+  ledger.recordQueued(sessionId, { id: "again", origin, ...input }, "turn-started");
+  ledger.confirmDelivered(sessionId, "again", uuid(4));
+  expect(await read("missing", "again")).toMatchObject([{ state: "confirmed" }, { state: "confirmed" }]);
+});
+
+test("both lookups survive reservation compaction and reopening, deny mismatches and expose only the requested key", async () => {
+  const row = reserve("ordinary", "codex");
+  const { conversationId } = row;
+  for (const [id, turnId] of [["live", "another-turn"], ["idle", null]] as const) {
+    const injection = reserve(id, "codex", turnId);
+    registry.recordDeliveryOutcome(injection.id, "failed", "live-context-not-acknowledged", "unverified");
+  }
+  registry.recordDeliveryOutcome(row.id, "delivered");
+  registry.close();
+  const data = JSON.parse(fs.readFileSync(registry.filename, "utf8"));
+  delete data.heldDeliveries[row.id];
+  fs.writeFileSync(registry.filename, JSON.stringify(data));
+  open();
+  const key = "conversationId=" + conversationId + "&submissionId=key-ordinary";
+  const keyed = async () => (await (await get(key)).json()).operatorMessages;
+  expect(await keyed()).toEqual([{ conversationId, submissionId: "key-ordinary", state: "unknown" }]);
+  for (const id of ["ordinary", "live", "idle"]) {
+    const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken(id));
+    fs.appendFileSync(history, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message } }) + "\n");
+  }
+  expect(await keyed()).toEqual([{ conversationId, submissionId: "key-ordinary", state: "confirmed", proof: "codex-rollout" }]);
+  const body = await (await get("operationId=ordinary&operationId=live&operationId=idle")).json();
+  expect(body.operatorMessages).toEqual([
+    { operationId: "ordinary", state: "confirmed", proof: "codex-rollout" },
+    { operationId: "live", state: "unknown" }, { operationId: "idle", state: "confirmed", proof: "codex-rollout" },
+  ]);
+  expect((await (await get(key + "&operationId=ordinary")).json()).operatorMessages).toMatchObject([{ state: "confirmed" }]);
+  expect((await (await get(key + "&operationId=idle")).json()).operatorMessages).toMatchObject([{ state: "unknown" }]);
+  expect((await get("operationId=__proto__")).status).toBe(400);
+  expect((await get(key + "&conversationId=conversation_other")).status).toBe(400);
+  expect((await get(key + "&submissionId=extra".repeat(64))).status).toBe(400);
+  expect(await operatorMessageDelivery(registry, [{ operationId: "ordinary" }], { authorize: async () => false }))
+    .toMatchObject([{ state: "unknown" }]);
+  progress.note("ordinary", "conversation_other", { waitReason: "checking" });
+  expect((await get("operationId=ordinary")).status).toBe(403);
+  expect(await operatorMessageDelivery(registry, [{ operationId: "ordinary" }], {
+    arrivals: async () => {
+      registry.close();
+      data.deliveryOperationOwners.ordinary.targetGenerationId = uuid(7);
+      fs.writeFileSync(registry.filename, JSON.stringify(data));
+      open();
+      return new Map([["ordinary", "codex-rollout"]]);
+    },
+  })).toMatchObject([{ state: "unknown" }]);
+});
+
+test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  const admit = (id: string) => {
+    const row = reserve(id, "codex");
+    registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+    return journal.executeOperation({ operationId: id, conversationId: row.conversationId, kind: "send", origin,
+      text: input.content.text, policy: "queue", idempotencyKey: row.clientMessageId! }).receipt;
+  };
+  try {
+    const rejected = admit("refusal");
+    expect(rejected.status).toBe("rejected");
+    journal.append({ scope: { type: "session", id: rejected.conversationId }, kind: "session-status", payload: {
+      sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+      activeTurnId: null, provenance: "structured",
+    } });
+    for (const id of ["first", "second", "raced", "late"]) {
+      admit(id);
+      if (id === "raced" || id === "late") {
+        journal.transitionOperation(id, "delivering");
+        journal.transitionOperation(id, "queued", { reason: "delivery-auto-retry", deliveryUnverified: true });
+        expect(() => journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON }, { requirePristineAdmission: true })).toThrow();
+      }
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+    }
+    const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken("late"));
+    fs.writeFileSync(history, JSON.stringify({ payload: { type: "user_message", message } }) + "\n");
+    expect(await read("refusal", "first", "second", "raced", "late")).toMatchObject([
+      { state: "lost", proof: "rejected" }, { state: "lost", proof: "journal-fence" },
+      { state: "lost", proof: "journal-fence" }, { state: "unknown" }, { state: "confirmed" },
+    ]);
+    const conflict = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken("first"));
+    fs.appendFileSync(history, JSON.stringify({ payload: { type: "user_message", message: conflict } }) + "\n");
+    expect(await read("first")).toMatchObject([{ state: "unknown" }]);
+  } finally { journal.close(); }
+});
+
+test("native queue observation alone leaves the add open until the exact dispatched revision is proven", async () => {
+  const { parseRuntimeCommand } = await import("./commands");
+  const { handOffRequestText } = await import("./nativeQueueContracts");
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  const conversationId = registry.ensureConversation("codex", history, null).id;
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+      writerClaim: "writer:1", capabilities: { nativeQueue: true, steer: true, structuredAttention: true },
+    } });
+    for (const id of ["direct", "reserved"]) {
+      const command = parseRuntimeCommand("native-queue", { conversationId, operationId: id, action: "add",
+        binding: { threadId: sessionId, accountId: null }, idempotencyKey: "key-" + id, origin, text: input.content.text });
+      if (id === "direct") {
+        registry.recordDirectAdmission({ handOff: {
+          conversationId, clientMessageId: command.idempotencyKey, command: { operationId: id, origin, policy: "queue", kind: "send" },
+          text: handOffRequestText({ ...command }), evidenceText: input.content.text, evidenceImageCount: 0, contentDigest: null,
+        } });
+        journal.executeOperation(command);
+      } else {
+        reserve(id, "codex");
+        journal.executeOperation({ conversationId, operationId: id, policy: "queue", kind: "send",
+          idempotencyKey: command.idempotencyKey, text: input.content.text, origin });
+      }
+      const frozen = [{ type: "text" as const, text: input.content.text }];
+      journal.nativeQueueTransition(id, { phase: "prepared", input: frozen });
+      journal.nativeQueueTransition(id, { phase: "observed-queued", submission: {
+        id: "native-" + id, clientUserMessageId: id, input: frozen,
+      } });
+      expect(await read(id)).toMatchObject([{ state: "accepted" }]);
+      const proof = { threadId: sessionId, clientUserMessageId: id, revision: 1, turnId: "turn", itemId: "item", input: frozen };
+      expect(() => journal.nativeQueueTransition(id, { phase: "proven", proof: { ...proof, revision: 2 } })).toThrow();
+      journal.nativeQueueTransition(id, { phase: "proven", proof });
+      expect(await read(id)).toMatchObject([{ state: "confirmed", proof: "codex-queue" }]);
+    }
+  } finally { journal.close(); }
+});
+
+test("the native result must contain the writer's ordered input and the original turn", async () => {
+  const ledger = new FileClaudeDeliveryLedger();
+  const writer = { version: 1 as const, writerId: uuid(2), sessionId, process: { pid: 123, startIdentity: "writer" } };
+  const ids = ["first-input", "queued-input"];
+  for (const [i, id] of ids.entries()) {
+    registry.recordDeliveryOutcome(reserve(id).id, "failed", "interrupted", "unverified");
+    await ledger.recordNativeIntent(sessionId, { id, ...input, origin }, i ? "queued-next-turn" : "turn-started",
+      { ...writer, inputUuid: uuid(3 + i), intent: "may-have-written" });
+  }
+  const proof = { ...writer, resultUuid: uuid(5), turnId: ids[0]!, inputUuids: [uuid(3), uuid(4)], status: "completed" as const };
+  expect(await ledger.confirmNativeResult(sessionId, { ...proof, inputUuids: [uuid(4)] })).toBe("refused");
+  expect(await ledger.confirmNativeResult(sessionId, { ...proof, turnId: ids[1]! })).toBe("refused");
+  expect(await read(...ids)).toMatchObject([{ state: "unknown" }, { state: "unknown" }]);
+  expect(await ledger.confirmNativeResult(sessionId, proof)).toBe("accepted");
+  expect(await read(...ids)).toMatchObject([{ proof: "claude-result" }, { proof: "claude-result" }]);
+});
+
+test("merged queued inputs require exact membership, order and content", async () => {
+  const ledger = new FileClaudeDeliveryLedger();
+  const writer = { version: 1 as const, writerId: uuid(2), sessionId, process: { pid: 123, startIdentity: "writer" } };
+  const ids = ["early", "last"];
+  for (const [i, id] of ids.entries()) {
+    registry.recordDeliveryOutcome(reserve(id).id, "failed", "interrupted", "unverified");
+    await ledger.recordNativeIntent(sessionId, { id, ...input, origin }, "queued-next-turn",
+      { ...writer, inputUuid: uuid(3 + i), intent: "may-have-written" });
+  }
+  const combined = structuredContent([input.content.text, input.content.text].join("\n"), []);
+  expect(await ledger.recordNativeConsumed(sessionId, { ...writer, entryId: "last", inputUuid: uuid(4), canonicalUuid: uuid(4),
+    contentDigest: input.contentDigest, turnId: null, mergedInputUuids: [uuid(3), uuid(4)], mergedContentDigest: combined.contentDigest,
+  })).toBe("accepted");
+  const write = (mergedSendUuids: string[]) => fs.writeFileSync(history, JSON.stringify({
+    sessionId, type: "user", uuid: uuid(4), mergedSendUuids, message: { role: "user", content: combined.content.text },
+  }) + "\n");
+  write([uuid(5)]);
+  expect(await read(...ids)).toMatchObject([{ state: "unknown" }, { state: "unknown" }]);
+  write([uuid(3)]);
+  expect(await read(...ids)).toMatchObject([{ proof: "claude-input" }, { proof: "claude-input" }]);
+});
+
+test("a committed reservation fence needs a stored zero and no competing dispatch", async () => {
+  registry.close();
+  const { Database } = await import("bun:sqlite");
+  const { defaultRegistrySqliteFilename } = await import("@/lib/agent/registryBackendIdentity");
+  registry = new AgentRegistry(path.join(root, "primary.json"), () => false, undefined, { sqliteMode: "sqlite" });
+  setAgentRegistryForTests(registry);
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  try {
+    const row = reserve("unclaimed", "codex");
+    registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+    expect(registry.beginDeliveryAttempt(row.id, sessionId)).toBeNull();
+    const claimed = reserve("claimed", "codex");
+    expect(registry.beginDeliveryAttempt(claimed.id, sessionId)?.attempts).toBe(1);
+    registry.recordDeliveryOutcome(claimed.id, "failed", SEND_LOST_REASON, "lost");
+    expect(await read("unclaimed", "claimed")).toMatchObject([{ state: "lost", proof: "reservation-fence" }, { state: "unknown" }]);
+    const db = new Database(defaultRegistrySqliteFilename(registry.filename));
+    try {
+      db.query("UPDATE registry_rows SET value_json = json_remove(value_json, '$.attempts') WHERE collection = 'heldDeliveries' AND row_key = ?").run(row.id);
+    } finally { db.close(); }
+    expect(await read("unclaimed")).toMatchObject([{ state: "unknown" }]);
+  } finally { journal.close(); }
+});
+
+test("a marker cannot borrow an operator origin, and polling an open send never scans the rollout", async () => {
+  const row = reserve("origin", "codex");
+  let scans = 0;
+  expect(await operatorMessageDelivery(registry, [{ operationId: "origin" }], {
+    poll: true, arrivals: async () => { scans++; return new Map(); },
+  })).toMatchObject([{ state: "accepted" }]);
+  expect(scans).toBe(0);
+  registry.recordDeliveryOutcome(row.id, "delivered");
+  const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, { kind: "agent" }, deliveryDedupToken("origin"));
+  fs.writeFileSync(history, JSON.stringify({ payload: { type: "user_message", message } }) + "\n");
+  expect(await read("origin")).toMatchObject([{ state: "unknown" }]);
+});
+
+test("a second recipient needs its own authority even when both sends use the same submission key", async () => {
+  const first = reserve("first");
+  const second = registry.ensureConversation("claude", path.join(root, uuid(2) + ".jsonl"), null).id;
+  registry.holdDelivery(second, input.content.text, first.clientMessageId, "text", [], input.contentDigest,
+    { operationId: "second", origin, policy: "queue" });
+  const refs = [first.conversationId, second].map(conversationId => ({ conversationId, submissionId: first.clientMessageId! }));
+  let scans = 0;
+  expect(await operatorMessageDelivery(registry, refs, {
+    authorize: async id => id === first.conversationId,
+    arrivals: async () => { scans++; return new Map(); },
+  })).toEqual(refs.map(ref => ({ ...ref, state: "unknown" })));
+  expect(scans).toBe(0);
+  expect(await operatorMessageDelivery(registry, [{ ...refs[0]!, operationId: "second" }]))
+    .toMatchObject([{ state: "unknown" }]);
+  const ledger = new FileClaudeDeliveryLedger();
+  ledger.recordQueued(sessionId, { id: "first", origin, ...input }, "turn-started");
+  ledger.confirmDelivered(sessionId, "first", uuid(3));
+  expect(await operatorMessageDelivery(registry, refs)).toMatchObject([{ state: "confirmed" }, { state: "accepted" }]);
+  let granted = true;
+  expect(await operatorMessageDelivery(registry, [refs[0]!], {
+    authorize: async () => granted,
+    arrivals: async () => { granted = false; return new Map([["first", "claude-echo"]]); },
+  })).toMatchObject([{ state: "unknown" }]);
+});

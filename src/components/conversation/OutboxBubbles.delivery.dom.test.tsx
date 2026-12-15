@@ -632,3 +632,46 @@ test.each([false, true])("archive message rows retain evidence without delivery 
   expect(host.querySelector("[data-outbox-retry], [data-outbox-edit], [data-outbox-check], [data-outbox-cancel], [data-outbox-clear], [data-outbox-discard]")).toBeNull();
   expect(effects).toBe(0);
 });
+
+test("operator delivery evidence follows adoption and a late check only reads the original submission", async () => {
+  const { OperatorMessageRow } = await import("./OperatorMessageRow");
+  const original = globalThis.fetch;
+  const methods: string[] = [];
+  const conversationId = "conversation_panel", submissionId = "key-1213";
+  let reading: object = { state: "unknown" };
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const local = entry({ state: "failed", operationId: "panel", deliveryReceipt: {
+    operationId: "panel", idempotencyKey: submissionId, conversationId, kind: "send", status: "failed",
+    resend: "safe", at: new Date(SUBMITTED_AT).toISOString(), revision: 1,
+  } });
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    methods.push([init?.method ?? "GET", url.searchParams.get("submissionId")].join(" "));
+    return Response.json({ operatorMessages: [{ conversationId, submissionId, operationId: url.searchParams.get("operationId") ?? undefined, ...reading }] });
+  }) as typeof fetch;
+  const actions = { onCancel() {}, onRetry() {}, onRetryOperation() {} };
+  const draw = (canonical: boolean) => act(async () => root.render(<OperatorMessageRow conversationId={conversationId}
+    entry={canonical ? null : local} submissionId={submissionId} actions={actions}
+    canonical={canonical ? { text: local.text } : null} />));
+  try {
+    await draw(false);
+    expect(host.querySelector("[data-outbox-operation-retry]")).toBeNull();
+    reading = { state: "lost", proof: "rejected" };
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-check]")!.click());
+    expect(host.querySelector("[data-outbox-operation-retry]")).not.toBeNull();
+    const node = host.querySelector("[data-message-row]");
+    reading = { state: "accepted", wait: "awaiting-turn" };
+    await draw(true);
+    expect(host.querySelector("[data-message-row]")).toBe(node);
+    expect(host.querySelector("[data-operator-delivery=accepted]")).not.toBeNull();
+    reading = { state: "unknown" };
+    await draw(false);
+    reading = { state: "confirmed", proof: "claude-input" };
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-outbox-check]")!.click());
+    expect(host.querySelectorAll("[data-operator-delivery=confirmed]")).toHaveLength(1);
+    expect(host.querySelector("[data-delivery-evidence]")?.textContent).toContain("Claude");
+    expect(host.querySelector("[data-outbox-check], [data-outbox-operation-retry]")).toBeNull();
+    expect(methods).toEqual(Array(5).fill("GET key-1213"));
+  } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
+});

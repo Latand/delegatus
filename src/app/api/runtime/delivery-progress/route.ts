@@ -1,23 +1,40 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextResponse } from "next/server";
-
+import { agentRegistry } from "@/lib/agent/registry";
 import { deliveryProgressView } from "@/lib/runtime/deliveryProgressView";
+import { operationConversation, operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
+import type { OperatorMessageReference } from "@/lib/runtime/operatorMessageState";
+import { requestWorkspaceScope, workspaceConversationResolver, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** What each held message in these conversations is waiting on (incident
-    2026-10-06). Ids, codes and times only; message text never leaves here. */
 async function workspaceGET(request: Request): Promise<NextResponse> {
-  const url = new URL(request.url);
-  const conversationIds = url.searchParams.getAll("conversationId").filter((id) => id && id.length <= 256).slice(0, 16);
-  const operationIds = url.searchParams.getAll("operationId").filter((id) => id && id.length <= 256).slice(0, 64);
-  if (conversationIds.length === 0 && operationIds.length === 0) {
-    return NextResponse.json({ error: "conversationId or operationId is required" }, { status: 400 });
+  const params = new URL(request.url).searchParams;
+  const conversationIds = params.getAll("conversationId");
+  const operationIds = params.getAll("operationId");
+  const keys = params.getAll("submissionId");
+  if ((!conversationIds.length && !operationIds.length) || conversationIds.length > 16 || Math.max(operationIds.length, keys.length) > 64
+    || (keys.length && (conversationIds.length !== 1 || operationIds.length && operationIds.length !== keys.length))
+    || [...conversationIds, ...operationIds, ...keys].some(id => !id || Object.hasOwn(Object.prototype, id) || id.length > 256 || /[\r\n\0]/.test(id))) {
+    return NextResponse.json({ error: "Invalid delivery references" }, { status: 400 });
   }
-  return NextResponse.json(deliveryProgressView({ conversationIds, operationIds }), {
-    headers: { "cache-control": "no-store" },
+  // An original-key lookup never returns unrelated progress from the conversation.
+  const view = deliveryProgressView(keys.length ? {} : { conversationIds, operationIds });
+  const registry = agentRegistry();
+  const scope = requestWorkspaceScope(request);
+  const resolve = scope && !scope.owner ? await workspaceConversationResolver() : null;
+  const allowed = (id: string) => !resolve || scope!.access(resolve(id)) !== "none";
+  for (const record of view.records) {
+    const owner = operationConversation(registry, record.operationId);
+    if (!allowed(record.conversationId) || owner && (owner !== record.conversationId || !allowed(owner))) return workspaceDenied();
+  }
+  const refs: OperatorMessageReference[] = keys.length
+    ? keys.map((submissionId, i) => ({ conversationId: conversationIds[0]!, submissionId, operationId: operationIds[i] }))
+    : (operationIds.length ? operationIds : view.records.map(r => r.operationId)).map(operationId => ({ operationId }));
+  const operatorMessages = !keys.length && params.get("progressOnly") === "1" ? [] : await operatorMessageDelivery(registry, refs, {
+    authorize: async id => allowed(id), poll: params.get("poll") === "1",
   });
+  return NextResponse.json({ ...view, operatorMessages }, { headers: { "cache-control": "private, no-store" } });
 }
 
 export const GET = workspaceRoute("/api/runtime/delivery-progress", workspaceGET);

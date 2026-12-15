@@ -166,3 +166,31 @@ test("an answered batch only commits the consumers of its operation ids, includi
     host.remove();
   }
 });
+
+test("late answers cannot overwrite a newer check or move to another conversation with the same key", async () => {
+  const { useOperatorMessage } = await import("./useDeliveryProgress");
+  const pending: Array<(value: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (() => new Promise<Response>(resolve => pending.push(resolve))) as typeof fetch;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Reading({ conversation }: { conversation: string }) {
+    const { delivery, check } = useOperatorMessage(conversation, "same", "one");
+    return <button onClick={check}>{delivery.state}</button>;
+  }
+  const answer = (index: number, conversationId: string, value: object) => act(async () => pending[index]!(
+    Response.json({ operatorMessages: [{ conversationId, submissionId: "same", ...value }] })));
+  try {
+    await act(async () => root.render(<Reading conversation="conversation_one" />));
+    await act(async () => container.querySelector("button")!.click());
+    await answer(1, "conversation_one", { state: "confirmed", proof: "claude-input" });
+    await answer(0, "conversation_one", { state: "lost", proof: "rejected" });
+    expect(container.textContent).toBe("confirmed");
+    await act(async () => root.render(<Reading conversation="conversation_two" />));
+    await answer(2, "conversation_one", { state: "confirmed", proof: "claude-input" });
+    expect(container.textContent).toBe("unknown");
+    await act(async () => container.querySelector("button")!.click());
+    await answer(3, "conversation_two", { state: "lost" });
+    expect(container.textContent).toBe("unknown");
+  } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
+});

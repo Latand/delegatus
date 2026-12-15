@@ -3,6 +3,7 @@
 import { useEffect, useId, useState } from "react";
 import { LoaderCircle, MessageSquareText, RefreshCw } from "lucide-react";
 
+import { operatorMessageCopy, reviewCopy } from "@/components/conversation/operatorMessageCopy";
 import { roleNameById } from "@/components/builderCopy";
 import { useNowSeconds } from "@/hooks/useNowSeconds";
 import { useLocale } from "@/lib/i18n";
@@ -146,7 +147,7 @@ function SeatRecoveryAlarmBody({ alarm, project, onReplace, onOpenConversation, 
             </span>
           ) : (
             <>
-              <strong className="font-semibold text-primary">{t("seatAlarm.list.title")}</strong>
+              <strong className="font-semibold text-primary">{read.view.unconfirmedListed === undefined ? t("seatAlarm.list.title") : reviewCopy(locale, read.view.unconfirmedListed)}</strong>
               {read.view.rows.length ? (
                 <ol className="flex flex-col gap-1.5" data-seat-unconfirmed-list="">
                   {read.view.rows.map((row) => (
@@ -158,7 +159,8 @@ function SeatRecoveryAlarmBody({ alarm, project, onReplace, onOpenConversation, 
                             seatRecoveryAlarmTime(row.admittedAt, locale, now),
                             row.sender.kind === "operator" ? t("seatAlarm.list.fromYou")
                               : t("seatAlarm.list.fromAgent", { role: row.sender.role ? roleNameById(t, row.sender.role) : t("seatAlarm.list.agent") }),
-                            t(row.settled ? "seatAlarm.list.ended" : "seatAlarm.list.open"),
+                            row.delivery ? Object.values(operatorMessageCopy(locale, row.delivery)).filter(Boolean).join(" · ")
+                              : t(row.settled ? "seatAlarm.list.ended" : "seatAlarm.list.open"),
                           ].join(" · ")}
                         </span>
                         <span data-seat-unconfirmed-text="" className="whitespace-pre-wrap break-words text-primary">

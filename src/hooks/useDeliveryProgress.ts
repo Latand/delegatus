@@ -1,7 +1,9 @@
 "use client";
 
-import { useMemo, useSyncExternalStore } from "react";
+import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 
+import { parseOperatorState, type OperatorMessage, type OperatorMessageState } from "@/lib/runtime/operatorMessageState";
+import type { MessageSender } from "@/lib/team/contract";
 import type { DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
 
 /** How often unsettled messages re-read what they are waiting on. Under the
@@ -46,7 +48,7 @@ async function poll(): Promise<void> {
     const batches = Array.from({ length: Math.ceil(ids.length / 64) }, (_, n) => ids.slice(n * 64, (n + 1) * 64));
     await Promise.allSettled(batches.map(async (batch) => {
       const query = batch.map((id) => `operationId=${encodeURIComponent(id)}`).join("&");
-      const response = await fetch(`/api/runtime/delivery-progress?${query}`, { signal: controller.signal, cache: "no-store" });
+      const response = await fetch(`/api/runtime/delivery-progress?${query}&progressOnly=1`, { signal: controller.signal, cache: "no-store" });
       if (!response.ok) return;
       const body = await response.json() as { records?: DeliveryProgressRecord[] };
       if (inFlight !== controller || controller.signal.aborted || !Array.isArray(body.records)) return;
@@ -134,10 +136,20 @@ function selection(ids: string[]) {
   };
 }
 
+/** An operator row supplies the only delivery status and owns polling for
+ * that row. Keeping the provider mounted preserves the open message body. */
+export const MessageDeliveryPresentation = createContext<{
+  state: OperatorMessageState["state"];
+  below: ReactNode;
+  local: boolean;
+  sender: MessageSender | null;
+} | null>(null);
+
 /** What the delivery queue recorded about these unsettled operations, read
  * while `active` and the page is visible. */
 export function useDeliveryProgress(operationIds: readonly string[], active: boolean): DeliveryProgressReading {
-  const key = active ? [...new Set(operationIds)].filter(Boolean).sort().join("\n") : "";
+  const presentation = useContext(MessageDeliveryPresentation);
+  const key = active && !presentation ? [...new Set(operationIds)].filter(Boolean).sort().join("\n") : "";
   const scoped = useMemo(() => selection(key ? key.split("\n") : []), [key]);
   return useSyncExternalStore(scoped.subscribe, scoped.read, () => EMPTY);
 }
@@ -151,4 +163,106 @@ export function resetDeliveryProgressPollerForTests(next: ReadonlyMap<string, De
     if (!subscribers.has(id)) retired.add(id);
   }
   emit(subscribers.keys());
+}
+
+const unconfirmed = { state: "unknown" } as const;
+interface MessageWatch {
+  conversation: string;
+  key: string;
+  operationId?: string;
+  value: OperatorMessageState;
+  version: number;
+  listeners: Set<() => void>;
+}
+
+// Only mounted submissions own a reading. Coalesce mount/adoption in one frame
+// and retire a response if the row changed or a newer check took its place.
+const watched = new Map<string, MessageWatch>();
+const queued = new Set<MessageWatch>();
+let messageTimer: ReturnType<typeof setInterval> | undefined;
+function queryMessages(rows: MessageWatch[], poll = false) {
+  const conversations = new Map<string, MessageWatch[]>();
+  for (const row of rows) {
+    if (!row.listeners.size || poll && row.value.state !== "accepted") continue;
+    const group = JSON.stringify([row.conversation, !!row.operationId]);
+    const batch = conversations.get(group) ?? [];
+    batch.push(row);
+    conversations.set(group, batch);
+  }
+  for (const batch of conversations.values()) {
+    const conversation = batch[0]!.conversation;
+    for (let offset = 0; offset < batch.length; offset += 64) {
+      const current = batch.slice(offset, offset + 64).map(row => ({ row, version: ++row.version }));
+      const params = new URLSearchParams({ conversationId: conversation });
+      if (poll) params.set("poll", "1");
+      for (const { row } of current) {
+        params.append("submissionId", row.key);
+        if (row.operationId) params.append("operationId", row.operationId);
+      }
+      void (async () => {
+        let messages: OperatorMessage[] = [];
+        try {
+          const response = await fetch(`/api/runtime/delivery-progress?${params}`, { cache: "no-store", signal: AbortSignal.timeout(6000) });
+          if (response.ok) {
+            const body = await response.json() as { operatorMessages?: OperatorMessage[] };
+            if (Array.isArray(body.operatorMessages)) messages = body.operatorMessages;
+          }
+        } catch { /* Missing evidence leaves the outcome unknown. */ }
+        const closed: MessageWatch[] = [];
+        for (const { row, version } of current) {
+          if (!row.listeners.size || row.version !== version) continue;
+          const matches = messages.filter(m => m?.conversationId === conversation && m.submissionId === row.key && m.operationId === row.operationId);
+          row.value = matches.length === 1 ? parseOperatorState(matches[0]) : unconfirmed;
+          if (poll && matches.length === 1 && row.value.state === "unknown") closed.push(row);
+          for (const listener of row.listeners) listener();
+        }
+        if (closed.length) queryMessages(closed);
+      })();
+    }
+  }
+}
+
+function refreshVisible() {
+  if (document.visibilityState === "visible") queryMessages([...watched.values()]);
+}
+
+export function useOperatorMessage(conversation: string | undefined, key: string | undefined, revision: string, operationId?: string) {
+  const selection = useMemo(() => {
+    const identity = JSON.stringify([conversation, key, operationId, revision]);
+    return {
+      subscribe(listener: () => void) {
+        if (!conversation || !key || typeof document === "undefined") return () => {};
+        const row = watched.get(identity) ?? { conversation, key, operationId, listeners: new Set<() => void>(), value: unconfirmed, version: 0 };
+        row.listeners.add(listener);
+        watched.set(identity, row);
+        if (!messageTimer) {
+          messageTimer = setInterval(() => {
+            if (document.visibilityState !== "hidden") queryMessages([...watched.values()], true);
+          }, DELIVERY_PROGRESS_POLL_MS);
+          document.addEventListener("visibilitychange", refreshVisible);
+        }
+        if (!queued.size) queueMicrotask(() => {
+          const rows = [...queued];
+          queued.clear();
+          if (document.visibilityState !== "hidden") queryMessages(rows);
+        });
+        queued.add(row);
+        return () => {
+          row.listeners.delete(listener);
+          if (!row.listeners.size) watched.delete(identity);
+          if (!watched.size) {
+            clearInterval(messageTimer);
+            messageTimer = undefined;
+            document.removeEventListener("visibilitychange", refreshVisible);
+          }
+        };
+      },
+      check() {
+        const row = watched.get(identity);
+        if (row) queryMessages([row]);
+      },
+      read: () => watched.get(identity)?.value ?? unconfirmed,
+    };
+  }, [conversation, key, revision, operationId]);
+  return { delivery: useSyncExternalStore(selection.subscribe, selection.read, () => unconfirmed), check: selection.check };
 }

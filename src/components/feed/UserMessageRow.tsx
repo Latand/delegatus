@@ -1,6 +1,7 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useContext, type ReactNode } from "react";
+import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { SelectedContextPreview } from "@/lib/selection/selectedContext";
@@ -74,6 +75,19 @@ export function UserMessageRow({
   tone?: "context";
 }) {
   const isMobile = useIsMobile();
+  const delivery = useContext(MessageDeliveryPresentation);
+  if (delivery) {
+    action = undefined;
+    below = delivery.below;
+    sender = delivery.sender ?? sender;
+    rowAttributes = {
+      ...rowAttributes,
+      "data-message-row": delivery.state,
+      "data-outbox-wait": undefined,
+      "data-outbox-state": delivery.local ? delivery.state : undefined,
+      "data-outbox-entry": delivery.local ? rowAttributes?.["data-outbox-entry"] : undefined,
+    };
+  }
   /* The seat's plain reference lines are what its record already says as chips:
      the row shows the operator's words and the chips, not both. */
   const tasks = selectedContext?.tasks ?? taskReferencesFromText(rawText);
