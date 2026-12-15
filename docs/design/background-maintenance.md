@@ -72,7 +72,7 @@ priority class.
 | Process | Memory | Time |
 | --- | --- | --- |
 | Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
-| File scanner | ended above 3 GiB | 5 min per scan |
+| File scanner | ended above 3 GiB (see "File scanner cap" below) | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
 | Account catalog and reaper | separate workers, each ended above 1.5 GiB and restarted after 15 min | a poll past 30 min restarts its worker |
 | Account quota | ended above 1.5 GiB, restarted after 1 s | per-engine probe deadline |
@@ -92,10 +92,37 @@ of a quarter of RAM and 8 GiB available, or memory PSI at `some avg10 >= 10` or
 temp sweep keeps no cursor, so it yields to the machine's pressure alone; what it
 removed before the pause stays recorded, and it runs again within a minute.
 
+## File scanner cap
+
+The 3 GiB cap rests on two measurements of one isolated corpus (11 roots,
+39,504 files, 95,877,328,109 bytes; 28,782 conversations, 646 projects) on
+2026-12-15, each a different method. Do not read them as one series.
+
+| Method | Starting state | Peak |
+| --- | --- | --- |
+| GNU `time -f %M` around `bun src/lib/fileScanner.worker.ts` | no persisted index, outside the parent deadline | 1,447,324 KiB resident, in 1,009.5 s |
+| `collectFileScanInWorker` with `persistIndex` and the existing index, no resource subscriber | warm index | 922,783,744 bytes sampled, in 72.6 s |
+
+The cold run took far longer than the five-minute scan deadline, so it shows
+memory only and says nothing about meeting the time cap. The change measured no
+lower resident size than before.
+
+The cap is 2.17 times the larger observed peak (3 GiB against 1.38 GiB). The
+margin covers a corpus roughly twice this size and the one-second sampling
+interval, and the rule is to round the observed peak times two up to the next
+GiB. It is deliberately above the 1.5 GiB seen earlier on another install, so
+a capped scan on a corpus like these means growth worth investigating.
+
 ## Back-off
 
-The file scanner waits 30 seconds after a failed generation. Consecutive
-failures double the delay up to 10 minutes. A complete scan clears the wait.
+After a memory or time cap the file scanner waits one short, fixed 30 seconds,
+the same for every caller, including a request queued before the failure and a
+worker restart. The wait does not grow. Readers keep the last completed catalog
+meanwhile, marked stale with the cap as a warning, including a reader that
+would otherwise wait for the next generation. A cold read still needs a
+completed catalog. Other failures start a shared 30 second wait that doubles
+up to 10 minutes. A complete scan clears the warning and the wait. A wait an
+older Viewer saved after a cap is shortened to the fixed 30 seconds on load.
 The Viewer records the generation, trigger, failure reason, sampled peak RSS
 when available and next retry in `state/maintenance/file-scan.json`. All refresh
 callers share the wait, including requests queued before the failure. Polls
