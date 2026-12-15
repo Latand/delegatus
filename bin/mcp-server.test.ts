@@ -198,6 +198,101 @@ function installedPackage(serverSource = `
   return { root, launcher: path.join(root, "bin", "mcp-server.mjs") };
 }
 
+test.each([
+  ["node", "starting"], ["bun", "starting"],
+  ["node", "lost-ack"], ["bun", "lost-ack"],
+  ["bun", "hook-starting"], ["bun", "hook-lost-ack"],
+] as const)("%s launcher retries stage_report through %s with the original key and one effect", async (runtime, mode) => {
+  const { root, launcher } = installedPackage(`
+    const fs = await import("node:fs");
+    const { createInterface } = await import("node:readline");
+    const first = !fs.existsSync("child-started");
+    fs.writeFileSync("child-started", "started");
+    const mode = ${JSON.stringify(mode)};
+    function send(id, result) { console.log(JSON.stringify({ jsonrpc: "2.0", id, result })); }
+    createInterface({ input: process.stdin }).on("line", line => {
+      const request = JSON.parse(line);
+      if (request.method === "initialize") {
+        send(request.id, { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "viewer", version: "1" } });
+      } else if (request.params?.name === "stop_fixture_child") {
+        process.exit(7);
+      } else if (request.params?.name === "stage_report") {
+        fs.appendFileSync("dispatches", JSON.stringify(request.params.arguments) + "\\n");
+        const args = request.params.arguments;
+        if (args.summary === "Business refusal") {
+          send(request.id, { content: [{ type: "text", text: "Refused" }], isError: true,
+            structuredContent: { ok: false, code: "STAGE_REPORT_SETTLED" } });
+          return;
+        }
+        const accepted = fs.existsSync("report-receipt");
+        if (!accepted) {
+          fs.writeFileSync("report-receipt", JSON.stringify(args), { flag: "wx" });
+          if (first && mode.endsWith("lost-ack")) process.exit(7);
+        } else if (!fs.existsSync("reconciled")) {
+          fs.writeFileSync("reconciled", "yes");
+          send(request.id, { isError: true, structuredContent: { ok: false, code: "outcome_unknown", details: { evidence: "mcp-receipt" } } });
+          return;
+        }
+        send(request.id, { content: [{ type: "text", text: accepted ? "replayed" : "accepted" }] });
+      }
+    });
+  `);
+  const session = stdioSession(Bun.which(runtime)!, launcher, root, { LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_DEPLOY_TARGET: "" });
+  try {
+    expect((await session.call(1, "initialize")).result.serverInfo.name).toBe("viewer");
+    if (mode.endsWith("starting")) expect((await session.call(2, "tools/call", { name: "stop_fixture_child" })).result.isError).toBe(true);
+    const args = { verdict: "pass", summary: "Synthetic report", clientRequestId: "unchanged-report-key",
+      ...(mode.startsWith("hook-") ? { nativeCallerProof: Buffer.alloc(32, 5).toString("base64url") } : {}) };
+    const answer = await session.call(3, "tools/call", { name: "stage_report", arguments: args });
+    expect(answer.id).toBe(3);
+    if (mode === "hook-lost-ack") {
+      expect(JSON.parse(answer.result.content[0]!.text)).toMatchObject({ code: "outcome_unknown", clientRequestId: args.clientRequestId });
+      expect(fs.readFileSync(path.join(root, "dispatches"), "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([args]);
+      return;
+    }
+    expect(answer.result.content[0]!.text).toBe(mode === "lost-ack" ? "replayed" : "accepted");
+    expect(JSON.parse(fs.readFileSync(path.join(root, "report-receipt"), "utf8"))).toEqual(args);
+    const business = { ...args, summary: "Business refusal", clientRequestId: "business-refusal-key" };
+    expect((await session.call(4, "tools/call", { name: "stage_report", arguments: business })).result.isError).toBe(true);
+    const dispatches = fs.readFileSync(path.join(root, "dispatches"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(dispatches).toEqual(mode === "lost-ack" ? [args, args, args, business] : [args, business]);
+  } finally {
+    session.process.stdin.end();
+    if (session.process.exitCode === null) await new Promise<void>(resolve => session.process.once("close", () => resolve()));
+  }
+}, 20_000);
+
+test("stage_report reaches a bounded unknown outcome when the child never reconnects", async () => {
+  const { root, launcher } = installedPackage(`
+    const fs = await import("node:fs");
+    const { createInterface } = await import("node:readline");
+    createInterface({ input: process.stdin }).on("line", line => {
+      const request = JSON.parse(line);
+      if (fs.existsSync("interrupted")) return;
+      if (request.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id,
+        result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "viewer", version: "1" } } }));
+      if (request.params?.name === "stage_report") {
+        fs.writeFileSync("interrupted", "yes");
+        process.exit(7);
+      }
+    });
+  `);
+  const session = stdioSession(process.execPath, launcher, root, { LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_DEPLOY_TARGET: "" });
+  try {
+    expect((await session.call(1, "initialize")).result.serverInfo.name).toBe("viewer");
+    const args = { verdict: "pass", clientRequestId: "interrupted-report-key" };
+    session.process.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "tools/call", id: 2,
+      params: { name: "stage_report", arguments: args } }) + "\n");
+    const answer = await session.responseFor(2, 22_000);
+    expect(answer.result.isError).toBe(true);
+    expect(JSON.parse(answer.result.content[0]!.text)).toMatchObject({ code: "outcome_unknown", clientRequestId: args.clientRequestId });
+    expect(session.process.exitCode).toBeNull();
+  } finally {
+    session.process.stdin.end();
+    if (session.process.exitCode === null) await new Promise<void>(resolve => session.process.once("close", () => resolve()));
+  }
+}, 30_000);
+
 test("an empty tools/list is a protocol error naming the selected state directory", async () => {
   const { root, launcher } = installedPackage(`
     const { createInterface } = await import("node:readline");

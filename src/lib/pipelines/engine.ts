@@ -27,7 +27,7 @@ import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
-import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
+import { ensureStagePullRequest, inspectPullRequestText, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import { stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
 import { prepareStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
@@ -5909,6 +5909,7 @@ function recordSettledPublicationFailure(pipeline: Pipeline, attempt: PipelineSt
 const PR_INSPECTION_RETRY_MS = [1_000, 5_000, 15_000];
 const SUMMARY_REWRITE_LIMIT = 2;
 const SUMMARY_REWRITE_WAIT_MS = 10 * 60_000;
+const SEAT_PR_SUMMARY = "the project seat can supply a public PR summary with publish(prSummary, expectedRevision)";
 
 function renewPullRequestInspection(pipeline: Pipeline, attempt: PipelineStageAttempt | null, now: string): void {
   const inspection = attempt?.pullRequestInspection;
@@ -5926,6 +5927,10 @@ function summaryRewriteWorker(pipeline: Pipeline, owner: PipelineStageAttempt) {
     .find(attempt => attempt.n === repair?.attempt && !attempt.historical);
 }
 
+function legacySummaryWithoutReport(repair: PipelineStageAttempt["publicationTextRepair"], worker: PipelineStageAttempt | undefined): boolean {
+  return repair?.part === "body" && repair.reportSeq === null && !worker?.report?.summary;
+}
+
 /** Only the named producer may replace its summary while its accepted pass
     remains at the committing cursor. All other settled reports stay closed. */
 function pendingSummaryRewrite(pipeline: Pipeline, worker: PipelineStageAttempt): PipelineStageAttempt | null {
@@ -5938,11 +5943,15 @@ function pendingSummaryRewrite(pipeline: Pipeline, worker: PipelineStageAttempt)
 async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAttempt, ports: PipelinePorts,
   persist: () => void | Promise<void>): Promise<boolean> {
   const repair = owner.publicationTextRepair;
-  if (!repair || repair.state === "exhausted") return true;
+  if (!repair) return true;
+  const replacement = repair.replacement && repair.replacement.epoch === pipeline.delivery?.epoch;
   const worker = summaryRewriteWorker(pipeline, owner);
-  const giveUp = async (cause: string) => {
+  const legacySummary = legacySummaryWithoutReport(repair, worker);
+  if (repair.state === "exhausted" && !replacement && !legacySummary) return true;
+  const giveUp = async (cause: string, unavailable = false) => {
     repair.state = "exhausted";
-    owner.error = `${repair.detail}; ${cause}`;
+    if (unavailable) repair.producerUnavailable = true;
+    owner.error = `${repair.detail}; ${cause}; ${SEAT_PR_SUMMARY}`;
     await park(pipeline, owner.error);
     await persist();
     return false;
@@ -5951,19 +5960,44 @@ async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAtte
   const head = await currentPipelineBranchHead(pipeline, ports.exec);
   if (!head.ok || head.sha !== repair.sha || pipeline.lastPassedCommit !== repair.sha)
     return giveUp("summary rewrite requires the unchanged clean accepted head");
+  if (replacement || legacySummary) {
+    if (worker?.conversationId) {
+      const evidence = worker.agentPath ? await stageRepairEvidence(worker, ports) : null;
+      const active = await ports.conversationAgentActive(worker.conversationId);
+      const gone = active === null && await ports.publicationRepairProducerState?.(worker.conversationId) === "gone";
+      const background = liveBackgroundTasks(evidence?.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
+      if ((active !== false && !gone) || background || ports.conversationDeliveryOutstanding?.(worker.conversationId))
+        return giveUp("the previous summary turn is still live, queued or unverified");
+    } else if (repair.delivered) return giveUp("the previous summary turn has no verified conversation");
+    const acceptedHead = repair.pullRequestHead ?? repair.sha;
+    const remote = await currentPipelineRemoteBranchHead(pipeline, ports.exec);
+    if (!remote.ok || remote.sha !== acceptedHead || pipeline.publishedCommit !== acceptedHead
+      || !settledPublicationForHead(pipeline, acceptedHead))
+      return giveUp("the accepted publication head could not be verified on its delivery branch");
+    repair.state = "exhausted";
+    return true;
+  }
   if (!worker?.conversationId || !worker.agentPath || !ports.resumeSeveredTurn)
-    return giveUp("the producing conversation is unavailable for a summary rewrite");
+    return giveUp("the producing conversation is unavailable for a summary rewrite", true);
+  if (repair.state === "pending" && await ports.publicationRepairProducerState?.(worker.conversationId) === "gone"
+    && !ports.conversationDeliveryOutstanding?.(worker.conversationId)) return giveUp("the settled producer has no host for a summary rewrite", true);
   const active = await ports.conversationAgentActive(worker.conversationId);
   const outstanding = ports.conversationDeliveryOutstanding?.(worker.conversationId) === true;
   const evidence = await stageRepairEvidence(worker, ports);
-  const finished = active === false && !outstanding && evidence?.turn === "terminal"
-    && liveBackgroundTasks(evidence.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
+  const background = liveBackgroundTasks(evidence?.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
+  const finished = active === false && !outstanding && evidence?.turn === "terminal" && !background;
   const deadline = unixMs(repair.requestedAt) + SUMMARY_REWRITE_WAIT_MS;
   if (repair.state === "answered" && finished && repair.answeredAt && unixMs(repair.answeredAt) < deadline) return true;
-  if (unixMs(ports.now()) >= deadline) return giveUp("summary rewrite did not finish within ten minutes");
-  if (!repair.delivered && !outstanding && active !== true) {
+  if (unixMs(ports.now()) >= deadline) {
+    const held = [repair.state !== "answered" && "replacement report pending",
+      active === true && "producer active", active === null && "producer activity unknown", outstanding && "delivery outstanding",
+      evidence?.turn !== "terminal" && "terminal transcript evidence unavailable", background && "background work active"].filter(Boolean);
+    return giveUp(`summary rewrite did not finish within ten minutes (${held.join(", ") || "replacement report arrived after the deadline"})`);
+  }
+  if (repair.state === "pending" && !repair.delivered && !outstanding && active !== true) {
     // The checkpoint and stable key cover acknowledgement loss and restarts.
     await persist();
+    let uncertain = false;
     repair.delivered = await Promise.resolve().then(() => ports.resumeSeveredTurn!({
       conversationId: worker.conversationId!, transcriptPath: worker.agentPath!,
       clientMessageId: `stage-summary-rewrite-${pipeline.id}-${repair.stageId}-${repair.attempt}-${repair.rounds}`,
@@ -5972,8 +6006,11 @@ async function settleSummaryRewrite(pipeline: Pipeline, owner: PipelineStageAtte
         "Call stage_report with verdict pass, no findings and the replacement public summary. Your accepted verdict and provenance stay recorded.",
         "Use repository-relative paths. Change no files and make no commit, push or new attempt. End your turn after reporting."].join("\n\n"),
       project: pipeline.project, cwd: pipeline.repoDir,
+      onUncertain: () => { uncertain = true; },
       ...(worker.startedAt ? { cohortAt: worker.startedAt } : {}),
-    })).catch(() => false);
+    })).catch(() => { uncertain = true; return false; });
+    if (!repair.delivered && !uncertain && !ports.conversationDeliveryOutstanding?.(worker.conversationId))
+      return giveUp("the producer could not take the summary rewrite", true);
     // Final settlement records the acknowledgement. A report may arrive
     // during delivery; its newer lane wins the ordinary settlement fence.
   }
@@ -6009,10 +6046,14 @@ async function handlePullRequestRefusal(pipeline: Pipeline, attempt: PipelineSta
     sha: pipeline.lastPassedCommit, pullRequestHead: pullRequestHead ?? prior?.pullRequestHead, stageId: producerStage?.stageId ?? "", attempt: producer.n,
     rounds: prior?.rounds ?? 0, maxRounds: prior?.maxRounds ?? SUMMARY_REWRITE_LIMIT, detail, part: privacy.part, state: "exhausted",
     reportSeq: producer.report?.seq ?? null, requestedAt: ports.now(),
+    ...(prior?.sha === pipeline.lastPassedCommit && prior.producerUnavailable ? { producerUnavailable: true } : {}),
   };
   const repair = attempt.publicationTextRepair;
-  if (privacy.part !== "body" || repair.rounds >= repair.maxRounds || !producerStage) {
-    await park(pipeline, `${detail}; ${privacy.part === "body" ? "summary rewrite budget exhausted or producer unavailable" : "correct the pipeline task title, then retry-stage"}`);
+  if (privacy.part !== "body" || repair.rounds >= repair.maxRounds || repair.producerUnavailable
+    || !producerStage || !producer.report?.summary || prior?.replacement) {
+    const next = privacy.part === "title" ? "correct the pipeline task title, then retry-stage"
+      : `summary rewrite budget exhausted or producer unavailable; ${SEAT_PR_SUMMARY}`;
+    await park(pipeline, `${detail}; ${next}`);
     return;
   }
   repair.rounds++;
@@ -16257,8 +16298,10 @@ export function stageGuardShapeError(req: PatchPipelineRequest): PipelinePatchRe
   }
   /* A runtime choice for a running attempt names the attempt and the conversation it was made on. */
   const runningAttemptBound = req.action === "override-stage" && req.applyNow === true;
-  if (req.expectedRevision !== undefined && req.action !== "resolve-decision" && req.action !== "continue-review" && req.action !== "accept-head" && req.action !== "convert-legacy-review" && req.action !== "revert-legacy-review") {
-    return { error: "expectedRevision applies only to resolve-decision, continue-review, accept-head, convert-legacy-review and revert-legacy-review", status: 400, field: "expectedRevision" };
+  const summaryRecovery = req.action === "publish" && req.prSummary !== undefined;
+  if (req.prSummary !== undefined && !summaryRecovery) return { error: "prSummary applies only to publish", status: 400 };
+  if (req.expectedRevision !== undefined && !summaryRecovery && req.action !== "resolve-decision" && req.action !== "continue-review" && req.action !== "accept-head" && req.action !== "convert-legacy-review" && req.action !== "revert-legacy-review") {
+    return { error: "expectedRevision applies only to resolve-decision, continue-review, accept-head, convert-legacy-review, revert-legacy-review and publish with prSummary", status: 400, field: "expectedRevision" };
   }
   if (req.addRounds !== undefined && req.action !== "continue-review") {
     return { error: "addRounds applies only to continue-review", status: 400, field: "addRounds" };
@@ -17647,6 +17690,12 @@ export function decisionAnswerActorRefusal(
   return null;
 }
 
+/** Check both fresh requests and disclosure of an MCP receipt. */
+export function publicationSummaryActorRefusal(pipeline: Pipeline, actor: PauseResumeActor | null): PipelinePatchResult | null {
+  return mayAnswerPipelineDecision(pipeline, actor, "decision") ? null
+    : { error: "only the pipeline creator, current project seat or operator can supply a PR summary", status: 403 };
+}
+
 /** Release the provider-cut writer before a manual action reserves its successor. */
 async function releaseParkedProviderHost(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, action: "retry-stage" | "resolve-decision",
@@ -18247,11 +18296,53 @@ async function applyPipelinePatch(
   }
 
   if (req.action === "publish") {
+    const guardShape = stageGuardShapeError(req);
+    if (guardShape) return guardShape;
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
+    if (req.prSummary !== undefined) {
+      if (req.acceptedSha !== undefined || typeof req.prSummary !== "string" || !req.prSummary.trim() || req.prSummary.length > 2000
+        || typeof req.expectedRevision !== "string" || !/^[0-9a-f]{7,64}$/i.test(req.expectedRevision)) {
+        return { error: "publish with prSummary needs 1–2000 characters and expectedRevision from get_pipeline. Omit acceptedSha.", status: 400 };
+      }
+      const authority = publicationSummaryActorRefusal(pipeline, actor);
+      if (authority) return authority;
+      const summary = req.prSummary.trim();
+      const inspected = await inspectPullRequestText("body", summary);
+      if (!inspected.ok) return { error: inspected.error, status: 400 };
+      return scopedMutation(async (pipelines, persist) => {
+        const current = pipelines.find(item => item.id === id);
+        if (!current || !matchesShortId(pipelineRevision(current), req.expectedRevision!))
+          return { error: "the pipeline changed since it was read", status: 409, code: "STAGE_CHANGED", field: "expectedRevision" };
+        const authority = publicationSummaryActorRefusal(current, actor);
+        if (authority) return authority;
+        const attempt = current.cursor && currentAttempt(current, current.cursor.stageId);
+        const repair = attempt?.publicationTextRepair;
+        const delivery = current.delivery;
+        const head = repair?.pullRequestHead ?? repair?.sha;
+        if (!delivery || !attempt || !repair || repair.part === "title" || repair.sha !== current.lastPassedCommit
+          || current.closedAt || current.hiddenAt || legacyAction(current)
+          || current.state !== "needs_decision" || !passedStagePublicationPark(current, attempt)
+          || !head || current.publishedCommit !== head || !settledPublicationForHead(current, head)
+          || deliveryOwnerError(current, pipelineDeliveryLookup({ ...delivery.target, active: true }))) {
+          return { error: "a replacement PR summary requires a privacy-parked passed stage with its exact head already published", status: 409 };
+        }
+        repair.state = "exhausted";
+        repair.replacement = { epoch: delivery.epoch, summary };
+        delete attempt.settlementAdmissionRetry;
+        if (attempt.pullRequestInspection) renewPullRequestInspection(current, attempt, ports.now());
+        attempt.state = "passed";
+        current.state = "running";
+        current.pausedState = null;
+        current.stateDetail = "replacement pull request summary awaiting publication checks";
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      });
+    }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
@@ -18340,6 +18431,21 @@ async function applyPipelinePatch(
         return { pipeline: current };
       }
       const attempt = current.cursor ? currentAttempt(current, current.cursor.stageId) : null;
+      const textRepair = attempt?.publicationTextRepair;
+      if (!moved && !custodyAcceptance && current.state === "needs_decision" && attempt && textRepair
+        && passedStagePublicationPark(current, attempt) && textRepair.sha === current.lastPassedCommit
+        && legacySummaryWithoutReport(textRepair, summaryRewriteWorker(current, attempt))
+        && current.publishedCommit === (textRepair.pullRequestHead ?? textRepair.sha)
+        && settledPublicationForHead(current, current.publishedCommit)) {
+        delete attempt.settlementAdmissionRetry;
+        attempt.state = "passed";
+        current.state = "running";
+        current.pausedState = null;
+        current.stateDetail = "published stage awaiting pull request checks";
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      }
       if (req.acceptedSha === undefined && attempt && runningPassWithPublishedHead(current)) {
         delete attempt.settlementAdmissionRetry;
         renewPullRequestInspection(current, attempt, ports.now());
@@ -19297,11 +19403,13 @@ async function applyPipelinePatch(
         + (attempt?.publicationRepair ? publicationRepairDeliveryDetail(attempt.publicationRepair) : ""), status: 409 };
       if (stage && attempt?.publicationTextRepair && !attempt.pullRequestInspection) {
         const repair = attempt.publicationTextRepair;
-        if (repair.part === "body") {
+        const producer = summaryRewriteWorker(pipeline, attempt);
+        if (repair.producerUnavailable && producer?.report?.summary) return { error: `${repair.detail}; ${SEAT_PR_SUMMARY}`, status: 409 };
+        if (repair.part === "body" && producer?.report?.summary && !repair.replacement) {
           // Keep the cumulative round for idempotency; renew a two-turn window.
           repair.maxRounds = repair.rounds + SUMMARY_REWRITE_LIMIT;
           repair.state = "pending";
-          repair.reportSeq = summaryRewriteWorker(pipeline, attempt)?.report?.seq ?? null;
+          repair.reportSeq = producer.report.seq;
           repair.requestedAt = ports.now();
           repair.rounds++;
           delete repair.delivered; delete repair.answeredAt;
@@ -19309,7 +19417,7 @@ async function applyPipelinePatch(
         attempt.state = "passed";
         pipeline.state = "running";
         pipeline.pausedState = null;
-        pipeline.stateDetail = `${repair.detail}; summary rewrite retry pending`;
+        pipeline.stateDetail = `${repair.detail}; ${repair.state === "pending" ? "summary rewrite retry pending" : "pull request retry pending"}`;
         await persist(); requestPipelineTick();
         return { pipeline };
       }

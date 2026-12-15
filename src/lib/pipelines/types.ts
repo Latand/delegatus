@@ -577,6 +577,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     delivered?: boolean;
     answeredAt?: string;
+    producerUnavailable?: true;
+    replacement?: { epoch: number; summary: string };
   };
   /** A legacy terminal report remains local after an ordinary PR forge
       refusal; retry the PR against the published head without publishing this
@@ -1153,7 +1155,7 @@ export type PipelineDelivery = {
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** A final-fix body refresh deferred while Git proved publication. The body
       is reconstructed from this summary and the PR's later verified body. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; nextAttemptAt?: string };
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; summarySource?: "stage-summary"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
@@ -1639,6 +1641,8 @@ export type PatchPipelineRequest = {
   expectedOwner?: string;
   expectedEpoch?: number;
   acceptedSha?: string;
+  /** publish: public replacement for a parked PR body, guarded by expectedRevision. */
+  prSummary?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
   reason?: string;
