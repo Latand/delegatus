@@ -3,7 +3,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { AgentRegistry, DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
-import { archivedOwnersEndedSince, hotRegistryKeys } from "@/lib/agent/sqliteRegistryStore";
+import { archivedOwnersEndedSince, unindexedEndingOwnerKeys } from "@/lib/agent/sqliteRegistryStore";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { migrationLaneRunning } from "@/lib/accounts/migration/lanes";
@@ -318,7 +318,7 @@ function* restorationSteps(registry: AgentRegistry, progress: RestorableProgress
     const since = new Date(Math.max(0, mark - ARCHIVED_ENDING_MARGIN_MS)).toISOString();
     let after: string | undefined;
     let keys = archivedOwnersEndedSince(file, since, { limit: 64 });
-    for (const key of hotRegistryKeys(file, "deliveryOperationOwners")) yield [key, file.deliveryOperationOwners[key]!];
+    for (const key of unindexedEndingOwnerKeys(file)) yield [key, file.deliveryOperationOwners[key]!];
     if (!keys) return;
     while (keys.length) {
       for (const key of keys) {

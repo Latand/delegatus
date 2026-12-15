@@ -1115,6 +1115,19 @@ export function* hotRegistryKeys(file: RegistryFile, collection: "entries" | "de
   for (const key in hot) if (Object.hasOwn(hot, key) && !cold?.has(key)) yield key;
 }
 
+/** An archived delivery can supply an owner without any stored owner row.
+ * Neither the hot backing object nor the ending index contains that key.
+ * A detached envelope has no index reader, so cover its entire pinned list. */
+export function* unindexedEndingOwnerKeys(file: RegistryFile) {
+  const merged = mergedRows.get(file.deliveryOperationOwners);
+  if (merged && !endedOwnerReaders.has(file)) {
+    yield* merged.keys;
+    return;
+  }
+  yield* hotRegistryKeys(file, "deliveryOperationOwners");
+  if (merged?.archived.synthetic) yield* merged.archived.synthetic.keys();
+}
+
 /**
  * The archived operation owners that may have ended at or after `since` (an
  * ISO instant), or undefined when this file is not a view over an archive and
