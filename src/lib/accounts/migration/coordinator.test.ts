@@ -943,13 +943,7 @@ describe("explicit conversation switches", () => {
     const continuityPaths = ["/manual-fork.jsonl", "/expanded-fork.jsonl", "/auto-fork.jsonl"];
     const store = registry();
     store.reconcileConversations(sources.map((pathname) => observation(pathname, "a", "idle", "worker", project)));
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "preserve-board-placement",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
+    for (const source of sources) store.requestConversationReseat(store.conversationForPath(source)!.id, "b");
     const arranged = mutateBoard(project, boardFor(project).revision, [
       { kind: "restore", path: sources[0]!, placement: "manual" },
       { kind: "restore", path: sources[1]!, placement: "expanded" },
@@ -1044,13 +1038,7 @@ describe("explicit conversation switches", () => {
     const visible = ["/visible-one.jsonl", "/visible-two.jsonl"];
     const store = registry();
     store.reconcileConversations(sources.map((pathname) => observation(pathname, "a", "idle", "worker", project)));
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "mass-drain-board-continuity",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
+    for (const source of sources) store.requestConversationReseat(store.conversationForPath(source)!.id, "b");
     const arranged = mutateBoard(project, boardFor(project).revision, [
       ...visible.map((pathname) => ({ kind: "restore" as const, path: pathname, placement: "manual" as const })),
       ...forks.map((pathname) => ({ kind: "restore" as const, path: pathname, placement: "manual" as const })),
@@ -1086,13 +1074,7 @@ describe("explicit conversation switches", () => {
     const store = registry();
     store.reconcileConversations([observation("/repair-source.jsonl", "a", "idle", "worker", project)]);
     const conversation = store.conversationForPath("/repair-source.jsonl")!;
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "board-retry",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
+    store.requestConversationReseat(conversation.id, "b");
     const old = store.holdDelivery(conversation.id, "fixture payload", "board-retry-delivery");
     const delivered: string[] = [];
 
@@ -1384,7 +1366,8 @@ describe("explicit conversation switches", () => {
 
     expect(calls).toEqual({ create: 0, verify: 0 });
     expect(store.conversation(conversation.id)?.migration?.phase).toBe("rolled-back");
-    expect(store.snapshot().migrationIntents[intent.id]?.state).toBe("complete");
+    // Delivery recovery cannot settle an engine-wide request on one conversation's behalf.
+    expect(store.migrationIntent(intent.id)).toEqual(intent);
   });
 
   test("commits routing, intent, and every conversation scope including roots atomically", () => {
@@ -1997,7 +1980,7 @@ describe("explicit conversation switches", () => {
     const store = registry();
     store.reconcileConversations([observation("/root.jsonl", "a", "idle", "root")]);
     const conversation = store.conversationForPath("/root.jsonl")!;
-    store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId: "root-lifecycle", expectedRevision: store.engineRouting("codex").revision });
+    store.requestConversationReseat(conversation.id, "b");
     const old = store.holdDelivery(conversation.id, "fixture payload", "root-delivery");
     const delivered: string[] = [];
     await recoverConversationDeliveries(provider(["/root-successor.jsonl"]), {
@@ -2026,13 +2009,7 @@ describe("explicit conversation switches", () => {
     const conversation = store.conversationForPath("/pre-intent-assigned.jsonl")!;
     const assigned = store.holdDelivery(conversation.id, "fixture payload", "pre-intent-assigned");
     expect(assigned).toMatchObject({ state: "assigned", attempts: 0 });
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "commit-pre-intent-assigned",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
+    store.requestConversationReseat(conversation.id, "b");
 
     const delivered: string[] = [];
     await recoverConversationDeliveries(provider(["/pre-intent-successor.jsonl"]), {
@@ -2439,14 +2416,7 @@ describe("explicit conversation switches", () => {
     const conversation = store.conversationForPath("/queued-before-migration.jsonl")!;
     const queued = store.holdDelivery(conversation.id, "queued before migration", "queued-before-migration");
     expect(store.beginDeliveryAttempt(queued.id, queued.generationId!)).toMatchObject({ state: "delivery-uncertain" });
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "migrate-after-queued-send",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "all",
-    });
+    store.requestConversationReseat(conversation.id, "b");
     expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
     const counts = { create: 0, verify: 0 };
     let reconciles = 0;
@@ -3067,7 +3037,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
     const store = registry();
     const names = ["overlap-a", "overlap-b", "overlap-c"];
     store.reconcileConversations(names.map((name) => observation(`/${name}.jsonl`, "a", "idle")));
-    store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId: "overlap", expectedRevision: store.engineRouting("codex").revision });
+    for (const name of names) store.requestConversationReseat(store.conversationForPath(`/${name}.jsonl`)!.id, "b");
     let running = 0;
     let most = 0;
     const counted: SuccessorProviderPort = {

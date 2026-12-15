@@ -354,6 +354,13 @@ export async function selectHealthyClaudeAccount(
     if (requested?.admission.kind === "admissible") return result(requested, requested);
   }
 
+  const limited = (candidate: Evaluated | null) => candidate && candidate.admission.kind !== "admissible"
+    && candidate.admission.reason === "hard-limit";
+  if (requested && limited(requested)) {
+    await requested.revalidate?.();
+    return result(requested, requested);
+  }
+
   const providers = classified.filter((candidate) => candidate.provider);
   const providerCurrent: Evaluated[] = providers.length ? await Promise.all(providers.map(async ({ account }) => {
     const token = readClaudeProviderToken(account.home);
@@ -378,6 +385,7 @@ export async function selectHealthyClaudeAccount(
   if (pinPreferred) await requested?.revalidate?.();
   if (pinPreferred && requested?.admission.kind === "admissible") return result(requested, requested);
 
+  if (requested && limited(requested)) return result(requested, requested);
   const currentSelection = select(current);
   if (currentSelection && !fallbackIds.has(currentSelection.account.id)) return result(currentSelection, requested);
 
@@ -389,9 +397,10 @@ export async function selectHealthyClaudeAccount(
     .filter((candidate) => candidate !== null);
   const all = [...current, ...(requested ? [requested] : []), ...refreshed];
   if (pinPreferred) await requested?.revalidate?.();
+  requested ??= refreshed.find(candidate => candidate.account.id === preferredId) ?? null;
+  if (requested && limited(requested)) return result(requested, requested);
   const refreshedSelection = select(all);
   if (refreshedSelection) return result(refreshedSelection, requested);
-  if (pinPreferred && requested?.admission.kind === "retry-at") return result(requested, requested);
   if (changedCandidate) throw changedCandidate;
   if (unknownAccounts.size > 0) throw new ClaudeCredentialUnavailableError();
   throw new NoHealthyClaudeAccountError(accounts);

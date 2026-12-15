@@ -1115,7 +1115,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         try {
           const pinned = dependencies.resolveSpawnAccount(engine, requestedAccountId);
           const admission = await (dependencies.resolvePinnedSpawnAdmission ?? resolvePinnedSpawnAdmission)(engine, pinned, selectedModel.model);
-          if (admission.kind === "retry-at" || admission.kind === "admissible") {
+          if (admission.kind === "admissible" || admission.reason === "hard-limit") {
             account = { ...pinned, admission, requestedAdmission: admission };
           } else {
             return await terminalizePinnedAccountFailure(error);
@@ -1128,9 +1128,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         return await terminalizePinnedAccountFailure(error);
       }
     }
-    const refusal = account.requestedAdmission?.kind === "retry-at" ? account.requestedAdmission : account.admission;
-    if (refusal?.kind === "retry-at" && engine !== "copilot") {
-      const reset = Date.parse(refusal.retryAt);
+    const refusal = [account.requestedAdmission, account.admission].find(
+      admission => admission && admission.kind !== "admissible" && admission.reason === "hard-limit",
+    );
+    if (refusal && engine !== "copilot") {
+      const reset = refusal.retryAt ? Date.parse(refusal.retryAt) : NaN;
       throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: Number.isFinite(reset) ? reset / 1000 : null,
         allowedAccountIds: [requestedAccountId ?? account.accountId] }, engine, spawnProject);
     }

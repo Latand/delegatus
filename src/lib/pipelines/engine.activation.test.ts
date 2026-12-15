@@ -32,7 +32,8 @@ test("an internal pipeline pinned to a baseRef is created and provisioned with t
   const h = harness();
   const { remoteCalls } = networkDown(h);
   const exec = spyOn(h.ports, "exec");
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { advance } = provisionRetryClock(h);
+  const retries: number[] = [];
   savePipelines([]);
 
   const created = await createPipelineFromRequest({ task: "Pinned offline", repoDir: "/repo", baseRef: ORIGIN_MAIN_SHA, stages: RUN_STAGES as never }, h.ports);
@@ -52,18 +53,21 @@ test("an internal pipeline pinned to a baseRef is created and provisioned with t
 
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", baseRef: "" });
-  expect(loadPipelines()[0]!.stateDetail).toStartWith("provisioning deferred: the network connection failed (fetching origin/main: ssh: connect to host example.invalid port 22: Connection timed out");
+  expect(loadPipelines()[0]!.stateDetail).toBe("provisioning deferred: the network connection failed");
   for (let pass = 0; pass < 20 && loadPipelines()[0]!.state === "provisioning"; pass += 1) {
-    advance(scheduled.at(-1)!);
+    const delay = loadPipelines()[0]!.provisioningJob!.retryAt! - Date.parse(h.ports.now());
+    expect(delay).toBeGreaterThan(0);
+    retries.push(delay);
+    advance(delay);
     await tickPipelines([], h.ports);
   }
 
   const parked = loadPipelines()[0]!;
   expect(parked.state).toBe("needs_decision");
-  expect(parked.stateDetail).toContain("fetching origin/main: ssh: connect to host example.invalid port 22: Connection timed out");
+  expect(parked.stateDetail).toBe("the network connection failed; inspect the last provisioning step and retry-stage");
   expect(parked.baseRef).toBe("");
   expect(new Set(remoteCalls)).toEqual(new Set(["git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main"]));
-  expect(remoteCalls).toHaveLength(scheduled.length + 1);
+  expect(remoteCalls).toHaveLength(retries.length + 1);
   expect(exec.mock.calls.filter(([command, args]) => command === "git" && args[0] === "fetch")).toEqual(
     remoteCalls.map(() => ["git", ["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"], "/repo", undefined, { timeoutMs: 60_000, signal: expect.any(AbortSignal), inheritFd: undefined, additionalInheritedFds: undefined }]),
   );

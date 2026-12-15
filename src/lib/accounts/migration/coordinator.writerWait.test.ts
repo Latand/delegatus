@@ -95,10 +95,10 @@ function waits(label: string) {
   return blockingWaitDiagnostics().longest.filter((sample) => sample.site === "registry-lock-async" && sample.label === label);
 }
 
-function startSwitch(store: AgentRegistry, names: string[], requestId: string) {
+function startSwitch(store: AgentRegistry, names: string[]) {
   store.reconcileConversations(names.map((name) => observation(`/${name}.jsonl`, "a")));
   const conversations = names.map((name) => store.conversationForPath(`/${name}.jsonl`)!);
-  store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId, expectedRevision: store.engineRouting("codex").revision });
+  for (const conversation of conversations) store.requestConversationReseat(conversation.id, "b");
   return conversations;
 }
 
@@ -162,7 +162,7 @@ for (const publication of ["owner", "claim"] as const) test(`orphan cleanup pres
 describe("the account-migration coordinator's registry writes wait off the event loop", () => {
   test("the drain's claim and settle wait for a lock held elsewhere, correlated with the send's operation", async () => {
     const { store, holder } = fixture("drain");
-    const [conversation] = startSwitch(store, ["drain-wait"], "drain-wait");
+    const [conversation] = startSwitch(store, ["drain-wait"]);
     await advanceConversationMigration(conversation!.id, store, provider());
     const held = store.holdDelivery(conversation!.id, "drain fixture", "drain-wait-1");
     const delivered: string[] = [];
@@ -184,7 +184,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("every write that advances a switch waits off the loop, the failure transition and the cleanup records included", async () => {
     const { store, holder } = fixture("advance");
-    const [moving, failing] = startSwitch(store, ["advance-moving", "advance-failing"], "advance-wait");
+    const [moving, failing] = startSwitch(store, ["advance-moving", "advance-failing"]);
     store.holdDelivery(moving!.id, "moving fixture", "advance-moving-1");
     const delivered: string[] = [];
     let cleaned = 0;
@@ -213,7 +213,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("a commit refused for the lock leaves the switch verifying and the next pass commits it once, carrying the held send once", async () => {
     const { store, holder } = fixture("commit", 150);
-    const [conversation] = startSwitch(store, ["commit-refused"], "commit-refused");
+    const [conversation] = startSwitch(store, ["commit-refused"]);
     const held = store.holdDelivery(conversation!.id, "commit fixture", "commit-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     let refuse = true;
@@ -237,7 +237,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("an advancement whose provider receipt the lock refused resumes on the next pass with the same successor", async () => {
     const { store, holder } = fixture("receipt", 150);
-    const [conversation] = startSwitch(store, ["receipt-refused"], "receipt-refused");
+    const [conversation] = startSwitch(store, ["receipt-refused"]);
     store.holdDelivery(conversation!.id, "receipt fixture", "receipt-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     let refuse = true;
@@ -259,7 +259,7 @@ describe("the account-migration coordinator's registry writes wait off the event
 
   test("a refused continuity path and a refused phase transition resume the same way", async () => {
     const { store, holder } = fixture("transition", 150);
-    const [conversation] = startSwitch(store, ["transition-refused"], "transition-refused");
+    const [conversation] = startSwitch(store, ["transition-refused"]);
     store.holdDelivery(conversation!.id, "transition fixture", "transition-refused-1");
     const counts = { create: 0, verify: 0, publish: 0, successors: new Set<string>() };
     const switching = provider({ counts, continuity: true });

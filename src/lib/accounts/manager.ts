@@ -289,7 +289,7 @@ export async function resolveHealthySpawnAccount(
       accounts,
       routed,
       undefined,
-      true,
+      named !== null && requestedExists,
       active,
       model,
       fallbackAccountIdsForProject(project, engine, bindings),

@@ -31,7 +31,7 @@ function futureRetryAt(value: string | null, now: number): string | null {
  * Classifies spawn evidence without turning an observation gap into a launch
  * outage. Unknown stale evidence remains the last known state. Only explicit
  * account disablement, failed authentication, or exhausted quota closes
- * admission; a future hard-limit reset makes that closure queueable.
+ * admission. A future reset supplies the time for a usage notice.
  */
 export function classifySpawnAccountAdmission(
   evidence: SpawnAccountAdmissionEvidence,

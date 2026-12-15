@@ -32,7 +32,6 @@ test("unchanged outstanding discovery resumes across ordinary JSON and SQLite wr
       const peer = new AgentRegistry(filename, undefined, undefined, { sqliteMode: mode });
       try {
         const cursor = reconciliationCursor(registry);
-        cursor.intents.add("retained-intent");
         for (let pass = 0; pass < 4; pass++) {
           await recoverConversationDeliveries(noSuccessor, {
             async deliver() { throw new Error("unexpected dispatch"); },
@@ -59,7 +58,7 @@ test("JSON store replacement resets discovery while ordinary commits preserve it
     const cursor = reconciliationCursor(registry);
     cursor.after.heldDeliveries = "delivery-offset";
     cursor.after.repairs = "repair-offset";
-    cursor.intents.add("intent-owner");
+    cursor.repairIds.add("conversation_repair");
     registry.ensureConversation("codex", "/sessions/ordinary.jsonl", "account-a");
     expect(reconciliationCursor(registry)).toBe(cursor);
     const replacement = new AgentRegistry(path.join(directory, "replacement.json"), undefined, undefined, { sqliteMode: "off" });
@@ -70,7 +69,7 @@ test("JSON store replacement resets discovery while ordinary commits preserve it
     expect(reset).not.toBe(cursor);
     expect(reset.after.heldDeliveries).toBe("");
     expect(reset.after.repairs).toBe("");
-    expect(reset.intents.size).toBe(0);
+    expect(reset.repairIds.size).toBe(0);
   } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 

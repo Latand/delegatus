@@ -167,7 +167,7 @@ function account(id: string, expiresAt: number, authPresent = true, refreshable 
   return { id, label: id, kind: "managed", home, projectsDir: path.join(home, "projects"), authPresent, createdAt: 0 };
 }
 
-test("production Claude health selection keeps fallback behind every healthy primary", async () => {
+test("production Claude health probes only the selected account even with two healthy peers", async () => {
   const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
   const { accountProjectBindings, bindAccountToProject } = await import("./projectBindings");
   const { selectProjectAccount } = await import("./projectSelection");
@@ -186,8 +186,6 @@ test("production Claude health selection keeps fallback behind every healthy pri
       }, { id });
       expect(bindAccountToProject("claude", id, project, () => new Date(NOW).toISOString(), id === "aaa-fallback").ok).toBe(true);
     }
-    // The shared rule picks A before the fresh health pass rejects it. B and
-    // the alphabetically earlier fallback remain current in that same pass.
     expect(selectProjectAccount({ project, engine: "claude", accounts: listClaudeAccounts(),
       observations: [], bindings: accountProjectBindings() })).toMatchObject({ accountId: "bbb-primary" });
     globalThis.fetch = (async (input: string | URL | Request) => {
@@ -196,23 +194,17 @@ test("production Claude health selection keeps fallback behind every healthy pri
       return failed.has(id) ? new Response(null, { status: 401 }) : Response.json({ data: [{ id: "model-large" }] });
     }) as typeof globalThis.fetch;
     failed.add("bbb-primary");
-    expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("zzz-primary");
-    expect(probed.slice().sort()).toEqual(ids.slice().sort());
-    failed.add("zzz-primary");
-    expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("aaa-fallback");
-    failed.delete("zzz-primary");
-    expect((await resolveHealthySpawnAccount("claude", undefined, project)).accountId).toBe("zzz-primary");
-    expect((await resolveHealthySpawnAccount("claude", "aaa-fallback", project)).accountId).toBe("aaa-fallback");
-    failed.add("zzz-primary");
-    failed.add("aaa-fallback");
     await expect(resolveHealthySpawnAccount("claude", undefined, project)).rejects.toMatchObject({ name: "ProjectAccountRefusedError" });
+    expect(probed).toEqual(["bbb-primary"]);
+    expect((await resolveHealthySpawnAccount("claude", "aaa-fallback", project)).accountId).toBe("aaa-fallback");
+    expect(probed).toEqual(["bbb-primary", "aaa-fallback"]);
   } finally {
     globalThis.fetch = fetchBefore;
     removeStateDir();
   }
 });
 
-test("capacity-ranked Claude context selection keeps verified fallback headroom over stale primary health", async () => {
+test("a fresh reading on a secondary Claude account cannot redirect the selected primary", async () => {
   const { createManagedClaudeAccount } = await import("./claude");
   const { accountProjectBindings, bindAccountToProject } = await import("./projectBindings");
   const { agentRegistry } = await import("@/lib/agent/registry");
@@ -255,7 +247,7 @@ test("capacity-ranked Claude context selection keeps verified fallback headroom 
           seven_day: { utilization: 0.45, resets_at: new Date((reset + 3600) * 1000).toISOString() } });
     }) as typeof globalThis.fetch;
     const selection = await resolveHealthySpawnAccount("claude", undefined, project, undefined, undefined, "seat-recovery");
-    expect(selection.accountId).toBe(fallback.id);
+    expect(selection.accountId).toBe(primary.id);
   } finally {
     nowSpy.mockRestore();
     globalThis.fetch = fetchBefore;
@@ -330,10 +322,10 @@ for (const kind of ["legacy", "managed"] as const) {
         expect(healthy.accountId).toBe(fallback.id);
         expect(healthy.requestedAdmission).toMatchObject({ kind: "admissible", basis: "current" });
 
-        // Proven absence retains the existing fallback behavior.
+        // Proven absence still cannot transfer this request to a second account.
         read.mockImplementation(async home => home === fallback.home
           ? { state: "present", source: "keychain", document } : { state: "absent" });
-        expect((await resolveHealthySpawnAccount("claude", requested.id)).accountId).toBe(fallback.id);
+        await expect(resolveHealthySpawnAccount("claude", requested.id)).rejects.toBeInstanceOf(NoHealthyClaudeAccountError);
 
         read.mockResolvedValue({ state: "unknown" });
         await expect(resolveHealthySpawnAccount("claude")).rejects.toThrow("credential store is unavailable");
@@ -399,13 +391,14 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
         const selected = await resolve(healthy.id);
         expect(selected.accountId).toBe(healthy.id);
         expect(selected.requestedAdmission).toMatchObject({ kind: "admissible", basis: "current" });
-        if (phase === "discovery" || phase === "metadata") expect(injectedReads).toBeGreaterThan(0);
+        if (phase === "discovery") expect(injectedReads).toBeGreaterThan(0);
         else expect(injectedReads).toBe(0);
 
-        // Automatic routing exercises the aggregate refresh pass as well as
-        // proving the unknown candidate cannot win an unpinned selection.
+        // Both explicit and routed launches leave the other login unprobed.
+        const { agentRegistry } = await import("@/lib/agent/registry");
+        agentRegistry().setEngineRouting("claude", healthy.id);
         expect((await resolve()).accountId).toBe(healthy.id);
-        expect(injectedReads).toBeGreaterThan(0);
+        expect(injectedReads).toBe(phase === "discovery" ? 1 : 0);
 
         // The same uncertainty on the named account must refuse substitution.
         await expect(resolve(uncertain.id)).rejects.toThrow("credential store is unavailable");
@@ -413,6 +406,7 @@ for (const [healthyKind, kind] of [["legacy", "managed"], ["managed", "legacy"],
 
         // With no healthy candidate left, preserve the uncertainty diagnosis.
         healthyPresent = false;
+        agentRegistry().setEngineRouting("claude", uncertain.id);
         await expect(resolve()).rejects.toThrow("credential store is unavailable");
         expect(injectedReads).toBeGreaterThan(0);
       } finally {
@@ -485,7 +479,7 @@ for (const phase of ["probe", "refresh"] as const) {
     const evaluate = async (candidate: ClaudeAccount) => {
       if (candidate.id === pin.id) return { ...admission, revalidate: async () => {
         rechecks += 1;
-        if (fallbackEvaluated && policy === "changed exhausted pin") throw pinChange;
+        if (policy === "changed exhausted pin") throw pinChange;
       } };
       fallbackEvaluated = true;
       throw fallbackChange;
@@ -495,7 +489,7 @@ for (const phase of ["probe", "refresh"] as const) {
     });
     if (policy === "exhausted pin") {
       expect(await selection).toEqual({ account: pin, admission, requestedAdmission: admission });
-      expect(fallbackEvaluated).toBe(true);
+      expect(fallbackEvaluated).toBe(false);
       expect(rechecks).toBeGreaterThan(0);
     } else await expect(selection).rejects.toBe(policy === "changed exhausted pin" ? pinChange : fallbackChange);
   });
@@ -605,7 +599,7 @@ test("live usage evidence retains spawn validity classifications", () => {
   });
 });
 
-test("an exhausted explicit account exposes its retry deadline while routing finds a healthy fallback", async () => {
+test("an exhausted explicit account reports the reset without selecting the healthy peer", async () => {
   const pinned = account("account-a", NOW + 60_000);
   const fallback = account("account-b", NOW + 60_000);
   const retryAt = Math.floor(NOW / 1_000) + 900;
@@ -626,7 +620,7 @@ test("an exhausted explicit account exposes its retry deadline while routing fin
     refresh: async () => unavailable(),
   });
 
-  expect(selected.account.id).toBe(fallback.id);
+  expect(selected.account.id).toBe(pinned.id);
   expect(selected.requestedAdmission).toMatchObject({
     kind: "retry-at",
     retryAt: new Date(retryAt * 1_000).toISOString(),
@@ -942,8 +936,8 @@ test("shared refresh is classified separately for Fable and Sonnet without anoth
     selectHealthyClaudeAccount([candidate], candidate.id, dependencies, true, candidate.id, "fable"),
     selectHealthyClaudeAccount([candidate], candidate.id, dependencies, true, candidate.id, "sonnet"),
   ]);
-  expect(results[0].status).toBe("rejected");
-  expect(results[1].status).toBe("fulfilled");
+  expect(results[0]).toMatchObject({ status: "fulfilled", value: { admission: { kind: "retry-at" } } });
+  expect(results[1]).toMatchObject({ status: "fulfilled", value: { admission: { kind: "admissible" } } });
   expect(refreshes).toBe(1);
 });
 

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -18,15 +18,26 @@ import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 import { accountManager } from "@/lib/accounts/manager";
 
+const sources = new Map<string, string>();
+const ownership = spyOn(accountManager, "resolveTranscriptOwner").mockImplementation((engine, pathname) => {
+  const root = sources.get(pathname);
+  return root ? { engine, accountId: "account-a", kind: "managed", home: root, transcriptRoot: root, env: { NODE_ENV: "test" } } : null;
+});
+afterAll(() => ownership.mockRestore());
 const roots: string[] = [];
 afterEach(async () => {
   await bindStructuredDeliveryQueue([], { client: null });
+  sources.clear();
   setSystemTime();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
 function fixture() {
   const f = migrationDeliveryFixture();
+  const transcript = f.conversation.generations.at(-1)!.path;
+  const metadata = JSON.stringify({ type: "session_meta", payload: { id: f.key.sessionId } });
+  fs.writeFileSync(transcript, metadata + "\n" + fs.readFileSync(transcript, "utf8"));
+  sources.set(transcript, f.root);
   roots.push(f.root);
   return f;
 }
@@ -271,7 +282,7 @@ test(`production journal queue refuses a revoked owner's first prompt without a 
     return result;
   });
   if (phase === "during delivering journal write") {
-    updateRelayStore(s => ({ ...s, relays: [{ id: "relay_fixture", paused: false,
+    updateRelayStore(s => ({ ...s, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
       credential: crypto.randomUUID(), targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof s.relays[number]] }));
     reserveRun({ requestId: "revoked-journal", leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
       conversationId, ownerTurn: { clientAttemptId: begun.receipt.clientAttemptId! }, ownerPid: process.pid,
@@ -302,7 +313,7 @@ test("production journal dispatch refuses a queued owner continuation after its 
   const { procBackend } = await import("@/lib/proc");
   const requestId = "queued-continuation-revocation";
   const operationId = `relay-owner-${requestId}`;
-  updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false,
+  updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
     credential: crypto.randomUUID(), targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof store.relays[number]] }));
   reserveRun({ requestId, leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
     conversationId: f.conversation.id, ownerTurn: { clientAttemptId: operationId, continuation: { operationId } },
@@ -361,7 +372,7 @@ test("background owner first-prompt journal failures scrub logs outside the orig
     fs.writeFileSync(staged.entry.artifactPath, "{}\n");
     f.registry.completeSpawn(begun.receipt.launchId, { ...staged.entry, pendingAction: null });
     await bindStructuredDeliveryQueue([{ key, host: f.host }], { registry: f.registry, client: f.client });
-    updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false,
+    updateRelayStore(store => ({ ...store, relays: [{ id: "relay_fixture", paused: false, owner: { namespace: "telegram", id: String(1) },
       credential: relayCredential, targets: [{ id: "target_fixture", enabled: true, ownerTier: true }] } as typeof store.relays[number]] }));
     reserveRun({ requestId: "background-diagnostic", leaseId: "lease_fixture", relayId: "relay_fixture", targetId: "target_fixture",
       conversationId, ownerTurn: { clientAttemptId: begun.receipt.clientAttemptId! }, ownerPid: process.pid,

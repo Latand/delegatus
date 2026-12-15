@@ -70,11 +70,17 @@ async function withSandboxRuntimeSocket<T>(run: () => Promise<T>): Promise<T> {
 function unexpectedSpawnStderr(stderr: string): string {
   return stderr.split("\n").filter(line => {
     if (!line || line.includes("is deprecated: the registry lives in SQLite only")) return false;
+    if (line.startsWith("[tasks preparation] ")) {
+      try {
+        const { changedRows, effects } = JSON.parse(line.slice("[tasks preparation] ".length));
+        return changedRows !== 0 || !effects || Object.values(effects).some(value => value !== 0);
+      } catch { return true; }
+    }
     if (!line.startsWith("[blocking-wait] ")) return true;
     try {
       const wait = JSON.parse(line.slice("[blocking-wait] ".length));
       // A cold schema and awaited membership can report successful writer waits.
-      const expectedWait = (wait.label === "spawn.membership" && wait.synchronous === false)
+      const expectedWait = (["spawn.membership", "registry.prepare.open"].includes(wait.label) && wait.synchronous === false)
         || (wait.label === "state.schema" && wait.synchronous === true);
       return !(wait.site === "state-write-lock" && expectedWait
         && wait.stateWait?.callSite === wait.label && wait.stateWait?.outcome === "success"
@@ -297,6 +303,10 @@ test("an automatic bound-project health revision race stays retryable and preser
   process.env.LLV_SPAWN_TRANSPORT = "structured";
   process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "closed.sock");
   const previousFetch = globalThis.fetch;
+  const cli = spyOn(await import("@/lib/agent/claudeHeadless"), "runHeadlessClaudeOnce").mockRejectedValue(new Error("offline fixture"));
+  const consent = await import("@/lib/accounts/subscriptionApiConsent");
+  const priorConsent = consent.subscriptionApiConsent().enabled;
+  consent.setSubscriptionApiConsent(true);
   let raced = false;
   globalThis.fetch = (async () => {
     if (!raced) { raced = true; createManagedClaudeAccount("Concurrent bound route writer"); }
@@ -316,6 +326,8 @@ test("an automatic bound-project health revision race stays retryable and preser
     expect((await POST.withDependencies(request(), deps)).status).toBe(202);
     expect(Object.keys(store.readOnlySnapshot().receipts)).toHaveLength(1);
   } finally {
+    cli.mockRestore();
+    consent.setSubscriptionApiConsent(priorConsent);
     globalThis.fetch = previousFetch;
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
@@ -346,6 +358,10 @@ for (const change of ["unrelated refusal", "unrelated refusal with fallback", "p
   process.env.LLV_SPAWN_TRANSPORT = "structured";
   process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "closed.sock");
   const previousFetch = globalThis.fetch;
+  const cli = spyOn(await import("@/lib/agent/claudeHeadless"), "runHeadlessClaudeOnce").mockRejectedValue(new Error("offline fixture"));
+  const consent = await import("@/lib/accounts/subscriptionApiConsent");
+  const priorConsent = consent.subscriptionApiConsent().enabled;
+  consent.setSubscriptionApiConsent(true);
   let raced = false;
   let probes = 0;
   globalThis.fetch = (async () => {
@@ -390,6 +406,8 @@ for (const change of ["unrelated refusal", "unrelated refusal with fallback", "p
       expect(probes).toBe(change === "continuous unrelated writes" ? 3 : 1);
     }
   } finally {
+    cli.mockRestore();
+    consent.setSubscriptionApiConsent(priorConsent);
     process.env.LLV_STATE_DIR = previousState;
     globalThis.fetch = previousFetch;
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
@@ -397,111 +415,61 @@ for (const change of ["unrelated refusal", "unrelated refusal with fallback", "p
 });
 
 
-for (const scenario of [
-  "exhausted pin", "unavailable pin",
-  "exhausted pin fallback credential rotation", "exhausted pin fallback revision churn",
-  "unavailable pin fallback credential rotation", "unavailable pin fallback revision churn",
-  "automatic credential rotation", "pin credential rotation", "pin catalog change",
-  "pin credential removal", "pin unreadable credential", "pin rejected refresh rotation",
-] as const) test(`Claude selection handles a fallback race with ${scenario}`, async () => {
-  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
-  const { recordSpawnAdmissionRejection } = await import("@/lib/agent/spawnAdmission");
-  const { accountManager, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
-  const { readAccountSource, writeAccountSource } = await import("@/lib/accounts/accountsStore");
-  const cwd = fs.mkdtempSync(path.join(routeSandbox, "fallback-race-"));
-  const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
-  const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_SPAWN_TRANSPORT: process.env.LLV_SPAWN_TRANSPORT, LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET };
-  process.env.LLV_STATE_DIR = path.join(cwd, "state");
-  process.env.LLV_SPAWN_TRANSPORT = "structured";
-  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "closed.sock");
-  const previousFetch = globalThis.fetch;
-  let restoreRefresh: (() => void) | undefined;
-  try {
-    const first = createManagedClaudeAccount("Account A");
-    const second = createManagedClaudeAccount("Account B");
-    const firstToken = crypto.randomUUID();
-    const secondToken = crypto.randomUUID();
-    const resetAt = new Date(Math.floor(Date.now() / 1000) * 1000 + 3600_000).toISOString();
-    const writeCredentials = (home: string, token: string, expiresAt = Date.now() + 3600_000) => fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-      ["access" + "Token"]: token, refreshToken: crypto.randomUUID(), expiresAt,
-    } }), { mode: 0o600 });
-    writeCredentials(first.home, firstToken, scenario === "pin rejected refresh rotation" ? Date.now() - 1 : Date.now() + 3600_000);
-    writeCredentials(second.home, secondToken);
-    let raced = false;
-    const probes: string[] = [];
-    if (scenario === "pin rejected refresh rotation") {
-      const oauth = await import("@/lib/accounts/claudeOauth");
-      const refresh = spyOn(oauth, "refreshClaudeOauth").mockImplementation(async () => { probes.push("first"); return "invalid"; });
-      restoreRefresh = () => { refresh.mockRestore(); };
-    }
-    globalThis.fetch = (async (_url, init) => {
-      const isFirst = new Headers(init?.headers).get("authorization") === `Bearer ${firstToken}` || String(_url).includes("/oauth/token");
-      probes.push(isFirst ? "first" : "second");
-      if (isFirst && scenario !== "automatic credential rotation") {
-        return scenario.startsWith("exhausted pin")
-          ? Response.json({ five_hour: { utilization: 100, resets_at: resetAt }, seven_day: { utilization: 10 } })
-          : Response.json({ error: "invalid_grant" }, { status: 401 });
-      }
-      if (!raced || scenario.endsWith("fallback revision churn")) {
-        raced = true;
-        if (scenario.endsWith("fallback credential rotation")) writeCredentials(second.home, crypto.randomUUID());
-        else if (scenario.endsWith("fallback revision churn")) recordSpawnAdmissionRejection({ clientAttemptId: `fallback-churn-${probes.length}`, requestDigest: "a".repeat(64), status: 400, error: "role is not offered" }, () => null);
-        else if (scenario === "automatic credential rotation") writeCredentials(second.home, crypto.randomUUID());
-        else if (scenario === "pin credential rotation" || scenario === "pin rejected refresh rotation") writeCredentials(first.home, crypto.randomUUID());
-        else if (scenario === "pin credential removal") fs.unlinkSync(path.join(first.home, ".credentials.json"));
-        else if (scenario === "pin unreadable credential") fs.writeFileSync(path.join(first.home, ".credentials.json"), "{invalid json", { mode: 0o600 });
-        else if (scenario === "pin catalog change") {
-          const read = readAccountSource("claude-accounts.json");
-          if (read.kind !== "collection") throw new Error("Missing fixture catalog");
-          const catalog = read.body as { accounts: { id: string; label: string }[] };
-          catalog.accounts.find(row => row.id === first.id)!.label = "Changed pin";
-          writeAccountSource("claude-accounts.json", catalog);
-        }
-        else recordSpawnAdmissionRejection({ clientAttemptId: "unrelated-key", requestDigest: "a".repeat(64), status: 400, error: "role is not offered" }, () => null);
-      }
-      return Response.json({ five_hour: { utilization: 0 }, seven_day: { utilization: 0 } });
-    }) as typeof globalThis.fetch;
-    const deps: SpawnRouteTestDependencies = {
-      ...structuredRouteDependencies(cwd), registry: () => store, defer: () => {}, engineReadiness: () => "connected",
-      resolvePinnedSpawnAdmission: undefined, resolveHealthySpawnAccount,
-      resolveSpawnAccount: (engine, id) => accountManager.resolveSpawn(engine, id),
-    };
-    const request = () => new NextRequest("http://127.0.0.1/api/spawn", {
-      method: "POST", headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
-      body: JSON.stringify({ engine: "claude", ...(scenario === "automatic credential rotation" ? {} : { accountId: first.id }), cwd, title: "Fallback race", prompt: "Review", clientAttemptId: "fallback-race-key" }),
-    });
-    const response = await POST.withDependencies(request(), deps);
-    if (scenario.startsWith("pin ") || scenario.startsWith("unavailable pin fallback")) {
-      expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({ code: "account_admission_changed", retryable: true, retrySafe: true });
-      expect(Object.values(store.readOnlySnapshot().receipts)).toHaveLength(0);
-      expect(probes).toEqual(scenario.endsWith("fallback revision churn") ? ["first", "second", "second", "second"] : scenario === "pin catalog change" ? ["first", "second", "second"] : ["first", "second"]);
-      return;
-    }
-    expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 202 });
-    const receipts = Object.values(store.readOnlySnapshot().receipts);
-    expect(receipts).toHaveLength(1);
-    // The receipt binds the requested pin even when execution uses a fallback.
-    expect(receipts[0].accountId).toBe(first.id);
-    expect(probes).toEqual(scenario === "automatic credential rotation" ? ["first"]
-      : scenario.endsWith("fallback credential rotation") ? ["first", "second"]
-      : scenario.endsWith("fallback revision churn") ? ["first", "second", "second", "second"]
-      : ["first", "second", "second"]);
-    if (scenario.startsWith("exhausted pin")) {
-      expect(receipts[0]).toMatchObject({
-        accountPin: true, state: "starting",
-        queuedPinnedSpawn: { accountId: first.id, retryAt: resetAt, prompt: "Review" },
+for (const pin of [true, false]) for (const knownReset of [true, false]) {
+  test(`Claude refuses a spent account with a healthy peer (pin ${pin}, known reset ${knownReset})`, async () => {
+    const { createManagedClaudeAccount, setActiveClaudeAccount, activeClaudeAccountId } = await import("@/lib/accounts/claude");
+    const { accountManager, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
+    const cwd = fs.mkdtempSync(path.join(routeSandbox, "selected-limit-"));
+    const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_SPAWN_TRANSPORT: process.env.LLV_SPAWN_TRANSPORT, LLV_RUNTIME_HOST_SOCKET: process.env.LLV_RUNTIME_HOST_SOCKET };
+    process.env.LLV_STATE_DIR = path.join(cwd, "state");
+    process.env.LLV_SPAWN_TRANSPORT = "structured";
+    process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "closed.sock");
+    const probe = spyOn(await import("@/lib/limits"), "fetchClaudeLimits");
+    try {
+      const first = createManagedClaudeAccount("Account A");
+      const second = createManagedClaudeAccount("Account B");
+      for (const item of [first, second]) fs.writeFileSync(path.join(item.home, ".credentials.json"), JSON.stringify({
+        claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 3600_000 },
+      }), { mode: 0o600 });
+      setActiveClaudeAccount(first.id);
+      const resetsAt = knownReset ? Math.floor(Date.now() / 1000) + 3600 : null;
+      probe.mockImplementation(async file => ({
+        source: "live", reason: null, data: { session: { usedPercent: path.dirname(file) === first.home ? 100 : 10, resetsAt },
+          weekly: null, capturedAt: Math.floor(Date.now() / 1000), plan: null },
+      }));
+      const deps: SpawnRouteTestDependencies = {
+        ...structuredRouteDependencies(cwd), registry: () => store, engineReadiness: () => "connected",
+        resolvePinnedSpawnAdmission: undefined, resolveHealthySpawnAccount,
+        resolveSpawnAccount: (engine, id) => accountManager.resolveSpawn(engine, id),
+      };
+      const request = () => new NextRequest("http://127.0.0.1/api/spawn", {
+        method: "POST", headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+        body: JSON.stringify({ engine: "claude", ...(pin ? { accountId: first.id } : {}), cwd, project: "repo-limit",
+          title: "Keep progress", prompt: "Review", clientAttemptId: "selected-account-limit" }),
       });
-    } else {
-      expect((await POST.withDependencies(request(), deps)).status).toBe(202);
-      expect(Object.values(store.readOnlySnapshot().receipts)).toHaveLength(1);
+      for (let replay = 0; replay < 2; replay++) {
+        const response = await POST.withDependencies(request(), deps);
+        expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 409, body: { code: "project_account_refused" } });
+      }
+      expect(probe.mock.calls.map(([file]) => path.dirname(file))).toEqual([first.home, first.home]);
+      expect(activeClaudeAccountId()).toBe(first.id);
+      expect(Object.keys(store.readOnlySnapshot().receipts)).toHaveLength(0);
+      const alerts: string[] = [];
+      const { deliverUsageLimits } = await import("@/lib/monitor/usageLimit");
+      await deliverUsageLimits("repo-limit", async (_, text) => { alerts.push(text); return true; });
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]).toContain("Account A");
+      expect(alerts[0]).toContain("Keep progress");
+      if (resetsAt) expect(alerts[0]).toContain(new Date(resetsAt * 1000).toISOString());
+      else expect(alerts[0]).not.toContain("Reset at");
+    } finally {
+      probe.mockRestore();
+      store.close();
+      for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     }
-  } finally {
-    restoreRefresh?.();
-    globalThis.fetch = previousFetch;
-    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-  }
-});
+  });
+}
 
 test("spawn admission rejects malformed MCP allowlists", async () => {
   const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
@@ -523,7 +491,7 @@ test("spawn admission rejects an explicit model outside the selected engine cata
 
   expect(response.status).toBe(400);
   expect(await response.json()).toEqual({
-    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
   });
 });
 
@@ -852,6 +820,7 @@ test("Viewer draft and per-project orchestrator seat pass public spawn admission
     expect((await admit(draftBody)).status).toBe(202);
 
     const seatDependencies: SeatCommandDependencies = {
+      resolveProject: project => ({ project, displayName: project }),
       spawn: admit,
       deliver: async () => ({ ok: false, error: "unused" }),
       conversationTarget: () => null,
@@ -872,7 +841,7 @@ test("Viewer draft and per-project orchestrator seat pass public spawn admission
       effort: "low",
       cwd,
     }, seatDependencies);
-    expect(orchestrator.status).toBe(202);
+    expect(orchestrator).toMatchObject({ status: 202 });
     expect(store.spawnReceiptForClientAttempt(orchestratorAttempt)?.launchProfile.title).toBe("orchestrator · Inspect project delivery");
   } finally {
     for (const [key, value] of Object.entries({
@@ -2226,6 +2195,9 @@ test("a fresh process resolves and refreshes a persisted Claude account before o
       }
       throw new Error("unexpected synthetic upstream request");
     };
+    const consent = await import("@/lib/accounts/subscriptionApiConsent");
+    consent.setSubscriptionApiConsent(true);
+    mock.module("@/lib/agent/claudeHeadless", () => ({ runHeadlessClaudeOnce: async () => { throw Error("offline fixture"); } }));
     const nextServer = await import("next/server");
     mock.module("next/server", () => ({
       ...nextServer,
@@ -3360,7 +3332,7 @@ test("unknown Codex models reject before image blob and receipt mutation", async
     }), dependencies);
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({
-      error: "invalid codex model id \"gpt-5.3-codex-spark\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna",
+      error: "invalid codex model id \"gpt-5.3-codex-spark\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
     });
     expect(storageCalled).toBeFalse();
     expect(Object.keys(agentRegistry().snapshot().receipts).sort()).toEqual(beforeReceipts);
