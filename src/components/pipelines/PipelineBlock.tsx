@@ -39,7 +39,7 @@ import {
   stageCloudTaskUrl,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
@@ -519,7 +519,10 @@ function MergeStatusNote({ pipeline }: { pipeline: Pipeline }) {
   const { t } = useLocale();
   const word = laneMergeWord(pipeline);
   if (!word || mergeNeedsYou(pipeline)) return null;
-  if (word === "waiting" || word === "updating") return <p className="pb-merge-note" data-merge-note="waiting">{t("pipelineBlock.merge.waitingHint")}</p>;
+  if (word === "waiting" || word === "updating") {
+    const names = pendingCheckNames(pipeline.merge);
+    return <p className="pb-merge-note" data-merge-note="waiting">{names ? t("pipelineBlock.mergeReason.pending", { names }) : t("pipelineBlock.merge.waitingHint")}</p>;
+  }
   if (word === "merged" && pipeline.merge?.by === "auto-merge") return <p className="pb-merge-note" data-merge-note="merged">{t("pipelineBlock.merge.byDelegatus")}</p>;
   if (word === "stopped") return <p className="pb-merge-note" data-merge-note="stopped">{t("pipelineBlock.merge.reason", { reason: mergeReasonText(t, pipeline.merge?.reason ?? null) })}</p>;
   return null;

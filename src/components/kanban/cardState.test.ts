@@ -107,6 +107,19 @@ test("an automatic retry waits with its time; a cleared stop says who cleared it
   expect(cardStateText(uk, state, clock)).toBe("Зупинилось · знято (оркестратор)");
 });
 
+test("the card puts check status before the unmet requirements in both languages", () => {
+  const waiting = lane("wait", "completed", { cursor: null, merge: { state: "waiting-checks", requestedAt: iso(9),
+    prNumber: 5, reason: "waiting for lint, build", updates: [] } as unknown as Pipeline["merge"] });
+  const state = cardState(card([waiting]), NOW / 1000)!;
+  expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks · lint, build");
+  expect(cardStateText(uk, state, clock)).toBe("Чекає перевірок PR #5 · lint, build");
+  waiting.merge!.reason = "waiting for checks to settle";
+  expect(cardStateText(en, state, clock)).toBe("Waiting for PR #5 checks");
+  Object.assign(waiting.merge!, { state: "blocked", blockedAt: iso(4), reason: "the PR is a draft: waiting for build" });
+  const stop = cardState(card([routed(waiting, "seat")]), NOW / 1000)!;
+  expect(cardStateText(en, stop, clock)).toContain("merge stopped: the PR is a draft · Required checks pending · build");
+});
+
 test("a seat-routed merge names its PR and reason; the most urgent lane leads the card", () => {
   const blockedAt = iso(15);
   const merge = routed(lane("merge", "completed", {

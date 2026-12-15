@@ -20047,8 +20047,16 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     try {
       for (const width of [1440]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
         const label = `${width}-${lang}-${scheme}`;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1`, { width, height: 900 }, scheme, lang);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&optional=1&pending=1`, { width, height: 900 }, scheme, lang);
         try {
+          const waiting = page.locator(card("t-merge-wait"));
+          const pending = translate(lang, "pipelineBlock.mergeReason.pending", { names: "runtime-gate" });
+          const hint = waiting.locator('[data-merge-note="waiting"]');
+          await hint.waitFor({ state: "visible", timeout: 30_000 });
+          expect(await hint.textContent()).toBe(pending);
+          const status = translate(lang, "cardState.waiting.checks", { pr: 2240 });
+          expect(await waiting.locator("[data-card-state-text]").textContent()).toContain(`${status} · runtime-gate`);
+          await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
           const lane = page.locator('[data-pipeline="p-merge-done"]');
           const note = lane.locator('[data-merge-note="optional-failures"]');
           await note.waitFor({ state: "visible", timeout: 30_000 });

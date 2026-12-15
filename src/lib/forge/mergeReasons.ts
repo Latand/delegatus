@@ -9,6 +9,7 @@ export const MERGE_REASONS = {
   refreshSameBase: "the refresh did not clear the conflict, and main has not moved since",
   conflict: "conflict with the base branch",
   noChecks: "no checks reported on this head",
+  requiredEmpty: "no required checks are configured for the base branch",
   requiredUnknown: "the required check set is unknown",
   noPr: "no pull request is linked to this lane; open or attach its PR, then try the merge again",
   checksTimeout: "checks did not finish in 90 min",
@@ -39,3 +40,8 @@ export const MERGE_REASON_PATTERNS = {
 } as const;
 
 export const checkFailedReason = (name: string): string => `check "${name}" failed`;
+
+export function draftDetail(reason: string | null): string | null {
+  const prefix = `${MERGE_REASONS.draft}: `;
+  return reason?.startsWith(prefix) ? reason.slice(prefix.length) : null;
+}
