@@ -364,6 +364,13 @@ function claimOwner(entry) {
   try { return JSON.parse(entry.claimOwner.slice(prefix.length)); } catch { return null; }
 }
 
+// A setup receipt can repeat a native waiter as a generic survivor. Keep
+// its more specific role across registry rows and both shutdown snapshots.
+function retainMember(members, id, member) {
+  const prior = members.get(id);
+  if (!prior || member.helper || (member.root && !prior.helper)) members.set(id, member);
+}
+
 function agentSnapshot({ entries, setups }, config, probe, viewer) {
   const epoch = probe.bootEpoch();
   const table = probe.table();
@@ -416,17 +423,21 @@ function agentSnapshot({ entries, setups }, config, probe, viewer) {
       for (const member of captureTree({ pid: target.pid, identity: target.startIdentity }, table, probe, chain)) {
         const id = `${member.pid}/${member.identity}`;
         const root = member.pid === target.pid && target.kind !== "transport-helper" && target.kind !== "signal-sandbox";
-        if (root || !members.has(id)) members.set(id, { ...member, root });
+        const helper = member.pid === target.pid && target.kind === "transport-helper";
+        retainMember(members, id, { ...member, root, helper });
       }
     }
     const host = entry.structuredHost;
-    const scope = host?.scope ?? (host?.memory?.unit ? { unit: host.memory.unit, bootEpoch: (host.process ?? host.exitProcess)?.bootEpoch } : null);
-    if (scope && (!scope.bootEpoch || !/^delegatus-agent-[\w.-]+\.scope$/.test(scope.unit))) unverified = true;
+    const hostEpoch = (host?.process ?? host?.exitProcess)?.bootEpoch;
+    let scope = host?.scope ?? (host?.memory?.unit ? { unit: host.memory.unit, bootEpoch: hostEpoch } : null);
+    if (scope && (typeof scope.bootEpoch !== "string" || !scope.bootEpoch || (hostEpoch && scope.bootEpoch !== hostEpoch)
+      || typeof scope.unit !== "string" || !/^delegatus-agent-[\w.-]+\.scope$/.test(scope.unit))) {
+      unverified = true;
+      scope = null;
+    }
     if (members.size || scope || unverified) {
       const previous = agents.get(key);
-      if (previous) {
-        for (const [id, member] of previous.members) if (!members.has(id)) members.set(id, member);
-      }
+      if (previous) for (const [id, member] of previous.members) retainMember(members, id, member);
       agents.set(key, { members, scope: scope ?? previous?.scope, unverified: unverified || previous?.unverified === true });
     }
   }
@@ -440,9 +451,7 @@ async function drainAgents(agents, probe) {
   const options = { signal: (pid, signal) => process.kill(pid, signal), sleep: wait, graceMs: 1_000, killMs: 1_000, pollMs: 25 };
   const selected = new Map();
   for (const agent of agents.values()) {
-    for (const [id, member] of agent.members) {
-      if (member.root || !selected.has(id)) selected.set(id, member);
-    }
+    for (const [id, member] of agent.members) retainMember(selected, id, member);
   }
   const members = [...selected.values()];
   const alive = (member) => probe.identity(member.pid) === member.identity;
@@ -451,7 +460,13 @@ async function drainAgents(agents, probe) {
     try { options.signal(member.pid, "SIGTERM"); } catch { /* verify exit below */ }
   }
   await until(() => !members.some(alive), 2_000, options.pollMs, options.sleep);
-  await terminate(members, probe, options);
+  // A native engine that needs SIGKILL still has an exit to report. Its
+  // waiter is outside its tree and must be able to reap it and fsync first.
+  await terminate(members.filter(member => !member.helper), probe, options);
+  const helpers = members.filter(member => member.helper);
+  if (!await until(() => !helpers.some(alive), 1_000, options.pollMs, options.sleep)) {
+    await terminate(helpers, probe, options);
+  }
   const table = members.length ? probe.table() : null;
   const epoch = probe.bootEpoch();
   const result = { stopped: 0, unverified: 0 };
@@ -506,7 +521,7 @@ export async function stopLauncherAgents(config, viewer, stopViewer) {
     const newer = fresh.agents.get(key);
     if (!newer) fresh.agents.set(key, agent);
     else {
-      for (const [id, member] of agent.members) if (!newer.members.has(id)) newer.members.set(id, member);
+      for (const [id, member] of agent.members) retainMember(newer.members, id, member);
       newer.scope ??= agent.scope;
       newer.unverified ||= agent.unverified;
     }

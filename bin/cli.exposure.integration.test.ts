@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 
+import { recordFixtureAgent } from "./__fixtures__/cli-self-update";
 import { procBackend } from "../src/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
@@ -592,7 +593,7 @@ test.each(["remembered", "foreground"] as const)("a tailnet banner failure ends 
   }
 }, 30_000);
 
-test("a Viewer exit during the startup bind check awaits all owned processes and preserves its status", async () => {
+test.each(["darwin", "linux"].includes(process.platform) ? [0, 7] : [7])("a Viewer exit during the startup bind check preserves status %i and drains agents only on a clean exit", async status => {
   const fixture = await checkoutFixture();
   const root = path.dirname(path.dirname(fixture.cli));
   const state = fixture.env.LLV_STATE_DIR!;
@@ -622,7 +623,7 @@ export async function readNonLoopbackBindState(port) {
 `);
   await writeFile(path.join(root, "node_modules", ".bin", "next"), `${await readFile(path.join(root, "node_modules", ".bin", "next"), "utf8")}
 import { existsSync } from "node:fs";
-setInterval(() => { if (existsSync(join(process.env.LLV_STATE_DIR, "bind-exit"))) process.exit(7); }, 10);
+setInterval(() => { if (existsSync(join(process.env.LLV_STATE_DIR, "bind-exit"))) process.exit(${status}); }, 10);
 `);
   const port = await availablePort();
   const child = spawn(process.execPath, ["--bun", fixture.cli, "--no-open", "--port", String(port), "--tailscale"], {
@@ -650,8 +651,14 @@ setInterval(() => { if (existsSync(join(process.env.LLV_STATE_DIR, "bind-exit"))
       }
     }
     expect(owned.every(identity => processIdentityStatus(identity) === "alive")).toBe(true);
+    const agent = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    children.add(agent);
+    const identity = captureProcessIdentity(agent.pid!);
+    recordFixtureAgent(state, "claude", identity);
     await writeFile(path.join(state, "bind-exit"), "exit");
-    expect(await waitForExit(child, 10_000)).toBe(7);
+    expect(await waitForExit(child, 10_000)).toBe(status);
+    expect(processIdentityStatus(identity)).toBe(status === 0 ? "dead" : "alive");
+    expect(output.text().match(/\[delegatus\] Stopped 1 agent\./g) ?? []).toHaveLength(status === 0 ? 1 : 0);
     expect(owned.map(identity => processIdentityStatus(identity))).toEqual(["dead", "dead", "dead"]);
     expect(await probe("127.0.0.1", port)).toBe(0);
   } finally {

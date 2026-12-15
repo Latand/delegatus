@@ -1487,8 +1487,11 @@ async function main() {
     serverProcess.child.signalCode !== null
   ) {
     if (relaunch.hasTrial()) throw new Error("The replacement Viewer exited as it became ready.");
-    await stopStartedProcesses();
-    process.exit(serverProcess.state.sawAddressInUse ? 1 : (serverProcess.child.exitCode ?? 1));
+    // The bind probe can observe a clean exit before the child's exit handler.
+    // Both paths must join the same full stop and preserve any drain failure.
+    const status = serverProcess.state.sawAddressInUse ? 1 : (serverProcess.child.exitCode ?? 1);
+    const shutdownStatus = await stopStartedProcesses(status === 0);
+    process.exit(status || shutdownStatus);
   }
   record.set("web", { state: "healthy", error: null });
   // Rotation is a one-shot operator action. Recovery and restart keep the
