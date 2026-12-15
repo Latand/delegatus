@@ -121,6 +121,10 @@ type HeadMetadataCache<T> = {
   headBytes: number;
   headFingerprint: string;
 };
+// Only a long-lived scanner can reuse per-path metadata across scans. In a
+// one-shot worker the catalog already holds the derived summary, while the
+// title cache alone could keep a full first prompt per file until exit.
+const singlePass = process.env.LLV_FILE_SCANNER_WORKER === "1";
 const titleCache = globalCache<HeadMetadataCache<string | null>>("title-v5");
 /* Search text can be large and belongs to the list/search path. Its bounded
    cache lives with the search index; page hydration reads only its visible rows. */
@@ -1280,7 +1284,7 @@ function transcriptCwd(pathname: string, st: fs.Stats): MetadataReadResult<strin
     }
   }
   const cwd = cwdFromLines(head.value.text.split("\n").slice(0, 25));
-  cwdCache.set(pathname, cacheHeadMetadata(st, head.value, cwd));
+  if (!singlePass) cwdCache.set(pathname, cacheHeadMetadata(st, head.value, cwd));
   return { value: cwd, complete: true, headPreserved: false };
 }
 
@@ -1314,7 +1318,7 @@ function transcriptStartedAt(pathname: string, st: fs.Stats): MetadataReadResult
       continue;
     }
   }
-  sessionStartedAtCache.set(pathname, cacheHeadMetadata(st, head.value, startedAt));
+  if (!singlePass) sessionStartedAtCache.set(pathname, cacheHeadMetadata(st, head.value, startedAt));
   return { value: startedAt, complete: true, headPreserved: false };
 }
 
@@ -1343,7 +1347,7 @@ function scanJsonlTitle(pathname: string, st: fs.Stats, engine: TranscriptEngine
     }
   }
   const title = titleFromLines(head.value.text.split("\n").slice(0, 151), engine);
-  titleCache.set(pathname, cacheHeadMetadata(st, head.value, title));
+  if (!singlePass) titleCache.set(pathname, cacheHeadMetadata(st, head.value, title));
   return { value: title, complete: true, headPreserved: false };
 }
 
@@ -1523,13 +1527,15 @@ function deriveTranscriptMetadata(
     kind = "background";
     title = "Background task " + fn.split(".")[0];
   }
+  const label = cleanTitle(title ?? fn, 120);
   return {
     metadata: {
       cwd,
       sessionStartedAt,
       nativeParentThreadId,
       nativeForkSourceThreadId,
-      title: cleanTitle(title ?? fn, 120),
+      // Detach short slices from the original prompt, preserving UTF-16.
+      title: singlePass ? Buffer.from(label, "utf16le").toString("utf16le") : label,
       engine,
       kind,
       fmt,
@@ -1592,7 +1598,7 @@ function resolveProjectOverlay(
     worktree: info.worktree,
     projectRoot: cwd ? projectRootForCwd(cwd) ?? null : undefined,
   };
-  if (cwdAuthoritative) projectOverlayCache.set(pathname, { ...overlay, stateKey, cwd });
+  if (cwdAuthoritative && !singlePass) projectOverlayCache.set(pathname, { ...overlay, stateKey, cwd });
   return overlay;
 }
 
@@ -1638,7 +1644,7 @@ export function describeFile(
     metadata = derived.metadata;
     complete = derived.complete;
     cwdAuthoritative = derived.cwdComplete;
-    if (complete) transcriptMetaCache.set(pathname, { identity, metadata });
+    if (complete && !singlePass) transcriptMetaCache.set(pathname, { identity, metadata });
   }
   const overlay = resolveProjectOverlay(rootName, root, pathname, metadata.cwd, cwdAuthoritative, stateKey);
   const description: FileDescription = {

@@ -1,6 +1,6 @@
 import { ensureSelf, readSelf } from "@/lib/links/self";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
-import { orchestratorSeatFor } from "./seats";
+import { orchestratorSeatSlotFor } from "./seats";
 import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { existingTeamStore } from "@/lib/team/store";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -22,7 +22,7 @@ export function ensureLegatusProject(): string {
 export function currentLegatusSeat(conversationId: string | null) {
   if (!conversationId) return null;
   const project = localLegatusProject();
-  const seat = project ? orchestratorSeatFor(project).active : null;
+  const seat = project ? orchestratorSeatSlotFor(project).active : null;
   return seat?.conversationId === conversationId ? seat : null;
 }
 

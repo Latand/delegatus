@@ -9,6 +9,7 @@ import type { LucideIcon } from "lucide-react";
 import { useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
+import { composeLiveField } from "@/lib/composerLiveOverlay";
 import { useLocale } from "@/lib/i18n";
 import { watchTypingLatency } from "@/lib/typingLatencyBeacon";
 import type { UseComposerReturn } from "@/hooks/useComposer";
@@ -30,13 +31,15 @@ import { Z } from "@/components/layers";
  * the field remounts — which it does whenever the bar moves between the card and
  * the floating PiP document. Realtime dictation overlays its in-flight
  * transcript on the draft here, and the grow-and-pin measurement runs beside
- * the text it measures.
+ * the text it measures. The draft before that transcript stays editable
+ * (`setFieldText` maps the edited value back to the draft).
  */
 function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "defaultValue" | "ref"> & { composer: UseComposerReturn }) {
   const { subscribeText, getText, attachInput, autosize, dictation } = composer;
   const draft = useSyncExternalStore(subscribeText, getText, getText);
-  const value = dictation.liveText ? (draft ? draft.trimEnd() + " " : "") + dictation.liveText : draft;
+  const value = composeLiveField(draft, dictation.liveText);
   const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const liveShown = useRef(false);
   const focusWatch = useRef<{ document: Document; stop: () => void } | null>(null);
   const attach = useCallback((el: HTMLTextAreaElement | null) => {
     fieldRef.current = el;
@@ -53,8 +56,17 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   // History, restored drafts and dictation still synchronize before paint.
   useLayoutEffect(() => {
     const el = fieldRef.current;
-    if (el && el.value !== value) el.value = value;
-  }, [value, autosize.field]);
+    const live = Boolean(dictation.liveText) || liveShown.current;
+    liveShown.current = Boolean(dictation.liveText);
+    if (!el || el.value === value) return;
+    // Unfinished dictated words change while the operator may be editing the
+    // draft in front of them: a caret inside the text both values share stays put.
+    const keep = live && el.ownerDocument.activeElement === el
+      && Math.max(el.selectionStart, el.selectionEnd) <= sharedPrefix(el.value, value)
+      ? [el.selectionStart, el.selectionEnd] as const : null;
+    el.value = value;
+    if (keep) el.setSelectionRange(keep[0], keep[1]);
+  }, [value, dictation.liveText, autosize.field]);
   useLayoutEffect(() => {
     const el = fieldRef.current;
     const view = el?.ownerDocument.defaultView;
@@ -67,6 +79,11 @@ function ComposerTextarea({ composer, ...props }: Omit<React.TextareaHTMLAttribu
   }, [autosize.field]);
   useAutosizePinned(fieldRef, value, autosize);
   return <textarea ref={attach} data-composer-field="" {...props} />;
+}
+function sharedPrefix(a: string, b: string): number {
+  let at = 0;
+  while (at < a.length && at < b.length && a[at] === b[at]) at++;
+  return at;
 }
 
 export interface SendMenuAction {
@@ -425,6 +442,7 @@ export function ComposerBar({
     inputRef,
     dictation,
     setText,
+    setFieldText,
     attachments,
     voiceSending,
     insertSpoken,
@@ -909,10 +927,19 @@ export function ComposerBar({
             /* Native spelling can block Chromium's renderer on pasted transcripts. */
             spellCheck={false}
             rows={1}
-            readOnly={Boolean(dictation.liveText)}
             onChange={(event) => {
+              const field = event.target;
+              /* While dictation overlays its unfinished words, an edit of the
+                 draft in front of them is kept and an edit of the words
+                 themselves is undone, with the caret back at the draft's end. */
+              if (!setFieldText(field.value)) {
+                const shown = composeLiveField(composer.textRef.current, dictation.liveText);
+                const end = shown.length - dictation.liveText.length;
+                field.value = shown;
+                field.setSelectionRange(end, end);
+                return;
+              }
               setHistoryIndex(-1);
-              setText(event.target.value);
             }}
             /* Focusing the composer often precedes a dictation; minting the live
                token here hides its round-trip from the eventual mic press. */

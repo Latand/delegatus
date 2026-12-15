@@ -1061,6 +1061,28 @@ test("a retired attempt the holder affirms it never kept is released unsent, nev
   expect(record).toMatchObject({ verdict: "wake" });
 });
 
+test("a proved-absent legacy wake refreshes its frozen text before dispatch", async () => {
+  const fixture = childFixture("legacy-provider-wake");
+  setAgentRegistryForTests(fixture.registry);
+  const child = fixture.spawn({ title: "owed worker", turn: "terminal" });
+  fixture.seed();
+  await runSeatTickCheck(fixture.project, childRig(fixture, { realWakeState: true,
+    deliverWith: refuseBeforeReservation(503) }).deps);
+  const original = fixture.row().outstandingWake!;
+  const staleProviderText = "private legacy provider text 7742";
+  const wake = { ...original, text: `Wake\n${staleProviderText}`,
+    dispatch: { ...original.dispatch!, legacy: true } };
+  writeSeatTickState(fixture.project, { ...fixture.row(), outstandingWake: wake }, fixture.stateFile);
+  const rig = childRig(fixture, { realWakeState: true, wakeState: "absent",
+    deliverWith: async message => ({ ok: true, target: "structured", outcome: "delivered", structured: true }) });
+  await runSeatTickCheck(fixture.project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.clientMessageId).toBe(original.clientMessageId);
+  expect(rig.sent[0]!.text).not.toContain(staleProviderText);
+  expect(rig.sent[0]!.text).toContain(child.id);
+  expect(fixture.acknowledged()).toEqual([child.id]);
+});
+
 /* A retired attempt still unresolved past the interval keeps the operator's
    attention, once, under its own key — and the card says what it now costs,
    which is nothing. */

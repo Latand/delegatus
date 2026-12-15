@@ -1,5 +1,6 @@
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import fs from "node:fs";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type { CleanerJournal } from "@/lib/cleaner/diskJournal";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
@@ -7,7 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
-import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
+import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type CheckoutLinkProgress, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail, attemptTempPermissionRefused } from "./attemptTempDiagnostics";
@@ -243,14 +244,41 @@ export class AttemptTempStore implements CheckoutLinkProgress {
     } catch (error) { this.db.close(); this.releaseMemoryTracking(); this.releaseMemoryTracking = undefined; throw error; }
   }
   loadCheckoutLinks(repository: string, now: number): ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> {
-    const chunks = this.db.query<{ reads: string }, [string, number, number]>(
+    // A single checkout may exceed the aggregate eviction target. Keep only
+    // one encoded chunk beside its decoded entries, never the entire result
+    // set, a flattened copy and a Map at the same time.
+    const reads: ReturnType<CheckoutLinkProgress["loadCheckoutLinks"]> = new Map();
+    const empty: string[] = [];
+    const append = (encoded: string) => {
+      // Older readers rebuild this disposable cache on unknown encoding.
+      // Never inflate a corrupt chunk beyond the writer's page bound.
+      const json = encoded.startsWith("z1:")
+        ? inflateRawSync(Buffer.from(encoded.slice(3), "base64"), { maxOutputLength: 512 * 1024 }).toString("utf8")
+        : encoded;
+      for (const [key, row] of JSON.parse(json)) {
+        if (typeof key !== "string" || key !== row.version.path || !Array.isArray(row.children)
+          || !Array.isArray(row.links)) throw new Error("invalid checkout checkpoint");
+        row.version.path = key;
+        if (!row.links.length) row.links = empty;
+        if (!row.children.length) row.children = empty;
+        reads.set(key, row);
+        checkoutMemoryCheckpoint(reads.size);
+      }
+    };
+    let loaded = false;
+    for (const chunk of this.db.query<{ reads: string }, [string, number, number]>(
       "SELECT reads FROM checkout_link_progress_chunks WHERE repository=? AND at>=? AND at<=? ORDER BY chunk"
-    ).all(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    const legacy = chunks.length ? null : this.db.query<{ reads: string }, [string, number, number]>(
-      "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
-    ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
-    try { return new Map((chunks.length ? chunks.flatMap(chunk => JSON.parse(chunk.reads)) : legacy ? JSON.parse(legacy.reads) : [])); }
-    catch { return new Map(); } // A rebuildable cache whose bytes could not be decoded.
+    ).iterate(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now)) {
+      try { append(chunk.reads); } catch { return new Map(); }
+      loaded = true;
+    }
+    if (!loaded) {
+      const legacy = this.db.query<{ reads: string }, [string, number, number]>(
+        "SELECT reads FROM checkout_link_progress WHERE repository=? AND at>=? AND at<=?"
+      ).get(repository, now - CHECKOUT_PROGRESS_MAX_AGE_MS, now);
+      if (legacy) try { append(legacy.reads); } catch { return new Map(); }
+    }
+    return reads;
   }
   saveCheckoutLinks(repository: string, now: number, reads: Parameters<CheckoutLinkProgress["saveCheckoutLinks"]>[2]) {
     try {
@@ -260,17 +288,23 @@ export class AttemptTempStore implements CheckoutLinkProgress {
         this.db.query("DELETE FROM checkout_link_progress_chunks WHERE at<? OR at>? OR repository=?")
           .run(now - CHECKOUT_PROGRESS_MAX_AGE_MS, now, repository);
         const insert = this.db.query("INSERT INTO checkout_link_progress_chunks VALUES(?,?,?,?,?)");
-        let rows: Array<[string, unknown]> = [], size = 2, chunk = 0;
+        let rows: string[] = [], size = 2, chunk = 0;
         const flush = () => {
           if (!rows.length) return;
-          const encoded = JSON.stringify(rows), batchBytes = Buffer.byteLength(encoded);
-          insert.run(repository, chunk++, now, batchBytes, encoded);
+          const json = "[" + rows.join(",") + "]";
+          // Long directory prefixes repeat in every edge. Charge persisted
+          // bytes so one large consumer need not evict all its neighbours.
+          const encoded = size >= 4096 && size <= 512 * 1024
+            ? "z1:" + deflateRawSync(json, { level: 1 }).toString("base64") : json;
+          insert.run(repository, chunk++, now, Buffer.byteLength(encoded), encoded);
           rows = []; size = 2;
         };
+        let written = 0;
         for (const row of reads) {
+          checkoutMemoryCheckpoint(++written);
           const encodedRow = JSON.stringify(row), rowBytes = Buffer.byteLength(encodedRow) + (rows.length ? 1 : 0);
           if (rows.length && size + rowBytes > 512 * 1024) flush();
-          rows.push(row as [string, unknown]); size += rowBytes;
+          rows.push(encodedRow); size += rowBytes;
         }
         flush();
         const total = this.db.query<{ bytes: number }, []>("SELECT COALESCE(SUM(bytes),0) AS bytes FROM checkout_link_progress_chunks").get()!.bytes;
@@ -940,6 +974,7 @@ export type AttemptTempSweepOptions = {
   rootInUse?: (directory: string) => boolean;
   availableBytes?: (scratch: string) => number;
   cleaner?: { idleMs: number; allowed: () => boolean; journal: CleanerJournal;
+    onError?: (directory: string, reason: string) => void;
     /** The minute worker's over-cap reclaim. It finishes a removal it finds
      * interrupted, under the same proofs (the tree was idle when that removal
      * began, and the deletion itself ends that), reports the space each removal
@@ -1701,6 +1736,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       const deferred = result.errors.length > 0 && failures.length === 0;
       report.errors += failures.length;
+      for (const detail of failures) cleaner?.onError?.(owner.directory, detail);
       const failure = failures.join("; ").slice(0, 1024) || null;
       if (noteFailure(failure)) console.error("[attempt temp] retirement retained", failure);
       if (recoveredTrash && !result.removed.length && !result.trashFinished && !store.recoveredTrashCurrent(owner.directory)) {
@@ -1757,6 +1793,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       if (privilegedCleanupUnavailable(error)) { await holdForOperator(bytes, attemptTempFailureDetail(error)); return; }
       report.errors++;
       const detail = attemptTempFailureDetail(error);
+      options.cleaner?.onError?.(owner.directory, detail);
       outcome(owner.directory, "failed", bytes, detail, attemptTempPermissionRefused(detail) ? "retirement_permissions" : "retirement_failed");
       if (noteFailure(detail)) console.error("[attempt temp] root retained", detail);
     } finally {
@@ -1769,6 +1806,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       catch (error) {
         report.errors++;
         const detail = attemptTempFailureDetail(error);
+        options.cleaner?.onError?.(owner.directory, `release retirement claim: ${detail}`);
         if (noteFailure(detail)) console.error("[attempt temp] retirement claim retained", detail);
       }
       // A root no longer held for the operator leaves the blocked listing.

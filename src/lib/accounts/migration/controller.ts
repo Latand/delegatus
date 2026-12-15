@@ -8,6 +8,7 @@ import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyFromTranscript } from "@/lib/agent/sessionKey";
 import { yieldToRuntime } from "@/lib/cooperative";
+import { createHash } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,9 +16,10 @@ import { loadFlows } from "@/lib/flows/store";
 import { reconcileHandoffConversationOwnershipCooperatively } from "@/lib/handoffLineage";
 import { listFilesWithProjectCatalog, reconcileFileControllers } from "@/lib/scanner";
 import { persistedFileScanSnapshot } from "@/lib/scanner/scanCache";
+import { INVENTORY_PAGE_SIZE, inventoryCatalogPages } from "@/lib/scanner/inventoryCatalog";
 import { coordinatedControllerScan } from "@/lib/scanner/scanCoordinator";
 import { pidAlive, readPpid } from "@/lib/scanner/process";
-import { runReaperCycle } from "@/lib/reaperRuntime";
+import { publishPagedReaperReport, reconcileReaperRegistry, runReaperCycle } from "@/lib/reaperRuntime";
 import { runHeadlessProcessReaper } from "@/lib/headlessProcessReaper";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
@@ -30,7 +32,8 @@ import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { processTreeUsage, watchProcessMemory } from "@/lib/maintenance/processUsage";
 import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 
-import { reconcileMigrationInventory, reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
+import { reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
+  reconcileMigrations, reconcilePagedMigrationInventory, type HeldDeliveryPort } from "./coordinator";
 import { createMigrationDeliveryPort } from "./deliveryPort";
 export { createMigrationDeliveryPort } from "./deliveryPort";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DRAIN_PASS_BUDGET_MS, registerAccountMigrationTick } from "./controllerSignal";
@@ -40,57 +43,109 @@ import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { withoutOperationLease } from "@/lib/operationLease";
+import { statePath } from "@/lib/configDir";
 
 const INITIAL_INVENTORY_DELAY_MS = 1_000;
 const INVENTORY_WORKER_RESTART_MS = 1_000;
+const QUOTA_TICK_DEADLINE_MS = 20_000;
+const QUOTA_ENGINES = ["claude", "codex", "copilot", "antigravity"] as const;
+
+export type QuotaAttemptResult = { at: string; outcome: "done" | "deferred" | "failed" | "time-cap"; durationMs: number; reason?: string };
+type QuotaAttemptLedger = Partial<Record<typeof QUOTA_ENGINES[number], QuotaAttemptResult[]>>;
+const QUOTA_ATTEMPT_HISTORY_LIMIT = 32;
+
+/** Keep a bounded outcome history per engine so stalls and deferrals remain
+ * visible across polls without growing the state file indefinitely. */
+export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result: QuotaAttemptResult): void {
+  const file = statePath("maintenance", "account-quota.json");
+  let ledger: QuotaAttemptLedger = {};
+  try { ledger = JSON.parse(fs.readFileSync(file, "utf8")) as QuotaAttemptLedger; } catch { /* first record */ }
+  const history = Array.isArray(ledger[engine]) ? ledger[engine]! : [];
+  ledger[engine] = [...history, result].slice(-QUOTA_ATTEMPT_HISTORY_LIMIT);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(ledger), { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    console.error("[account migration controller] quota attempt record not written", error instanceof Error ? error.message : String(error));
+  }
+}
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = Pick<QuotaController, "tick">;
-type QuotaOutcome = PromiseSettledResult<void>;
+type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred"> };
+type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
   settled: boolean;
   listeners: Set<() => void>;
 }
 const quotaHost = process as typeof process & {
-  __llvMigrationQuotaOwners?: WeakMap<AgentRegistry, WeakMap<QuotaPort, QuotaTickOwner>>;
+  __llvMigrationQuotaEngineOwners?: WeakMap<AgentRegistry, WeakMap<QuotaPort, Map<typeof QUOTA_ENGINES[number], Promise<QuotaOutcome>>>>;
 };
-const quotaOwners = quotaHost.__llvMigrationQuotaOwners ??= new WeakMap();
+const quotaOwners = quotaHost.__llvMigrationQuotaEngineOwners ??= new WeakMap();
 
-/** One retained owner per registry/port. Cycle observers detach at their
- * deadline; a stalled probe retains no expired cycle continuations. */
-function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort): QuotaTickOwner {
+/** Per-engine probe ownership survives a cycle deadline. A later cycle can
+ * keep healthy engines moving while it reuses the timed-out engine's owner. */
+function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS): QuotaTickOwner {
   let owners = quotaOwners.get(registry);
   if (!owners) quotaOwners.set(registry, owners = new WeakMap());
-  const running = owners.get(quota);
-  if (running) return running;
+  let active = owners.get(quota);
+  if (!active) owners.set(quota, active = new Map());
   const owner: QuotaTickOwner = { outcomes: [null, null, null, null], settled: false, listeners: new Set() };
-  owners.set(quota, owner);
-  void withoutOperationLease(() => Promise.allSettled(
-    (["claude", "codex", "copilot", "antigravity"] as const).map((engine, index) =>
-      Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine)))
-        .then(value => { owner.outcomes[index] = { status: "fulfilled", value }; return value; }, error => {
-          owner.outcomes[index] = { status: "rejected", reason: error };
+  void withoutOperationLease(() => Promise.all(
+    QUOTA_ENGINES.map(async (engine, index) => {
+      const alreadyRunning = active!.get(engine);
+      if (alreadyRunning) {
+        owner.outcomes[index] = { status: "fulfilled", value: undefined };
+        return;
+      }
+      const started = Date.now();
+      const deadline = performance.now() + deadlineMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine, () => deadline - performance.now())))
+        .then((value): QuotaOutcome => ({ status: "fulfilled", value }), (error): QuotaOutcome => {
           console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
-          throw error;
-        })),
-  )).then(outcomes => {
-    owner.outcomes = outcomes;
+          return { status: "rejected", reason: error };
+        }).finally(() => { active!.delete(engine); });
+      active!.set(engine, work);
+      const timed = new Promise<"time-cap">(resolve => {
+        timer = setTimeout(() => resolve("time-cap"), deadlineMs);
+        timer.unref?.();
+      });
+      const winner = await Promise.race([work, timed]);
+      if (winner === "time-cap") {
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "time-cap", durationMs: Date.now() - started, reason: "quota-tick-deadline" });
+          owner.outcomes[index] = { status: "fulfilled", value: undefined };
+      } else {
+        clearTimeout(timer);
+        if (winner.status === "fulfilled") {
+          const outcome = winner.value === "deferred" ? "deferred" : "done";
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome, durationMs: Date.now() - started });
+        } else {
+          recordQuotaAttempt(engine, { at: new Date().toISOString(), outcome: "failed", durationMs: Date.now() - started,
+            reason: "quota-tick-failed" });
+        }
+        owner.outcomes[index] = winner;
+      }
+      if (timer) clearTimeout(timer);
+    }),
+  )).then(() => {
     owner.settled = true;
     for (const notify of owner.listeners) notify();
     owner.listeners.clear();
-    if (owners!.get(quota) === owner) owners!.delete(quota);
   });
   return owner;
 }
 
 export async function reconcileAccountMigrationCycle(
   registry: AgentRegistry,
-  quota: Pick<QuotaController, "tick">,
+  quota: QuotaPort | null,
   provider: SuccessorProviderPort = new RegisteredSuccessorProvider(),
   delivery: HeldDeliveryPort = deliveryPort,
   passBudgetMs = HELD_DRAIN_PASS_BUDGET_MS,
+  quotaDeadlineMs = QUOTA_TICK_DEADLINE_MS,
 ): Promise<void> {
   const startedAt = performance.now();
   const remaining = () => Math.max(0, passBudgetMs - (performance.now() - startedAt));
@@ -98,11 +153,11 @@ export async function reconcileAccountMigrationCycle(
   try {
     // Reservation writes and startup already compact their own evidence.
     // An idle controller must not open a whole-registry mutation for hygiene.
-    const quotaOwner = ownedQuotaTick(registry, quota);
+    const quotaOwner = quota && ownedQuotaTick(registry, quota, quotaDeadlineMs);
     let quotaDone!: () => void;
     const quotaAcknowledgement = new Promise<void>(resolve => {
       quotaDone = resolve;
-      if (quotaOwner.settled) resolve();
+      if (!quotaOwner || quotaOwner.settled) resolve();
       else quotaOwner.listeners.add(resolve);
     });
     let acknowledged = false;
@@ -122,10 +177,10 @@ export async function reconcileAccountMigrationCycle(
       })]);
     } finally {
       acknowledged = true;
-      quotaOwner.listeners.delete(quotaDone);
+      quotaOwner?.listeners.delete(quotaDone);
       if (timer) clearTimeout(timer);
     }
-    const failures = [...quotaOwner.outcomes, ...migrationOutcomes]
+    const failures = [...(quotaOwner?.outcomes ?? []), ...migrationOutcomes]
       .filter((outcome): outcome is PromiseRejectedResult => outcome?.status === "rejected");
     // Delivery owns its wake and deadline. A migration pass cannot join the
     // lifetime of the general queue while more admissions keep it busy.
@@ -209,7 +264,7 @@ export interface AccountMigrationControllerCyclePorts {
   reconcileRuntime: (registry: AgentRegistry, files: ControllerScan["files"]) => Promise<void>;
   reconcileTaskStore: (registry: AgentRegistry, files: ControllerScan["files"]) => void | Promise<void>;
   syncRouting: (registry: AgentRegistry) => void | Promise<void>;
-  reconcileMigrationCycle: (registry: AgentRegistry, quota: Pick<QuotaController, "tick">) => Promise<void>;
+  reconcileMigrationCycle: (registry: AgentRegistry, quota: QuotaPort | null) => Promise<void>;
 }
 
 async function reconcileControllerRuntime(registry: AgentRegistry, files: ControllerScan["files"]): Promise<void> {
@@ -219,17 +274,36 @@ async function reconcileControllerRuntime(registry: AgentRegistry, files: Contro
   } catch (error) {
     console.error("[agent reaper] lifecycle reconciliation failed", error);
   }
+  await reconcileHeadlessReviewers();
+  /* Structured host retirement (#747) is NOT called from here. This
+     reconciliation runs in the inventory sidecar, a separate OS process that
+     never bound the structured delivery queue, so it can establish neither a
+     host's ownership nor its live transports. The sweep runs with the release
+     that owns traffic instead — see `startStructuredHostRetirement`. */
+}
+
+async function reconcileHeadlessReviewers(): Promise<void> {
   try {
     const report = await runHeadlessProcessReaper({ flows: loadFlows() });
     if (report.signaled > 0) console.warn(`[headless process reaper] terminated ${report.signaled} stale process group(s)`);
   } catch (error) {
     console.error("[headless process reaper] reconciliation failed", error);
   }
-  /* Structured host retirement (#747) is NOT called from here. This
-     reconciliation runs in the inventory sidecar, a separate OS process that
-     never bound the structured delivery queue, so it can establish neither a
-     host's ownership nor its live transports. The sweep runs with the release
-     that owns traffic instead — see `startStructuredHostRetirement`. */
+}
+
+async function reaperMaintenancePoll(registry: AgentRegistry): Promise<void> {
+  await reconcileHeadlessReviewers();
+  try {
+    await publishPagedReaperReport(registry);
+  } catch (error) {
+    console.error("[agent reaper] report failed", error);
+  }
+  try {
+    await reconcileAccountLogins();
+  } catch (error) {
+    console.error("[account migration controller] login reconciliation failed", error);
+  }
+  await reconcileReaperRegistry(registry, Date.now());
 }
 
 export async function reconcileControllerTasks(registry: AgentRegistry, files: ControllerScan["files"]): Promise<void> {
@@ -294,7 +368,7 @@ export class AccountMigrationController {
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
-    private readonly quota: Pick<QuotaController, "tick"> = new QuotaController(registry),
+    private readonly quota: QuotaPort | null = new QuotaController(registry),
     private readonly cycle: (() => Promise<void>) | null = null,
     ports: Partial<AccountMigrationControllerCyclePorts> = {},
   ) {
@@ -433,8 +507,10 @@ const globalController = globalThis as unknown as {
   __llvAccountMigrationController?: AccountMigrationController;
   __llvAccountMigrationFastController?: AccountMigrationController;
   __llvAccountMigrationStopPolling?: () => void;
-  __llvAccountMigrationInventoryWorker?: ChildProcess;
-  __llvAccountMigrationInventoryWorkerRestart?: ReturnType<typeof setTimeout>;
+  __llvAccountQuotaStopPolling?: () => void;
+  __llvAccountMaintenanceWorkers?: Map<AccountWorkerRole, ChildProcess>;
+  __llvAccountMaintenanceRestarts?: Map<AccountWorkerRole, ReturnType<typeof setTimeout>>;
+  __llvAccountMaintenanceStopPolling?: () => void;
 };
 
 /** Space inventory from completion so a slow pass always yields a full idle
@@ -465,6 +541,14 @@ export function pollAccountMigrationInventory(
   return () => { stopped = true; cancel(); };
 }
 
+/** The Viewer keeps quota readings fresh even if the inventory sidecar is
+ * restarting or waiting for the transcript catalog. Request-driven passes
+ * coalesce with this poll on the same quota owner. */
+export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS): () => void {
+  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota, deadlineMs); } }, schedule);
+}
+
 /** A poll still running after this long ends the sidecar. */
 const INVENTORY_PASS_CAP_MS = 30 * 60_000;
 /** A sidecar ended at its memory cap waits this long before a fresh one. */
@@ -477,12 +561,12 @@ function recordInventoryPass(outcome: PassOutcome, durationMs?: number): void {
 
 /** A stuck poll ends this sidecar. The Viewer starts a fresh one, and the
     durable reconciliation resumes from its stored position. */
-function boundedPoll(controller: Pick<AccountMigrationController, "poll">): Pick<AccountMigrationController, "poll"> {
+function boundedPoll(controller: Pick<AccountMigrationController, "poll">, role: AccountWorkerRole = "inventory"): Pick<AccountMigrationController, "poll"> {
   return {
     poll: async () => {
       const timer = setTimeout(() => {
-        console.error("[account migration controller] inventory pass exceeded its time cap");
-        recordInventoryPass("time-cap", INVENTORY_PASS_CAP_MS);
+        console.error(`[account migration controller] ${role} pass exceeded its time cap`);
+        if (role === "inventory") recordInventoryPass("time-cap", INVENTORY_PASS_CAP_MS);
         process.exit(75);
       }, INVENTORY_PASS_CAP_MS);
       timer.unref?.();
@@ -492,8 +576,87 @@ function boundedPoll(controller: Pick<AccountMigrationController, "poll">): Pick
   };
 }
 
-function startInventoryController(registry: AgentRegistry, quota: QuotaController): void {
-  const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(registry, quota);
+// Entries are two fixed-size digests. When evicted, a path is observed again
+// on the next visit. The catalog belongs to the scan publisher, not this cache.
+const INVENTORY_CACHE_LIMIT = 4_096;
+const inventoryDigest = (input: string) => createHash("sha256").update(input).digest("base64url");
+
+export function pagedInventoryPoll(registry: AgentRegistry,
+  onTranscriptRead?: (pathname: string, complete: boolean) => void): () => Promise<void> {
+  const acknowledged = new Map<string, { file: string; context: string }>();
+  let contextCursor = 0;
+  let revision: string | null = null;
+  return async () => {
+    const routing = registry.engineRoutingSnapshot();
+    const nextRevision = JSON.stringify([accountsCollectionRevision(), routing.claude.activeAccountId, routing.codex.activeAccountId]);
+    if (revision !== nextRevision) acknowledged.clear();
+    revision = nextRevision;
+    const startedAt = Date.now();
+    let index = 0;
+    let checkFrom = 0;
+    const contextOf = (file: ControllerScan["files"][number], engine: "codex" | "claude") => {
+      const { conversation, ...facts } = registry.inventoryPathFacts(engine, file.path, file.parent);
+      return inventoryDigest(JSON.stringify([facts, conversation?.id, conversation?.turn,
+        conversation?.generations.at(-1)?.id, conversation?.generations.at(-1)?.host]));
+    };
+    for await (const { rows, count } of inventoryCatalogPages()) {
+      checkFrom = contextCursor % count;
+      const work = [];
+      for (const { file, firstNativePath } of rows) {
+        const checkContext = (index++ - checkFrom + count) % count < INVENTORY_PAGE_SIZE;
+        const engine = file.engine;
+        if (engine !== "claude" && engine !== "codex") continue;
+        const key = inventoryDigest(file.path);
+        const signature = inventoryDigest(JSON.stringify([firstNativePath, inventoryFileSignature(file)]));
+        const prior = acknowledged.get(key);
+        if (prior?.file === signature && !checkContext) continue;
+        const context = contextOf(file, engine);
+        if (prior?.file === signature && prior.context === context) continue;
+        work.push({ file, firstNativePath, engine, key, signature, context });
+      }
+      if (work.length === 0) continue;
+      const completeReads = new Set<string>();
+      await reconcilePagedMigrationInventory(registry, work.map(row => row.file), (pathname, complete) => {
+        if (complete) completeReads.add(pathname);
+        onTranscriptRead?.(pathname, complete);
+      }, new Set(work.filter(row => row.firstNativePath).map(row => row.file.path)), startedAt);
+      for (const { file, engine, key, signature, context } of work) {
+        acknowledged.delete(key);
+        // A concurrent write or a newly admitted identity is reconsidered.
+        // A partial transcript read also stays eligible on the next visit.
+        if (!completeReads.has(file.path) || context !== contextOf(file, engine)) continue;
+        acknowledged.set(key, { file: signature, context });
+        if (acknowledged.size > INVENTORY_CACHE_LIMIT) acknowledged.delete(acknowledged.keys().next().value!);
+      }
+    }
+    contextCursor = checkFrom + INVENTORY_PAGE_SIZE;
+  };
+}
+
+function catalogMaintenancePoll(registry: AgentRegistry): () => Promise<void> {
+  let catalogDigest: string | null = null;
+  return async () => {
+    await reconcileInventoryCatalogRepairs(registry);
+    const { files, complete } = await accountControllerScan();
+    if (!complete) return;
+    await reconcileAccountMigrationCycle(registry, null);
+    await syncCompatibilityRouting(registry);
+    await reconcileControllerTasks(registry, files);
+    await reconcileHandoffConversationOwnershipCooperatively(registry);
+    const hash = createHash("sha256");
+    const routing = registry.engineRoutingSnapshot();
+    hash.update(JSON.stringify([routing.claude.revision, routing.codex.revision]));
+    for (const file of files) hash.update(inventoryFileSignature(file));
+    const next = hash.digest("base64url");
+    await reconcileFileControllers(files, { inventoryChanged: next !== catalogDigest });
+    catalogDigest = next;
+  };
+}
+
+function startInventoryController(registry: AgentRegistry): void {
+  const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(
+    registry, null, registry.usesPagedInventory() ? pagedInventoryPoll(registry) : null,
+  );
   globalController.__llvAccountMigrationStopPolling ??= pollAccountMigrationInventory(boundedPoll(controller), undefined, recordInventoryPass);
 }
 
@@ -510,8 +673,12 @@ function inventoryWorkerLaunch(cwd = process.cwd()): { executable: string; worke
   return { executable: process.execPath, workerPath: source };
 }
 
-function startInventoryControllerWorker(): void {
-  if (globalController.__llvAccountMigrationInventoryWorker) return;
+type AccountWorkerRole = "inventory" | "catalog" | "reaper" | "quota";
+
+function startAccountWorker(role: AccountWorkerRole): void {
+  const running = globalController.__llvAccountMaintenanceWorkers ??= new Map();
+  const restarts = globalController.__llvAccountMaintenanceRestarts ??= new Map();
+  if (running.has(role) || restarts.has(role)) return;
   const launch = inventoryWorkerLaunch();
   const command = backgroundCommand(launch.executable, [launch.workerPath],
     { memoryMaxBytes: MIGRATION_RSS_CAP_BYTES + MAINTENANCE_SCOPE_ALLOWANCE_BYTES });
@@ -519,63 +686,75 @@ function startInventoryControllerWorker(): void {
     cwd: process.cwd(),
     env: {
       ...withoutUnsupportedApiCredentials(process.env),
-      LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER: "1",
+      // Every maintenance sidecar keeps the existing non-serving authority.
+      LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER: role === "quota" ? undefined : "1",
+      LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER: role === "quota" ? "1" : undefined,
+      LLV_ACCOUNT_CONTROLLER_MAINTENANCE: role === "catalog" || role === "reaper" ? role : undefined,
     },
   });
   lowerSpawnedPriority(child);
   trackBackgroundWorker("account-migrations", child);
-  globalController.__llvAccountMigrationInventoryWorker = child;
-  let restartMs = INVENTORY_WORKER_RESTART_MS;
+  running.set(role, child);
   let overMemory = false;
   const capped = (detail: Record<string, unknown>) => {
     overMemory = true;
-    console.error("[account migration controller] inventory worker exceeded its memory cap", detail);
-    restartMs = INVENTORY_MEMORY_RESTART_MS;
-    recordInventoryPass("memory-cap");
+    console.error(`[account migration controller] ${role} worker exceeded its memory cap`, detail);
+    if (role === "inventory") recordInventoryPass("memory-cap");
   };
   const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, MIGRATION_RSS_CAP_BYTES, rss => {
     capped({ rssMiB: Math.round(rss / 1024 ** 2) });
     child.kill("SIGKILL");
   }, { sample: async pid => (await processTreeUsage(pid))?.rssBytes ?? null });
-  child.once("error", (error) => {
-    console.error("[account migration controller] inventory worker failed to start", error);
-  });
-  child.once("exit", (code, signal) => {
+  // 'close' also follows a failed spawn, where 'exit' may never fire.
+  child.once("error", error => console.error(`[account migration controller] ${role} worker failed to start`, error));
+  child.once("close", (code, signal) => {
     memory?.stop();
     if (!overMemory && endedByKernel(code, signal)) capped({ code, signal });
-    if (globalController.__llvAccountMigrationInventoryWorker === child) {
-      globalController.__llvAccountMigrationInventoryWorker = undefined;
-    }
-    if (globalController.__llvAccountMigrationInventoryWorkerRestart) return;
-    console.error("[account migration controller] inventory worker exited", { code, signal });
+    if (running.get(role) !== child) return;
+    running.delete(role);
+    console.error(`[account migration controller] ${role} worker exited`, { code, signal });
     const timer = setTimeout(() => {
-      globalController.__llvAccountMigrationInventoryWorkerRestart = undefined;
-      startInventoryControllerWorker();
-    }, restartMs);
+      restarts.delete(role);
+      startAccountWorker(role);
+    }, overMemory && role !== "quota" ? INVENTORY_MEMORY_RESTART_MS : INVENTORY_WORKER_RESTART_MS);
     timer.unref?.();
-    globalController.__llvAccountMigrationInventoryWorkerRestart = timer;
+    restarts.set(role, timer);
   });
 }
 
 export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
-  // The sidecar is another process: it needs the same prepared read owner as
-  // the Viewer, or keyed probes invalidate its writer connection's read view.
-  await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
-  const quota = new QuotaController(registry);
-  if (process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1") {
-    startInventoryController(registry, quota);
+  if (process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER === "1") {
+    globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, new QuotaController(registry));
     return;
   }
-  const fastController = globalController.__llvAccountMigrationFastController ??= new AccountMigrationController(
-    registry,
-    quota,
-    () => reconcileAccountMigrationCycle(registry, quota),
-  );
+  if (process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1") {
+    const maintenance = process.env.LLV_ACCOUNT_CONTROLLER_MAINTENANCE;
+    if (maintenance === "catalog" || maintenance === "reaper") {
+      const poll = maintenance === "catalog"
+        ? (registry.usesPagedInventory() ? catalogMaintenancePoll(registry) : () => {
+          const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(registry, null);
+          return controller.poll();
+        }) : () => reaperMaintenancePoll(registry);
+      globalController.__llvAccountMaintenanceStopPolling ??= pollAccountMigrationInventory(boundedPoll({ poll }, maintenance));
+    } else {
+      startInventoryController(registry);
+    }
+    return;
+  }
+  await withViewerOperation("registry.prepare", () => registry.prepareReadOnlySnapshot());
+  const fastController = globalController.__llvAccountMigrationFastController ??= (() => {
+    return new AccountMigrationController(registry, null, () => reconcileAccountMigrationCycle(registry, null));
+  })();
   registerAccountMigrationTick(() => fastController.tick());
   void fastController.tick().catch((error) => {
     console.error("[account migration controller] initial durable reconciliation failed", error);
   });
-  startInventoryControllerWorker();
+  startAccountWorker(registry.usesPagedInventory() ? "inventory" : "catalog");
+  if (registry.usesPagedInventory()) {
+    startAccountWorker("catalog");
+    startAccountWorker("reaper");
+  }
+  startAccountWorker("quota");
 }

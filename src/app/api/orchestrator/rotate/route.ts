@@ -6,7 +6,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { handleOrchestratorRotationRequest } from "@/lib/orchestrator/seatCommand";
+import { closeStuckSeatIntent, handleOrchestratorRotationRequest, type StuckIntentCloser } from "@/lib/orchestrator/seatCommand";
+import { existingTeamStore } from "@/lib/team/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -46,6 +47,16 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   }
   try {
     const actor = teamActor(req);
+    /* Closing a stuck intent is not a rotation: it is admitted for the
+       operator (their own browser, the Viewer itself, or the team owner),
+       Legatus and the project's own seat, and refused for everyone else. */
+    if (body.closeStuckIntent !== undefined) {
+      const closer: StuckIntentCloser = actor.kind === "agent" ? { kind: "agent", conversationId: actor.conversationId }
+        : actor.kind === "operator" || actor.kind === "service"
+          || actor.kind === "member" && existingTeamStore()?.member(actor.memberId)?.role === "owner" ? { kind: "operator" } : { kind: "other" };
+      const closed = await closeStuckSeatIntent(body, closer);
+      return NextResponse.json(closed.body, { status: closed.status });
+    }
     const result = await handleOrchestratorRotationRequest(req, body, undefined, actor.kind === "member" ? { workspaceMemberId: actor.memberId } : actor.kind === "agent" ? { workspace: conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), actor.conversationId) ?? undefined } : undefined);
     return NextResponse.json(result.body, { status: result.status });
   } catch (thrown) {
