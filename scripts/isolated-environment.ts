@@ -56,6 +56,16 @@ function fromExec(): Environment {
   }
   return result;
 }
+export function verifyTestSupervisor(env: Environment, pid: number, parent: number, membership: string) {
+  check(parent > 1 && Number(env.LLV_CHECK_ENTRY_PID) === pid && Number(env.LLV_CHECK_ENTRY_SUPERVISOR) === parent);
+  check(env.LLV_TEST_STARTUP_HOME === env.HOME && env.LLV_CHECK_BROKER);
+  if (env.LLV_OWNED_TEST_RUNNER_PID !== undefined || env.LLV_OWNED_TEST_RUN_CGROUP !== undefined || env.INVOCATION_ID !== undefined) {
+    check(env.LLV_PORTABLE_TEST_RUNNER_PID === "0".repeat(20));
+    check(Number(env.LLV_OWNED_TEST_RUNNER_PID) === pid && env.INVOCATION_ID && env.LLV_OWNED_TEST_RUN_CGROUP);
+    check(membership.split("\n").includes("0::" + env.LLV_OWNED_TEST_RUN_CGROUP));
+  } else check(Number(env.LLV_PORTABLE_TEST_RUNNER_PID) === pid);
+}
+
 function entry() {
   const env = fromExec();
   same(process.env, env);
@@ -86,13 +96,7 @@ function entry() {
     }
   }
   if (phase === "initial" || phase === "restart" || phase === "test") {
-    check(Number(env.LLV_CHECK_ENTRY_PID) === process.pid && Number(env.LLV_CHECK_ENTRY_SUPERVISOR) === process.ppid);
-    check(env.LLV_TEST_STARTUP_HOME === env.HOME && env.LLV_CHECK_BROKER);
-    if (env.LLV_OWNED_TEST_RUNNER_PID !== undefined || env.LLV_OWNED_TEST_RUN_CGROUP !== undefined || env.INVOCATION_ID !== undefined) {
-      check(env.LLV_PORTABLE_TEST_RUNNER_PID === "0".repeat(20));
-      check(Number(env.LLV_OWNED_TEST_RUNNER_PID) === process.pid && env.INVOCATION_ID && env.LLV_OWNED_TEST_RUN_CGROUP);
-      check(fs.readFileSync("/proc/self/cgroup", "utf8").split("\n").includes("0::" + env.LLV_OWNED_TEST_RUN_CGROUP));
-    } else check(Number(env.LLV_PORTABLE_TEST_RUNNER_PID) === process.pid);
+    verifyTestSupervisor(env, process.pid, process.ppid, fs.readFileSync("/proc/self/cgroup", "utf8"));
   }
   // cpuAdmission.machineHome normally launches another Bun without HOME.
   // Seed the same per-process cache from the launcher's passwd lookup.

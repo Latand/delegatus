@@ -2,12 +2,26 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { verifyTestSupervisor } from "./isolated-environment";
 import { gateToolFiles } from "./gate-cache";
 import { buildManifest, physical, readEnvelope, terminalSchema, writeEnvelope } from "../src/lib/recordedChecks/wire";
 
 const repo = path.resolve(import.meta.dir, "..");
 const linux = test.skipIf(process.platform !== "linux");
 type Fault = "runner guardian" | "fixture guardian" | "service" | "home" | "foreign" | "deadline";
+
+test("service admission requires the native PID and exact cgroup with an unused portable field", () => {
+  const service: NodeJS.ProcessEnv = {
+    NODE_ENV: "test", HOME: "home", LLV_TEST_STARTUP_HOME: "home", LLV_CHECK_BROKER: "broker",
+    LLV_CHECK_ENTRY_PID: "42", LLV_CHECK_ENTRY_SUPERVISOR: "41", LLV_OWNED_TEST_RUNNER_PID: "42",
+    LLV_OWNED_TEST_RUN_CGROUP: "/group", INVOCATION_ID: "invocation", LLV_PORTABLE_TEST_RUNNER_PID: "0".repeat(20),
+  };
+  const verify = (changes: Partial<NodeJS.ProcessEnv>) => verifyTestSupervisor({ ...service, ...changes }, 42, 41, "0::/group");
+  expect(() => verify({})).not.toThrow();
+  for (const change of [{ LLV_OWNED_TEST_RUNNER_PID: "41" }, { LLV_PORTABLE_TEST_RUNNER_PID: "42" },
+    { LLV_OWNED_TEST_RUN_CGROUP: "/other" }, { LLV_CHECK_ENTRY_SUPERVISOR: "40" }, { INVOCATION_ID: undefined },
+    { LLV_TEST_STARTUP_HOME: "other" }, { LLV_CHECK_BROKER: undefined }]) expect(() => verify(change)).toThrow();
+});
 
 // A test process cannot mount an immutable filesystem. Supply just the mount
 // observations and a private machine home in the fixture copy. The real gate,
@@ -35,14 +49,23 @@ async function launch(custody: boolean, fault?: Fault) {
       fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
       fs.copyFileSync(path.join(repo, file), path.join(source, file));
     }
-    fs.cpSync(path.join(repo, "node_modules/zod"), path.join(source, "node_modules/zod"), { recursive: true });
+    // Dependency caches can have sealed directories. Create our own parents
+    // so the fixture can remove its copy without modifying cache permissions.
+    const zod = path.join(repo, "node_modules/zod");
+    for (const file of fs.readdirSync(zod, { recursive: true, encoding: "utf8" })) {
+      const original = path.join(zod, file);
+      if (!fs.statSync(original).isFile()) continue;
+      const copy = path.join(source, "node_modules/zod", file);
+      fs.mkdirSync(path.dirname(copy), { recursive: true });
+      fs.copyFileSync(original, copy);
+    }
     const bin = path.join(source, ".gate/bin");
     fs.copyFileSync(process.execPath, path.join(bin, "bun"));
     // The enclosing check owns the real queue. Never reach the host manager.
     fs.writeFileSync(script("cpu-admission.ts"), "process.exit(0)");
     for (const [name, body] of Object.entries({
       uname: "echo fixture", systemctl: fault === "service" ? "exit 0" : "exit 1",
-      "systemd-run": "exit 69",
+      "systemd-run": 'echo "$PWD" >&2; for arg do case "$arg" in --unit=*) echo "$arg";; esac; done; exit 69',
     })) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 });
     const policy = script("isolated-exec.py");
     const inject = fault === "foreign" ? 'if sys.argv[1] == "test": child["UNEXPECTED"] = "fixture"'

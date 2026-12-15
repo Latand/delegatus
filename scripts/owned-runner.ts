@@ -151,8 +151,14 @@ if (args[0] === "--namespace-guardian") {
   // The push deadline survives check isolation. The supervisor has already
   // converted its remaining execution time to timeoutMs for this invocation.
   const guardianBudget = process.env.LLV_GATE_PUSH_DEADLINE ? [String(timeoutMs + 30_000)] : [];
+  const closeBeforeDispatch = async () => {
+    budget.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+    await broker.close();
+    producerReport("portable", null, { phase: "close", cleanup: "confirmed" });
+  };
   const started = performance.now();
-  let guardian;
+  let guardian: Bun.Subprocess<"ignore", "pipe", "inherit">;
   try {
     guardian = Bun.spawn([...(isolated ? isolatedExec("guardian") : [process.execPath]), path.join(import.meta.dir, "test-child-guardian.ts"),
       ledger, JSON.stringify(guardianOwner), ...guardianBudget], {
@@ -160,22 +166,18 @@ if (args[0] === "--namespace-guardian") {
     });
     await awaitGuardian(guardian, timeoutMs);
   } catch {
-    budget.close();
-    await broker.close();
-    fs.rmSync(directory, { recursive: true, force: true });
-    producerReport("portable", null, { phase: "close", cleanup: "confirmed" });
+    await closeBeforeDispatch();
     console.error(isolated ? "isolated runner guardian refused" : "owned runner: guardian startup refused");
     process.exit(69);
   }
   const remaining = timeoutMs - (performance.now() - started);
   const refusal = recordedSupervisorRefusal(recorded);
   if (remaining <= 0 || refusal || !parentAlive()) {
-    fs.writeFileSync(ledger + ".done", "done");
+    // No command or descendants exist yet, so the guardian owns no work.
+    guardian.ref();
+    guardian.kill("SIGKILL");
     await guardian.exited;
-    budget.close();
-    await broker.close();
-    fs.rmSync(directory, { recursive: true, force: true });
-    producerReport("portable", null, { phase: "close", cleanup: "confirmed" });
+    await closeBeforeDispatch();
     process.exit(remaining <= 0 || refusal === "deadline" ? 124 : 137);
   }
   delete budget.env.LLV_OWNED_RUN_COMPLETION_RECEIPT;
@@ -456,9 +458,25 @@ if (args[0] === "--namespace-guardian") {
   const entry = isolated
     ? [`--working-directory=${process.cwd()}`, "--", ...isolatedExec("service"), createHash("sha256").update(payload).digest("hex")]
     : ["--", process.execPath];
-  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, ...entry, import.meta.path, "--service", file], { stdio: "inherit" });
+  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, ...entry, import.meta.path, "--service", file], {
+    stdio: isolated ? ["inherit", "pipe", "pipe"] : "inherit",
+  });
+  const taskFile = `${file}.tasks`;
+  if (isolated) {
+    // The manager can print the entire invocation on a failed start. Only
+    // relay command output after this client's private admission record.
+    const custody = process.env.LLV_RECORDED_CHECK_DIRECTORY;
+    const proof = custody ? path.join(custody, "supervisor.json") : taskFile;
+    let admitted = false;
+    for (const [stream, fd] of [[service.stdout!, 1], [service.stderr!, 2]] as const) {
+      stream.on("data", (chunk: Buffer) => {
+        admitted ||= fs.existsSync(proof);
+        if (admitted) fs.writeSync(fd, chunk);
+      });
+    }
+  }
   const close = new Promise<number>(resolve => {
-    service.once("exit", (code, signal) => resolve(code ?? (signal === "SIGTERM" ? 143 : 137)));
+    service.once(isolated ? "close" : "exit", (code, signal) => resolve(code ?? (signal === "SIGTERM" ? 143 : 137)));
     service.once("error", error => { console.error(isolated ? "isolated service admission refused" : `owned runner: systemd admission failed: ${error.message}`); resolve(1); });
   });
   // The unit name is a fresh capability created by this invocation. No process
@@ -476,7 +494,6 @@ if (args[0] === "--namespace-guardian") {
   process.on("SIGINT", stop);
   // The client is outside the limited unit. It can still stop that exact unit
   // if its supervisor stalls at saturation, and keeps a peak if it is killed.
-  const taskFile = `${file}.tasks`;
   let tasks: GateTasks | undefined, taskError = false;
   let snapshot: GateTaskSnapshot = { max: null, peak: null, peakSource: "sampled", denied: 0 };
   const sampleTasks = () => {
@@ -514,7 +531,7 @@ if (args[0] === "--namespace-guardian") {
       if (process.env.LLV_RECORDED_CHECK_DIRECTORY) {
         const filename = path.join(process.env.LLV_RECORDED_CHECK_DIRECTORY, "supervisor.json");
         const report = reportSchema.parse(readEnvelope(filename));
-        if (report.kind !== "service" || report.service?.unit !== unit || report.runId !== process.env.LLV_RECORDED_CHECK_ID)
+        if (isolated && (report.kind !== "service" || report.service?.unit !== unit || report.runId !== process.env.LLV_RECORDED_CHECK_ID))
           throw new Error("gate service report mismatch");
         // --wait returned after systemd's stop job; also inspect the exact cgroup.
         const group = report.service?.cgroup;
