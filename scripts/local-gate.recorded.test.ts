@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { bindGateCheckRoot } from "../src/lib/runtime/gateCheckTool";
 import { publicationCheckBinding } from "../src/lib/git/publicationCheckReceipt";
 import { ciPublicationPlan, gatePlan } from "./gate-plan";
 import { createHookFixture } from "./local-gate.fixture";
@@ -83,13 +84,16 @@ test("recorded types, added-line privacy and the complete comparator survive a n
   const f = setup();
   const logs = mkdtempSync(path.join(tmpdir(), "check-logs-"));
   directories.push(logs);
+  const binding = bindGateCheckRoot(logs)!;
+  const recorderEnv = { ...f.env, LLV_GATE_CHECK_LAUNCH_ROOT: binding.root, LLV_GATE_CHECK_ROOT: binding.physicalRoot,
+    LLV_GATE_CHECK_ROOT_DIRECTORY_IDENTITY: binding.rootDirectoryIdentity };
   const ids: string[] = [];
   for (const name of ["types", "privacy", "touched tests"]) {
     const step = f.steps.find(item => item.name === name)!;
     const log = path.join(logs, name + ".log");
     const result = spawnSync(process.execPath, [path.join(root, "scripts/gate-wait.ts"), "--record", log, ...step.command],
-      { cwd: f.dir, env: f.env, encoding: "utf8" });
-    expect(result.status, result.stderr).toBe(0);
+      { cwd: f.dir, env: recorderEnv, encoding: "utf8" });
+    expect(result.status, result.stderr + result.stdout).toBe(0);
     expect(readFileSync(log + ".gate/exit", "utf8").trim(), readFileSync(log, "utf8").slice(-500)).toBe("0");
     const id = /runId=([a-f0-9]{64})/.exec(result.stdout)?.[1];
     expect(id).toBeDefined();

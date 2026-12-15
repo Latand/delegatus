@@ -294,7 +294,10 @@ test("a Cloud successor receives a light push before it can start", async () => 
   const f = await fixture(undefined, stages, "new");
   try {
     const row = current();
-    row.stages[1]!.runtime = "codex-cloud";
+    const review = row.stages[1]!;
+    review.runtime = "codex-cloud";
+    review.model = "gpt-6.1-sol";
+    review.effectiveRole = { ...review.effectiveRole, engine: "codex", model: review.model };
     savePipelines([row]);
     const pushes = observePush(f);
     const privacy = observePrivacy(f);
