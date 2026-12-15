@@ -15408,19 +15408,19 @@ export class AgentRegistry {
       if (!conversation || !migration || migration.phase !== "rolled-back" || migration.intentId !== intentId) return false;
       const store = this.usesPagedInventory() ? this.sqliteStore : null;
       const states = ["held", "assigned", "delivery-uncertain"];
-      let hasPendingDelivery = false;
       if (store) {
         for (const value of store.inventoryIdentities(conversation.id)) {
-          if (!store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value }, states).next().done) {
-            hasPendingDelivery = true;
-            break;
+          for (const key of store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value }, states)) {
+            // The stop above may have cancelled a delivery before SQLite sees the write.
+            const delivery = file.heldDeliveries[key];
+            if (delivery && states.includes(delivery.state)) return false;
           }
         }
       } else {
-        hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
+        const hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
           resolveConversationAlias(file, delivery.conversationId) === conversation.id && states.includes(delivery.state));
+        if (hasPendingDelivery) return false;
       }
-      if (hasPendingDelivery) return false;
       conversation.migration = null;
       conversation.updatedAt = now();
       file.conversationRevision[conversation.engine] += 1;
