@@ -3831,13 +3831,15 @@ test("the shared publisher excludes every previously privacy-refused commit from
     const secondRefused = await box.commit("second.txt", "second refused output\n");
     const laterAccepted = await box.commit("accepted.txt", "replacement output\n");
     const record = (sha: string) => [sha, { sha, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true as const }] as const;
-    const subject = { ...box.subject, publicationRecovery: Object.fromEntries([firstRefused, secondRefused].map(record)) };
+    // The publisher reserves against the durable owner, even for a stale caller.
+    savePipelines([{ ...box.subject, lastPassedCommit: laterAccepted,
+      publicationRecovery: Object.fromEntries([firstRefused, secondRefused].map(record)) }]);
     let pushes = 0;
     const observed: ExecPort = async (...args) => {
       if (args[0] === "git" && args[1][0] === "push") pushes++;
       return realExec(...args);
     };
-    const result = await publishPipelineBranch(subject, observed, { acceptedSha: laterAccepted });
+    const result = await publishPipelineBranch(box.subject, observed, { acceptedSha: laterAccepted });
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("previously refused by the per-commit privacy check") });
     expect(pushes).toBe(0);
     expect(await box.originHead()).toBe("");

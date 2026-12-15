@@ -92,6 +92,22 @@ export function recoverablePublication(result: { error: string; failure?: Pipeli
     || result.failure?.changedFiles === 0 && publicationFailurePhase(result.failure) !== "privacy" && !publicationRemoteRefusal(result.failure);
 }
 
+export function privacyRefusedSha(result: { error: string; failure?: PipelinePublicationFailure; outcome?: "not-landed" | "superseded" }, head: string): string | null {
+  const failure = result.failure;
+  if (result.outcome || !failure || failure.step !== "publishing the pipeline branch"
+    || failure.code !== 1 || failure.signal || failure.privacyConfigurationFault
+    || recoverablePublication(result)) return null;
+  if (failure.privacyCommitContentRefused === true || publicationPrivacyCommitContent(failure.outputTail, head)) return head;
+  const parent = failure.privacyRefusedParent;
+  return parent && /^[0-9a-f]{40}$/.test(parent) ? parent : null;
+}
+
+export function excludePrivacyCommit(pipeline: Pipeline, sha: string): void {
+  const heads = pipeline.publicationRecovery ??= {};
+  const refused: PipelinePublicationRecovery = heads[sha] ??= { sha, failures: 0, totalAttempts: 0, history: [] };
+  refused.privacyCommitContentRefused = true;
+}
+
 /** One recorded operation owns one cause and retry time across recovery.
  * Superseded admissions retain their disposition without spending a budget. */
 export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<PipelineStageAttempt, "publicationRetry"> | undefined,
@@ -106,10 +122,15 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
   const inheritedFailures = (legacy?.failures ?? 0) + (legacy?.exhausted ? 1 : 0);
   const recovery = heads[operation.sha] ??= { sha: operation.sha, failures: inheritedFailures,
     totalAttempts: Math.max(0, inheritedFailures - (sameLegacy ? 1 : 0)), history: [] };
-  const recorded = recovery.history.find(item => item.operationId === operation.id);
-  if (recorded) return recorded;
   const result = operation.result ?? operation.executor?.result;
   const superseded = input.cause === "superseded" || result?.outcome === "superseded";
+  const refused = !superseded && result?.ok === false && privacyRefusedSha(result, operation.sha);
+  if (refused) excludePrivacyCommit(pipeline, refused);
+  const recorded = recovery.history.find(item => item.operationId === operation.id);
+  if (recorded) {
+    if (refused) recorded.privacyRefusedSha = refused;
+    return recorded;
+  }
   const recoverable = !superseded && input.recoverable;
   const cause = superseded ? "superseded" : result?.ok === false && publicationEnvironmentFailure(result) || input.detail.startsWith("stage environment:")
     ? "environment" : input.cause === "check-failure" && result?.ok === false && publicationRemoteRefusal(result.failure)
@@ -145,6 +166,7 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
       : new Date(Math.min(end, Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!)).toISOString();
   }
   const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
+    ...(refused ? { privacyRefusedSha: refused } : {}),
     cause: admissionWait ? "cpu-admission" as const : cause, detail, retryAt };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
@@ -183,6 +205,7 @@ export function isPublicationRecovery(value: unknown): boolean {
       && row.totalAttempts >= row.failures && row.totalAttempts >= row.history.filter(entry => entry?.cause !== "superseded").length
       && new Set(row.history.map(entry => entry?.operationId)).size === row.history.length
       && row.history.every(entry => entry && typeof entry.operationId === "string" && !!entry.operationId
+        && (entry.privacyRefusedSha === undefined || typeof entry.privacyRefusedSha === "string" && /^[0-9a-f]{40}$/.test(entry.privacyRefusedSha))
         && Number.isSafeInteger(entry.epoch) && entry.epoch > 0 && typeof entry.at === "string" && Number.isFinite(Date.parse(entry.at))
         && ["cpu-admission", "infrastructure-deadline", "interrupted", "check-failure", "app-git-403", "environment", "remote-refusal", "superseded"].includes(entry.cause)
         && typeof entry.detail === "string" && entry.detail.length <= 400

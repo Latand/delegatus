@@ -1097,6 +1097,8 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
+    /** The scanner can name the parent of a corrective follow-up. */
+    privacyRefusedSha?: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
@@ -1128,6 +1130,8 @@ export type PipelinePublicationFailure = {
   privacyConfigurationFault?: true;
   /** The per-commit privacy scan refused content of this operation's SHA. */
   privacyCommitContentRefused?: true;
+  /** The scanner instead identified the accepted head's single parent. */
+  privacyRefusedParent?: string;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
