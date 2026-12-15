@@ -28,7 +28,9 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusAgendaItem, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { seatTickWakePayload } from "./report";
+import { seatTickWakeCommitPlan } from "./seatTick";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -498,6 +500,31 @@ test("the urgent relay persists the same complete original and rejects a differe
     expect(writes).toHaveLength(1);
     expect(fs.readFileSync(file)).toEqual(Buffer.from(longMessage));
   } finally { setConversationHostDependenciesForTests(null); }
+}));
+
+test("the same 1100-character message fits alone and stays intact behind four earlier items", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const body = "Fifth message ".padEnd(1_095, "ї") + " end ";
+  const messages = [...Array.from({ length: 4 }, (_, i) => `Earlier ${i} `.padEnd(700, "x")), body];
+  for (const [index, text] of messages.entries()) {
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `order-${index}`, text, urgent: false });
+  }
+  const items = pendingSeatAgenda(DESTINATION, 5).map(entry => ({
+    kind: "agenda" as const, id: entry.id, itemVersion: agendaVersionFor(entry), ...legatusAgendaItem(entry),
+  }));
+  const last = items[4]!;
+  const wake = { kind: "wake" as const, project: DESTINATION, items, signals: [], deferred: 0,
+    gaps: [], skippedChildren: { stale: 0, unreadable: 0, unchanged: 0 },
+    reasons: [{ kind: "legatus-message" as const, detail: "queued" }], mandateCarriesContract: true };
+  const crowded = seatTickWakePayload(wake);
+  for (const earlier of messages.slice(0, 4)) expect(crowded.text).toContain(earlier);
+  expect(crowded.text).not.toContain("Fifth message");
+  const commit = seatTickWakeCommitPlan(wake, { fingerprint: "order", eventsThrough: 0, frozenText: crowded.text });
+  expect(commit?.itemsShown).toEqual(items.slice(0, 4).map(item => item.itemVersion));
+  const next = seatTickWakePayload({ ...wake, items: [last] });
+  expect(next.text).toContain(JSON.stringify(body));
+  expect(next.text).not.toContain("full text: ");
 }));
 
 test("crowded wakes defer complete messages without showing an uncredited fragment", () => isolated(async project => {
