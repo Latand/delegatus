@@ -337,6 +337,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
+    (attempt.reviewTreeSha === undefined || typeof attempt.reviewTreeSha === "string" && /^[a-f0-9]{40}$/.test(attempt.reviewTreeSha)) &&
     (attempt.reviewHeadSha === undefined || isNullableString(attempt.reviewHeadSha)) &&
     (attempt.publicationIntegration === undefined || (
       attempt.publicationIntegration !== null && typeof attempt.publicationIntegration === "object"

@@ -4926,7 +4926,7 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
     accountId: null,
     usageLimitedAccounts: [],
     flowId: null,
-    expectedReviewHeadSha: null,
+    expectedReviewHeadSha: stage.kind === "run" && stage.effectiveRole.access === "read-only" ? pipeline.lastPassedCommit : null,
     reviewHeadSha: null,
     startedAt: null,
     completedAt: null,
@@ -7316,7 +7316,11 @@ async function commitPassedStage(
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
-  const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
+  const protectedHead = stage.kind === "run" && !allowCommit ? attempt.expectedReviewHeadSha ?? pipeline.lastPassedCommit : null;
+  if (protectedHead && protectedHead !== pipeline.lastPassedCommit) {
+    await parkStage(`review head changed since launch: expected ${protectedHead}, accepted ${pipeline.lastPassedCommit}`);
+    return;
+  }
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
     recoveryHead: repair.recommit?.head,
@@ -7332,6 +7336,11 @@ async function commitPassedStage(
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
     : await commitPipelineStage(pipeline, stage.id, false, ports.exec, attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
+    if (protectedHead && result.error === `read-only stage ${stage.id} created a commit`) {
+      const observed = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+      await parkStage(`${result.error}: expected ${protectedHead}, current ${observed.stdout.trim() || "unavailable"}`);
+      return;
+    }
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
       if (failures > 4) {
@@ -7369,6 +7378,19 @@ async function commitPassedStage(
   if (attempt.stageCommitWait) {
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
     delete attempt.stageCommitWait;
+  }
+  if (protectedHead && attempt.expectedReviewHeadSha) {
+    // Declared files may produce a separate, receipt-backed output commit.
+    // Review evidence always names the input. Re-read HEAD after staging.
+    const tree = await ports.exec("git", ["rev-parse", "--verify", `${protectedHead}^{tree}`], pipeline.worktreeDir, pipelineLiteralGitEnv());
+    const head = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+    if (tree.code !== 0 || !/^[a-f0-9]{40}$/.test(tree.stdout.trim()) || head.code !== 0
+      || head.stdout.trim() !== result.sha || (result.sha !== protectedHead && !attemptStage(stage, attempt).outputs?.length)) {
+      await parkStage(`cannot verify review tree: expected ${protectedHead}, current ${head.stdout.trim() || "unavailable"}`);
+      return;
+    }
+    attempt.reviewHeadSha = protectedHead;
+    attempt.reviewTreeSha = tree.stdout.trim();
   }
   if (stage.kind === "review-loop" && result.sha !== attempt.reviewHeadSha) {
     await parkStage(`approved review flow head mismatch during settlement: reviewed ${shortId(attempt.reviewHeadSha ?? "no exact head")}, settled ${shortId(result.sha)}`);
@@ -11285,6 +11307,9 @@ async function tickRunStage(
   }
   const attempt = needsAttempt ? await newAttempt(pipeline, stage, ports.now()) : prior;
   if (!attempt || pipeline.state === "needs_decision") return;
+  if (attempt.state === "pending" && !attempt.expectedReviewHeadSha && attempt.effectiveRole.access === "read-only") {
+    attempt.expectedReviewHeadSha = pipeline.lastPassedCommit;
+  }
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {
       const detail = pendingLaunchDetail(attempt, ports, true);

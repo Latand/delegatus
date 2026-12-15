@@ -148,7 +148,7 @@ function ordinaryReviewStage(stage: PipelineStage, attempt?: PipelineStageAttemp
   // An architect can produce declared files under read-only access. Its
   // outputBaseHead identifies the input to the controller's output commit.
   const outputs = attempt?.definition ? attempt.definition.outputs : stage.outputs;
-  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && !attempt?.reviewHeadSha) return false;
+  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && (!attempt?.reviewHeadSha || !!attempt.reviewTreeSha)) return false;
   /* Older creator plans used a writable `review` run stage with a fail edge.
      Its passed verdict is still the review gate; excluding it stranded
      completed lanes before they could acquire a merge record. */

@@ -547,6 +547,8 @@ export type PipelineStageAttempt = {
   expectedReviewHeadSha?: string | null;
   /** Exact clean SHA captured by the first launched reviewer round. */
   reviewHeadSha?: string | null;
+  /** Tree of the input commit, before any controller-owned output commit. */
+  reviewTreeSha?: string;
   /** Publication accepted only clean main integrations after this passed SHA.
       The review's exact-head fields continue to name what was reviewed. */
   publicationIntegration?: { passedSha: string; acceptedSha: string; mainSha: string };
