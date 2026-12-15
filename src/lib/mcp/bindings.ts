@@ -256,6 +256,7 @@ import { validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { describe, projectForCwd, reprojectFileDescription } from "@/lib/scanner/describe";
 import { pathAllowed, scanRootEntries } from "@/lib/scanner/roots";
 import { completedFileScan, lastScannedFiles, lastScannedProjectCatalog, type FileScanSnapshot } from "@/lib/scanner/scanCache";
+import { fileScanWarning } from "@/lib/scanner/fileScanPass";
 import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
@@ -3676,9 +3677,9 @@ async function entryForPath(
           const reason = overall.signal.reason;
           throw reason instanceof Error ? reason : error;
         }
-        if (!catalog.signal.aborted) throw error;
+        if (!catalog.signal.aborted && fileScanWarning() === undefined) throw error;
         /* The completed catalog did not arrive within its small share of the
-           budget. Continue through the path-pinned reader while useful time
+           budget, or the scanner reported a cap with no catalog to retain. Continue through the path-pinned reader while useful time
            remains; that read is bounded independently of corpus size. */
       }
     }
@@ -6977,7 +6978,8 @@ async function boardSnapshot(
     for (const generation of conversation.generations) conversationsByPath.set(generation.path, conversation);
     for (const pathname of conversation.continuityPaths ?? []) conversationsByPath.set(pathname, conversation);
   }
-  const files = (await dependencies.completedFileScan()).snapshot.files;
+  const scan = await dependencies.completedFileScan();
+  const files = scan.snapshot.files;
   const conversations = files
     .filter((entry) => entry.engine === "claude" || entry.engine === "codex" || entry.engine === "copilot" || entry.engine === "antigravity")
     .filter((entry) => !project || entry.project === project)
@@ -7012,6 +7014,7 @@ async function boardSnapshot(
   return redactPayload({
     count: conversations.length,
     conversations,
+    ...(scan.warning ? { warnings: [`Showing the last completed file scan (${scan.warning}).`] } : {}),
     ...(project ? { remoteAgents: remote.rows, ...(remote.unavailable ? { remoteAgentsUnavailable: true } : {}) } : {}),
     hiddenCount: board?.prefs.hidden.length ?? null,
     board,
@@ -7974,7 +7977,7 @@ async function archiveConversationAction(
   if (unresolvedIndexes.length > 0) {
     let files: readonly FileEntry[] | null = null;
     try {
-      files = (await dependencies.completedFileScan()).snapshot.files;
+      files = (await dependencies.completedFileScan({ allowStaleOnCap: false })).snapshot.files;
     } catch (error) {
       // Resolve the whole batch before any write so a pending scan can safely
       // release admission and let the caller retry under the same key.

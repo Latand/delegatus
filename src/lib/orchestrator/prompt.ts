@@ -127,7 +127,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v76 delivers the final budget fix and files residual findings after merge.
 // v77 upgrades the shipped v75 composition rule and aligns terminal merge eligibility.
 // v78 distinguishes a passed final fix from the fixer's own failure path.
-export const ORCHESTRATOR_PROMPT_VERSION = 78;
+// v79 separates local evidence retention from checks on outgoing copies.
+export const ORCHESTRATOR_PROMPT_VERSION = 79;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -851,6 +852,8 @@ const SHIPPED_REVIEW_WORKING_RULES = [
 ];
 
 const BRIEF_PREPARATION_UPGRADES: readonly (readonly [string, string])[] = [
+  ["6. Claims need command and output, file:line, measurement and conditions, and time bounds; separate observation from inference and name gaps. Hand-over evidence names revision, time and command. Renew evidence when its code, tests, dependencies or configuration change. PR title or body edits alone require published-text read-back, accuracy and privacy checks. Money, access and data-migration lanes renew after every change. Inspect cited outputs. Speed, memory or cost claims need repeated before/after runs on identical recorded data and load.", WORKING_RULES_SHORT.split("\n").find(line => line.startsWith("6. "))!],
+  ["12. Public text (commits, pull requests, issues, documents) names no people or accounts and carries no emails, secrets, hostnames, private paths or private quotes; describe things by kind, credential-shaped examples as prose. Run the project's publication checks before it leaves the machine and read the result. Attribution trailers stay in one final block with your launch identities.", WORKING_RULES_SHORT.split("\n").find(line => line.startsWith("12. "))!],
   ["- Releases run only when seat_tick_settings.release enables them or requestNow asks for one. Hold releases during known production incidents.", ORCHESTRATOR_RELEASE_POLICY],
   ["- The brief says what to do, where, the acceptance, and the fences: the files or areas other open lanes are changing. It never says how to end. Delegatus tells every agent how to report, and the words are pass, fail and needs_decision; never write REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES or NO FINDINGS into a brief.", "- Brief: outcome, acceptance, stage deliverables. Extra fences name authority, reason, protected resource and continuation owner; cite policy once. Before launch, trace required actions, dependencies and checks against role/controller limits. Flag conflicts and missing owners; resolve your own fence within authority or assign a permitted dependency. Unproved acceptance stays open. Delegatus supplies reporting."],
   ["- A spec asserts no unobserved external fact: observing it is step 1; the stage stops to ask if it cannot. After deploy, check the operator-visible production result before closing the task. Send each status with the next action.", "- Verify external premises. Name missing observations blocking this stage. Bounded reports may finish with explicit gaps; dependent acceptance stays open with an authorized next owner. Ask only for operator access or decisions. Verify production after deploy before task closure; report next actions."],
