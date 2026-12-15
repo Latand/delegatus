@@ -1,7 +1,7 @@
 import { resolveService } from "@/lib/openaiServices/policy";
 import { readKey } from "@/lib/keys/store";
-import { readAsksYouSettings } from "@/lib/asks/settings";
 import { currentSpend, loadOperatorAsks } from "@/lib/asks/store";
+import { readMemorySpendCapUsd } from "./spendCap";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerInstrumentation";
 import { isStagingMode } from "@/lib/staging";
 import { sharedMemoryEnabled } from "./settings";
@@ -12,7 +12,7 @@ export function memorySettingView(project: string, now = new Date()): MemorySett
   const enabled = sharedMemoryEnabled(project);
   const resolution = resolveService("memory");
   const keySource = resolution.available ? (readKey(resolution.effective).source === "env" ? "env" as const : "file" as const) : null;
-  const capUsd = readAsksYouSettings().capUsd;
+  const capUsd = readMemorySpendCapUsd();
   const spend = currentSpend(loadOperatorAsks(undefined, now), now);
   const ownsTraffic = viewerReleaseOwnsTraffic();
   // A decision reserves at least one cent before making a provider call.

@@ -167,7 +167,13 @@ On native Windows it checks `wsl --list --verbose` for a WSL 2 distribution and,
 when there is none, installs one with `wsl --install` from an elevated Windows
 PowerShell (you approve the Windows prompt). It tells you if a reboot is needed,
 continues after it as the regular Linux user, and runs the steps inside WSL 2
-itself once the Linux shell launches. On macOS the Claude desktop app needs the separate Claude Code CLI,
+itself once the Linux shell launches. It checks for `unzip` before installing
+Bun and verifies the CLI versions inside WSL. Sign in to your agent inside WSL.
+Without the Windows keepalive task, WSL shuts down the distribution when its
+last client exits and stops Delegatus. The [Windows setup steps](../../README.md#windows-setup-with-wsl-2)
+include the commands and what to do if interop is unavailable.
+
+On macOS the Claude desktop app needs the separate Claude Code CLI,
 and the Codex app may carry a CLI of its own;
 [docs/macos-newcomer.md](../macos-newcomer.md) explains what the prompt
 checks there.

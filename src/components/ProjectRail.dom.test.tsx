@@ -279,6 +279,22 @@ test("a row is one line: the name, a column for each mark, a short age; the conv
   expect(sections(container)).toEqual([["Проєкти", "2", false]]);
 });
 
+test("projects that share a name say where each one lives, in the row, its tooltip and its menu's name; other rows stay one line (#37)", () => {
+  const container = renderRail(() => {}, {
+    files: [
+      fileEntry({ path: "/sessions/first.jsonl", project: "dir-first", projectName: "new-chat" }),
+      fileEntry({ path: "/sessions/second.jsonl", project: "dir-second", projectName: "new-chat" }),
+      fileEntry({ path: "/sessions/notes.jsonl", project: "dir-notes", projectName: "Мої нотатки" }),
+    ],
+    projectCwds: { "dir-first": "/srv/Codex/2026-07-09/new-chat", "dir-second": "/srv/Codex/2026-07-10/new-chat", "dir-notes": "/srv/Мої нотатки" },
+    selected: "dir-first",
+  });
+  const place = (project: string) => container.querySelector(`[data-rail-project="${project}"] [data-rail-place]`)?.textContent ?? null;
+  expect(["dir-first", "dir-second", "dir-notes"].map(place)).toEqual(["2026-07-09", "2026-07-10", null]);
+  expect(container.querySelector('[data-rail-project="dir-second"]')!.getAttribute("title")).toStartWith("new-chat · 2026-07-10 · ");
+  expect(container.querySelector('[data-rail-row-menu="dir-second"]')!.getAttribute("aria-label")).toBe(translate("en", "rail.row.actions", { name: "new-chat, 2026-07-10" }));
+});
+
 test("the archive is a labelled fold with its count; unfolded, its rows select and their menu restores instead of crowning", () => {
   const selected: string[] = [];
   const container = renderRail((project) => selected.push(project), {

@@ -12,6 +12,13 @@ const idleStopBinding = z.object({
   transcriptPath: z.string().min(1),
   revision: z.number().int().nonnegative(),
   writerClaim: z.string().min(1),
+  // The admission guard refused before runtime dispatch. Recovery can replace
+  // this operation with a fresh idempotency key after refreshing idle proof.
+  dispatchSkipped: z.boolean().optional(),
+  // Parked refusals must prove these processes exited even if the host row
+  // is cleared or replaced after dispatch. Older bindings use registry proof.
+  stopIdentities: z.array(z.object({ pid: z.number().int().positive(), startIdentity: z.string().nullable(),
+    bootEpoch: z.string().nullable().optional() }).strict()).min(1).max(7).optional(),
 }).strict();
 export type IdleStopBinding = z.infer<typeof idleStopBinding>;
 type IdleStopIdentity = Omit<IdleStopBinding, "kind" | "operationId">;
@@ -31,6 +38,14 @@ export function terminalIdleStopOwner(key: string | undefined): key is string {
 export async function readIdleStop(key: string): Promise<IdleStopBinding | null> {
   const record = await pipelineControlOwnership(key);
   return record === null ? null : idleStopBinding.parse(JSON.parse(record));
+}
+
+/** Persist proof that this exact operation never reached runtime dispatch. */
+export async function markIdleStopDispatchSkipped(key: string, binding: IdleStopBinding): Promise<boolean> {
+  const skipped = idleStopBinding.parse({ ...binding, dispatchSkipped: true });
+  const record = await claimPipelineControlOwnership(key, JSON.stringify(skipped),
+    "pipeline-idle-fence-skipped-" + binding.operationId, JSON.stringify(binding));
+  return record.binding === JSON.stringify(skipped);
 }
 
 /** Commit an immutable authority binding before the attempt can acquire

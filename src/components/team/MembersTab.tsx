@@ -471,7 +471,7 @@ function MemberDialog({ member, stored, view, onDraw, onClose }: { member: TeamM
                 <button type="button" className={BUTTON.text} onClick={() => void teamRequest("/api/team/telegram", { method: "DELETE" }).then(() => refreshTeamView())}>{t("team.telegram.unlink")}</button>
               </div>
             ) : (
-              <TelegramStep purpose="link" onMessage={setError} onDone={() => void refreshTeamView()} />
+              <TelegramStep onMessage={setError} onDone={() => void refreshTeamView()} />
             )}
           </div>
         ) : null}

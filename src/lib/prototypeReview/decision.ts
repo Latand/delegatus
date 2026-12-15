@@ -38,7 +38,7 @@ import { redactMonitorText } from "@/lib/monitor/redact";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
+import { existingPrototypeDismissal } from "@/lib/attention/dismissals";
 import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 import { issueReportOperatorProof, issueReportPairedOwner } from "@/lib/issueReports/policy";
 import { operatorOnlySeatQuestions } from "./legatusEligibility";
@@ -315,7 +315,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
           throw new PrototypeError("Legatus cannot decide this form", 403);
         }
         if (round.decision) throw new PrototypeError("prototype round is already decided", 409);
-        const hidden = readExistingPrototypeDismissals().get(`prototype:${reviewId}`);
+        const hidden = existingPrototypeDismissal(reviewId);
         if (hidden?.taskId === taskId || (task && !prototypeWaitsOnOperator(prototypeReviewSummary(task.prototypeReviews ?? []), task))) {
           throw new PrototypeError("prototype round is no longer waiting", 409);
         }

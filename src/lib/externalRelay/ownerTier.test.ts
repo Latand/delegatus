@@ -9,8 +9,9 @@ import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { relayReply, contextRequest } from "./request.fixture";
+import { OwnerAnswerWithheld } from "./ownerOutput";
 import { ownerTierFor } from "./profile";
-import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
+import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, ownerTurnFinalReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
 import { reserveRun, readRunLedger, externalRelayFile, dropRun, updateRelayStore, type PairedRelay } from "./store";
 import { sweepExternalRelayOrphans } from "./poller";
 import { appDirIn } from "../../../bin/appDir.mjs";
@@ -122,12 +123,122 @@ test("owner final answers scrub quoted credential fields and encoded JSON", () =
 
 test("owner final answers refuse truncated JSON credentials", async () => {
   const secret = ["fixture", "host", "credential", "value"].join("-");
-  for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`,
-    JSON.stringify({ detail: `{"password":"${secret}` })]) {
-    expect(() => ownerAnswer(text, request(), instruction())).toThrow();
+  const truncated = [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`, JSON.stringify({ detail: `{"password":"${secret}` }),
+    JSON.stringify(JSON.stringify({ detail: `{"password":"${secret}` })), `{'password': '${secret}`, JSON.stringify({ detail: '{"password":' })];
+  // A quotation opened in prose before the JSON makes the scrubber read the
+  // credential key as prose, so the value is left readable unless refused.
+  const proseQuote = [`error: "request failed {"password":"${secret}`, `He said "hi. {"password":"${secret}"}`,
+    JSON.stringify({ detail: `error: "request failed {"password":"${secret}` }), JSON.stringify({ detail: `He said "hi. {"password":"${secret}"}` })];
+  for (const text of [...truncated, ...proseQuote]) {
+    // Group replies, private guest replies and a short answer.max_chars all
+    // refuse: the limit cuts only after the scrub and must not hide the value.
+    for (const shape of ["group", "private", "max_chars"] as const) {
+      const r = request();
+      if (shape === "private") (r as unknown as { delivery: string }).delivery = "guest";
+      if (shape === "max_chars") r.answer.max_chars = 20;
+      expect(() => ownerAnswer(text, r, instruction())).toThrow(OwnerAnswerWithheld);
+    }
     const run = start({ launch, observe: async () => ({ state: "ended", finalText: relayReply(text) }),
       stop: async () => {}, pollMs: 1 });
-    expect(await run.done).toMatchObject({ status: "failed", answer: null });
+    const result = await run.done;
+    expect(result).toMatchObject({ status: "failed", answer: null });
+    expect(JSON.stringify(result)).not.toContain(secret.slice(0, 12));
+  }
+});
+
+test("owner final answers cut by max_chars after the scrub keep no credential part", () => {
+  const secret = ["fixture", "host", "credential", "value"].join("-");
+  const text = JSON.stringify({ password: secret, status: "Done" });
+  for (const limit of [12, 14, 16, 20, 32000]) {
+    const r = request(); r.answer.max_chars = limit;
+    const answer = ownerAnswer(text, r, instruction())!.text;
+    expect(answer).not.toContain(secret.slice(0, 4));
+    if (limit === 32000) expect(JSON.parse(answer)).toEqual({ password: "[redacted]", status: "Done" });
+  }
+});
+
+const answerShapes = ["group", "private", "max_chars"] as const;
+function shapedRequest(shape: typeof answerShapes[number]) {
+  const r = request();
+  if (shape === "private") (r as unknown as { delivery: string }).delivery = "guest";
+  if (shape === "max_chars") r.answer.max_chars = 20;
+  return r;
+}
+
+test("owner final answers refuse digit-only credential values in quoted, nested and truncated shapes", () => {
+  // A PIN or an OTP is a quoted run of digits; it is not a masked scalar.
+  for (const value of [["481", "516"], ["4815", "1623"], ["48151", "62342"]].map(parts => parts.join(""))) {
+    const texts = [`error: "request failed {"password":"${value}"}`, `error: "request failed {"password":"${value}`,
+      JSON.stringify({ detail: `error: "request failed {"password":"${value}"}` }), `{"password":"${value}`,
+      JSON.stringify({ detail: `{"password":"${value}` }), `error: "request failed {"password":${value}}`];
+    for (const text of texts) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+  // Usage counts named after tokens and short scalars stay data.
+  const r = request(); r.answer.max_chars = 32000;
+  expect(() => ownerAnswer(JSON.stringify({ input_tokens: 123456, max_tokens: 4096, status: "Done" }), r, instruction())).not.toThrow();
+  expect(() => ownerAnswer("API key: configured", r, instruction())).not.toThrow();
+});
+
+test("owner final answers refuse Python repr credentials", () => {
+  const value = ["fixture", "python", "repr", "value"].join("-");
+  for (const text of [`{u'password': u'${value}'}`, `{u'password': u'${value}`])
+    for (const shape of answerShapes) expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+});
+
+test("owner final answers refuse values under credential keys the shared classifier misses", () => {
+  const value = ["fixture", "missed", "key", "value"].join("-");
+  for (const key of ["password ", "aws_secret_access_key", "secret_access_key", "password_confirmation", "passwordConfirmation", "passphrase"]) {
+    const texts = [`{"${key}":"${value}"}`, `{"${key}":"abc"}`, `{"${key}":"${value}`, `error: "request failed {"${key}":"${value}"}`,
+      JSON.stringify({ detail: `{"${key}":"${value}` })];
+    for (const text of texts) for (const shape of answerShapes)
+      expect(() => ownerAnswer(text, shapedRequest(shape), instruction())).toThrow(OwnerAnswerWithheld);
+  }
+});
+
+test("production owner observation refuses a framed reply whose credential the scrub would mask", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-withheld-"));
+  const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_withheld";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation").mockReturnValue({ id, engine: "codex", generations: [{ id: "generation_withheld", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_observed_withheld", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-observed-withheld", claimedAt: startedAt, launchedAt: startedAt };
+  const writeReply = (reply: string) => fs.writeFileSync(transcript, [
+    { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+    { timestamp: completedAt, payload: { type: "task_complete", last_agent_message: relayReply(reply) } },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const run = (limit: number) => {
+    const r = request(); r.answer.max_chars = limit;
+    return runOwnerAgent({ request: r, owner: instruction(), target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+      ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+        stop: async () => {}, pollMs: 1 } }).done;
+  };
+  const secret = ["fixture", "observed", "credential", "value"].join("-"), pin = ["4815", "1623"].join("");
+  try {
+    for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`, JSON.stringify({ detail: `{"password":"${secret}` }),
+      `error: "request failed {"password":"${secret}`, `error: "request failed {"password":"${pin}"}`]) {
+      writeReply(text);
+      const observed = await observeOwnerTurn(turn, sources);
+      expect(observed).toMatchObject({ state: "ended", finalTextWithheld: true, finalText: relayReply("[redacted]") });
+      for (const limit of [20, 32000]) {
+        const result = await run(limit);
+        expect(result).toMatchObject({ status: "failed", answer: null });
+        expect(JSON.stringify(result)).not.toContain(secret.slice(0, 12));
+        expect(JSON.stringify(result)).not.toContain(pin);
+      }
+    }
+    writeReply("All set.");
+    const clean = await observeOwnerTurn(turn, sources);
+    expect(clean.finalTextWithheld).toBeUndefined();
+    expect(await run(32000)).toMatchObject({ status: "done", answer: { text: "All set." } });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -188,7 +299,7 @@ test("owner transcript controls keep first-line meaning in guest and handed-off 
   expect(ownerAnswer(text, request(), instruction(), [], true)).toMatchObject({ action: "handoff" });
 });
 
-test("runOwnerAgent retains a first-line handoff beside a framed reply for guests and handed-off turns", async () => {
+test("runOwnerAgent retains a first-line handoff and reports an uncertain receipt after recovery", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-handoff-"));
   const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_handoff";
   const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
@@ -207,13 +318,33 @@ test("runOwnerAgent retains a first-line handoff beside a framed reply for guest
     ].map(row => JSON.stringify(row)).join("\n") + "\n");
     const observed = await observeOwnerTurn(turn, sources);
     expect(observed.finalText).toBe("[handoff]\n<relay_reply>\nThe full group reply.\n</relay_reply>");
-    for (const context of ["guest", "handed-off"] as const) {
+    for (const context of ["guest", "handed-off", "recovered"] as const) {
       const relayRequest = request();
+      relayRequest.request_id = `first_line_${context}`;
       if (context === "guest") (relayRequest as unknown as { delivery: string }).delivery = "guest";
-      const run = runOwnerAgent({ request: relayRequest, owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
-        onConversation: () => {}, handoffOutcome: context === "handed-off" ? () => "accepted" : undefined,
-        ports: { launch, observe: async () => await observeOwnerTurn(turn, sources), stop: async () => {}, pollMs: 1 } });
-      expect(await run.done).toMatchObject({ status: "done", answer: { action: "handoff" } });
+      const owner = instruction();
+      if (context === "recovered") {
+        relayRequest.answer.max_chars = 4000;
+        owner.serviceLanguage = "en";
+      }
+      if (context !== "guest") {
+        owner.entry = { id: "fixture_owner", kind: "paired-owner", project: null, label: "Owner", tier: "owner" };
+        expect(reserveRun({ requestId: relayRequest.request_id, leaseId: relayRequest.lease_id,
+          relayId: "fixture", targetId: relayRequest.target_id, ownerPid: process.pid, ownerIdentity: null,
+          childPid: null, childIdentity: null, startedAt, runDir: root, conversationId: id,
+          ownerTurn: { clientAttemptId: "fixture_handoff", entry: owner.entry,
+            ...(context === "handed-off" ? { handoffOutcome: { status: "accepted", project: null, code: null } } : {}) } }, 1)).toBe("added");
+      }
+      try {
+        const run = runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+          ...(context === "recovered" ? { priorHandoffStatus: "uncertain" } : {}),
+          ports: { launch: async () => ({ status: 202, body: { conversationId: id } }),
+            observe: async () => context === "recovered" ? { state: "ended", finalText: null } : await observeOwnerTurn(turn, sources),
+            stop: async () => {}, pollMs: 1 } });
+        const answer = context === "recovered" ? { action: "reply", text: "Delivery to the project seat could not be confirmed.",
+          service: { code: "handoff_uncertain", language: "en" } } : { action: "handoff" };
+        expect(await run.done).toMatchObject({ status: "done", answer });
+      } finally { dropRun(relayRequest.request_id); }
     }
   } finally {
     delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
@@ -318,6 +449,131 @@ test("first-turn owner answers use only the terminal record for Codex and Claude
     delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an owner turn that ends with an unframed final message answers with it for Codex and Claude", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-unframed-final-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_unframed_final_fixture";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const value = "q".repeat(27) + ["", "sk", "r".repeat(12)].join("-");
+  const original = process.env.LLV_SPAWN_CAPABILITY;
+  process.env.LLV_SPAWN_CAPABILITY = value;
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation");
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_unframed_final_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-unframed-final-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  const draft = "Checking the FreeCAD documentation first.";
+  const answer = "FreeCAD 1.0 opens STEP assemblies directly.\nSources: the FreeCAD 1.0 release notes and the Assembly workbench guide.";
+  try {
+    for (const engine of ["codex", "claude"] as const) {
+      conversation.mockReturnValue({ id, engine, generations: [{ id: `generation-${engine}`, path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+      const final = `${answer}\nSession key ${value}`;
+      const rows = engine === "codex" ? [
+        { timestamp: startedAt, payload: { type: "task_started", turn_id: "turn-current" } },
+        { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+        { timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", turn_id: "turn-current", message: draft } },
+        { timestamp: completedAt, payload: { type: "task_complete", turn_id: "turn-current", last_agent_message: final } },
+      ] : [
+        { type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } },
+        { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "tool_use", content: [{ type: "text", text: draft }, { type: "tool_use", name: "lookup" }] } },
+        { type: "user", timestamp: "2026-10-17T12:00:01.500Z", message: { content: [{ type: "tool_result", content: "lookup output" }] } },
+        { type: "assistant", timestamp: completedAt, message: { stop_reason: "end_turn", content: [{ type: "text", text: final }] } },
+      ];
+      fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalTextTurnBound: true });
+      const relayRequest = request();
+      relayRequest.request_id = `unframed_final_${engine}`;
+      relayRequest.answer.max_chars = 4000;
+      const owner = instruction();
+      const result = await runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+        ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+          stop: async () => {}, pollMs: 1 } }).done;
+      expect(result).toMatchObject({ status: "done", answer: { action: "reply", reply_to: owner.messageId } });
+      const text = (result.answer as { text: string }).text;
+      expect(text.startsWith(answer)).toBe(true);
+      expect(text).toContain("[redacted]");
+      expect(text).not.toContain(value);
+      expect(text).not.toContain(draft);
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    if (original === undefined) delete process.env.LLV_SPAWN_CAPABILITY; else process.env.LLV_SPAWN_CAPABILITY = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("owner turn narration never becomes the reply: Codex commentary phase and an earlier Claude text block", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-narration-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_owner_narration_fixture";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation");
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_owner_narration_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-narration-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  const narration = "Готую коротку репліку.";
+  const reply = "FreeCAD 1.0 opens STEP assemblies directly.";
+  const codexMessage = (timestamp: string, phase: string, text: string) =>
+    ({ timestamp, type: "response_item", payload: { type: "message", role: "assistant", phase, content: [{ type: "output_text", text }] } });
+  const codexTurn = (messages: object[], last: string) => [
+    { timestamp: startedAt, payload: { type: "task_started", turn_id: "turn-current" } },
+    { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+    ...messages,
+    { timestamp: completedAt, payload: { type: "task_complete", turn_id: "turn-current", last_agent_message: last } },
+  ];
+  const cases = [
+    { name: "codex commentary before the final answer", engine: "codex", answered: true, rows: codexTurn([
+      codexMessage("2026-10-17T12:00:01Z", "commentary", narration), codexMessage(completedAt, "final_answer", reply)], reply) },
+    { name: "codex turn that ends on commentary", engine: "codex", answered: false, rows: codexTurn([
+      codexMessage("2026-10-17T12:00:01Z", "commentary", narration)], narration) },
+    { name: "claude narration block before the reply block of the final message", engine: "claude", answered: true, rows: [
+      { type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } },
+      { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { id: "msg_final", stop_reason: "end_turn", content: [{ type: "text", text: narration }] } },
+      { type: "assistant", timestamp: completedAt, message: { id: "msg_final", stop_reason: "end_turn", content: [{ type: "text", text: reply }] } },
+    ] },
+  ] as const;
+  try {
+    for (const item of cases) {
+      conversation.mockReturnValue({ id, engine: item.engine, generations: [{ id: `generation-${item.engine}`, path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+      fs.writeFileSync(transcript, item.rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      const observed = await observeOwnerTurn(turn, sources);
+      expect(observed, item.name).toMatchObject(item.answered ? { state: "ended", finalText: reply, finalTextTurnBound: true } : { state: "ended", finalText: null });
+      const relayRequest = request();
+      relayRequest.request_id = `owner_narration_${item.engine}_${item.answered}`;
+      relayRequest.answer.max_chars = 4000;
+      const owner = instruction();
+      const result = await runOwnerAgent({ request: relayRequest, owner, target, accountId: "answer", hardCapMs: 1000, onConversation: () => {},
+        ports: { launch: async () => ({ status: 202, body: { conversationId: id } }), observe: () => observeOwnerTurn(turn, sources),
+          stop: async () => {}, pollMs: 1 } }).done;
+      expect(JSON.stringify(result.answer ?? null), item.name).not.toContain(narration);
+      if (item.answered) expect(result, item.name).toMatchObject({ status: "done", answer: { action: "reply", text: reply } });
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("only a turn-bound final message without a frame attempt or misplaced control answers by itself", () => {
+  const finalText = "FreeCAD 1.0 opens STEP assemblies directly.";
+  expect(ownerTurnFinalReply({ finalText, finalTextTurnBound: true })).toBe(finalText);
+  expect(ownerTurnFinalReply({ finalText })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: " \n ", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: null, finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: "<relay_reply>\nAn unfinished reply.", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: relayReply("First draft.") + "\n" + relayReply("Second draft."), finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: "Status update.\n[handoff]", finalTextTurnBound: true })).toBeNull();
+  expect(ownerTurnFinalReply({ finalText: `Narration.\n${relayReply("Framed reply.")}`, finalTextTurnBound: true })).toBe("Framed reply.");
+  expect(ownerTurnFinalReply({ finalText: "[ignore]", finalTextTurnBound: true })).toBe("[ignore]");
 });
 
 test("fresh owner observation waits for a prompt-bound terminal record before settling without text", async () => {

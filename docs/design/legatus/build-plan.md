@@ -286,13 +286,20 @@ privacy hints still run on every new rule.
   action with the accent `MessageSquarePlus`, no columns; it opens the launch
   window of its own lane, and today's board launch until that lands).
 - The Legatus screen: the board's header bar with only the needs-you island;
-  `KanbanSeat` of the Legatus seat titled «Legatus»; under its header the
-  state and next wake, the CPU and RAM gauge against the 75–80 % band, the
+  `KanbanSeat` of the Legatus seat titled «Legatus», its header at most two
+  rows: the state word, then one facts row as on the phone (the tick's
+  schedule, the engine, the workers), with the model, account, tick, reports,
+  Rotate and Stop host behind one settings button; under the header the
+  next wake with its interval in one line, the CPU and RAM gauge against the 75–80 % band, the
   chat and the
   decisions column with «Needs you N», «Reports» and «Answered for you»
   (slice 8 fills the last); the orchestrator grid.
-- The incident line renders when its data exists (slice 12a). The driver
-  draws it from fixture data now.
+- The incident is its own danger-coloured section under the seat's header (on
+  the phone under the card's action): since when, what happened, what Legatus
+  does, and a link that opens the blocking form. While it is open the seat's
+  word and dot say «incident». It renders when its data exists
+  (`LegatusScreenRead.incident`, written by slice 12a). The driver draws it
+  from fixture data now.
 - Orchestrator grid: one collapsed `.kb .card` per seat on any machine (one
   row on a desktop, as many 220 px columns as fit, two cards on a phone, then
   «All N (M more)»); seats whose tick is on first, the shortest wake interval
@@ -545,6 +552,25 @@ empty («Nobody has answered anything for you yet»), busy (seven rows, two
 after the deadline, two without a memory line), and the chat lines; kanban
 and phone drivers at every width, language and theme.
 
+**As built.** `src/components/decisions/AnsweredForYou.tsx` reads
+`GET /api/legatus/decisions` on opening, on a board change and every 15 s
+while the page is visible, with «Show older» on the log's cursor. The read
+adds three fields so a row never says something false: each choice's
+`recommended` («Why» names the form's recommendation only when every option
+Legatus took was the recommended one, else «No reason recorded»), the card's
+`taskTitle`, and `current` when the operator or a member changed the decision
+afterwards (the row then shows that choice and drops «It's mine»). «Change»
+reads the one round and opens its questions under the row, held in the row's
+own state because the draft store drops drafts of decided rounds, with the
+shared comment seeded from the decision and «Save change» held until the
+answers pass the server's own check («Other» needs the comment). A round that
+is gone (404 or no round), replaced or has variants becomes the composer draft;
+a failed read says so on the row and «Change» tries again. A saved change shows
+on its row at once, on any page shown. A member is not
+offered the tab, because the read answers the owner alone; a refused read says
+so apart from the empty list. The chat lines moved to slice 7, which owns
+Legatus's feed.
+
 ---
 
 ## Slice 9 — Direct answers and the installation switch (#4490)
@@ -642,7 +668,7 @@ defined approval policy. A privacy hint keeps the issue in the approval flow.
 (`src/lib/heapSeries.ts:6-28`), disk headroom, loop lag
 (`viewerLoopMonitor.ts`), a hung or silent seat, an auth failure at host
 start, account limits. Each finding is a Legatus wake event with one incident
-and one lane per problem; it fills slice 4's incident line.
+and one lane per problem; it fills slice 4's incident section.
 
 **12b. Capacity governor** (Codex, M). Worker limits
 (`src/lib/operator/workerLimit.ts:71-113`) with a new actor kind `legatus`

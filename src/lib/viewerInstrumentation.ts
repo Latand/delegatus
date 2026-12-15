@@ -134,8 +134,6 @@ interface CurrentReleaseControllerLoaders {
   /** Optional for the same reason. */
   loadWorktreeSweep?: () => Promise<{ startWorktreeSweep: () => void }>;
   /** Optional for the same reason. */
-  loadAsksClassifier?: () => Promise<{ startAsksClassifier: () => void }>;
-  /** Optional for the same reason. */
   loadAttentionReconcile?: () => Promise<{ startAttentionReconcile: () => void }>;
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
@@ -497,7 +495,6 @@ export async function startCurrentReleaseControllers(
     loadWorktreeSweep: () => import("@/lib/pipelines/worktreeSweep"),
     loadDeputySweep: () => import("@/lib/orchestrator/deputySweep"),
     loadRoleMappingRetirements: () => import("@/lib/roles/retirements"),
-    loadAsksClassifier: () => import("@/lib/asks/controller"),
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
@@ -664,15 +661,6 @@ export async function startCurrentReleaseControllers(
     worktreeSweep?.startWorktreeSweep();
   } catch (error) {
     console.error("[worktree sweep] start failed", error instanceof Error ? error.name : "unknown");
-  }
-  /* "Asks you" (docs/research/attention-classifier.md §7), on the same clock
-     for the same reason. Each sweep reads the switch first; off, it reads one
-     small file and stops. */
-  try {
-    const asks = await loaded(loaders.loadAsksClassifier?.());
-    asks?.startAsksClassifier();
-  } catch (error) {
-    console.error("[asks you] start failed", error instanceof Error ? error.name : "unknown");
   }
   /* Waits that no longer ask anyone leave «Waiting for you» on their own
      (docs/design/attention-auto-resolve.md), on the same clock. */
@@ -1410,6 +1398,18 @@ export async function registerViewerRuntime(): Promise<void> {
           assertStartupActive();
           await reconcileAttentionOnce(undefined, assertStartupActive);
         }));
+        // docs/design/operator-decisions-table.md §3.3, §3.5: outside the
+        // schema transaction, so a failure leaves its cursor, keeps the
+        // database open and resumes at the next startup.
+        await startupBarrier.run(() => viewerLoopMonitor.run("operator-decisions.import", async () => {
+          assertStartupActive();
+          const { importOperatorDecisions } = await import("@/lib/decisions/import");
+          try { await importOperatorDecisions({ assertActive: assertStartupActive }); }
+          catch (error) {
+            if (startupAbort.signal.aborted) throw error;
+            console.error("[operator decisions] import stopped; it resumes at the next startup", error instanceof Error ? error.message : "unknown");
+          }
+        }));
       },
       startControllers: async () => {
         await startCurrentReleaseControllers(process.env, undefined, { beforeSeatTick: worktreeRecovery.committed, onStep: activationStep });
@@ -1461,7 +1461,7 @@ export async function registerViewerRuntime(): Promise<void> {
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
       const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory, request));
-      acknowledgeHotStateFence(hotStateDirectory, request, revisions);
+      acknowledgeHotStateFence(hotStateDirectory, request, revisions, { provisioningStopped: true });
     },
     /* A cancelled deployment restores this release's authority but leaves the
        rollback mirrors writable, so an older release's MCP process could write

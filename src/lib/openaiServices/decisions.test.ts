@@ -2,12 +2,10 @@ import { afterEach, beforeEach, expect, test, setSystemTime, spyOn } from "bun:t
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { classify, classifyWithDecisions, askDecisionsCeilingUsd, decideWithOpenAi, askDecisionsRequest, decisionsRequest, decisionsCostCeilingUsd } from "./decisions";
+import { decideWithOpenAi, decisionsRequest, decisionsCostCeilingUsd } from "./decisions";
 import { chooseService, resolveService } from "./policy";
 import { writeKey, removeOpenAiKey } from "@/lib/keys/store";
-import { classifierText, jevFailureCostUsd } from "@/lib/asks/jev";
-import { runAskSweep, type AskCandidate } from "@/lib/asks/sweep";
-import { loadOperatorAsks, mutateOperatorAsks } from "@/lib/asks/store";
+import { jevFailureCostUsd } from "@/lib/asks/jev";
 import { groundedRequest } from "@/lib/memory/selection";
 import { decideMemories, injectMemory } from "@/lib/memory/injection";
 import { selectRoleMemory } from "@/lib/memory/roleSelect";
@@ -32,24 +30,26 @@ afterEach(() => {
 });
 const usage = { input_tokens: 1000, input_tokens_details: { cached_tokens: 200, cache_write_tokens: 300 } };
 const reply = (names: string[]) => ({ answers: names.map(name => ({ type: "predicate", name, probability: .9 })), usage });
-const mockVendor = (handler: (body: ReturnType<typeof askDecisionsRequest>, init: RequestInit) => unknown) => (async (_url: string | URL | Request, init?: RequestInit) => Response.json(handler(JSON.parse(String(init!.body)), init!))) as unknown as typeof fetch;
+/* A three-question request in the memory selector's own shape. */
+const threeQuestions = () => decisionsRequest({ state: { task: "Which memories apply?" }, questions: { first: { instructions: "One?" }, second: { instructions: "Two?" }, third: { instructions: "Three?" } } });
+const mockVendor = (handler: (body: ReturnType<typeof decisionsRequest>, init: RequestInit) => unknown) => (async (_url: string | URL | Request, init?: RequestInit) => Response.json(handler(JSON.parse(String(init!.body)), init!))) as unknown as typeof fetch;
 
-test("asks sends redacted bounded input, parses names, and accounts for cached tokens once", async () => {
-  const input = "x".repeat(1200) + "\n" + "z".repeat(3500);
-  const result = await classifyWithDecisions(input, { apiKey: credential, fetch: mockVendor((body, init) => {
-    expect(body.model).toBe("gpt-6-luna"); expect(body.input).toBe(classifierText(input));
-    expect(body.questions.map(row => [row.type, row.name])).toEqual([["predicate", "asks"], ["predicate", "waiting"], ["predicate", "decision"]]);
+test("a decisions call sends the key, parses the answers by name, and accounts for cached tokens once", async () => {
+  const request = threeQuestions();
+  const result = await decideWithOpenAi(request, { apiKey: credential, signal: AbortSignal.timeout(1000), fetch: mockVendor((body, init) => {
+    expect(body.model).toBe("gpt-6-luna");
+    expect(body.questions.map(row => [row.type, row.name])).toEqual([["predicate", "first"], ["predicate", "second"], ["predicate", "third"]]);
     expect(init.headers).toMatchObject({ Authorization: `Bearer ${credential}` });
-    const result = reply(["decision", "waiting", "asks"]); result.answers[0].probability = .2;
+    const result = reply(["third", "second", "first"]); result.answers[0].probability = .2;
     return result;
   }) });
-  expect(result).toMatchObject({ score: .9, answers: { asks: .9, waiting: .9, decision: .2 }, inputTokens: 1000 });
-  expect(result.costUsd).toBeCloseTo((500 * .1 + 200 * .01 + 300 * .125) / 1e6, 12);
-  expect(askDecisionsCeilingUsd(input)).toBeGreaterThan(result.costUsd);
+  expect(result).toMatchObject({ scores: { first: .9, second: .9, third: .2 }, inputTokens: 1000 });
+  expect(result.cost).toBeCloseTo((500 * .1 + 200 * .01 + 300 * .125) / 1e6, 12);
+  expect(decisionsCostCeilingUsd(request)).toBeGreaterThan(result.cost);
 });
 
 test.each(["refusal", "missing", "duplicate", "extra", "range", "usage", "type"])("%s is a typed shape failure carrying observed spend", async kind => {
-  const request = askDecisionsRequest("A question?");
+  const request = threeQuestions();
   const result = reply(request.questions.map(row => row.name));
   if (kind === "refusal") result.answers[0].type = "refusal";
   if (kind === "missing") result.answers.pop();
@@ -62,15 +62,15 @@ test.each(["refusal", "missing", "duplicate", "extra", "range", "usage", "type"]
 });
 
 test.each([401, 429, 500])("HTTP %i bills zero without exposing provider errors", async status => {
-  try { await classifyWithDecisions("Question?", { apiKey: credential, fetch: (async () => new Response(credential, { status })) as unknown as typeof fetch }); throw Error("expected refusal"); }
+  try { await decideWithOpenAi(threeQuestions(), { apiKey: credential, signal: AbortSignal.timeout(1000), fetch: (async () => new Response(credential, { status })) as unknown as typeof fetch }); throw Error("expected refusal"); }
   catch (error) { expect(error).toMatchObject({ code: "http", status }); expect(jevFailureCostUsd(error, 1)).toBe(0); expect(String(error)).not.toContain(credential); }
 });
 
 test("network, invalid JSON and an expired body preserve typed failures", async () => {
-  await expect(classifyWithDecisions("Question?", { apiKey: credential, fetch: (async () => { throw Error(credential); }) as unknown as typeof fetch })).rejects.toMatchObject({ code: "network" });
-  await expect(classifyWithDecisions("Question?", { apiKey: credential, fetch: (async () => new Response("bad")) as unknown as typeof fetch })).rejects.toMatchObject({ code: "shape" });
+  await expect(decideWithOpenAi(threeQuestions(), { apiKey: credential, signal: AbortSignal.timeout(1000), fetch: (async () => { throw Error(credential); }) as unknown as typeof fetch })).rejects.toMatchObject({ code: "network" });
+  await expect(decideWithOpenAi(threeQuestions(), { apiKey: credential, signal: AbortSignal.timeout(1000), fetch: (async () => new Response("bad")) as unknown as typeof fetch })).rejects.toMatchObject({ code: "shape" });
   const abort = new AbortController();
-  await expect(decideWithOpenAi(askDecisionsRequest("Question?"), { apiKey: credential, signal: abort.signal,
+  await expect(decideWithOpenAi(threeQuestions(), { apiKey: credential, signal: abort.signal,
     fetch: (async () => ({ ok: true, status: 200, json: () => { abort.abort(); throw Error("expired"); } })) as unknown as typeof fetch })).rejects.toMatchObject({ code: "timeout" });
 });
 
@@ -99,31 +99,6 @@ test("an OpenAI refusal fails the optional memory offer and settles only observe
     decide: (body, signal) => decideMemories(body, credential, signal, "openai", (async () => Response.json({ answers: [{ type: "refusal", name: candidate.id }], usage })) as unknown as typeof fetch),
   });
   expect(block).toBe(""); expect(failed).toBe(true); expect(recorded).toBe(false); expect(settled).toBeGreaterThan(0); expect(settled).toBeLessThan(.01);
-});
-
-test("the sweep resolves between messages and separates provider score caches", async () => {
-  await writeKey("openai", credential); await chooseService("asks", "openai");
-  process.env["OPENROUTER_API_KEY"] = "baseline-fixture";
-  const now = new Date("2026-10-30T00:00:00Z"), text = "The parser changes are complete and the targeted checks pass. Should I merge the branch now, or wait for another review?";
-  const candidates: AskCandidate[] = ["one", "two"].map(subject => ({ subject, conversationId: subject, path: `${subject}.jsonl`, project: "repo-fixture", role: null, title: null, working: false, structuredAsk: false, lastTurnStartedAt: null }));
-  const dispatched: string[] = [];
-  const original = globalThis.fetch;
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    const body = JSON.parse(String(init!.body));
-    dispatched.push(String(url) + ":" + new Headers(init?.headers).get("authorization"));
-    if (String(url).includes("api.openai.com")) { await removeOpenAiKey(); return Response.json(reply(body.questions.map((row: {name: string}) => row.name))); }
-    return Response.json({ answers: { asks: { noul: .9 }, waiting: { noul: .1 }, decision: { noul: .2 } }, usage: { cost: 0 } });
-  }) as unknown as typeof fetch;
-  try {
-  await runAskSweep({ now: () => now, settings: () => ({ enabled: true, capUsd: 1 }), enabledSince: null, candidates,
-    finalMessage: candidate => ({ id: candidate.subject, text, ts: now.getTime(), engineError: false }),
-    resolve: () => { const r = resolveService("asks"); return r.apiKey ? { provider: r.effective, apiKey: r.apiKey } : null; },
-    classify: (text, key, provider = "openrouter") => classify(text, { apiKey: key, provider }),
-    read: () => loadOperatorAsks(undefined, now), write: mutation => { mutateOperatorAsks(mutation, now); },
-  });
-  } finally { globalThis.fetch = original; }
-  expect(dispatched).toEqual([`https://api.openai.com/v1/decisions:Bearer ${credential}`, "https://openrouter.ai/api/alpha/decisions:Bearer baseline-fixture"]);
-  expect(Object.keys(loadOperatorAsks(undefined, now).scores).map(key => key.startsWith("openai:")).sort()).toEqual([false, true]);
 });
 
 function rule(index: number): RoleMemoryRule {

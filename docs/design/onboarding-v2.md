@@ -497,9 +497,12 @@ in, and writes the adjustment when the person presses Continue.
 
 1. Its shipped engine is signed in: the row keeps its shipped runtime.
 2. Otherwise it moves to the first signed-in engine it may run on, in the
-   order Claude, Codex, Antigravity, with the model and effort that
+   order Claude, then Codex, with the model and effort that
    `equivalentConfig` (`src/lib/roles/equivalents.ts:136`) already defines for
-   that pair.
+   that pair. Antigravity (Gemini) is never a landing of the rule: a role runs
+   there only after the person confirms that row (2026-12-09, the operator's
+   rule after a builder row reached Gemini unasked). The confirmation names the
+   rows and Gemini, and the server refuses the write without it.
 3. A row locked to an engine that is missing stays where it is and says what
    it needs. The visual critic is locked to Claude
    (`src/lib/roles/locks.ts`); the orchestrator runs on Claude or Codex only.
@@ -511,7 +514,7 @@ What that gives:
 | Claude and Codex (with or without Antigravity) | every row on its shipped runtime |
 | Claude only | the 10 Codex rows move to their Claude equivalents |
 | Codex only | 8 Claude rows move to Codex; the visual critic stays on Claude and reads "needs Claude" |
-| Antigravity only | 17 rows move to Antigravity; the visual critic and the orchestrator stay and say what they need |
+| Antigravity only | nothing moves; every row whose engine is out stays and says what it needs |
 | Nothing | the shipped table, with one sentence saying nothing is signed in |
 
 Several accounts of one engine do not change the mapping: which account a role
@@ -1522,7 +1525,8 @@ step to the list and touches none of the files that pull request rewrites.
     `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
     are replaced by the same facts on the Roles step and one case that the
     orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
-    the banner with Antigravity alone. A row sent back to its shipped
+    the banner withheld with Antigravity alone, and the confirmation before a
+    row moves onto Antigravity. A row sent back to its shipped
     engine keeps its memory cap, in both files.
   - *Cases past Accounts with one engine signed in*, in
     `OnboardingDialog.dom.test.tsx`. The file's default catalog

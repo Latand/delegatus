@@ -1705,7 +1705,7 @@ test("the stage a lane stopped on shows what it stopped on in its pane, and its 
   expect(stop).toBeTruthy();
   expect(stop!.textContent).toContain("the alias swaps before the new index answers");
   /* The head's line names the stop, not the stage chips' state. */
-  expect(sheet(host)!.querySelector("header .gs-waits-words")?.textContent).toContain("Needs your answer");
+  expect(sheet(host)!.querySelector("header .gs-waits-words")?.textContent).toContain("Lane on hold");
   click(pane(host, "verify")!.querySelector("[data-pane-menu]"));
   expect(menuItem(host, "Retry this stage")?.getAttribute("aria-disabled")).toBeNull();
   expect(menuItem(host, "Skip this stage")?.getAttribute("aria-disabled")).toBeNull();

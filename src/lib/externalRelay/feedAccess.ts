@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 
 import { pathAllowed } from "@/lib/scanner/roots";
+import { isOpenCodeSourcePath, openCodeSessionId } from "@/lib/scanner/opencodeNative";
 
 import { isRelayTranscript } from "./conversationView";
 import { guardRelayRoute } from "./routeGuard";
@@ -15,6 +16,10 @@ import { guardRelayRoute } from "./routeGuard";
 export function feedPathAllowed(request: NextRequest): (pathname: string) => boolean {
   let operator: boolean | null = null;
   return (pathname) => {
+    // The log reader validates the locator against the source row and project.
+    // These locators never enter the generic filesystem allowlist.
+    if (openCodeSessionId(pathname)) return true;
+    if (isOpenCodeSourcePath(pathname)) return false;
     if (pathAllowed(pathname)) return true;
     operator ??= guardRelayRoute(request) === null;
     return operator && isRelayTranscript(pathname);
