@@ -163,6 +163,65 @@ test.each(["consumed", "durable-arrival", "terminal", "digest-mismatch", "writer
     }
   }, 30_000);
 
+test.each(["dead", "unverified", "sidechain", "answered", "foreign", "unmatched"] as const)(
+  "a tool cut isolates only the departed writer's unconfirmed input (%s)", async scenario => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cut-"));
+    const sessionId = nativeUuid(700);
+    const f = await admissionFixture(directory, sessionId);
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      const ledger = new FileClaudeDeliveryLedger(f.ledgerDirectory);
+      const wake = { id: "seat-wake", text: "fixture wake" };
+      const prior = { sessionId, writerId: nativeUuid(703), version: 1 as const, inputUuid: nativeUuid(704),
+        process: { pid: process.pid, startIdentity: "previous-writer" } };
+      await ledger.recordNativeIntent(sessionId, wake, "turn-started", { ...prior, intent: "may-have-written" });
+      expect(await ledger.recordNativeConsumed(sessionId, {
+        ...prior, canonicalUuid: prior.inputUuid, entryId: wake.id, turnId: wake.id,
+        contentDigest: ledger.load(sessionId)[0]!.entry.contentDigest,
+      })).toBe("accepted");
+      const old = { id: "resume-input", text: "fixture resume" };
+      await ledger.recordNativeIntent(sessionId, old, "turn-started", {
+        sessionId, writerId: nativeUuid(701), version: 1, inputUuid: nativeUuid(702), intent: "may-have-written",
+        process: { pid: process.pid, startIdentity: scenario === "unverified"
+          ? procBackend.processIdentity(process.pid)! : "departed-writer" },
+      });
+      f.store.append(sessionId, { seq: 1, kind: "turn-started", turnId: wake.id });
+      const transcript = claudeTranscriptPath(directory, sessionId, path.join(directory, "transcripts"));
+      fs.mkdirSync(path.dirname(transcript), { recursive: true });
+      fs.writeFileSync(transcript, [
+        { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "lookup" }] } },
+        { type: "user", isSidechain: scenario === "sidechain",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: scenario === "unmatched" ? "other" : "lookup", content: "done" }] } },
+        { type: "api-request", id: "next", sessionId: scenario === "foreign" ? nativeUuid(705) : sessionId },
+        ...(scenario === "answered" ? [{ type: "assistant", message: { role: "assistant", stop_reason: "end_turn" } }] : []),
+      ].map(row => JSON.stringify({ sessionId, ...row, timestamp: "2026-07-12T12:00:00Z" })).join("\n") + "\n");
+      const next = { id: "operator-next", text: "fixture next", expectedTurnId: null };
+      host = await f.open(true, undefined, true);
+      expect(f.store.load(sessionId)[1]).toMatchObject({ seq: 2, kind: "delta" });
+      expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
+      expect(await host.send(wake)).toMatchObject({ outcome: "turn-started", turnId: wake.id });
+      await expect(host.send(old)).rejects.toThrow("uncertain");
+      if (scenario !== "dead") {
+        expect(await host.send(next)).toMatchObject({ outcome: "rejected", refusal: expect.stringContaining("native-evidence-uncertain") });
+        expect(f.wire).toHaveLength(0);
+        return;
+      }
+      expect(await host.send(next)).toMatchObject({ outcome: "turn-started" });
+      await f.finish(host, [next.id]);
+      await host.release();
+      f.store.invalidate(sessionId);
+      fs.writeFileSync(transcript, "");
+      host = await f.open(true);
+      await expect(host.send(old)).rejects.toThrow("uncertain");
+      expect(host.resumeDeliveryUnresolved).toBeFalse();
+      expect(ledger.load(sessionId).map(row => [row.entry.id, row.delivered])).toEqual([[wake.id, true], [old.id, false], [next.id, true]]);
+      expect(f.wire).toHaveLength(1);
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
+
 test.each([false, true])("native intent refusal preserves the correct write fence (unknown append: %s)", async uncertain => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-intent-refusal-"));
   const sessionId = nativeUuid(91);

@@ -439,6 +439,8 @@ export interface SpawnReceipt {
     /** Reaped waiters whose owner never published permission to start. */
     startWithheld?: ProcessIdentity[];
     adoptionClaimEpoch?: number;
+    /** Unstaged resume owns the predecessor's writer until cleanup settles. */
+    resumeClaimEpoch?: number;
   };
   /** Revocation tombstone observed by the admission writer. Legacy means none. */
   memberRevocationId?: string | null;
@@ -511,6 +513,7 @@ interface StructuredSpawnFailureOptions {
   releaseSetupOwner?: ProcessIdentity;
   /** Custody observed by the launch owner when the earlier cleanup write was refused. */
   setupCleanupEvidence?: StructuredSetupCleanupEvidence;
+  resumeClaimEpoch?: number;
   startingRecovery?: { now: number; timeoutMs: number };
   /** A recovery observation must still hold inside the failure transaction. */
   recoveryFence?: (file: RegistryFile, receipt: SpawnReceipt) => boolean;
@@ -2671,11 +2674,20 @@ function settleOwnedSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity |
   if (receipt.hostSetup.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) receipt.admissionOwner = null;
 }
 
+function failedResumeSetup(receipt: SpawnReceipt): boolean {
+  // A resume reserves its existing transcript before staging an identity.
+  return receipt.purpose === "resume-successor" && receipt.state === "failed" && receipt.transport === "structured"
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.completionMode
+    && !!receipt.resumeSourcePath && (!receipt.artifactPath || receipt.artifactPath === receipt.resumeSourcePath)
+    && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
 function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
   const setup = unconfirmedLaunchSetup(receipt);
   // A preparing receipt can predate recording its waiter. Recovery needs
   // recorded process evidence before it writes a cleanup confirmation.
-  return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
+  return (failedUnstagedStructuredSetup(receipt) || failedResumeSetup(receipt) && setup?.resumeClaimEpoch)
+    && setup && setup.processes.length > 0
     && setupTreeProvenGone(receipt, setup);
 }
 
@@ -5434,6 +5446,8 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     || value.hostSetup.cleanupTreeUnverified !== undefined && value.hostSetup.cleanupTreeUnverified !== true
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
+    || value.hostSetup.resumeClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.resumeClaimEpoch)
+      || value.hostSetup.resumeClaimEpoch < 1 || value.purpose !== "resume-successor")
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
       || value.hostSetup.adoptionClaimEpoch < 1))) throw new Error("structured setup custody is malformed");
   if (value.proactiveTaskIds !== undefined && (!Array.isArray(value.proactiveTaskIds)
@@ -5451,6 +5465,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     ...value,
     hostSetup: value.hostSetup ? { phase: value.hostSetup.phase,
       processes: normalizeStructuredTerminationSurvivors(value.hostSetup.processes)!,
+      ...(value.hostSetup.resumeClaimEpoch === undefined ? {} : { resumeClaimEpoch: value.hostSetup.resumeClaimEpoch }),
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
       ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
@@ -7991,6 +8006,7 @@ export class AgentRegistry {
         const conversation = file.conversations[canonical];
         for (const identity of conversationIdentities(file, canonical)) {
           if (file.conversationAliases[identity]) result.conversationAliases[identity] = file.conversationAliases[identity]!;
+          if (options.recipientEvidence && file.memberships[identity]) result.memberships[identity] = clone(file.memberships[identity]);
         }
         if (!conversation) continue;
         result.conversations[canonical] = clone(conversation);
@@ -8830,6 +8846,24 @@ export class AgentRegistry {
         if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false)) continue;
         if (current.hostSetup) {
           current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
+        }
+        // A failed resume never staged its own key. Its source path, owner
+        // and both epochs must still identify the same terminal predecessor.
+        const epoch = current.hostSetup?.resumeClaimEpoch;
+        if (epoch && failedResumeSetup(current) && current.admissionOwner && current.resumeSourcePath) {
+          const conversation = file.conversations[resolveConversationAlias(file, current.conversationId)];
+          const source = conversation?.generations.find(generation => generation.path === current.resumeSourcePath);
+          const entry = source && file.entries[sessionKeyId({ engine: current.engine, sessionId: source.id })];
+          if (entry?.claimEpoch === epoch && entry.structuredHost?.writerClaimEpoch === epoch
+            && entry.claimOwner === structuredClaimOwner(current.admissionOwner)
+            && entry.artifactPath === current.resumeSourcePath && !entry.host && !entry.structuredHost.process
+            && !entry.structuredTerminationSurvivors?.length && !entry.pendingAction
+            && (entry.status === "dead" || entry.status === "unhosted")) {
+            invalidateAgentState(this.filename, entry.key);
+            entry.claimOwner = null;
+            entry.updatedAt = now();
+          }
+          current.admissionOwner = null;
         }
         if (failedUnstagedLaunchSetup(current)
           && current.admissionOwner
@@ -10973,6 +11007,11 @@ export class AgentRegistry {
     receipt.state = "failed";
     receipt.error = error;
     settleOwnedSetupFailure(receipt, options.releaseSetupOwner, options.setupCleanupEvidence);
+    if (options.resumeClaimEpoch && receipt.hostSetup && failedResumeSetup(receipt)
+      && receipt.admissionOwner && options.releaseSetupOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)) {
+      receipt.hostSetup.resumeClaimEpoch = options.resumeClaimEpoch;
+    }
     const refusalCause = error.replace(/^structured spawn interrupted before identity staging: /, "");
     if (!receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.key && !receipt.pane
       && !receipt.verifiedHost && !receipt.artifactPath
