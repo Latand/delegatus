@@ -4169,7 +4169,23 @@ export async function spawnStructuredConversation(
     await withinDurableSetup(
       withRuntimeAdmissionRetry(() => input.client.transitionOperation(operationId, "delivered"), admissionRetry),
     );
-    const settled = (await input.registry.deliveryWriteOrBusy({ label: "registry.finalizeStructuredSpawn" }, input.registry.finalizeStructuredSpawn.bind(input.registry, input.receipt.launchId)));
+    // Both the staged identity and delivery are durable. A refused writer
+    // leaves settlement to replay under the original operation. Running the
+    // setup failure path here would tear down a host that received its turn.
+    const settled = await input.registry.deliveryWriteOrBusy({ label: "registry.finalizeStructuredSpawn", operationId },
+      () => input.registry.finalizeStructuredSpawn(operationId)).catch(error => {
+      if (error instanceof RegistryWriterBusyError && error.label === "registry.finalizeStructuredSpawn") return null;
+      throw error;
+    });
+    if (!settled) {
+      clearDurableSetupTimeout();
+      return {
+        ok: true, target: null, path: null, launchId: operationId, conversationId: input.receipt.conversationId,
+        memoryCap: input.receipt.memoryCap, launched: true, retrySafe: false, initialMessage: "delivered",
+        state: "path-pending", transport: "structured",
+        ...(input.engine === "claude" ? { effectivePermissionMode: input.spec.launchProfile?.permissionMode ?? "default" } : {}),
+      };
+    }
     stagedContinuations.delete(operationId);
     if (settled.kind === "conflict") throw new Error(`structured spawn registry conflict: ${settled.code}`);
     clearDurableSetupTimeout();

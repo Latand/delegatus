@@ -12,7 +12,12 @@ import { handOverHostForDemotion } from "./structuredDeliveryController";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import * as activity from "@/lib/scanner/activity";
-import { addStructuredRestartConversation } from "./startupRecipient.fixture";
+import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
+import { savePipelines } from "@/lib/pipelines/store";
+import { scheduleInventoryAfterStartup } from "@/lib/accounts/migration/controller";
+import { reconcilePagedMigrationInventory } from "@/lib/accounts/migration/coordinator";
+import type { FileEntry } from "@/lib/types";
+import * as startupStatus from "./startupStatus";
 import { structuredStartupStatus } from "./startupStatus";
 import { STRUCTURED_STARTUP_PASS_DEADLINE_MS } from "./startupWork";
 import { runtimeScope, type RuntimePendingEffect } from "./contracts";
@@ -248,6 +253,113 @@ test.each(["off", "sqlite"] as const)("Viewer membership census keeps verified r
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a checkpointed census reconciles moved aliases, generations, hosts and pending launches before use", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-selection-delta-"));
+  const initial = seeded(root, 64);
+  for (const entry of Object.values(initial.entries)) entry.structuredHost = initial.entries["codex:reader-0"]!.structuredHost;
+  const peer = new SqliteAgentRegistryStore(path.join(root, "registry.sqlite"), { initialSnapshot: initial, normalize: normalizeRegistry });
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  let changes = 0;
+  try {
+    const selection = await pipelineStartupMembershipsAsync(registry, {
+      checkpoint: {},
+      onProgress: (_, remaining) => {
+        if (!remaining) return;
+        if (++changes > 12) throw new Error("membership cursor repeatedly reset");
+        peer.mutate(rows => {
+          rows.memberships.conversation_reader_0![0]!.containerId = `moved-${changes}`;
+          if (changes === 1) rows.conversationAliases.conversation_reader_alias = "conversation_reader_1";
+          if (changes === 2) rows.conversations.conversation_reader_2!.generations[0]!.id = "reader-3";
+          if (changes === 3) delete rows.entries["codex:reader-4"];
+          if (changes === 4) {
+            rows.receipts.pending!.state = "completed";
+            rows.receipts["reader-receipt-4"]!.state = "starting";
+          }
+        }, false);
+      },
+    });
+    expect(changes).toBeGreaterThanOrEqual(4);
+    expect(selection.resolve("conversation_reader_alias")).toBe("conversation_reader_1");
+    expect(selection.byPipeline.get(`moved-${changes}`)).toEqual(["conversation_reader_0"]);
+    expect(selection.selectedIds.has("conversation_reader_pending")).toBe(false);
+    expect(selection.selectedIds.has("conversation_reader_4")).toBe(true);
+    expect(selection.bySessionId.has("reader-4")).toBe(false);
+    const fresh = pipelineStartupMemberships(registry);
+    expect(selection.memberships).toEqual(fresh.memberships);
+    expect(selection.byPipeline).toEqual(fresh.byPipeline);
+    expect(selection.byAgentPath).toEqual(fresh.byAgentPath);
+    expect(selection.bySessionId).toEqual(fresh.bySessionId);
+  } finally { registry.close(); peer.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Viewer startup finishes with continuous membership changes between census slices", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-continuous-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
+  let clock = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => clock);
+  setSystemTime(NOW);
+  const report = startupStatus.markStructuredHostStartupProgress;
+  const counts: number[] = [];
+  try {
+    const workers = Array.from({ length: 65 }, (_, index) => addStructuredRestartConversation(registry, root, {
+      sessionId: retirementSession(index), status: index < 30 ? "live" : "idle", turn: "idle",
+    }));
+    savePipelines(Array.from({ length: 170 }, (_, index) =>
+      recipientDispatchPipeline(index < 30 ? workers[index]!.conversation.id : undefined, `lane-${index}`)));
+    const peer = new SqliteAgentRegistryStore(path.join(root, "registry.sqlite"), {
+      initialSnapshot: registry.readOnlySnapshot(), normalize: normalizeRegistry,
+    });
+    const id = workers[0]!.conversation.id;
+    const inventory = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
+    const writes = spyOn(inventory, "reconcileConversations");
+    let launch: Promise<void> | undefined;
+    let check: (() => void) | undefined;
+    const progress = spyOn(startupStatus, "markStructuredHostStartupProgress").mockImplementation(value => {
+      report(value);
+      if (!value.membership?.remaining) return;
+      if (!check) scheduleInventoryAfterStartup(() => {
+        launch = reconcilePagedMigrationInventory(inventory, workers.map(({ artifactPath }) => ({
+          path: artifactPath, engine: "codex", fmt: "codex", cwd: root, parent: null,
+          size: 0, mtime: NOW / 1000, activity: "idle", nativeForkSourceThreadId: null,
+        } as FileEntry)));
+      }, run => { check = run; });
+      else check();
+      expect(launch).toBeUndefined();
+      counts.push(value.membership.completed);
+      // Meter the wait between slices so a restart loop reaches the real pass deadline.
+      clock += 10_000;
+      peer.mutate(rows => {
+        rows.memberships[id] = [{ conversationId: id, kind: "pipeline", containerId: `lane-${counts.length}`,
+          role: "builder", slot: "build", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null, createdAt: CREATED }];
+      }, false);
+    });
+    try {
+      await runStructuredHostStartup(() => adoptStructuredHostsAtStartup({
+        registry, client: runtimeJournalClient(journal), orchestratorSeats: () => [], refreshTranscriptState: async () => {},
+        adopt: async () => [], adoptClaude: async () => [], schedule: () => ({}),
+      }), () => {}, { schedule: () => ({}) });
+      expect(structuredStartupStatus(), JSON.stringify(counts)).toMatchObject({ state: "ready" });
+      expect(counts.length).toBeGreaterThanOrEqual(4);
+      expect(clock).toBeLessThanOrEqual(180_000);
+      check!();
+      await launch;
+      expect(writes.mock.calls.flatMap(([rows]) => rows)).toHaveLength(workers.length);
+      expect(Math.max(...writes.mock.calls.map(([rows]) => rows.length))).toBeLessThanOrEqual(4);
+    } finally { progress.mockRestore(); writes.mockRestore(); inventory.close(); peer.close(); }
+  } finally {
+    time.mockRestore(); setSystemTime();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close(); registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test.each(["off", "sqlite"] as const)("Viewer startup checkpoints transcript batches and re-reads changed transcripts (%s)", async sqliteMode => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-transcript-checkpoint-"));
@@ -1481,20 +1593,19 @@ for (const mode of ["dead", "demote"] as const) test(`startup ${mode} selection 
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const peer = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry });
   const snapshot = await registry.prepareReadOnlySnapshot();
-  const prepare = registry.prepareReadOnlySnapshot.bind(registry);
-  let preparations = 0;
-  const observed = spyOn(registry, "prepareReadOnlySnapshot").mockImplementation((...args) => { preparations++; return prepare(...args); });
+  // The dead-host reaper now refreshes through the paged index.
+  const observed = mode === "dead" ? spyOn(registry, "reaperKeys") : spyOn(registry, "prepareReadOnlySnapshot");
   const run = () => mode === "dead"
     ? reconcileDeadStructuredRegistryHostsOffLoop(registry, () => true, () => {}, snapshot)
     : demoteSkippedStructuredRegistryHosts(registry, () => true, undefined, undefined, undefined, undefined, snapshot);
   try {
     await run();
-    expect(preparations).toBe(0);
+    expect(observed).toHaveBeenCalledTimes(0);
     expect(registry.startupHostSnapshot({ engine: "codex", sessionId: "reader-0" }).entries["codex:reader-0"]?.status).toBe("idle");
     peer.mutate(file => { file.memberships["conversation_reader_0"]![0]!.containerId = "replacement-lane"; }, false);
     await run();
-    expect(preparations).toBe(1);
-    observed.mockImplementation(async () => { throw new Error("reconciliation selection refused"); });
+    expect(observed).toHaveBeenCalledTimes(1);
+    observed.mockImplementation(() => { throw new Error("reconciliation selection refused"); });
     await expect(run()).rejects.toThrow("reconciliation selection refused");
   } finally {
     observed.mockRestore(); peer.close(); registry.close(); fs.rmSync(root, { recursive: true, force: true });

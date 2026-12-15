@@ -130,12 +130,15 @@ let retryAdoptedHosts: AdoptedStructuredHost[] = [];
 /* The retry runner logs each failure; this diagnostic names the deferred work once. */
 let deferredAdoptionLogged = false;
 type RecipientStartupAuthority = Required<Pick<import("./structuredRecovery").StructuredRecoveryRequest,
-  "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim">>;
+  "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim">> & {
+    refreshForRetry: () => Promise<void>;
+  };
 type StartupPassState = {
   restartCutObservations?: Map<string, { owner: string; at: number; transcript: string; workAt: number | null }>;
   recipients?: Map<string, Promise<RecipientStartupAuthority>>;
   reportedInterruptionRefusals?: Set<RecipientInterruptionEvidenceError["category"]>;
   recipientDependencies?: StructuredStartupDependencies;
+  recipientAttempt?: object;
   /** The host rows this process has found cut. The set silences the generic
       Codex nudge for them and gates nothing else. */
   cutHostKeys?: Set<string>;
@@ -2783,48 +2786,61 @@ export async function pipelineStartupMembershipsAsync(
     const deadline = "startup membership deadline exceeded";
     assertStartupBudget(budget, deadline);
     const checkpoint = budget.checkpoint ?? {};
-    const prior = checkpoint.census;
-    const work = startupWorkKeys();
-    const workMoved = prior && (prior.work.size !== (work?.size ?? 0) || [...prior.work].some(key => !work?.has(key)));
-    if (!prior || workMoved || !membershipSnapshotIsCurrent(registry, prior.snapshot)) {
-      const snapshot = prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
-        : await readStartupRegistry(registry, budget, deadline);
-      if (!membershipSnapshotIsCurrent(registry, snapshot)) throw new StartupMembershipChangedError();
-      const parts = prior && !workMoved ? rebaseStartupMembershipParts(prior, snapshot) : { hosts: new Map(), receipts: new Map() };
-      prior?.steps.return(undefined as never);
-      const steps = pipelineStartupMembershipSteps(registry, undefined, snapshot, total => { census.total = total; }, parts);
-      const census: StartupMembershipCensus = { snapshot, work: new Set(work), steps, parts, completed: parts.hosts.size + parts.receipts.size, total: null };
-      checkpoint.census = census;
-    }
-    const census = checkpoint.census!;
-    try {
-      if (census.total !== null) budget.onProgress?.(census.completed, census.total - census.completed);
-      while (!census.value) {
-        await yieldToRuntime();
+    for (;;) {
+      const prior = checkpoint.census;
+      const work = startupWorkKeys();
+      const workMoved = prior && (prior.work.size !== (work?.size ?? 0) || [...prior.work].some(key => !work?.has(key)));
+      const rebase = prior && (workMoved || !membershipSnapshotIsCurrent(registry, prior.snapshot));
+      if (!prior || rebase) {
+        // Yield before acquiring a new cut. A small delta can then be
+        // projected and proved in the same turn, even with a writer every turn.
+        if (rebase) await yieldToRuntime();
         assertStartupBudget(budget, deadline);
-        if (!membershipSnapshotIsCurrent(registry, census.snapshot)) throw new StartupMembershipChangedError();
-        performanceSpans.sync("runtime.startup.memberships", () => {
-          const began = performance.now();
-          for (let count = 0; count < 16; count++) {
-            const next = census.steps.next();
-            if (next.done) { census.value = next.value; break; }
-            if (next.value) census.completed++;
-            if (performance.now() - began >= 8) break;
-          }
-        });
+        const snapshot = prepared && registryStartupSelectionUnchanged(prepared) === true ? prepared
+          : await readStartupRegistry(registry, budget, deadline);
+        if (!membershipSnapshotIsCurrent(registry, snapshot)) throw new StartupMembershipChangedError();
+        const parts = prior ? rebaseStartupMembershipParts(prior, snapshot) : { hosts: new Map(), receipts: new Map() };
+        if (prior && workMoved) {
+          // A removed work key might now name only a cold host.
+          for (const key of prior.work) if (!work?.has(key)) parts.hosts.delete(key);
+        }
+        prior?.steps.return(undefined as never);
+        const steps = pipelineStartupMembershipSteps(registry, undefined, snapshot, total => { census.total = total; }, parts);
+        const census: StartupMembershipCensus = { snapshot, work: new Set(work), steps, parts, completed: parts.hosts.size + parts.receipts.size, total: null };
+        checkpoint.census = census;
+      }
+      const census = checkpoint.census!;
+      try {
         if (census.total !== null) budget.onProgress?.(census.completed, census.total - census.completed);
-        assertStartupBudget(budget, deadline);
+        // The indexed readers are pinned to this immutable view. Finish its
+        // cursor before considering newer input, including a changed first row.
+        let yieldFirst = !rebase;
+        while (!census.value) {
+          if (yieldFirst) await yieldToRuntime();
+          yieldFirst = true;
+          assertStartupBudget(budget, deadline);
+          performanceSpans.sync("runtime.startup.memberships", () => {
+            const began = performance.now();
+            for (let projected = 0; projected < 16;) {
+              const next = census.steps.next();
+              if (next.done) { census.value = next.value; break; }
+              if (next.value) { census.completed++; projected++; }
+              // Replaying verified index entries also obeys the time slice.
+              if (performance.now() - began >= 8) break;
+            }
+          });
+          if (census.total !== null) budget.onProgress?.(census.completed, census.total - census.completed);
+          assertStartupBudget(budget, deadline);
+        }
+        if (membershipSnapshotIsCurrent(registry, census.snapshot)) return census.value;
+        if (!budget.checkpoint) throw new StartupMembershipChangedError();
+      } catch (error) {
+        if (!budget.checkpoint || !(error instanceof StructuredStartupDeadlineError)) {
+          census.steps.return(undefined as never);
+          checkpoint.census = undefined;
+        }
+        throw error;
       }
-      if (!membershipSnapshotIsCurrent(registry, census.snapshot)) throw new StartupMembershipChangedError();
-      return census.value;
-    } catch (error) {
-      // A deadline keeps the cursor. A changed selection keeps only the
-      // row projections whose inputs the next snapshot can still prove.
-      if (!budget.checkpoint || (!(error instanceof StructuredStartupDeadlineError) && !(error instanceof StartupMembershipChangedError))) {
-        census.steps.return(undefined as never);
-        checkpoint.census = undefined;
-      }
-      throw error;
     }
   });
 }
@@ -3083,7 +3099,7 @@ export function prepareStructuredStartupRecipient(
     throw new StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity");
   });
   const release = () => { if (recipients.get(key) === pending) recipients.delete(key); };
-  const pending = prepareStructuredStartupRecipientOnce(registry,conversationId,dependencies,release);
+  const pending = prepareStructuredStartupRecipientOnce(registry,conversationId,dependencies,release,operationId);
   recipients.set(key,pending);
   return pending.then(verify,error => {
     // An abandoned read keeps its slot until the underlying I/O ends. Retry
@@ -3098,7 +3114,9 @@ async function prepareStructuredStartupRecipientOnce(
   conversationId: ViewerConversationId,
   dependencies: StructuredStartupDependencies,
   onReadSettled: () => void,
+  operationId: string,
 ): Promise<RecipientStartupAuthority> {
+  let attempt = startupPassState(registry).recipientAttempt;
   const deadline = performance.now() + STRUCTURED_DELIVERY_TIMING.passBudgetMs;
   const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
   dependencies.signal?.throwIfAborted();
@@ -3150,8 +3168,10 @@ async function prepareStructuredStartupRecipientOnce(
   let interruptionRevision = interruptionEvidence().revision;
   let stamp: RestartCutStamp | undefined;
   let prepared = false;
+  let renewed: RecipientStartupAuthority | undefined;
   const check = (owner = true) => {
     signal.throwIfAborted(); dependencies.assertActive?.();
+    if (renewed) return renewed.admissionGuard();
     if (!prepared && performance.now() >= deadline) refuse("recipient startup preparation deadline exceeded");
     const current = registry.conversation(conversation!.id);
     if (interruptionEvidence().revision !== interruptionRevision) refuse("recipient interruption authority changed during preparation");
@@ -3222,7 +3242,28 @@ async function prepareStructuredStartupRecipientOnce(
   finally { clearTimeout(timer); signal.removeEventListener("abort",onAbort); }
   check();
   prepared = true;
-  return { authorityGuard: () => check(false), acceptSuccessorClaim: advanced => {
+  return { refreshForRetry: async () => {
+    const next = startupPassState(registry).recipientAttempt;
+    if (next === attempt) return;
+    const registration = structuredDeliveryRegistration(registry, key);
+    const sameRecipient = () => {
+      signal.throwIfAborted(); dependencies.assertActive?.();
+      const current = registry.conversation(conversationId);
+      const owner = registry.hostEntry(key);
+      return registration?.custody && structuredDeliveryRegistration(registry, key)?.host === registration.host
+        && matchesStructuredHostCustody(registration.custody, owner) && fingerprint(owner ?? undefined) === initialOwner
+        && current?.id === conversation!.id && !current.supersededBy
+        && JSON.stringify(current.generations.at(-1)) === generationIdentity && seatIdentity() === capturedSeats;
+    };
+    if (!sameRecipient()) return;
+    const fresh = await prepareStructuredStartupRecipient(registry, conversationId, dependencies, operationId);
+    if (startupPassState(registry).recipientAttempt !== next || !sameRecipient()) return;
+    fresh.admissionGuard();
+    // Replace only the addressed proof. Recovery's reservation, writer and
+    // operation guards still wrap this same callback at the final send.
+    renewed = fresh;
+    attempt = next;
+  }, authorityGuard: () => check(false), acceptSuccessorClaim: advanced => {
     if (sessionKeyId(advanced) !== hostKey) refuse("recipient recovery changed its generation");
     check(false);
     // Recovery has synchronously verified the successor's claim. Its attach
@@ -3265,6 +3306,7 @@ function startStructuredHostPass(
   }
   const current = state;
   current.pendingScope = fullStartup ? "full" : "rows";
+  if (fullStartup) current.recipientAttempt = {};
   current.recipientDependencies = dependencies;
   // Install before the generation read, which can itself await a host on Windows.
   current.pending = Promise.resolve().then(async () => {
@@ -3642,7 +3684,7 @@ async function adoptStructuredHostsPass(
     });
   }
   let membershipSelection: { snapshot: RegistryFile; value: ReturnType<typeof pipelineStartupMemberships> } | undefined;
-  const membershipDeadline = passDeadline;
+  const membershipCheckpoint = checkpoint ?? {};
   const selectionCurrent = () => membershipSelection && membershipSnapshotIsCurrent(registry, membershipSelection.snapshot);
   const readEvidence = async (entry?: AgentRegistryEntry) => {
     if (dependencies.pipelineEvidence) return dependencies.pipelineEvidence(registry);
@@ -3659,7 +3701,7 @@ async function adoptStructuredHostsPass(
           assertActive();
           reportCensusPhase("reading startup memberships");
           const value = await pipelineStartupMembershipsAsync(registry, {
-            signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: membershipDeadline, checkpoint,
+            signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: passDeadline, checkpoint: membershipCheckpoint,
             onProgress: (completed, remaining) => {
               if (!resumeDeferred) markStructuredHostStartupProgress({
                 phase: "reading startup memberships", completedHosts: 0, totalHosts: null, membership: { completed, remaining },

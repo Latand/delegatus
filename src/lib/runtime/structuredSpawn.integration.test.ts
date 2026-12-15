@@ -13,7 +13,7 @@ import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { ResumeSpec } from "@/lib/agent/cli";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
-import { AgentRegistry, type ProcessIdentity } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError, type ProcessIdentity } from "@/lib/agent/registry";
 import { spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { procBackend } from "@/lib/proc";
 import { stopAgentScope } from "./agentScope";
@@ -1022,8 +1022,14 @@ test("a real host's empty Viewer catalog persists as a failed launch card withou
   } finally { journal.close(); }
 });
 
-test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", async transport => {
-  const id = crypto.randomUUID();
+test.each(["stdio", "http"] as const)("the launch receipt records the Codex host's effective MCP transport: %s", transport =>
+  exerciseTransportLaunch(transport));
+
+test("finalization contention after delivery preserves the original session for replay without resending", () =>
+  exerciseTransportLaunch("stdio", true));
+
+async function exerciseTransportLaunch(transport: "stdio" | "http", busy = false) {
+  const id = ["10000000", "0000", "4000", "8000", busy ? "000000000091" : transport === "http" ? "000000000092" : "000000000093"].join("-");
   const root = path.join(sandbox, `effective-transport-${id}`);
   fs.mkdirSync(root, { recursive: true });
   const artifactPath = path.join(root, "sessions", `${id}.jsonl`);
@@ -1034,8 +1040,20 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
   if (begun.kind !== "created") throw new Error("fixture admission failed");
   const host = Object.assign(new RoundTripHost("codex", artifactPath, id), { viewerMcpTransport: transport });
   await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true });
+  const { launchId, conversationId } = begun.receipt;
+  const message = `spawn_message_${launchId}`;
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let refused = false;
+  if (busy) registry.deliveryWriteOrBusy = async (tag, action) => {
+    if (tag.label === "registry.finalizeStructuredSpawn") {
+      expect(journal.operationResult(message)?.receipt).toMatchObject({ status: "delivered", conversationId });
+      refused = true;
+      throw new RegistryWriterBusyError(tag.label, "inventory.reconcile");
+    }
+    return write(tag, action);
+  };
   try {
-    await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
+    const response = await spawnStructuredConversation({ engine: "codex", receipt: begun.receipt,
       spec: { command: "codex", cwd: root, engine: "codex", windowName: "transport" },
       account: { engine: "codex", accountId: "fixture-account", kind: "legacy", home: root, transcriptRoot: path.join(root, "sessions"), env: { NODE_ENV: "test" } },
       registry, client, prompt: "Fixture turn",
@@ -1051,9 +1069,22 @@ test.each(["stdio", "http"] as const)("the launch receipt records the Codex host
       },
       processIdentity: () => ({ pid: process.pid, startIdentity: "test-process" }),
     });
+    if (busy) {
+      expect(refused).toBe(true);
+      expect(response).toMatchObject({ launchId, conversationId, retrySafe: false, state: "path-pending" });
+      expect(host.releaseCount).toBe(0);
+      expect(journal.operationResult(launchId)?.receipt.status).toBe("delivered");
+      registry.deliveryWriteOrBusy = write;
+      const pending = registry.spawnReceipt(launchId)!;
+      const recovery = stagedLaunchRecovery(pending)!;
+      expect(recovery.phase).toBe("delivered");
+      const replay = await reconcileStructuredSpawnReplay(launchId, registry, client, { now: () => recovery.nextTryAt });
+      expect(replay).toMatchObject({ state: "completed", conversationId, artifactPath, key: { engine: "codex", sessionId: id } });
+      expect(host.sent.map(row => row.id)).toEqual([message]);
+    }
     expect(registry.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", viewerMcpTransport: transport });
   } finally { await host.release(); journal.close(); }
-});
+}
 
 test.each([false, true])("structured Claude symlink materialization with precomputed transcript=%s", async (precomputed) => {
   const id = crypto.randomUUID();
