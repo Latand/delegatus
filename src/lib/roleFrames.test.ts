@@ -12,6 +12,8 @@ import {
   ROLE_FRAME_BOOT_SCRIPT,
   ROLE_FRAME_STORAGE_KEY,
   ROLE_FRAME_VARIANTS,
+  seatRole,
+  seatTitleKey,
 } from "./roleFrames";
 
 test("every registry role has a frame, and anything else is neutral", () => {
@@ -26,6 +28,26 @@ test("the seat designation outranks every other source", () => {
   expect(conversationFrameRole({ seat: true, stage: { kind: "run", role: { roleId: "builder" } } })).toBe("orchestrator");
   expect(conversationFrameRole({ file: { seat: true } })).toBe("orchestrator");
   expect(conversationFrameRole({ file: { durableLineage: { role: null, memberships: [{ kind: "orchestrator", role: "seat" }] } } })).toBe("orchestrator");
+});
+
+test("Legatus's own seat is Legatus and a project's seat stays its orchestrator, by the seat's project", () => {
+  const legatus = "legatus:install-a";
+  const project = "repo-github.com-example-app";
+  /* The seat on the panel, a file the registry marks as a seat, and an orchestrator membership. */
+  expect(conversationFrameRole({ seat: true, project: legatus })).toBe("legatus");
+  expect(conversationFrameRole({ seat: true, file: { project: legatus } })).toBe("legatus");
+  expect(conversationFrameRole({ file: { seat: true, project: legatus } })).toBe("legatus");
+  expect(conversationFrameRole({ file: { project: legatus, durableLineage: { role: null, memberships: [{ kind: "orchestrator", role: "seat" }] } } })).toBe("legatus");
+  expect(conversationFrameRole({ seat: true, project })).toBe("orchestrator");
+  expect(conversationFrameRole({ file: { seat: true, project } })).toBe("orchestrator");
+  expect(conversationFrameRole({ file: { project, durableLineage: { role: null, memberships: [{ kind: "orchestrator", role: "seat" }] } } })).toBe("orchestrator");
+  /* A surface that does not know the project names the orchestrator, as before. */
+  expect(conversationFrameRole({ seat: true })).toBe("orchestrator");
+  /* A worker in Legatus's project is not its seat: it wears its own role. */
+  expect(conversationFrameRole({ file: { project: legatus, durableLineage: { role: "builder", memberships: [] } } })).toBe("builder");
+  expect(conversationFrameRole({ file: { project: legatus } })).toBe("neutral");
+  expect([seatRole(legatus), seatRole(project), seatRole(null), seatRole("")]).toEqual(["legatus", "orchestrator", "orchestrator", "orchestrator"]);
+  expect([seatTitleKey(legatus), seatTitleKey(project), seatTitleKey(undefined)]).toEqual(["legatus.title", "orchPanel.title", "orchPanel.title"]);
 });
 
 test("a review loop's two sides wear their own frames inside one review-loop stage", () => {

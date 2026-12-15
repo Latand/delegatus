@@ -9,7 +9,7 @@ import { evidenceHtmlImageSourcesWithinBudget, transformEvidenceHtmlWithinBudget
 import { frameCsp, frameMime, verifyFrameScope } from "@/lib/artifact/frameScope";
 import { admittedAs, evidenceFrameAdmission, lexicalAllowedRoots, realpathAdmitted, openAdmitted, realAllowedRoots, streamWindowUntil, underRoot } from "@/lib/artifact/localFile";
 import { artifactEtag, artifactLimits, SNIFF_BYTES, sniffAgrees } from "@/lib/artifact/serve";
-import { rejectForeignHost } from "@/lib/sameOrigin";
+import { browserOriginForRequest, rejectForeignHost } from "@/lib/sameOrigin";
 import { existingTeamStore } from "@/lib/team/store";
 import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -176,16 +176,11 @@ async function getFrame(req: NextRequest, deadline: number): Promise<NextRespons
   const grant = verifyFrameScope(scope);
   if (!grant) return refuse(403, "this report link has expired; reopen the preview");
   const { directory, kind } = grant;
-  const forwardedProtocol = req.headers.get("x-forwarded-proto")?.split(",", 1)[0]?.trim();
-  const requestUrl = new URL(req.url);
-  const protocol = forwardedProtocol === "https" ? "https" : requestUrl.protocol.slice(0, -1);
-  const requestHost = req.headers.get("host");
-  let cspOrigin: string;
-  try {
-    const authority = new URL(`${protocol}://${requestHost ?? requestUrl.host}`);
-    cspOrigin = authority.origin;
-  }
-  catch { return refuse(400, "invalid request authority"); }
+  // The page's own origin, as the browser that framed it sees it (a public
+  // origin, or a same-box proxy's admitted forwarded host), so the evidence
+  // base URL resolves on that browser's computer. The Host pin above already
+  // refused a missing or malformed authority.
+  const cspOrigin = browserOriginForRequest(req);
   const ipv6Authority = new URL(cspOrigin).hostname.includes(":");
   const evidenceBase = kind === "evidence" && !ipv6Authority ? `${cspOrigin}/api/artifact/frame/${scope}/` : undefined;
   const csp = frameCsp(scope, cspOrigin, kind === "evidence", Boolean(evidenceBase), kind === "evidence" && ipv6Authority);
@@ -325,7 +320,7 @@ async function getFrame(req: NextRequest, deadline: number): Promise<NextRespons
       if (ipv6Authority) {
         try {
           images = await inlineScopedImages(source.toString("utf8"), evidenceBase ?? `${cspOrigin}/api/artifact/frame/${scope}/`, scope,
-            limits.maxBytes, req.headers.get("host") ?? requestUrl.host, req.signal, deadline);
+            limits.maxBytes, req.headers.get("host") ?? req.nextUrl.host, req.signal, deadline);
         } catch (error) {
           const message = (error as Error).message;
           await closeHandle();

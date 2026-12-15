@@ -651,7 +651,7 @@ test("one conflict starts one visible refresh on the same task and delivery, wit
 });
 
 
-test.each([false, true])("a spent budget's final passed fix may refresh only after a terminal re-check (terminal: %s)", async terminal => {
+test.each([false, true])("a spent budget's final passed fix can enter the merge queue and refresh (terminal: %s)", async terminal => {
   const value = finished();
   if (!terminal) {
     value.stages[1]!.next = "ship";
@@ -663,12 +663,9 @@ test.each([false, true])("a spent budget's final passed fix may refresh only aft
   value.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: 1 };
   const h = harness({ lanes: [value], prs: [conflicting()] });
   await h.sweep();
-  expect(h.creates).toHaveLength(terminal ? 0 : 1);
-  if (terminal) {
-    expect(h.merge("finished")).toBeUndefined();
-    expect(h.calls).toEqual([]);
-    expect(h.writes).toEqual([]);
-  }
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")?.state).toBe("refreshing");
+  expect(h.writes).toHaveLength(0);
 });
 
 test("a second base movement waits for the running refresh, then starts one successor", async () => {
@@ -3337,7 +3334,7 @@ test("closing the automatic resolution review of a published machine merge never
 });
 
 
-test("an exhausted resolution review cannot merge its unreviewed final fix", async () => {
+test("an exhausted resolution review cannot merge before its final fix passes", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   await h.sweep();
   const child = h.pipeline("refresh-1");
@@ -3347,7 +3344,9 @@ test("an exhausted resolution review cannot merge its unreviewed final fix", asy
   const review = child.runs[1]!.attempts[0]!;
   review.state = "failed";
   review.budgetSpent = true;
-  child.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n };
+  const fix = child.runs.find(run => run.stageId === "fix")!;
+  fix.attempts.push({ ...child.runs[0]!.attempts[0]!, state: "failed",
+    activatedBy: { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n } });
   Object.assign(h.prs.get(11)!, { head: child.lastPassedCommit, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE" });
   await h.run(10 * MERGE_POLL_MS);
   expect(h.merge("refresh-1")).toBeUndefined();

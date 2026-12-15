@@ -27,6 +27,15 @@ test("a consumed handoff retains its live resolver only on the original request 
   expect(() => nativeRelayConversation(copied)).toThrow("ended");
 });
 
+test("form reads and message relays refuse each other's handoff", async () => {
+  for (const purpose of ["form-read", "relay"] as const) {
+    await withNativeRelayHandoff(body, () => "conversation_sender", async headers => {
+      const req = request({ ...internalServiceHeaders("mcp"), ...headers });
+      expect(acceptNativeRelayHandoff(req, body, purpose === "relay" ? "form-read" : "relay")).toBe(false);
+    }, purpose);
+  }
+});
+
 test("expiry refuses both unconsumed grants and already bound requests", async () => {
   const start = new Date("2026-10-01T00:00:00.000Z");
   setSystemTime(start);

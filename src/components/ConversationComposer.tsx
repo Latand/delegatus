@@ -38,6 +38,7 @@ import { splitRelayMessageText } from "@/lib/orchestrator/relayText";
 import type { FileEntry } from "@/lib/types";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import type { RuntimeVoiceTranscriptSegment } from "@/lib/runtime/contracts";
+import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/injectionReasons";
 import type { AttachmentDeliveryOutcome } from "@/lib/attachmentRetention";
 import { NativeQueuePanel } from "@/components/NativeQueuePanel";
 import {
@@ -153,6 +154,7 @@ import { useSeatParallelBusy } from "./orchestrator/useSeatParallelBusy";
 import { useRetiredOrchestrator } from "./orchestrator/RetiredOrchestratorBanner";
 import { publishSeatDeputy, useSeatProjectFor } from "./orchestrator/seatDeputies";
 import { parseSeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { seatKey } from "@/lib/seatWords";
 import {
   getServerVoiceComposerHostMounted,
   getServerVoiceSlot,
@@ -2396,9 +2398,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       attachments.settleDelivered(draft.images, draft.files);
       if (entry.idleParallelChips) settleTaskChipSnapshot(entry.idleParallelChips.project, entry.idleParallelChips.snapshot);
       else if (chipProject) settleTaskChips(chipProject, draft.chips);
-      setStatus({ kind: "ok", text: t("composer.parallelSentDirectly") });
+      setStatus({ kind: "ok", text: t(seatKey(file.project, "composer.parallelSentDirectly")) });
     }
-  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, t]);
+  }, [outbox, payloadRows, cardId, setText, setStatus, attachments, chipProject, file.project, t]);
   const [payloadStorageError, setPayloadStorageError] = useState<string | null>(null);
   const payloadOwner = useRef(cardId);
   const settlingPayloads = useRef(new Set<string>());
@@ -3615,7 +3617,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The dead row's Send cell is no longer a blanket refusal, so its verdict is
      read like every other surface's: enabled for a conversation the send path
      can raise, and disabled with the reason for one it cannot. */
-  const effectiveSendBlockedReason = (retiredOrchestrator ? t("retiredOrchestrator.sendBlocked") : null)
+  const effectiveSendBlockedReason = (retiredOrchestrator ? t(seatKey(file.project, "retiredOrchestrator.sendBlocked")) : null)
     ?? sendBlockedReason
     ?? (caps.controls.send.state === "disabled" ? t(caps.controls.send.reason) : null)
     ?? (unresolvedOwnership ? t("strip.resolving") : null);
@@ -3623,7 +3625,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       sits in `delivering` for a recipient that cannot answer. */
   const rejectRetiredSend = (outboxId?: string): boolean => {
     if (!retiredRecipient.current) return false;
-    const reason = t("retiredOrchestrator.sendBlocked");
+    const reason = t(seatKey(file.project, "retiredOrchestrator.sendBlocked"));
     setStatus({ kind: "err", text: reason });
     if (outboxId && readOutbox(cardId).find(entry => entry.id === outboxId)?.state !== "delivered") {
       updateOutbox(cardId, outboxId, { state: "failed", settledAt: nowMs(), error: reason });
@@ -5321,10 +5323,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
    *
    * The third thing the operator can do with a draft, beside sending it (which
    * interrupts) and queuing it (which waits). Native `thread/inject_items`
-   * appends it to the model-visible input: with a turn running it joins that
-   * turn and is read at its next model request, and with the thread idle it is
-   * stored and read by whatever asks next. No turn is interrupted and none is
-   * started, in either case.
+   * appends it to the model-visible input where the host can guarantee its
+   * placement. Idle history is supported; a host that cannot bind it to a live
+   * turn refuses it and restores the draft. No turn is interrupted or started.
    *
    * Refused HERE when it cannot work, before anything durable exists — a host
    * that has not advertised the capability, and an image payload the raw
@@ -5437,6 +5438,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         conversationId: structuredSession.session.conversationId,
         text: [taskReferencePrelude(reference.tasks), requestedText].filter(Boolean).join("\n"),
         idempotencyKey: clientMessageId,
+        ...(structuredSession.session.turn === "running" && structuredSession.session.activeTurnId
+          ? { turnId: structuredSession.session.activeTurnId } : {}),
         ...(requestedFiles.length
           ? { files: requestedFiles.map(composerFilePayload) }
           : {}),
@@ -5477,18 +5480,27 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       } else if (answerLost) {
         updateOutbox(owner, clientMessageId, { deliveryUncertain: true });
       }
-      const restoreDraft = !answer.ok && !operationExists && !answerLost;
-      if (answer.receipt?.kind === "inject" && receiptHasAbsorbingOutcome(answer.receipt)) releaseInjectionFence(owner, clientMessageId, true);
-      else if (restoreDraft) releaseInjectionFence(owner, clientMessageId, false);
+      const rejectedContext = answer.receipt?.kind === "inject"
+        && (answer.receipt.status === "rejected" || answer.receipt.status === "failed")
+        && answer.receipt.idempotencyKey === clientMessageId
+        && answer.receipt.conversationId === structuredSession.session.conversationId
+        && (answer.receipt.reason === MODEL_CHANGE_CONTEXT_UNAVAILABLE || answer.receipt.reason === "stale-turn"
+          || answer.receipt.reason === LIVE_CONTEXT_NOT_ACKNOWLEDGED || answer.receipt.reason === LIVE_CONTEXT_PLACEMENT_UNAVAILABLE
+          || answer.receipt.reason === "stale-generation");
+      const restoreDraft = !answer.ok && !answerLost && (!operationExists || rejectedContext);
+      const refusalKey = rejectedContext ? humanReceiptReasonKey(answer.receipt?.reason) : null;
+      const refusal = refusalKey ? t(refusalKey) : answer.error ?? t("inject.refused");
+      if (restoreDraft) releaseInjectionFence(owner, clientMessageId, false);
+      else if (answer.receipt?.kind === "inject" && receiptHasAbsorbingOutcome(answer.receipt)) releaseInjectionFence(owner, clientMessageId, true);
       if (restoreDraft) {
         const laterWords = payloadOwner.current === owner ? textRef.current.trim() : sessionStorage.getItem(draftKey(owner))?.trim();
         const laterChips = chipProject ? readTaskChips(chipProject) : [];
         if (chips.length && (laterWords || laterChips.length)) {
-          updateOutbox(owner, clientMessageId, { state: "failed", error: answer.error ?? t("inject.refused"), settledAt: nowMs() });
-          if (payloadOwner.current === owner) setStatus({ kind: "err", text: answer.error ?? t("inject.refused") });
+          updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
+          if (payloadOwner.current === owner) setStatus({ kind: "err", text: refusal });
           return;
         }
-        updateOutbox(owner, clientMessageId, { state: "failed", error: answer.error ?? t("inject.refused"), settledAt: nowMs() });
+        updateOutbox(owner, clientMessageId, { state: "failed", error: refusal, settledAt: nowMs() });
         if (!editFailedContext(owner, clientMessageId, snapshotText)) return;
       }
       /* The composer may show another conversation by now, or none. The answer
@@ -5508,7 +5520,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         setStatus({ kind: "ok", text: t("inject.submitted") });
         return;
       }
-      if (operationExists) {
+      if (operationExists && !restoreDraft) {
         /* A named operation that failed settles on its row, with Edit there. */
         setStatus(null);
         return;
@@ -5516,7 +5528,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       /* A REFUSAL GIVES THE DRAFT BACK — and never over something the operator
          has typed since. The documents never left, so there is nothing to
          restore for them. */
-      setStatus({ kind: "err", text: answer.error ?? t("inject.refused") });
+      setStatus({ kind: "err", text: refusal });
 
     })();
   };
@@ -6106,7 +6118,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? [{
             id: "ask-in-parallel",
             label: t("composer.askInParallel"),
-            description: t(seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint"),
+            description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
             disabled: busy || voiceSending || sendBlocked,
             onSelect: askInParallel,
           } as const]

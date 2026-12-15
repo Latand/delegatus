@@ -13,18 +13,20 @@ import { SettingsDensity } from "@/components/settings/settingsRows";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { tokenRate } from "@/lib/activity/tokenPrices";
 import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
-import { useLocale, type TFunction } from "@/lib/i18n";
+import { useLocale } from "@/lib/i18n";
 import type { RoleConfig } from "@/lib/roles/types";
 
 import type { MappingCatalogItem } from "./AgentMappingTable";
+import { ExplainerPlayer } from "./explainers/ExplainerPlayer";
+import { LegatusExplainer } from "./explainers/LegatusExplainer";
 import type { GuideProject } from "./ProjectStep";
-import { SeatSchematic } from "./TourSchematics";
 
 /**
  * Step 3, Orchestrator (#2166 §3.3): the step the guide ends on. It says in
- * one sentence and three lines what the orchestrator does, names the project
- * and the runtime it will start on, each with Change, and owns the one filled
- * button, "Create the orchestrator". A project or an engine it lacks is said
+ * one sentence and a short show what the orchestrator does
+ * (docs/design/onboarding-explainers), names the project and the runtime it
+ * will start on, each with Change, and owns the one filled button, "Create the
+ * orchestrator". A project or an engine it lacks is said
  * in that row, with the way to its step in place of Change. It writes nothing
  * to the agent mapping: the Roles step before it has already fitted the roles
  * to the accounts (docs/design/onboarding-v2.md §3.5), and this step reads the
@@ -72,8 +74,6 @@ function seatHeld(status: ReturnType<typeof useOrchestratorSeat>["status"]): boo
   return Boolean(status?.seat?.conversationId && status.exists);
 }
 
-const lines = (t: TFunction) => [t("onboarding.orchestrator.line1"), t("onboarding.orchestrator.line2"), t("onboarding.orchestrator.line3")];
-
 export function OrchestratorStep(props: {
   project: GuideProject | null;
   connected: Record<Engine, boolean>;
@@ -90,16 +90,34 @@ export function OrchestratorStep(props: {
   /** A first run: the cost estimate and the cheaper choice are offered only
       here, so an existing installation's guide reads as before. */
   newcomer?: boolean;
+  /** The show has already played by itself in this opening of the guide: it stands on slide 1 until Play. */
+  showPlayed?: boolean;
+  onShowPlayed?: () => void;
 }) {
   const role = useOrchestratorRole();
   const runtime = orchestratorRuntime(role.config, props.connected);
   /* The launch draft reads its defaults once, so it mounts on the runtime the
-     role and the engines settle on, and again if that changes underneath. */
-  if (!role.settled || !props.enginesSettled) return <StepBody {...props} launchKey={null} runtime={runtime} />;
-  return <StepBody key={`${runtime.engine}:${runtime.model}:${runtime.effort}`} {...props} launchKey="ready" runtime={runtime} />;
+     role and the engines settle on, and again if that changes underneath.
+     The show stands outside it, so a mount does not cut a playing show. */
+  const ready = role.settled && props.enginesSettled;
+  /* What the step lacks is said on the first screen at every width, so the facts then come before the show. */
+  const missing = !props.project || lacksEngine(props);
+  return (
+    <div data-onboarding-orchestrator="" className="flex flex-col gap-4">
+      {/* Below 860 px the facts always come first: what it will run on is the question, the show is not. */}
+      <div data-onboarding-show="" className={`flex rounded-[12px] border border-accent/35 bg-accent-soft/40 p-3 max-[859px]:order-2 ${missing ? "order-2" : ""}`}>
+        <ExplainerPlayer show="orchestrator" autoplay={props.showPlayed ? "off" : "view"} onAutoplayed={props.onShowPlayed} />
+      </div>
+      <StepBody key={ready ? `${runtime.engine}:${runtime.model}:${runtime.effort}` : "loading"} {...props} launchKey={ready ? "ready" : null} runtime={runtime} missingFirst={missing} />
+    </div>
+  );
 }
 
-function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngines, onGoProject, onCreate, onReadFirst, onOpenSeat, onCreateAction, newcomer = false, launchKey, runtime }: Parameters<typeof OrchestratorStep>[0] & {
+/** Neither engine can run. */
+const lacksEngine = ({ connected, enginesSettled }: { connected: Record<Engine, boolean>; enginesSettled: boolean }) => enginesSettled && !connected.claude && !connected.codex;
+
+function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngines, onGoProject, onCreate, onReadFirst, onOpenSeat, onCreateAction, newcomer = false, launchKey, runtime, missingFirst }: Parameters<typeof OrchestratorStep>[0] & {
+  missingFirst: boolean;
   launchKey: "ready" | null;
   runtime: { engine: Engine; model: string; effort: string };
 }) {
@@ -124,7 +142,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
   const held = project ? seatHeld(status) : false;
   /* Neither engine can run: the runtime below is only the draft's starting value, so the step shows none of it (the
      row, the plan it would spend, the estimate) and names what is missing instead. */
-  const noEngine = enginesSettled && !connected.claude && !connected.codex;
+  const noEngine = lacksEngine({ connected, enginesSettled });
   const engine: Engine = launch.engine === "codex" ? "codex" : "claude";
   const request = (): OrchestratorDraftLaunch => ({
     engine,
@@ -231,22 +249,8 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
 
   const rolesOnCodexOnly = !connected.claude && connected.codex;
   return (
-    <div data-onboarding-orchestrator="" className="flex flex-col gap-4">
-      <div className="flex gap-4 rounded-[12px] border border-accent/35 bg-accent-soft/40 p-3 max-[859px]:order-3 max-[859px]:flex-col">
-        <div className="h-[100px] w-[160px] shrink-0 overflow-hidden rounded-[8px] bg-sunken max-[859px]:h-[112px] max-[859px]:w-full">
-          <SeatSchematic />
-        </div>
-        <ul className="flex min-w-0 flex-1 flex-col gap-1.5 text-ui leading-[1.45] text-secondary">
-          {lines(t).map((line) => (
-            <li key={line} className="flex gap-2">
-              <span aria-hidden className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-      {/* Below 860 px the facts come first: what it will run on is the question, the picture is not. */}
-      <div className="flex flex-col gap-2 max-[859px]:order-1">
+    <>
+      <div className={`flex flex-col gap-2 max-[859px]:order-1 ${missingFirst ? "order-1" : ""}`}>
         <div className="flex flex-col divide-y divide-border rounded-[10px] border border-border px-3">
           {project ? fact(
             t("onboarding.orchestrator.project"),
@@ -297,14 +301,15 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
             ) : null}
           </div>
         </div>
-        {/* Settings → Roles draws the same row: who answers the forms line 3 names, off until turned on here or there. */}
+        {/* Settings → Roles draws the same row: whether Legatus may answer the orchestrator's forms, off until turned on here or there. */}
         <SettingsDensity.Provider value={phone ? "sheet" : "dialog"}>
           <div data-onboarding-legatus="" className="rounded-[10px] border border-border [&>*>*]:px-3">
             <LegatusRow surface="onboarding" />
+            <div><LegatusExplainer /></div>
           </div>
         </SettingsDensity.Provider>
       </div>
-      <div className="flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary max-[859px]:order-2">
+      <div className={`flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary max-[859px]:order-3 ${missingFirst ? "order-3" : ""}`}>
         {noEngine ? null : <p data-onboarding-orchestrator-plan="">{t("onboarding.orchestrator.costNote", { engine: launchEngineLabel(launch.engine), check: checkMinutes })}</p>}
         <p data-onboarding-permissions="">{t("onboarding.orchestrator.permissions")}</p>
         {newcomer && !noEngine ? <p data-onboarding-cost="">{cost === null ? t("onboarding.orchestrator.unpriced") : t("onboarding.orchestrator.estimate", { cost: costFormat.format(cost) })}</p> : null}
@@ -314,7 +319,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
           </button>
         ) : null}
       </div>
-      {action ? <div className="flex flex-col max-[859px]:order-4">{action}</div> : null}
-    </div>
+      {action ? <div className={`flex flex-col max-[859px]:order-4 ${missingFirst ? "order-4" : ""}`}>{action}</div> : null}
+    </>
   );
 }

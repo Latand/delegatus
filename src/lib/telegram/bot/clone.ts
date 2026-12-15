@@ -1,8 +1,9 @@
 import { cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
-import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
+import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneMethodInput, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
 import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
+import { adaptTelegramLinks } from "./plainText";
 import type { BotTransport } from "./transport";
 import { cloneHasFileMethod, cloneMethodAdmission, cloneMethodPayload, cloneMultipartFits } from "@/lib/externalRelay/cloneMethods";
 
@@ -10,7 +11,6 @@ export interface ClonePostingPort {
   discoverChats?(): Promise<DiscoveredCloneChat[]>;
   route(chatId: string, options?: CloneRouteOptions): Promise<CloneRoute | null>;
   peek(chatId: string): CloneRoute | null;
-  confirmationSender(chatId: string): string | null;
   privateRefusal?(): string | null;
   hasPairing?(): boolean;
   refreshAuthority?(): Promise<void>;
@@ -22,7 +22,6 @@ export interface ClonePostingPort {
 export const productionClonePosting: ClonePostingPort = {
   discoverChats: () => cloneDirectory().discoverChats(),
   route: (chat, options) => cloneDirectory().route(chat, options), peek: chat => cloneDirectory().peek(chat),
-  confirmationSender: chat => cloneDirectory().confirmationSender(chat),
   privateRefusal: () => cloneDirectory().privateRefusal(),
   hasPairing: () => cloneDirectory().hasPairing(),
   refreshAuthority: () => cloneDirectory().refreshAuthoritySnapshot(),
@@ -54,7 +53,9 @@ export function cloneInput(route: CloneRoute, caller: string, key: string, param
 }
 export { clonePayloadSupported };
 export function cloneSupportRefusal(route: CloneRoute, caller: string, key: string, method: string, params: Record<string, unknown>, part: number): string | null {
+  params = adaptTelegramLinks(params, "clone", route.send?.limits.max_caption_utf16);
   const input = cloneInput(route, caller, key, params, part);
+  if (method === "sendMessage" && !route.send && route.verifiedNoFileMethods && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature && method === "sendMessage" && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature || !route.send) return route.verifiedNoFileMethods
     ? "covers this chat but cannot send files yet" : "has no verified current relay file capabilities";
@@ -63,29 +64,37 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
-  persistKey?: (input: CloneSendInput, part: number) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind): BotTransport {
+  persistKey?: (input: CloneMethodInput, part: number, publicationFallback?: boolean) => Promise<void>, beforeDispatch?: () => Promise<void>, publicationKind?: ClonePublicationKind,
+  legacyReview?: { marked: boolean }, publicationFallbacks: Record<number, string> = {}, publicationPlan: Record<number, boolean> = {}): BotTransport {
   let publicationRefused = false;
   const onPublicationRefused = () => { publicationRefused = true; };
-  const currentPublication = () => !publicationRefused && publicationKind && isCloneOwnerChat(route) && port.supportsPublicationKind?.(route)
+  const currentPublication = (part: number) => publicationKind && isCloneOwnerChat(route) && !publicationRefused
+    && (Object.hasOwn(publicationPlan, part) ? publicationPlan[part] : legacyReview ? legacyReview.marked : port.supportsPublicationKind?.(route))
     ? publicationKind : undefined;
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
     if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
     if (!route.methodsFeature && method !== "sendMessage") throw new TelegramBotError("bad_request", "this clone sends text only");
+    const original = params;
+    params = adaptTelegramLinks(params, "clone", route.send?.limits.max_caption_utf16);
     // Sample once for each new request; sendAsClone reuses its wire body on retries.
     const partIndex = options?.partIndex ?? 0;
-    const capabilities = route.methodsFeature ? route.send : null;
+    // Review text uses the same legacy envelope even after capability recovery.
+    // The selector still checks current coverage, rights and method admission.
+    const capabilities = !legacyReview && route.methodsFeature ? route.send : null;
     const prepare = (kind?: ClonePublicationKind) => {
       const common = cloneInput(route, caller, key, params, partIndex, kind);
+      if (publicationFallbacks[partIndex] && !kind) common.client_key = publicationFallbacks[partIndex]!;
       const payload = capabilities ? cloneMethodPayload(method, params, common, capabilities.limits, capabilities.rights, route.privateChat) : null;
       return { common, payload, fits: capabilities ? !!payload && cloneMultipartFits(payload, capabilities.limits) : !kind || clonePayloadSupported(common) };
     };
-    const kind = method === "sendMediaGroup" ? undefined : currentPublication();
+    const savedFallbackKey = publicationFallbacks[partIndex];
+    const kind = method === "sendMediaGroup" || savedFallbackKey ? undefined : currentPublication(partIndex);
     let prepared = prepare(kind);
     // A plan made before support appeared, or one indivisible attachment, may
     // fit only in its legacy envelope. This check runs before any dispatch.
     if (kind && !prepared.fits) prepared = prepare();
     const { common, payload, fits } = prepared;
-    if (route.methodsFeature) {
+    if (route.methodsFeature && !legacyReview) {
       if (!payload) throw new TelegramBotError("bad_request", "clone method, limits or rights changed");
       if (!fits) return {
         ok: false, kind: "http", status: null, description: "The multipart upload exceeds the clone relay's request size limit.",
@@ -104,6 +113,28 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       }
     }
     const input = payload?.input ?? common;
+    const send = async (common: CloneSendInput, options: CloneSendOptions, originalFields: Record<string, unknown>) => {
+      const first = await port.send(route, common, { ...options, ...(common.publication_kind ? {
+        onPublicationRefused: async fallback => {
+          await persistKey?.(fallback, options.partIndex ?? 0, true);
+          onPublicationRefused();
+        },
+      } : {}) });
+      if (first.kind !== "refused" || !first.fallback || !["format_invalid", "bad_request"].includes(first.code)) return first;
+      const reduced = adaptTelegramLinks(originalFields, "omitMentions");
+      if (reduced === originalFields) return first;
+      // The relay reports an unused key on a format/bad-request fallback. The
+      // changed body needs its own durable key, including for one album item.
+      const fields = adaptTelegramLinks(reduced, "clone", route.send?.limits.max_caption_utf16);
+      const fallbackPart = -1 - (options.partIndex ?? 0);
+      const client_key = cloneClientKey(route.relay.id, caller, key, fallbackPart);
+      const parse_mode = fields.parse_mode === "HTML" ? "HTML" : null;
+      const body = typeof fields.caption === "string" ? { caption: fields.caption } : { text: String(fields.text) };
+      const fallback: CloneSendInput = { ...common, text: typeof fields.text === "string" ? fields.text : common.text, parse_mode, client_key };
+      const payload = options.payload && { ...options.payload, input: { ...options.payload.input, ...body, parse_mode: fallback.parse_mode, client_key } };
+      await persistKey?.(fallback, fallbackPart);
+      return port.send(route, fallback, { ...options, payload });
+    };
     if (method === "sendMediaGroup" && payload && route.send) {
       // A grouped Telegram receipt has ids but only one opaque Relay key. Send
       // each item with its own stable key so every returned id can be correlated.
@@ -111,6 +142,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         status: null, description: "The clone does not advertise individually referenceable photo sends.",
         migrateToChatId: null, retryAfterSeconds: null, classified: { code: "clone_files_unsupported" as const, fallback: false } };
       const media = input.media as Array<{ type: string; media: string; caption?: string; parse_mode?: "HTML" | null }>;
+      const originals = original !== params ? JSON.parse(String(original.media)) as Record<string, unknown>[] : media;
       const messages: Array<{ message_id: number; date: number; chat: { id: number }; message_thread_id?: number }> = [];
       for (const [index, item] of media.entries()) {
         const name = item.media.slice("attach://".length);
@@ -121,8 +153,10 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         const sendMethod = ({ photo: "sendPhoto", video: "sendVideo", document: "sendDocument", audio: "sendAudio" } as Record<string, string>)[item.type]!;
         const part = (options?.partIndex ?? 0) * 10 + index;
         const itemKey = cloneClientKey(route.relay.id, caller, key, part);
-        const kind = currentPublication();
-        const itemCommon = { ...common, client_key: itemKey, ...(kind ? { publication_kind: kind } : {}) };
+        const fallbackKey = publicationFallbacks[part];
+        const kind = fallbackKey ? undefined : currentPublication(part);
+        const itemCommon = { ...common, client_key: fallbackKey ?? itemKey,
+          ...(!fallbackKey && kind ? { publication_kind: kind } : {}) };
         const itemParams = { chat_id: params.chat_id, [item.type]: file.blob,
           ...(item.caption === undefined ? {} : { caption: item.caption }), ...(item.parse_mode === undefined ? {} : { parse_mode: item.parse_mode }),
           ...(params.reply_parameters === undefined ? {} : { reply_parameters: params.reply_parameters }),
@@ -133,15 +167,14 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           description: "The clone no longer supports this media item.", migrateToChatId: null, retryAfterSeconds: null,
           classified: { code: "clone_files_unsupported" as const, fallback: false } };
         await persistKey?.(itemCommon, part);
-        const receipt = await port.send(route, itemCommon, { signal: options?.signal, partIndex: part, payload: itemPayload,
-          ...(kind ? { onPublicationRefused } : {}),
+        const receipt = await send(itemCommon, { signal: options?.signal, partIndex: part, payload: itemPayload,
           beforeSend: async () => {
             await authorize();
             await port.refreshAuthority?.();
             await authorize();
             if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
             await beforeDispatch?.();
-          } });
+          } }, originals[index]!);
         if (receipt.kind !== "sent") {
           if (messages.length) return { ok: false as const, kind: "network_failed" as const, status: null,
             description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
@@ -158,34 +191,22 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       return { ok: true as const, result: messages as T };
     }
     await persistKey?.(common, partIndex);
-    let confirmationRefusal: TelegramBotError | undefined;
-    const result = await port.send(route, common, { signal: options?.signal, partIndex,
+    const result = await send(common, { signal: options?.signal, partIndex,
       ...(common.publication_kind ? { onPublicationRefused } : {}),
       ...(payload ? { payload } : {}),
       beforeSend: async () => {
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
-          throw error;
-        }
+        await authorize();
         await port.refreshAuthority?.();
-        try { await authorize(); }
-        catch (error) {
-          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
-          throw error;
-        }
+        await authorize();
         if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
         await beforeDispatch?.();
-      } });
+      } }, original);
     if (result.kind === "sent") {
       const messages = (result.messageIds ?? [result.messageId]).map(message_id => ({ message_id, date: result.sentAt,
         chat: { id: input.chat_id }, ...(input.message_thread_id ? { message_thread_id: input.message_thread_id } : {}) }));
       return { ok: true as const, result: (method === "sendMediaGroup" ? messages : messages[0]) as T };
     }
-    if (result.kind === "refused") {
-      if (confirmationRefusal) throw confirmationRefusal;
-      if (result.invalidate) port.invalidate(route, result.invalidate);
-    }
+    if (result.kind === "refused" && result.invalidate) port.invalidate(route, result.invalidate);
     return { ok: false as const, kind: result.kind === "uncertain" ? "network_failed" as const : "http" as const,
       status: null, description: null, migrateToChatId: null,
       retryAfterSeconds: result.kind === "refused" ? result.retryAfterSeconds ?? null : null,

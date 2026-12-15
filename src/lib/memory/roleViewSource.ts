@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
@@ -1059,6 +1060,37 @@ export function otherProjectRoleRules(scope: string): RoleMemoryRule[] {
   });
 }
 
+
+/** Forward merge records are authoritative even when their target has no backlink. */
+export function mergedRulePredecessors(target: string, limit: number): string[] {
+  const children = reader().query<{ row_key: string }, [string, number]>(`SELECT row_key FROM state_rows INDEXED BY role_memory_merge_target
+    WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
+      AND json_extract(value_json,'$.state')='merged' AND json_extract(value_json,'$.versionOf') IS NULL
+      AND json_extract(value_json,'$.mergedInto')=? ORDER BY row_key LIMIT ?`);
+  const lineage = new Set([target]);
+  for (const id of lineage) {
+    for (const row of children.all(id, limit - lineage.size)) lineage.add(row.row_key.slice(2));
+    if (lineage.size >= limit) break;
+  }
+  return [...lineage];
+}
+
+/** Verify the receipt against the owner's wording or one of its retained snapshots. */
+export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string | undefined {
+  if (ruleWordingHash(owner.rule) === hash) return owner.rule;
+  if (!owner.versions?.length) return;
+  const matches = reader().prepare<{ id: string; wording: string }, [string, string]>(`SELECT substr(row_key,3) AS id, json_extract(value_json,'$.rule') AS wording
+    FROM state_rows INDEXED BY role_memory_snapshot_wording WHERE collection='role_memory' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
+      AND json_extract(value_json,'$.versionOf')=?
+      AND json_extract(value_json,'$.snapshotHash')=?`);
+  try {
+    for (const row of matches.iterate(owner.id, hash)) {
+      if (owner.versions.includes(row.id) && ruleWordingHash(row.wording) === hash) return row.wording;
+    }
+  } finally { matches.finalize(); }
+}
+
+export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Search only active membership, projecting rule text before decoding. CROSS
  * JOIN keeps scopes and active ids ahead of rule lookups; otherwise SQLite can

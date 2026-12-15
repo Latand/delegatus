@@ -136,14 +136,19 @@ export function rotationActor(request: Pick<NextRequest, "headers">): ViewerActo
   return conversationId ? { kind: "agent", conversationId } : { kind: "operator", conversationId: null };
 }
 
+/** The separately configured operator credential, independent of Viewer access. */
+export function hasOperatorToken(request: Pick<NextRequest, "headers">): boolean {
+  const expected = process.env.DELEGATUS_OPERATOR_TOKEN || process.env.LLV_OPERATOR_TOKEN;
+  const presented = request.headers.get("x-llv-operator-token");
+  return !!expected && !!presented && tokensMatch(presented, expected);
+}
+
 /** The route checks origin first; credentials establish authority independently. */
 export function requireOperatorAuthority(request: Pick<NextRequest, "headers">): OperatorAuthority {
   if (callerConversationId(request)) return AGENT_REFUSED;
   if (authenticatedSession(request)) return { ok: true };
   // The local gateway injects the perimeter bearer token. It is not caller proof.
-  const expected = process.env.DELEGATUS_OPERATOR_TOKEN || process.env.LLV_OPERATOR_TOKEN;
-  const presented = request.headers.get("x-llv-operator-token");
-  if (expected && presented && tokensMatch(presented, expected)) return { ok: true };
+  if (hasOperatorToken(request)) return { ok: true };
   // The MCP backend checks tool-specific authority and forwards conversation capabilities for designation.
   const service = internalServiceClaim(request, { readOnly: true });
   if (service.claim === "valid" && service.service === "mcp") return { ok: true };

@@ -71,7 +71,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
-  onPublicationRefused?: () => void;
+  onPublicationRefused?: (input: CloneMethodInput) => void | Promise<void>;
   partIndex?: number;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
   payload?: CloneMethodPayload;
@@ -140,7 +140,7 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
             upload = files?.length ? cloneMultipart({ input, files }) : undefined;
             // The proved unused key leaves the unmarked send its own retry budget.
             ({ attemptMs, deadline } = timing(now()));
-            options.onPublicationRefused?.();
+            await options.onPublicationRefused?.(input);
             continue;
           }
           if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }

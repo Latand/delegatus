@@ -2,7 +2,7 @@
 
 Delegatus pins the generated app-server schemas for Codex 0.154.0, 0.159.0,
 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0, 0.167.0, 0.168.0, 0.169.0, 0.170.0,
-0.171.0 and 0.172.0.
+0.171.0, 0.172.0, 0.173.0, 0.174.0, 0.175.0 and 0.177.1.
 Each version has the CLI's stable and experimental bundles and their SHA-256 digests under `src/lib/accounts/protocol/`. Each
 schema is read and checked against its digest when a protocol check first
 needs it, then cached for the process. Production server bundles retain the
@@ -18,20 +18,17 @@ Regenerate with the exact executable being reviewed:
 bun scripts/generate-codex-protocol.ts --codex codex
 ```
 
-The generator runs `--version`, `app-server generate-json-schema` both with
-and without `--experimental`, and `generate-ts --experimental` for the current
-router. Generated schema bundles are retained verbatim. A new supported version
-also needs an explicit manifest in `codexVersions.ts` and a compatibility
-review; installing a different CLI cannot silently change the adapter's wire
-contract.
+The generator runs `--version` and `app-server generate-json-schema` both with
+and without `--experimental`. It also runs `generate-ts --experimental` for
+the retained router type pins. Generated schema bundles are retained verbatim.
+A new supported version also needs an explicit manifest in `codexVersions.ts`
+and a compatibility review. Installing a different CLI cannot silently change
+the adapter's wire contract.
 
 ## CI coverage
 
-Installed CLI pin: `0.172.0`.
-
-The installed pin was verified with `codex --version` on 2026-11-26 (UTC).
-The supported CLI window is the latest three reviewed pins: **0.170.0,
-0.171.0 and 0.172.0**, with a minimum tested version of **0.170.0**.
+New installs select **0.177.1**. The native CI window covers **0.174.0,
+0.175.0 and 0.177.1**. Compatible 0.172.x patches still compare against 0.172.0.
 `src/lib/accounts/codexVersions.ts` selects them numerically from the retained
 protocol manifests. Adding a reviewed pin automatically rotates the oldest
 version out of the window. Historical schemas remain available for exact-version
@@ -50,7 +47,7 @@ and checks both consumers; `codexVersions.test.ts` checks rotation and the
 retained schema inventory. The stable `runtime-gate` still requires both runtime
 verdicts. Workflow publication uses the GitHub App credential path, which
 requests `workflows: write` only when the installation grants it.
-Update the installed-pin line when the installed CLI changes.
+The cleaner isolation job also selects the newest reviewed pin.
 
 Codex 0.164.0 changes `ThreadItem.imageGeneration` to accept a durable
 `fileId`, an inline `result`, or both. The generated schemas are pinned
@@ -274,6 +271,140 @@ differ. The router keeps the 0.167.0 closure because it still covers the
 0.170.0 pin's `currentTime/read`. No new Codex feature is enabled. The native CI
 matrix, local pre-push native phase and supported-version message resolve
 0.170.0–0.172.0 from the manifest inventory.
+
+## Codex 0.173.0 and Claude Code 2.1.334
+
+The 0.173.0 Linux x64 package matched its npm SHA-512 integrity. Its executable
+reported `codex-cli 0.173.0` and produced both retained bundles with the generator
+above. The model catalog and exec event definitions have identical Git blobs
+across the two tags. The Linux CLI help for `exec` and `app-server` also matches.
+[Codex release](https://github.com/openai/codex/releases/tag/rust-v0.173.0) · [Tag comparison](https://github.com/openai/codex/compare/rust-v0.172.0...rust-v0.173.0)
+
+| Upstream change | Delegatus handling |
+| --- | --- |
+| Both Codex bundles drop `Config.client_search_provider` and `WebSearchProvider`. Experimental `ThreadGuardianReviewResponse.assessment` becomes required and non-null. | Separate exact pins preserve both contracts. The host reads neither the removed config hint nor this Guardian response. |
+| Hook definitions add `onFailure` for command and MCP handlers. File metadata adds nullable, optional `sizeBytes`. Turn start and steer clarify how to keep or clear client context. | Both bundles carry the new shapes. Hook execution stays with Codex. Existing launches omit the optional fields. |
+| Config-server OAuth discovery and a `configServer` login target with a dedicated startup notification. | The pin describes the new target. Delegatus omits it on regular connections, where Codex rejects explicit targets. A dedicated startup OAuth client is a follow-up. |
+| Shared MCP connections, removal of cumulative MCP attribution, live approval-policy refresh, daemon update policy, WebSocket diagnostics and smaller npm distributions. | Handled by the CLI. The installer and CI use the same npm entry point and native binary layout. Models, service tiers, usage and quota schemas need no adapter change. |
+| Status-line layout, previews, terminal Markdown, task mentions, cloud sidebar and image paste changes. | Upstream presentation only. |
+| Claude 2.1.333 adds `keep_alive` to stream JSON and tightens multi-tool flag parsing. SDK background work can end after host exit. | A heartbeat leaves the current turn, event cursor and provider retry intact. Launchers already send each tool list as one argument. The broker and CI use native queued delivery for 2.1.334, alongside the previously admitted 2.1.325. Version 2.1.332 retains contained delivery. |
+| Claude 2.1.334 adds separate cache-write prices and a Haiku 5.5 long-prompt pricing override. Mods gain prompt-cache telemetry in 2.1.333. | These are settings and mod APIs. Delegatus already lists Haiku 5.5 and prices both cache-write durations. Importing custom gateway prices would be a separate feature. Neither release documents a new usage-window field or model ID. |
+| SDK tool declarations drop optional `project_info.local_file` and add optional `changed` on PR actions and `old_cell_type` on notebook edits. Stream input accepts null user UUIDs. | Tool-specific fields pass through. The broker still supplies a concrete UUID for input that needs a delivery receipt. |
+| Claude changes automatic compaction, worktree resume, plugin hooks, MCP reconnects and model retries. It adds runner health binding, gateway config checking, desktop controls, mod APIs and editor features. | Runtime fixes apply in the CLI. Runner and gateway administration, terminal and editor interfaces are outside the backend integration. |
+
+Claude findings cover both intermediate changelog sections and the SDK declaration
+diff in the published packages. The macOS credential job uses the 2.1.334
+platform binary. The Linux job exercises queued delivery, incomplete membership
+and process restart with that release against a loopback API.
+[Claude changelog](https://github.com/anthropics/claude-code/blob/v2.1.334/CHANGELOG.md) · [2.1.332 package](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.332) · [2.1.334 package](https://registry.npmjs.org/@anthropic-ai/claude-code/2.1.334)
+
+## Codex 0.174.0 dynamic tool results
+
+The npm Linux x64 archives for 0.172.0, 0.173.0 and 0.174.0 match their
+published SHA-512 integrity values. The first two versions regenerate the
+retained stable and experimental bundles byte for byte. The 0.174.0 CLI
+generates the new bundles unchanged under `src/lib/accounts/protocol/0.174.0/`.
+
+Both 0.174.0 bundles add optional `supportedResultFormat: "structuredContent"`
+to `item/tool/call` and change the bundled `DynamicToolCallResponse` reference
+to resolve to `DynamicToolCallResult`. The reply has exactly one of
+`contentItems`, `structuredContent` or `errorMessage`. The error variant
+requires `success: false`. The ordinary host returns the recorded verdict as
+structured JSON when the request offers it and sends a failed wait as an
+error message. Requests without the offer receive the legacy content items.
+Gate receipts retain the exact dispatched reply and digest for recovery.
+
+The experimental realtime start request drops its per-call `voice` override.
+The companion sends that field only for pins that declare it. With 0.174.0,
+Codex uses the account's voice preference. The companion's tool replies keep
+content items, which also carry image attachments. The existing compatibility
+check requires a reviewed pin for the new callback contract.
+[Codex 0.174.0 release](https://github.com/openai/codex/releases/tag/rust-v0.174.0) · [Dynamic tool changes](https://github.com/openai/codex/pull/63766) · [Voice preference changes](https://github.com/openai/codex/pull/63810)
+
+## Codex 0.175.0 compatibility review
+
+The npm wrapper `@openai/codex@0.175.0` and its aliased Linux x64 package
+`@openai/codex@0.175.0-linux-x64` both matched the registry's SHA-512
+integrity values. The native executable in the scratch prefix matched the
+verified archive and reported `codex-cli 0.175.0`. It generated the retained
+stable and experimental bundles and their SHA-256 manifest.
+
+The compatibility checker reports zero breaks from 0.174.0 in both bundles.
+The 78 generated TypeScript files shared by the retained router closure and
+both CLIs match byte for byte. The two `CurrentTimeRead*` files retained for
+older pins are absent from both new generations. The router and the 0.174.0
+dynamic-tool reply and realtime voice handling need no changes.
+
+| Wire addition | Delegatus handling |
+| --- | --- |
+| Both bundles add optional `GetAccountRateLimitsParams.threadId` and `SpendControlLimitSnapshot.unit` (`credit` or `usd`). | Account and voice reads still use the default provider. The usage views consume the existing rate-limit windows and reset credits. They do not display provider spend snapshots. |
+| Both bundles add optional `ConfigRequirements.allowLocal`, defaulting to true. | Codex enforces its managed local-session policy. The adapter does not read this field or supply an override. |
+| Both bundles describe `thread/sample/textDelta`. The experimental bundle adds optional `ThreadSampleParams.stream`. | Delegatus does not call `thread/sample` or request its provisional output. |
+
+The CLI removes `codex cloud` and `codex apply`, and adds `codex exec --cloud`.
+Delegatus uses local `exec` and app-server. The restriction on explicit
+`-c` / `--config` overrides exempts app-server. The 0.175.0 legacy key list
+covers Delegatus's terminal and local exec overrides, including auth storage,
+agent policy, hooks, MCP configuration, shell environment and effort. The
+remaining release items concern CLI behavior such as terminal presentation,
+plugin hooks, workspace selection, authentication and local exec cancellation.
+Delegatus needs no adapter or launch-flag change for this pin.
+[Codex 0.175.0 release](https://github.com/openai/codex/releases/tag/rust-v0.175.0) · [Tag comparison](https://github.com/openai/codex/compare/rust-v0.174.0...rust-v0.175.0) · [Config flag change](https://github.com/openai/codex/pull/65357)
+
+## Codex 0.177.1 compatibility review
+
+The npm package `@openai/codex@0.177.1`, installed into a scratch prefix,
+reported `codex-cli 0.177.1` and generated the retained stable and
+experimental bundles and their SHA-256 manifest. No 0.176 pin exists; the
+review compares against 0.175.0.
+
+The compatibility checker reports three breaks from 0.175.0 in each bundle,
+so a 0.176.x CLI that already emits these schemas is refused under 0.175.0 and
+0.177.1 needs its exact pin:
+
+| Change | Delegatus handling |
+| --- | --- |
+| `McpElicitationNumberSchema` drops `format: double` from `default`, `minimum` and `maximum` (both bundles). | The elicitation request still carries numbers. Decoding under the 0.177.1 pin accepts the same values. The answer path is unchanged. |
+| Experimental `account/voiceSettings/read` params become optional (`NullableAccountVoiceSettingsReadParams`). | Delegatus does not call this method. |
+
+No client request, server request or notification method was removed or
+renamed in either bundle. The server-request and server-notification sets are
+identical. Additions that the adapter does not use:
+
+| Wire addition | Delegatus handling |
+| --- | --- |
+| Experimental methods `fs/createUniqueDirectory`, `thread/environment/attach` and `thread/metadata/list`. | Not called. |
+| `thread/turns/list` returns `ThreadTurnsListTurn` rows. They have the same required and optional fields as `Turn`. | The history reader, the host's resume probe and the cloud stage client read the same fields. |
+| Optional `DynamicToolSpec.outputSchema` and `DynamicToolNamespaceTool.outputSchema`. | Dynamic tool registration still sends the existing fields. The structured reply format negotiated since 0.174.0 is unchanged. |
+| Optional `Turn.clientTurnId`, `McpServerStatus.httpUrl`, `ConfigRequirements.allowedModelProviders`, voice option `accent`/`description`/`previewUrl`, new `PlanType` values, and `ImageGenerationInputImage.path` typed as a source-computer path string. | Not read, or read as opaque strings. |
+
+The 0.177.1 `model/list` adds `gpt-6.3-astra` (display name GPT-6.3-Astra,
+default effort medium, efforts low through ultra plus `persistent`, Fast
+`priority` tier only, text, image and audio input). Delegatus offers the
+low…ultra scale. The `persistent` effort is not in its effort vocabulary yet,
+and that change is deferred.
+
+## Claude Code 2.1.337 compatibility review
+
+The exact Linux x64 2.1.337 npm archive matched its published SHA-512
+integrity, and the installed scratch binary reported `2.1.337 (Claude Code)`.
+The 2.1.334 to 2.1.337 diff of `sdk-tools.d.ts` adds optional artifact fields
+and limits the documented lifetime of extracted PDF pages. Those are tool
+payloads, and the broker does not persist PDF extraction paths.
+
+| Release | Broker and launch implications |
+| --- | --- |
+| 2.1.335 | The new `Interrupt` hook runs inside Claude. The broker still uses stdio control requests and results for turn state. Managed organizations can now block local MCP outside their allowlist. Headless first-run plugin activation can wait for a later start or SDK reload. Delegatus passes its MCP servers through explicit launch configuration. |
+| 2.1.336 | Enterprise settings add hooks and organization selection, and managed hooks, credential helpers and MCP servers stop inheriting an organization-provided `ANTHROPIC_BASE_URL`. The broker continues passing its own provider environment and settings. Fixes to headless resume, SDK cancellation and background restarts are internal to Claude. The `--add-dir` trust behavior affects a flag the broker does not pass. |
+| 2.1.337 | Tool-list parsing restores support for stale tool names and bare wildcards. The broker already sends each list as a single argument. In headless and SDK sessions an unchecked auto-mode action can now end with `is_error: true` and exit 1. The broker already records an error result as an unsuccessful turn, so it needs no compatibility override. Stream repair, the optional Desktop MCP hook field and managed settings precedence need no broker flag changes. |
+
+The changelog and SDK tool declarations do not establish that 2.1.337 retains
+the ordered input membership and terminal result receipts required for native
+queued send. It therefore uses contained delivery. Linux CI runs the existing
+contained stream-json loopback cases on 2.1.337 and retains the native
+membership and restart cases on the admitted 2.1.334 binary. The macOS
+provider identity job uses 2.1.337.
+[Claude Code 2.1.335–2.1.337 changelog](https://github.com/anthropics/claude-code/blob/v2.1.337/CHANGELOG.md#21337) · [Claude Code 2.1.337 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.337)
 
 ## Fallback generation in the Docker install
 

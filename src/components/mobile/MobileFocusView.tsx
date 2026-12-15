@@ -17,7 +17,7 @@ import { projectDisplayName } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
-import { conversationFrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatRole, seatTitleKey } from "@/lib/roleFrames";
 import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
@@ -619,8 +619,12 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
   const displayName = projectDisplayName(project, projectName);
-  /* The role frame: the seat's conversation is the orchestrator,
-     a stage attempt wears its stage's role, a review deck is a review. */
+  /* Where the seat's composer asks what to do: the project, or on Legatus's
+     own seat its name («Легат»), as the desktop seat's composer has it. */
+  const seatPlaceName = seatRole(project) === "legatus" ? t(seatTitleKey(project)) : displayName;
+  /* The role frame: the seat's conversation is the orchestrator (Legatus on
+     Legatus's own seat), a stage attempt wears its stage's role, a review
+     deck is a review. */
   const frameRole = activeFile
     ? conversationFrameRole({ seat: holdsSeat, stage: stage?.stage ?? null, file: activeFile })
     : activeDeck ? "reviewer" as const : null;
@@ -689,7 +693,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
           attentionCount={host?.attentionCount ?? 0}
-          onAttention={(host?.attentionCount ?? 0) > 0 || host?.noticeDot ? () => nav.openSheet("attention") : undefined}
+          onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
           stage={stage}
           crowned={Boolean(favoritesApi?.has(conversationIdentity(activeFile)))}
@@ -745,7 +749,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           isRoot={activeNode.isRoot}
           showFavorite
           chromeInMenu
-          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: displayName }) } : {})}
+          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: seatPlaceName }) } : {})}
           onClose={() => onClose(activeNode.file.path)}
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}
@@ -1026,9 +1030,9 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
     >
       <span className="flex min-w-0 items-baseline gap-1.5">
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
-          {seat ? t("orchPanel.title") : cleanTitle(renamed ?? file.title, 90)}
+          {seat ? t(seatTitleKey(file.project)) : cleanTitle(renamed ?? file.title, 90)}
         </span>
-        {seat ? null : <ChatAccountTag file={file} />}
+        {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
       {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
         <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
@@ -1094,7 +1098,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {entry.label}
         </span>
-        {entry.file ? <ChatAccountTag file={entry.file} /> : null}
+        {entry.file && entry.file.engine !== "opencode" ? <ChatAccountTag file={entry.file} /> : null}
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>

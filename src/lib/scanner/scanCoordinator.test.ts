@@ -1,8 +1,9 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { passState, resetPassLedgerForTests } from "@/lib/maintenance/passLedger";
 import type { FileEntry } from "@/lib/types";
 
 import type { FileCatalogScan } from "./index";
@@ -217,21 +218,61 @@ test("later callers never merge into a queued exclusive generation", async () =>
   expect((await fenced).files.map((file) => file.path)).toEqual(["/sessions/shared.jsonl"]);
 });
 
-test("a failed generation rejects its joiners and the next request scans again", async () => {
-  resetFileScanCoordinatorForTests();
-  let failures = 0;
-  const failing: CoordinatedScanRunner = async () => {
-    failures += 1;
+test("a failed physical generation holds joiners, queued fences and new scans until the shared retry", async () => {
+  const previous = process.env.LLV_STATE_DIR;
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "scan-retry-"));
+  process.env.LLV_STATE_DIR = state;
+  let now = 100_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  let launches = 0;
+  let starts = 0;
+  const first = Promise.withResolvers<FileCatalogScan>();
+  const runner: CoordinatedScanRunner = async () => {
+    launches++;
+    if (launches === 1) return first.promise;
+    if (launches === 8) return snapshotFor("recovery");
     throw new Error("scanner exploded");
   };
-  await expect(coordinatedFileScan({}, failing)).rejects.toThrow("scanner exploded");
-  expect(failures).toBe(1);
-
-  const scans: RecordedScan[] = [];
-  const recovery = coordinatedFileScan({}, recordingRunner(scans));
-  await Promise.resolve();
-  scans[0]!.release();
-  expect((await recovery).complete).toBe(true);
+  try {
+    const leader = coordinatedFileScan({ trigger: "ordinary" }, runner);
+    await Promise.resolve();
+    const joiner = coordinatedFileScan({}, runner);
+    const queued = { join: false, onStart: () => { starts++; } };
+    const fence = coordinatedFileScan(queued, runner);
+    const pin = coordinatedFileScan({ ...queued, exclusive: true }, runner);
+    expect(fileScanCoordinatorStatus()).toEqual({ inFlight: true, queued: 2, subscribers: 4 });
+    first.reject(new Error("scanner exploded"));
+    const results = await Promise.allSettled([leader, joiner, fence, pin]);
+    expect(results).toMatchObject([
+      { status: "rejected", reason: { message: "scanner exploded" } },
+      { status: "rejected", reason: { message: "scanner exploded" } },
+      { status: "rejected", reason: { code: "FILE_SCAN_INCOMPLETE" } },
+      { status: "rejected", reason: { code: "FILE_SCAN_INCOMPLETE" } },
+    ]);
+    expect(starts).toBe(0);
+    for (const [index, delay] of [30, 60, 120, 240, 480, 600, 600].entries()) {
+      const retry = now + delay * 1000;
+      expect(passState("file-scan")).toMatchObject({ failures: index + 1, notBefore: retry,
+        last: { generation: index + 1, trigger: index === 0 ? "ordinary" : "controller" } });
+      now = retry - 1;
+      await expect(coordinatedFileScan({ persist: true }, runner)).rejects.toMatchObject({ code: "FILE_SCAN_INCOMPLETE" });
+      expect(launches).toBe(index + 1);
+      now++;
+      const next = coordinatedFileScan({ persist: true }, runner);
+      if (index < 6) await expect(next).rejects.toThrow("scanner exploded");
+      else expect((await next).complete).toBe(true);
+    }
+    resetPassLedgerForTests();
+    expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "done" } });
+    await expect(coordinatedFileScan({}, runner)).rejects.toThrow("scanner exploded");
+    expect(passState("file-scan")).toMatchObject({ failures: 1, notBefore: now + 30_000 });
+    expect(launches).toBe(9);
+  } finally {
+    clock.mockRestore();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(state, { recursive: true, force: true });
+  }
 });
 
 test("aborting every subscriber stops the shared refresh and releases its generation", async () => {

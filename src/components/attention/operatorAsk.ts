@@ -1,6 +1,7 @@
 import type { TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
+import { terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
 
 import type { ConversationReason } from "../attention";
 import { conversationNeedText, laneStageLabel } from "./decision";
@@ -84,6 +85,7 @@ export function laneOperatorAsk(t: TFunction, pipeline: Pipeline): OperatorAsk {
   if (pipeline.state === "needs_review") return plain(t("needs.ask.laneReview", { stage }));
   const attempt = parkedAttempt(pipeline);
   const report = attempt?.report;
+  if (terminalReviewPark(pipeline)) return plain(t("needs.ask.legacyTerminalReview", { stage }));
   if (report?.verdict.status === "needs_decision" && report.summary?.trim()) {
     return { question: clipQuestion(report.summary), options: [], recommended: null, sentence: t("needs.ask.laneQuestion", { stage }) };
   }

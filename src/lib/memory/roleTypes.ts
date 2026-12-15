@@ -153,6 +153,8 @@ export interface RoleMemoryRule {
       and on departures recorded before the log existed. */
   departures?: RuleDeparture[];
   versionOf?: string;
+  /** Digest of the displaced wording, used for exact citation receipt lookups. */
+  snapshotHash?: string;
   versions?: string[];
   revisedBy?: RuleRevision;
   /** Provenance of the current wording; metadata-only moves never change it. */

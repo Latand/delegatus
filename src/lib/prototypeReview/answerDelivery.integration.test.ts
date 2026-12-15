@@ -2,6 +2,7 @@ import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/l
 import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import path from "node:path";
 import { NextRequest } from "next/server";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { handleRuntimeRetry } from "@/lib/runtime/http";
 import { startComposerPayloadRuntime, type ComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
@@ -120,7 +121,7 @@ for (const explicitRetry of [false, true]) test(`seat channel: a saved answer fo
     insertSeatRound({ id, taskId: null, project: "seat-answer-project", title: "Saved answer at rotation", createdAt: new Date().toISOString(),
       source: { conversationId: peer.conversationId }, publicationKey: "rotation-answer", inputDigest: "fixture", variants: [],
       questions: [{ id: "rotate", text: "Proceed?", options: [{ label: "Proceed", recommended: true }] }] });
-    decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost" } }), null,
+    decidePrototype(new NextRequest("http://localhost", { headers: { host: "localhost", cookie: `llv_operator=${soloBrowserSession()}` } }), null,
       { reviewId: id, chosen: [], answers: [{ questionId: "rotate", options: [0] }], comment: "Preserve this saved instruction." },
       prototypeWorld);
     await attemptPrototypeDelivery(null, id, ports);

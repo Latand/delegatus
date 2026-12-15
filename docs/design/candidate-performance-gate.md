@@ -312,7 +312,7 @@ constant changes to what the run shows; nothing else does.
 | Small-machine-only degradation | The rehearsal's timings against the serving release's own rehearsal on an identical copy, on this machine, in the same minute, under §5 | `verify-candidate` | new | refused: "small-machine degradation: `<metric>` `<c>` ms against `<b>` ms for the serving release on this machine"; spoiled: retryable |
 | Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing, unchanged | as today |
 | Broken rollback | Rollback preflight: the serving release's identity is readable, its image is present, its container passes `inspectRollbackIncumbent` or its compose snapshot can re-create it, and the state volume has room for the rollback mirrors (`priorRollbackMirrorSizes`) | `verify-candidate` | the functions exist (`scripts/runtime-host-viewer-adapter.ts:470`, `:1024`, `:1331`); running them before promotion is new | refused: "rollback unavailable: `<which part>`" |
-| Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback, as today, with "live-work handoff incomplete: adopted `<a>` of `<t>` live hosts" |
+| Loss of a live session | Live-work handoff: the promoted release's structured-host startup reaches `ready` with `completedHosts` equal to `totalHosts`. The demoted release leaves each host it released as a durable row that the successor claims on its startup retry (`releaseStructuredDeliveryHostsForDemotion`); a test confirms that `totalHosts` counts each such row. Pending-spawn recovery counts are recorded as notes | `verify-promoted` | the readiness wait exists (`src/runtime-host/deploymentHealth.ts:109`); the named outcome is new | rollback on a refused handoff read or expiry of the serving verification deadline |
 
 ### The real-state rehearsal
 
@@ -476,7 +476,21 @@ Controls (§10): an envelope whose report counts 0 rows is refused naming the
 row minimum; an envelope with `dataset.scale` 0.1 is refused; a rehearsal over
 a copy whose snapshot holds entries but answers no rows is refused.
 
-## 7. Automatic updates, exact deploys and retries
+## 7. Managed Update, automatic updates, exact deploys and retries
+
+- **The managed Update button selects a verified revision.** The Viewer checks
+  up to ten first-parent commits on tracked main, newest first. The serving
+  web, runtime host and release pointer revisions must be ancestors of the
+  candidate. The artifact producer and tree must pass §2, and required CI must
+  pass on the same SHA. A newer measurement in progress leaves an older verified revision
+  eligible. If no candidate qualifies, the Viewer returns its selection state
+  without requesting a build. The request includes tracked-branch containment.
+- **An owner can launch a deployer after a failure.** The signed-in owner
+  browser sends the failed update ID to `POST /api/self-update/agent`. The
+  Viewer verifies the target, records the launch intent and grants the
+  deployer that SHA for six hours or until its host exits. The launch prompt
+  asks the deployer to get the owner's approval before each mutating step.
+  While that agent is live, the route returns its conversation ID.
 
 - **Automatic updates wait for evidence before they drain.** The green check
   for a managed install (`src/lib/selfUpdate/green.ts`) also requires, when
@@ -496,9 +510,9 @@ a copy whose snapshot holds entries but answers no rows is refused.
   last reason, as any failure does today. A refused candidate (regression,
   failed checks, incompatible storage, rollback unavailable) switches them off
   as today.
-- **No visible change.** The update dialog already shows the deployment's
-  error text. If the builder adds text to the dialog, it owes rendered
-  evidence in English and Ukrainian, light and dark.
+- **Update panel states.** The dialog shows the deployment's error text.
+  The selection and recovery states have their own English and Ukrainian
+  copy and browser coverage. See [the Update panel brief](update-newest-verified-agent-fallback.md).
 
 ## 8. Transition and undo
 
@@ -674,12 +688,53 @@ measured by slice A's workflow.
   - `verify-promoted`: return `localChecks.handoff` from the fenced host census
     and the promoted registry's writer claims. Take a census before and after
     fencing the predecessor. Keep each live structured process, including an
-    ownerless listener, and every demotion marker. Keep the highest epoch
-    observed for each key. After readiness, each row needs a live or idle
+    ownerless listener. An acknowledged SQLite fence also includes hosts from
+    its retirement inventory when the epoch, revision and activation owner match.
+    A demotion marker without a matching host remains a separate pending
+    obligation. The retirement inventory supplies no proof of settlement for
+    absent sessions. Keep the highest epoch observed for each key. After readiness, each row needs a live or idle
     successor at a higher, matching writer epoch. Its claim must belong to
     the candidate's live activation owner and its native process must be alive.
     A release, process exit or missing row still owes that proof. An unreadable
-    process identity blocks the fence.
+    process identity blocks the fence. After web and MCP readiness, poll the
+    fixed keys and report increases in adoption. The runtime host enforces
+    its five-minute stall window and twenty-minute ceiling across this wait.
+    Recheck serving health and decode the complete eligible registry view
+    before accepting late claims.
+
+    A historical ownerless Claude marker can also carry settlement evidence in
+    the acknowledged census. The controller must have observed the same native
+    PID, start identity, boot and marker epoch dead under the predecessor
+    before fencing. The supported case has a single attributable generation,
+    complete recipient and alias admission history, terminal broker receipts
+    for every native input, matching transcript and event boundaries, and
+    complete journal and recovery evidence. The SQLite admission owners revoke
+    their tickets on writes. Startup can refresh its interruption cutover receipt
+    while the sealed recipient index, pending journal and interruption
+    collection revision still agree. Task migrations write their own
+    collection and preserve that revision. A completed first launch with retained setup history requires
+    its delivered first message and a settled native turn. Unfinished adoption
+    setup keeps custody.
+
+    When the verifier credits a historical marker, it returns the digest of the
+    census it read and the activation that answered the readiness probes.
+    The runtime host checks them again inside the journal transaction that
+    advances the deployment to `host-handoff`. It reserves the registry, replay
+    queue, delivery progress, interruption journal admission and state database writer through
+    journal commit. Contention releases partial reservations and retries
+    asynchronously within the remaining promoted-health stall and absolute
+    deadlines. A delivery settlement sweep may advance its metadata checkpoint.
+    Writes to a covered progress recipient or admitted operation revoke its
+    ticket in the same transaction. A guarded commit arms a durable fallback
+    beside the runtime journal. If the commit expires or the host restarts
+    before it lands, recovery restores the predecessor under the original
+    deployment ID when journal admission returns. A late admission, including
+    one subsequently discarded, revokes the earlier observation. A Linux
+    kernel watch held by the serving controller guards the native sources and
+    database bindings across both reads.
+    A different fence, a changed ticket, overflow, missing history or an
+    unsupported provider keeps the marker pending. Each incumbent-bound host
+    still requires live successor adoption.
 
     The runtime journal records writer observations by native generation and
     sequence, including voice progress and acknowledgement evidence. The
@@ -1162,7 +1217,7 @@ These are the felt lines `L` of §5 and the sufficiency minimums of §6.
 | Live workers | all re-hosted by the successor and answering at the end; no progress step lost or repeated; no gap over 20 s; no ping unanswered outside the switch window | A worker is the operator's agent: the transition may pause it, never lose its place or leave it without a host. |
 | Runtime-host calls | through the production client: p95 ≤ 250 ms, max ≤ 2 s; no call timed out or failed on the socket, the startup's included; the host alive at the end; ≥ 40 calls | Production timed out on this path while every probe passed against an idle host. A timeout is counted by the client itself for every call of the process, so a deadline reached anywhere refuses, whatever the gate's own traffic measured. |
 | Failures | no SQLITE_BUSY, no runtime timeout, no failed write; the successor reports and exits 0; the incumbent's demotion exits 0 | A refused or timed-out write loses the work it carried, which no latency bound measures. |
-| Evidence | pending and uncertain deliveries byte-identical and hot, except that settlement may end one whose recipient is proven dead in the seeded registry (`state` becomes `failed` with a settlement reason, nothing else changes, and the terminal row may be archived); every MCP grant decided the same by writers and the successor | Speed bought by dropping evidence or authority is a regression the latency bounds cannot see. A proven target death makes settlement due (`delivery-terminal-waits.md`), and every open delivery in the synthetic registry addresses a dead conversation. |
+| Evidence | four open deliveries to a live worker stay byte-identical and hot. The twenty to proven dead recipients settle (`state` becomes `failed` with a settlement reason, the other fields stay identical, and the terminal row may be archived). Writers and the successor make the same MCP grant decisions. | Losing evidence or authority can escape the latency bounds. Proven target death makes settlement due (`delivery-terminal-waits.md`). |
 | Stability | every measured answer of every scope carries the rows, conversations and projects of its settled answer from before the first write, and its pinned conversation; no answer is empty | Rows that appear, vanish or change project read as conversations jumping on the board. The history spans eight projects, so the board's ten-project window holds all of it whichever project a write makes the newest. |
 | Browser views | each of eight views: board drawn ≤ 10 s from navigation; `/api/files` p95 ≤ 5 s, max ≤ 10 s; any other ordinary API request ≤ 10 s whether answered, failed or still open, and none answered 5xx or failed; main thread ≤ 1 s before the board drew, p95 ≤ 50 ms and max ≤ 500 ms after; a wheel answered ≤ 500 ms; selection held, no missing-conversation notice, a board answer while the writers ran; ≥ 50 writes, none failed; the serving process's own event loop ≤ 1 s while the views opened, p95 ≤ 50 ms and max ≤ 500 ms while they operated, with ≥ 300 samples, and a run that did not read it is refused | What the operator sees is the page, not the handler. The HTTP bounds above held while the page took 15-19 s to draw: `/api/accounts` enumerated every conversation of the history once per completed account migration, through a lazy reader that stats the database twice per row, and held the server's thread for two thirds of a minute-long run ("What changed" lists the page's other whole-history reads). |
 | Sufficiency | full dataset (≥ 53,000 rows, ≥ 90 % cold; ≥ 10,971 receipts with 892 structured failures, 122 legacy failures and 133 conflicts; 20 pending launches and 666 retained deliveries preserved); ≥ 50 writes per writer, ≥ 20 keyed reads, ≥ 8 warm builds, ≥ 64 board requests, ≥ 8 compared rounds, ≥ 2 workers, pending and uncertain deliveries present | A run that measured nothing passes nothing. |
@@ -1181,12 +1236,12 @@ shim through `LLV_CANDIDATE_PERFORMANCE_BIN` makes release B exit 7 without a
 report, which leaves A serving and hosting its workers, and the same output
 read through the deployment adapter refuses the candidate; `--induce
 worker-kill` kills a re-hosted worker; `--induce runtime-stall` puts a
-pass-through socket the gate controls before the runtime host and leaves
-every call unanswered through warm operation, so the releases' own client
-deadlines time them out, and the refusal read through the host-command
-adapter and acted on by the coordinator retires the candidate without a
-promote. `candidateBrowserRun.test.ts` drives the browser helper against a
-board fast in every way but one: it passes clean, and a
+pass-through socket the gate controls before the runtime host. The proxy
+leaves requests on reused connections unanswered while the real host stays
+alive. The fault window gives the release's own deadlines time to expire.
+The host-command adapter reads that refusal and the coordinator retires the
+candidate without promoting it. `candidateBrowserRun.test.ts` drives the
+browser helper against a board with controlled response timings: it passes clean, and a
 `/api/tmux/targets` that never answers or a `/api/runtime/snapshot` that
 answers 503 refuses it through the same adapter and coordinator. A server
 held for 800 ms while requests complete produces a timing warning; a missing
@@ -1199,6 +1254,17 @@ host-command adapter, to be retired the same way. The full pass runs with
 `CHROME_BIN`. A report that passes with actual failures, without or with garbled
 measurements, without the browser views, or under an induced fault is read as
 a refusal.
+
+The **Candidate performance (scale 0.1)** check runs those five cases on the
+PR head for changes that touch the runtime host, delivery settlement,
+registry or gate. It uses the Dockerfile's Bun pin, a production build and
+the hosted runner's Chrome. It repeats the slow-candidate case under fresh
+state and forces a terminal write on one hot synthetic delivery after the
+successor exits. The job requires five passing cases in the ordinary run and
+an exit of 1 with the `retained launch or delivery evidence changed`
+assertion in the mutated run. The job retains both test logs and JUnit
+reports with the commit and tree. The scale-1 census retains its own opt-in
+and artifact workflow.
 
 Since #4286 the controls also cover the new paths (§10): each §2 refusal of an
 envelope, including one measured on 0 rows or at scale 0.1; each §4 signal
