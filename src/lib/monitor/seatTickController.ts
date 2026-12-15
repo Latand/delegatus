@@ -2764,10 +2764,11 @@ async function check(
 
   await sources.acknowledgeAgenda?.(canonical, settled.itemsShown ?? []);
 
-  const quotaCard = (open: boolean, detail: string, at: string) => {
+  const quotaCard = (open: boolean, detail: string, at: string, incident?: string) => {
     if (legatus) return;
     const state = readState(canonical);
     if (!open && state.quotaAlarmPending === false) return;
+    if (open && state.quotaAlarmPending && state.quotaAlarmIncident === incident) return;
     // The card has a stable reference. A refused write stays retryable.
     const card = { ref: SEAT_QUOTA_CARD, kind: "host-recovery", state: open ? "open" : "resolved", detail } as const;
     if (!open && state.quotaAlarmPending === undefined
@@ -2777,11 +2778,8 @@ async function check(
     }
     const updated = ensureCard(canonical, card, at);
     if (!updated) return false;
-    if (open) {
-      writeState(canonical, { ...readState(canonical), quotaAlarmPending: true });
-      return true;
-    }
-    writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
+    writeState(canonical, { ...readState(canonical), lastCheckAt: at, quotaAlarmPending: open,
+      quotaAlarmIncident: open ? incident : undefined });
     return true;
   };
   if (quotaHeld) {
@@ -2793,7 +2791,7 @@ async function check(
       : [SEAT_QUOTA_WAIT, quotaDiagnostic ?? (owed ? quota.reason : "Capacity or control evidence pending."),
         owed ? `The unanswered request is retained. Provider reset ${quota.resetsAt ? new Date(quota.resetsAt * 1000).toISOString() : "unknown"}.` : null].filter(Boolean).join(" ");
     const at = new Date(sources.now()).toISOString();
-    if (replaced || !readState(canonical).quotaAlarmPending) await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at));
+    await seatTickMutation("quota card", () => quotaCard(!replaced, detail, at, quota?.id));
     if (legatus) await seatTickMutation("quota alarm", () => {
       const state = readState(canonical);
       const current = sources.seatFor(canonical).active;
@@ -2810,7 +2808,7 @@ async function check(
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
     await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
-    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending };
+    settled = { ...settled, quotaAlarmPending: readState(canonical).quotaAlarmPending, quotaAlarmIncident: readState(canonical).quotaAlarmIncident };
   }
   if (sources.recoverQuota && legatus && readState(canonical).quotaAlarm) {
     await seatTickMutation("quota alarm", () => writeState(canonical, { ...readState(canonical), quotaAlarm: undefined }));

@@ -1268,6 +1268,7 @@ export interface SeatTickProjectState {
   wakeDecidedSince?: string | null;
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
+  quotaAlarmIncident?: string;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;

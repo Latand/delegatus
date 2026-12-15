@@ -195,7 +195,7 @@ test("a guarded stop discharges every older owed cut in bounded pages before its
     expect(continuations).toBe(0);
     expect(failure).toBeInstanceOf(AggregateError);
     expect((failure as AggregateError).errors.map(error => error.message))
-      .toEqual(["paid-credit guard could not confirm host termination"]);
+      .toEqual(["usage guard could not confirm host termination"]);
   } finally { await f.cleanup(); }
 });
 

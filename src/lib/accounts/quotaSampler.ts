@@ -423,8 +423,7 @@ export class QuotaSampler {
   /* A failed probe must not erase the last successful reading — the panel
      always shows the most recent known limits plus when they were observed.
      The carried observation keeps the previous limits and timestamps and is
-     marked as cache provenance, which keeps it ineligible for auto-balance
-     decisions (those require a fresh live observation). */
+     marked as cached so it cannot establish fresh headroom. */
   private carryForward(engine: QuotaEngine, accountId: string, reason: string, now: number, previous: DurableQuotaObservation | undefined): QuotaObservation {
     const carriedWatermark = engine === "antigravity" ? antigravityObservationEventSec(previous) : null;
     const observedAt = Date.parse(previous?.observedAt ?? "");

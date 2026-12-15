@@ -19,7 +19,7 @@ export function classifyProviderCondition(engine: RuntimeEngine, errorClass: str
   const limit = /^You've (?:hit|reached) your (.+?) limit\b/i.exec(text.trim());
   const scope = limit?.[1]?.toLowerCase().slice(0, 64) ?? null;
   const resetLabel = /resets\s+[^\n]+/i.exec(text)?.[0].slice(0, 160) ?? null;
-  if ((engine === "claude" && code === "rate_limit" && limit)
+  if ((engine === "claude" && code === "rate_limit" && (limit || /^usage limit (?:reached|exceeded)\b/i.test(text.trim())))
     || (engine === "codex" && ["usage_limit", "usage_limit_exceeded"].includes(code))) {
     return { kind: "usage_limit", scope: scope ?? "usage", resetLabel, label: `${engine} ${scope ?? "usage"} limit` };
   }

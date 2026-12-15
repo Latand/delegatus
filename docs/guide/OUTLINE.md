@@ -406,8 +406,8 @@ it connects to the next. Order and facts:
    limit and **Windows + priority** lists every window with its reset and
    service priority readings. A project
    can be limited to some accounts (board's ⋯ → **Accounts**). A stage that
-   hits a limit moves to another allowed account of the same engine, or
-   waits until one has room.
+   hits a limit stops and alerts the orchestrator once. The operator decides
+   when to continue and which account to use.
 9. `## The worker limit` (C21): how many workers the orchestrator keeps
    running in one project, where a worker is a running pipeline or an agent
    the orchestrator started directly. The machine default is 3, settable
@@ -633,7 +633,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C17 | **Merge when the review passes** on **Merging and syncing**, off by default | `src/lib/i18n/en.ts:586-589,664`; `src/components/ProjectDashboard.tsx:2134-2136`; `README.md:339-354` |
 | C18 | Merge states and stop reasons | `src/lib/i18n/en.ts:2722-2753` |
 | C19 | **Finishes the task** | `src/lib/i18n/en.ts:2733`; `src/lib/mcp/server.ts:3318` |
-| C20 | Accounts, windows, **Windows + priority**, project **Accounts**, limit moves | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793,982`; `src/components/ProjectDashboard.tsx:2129-2131` |
+| C20 | Accounts, windows, **Windows + priority**, project **Accounts**, limit notices | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793,982`; `src/components/ProjectDashboard.tsx:2129-2131` |
 | C21 | Worker limit default 3, range 1–64; what counts; read at every wake; Settings row | `src/lib/operator/workerLimit.ts:8-10`; `src/lib/orchestrator/workerCount.ts:33-52`; `src/lib/monitor/report.ts:227`; `src/lib/i18n/en.ts:7-23`; `src/components/headerMenu/HeaderMenu.tsx:140,327` |
 | C22 | Learned rules: levels role, project, machine; reviews read none; board's ⋯ → **Learned rules** | `src/lib/memory/roleTypes.ts:34`; `README.md:363-377`; `src/lib/i18n/en.ts:6616`; `src/components/ProjectDashboard.tsx:2122-2125` |
 | C23 | Shared memory is separate | `README.md:415-427`; `src/lib/i18n/en.ts:67` |

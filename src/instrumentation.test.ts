@@ -463,8 +463,9 @@ test("a restarted current release activates before register returns", async () =
   expect(scheduled).toHaveLength(1);
 });
 
-test("current release starts flow and pipeline recovery and watchdog while account migration is disabled", async () => {
+test("the legacy disable flag leaves Viewer maintenance and pipeline recovery scheduled", async () => {
   const starts: string[] = [];
+  const maintenance = Promise.withResolvers<void>();
   const watchdogs: Array<{ callback: () => void; delayMs: number }> = [];
   const controller = {
     tick: async () => undefined,
@@ -489,7 +490,7 @@ test("current release starts flow and pipeline recovery and watchdog while accou
       }),
       loadViewerMaintenance: async () => {
         starts.push("account-loaded");
-        return { startViewerMaintenance: async () => { starts.push("account"); } };
+        return { startViewerMaintenance: async () => { starts.push("account"); maintenance.resolve(); } };
       },
     },
   );
@@ -502,6 +503,8 @@ test("current release starts flow and pipeline recovery and watchdog while accou
   watchdogs[0]!.callback();
   await Promise.resolve();
   expect(starts).toEqual(["startup", "account-loaded", "watchdog"]);
+  await maintenance.promise;
+  expect(starts).toEqual(["startup", "account-loaded", "watchdog", "account"]);
 });
 
 test("the Telegram report scheduler starts with the release that owns traffic", async () => {

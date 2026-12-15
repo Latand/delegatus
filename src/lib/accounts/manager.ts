@@ -52,8 +52,14 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     account the operator removed names nothing, so every launch, resume and
     automatic pick falls back to an account that exists. */
 export function routedAccountId(engine: "claude" | "codex"): string | null {
-  return listedAccountId(engine, agentRegistry().engineRouting(engine).activeAccountId)
-    ?? (engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId());
+  const routed = listedAccountId(engine, agentRegistry().engineRouting(engine).activeAccountId);
+  if (routed) return routed;
+  // A removed route leaves only the engine default. If that login is also
+  // absent, use the first installed login without consulting usage.
+  const active = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
+  const accounts = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
+  return accounts.find(account => account.id === active && account.authPresent)?.id
+    ?? accounts.find(account => account.authPresent)?.id ?? active;
 }
 
 /** A preferred account id while it is still listed, else null. */
@@ -458,8 +464,8 @@ export function resolveContinuityAccount(
  *   project's pool first, capacity second, an exhausted pool reported and an
  *   unreadable record refused before any spec is built.
  *
- * A project with no binding uses the same capacity ranking across all listed
- * accounts. A recorded account above keeps continuity without reranking.
+ * A project with no binding uses the routed account. A recorded account
+ * keeps continuity across routing changes.
  */
 export function resolveResumeAccountId(
   engine: "claude" | "codex",

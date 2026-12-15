@@ -11,6 +11,8 @@ for (const [engine, code, text, kind] of [
   ["claude", "server_error", "Failed to refresh OAuth token: retry in a minute", "transient"],
   ["claude", "overloaded", "busy", "transient"],
   ["claude", "rate_limit", "too many requests", "transient"],
+  ["claude", "rate_limit", "Usage limit reached", "usage_limit"],
+  ["claude", "rate_limit", "Usage limit exceeded.", "usage_limit"],
   ["claude", "authentication_failed", "expired", "auth_required"],
   ["codex", "usage_limit_exceeded", "limit", "usage_limit"],
   ["codex", "unauthorized", "expired", "auth_required"],

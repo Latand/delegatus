@@ -80,8 +80,7 @@ export type ProjectSpawnResolution =
       to a fallback: crossing the boundary silently is the failure the binding
       exists to prevent. */
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
-  /** Every account the project permits has a fresh zero-capacity sample. The
-      caller reports and parks; an account outside the set is not a fallback. */
+  /** The selected account is exhausted. The caller reports the limit and stops. */
   | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
   | { kind: "unavailable"; allowedAccountIds: string[] };
 

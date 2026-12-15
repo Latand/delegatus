@@ -133,6 +133,11 @@ its next idle moment. When its turns fail because its login expired, Delegatus
 tells you once and moves it to another allowed account with room, or pauses its
 wakes.
 
+A usage limit stops the affected work. The seat tick reports the task,
+account and known reset time once. If the orchestrator itself runs out of
+quota, its unanswered request stays on the seat. A reset leaves it stopped.
+Ask for an explicit account change or continue manually when ready.
+
 To rotate it yourself, press **Rotate** in the panel head. The draft opens
 prefilled with the incumbent's own parameters.
 

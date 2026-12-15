@@ -854,7 +854,7 @@ test.each(["claude", "codex"] as const)("automatic %s recovery admission checks 
   expect(refused.resetsAt).toBe(Math.floor(NOW / 1000) + 3600);
   expect(refused.allowedAccountIds).toEqual([target]);
   expect(provider.reads).toBe(0);
-  expect(accountManager.resolveProjectSpawn(engine, { ...request, requireCapacity: false }).kind).toBe("available");
+  expect(accountManager.resolveProjectSpawn(engine, { ...request, requireCapacity: false }).kind).toBe("exhausted");
   registry.recordQuotaObservation({ ...observation(target, 25), engine, observedAt: new Date(NOW).toISOString() });
   const recovered = await resolveProjectSpawnAfterLiveRead(engine, request, { probe: provider.port });
   expect(recovered.kind === "available" && recovered.account.accountId).toBe(target);

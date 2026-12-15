@@ -3752,38 +3752,18 @@ function parkPipelineState(pipeline: Pipeline, detail: string, attempt?: Pipelin
   pipeline.stateDetail = detail;
 }
 
-/** Every exhausted preflight retains its own quota evidence across later target failures. */
-function recordProviderTargetExhaustion(attempt: PipelineStageAttempt, accountId: string,
-  exhausted: Extract<ProjectSpawnResolution, { kind: "exhausted" }>, ports: PipelinePorts): void {
-  const engine = attempt.effectiveRole.engine;
-  const limitedAt = unixMs(ports.now());
-  attempt.usageLimitedAccounts = [...(attempt.usageLimitedAccounts ?? []).filter(item =>
-    item.accountId !== accountId || (item.engine ?? engine) !== engine),
-    { engine, accountId, limitedAt, resetsAt: exhausted.resetsAt, turnId: String(limitedAt) }];
-  const wait = attempt.providerWait!;
-  const budget = attempt.providerRecoveryBudget ??= { tries: wait.tries, startedAt: wait.startedAt, engine };
-  budget.triedAccounts = [...new Set([...providerTriedAccountsOn(attempt, engine), accountId])];
-}
-
-/** Admission before reservation owns the next cut. Quota refusals keep a
-    usage fence that successful authentication alone cannot clear. */
+/** A refused authentication target stays parked. */
 async function parkProviderTarget(pipeline: Pipeline, attempt: PipelineStageAttempt, detail: string,
-  ports: PipelinePorts, refusal?: ProjectAccountRefusedError, reason?: ParkedTaskReason): Promise<void> {
+  ports: PipelinePorts, reason?: ParkedTaskReason): Promise<void> {
   const wait = attempt.providerWait!;
   const at = ports.now();
   const engine = attempt.effectiveRole.engine;
-  const exhausted = refusal?.resolution.kind === "exhausted" ? refusal.resolution : null;
   wait.accountId = wait.switchedAccountId!;
   delete wait.switchedAccountId;
   wait.turnTs = unixMs(at);
-  wait.resetsAt = exhausted?.resetsAt ?? null;
-  if (exhausted) {
-    wait.condition = { kind: "usage_limit", scope: "usage", resetLabel: null, label: `${engine} usage limit` };
-    recordProviderTargetExhaustion(attempt, wait.accountId, exhausted, ports);
-  } else {
-    wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.accountId])];
-    wait.condition = classifyProviderCondition(engine, "unauthorized", "Authentication required");
-  }
+  wait.resetsAt = null;
+  wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), wait.accountId])];
+  wait.condition = classifyProviderCondition(engine, "unauthorized", "Authentication required");
   const detailWithCut = `stage cut by ${wait.condition.label}; target preflight failed: ${detail}`;
   recordProviderRecovery(attempt, "park", wait.condition, detailWithCut, at);
   attempt.completedAt = at;
@@ -9600,7 +9580,7 @@ async function spawnCorrelatedRunStage(
       return;
     }
     const wait = attempt.providerWait;
-    if ((error instanceof ProjectAccountRefusedError
+    if ((error instanceof ProjectAccountRefusedError && error.resolution.kind !== "exhausted"
       || error instanceof AccountAuthenticationRequiredError
       || error instanceof CodexServiceTierUnavailableError)
       && await holdCapacityAdmission(pipeline, stage, attempt, `waiting for capacity source admission; ${redactBounded(detail, 300)}`, ports, persist)) return;
@@ -9614,8 +9594,7 @@ async function spawnCorrelatedRunStage(
       && (error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError)) {
       // A refusal before reservation leaves no host to reconcile. Record the
       // target's cut so later authentication or quota proof can re-admit it.
-      await parkProviderTarget(pipeline, attempt, detail, ports,
-        error instanceof ProjectAccountRefusedError ? error : undefined);
+      await parkProviderTarget(pipeline, attempt, detail, ports);
     } else {
       if (attempt.launchId) {
         const launch = ports.spawnReceipt(attempt.launchId);
@@ -11196,7 +11175,7 @@ async function tickRunStage(
       const wait = attempt.providerWait;
       if (readiness === "signed-out" && wait?.turnTs === 0 && wait.switchedAccountId
         && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId)
-        await parkProviderTarget(pipeline, attempt, detail, ports, undefined, { kind: "signed-out", engine });
+        await parkProviderTarget(pipeline, attempt, detail, ports, { kind: "signed-out", engine });
       else await park(pipeline, detail, attempt, readiness === "signed-out" ? { kind: "signed-out", engine } : undefined);
       return;
     }
