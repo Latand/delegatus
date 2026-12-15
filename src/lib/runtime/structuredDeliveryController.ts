@@ -953,7 +953,11 @@ export async function bindStructuredDeliveryQueue(
   // seats instead of attempting competing recovery and terminalizing them.
   let startupPending = dependencies.deferStartupWork === true;
   let startupRecoveryReady = !startupPending;
-  const startupRecipientGuards = new Map<string, () => void>();
+  const startupRecipientGuards = new Map<string, {
+    check: () => void;
+    refreshForRetry?: () => Promise<void>;
+    stale?: boolean;
+  }>();
   let deferredStartupConversations = new Set<string>();
   let deferUnselected = false;
   const pipelineDeferred = async (id: string) => {
@@ -989,8 +993,14 @@ export async function bindStructuredDeliveryQueue(
       id => lookup.canonicalConversationId(id as ViewerConversationId));
   };
   const authorizeAccountDispatch = (conversationId: string) => {
-    try { startupRecipientGuards.get(conversationId)?.(); }
-    catch { throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch"); }
+    const guard = startupRecipientGuards.get(conversationId);
+    if (guard) {
+      try { guard.check(); guard.stale = false; }
+      catch {
+        guard.stale = true;
+        throw new StructuredDispatchDeferredError("recipient startup authority changed before dispatch");
+      }
+    }
     assertPipelineTurnAllowed(conversationId, registry);
     const conversation = registry.conversation(conversationId as ViewerConversationId);
     try {
@@ -1191,8 +1201,17 @@ export async function bindStructuredDeliveryQueue(
         return !Number.isFinite(accepted) || accepted >= Date.parse(hold.since);
       },
       terminalTurn: (conversationId) => registry.conversation(conversationId as ViewerConversationId)?.turn.state === "terminal",
-      deferTarget: async (conversationId) => hostResolver(registry, hosts)(conversationId) === null
-        && (startupPending || await pipelineDeferred(conversationId) && hostResolver(registry, hosts)(conversationId) === null),
+      deferTarget: async (conversationId) => {
+        // An attached host skips recovery. Renew a refused startup proof
+        // here, before dispatch, while the conversation lane owns the retry.
+        const guard = startupRecipientGuards.get(conversationId);
+        if (guard?.stale && guard.refreshForRetry && hostResolver(registry, hosts)(conversationId)) {
+          try { await guard.refreshForRetry(); }
+          catch { /* The final guard still holds the original admission. */ }
+        }
+        return hostResolver(registry, hosts)(conversationId) === null
+          && (startupPending || await pipelineDeferred(conversationId) && hostResolver(registry, hosts)(conversationId) === null);
+      },
       canRecoverDeferredTarget: async (conversationId) => (startupRecoveryReady || startupPending)
         && !await pipelineDeferred(conversationId),
       reconfigureCancelled: (effect) => registry.reconfigureCancelled(effect.conversationId as ViewerConversationId, effect.operationId),
@@ -1770,7 +1789,7 @@ export async function bindStructuredDeliveryQueue(
         const prepared = await prepareStructuredStartupRecipient(registry, conversation.id, undefined, admission.operationId);
         prepared.admissionGuard();
         startupAdmission = prepared;
-        startupRecipientGuards.set(conversation.id, prepared.admissionGuard);
+        startupRecipientGuards.set(conversation.id, { check: prepared.admissionGuard, refreshForRetry: prepared.refreshForRetry });
       }
       /* Startup holds this row until its restart cut evidence is decided:
          the message stays queued and recovery is asked again. Recovery
@@ -1795,7 +1814,9 @@ export async function bindStructuredDeliveryQueue(
         requestDeliveryDrain: requestDrain,
       });
       if (startupPending && recovered?.admissionGuard && (recovered.spawned || recovered.reconnected)) {
-        startupRecipientGuards.set(conversation.id,recovered.admissionGuard);
+        startupRecipientGuards.set(conversation.id, {
+          check: recovered.admissionGuard, refreshForRetry: startupRecipientGuards.get(conversation.id)?.refreshForRetry,
+        });
       }
       return recovered?.spawned === true || recovered?.reconnected === true;
     },
