@@ -42,7 +42,7 @@ export function DecisionQuestionLinks({ question }: { question: PrototypeQuestio
     className="mb-2 flex min-h-11 items-center rounded-control px-2 text-ui text-accent underline [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">{link.label}</a>)}</>;
 }
 
-export function DecisionQuestions({ questions, answers, open, onSelect, boxed = true, columns = 1 }: {
+export function DecisionQuestions({ questions, answers, open, onSelect, boxed = true, columns = 1, heading = true }: {
   questions: readonly PrototypeQuestion[];
   /** The decision's answers once there is one, else the draft's. */
   answers: readonly PrototypeAnswer[];
@@ -53,6 +53,9 @@ export function DecisionQuestions({ questions, answers, open, onSelect, boxed = 
   boxed?: boolean;
   /** Questions side by side where the card has room for two. */
   columns?: 1 | 2;
+  /** Off where the host's own title is the one question: its options stand
+      straight under it, and the group keeps the question as its name. */
+  heading?: boolean;
 }) {
   const { t } = useLocale();
   const closed = !open;
@@ -76,21 +79,24 @@ export function DecisionQuestions({ questions, answers, open, onSelect, boxed = 
       const checked = index === "other" ? Boolean(answer?.other) : Boolean(answer?.options.includes(index));
       return <button key={index} type="button" role={question.multiple ? "checkbox" : "radio"} aria-checked={checked} disabled={!open}
         {...(index === "other" ? { "data-prototype-other": question.id } : { "data-prototype-option": `${question.id}:${index}` })}
-        className={`flex ${row} w-full items-start gap-2 rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${checked ? "border-accent/50 bg-accent-soft text-accent" : closed ? "border-transparent bg-transparent text-muted opacity-60" : "border-border bg-canvas text-primary enabled:hover:border-accent/45"}`}
+        className={`flex ${row} w-full items-center rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${checked ? "border-accent/50 bg-accent-soft text-accent" : closed ? "border-transparent bg-transparent text-muted opacity-60" : "border-border bg-canvas text-primary enabled:hover:border-accent/45"}`}
         {...(question.multiple ? {} : { tabIndex: checked || (!answer?.other && !answer?.options.length && index === 0) ? 0 : -1, onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => open && stepAnswer(event, question, index === "other" ? question.options.length : index) })}
         onClick={() => onSelect(question.id, index)}>
-        <span aria-hidden data-prototype-mark="" className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center ${question.multiple ? "rounded-sm" : "rounded-full"} border ${checked ? "border-accent bg-accent text-white" : "border-border bg-sunken"}`}>{checked ? <Check className="h-3.5 w-3.5" /> : null}</span>
-        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+        {/* The row centres this block while it is shorter than the row, so a one-line option sits in the middle; a wrapped one fills the row and starts at the top. The mark sits in a box one line tall, so the block is as tall as the words and the mark stays level with the first line. */}
+        <span className="flex min-w-0 flex-1 items-start gap-2">
+        <span className="flex h-[1lh] shrink-0 items-center"><span aria-hidden data-prototype-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center ${question.multiple ? "rounded-sm" : "rounded-full"} border ${checked ? "border-accent bg-accent text-white" : "border-border bg-sunken"}`}>{checked ? <Check className="h-3.5 w-3.5" /> : null}</span></span>
+        <span data-prototype-label="" className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           {label}
           {/* The card is narrow: the mark follows the text, so the text keeps the row's whole width. */}
           {recommended && !boxed ? <>{" "}<span data-prototype-recommended="" className="inline-block whitespace-nowrap rounded-full bg-sunken px-1.5 py-0.5 align-middle text-caption font-semibold text-secondary">{t("proto.q.recommended")}</span></> : null}
         </span>
         {recommended && boxed ? <span data-prototype-recommended="" className="shrink-0 self-start whitespace-nowrap rounded-full bg-sunken px-1.5 py-0.5 text-caption font-semibold text-secondary">{t("proto.q.recommended")}</span> : null}
+        </span>
       </button>;
     };
     return <fieldset key={question.id} data-prototype-question={question.id} {...(skipped ? { "data-prototype-question-skipped": "" } : {})} className={`m-0 min-w-0 ${boxed ? "rounded-control border border-border bg-card p-3" : "border-0 p-0"}`}>
       <legend className="sr-only">{question.text}</legend>
-      <div className={`${boxed ? "mb-2" : "mb-1.5"} flex items-start gap-1.5`}><span data-prototype-question-number="" className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm bg-sunken text-caption font-bold">{at + 1}</span><p className="m-0 min-w-0 flex-1 text-ui font-semibold text-primary [overflow-wrap:anywhere]">{question.text}</p></div>
+      {heading ? <div className={`${boxed ? "mb-2" : "mb-1.5"} flex items-start gap-1.5`}><span data-prototype-question-number="" className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-sm bg-sunken text-caption font-bold">{at + 1}</span><p className="m-0 min-w-0 flex-1 text-ui font-semibold text-primary [overflow-wrap:anywhere]">{question.text}</p></div> : null}
       <DecisionQuestionLinks question={question} />
       {question.multiple && !closed && !skipped ? <p data-prototype-hint="" className={`m-0 ${boxed ? "mb-2" : "mb-1.5"} text-label text-muted`}>{t("proto.q.multiple")}</p> : null}
       <div role={question.multiple ? "group" : "radiogroup"} aria-label={question.text} className={`flex flex-col ${boxed ? "gap-1.5" : "gap-1"} ${skipped && open ? "opacity-60" : ""}`}>
@@ -99,10 +105,12 @@ export function DecisionQuestions({ questions, answers, open, onSelect, boxed = 
       </div>
       {(open || skipped) && question.skippable !== false ? <button type="button" role="checkbox" aria-checked={skipped} disabled={!open} data-prototype-question-skip={question.id}
         aria-label={t(skipped ? "proto.q.skippedOne" : "proto.q.skipOneAria")} title={t(skipped ? "proto.q.skippedOne" : "proto.q.skipOneAria")}
-        className={`mt-1.5 flex ${row} w-full items-start gap-2 rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${skipped ? "border-strong bg-sunken font-semibold text-primary" : "border-dashed border-border bg-transparent text-secondary enabled:hover:border-accent/45"}`}
+        className={`mt-1.5 flex ${row} w-full items-center rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${skipped ? "border-strong bg-sunken font-semibold text-primary" : "border-dashed border-border bg-transparent text-secondary enabled:hover:border-accent/45"}`}
         onClick={() => onSelect(question.id, "skip")}>
-        <span aria-hidden data-prototype-skip-mark="" className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border ${skipped ? "border-strong bg-strong text-white" : "border-border bg-sunken"}`}>{skipped ? <SkipForward className="h-3.5 w-3.5" /> : null}</span>
-        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{t(closed ? "proto.q.skippedOne" : skipped ? "proto.q.skippedPending" : "proto.q.skipOne")}</span>
+        <span className="flex min-w-0 flex-1 items-start gap-2">
+        <span className="flex h-[1lh] shrink-0 items-center"><span aria-hidden data-prototype-skip-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border ${skipped ? "border-strong bg-strong text-white" : "border-border bg-sunken"}`}>{skipped ? <SkipForward className="h-3.5 w-3.5" /> : null}</span></span>
+        <span data-prototype-label="" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{t(closed ? "proto.q.skippedOne" : skipped ? "proto.q.skippedPending" : "proto.q.skipOne")}</span>
+        </span>
       </button> : null}
     </fieldset>;
   });

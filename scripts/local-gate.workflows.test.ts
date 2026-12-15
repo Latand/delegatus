@@ -13,6 +13,18 @@ function read(name: string) {
     concurrency: { "cancel-in-progress": boolean | string };
   };
 }
+test("performance evidence is published only by release jobs and PR calibration has read-only credentials", () => {
+  const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/candidate-performance.yml"), "utf8")) as {
+    on: { push: object; workflow_dispatch: { inputs: { revision: { required: boolean } } } };
+    jobs: Record<string, { permissions: object; concurrency: { "cancel-in-progress": boolean }; "timeout-minutes": number }>;
+  };
+  expect(workflow.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
+  expect(workflow.on.workflow_dispatch.inputs.revision.required).toBeTrue();
+  expect(workflow.jobs.measure).toMatchObject({ permissions: { contents: "read", actions: "read", checks: "write" },
+    concurrency: { "cancel-in-progress": false }, "timeout-minutes": 150 });
+  expect(workflow.jobs["dry-run"]?.permissions).toEqual({ contents: "read" });
+  expect(workflow.jobs["dry-run"]?.concurrency["cancel-in-progress"]).toBeTrue();
+});
 test("Docker publishing stays on main and tags; PR scope admits image inputs and rejects unrelated paths", () => {
   const docker = read("docker-image.yml");
   expect(docker.on.push).toEqual({ branches: ["main"], tags: ["v*"] });
@@ -24,7 +36,12 @@ test("Docker publishing stays on main and tags; PR scope admits image inputs and
   expect(docker.jobs.build?.needs).toBe("scope");
   expect(docker.jobs.build?.if).toBe("${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.build == 'true') }}");
   for (const file of ["Dockerfile", ".dockerignore", "package.json", "bun.lock", "patches/dependency.patch", "src/runtime-host/main.ts", "src/app/page.tsx", "public/icon.svg", "bin/cli.mjs", "scripts/published-image-entrypoint.sh", "scripts/build-mcp.ts", "vendor/connector/index.js", "landing/site/demo/taskIcons.json", "scripts/demo-capture-browser.cjs", ".env.production", ".postcssrc.json", ".github/workflows/docker-image.yml", "scripts/local-gate.ts"]) expect(isImageInput(file), file).toBeTrue();
-  for (const file of ["CONTRIBUTING.md", "docs/guide.md", ".githooks/pre-commit", "scripts/audit-with-retry.sh"]) expect(isImageInput(file), file).toBeFalse();
+  for (const file of ["CONTRIBUTING.md", "docs/guide.md", ".githooks/pre-commit"]) expect(isImageInput(file), file).toBeFalse();
+  const imageRecipe = readFileSync(path.join(root, "Dockerfile"), "utf8");
+  expect(imageRecipe).toContain("COPY --from=build /app/scripts ./scripts");
+  expect(imageRecipe).toContain("COPY --from=build /app/.githooks/pre-push ./.githooks/pre-push");
+  expect(isImageInput("scripts/local-gate-capabilities.json")).toBeTrue();
+  expect(isImageInput(".githooks/pre-push")).toBeTrue();
   expect(docker.jobs.build!["timeout-minutes"]).toBe("${{ github.event_name == 'pull_request' && 45 || 360 }}");
   expect(docker.concurrency["cancel-in-progress"]).toBe("${{ github.ref_type != 'tag' }}");
   const build = docker.jobs.build!.steps!.find(step => step.name === "Publish both architectures")!;

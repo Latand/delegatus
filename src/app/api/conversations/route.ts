@@ -35,6 +35,7 @@ async function workspaceGET(request: Request): Promise<Response> {
   const hiddenIds = new Set(deputies?.conversationIds ?? []);
   const source = filterWorkspaceRows(requestWorkspaceScope(request), conversationCatalogSnapshot()).filter((entry) => !hiddenPaths.has(entry.path));
   const hydrateSearchText = (entry: (typeof source)[number]) => {
+    if (entry.engine === "opencode") return entry;
     const text = searchTextForTranscript(entry.path, entry.size, entry.engine);
     return {
       ...entry,

@@ -1,8 +1,10 @@
+import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { stateWriteHealth } from "@/lib/state/diskFull";
 import { filesReadSummary } from "@/lib/filesReadSummary";
-import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices } from "@/lib/prototypeReview/read";
+import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices, withNoticeTimers } from "@/lib/prototypeReview/read";
+import { runsElsewhere } from "@/lib/links/linked";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -12,7 +14,6 @@ import { NextResponse } from "next/server";
 
 import { listFilesWithProjectCatalog, pinnedPathsFor } from "@/lib/scanner";
 import { ctxFor } from "@/lib/scanner/context";
-import { overlayOperatorAsks } from "@/lib/asks/overlay";
 import { overlayAttentionDismissals } from "@/lib/attention/dismissals";
 import { overlayAttentionRoutes, productionRoutingSources } from "@/lib/attention/routeOverlay";
 import { waitingRoundIds } from "@/lib/attention/routing";
@@ -64,6 +65,8 @@ import { readStorageIncidents } from "@/lib/state/durability";
 import { filesResponseDependencies } from "./dependencies";
 
 interface FilesRouteDependencies {
+  /** Selected by the HTTP boundary before entering the projection cache. */
+  secretRequestNotices?: FilesResponse["secretRequestNotices"];
   /** Transport encoding runs on the owned projected values, before JSON. */
   encode?: (data: FilesResponse) => { body: string; etag: string };
   listFilesWithProjectCatalog: (
@@ -392,7 +395,8 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     const placeholder = {
       path: parentPath,
       root: parentConversation.engine === "codex" ? "codex-sessions" as const
-        : parentConversation.engine === "copilot" ? "copilot-sessions" as const : "claude-projects" as const,
+        : parentConversation.engine === "copilot" ? "copilot-sessions" as const
+          : parentConversation.engine === "antigravity" ? "antigravity-sessions" as const : "claude-projects" as const,
       name: rootPath ? path.relative(rootPath, parentPath) : path.basename(parentPath),
       /* Cross-project lineage stub: the foreign parent groups under ITS owning
          project (ownership → canonical cwd → profile hint), falling back to
@@ -487,7 +491,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     });
   }
   for (const file of files) {
-    if (file.engine !== "claude" && file.engine !== "codex" && file.engine !== "copilot") continue;
+    if (file.engine !== "claude" && file.engine !== "codex" && file.engine !== "copilot" && file.engine !== "antigravity") continue;
     if (file.spawn) continue;
     const conversation = conversationForPath(file.path);
     if (!conversation || conversation.engine !== file.engine) continue;
@@ -947,10 +951,6 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      with the reason it would otherwise flag. */
   overlayAttentionDismissals(projected.files);
   markTiming("files-attention-dismissals");
-  /* "Asks you" (docs/research/attention-classifier.md §7): the newest ask the
-     classifier recorded for each conversation. */
-  overlayOperatorAsks(projected.files);
-  markTiming("files-operator-asks");
   const finished = finishedWorkIndex(boardTasks, terminalPipelines, seatIdentityResolver(conversationLookup.canonicalConversationId), [], terminalOwnershipComplete);
   /* The task column receives the same terminal ownership projection as the
      conversation card. Visible pipelines may omit a closed or archived owner,
@@ -1048,8 +1048,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),
   )];
+  const publicPipelines = pipelines.map(publicProvisioningPipeline);
   const summary = new URL(request.url).searchParams.get("view") === "summary"
-    ? filesReadSummary(projected.flows, pipelines) : null;
+    ? filesReadSummary(projected.flows, publicPipelines) : null;
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
   const data = {
     files: projected.files,
@@ -1061,7 +1062,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     ...(crownedProjects.length ? { crownedProjects } : {}),
     ...(Object.keys(projectCwds).length ? { projectCwds } : {}),
     flows: summary?.flows ?? projected.flows,
-    pipelines: summary?.pipelines ?? pipelines,
+    pipelines: summary?.pipelines ?? publicPipelines,
     ...(summary ? { readProjection: "board-summary" as const } : {}),
     workflows,
     /* A review's choice and comment belong to its project. This read has no
@@ -1069,7 +1070,9 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
        without them; the route keeps that answer in a scope of its own. */
     ...(agentRead
       ? { tasks: withoutPrototypeReviews(boardTasks) }
-      : { tasks: summarizedTasks, prototypeReviewNotices: prototypeReviewNotices(boardTasks, seatDecisions), ...(seatDecisions.length ? { seatDecisions } : {}) }),
+      /* The notices hold the forms this installation answers, as the decisions read does. */
+      : { tasks: summarizedTasks, prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
+    ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */
     workLinks: workLinksForBoard(pipelines, boardTasks),

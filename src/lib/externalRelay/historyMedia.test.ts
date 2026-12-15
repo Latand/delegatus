@@ -1,3 +1,4 @@
+import { relayReply } from "./request.fixture";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -48,7 +49,7 @@ function request(role: Role, size = 77): ExternalRelayRequest {
 }
 function paired(origin: string, engine = "claude", ownerTier = true): PairedRelay {
   return { id: "history_fixture", origin, api_base: `${origin}/api/relay/v1`, name: "Fixture", description: "", credential: "x".repeat(43),
-    owner: { namespace: "test", id: "owner", display_name: "Owner", handle: null }, pairedAt: "2026-10-06T12:00:00Z", paused: false,
+    owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: "2026-10-06T12:00:00Z", paused: false,
     features: ["relay_media_in", "relay_history_media"], limits: { max_wait_s: 25, max_response_bytes: 1048576, max_answer_chars: 4000 },
     targets: [{ ...newTargetSettings({ target_id: "target", name: "Fixture", answered_by: "install", fallback: "service" }),
       engine, model: "fixture", ownerTier, memberLimitPerHour: null }] } as PairedRelay;
@@ -62,7 +63,7 @@ for (const role of ["owner", "group", "guest"] as const) {
     expect(validateMediaInput(parsed).map(media => media.ref)).toEqual(["photo_3", "photo_0", "photo_2", "photo_1"]);
     expect(requestSchema.parse(parsed)).toEqual(parsed);
     expect(admittedSeedMedia(parsed, { seed_media_refs: ["photo_1"] })).toBe(true);
-    expect(ownerTierFor({ ownerTier: true }, parsed) !== null).toBe(role !== "group");
+    expect(ownerTierFor({ ownerTier: true }, parsed) !== null).toBe(role === "owner");
     expect(callableTools(parsed)).toEqual([]);
     const hostile = structuredClone(parsed); hostile.input.conversation[3]!.author.key = "other";
     expect(ownerTierFor({ ownerTier: true }, hostile)).toBeNull();
@@ -112,7 +113,7 @@ for (const role of ["owner", "group", "guest"] as const) {
 async function runnerCase(role: Role, engine: "claude" | "codex" | "codex-cloud", mode: "valid" | "overflow" | "unnegotiated" | "no_history_feature" | "lease_lost" | "bad_bytes" = "valid", chain = false) {
   const bytes = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).png().toBuffer();
   const raw = request(role, bytes.length);
-  const downloads: string[] = [], completions: unknown[] = [], prompts: string[] = [];
+  const downloads: string[] = [], completions: unknown[] = [], prompts: string[] = [], contexts: (string | undefined)[] = [];
   const paths: string[] = [];
   const server = await startTestRelay((req, body) => {
     if (req.url?.includes("/media/")) {
@@ -145,14 +146,21 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
 `); fs.chmodSync(command, 0o700);
   const inspect = (prompt: string, live = true) => {
     prompts.push(prompt);
+    const contextFile = prompt.match(/<relay_context_file>\n("(?:\\.|[^"\\])*")\n<\/relay_context_file>/)?.[1];
+    contexts.push(contextFile ? fs.readFileSync(JSON.parse(contextFile) as string, "utf8") : undefined);
     if (!prompt.includes("<inbound_media>")) return;
     const media = JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!) as { ref: string; local_path?: string }[];
     for (const item of media) if (item.local_path) { paths.push(item.local_path); if (live) expect(fs.readFileSync(item.local_path)).toEqual(bytes); }
   };
+  let ownerLaunches = 0;
   const ports: OwnerRunPorts = {
-    launch: async body => { inspect(String(body.prompt)); return { status: 202, body: { conversationId: "conversation_history" } }; },
+    launch: async body => {
+      ownerLaunches++;
+      inspect(String(body.prompt));
+      return { status: 202, body: { conversationId: "conversation_history" } };
+    },
     continue: async (turn, prompt) => { inspect(prompt); return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done." }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
   };
   let cloudCalls = 0;
   const run = async (input: ExternalRelayRequest) => {
@@ -165,8 +173,60 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
     }
     return result;
   };
-  return { raw, downloads, completions, prompts, paths, run, cloudCalls: () => cloudCalls, close: server.close };
+  return { raw, downloads, completions, prompts, contexts, paths, run, cloudCalls: () => cloudCalls, ownerLaunches: () => ownerLaunches, close: server.close };
 }
+
+for (const role of ["group", "owner"] as const) for (const invocation of ["mention", "reply"] as const)
+  test(`${role}: a photo on a group ${invocation} reaches the relay model`, async () => {
+    const f = await runnerCase(role, "claude");
+    const request = f.raw, parent = request.input.conversation[0]!, trigger = request.input.conversation[3]!;
+    request.features = ["requester_context", "relay_media_in", "relay_owner_tools"];
+    request.input.request_text = invocation === "mention" ? "@fixturebot" : null;
+    trigger.text = request.input.request_text ?? "";
+    trigger.reply_to = invocation === "reply" ? parent.id : null;
+    request.input.conversation = [trigger];
+    if (invocation === "reply") {
+      delete parent.media;
+      parent.author = { key: "assistant", name: "Fixture", self: true };
+      request.input.conversation.unshift(parent);
+    }
+    if (role === "group") request.input.tools = [{
+      name: "owner_history_lookup", summary: "Read owner history", audience: "owner", mode: "direct",
+      effect: "read", parameters: { type: "object" },
+    }];
+
+    try {
+      const result = await f.run(request);
+      expect(result).toMatchObject({ outcome: "answered" });
+      expect(f.completions).toEqual([result]);
+      expect(f.downloads).toEqual(["photo_3"]);
+      expect(f.paths).toHaveLength(1);
+      expect(f.ownerLaunches()).toBe(role === "owner" ? 1 : 0);
+      if (role === "group") expect(f.prompts.join()).not.toContain("owner_history_lookup");
+    } finally { await f.close(); }
+  }, 30_000);
+
+test("a photo with conflicting owner requester metadata is refused without exposing owner tools", async () => {
+  const f = await runnerCase("owner", "claude");
+  const request = f.raw;
+  request.features = ["requester_context", "relay_media_in", "relay_owner_tools"];
+  request.input.request_text = "@fixturebot";
+  const trigger = request.input.conversation[3]!;
+  trigger.text = "@fixturebot";
+  trigger.author.key = "different_sender";
+  request.input.conversation = [trigger];
+  request.input.tools = [{ name: "owner_history_lookup", summary: "Read owner history", audience: "owner", mode: "direct",
+    effect: "read", parameters: { type: "object" } }];
+  try {
+    expect(callableTools(request)).toEqual([]);
+    const result = await f.run(request);
+    expect(result).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+    expect(f.downloads).toEqual([]);
+    expect(f.paths).toEqual([]);
+    expect(f.ownerLaunches()).toBe(0);
+    expect(f.prompts).toEqual([]);
+  } finally { await f.close(); }
+}, 30_000);
 
 for (const role of ["owner", "group", "guest"] as const) for (const engine of ["claude", "codex", "codex-cloud"] as const)
   test(`${role}/${engine}: real runner preserves item refs, markers and download authority`, async () => {
@@ -228,8 +288,9 @@ for (const role of ["owner", "group"] as const) for (const engine of ["claude", 
       next.input.respond_to = "message_5";
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads).toEqual(["photo_3", "photo_0", "photo_2", "photo_1", "photo_5", "photo_4"]);
-      expect(f.prompts[1]).not.toContain('"id":"message_1"');
-      expect(f.prompts[1]).not.toContain('"ref":"photo_1"');
+      expect(f.prompts[1]!.includes('"id":"message_1"')).toBe(role === "owner");
+      const inbound = f.prompts[1]!.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!;
+      expect(inbound).not.toContain('"ref":"photo_1"');
       const record = readConversations()[0]!; expect(record.seen).toContain("message_5"); resetConversation(record);
       next.request_id = "history_after_reset";
       expect((await f.run(next))?.outcome).toBe("answered");
@@ -248,12 +309,17 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
     if (contextFile) {
       f.raw.input.instructions = "C".repeat(16000);
       f.raw.input.owner_instructions = "D".repeat(16000);
+    } else {
+      const older = f.raw.input.conversation[2]!;
+      f.raw.input.conversation.splice(3, 0, ...Array.from({ length: 10 }, (_, i) => ({
+        ...older, id: `recent_${i}`, sent_at: `2026-10-06T12:00:02.${i + 1}Z`, text: "Recent context", media: undefined,
+      })));
     }
     const rows = (prompt: string) => JSON.parse(prompt.split("<conversation>\n")[1]!.split("\n</conversation>")[0]!) as ExternalRelayRequest["input"]["conversation"];
-    const assertLinks = (prompt: string) => {
+    const assertLinks = (prompt: string, context?: string) => {
       expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
       expect(prompt.includes("<relay_context_file>")).toBe(contextFile);
-      const sent = rows(prompt);
+      const sent = rows(contextFile ? context! : prompt);
       for (const message of f.raw.input.conversation) {
         const row = sent.find(row => row.id === message.id)!;
         expect(row).toBeDefined();
@@ -262,7 +328,9 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
         expect(row.sent_at).toBe(message.sent_at);
         expect(row.reply_to).toBe(message.reply_to);
       }
-      expect(sent.find(row => row.id === "message_1")!.text).toBe("[Earlier text omitted; attachments retained]");
+      expect(sent.find(row => row.id === "message_1")!.text).toBe(contextFile
+        ? f.raw.input.conversation.find(message => message.id === "message_1")!.text
+        : "[Earlier text omitted; attachments retained]");
     };
     try {
       requestSchema.parse(f.raw);
@@ -271,13 +339,13 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
       expect(first).toEqual(["photo_3", "photo_0", "photo_2", "photo_1"]);
       const firstSeen = readConversations()[0]!.seen;
       const next = structuredClone(f.raw); next.request_id = "history_trim_next";
-      next.input.conversation.push({ ...next.input.conversation[3]!, id: "message_4", reply_to: "message_3", media: undefined, text: "Continue." });
+      next.input.conversation.push({ ...next.input.conversation.at(-1)!, id: "message_4", reply_to: "message_3", media: undefined, text: "Continue." });
       next.input.respond_to = "message_4";
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads.slice(first.length).filter(ref => first.includes(ref))).toEqual([]);
       expect(f.downloads).toEqual(first);
-      assertLinks(f.prompts[0]!);
-      expect(firstSeen).toEqual(expect.arrayContaining(f.raw.input.conversation.map(message => message.id)));
+      assertLinks(f.prompts[0]!, f.contexts[0]);
+      expect(firstSeen).toEqual(expect.arrayContaining(f.raw.input.conversation.filter(message => !contextFile || message.media?.length).map(message => message.id)));
       next.request_id = "history_trim_third";
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads).toEqual(first);
@@ -286,7 +354,7 @@ for (const engine of ["claude", "codex"] as const) for (const contextFile of [fa
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads.slice(first.length)).toHaveLength(4);
       expect(new Set(f.downloads.slice(first.length))).toEqual(new Set(first));
-      assertLinks(f.prompts[3]!);
+      assertLinks(f.prompts[3]!, f.contexts[3]);
       next.request_id = "history_trim_reset_again";
       expect((await f.run(next))?.outcome).toBe("answered");
       expect(f.downloads).toHaveLength(8);

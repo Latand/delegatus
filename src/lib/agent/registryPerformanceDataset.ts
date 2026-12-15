@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { STAGED_RECOVERY_PREFIX } from "@/lib/runtime/stagedRecovery";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 
 import { IDENTITY_WAVE_MIGRATION } from "./identityWaveMigration";
@@ -53,6 +54,15 @@ export interface RegistryPerformanceDatasetShape {
       its receipt the way a spawn records them. A live installation keeps one
       for most launches it ever made. Defaults to none. */
   spawnMessages?: number;
+  startupCensus?: {
+    archived: number;
+    failedDead: number;
+    failedUnhosted: number;
+    closedStaged: number;
+    live: number;
+    idle: number;
+    unhosted: number;
+  };
 }
 
 /** Retained census used for managed-update qualification. */
@@ -115,6 +125,8 @@ export interface RegistryPerformanceDataset {
   /** Delivery ids whose evidence a release must never archive or rewrite. */
   pendingDeliveryIds: string[];
   uncertainDeliveryIds: string[];
+  /** Open deliveries addressed to a synthetic worker that stays live. */
+  livingRecipientDeliveryIds: string[];
   /** Grant-bearing rows a writer touches, with their expected effective lists. */
   grantSubjects: Array<{ collection: "entries" | "receipts"; key: string; servers: string[] }>;
   /** Operation ids of cold and hot deliveries, for keyed lookups. */
@@ -131,6 +143,8 @@ export interface RegistryPerformanceDatasetOptions {
   /** Where the transcripts go: a Codex sessions directory in a sandboxed home.
       Without one every path is invented and nothing is written. */
   sessionsRoot?: string;
+  /** Address two held and two uncertain deliveries to the newest worker. */
+  openDeliveriesToWorker?: boolean;
 }
 
 const ROOT_GRANT = ["viewer", "telegram"];
@@ -213,6 +227,10 @@ export function buildRegistryPerformanceDataset(
     for (let index = total - 1; index >= 0 && picked.size < wanted; index--) if (claims(index % count)) picked.add(index);
     return picked;
   };
+  const census = shape.startupCensus;
+  if (census && Object.values(census).reduce((total, count) => total + count, 0) !== shape.entries) {
+    throw new Error("startup census counts must cover the entry collection");
+  }
   const activeIndexes = newestClaiming(shape.entries, shape.activeEntries + shape.workers);
   const workerIndexes = new Set([...activeIndexes].sort((left, right) => right - left).slice(0, shape.workers));
   const outstandingIndexes = newestClaiming(shape.receipts, shape.outstandingReceipts);
@@ -262,6 +280,47 @@ export function buildRegistryPerformanceDataset(
       file.conversations[conversationId(index)]!.turn = { state: "busy", source: "lifecycle", terminalAt: null, observedAt: new Date(seededAt).toISOString() };
     }
   }
+  if (census) {
+    file.conversations[conversationId(2)]!.agentRole = "merger";
+    const checkout = file.entries[`codex:${uuid(2)}`]!;
+    checkout.claimEpoch = 1;
+    checkout.hostExitProcess = { pid: 2_147_483_647, startIdentity: "synthetic-start", bootEpoch: "synthetic-boot" };
+    const ends = [census.archived, census.failedDead, census.failedUnhosted, census.closedStaged, census.live, census.idle]
+      .map((_, index, counts) => counts.slice(0, index + 1).reduce((sum, count) => sum + count, 0));
+    const older = new Date(seededAt - 7 * 86_400_000).toISOString();
+    for (let index = 0; index < shape.entries; index++) {
+      const censusClass = ends.findIndex(end => index < end);
+      const entry = file.entries[`codex:${uuid(index)}`]!;
+      entry.status = censusClass === 4 ? "live" : censusClass === 5 ? "idle"
+        : censusClass === 2 || censusClass === -1 ? "unhosted" : "dead";
+      entry.structuredHost = {
+        kind: "codex-app-server", endpoint: censusClass === 0 && index === 8 ? "stdio:retained" : "stdio:released",
+        process: null, eventCursor: 0, protocolVersion: "synthetic protocol metadata ".repeat(64),
+        writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [],
+      };
+      if (censusClass < 1 || censusClass > 3) continue;
+      const launchId = `census-launch-${index}`;
+      entry.pendingAction = "spawn";
+      entry.structuredHostOperationId = launchId;
+      file.receipts[launchId] = {
+        ...structuredClone(receipt), launchId, conversationId: conversationId(index), transport: "structured",
+        key: entry.key, artifactPath: entry.artifactPath, state: censusClass === 3 ? "path-pending" : "failed",
+        cwd: entry.cwd, createdAt: older, admissionOwner: null,
+        ...(censusClass === 3 ? { error: STAGED_RECOVERY_PREFIX + JSON.stringify({
+          phase: "uncertain", startedAt: Date.parse(older), checks: 5, nextTryAt: Date.parse(older),
+          reason: "synthetic closed stage", stopped: true,
+        }) } : { failureRepairState: "handled" as const }),
+      };
+      if (censusClass === 3) file.memberships[conversationId(index)] = [{
+        conversationId: conversationId(index), kind: "pipeline", containerId: "census-closed-pipeline", role: "builder",
+        slot: "build", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null, createdAt: older,
+      }];
+    }
+    file.memberships[conversationId(7)] = [{
+      conversationId: conversationId(7), kind: "pipeline", containerId: "census-read-fenced", role: "builder",
+      slot: "build", stageId: "build", stageOrder: 0, round: 1, parentConversationId: null, createdAt: older,
+    }];
+  }
   const grantSubjects: RegistryPerformanceDataset["grantSubjects"] = [];
   for (let index = 0; index < shape.receipts; index++) {
     const launchId = `performance-launch-${index}`;
@@ -287,6 +346,7 @@ export function buildRegistryPerformanceDataset(
       delegationDepth: isRoot(target) ? 0 : 1,
       parentConversationId: isRoot(target) ? null : conversationId(contradicted ? rootOf(target) + every : rootOf(target)),
       telegramSeatGrant: claims(target),
+      deployGrant: null,
       launchProfile: {
         ...emptyLaunchProfile({ cwd: `/repo/project-${target % shape.projects}` }),
         title: `Synthetic launch ${index}`,
@@ -303,6 +363,9 @@ export function buildRegistryPerformanceDataset(
   const ownerTemplate = source.deliveryOperationOwners[heldTemplate.command.operationId]!;
   const pendingDeliveryIds: string[] = [];
   const uncertainDeliveryIds: string[] = [];
+  const livingRecipientDeliveryIds = new Set<string>();
+  // The worker-kill control takes the oldest worker. Use the newest one here.
+  const livingIndex = options.openDeliveriesToWorker ? workerIndexes.values().next().value : undefined;
   const coldOperationIds: string[] = [];
   const hotOperationIds: string[] = [];
   const spawnMessages = Math.min(shape.spawnMessages ?? 0, shape.receipts, shape.heldDeliveries);
@@ -314,28 +377,47 @@ export function buildRegistryPerformanceDataset(
     const fromEnd = shape.heldDeliveries - index;
     const state = fromEnd <= shape.uncertainDeliveries ? "delivery-uncertain"
       : fromEnd <= shape.uncertainDeliveries + shape.pendingDeliveries ? "held" : "delivered";
+    const livingRecipient = livingIndex !== undefined && (state === "held" && pendingDeliveryIds.length < 2
+      || state === "delivery-uncertain" && uncertainDeliveryIds.length < 2);
+    const target = conversationId(livingRecipient ? livingIndex : index % count);
+    if (livingRecipient) livingRecipientDeliveryIds.add(key);
     if (state === "delivery-uncertain") uncertainDeliveryIds.push(key);
     else if (state === "held") pendingDeliveryIds.push(key);
     (state === "delivered" ? coldOperationIds : hotOperationIds).push(operationId);
     file.heldDeliveries[key] = {
       ...structuredClone(heldTemplate),
       id: key,
-      conversationId: conversationId(index % count),
+      conversationId: target,
       command: { ...structuredClone(heldTemplate.command), operationId },
       ...(index < spawnMessages ? { clientMessageId: `spawn_performance-launch-${index}` } : {}),
+      ...(livingRecipient ? {
+        runtimeConversationId: target,
+        generationId: state === "held" ? null : uuid(livingIndex),
+        assignedAt: state === "held" ? null : heldTemplate.assignedAt,
+        clientMessageId: key,
+        admissionSeq: livingRecipientDeliveryIds.size,
+      } : {}),
       text: "synthetic delivery text ".repeat(40),
       state,
     };
   }
   for (let index = 0; index < shape.deliveryOperationOwners; index++) {
     const key = operationIdOf(index);
+    const deliveryId = `performance-delivery-${index}`;
+    const reservation = file.heldDeliveries[deliveryId];
     const delivered = index < shape.heldDeliveries - shape.pendingDeliveries - shape.uncertainDeliveries
       || index >= shape.heldDeliveries;
     file.deliveryOperationOwners[key] = {
       ...structuredClone(ownerTemplate),
       command: { ...structuredClone(ownerTemplate.command), operationId: key },
-      conversationId: conversationId(index % count),
-      deliveryId: `performance-delivery-${index}`,
+      conversationId: reservation?.conversationId ?? conversationId(index % count),
+      ...(livingRecipientDeliveryIds.has(deliveryId) && reservation ? {
+        runtimeConversationId: reservation.runtimeConversationId,
+        targetGenerationId: reservation.generationId,
+        clientMessageId: reservation.clientMessageId,
+        admissionSeq: reservation.admissionSeq,
+      } : {}),
+      deliveryId,
       /* A settled owner carries the instant it settled, as settlement writes
          it: retained history ended long before the run. */
       ...(delivered
@@ -426,7 +508,7 @@ export function buildRegistryPerformanceDataset(
     const counter = new Database(filename, { readonly: true });
     const rows = counter.query<{ rows: number }, []>("SELECT COUNT(*) AS rows FROM registry_rows").get()!.rows;
     counter.close();
-    let remaining = Math.max(0, rows - shape.hotTerminalRows);
+    let remaining = census?.archived ?? Math.max(0, rows - shape.hotTerminalRows);
     while (remaining > 0) {
       const moved = store.archiveInactive(Math.min(10_000, remaining));
       if (!moved) break;
@@ -459,6 +541,7 @@ export function buildRegistryPerformanceDataset(
       workers,
       pendingDeliveryIds,
       uncertainDeliveryIds,
+      livingRecipientDeliveryIds: [...livingRecipientDeliveryIds],
       grantSubjects,
       coldOperationIds,
       hotOperationIds,

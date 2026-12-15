@@ -763,6 +763,10 @@ curate_rules {
 }
 ```
 
+A scope page lists the latest 16 direct merge sources for each rule. When
+earlier sources exist, `mergedFromCount` gives the full count. The stored
+rule and its undo history retain every source.
+
 A pass covers the project's role scopes, its project scope, the scope of
 every role on every project and the machine scope. A read of one scope
 answers its revision, size and bound; its active rules in render order, each
@@ -860,6 +864,10 @@ board card and no wake item: a pass every few hours would flood both.
 - Nothing changes for the egress checks of the MVP design (its 3.1 item 7).
 
 ### 3.8 What the window shows (slice C)
+
+> Superseded on 2026-11-20 by the levels-left, rules-right layout of
+> [the S7 build brief](redesign-2026-11/s7-build-brief.md); the role picker
+> below became one level row per role scope. The text stays as history.
 
 The existing window and the card line, with one new control.
 

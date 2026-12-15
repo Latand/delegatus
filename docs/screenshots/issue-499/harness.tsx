@@ -27,7 +27,6 @@
  */
 import { createRoot } from "react-dom/client";
 
-import { DeadHostBanner } from "@/components/runtime/DeadHostBanner";
 import { ConversationComposer } from "@/components/ConversationComposer";
 import { setLocale, translate, type Locale, type MessageKey } from "@/lib/i18n";
 import type { RuntimeSendSettings } from "@/lib/runtime/contracts";
@@ -210,9 +209,9 @@ function Shell() {
       <div className="border-b border-border p-3 text-ui text-muted" style={{ minHeight: 96 }}>
         …transcript…
       </div>
-      {/* BranchPane composition for a dead structured host: the banner owns
-          recovery while the composer's durable admission stays available. */}
-      {view === "dead" ? <DeadHostBanner file={viewerFile} /> : null}
+      {/* BranchPane composition for a dead structured host. The recovery
+          banner these frames once showed was retired on 2026-12-01: a
+          message or a settings change brings the agent back by itself. */}
       {/* The blocked view passes NO prop: the composer derives the unresolved
           block itself (issue #499 round 2) from the plane-on/no-session state. */}
       <ConversationComposer
@@ -333,9 +332,9 @@ async function drive(): Promise<void> {
     return;
   }
   if (view === "dead") {
-    /* The banner owns recovery; the composer stays live for durable text
-       admission (structured recovery), so the operator is never stranded. */
-    const banner = await waitFor(() => document.querySelector("[data-dead-host-banner]"), "dead-host banner");
+    /* The composer stays live for durable text admission (structured
+       recovery), so the operator is never stranded. */
+    const banner = document.querySelector("[data-dead-host-banner]");
     const send = await waitFor(
       () => document.querySelector<HTMLButtonElement>(`button[aria-label="${t("composer.sendToAgent")}"]`),
       "send button",
@@ -355,8 +354,8 @@ async function drive(): Promise<void> {
       view,
       lang,
       bannerVisible: Boolean(banner),
-      bannerBody: banner.querySelector("p")?.textContent ?? "",
-      recoveryActions: banner.querySelectorAll("button").length,
+      bannerBody: banner?.querySelector("p")?.textContent ?? "",
+      recoveryActions: banner?.querySelectorAll("button").length ?? 0,
       sendAriaDisabled: send.getAttribute("aria-disabled"),
       imagesOffered,
       pillVisible: Boolean(document.querySelector("[data-runtime-pill]")),

@@ -100,8 +100,11 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
         const value = state[name];
         if (value !== null && (typeof value !== "string" || !Number.isFinite(Date.parse(value)))) return null;
       }
+      if (state.lastTaskWakeAt !== undefined
+        && (!string(state.lastTaskWakeAt) || !Number.isFinite(Date.parse(state.lastTaskWakeAt)))) return null;
       if (state.wakeDecidedSince !== undefined && state.wakeDecidedSince !== null
         && (typeof state.wakeDecidedSince !== "string" || !Number.isFinite(Date.parse(state.wakeDecidedSince)))) return null;
+      if (state.quotaAlarmPending !== undefined && typeof state.quotaAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmPending !== undefined && typeof state.checkErrorAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmVersion !== undefined && (!Number.isSafeInteger(state.checkErrorAlarmVersion) || state.checkErrorAlarmVersion < 0)) return null;
       if (state.catchUpProgress !== undefined && state.catchUpProgress !== null) {
@@ -133,6 +136,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       /* Absent on every row written before reported stalls; absent keeps every
          stall ahead of the unstarted tasks. */
       if (state.reportedStalls !== undefined && (!Array.isArray(state.reportedStalls) || !state.reportedStalls.every(string))) return null;
+      if (state.reportsAcknowledged !== undefined && (!Array.isArray(state.reportsAcknowledged) || state.reportsAcknowledged.length > 64 || !state.reportsAcknowledged.every(string))) return null;
       const validWake = (wake: SeatTickOutstandingWake | null | undefined): boolean => {
         if (!wake || !string(wake.clientMessageId) || !string(wake.conversationId)
           || !integer(wake.seatEpoch) || !nullableString(wake.operationId) || !wake.commit
@@ -143,6 +147,9 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
             && (!Array.isArray(wake.commit.acknowledgmentLines) || !wake.commit.acknowledgmentLines.every(item => item && string(item.key) && string(item.line))))
           || (wake.commit.itemLines !== undefined
             && (!Array.isArray(wake.commit.itemLines) || !wake.commit.itemLines.every(item => item && string(item.version) && string(item.line))))
+          || (wake.commit.urgentLegatus !== undefined
+            && (!string(wake.commit.urgentLegatus?.project) || !string(wake.commit.urgentLegatus?.conversationId)
+              || (wake.commit.urgentLegatus.senderEpoch !== undefined && !integer(wake.commit.urgentLegatus.senderEpoch))))
           || (wake.commit.formPage !== undefined && !validFormPage(wake.commit.formPage))
           || (wake.commit.itemsShown !== undefined
             && (!Array.isArray(wake.commit.itemsShown) || !wake.commit.itemsShown.every(string)))
@@ -785,7 +792,7 @@ export class SeatTickAccounting {
       let evicted: string | null = null;
       if (retired.length >= SEAT_TICK_RETIRED_WAKE_LIMIT) {
         const index = retired.findIndex((entry) => {
-          if (entry.wake.dispatch?.state === "active") return false;
+          if (entry.wake.dispatch?.state === "active" || entry.wake.commit.urgentLegatus) return false;
           const prepared = Date.parse(entry.wake.preparedAt ?? entry.retiredAt);
           return Number.isFinite(prepared) && evictPreparedAtOrBefore !== undefined && prepared <= evictPreparedAtOrBefore;
         });

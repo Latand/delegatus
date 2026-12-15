@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterAll, beforeAll } from "bun:test";
 
-import { claimProcessTempRoot, TEST_RUN_TEMP_PREFIX } from "./src/lib/tempDirs";
+import { claimTestTempRoot } from "./src/lib/tempDirs";
 import { beginTestChildOwnership } from "./src/lib/testing/testChildren";
 import { captureProcessIdentity } from "./src/lib/processIdentity";
 import { spawn } from "node:child_process";
@@ -30,7 +30,7 @@ if (process.env.LLV_TEST_STARTUP_HOME !== os.homedir()) {
   // Keep the child's temp parent: nesting its repetition root under this
   // startup root makes Chromium's SingletonSocket exceed the Unix path limit.
   const env = { ...process.env };
-  const startup = claimProcessTempRoot(TEST_RUN_TEMP_PREFIX);
+  const startup = claimTestTempRoot();
   try {
     isolateHomes(startup.root, env);
     env.LLV_TEST_STARTUP_HOME = env[process.platform === "win32" ? "USERPROFILE" : "HOME"];
@@ -89,16 +89,16 @@ await import("./src/test-helpers/domInspect");
  * emitting `exit` or `beforeExit`. A run that is killed leaves its root, named
  * with an owned prefix, and the Viewer's sweeper removes it once it is stale.
  */
-// A launch's environment-level hooksPath outranks every fixture repository's
-// config and even affects `rev-parse --git-path hooks`. Drop launch bindings
+// A launch's hooksPath outranks fixture config, and its forge shim can
+// delegate to a fixture's Git wrapper and recurse. Drop launch bindings
 // before test modules load, including the task database a gate waited on.
 // The gate has already claimed its CPU slot; fixtures get their own bindings.
 // Keep newly generated guards in this run too.
 if (process.env.PATH) process.env.PATH = process.env.PATH.split(path.delimiter)
-  .filter(directory => !/[/\\]delegatus[/\\]agent-git-hooks[/\\]/.test(directory)).join(path.delimiter);
+  .filter(directory => !/[/\\]delegatus[/\\]agent-(?:git-hooks|forge)[/\\]/.test(directory)).join(path.delimiter);
 for (const key of Object.keys(process.env)) {
   if (/^GIT_(?:CONFIG(?:_|$)|DIR$|WORK_TREE$|COMMON_DIR$|INDEX_FILE$|OBJECT_DIRECTORY$|ALTERNATE_OBJECT_DIRECTORIES$|IMPLICIT_WORK_TREE$|GRAFT_FILE$|NO_REPLACE_OBJECTS$|REPLACE_REF_BASE$|PREFIX$|SHALLOW_FILE$)/.test(key)
-    || /^LLV_(?:AGENT_GIT_GUARD_DIR|AGENT_GIT_ORIGINAL_HOOKS|REPOSITORY_PUBLICATION_IDENTITY|STAGE_GIT_RECEIPT|STAGE_GIT_WORKTREE|GATE_CPU_PRIORITY_SOURCE|GATE_PUSH_HEAD|GATE_LANE_ID|GATE_STAGE_ID|GATE_CLOUD_CONFIG|GATE_STATE_DIR)$/.test(key)) delete process.env[key];
+    || /^LLV_(?:AGENT_GIT_GUARD_DIR|AGENT_GIT_ORIGINAL_HOOKS|AGENT_FORGE_(?:DIR|REPOSITORIES|AUDIT_FILE)|REPOSITORY_PUBLICATION_IDENTITY|STAGE_GIT_RECEIPT|STAGE_GIT_WORKTREE|GATE_CPU_PRIORITY_SOURCE|GATE_PUSH_HEAD|GATE_LANE_ID|GATE_STAGE_ID|GATE_CLOUD_CONFIG|GATE_STATE_DIR)$/.test(key)) delete process.env[key];
 }
 // Fixture repositories own their heads and settings. An enclosing publication's
 // Cloud endpoint and selectors must not reach them; Cloud tests opt in explicitly.
@@ -121,10 +121,10 @@ process.env.GIT_CONFIG_NOSYSTEM = "1";
  */
 const isolatedKeys = [...homeKeys, ...accountAliasKeys, "TMPDIR", "GIT_CONFIG_GLOBAL", "GIT_TEMPLATE_DIR", "LLV_STATE_DIR", "LLV_FIXTURE_PARENT_IDENTITY", "LLV_TEST_STARTUP_HOME"] as const;
 const inherited = Object.fromEntries(isolatedKeys.map(key => [key, process.env[key]]));
-let run: ReturnType<typeof claimProcessTempRoot> | undefined;
+let run: ReturnType<typeof claimTestTempRoot> | undefined;
 let releaseChildren: (() => Promise<void>) | undefined;
 function beginRepetition(): void {
-  run = claimProcessTempRoot(TEST_RUN_TEMP_PREFIX);
+  run = claimTestTempRoot();
   // Bun caches os.homedir() at process start. Pin account and CLI overrides
   // too, including inherited ones, before a resolver or scanner can load.
   isolateHomes(run.root, process.env);

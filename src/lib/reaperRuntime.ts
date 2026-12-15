@@ -1,4 +1,6 @@
+import { retirementDiagnostics, retirementSampleSequence } from "@/lib/agent/registryArchiveRetirement";
 import { registryLivenessRows, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -8,27 +10,33 @@ import {
   livenessProbe,
   receiptIsLive,
   staleUndeliverableHeldDeliveryIds,
+  uncertainDeliveryPastGrace,
   type AccountLivenessOptions,
   type LivenessProbe,
 } from "@/lib/agent/accountLiveness";
 import { agentRegistry, type AgentRegistry, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { forEachCooperatively } from "@/lib/cooperative";
+import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { loadFlows } from "@/lib/flows/store";
 import type { Flow } from "@/lib/flows/types";
 import {
   MIGRATION_INTENT_PROGRESS_TIMEOUT_MS,
   migrationIntentIsStale,
+  migrationIntentLastProgressAt,
   ROLLED_BACK_MIGRATION_DELIVERY_REASON,
 } from "@/lib/accounts/migration/intentLiveness";
 import { procBackend } from "@/lib/proc";
+import { processIdentityStatus } from "@/lib/processIdentity";
 import { readReaperEvidence, recordReaperEvidence, type ReaperEvidence } from "@/lib/reaperState";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
 import { runtimeHostClient } from "@/lib/runtime/client";
+import { readEvidenceWithin } from "@/lib/runtime/evidence";
+import { readTranscriptCutEvidence } from "@/lib/runtime/liveness";
 import { reconcileDeadStructuredRegistryHostsOffLoop } from "@/lib/runtime/registry";
 import { terminalizeStaleStructuredSpawns } from "@/lib/runtime/structuredSpawn";
 import { isNativeCodexSubagentTranscript } from "@/lib/scanner/codexNative";
+import { inventoryCatalogPages } from "@/lib/scanner/inventoryCatalog";
 import { scanUserAuthoredMessagesCooperatively } from "@/lib/session/reader";
 import type { FileEntry } from "@/lib/types";
 
@@ -49,14 +57,6 @@ const AUTHORSHIP_CYCLE_BUDGET_BYTES = 32 * 1024 * 1024;
 const REPORT_FILE = () => statePath("reaper-report.json");
 const JOURNAL_FILE = () => statePath("reaper-journal.ndjson");
 const ROTATE_BYTES = 4 * 1024 * 1024;
-
-function hasViewerWorkerLaunchPrompt(snapshot: ReturnType<AgentRegistry["snapshot"]>, pathname: string): boolean {
-  return registryRowsMatching(snapshot, "receipts", "artifactPath", pathname).some((receipt) =>
-    receipt.purpose === "launch"
-    && receipt.artifactPath === pathname
-    && receipt.launchProfile.role === "worker"
-    && receipt.state === "completed");
-}
 
 function viewerFlowMessageAllowance(flows: Flow[], pathname: string): number {
   let count = 0;
@@ -118,10 +118,11 @@ function viewerNativeSubagentAllowance(file: FileEntry | undefined): number {
 }
 
 async function authorshipEvidence(
-  snapshot: ReturnType<AgentRegistry["snapshot"]>,
+  registry: AgentRegistry,
   flows: Flow[],
   files: FileEntry[],
   prior: ReaperEvidence,
+  authorshipReadBudget = { remaining: AUTHORSHIP_CYCLE_BUDGET_BYTES },
 ): Promise<{
   userAuthoredPaths: Set<string>;
   unverifiedPaths: Set<string>;
@@ -166,10 +167,9 @@ async function authorshipEvidence(
      authorship proofs together at most AUTHORSHIP_CYCLE_BUDGET_BYTES. An
      exhausted pass returns incomplete, the path stays protected as
      unverified, and the resumable checkpoint continues in the next cycle. */
-  const authorshipReadBudget = { remaining: AUTHORSHIP_CYCLE_BUDGET_BYTES };
   await forEachCooperatively([...targets], async ([pathname, engine]) => {
     if (userAuthoredPaths.has(pathname) || unverifiedPaths.has(pathname)) return;
-    const viewerMessageAllowance = (hasViewerWorkerLaunchPrompt(snapshot, pathname) ? 1 : 0)
+    const viewerMessageAllowance = (registry.hasViewerWorkerLaunchPrompt(pathname) ? 1 : 0)
       + viewerFlowMessageAllowance(flows, pathname)
       + viewerReviewerLaunchAllowance(flows, pathname)
       + viewerNativeSubagentAllowance(fileByPath.get(pathname));
@@ -213,24 +213,24 @@ interface CycleEvidence {
   scanned: Map<string, number>;
 }
 
-function cycleEvidence(cycle: CycleEvidence): ReaperEvidence {
-  const durable = readReaperEvidence();
+function cycleEvidence(cycle: CycleEvidence, files?: FileEntry[]): ReaperEvidence {
+  const durable = readReaperEvidence(files?.map(file => file.path));
   return {
     authored: (pathname) => cycle.authored.has(pathname) || durable.authored(pathname),
     scannedAt: (pathname) => cycle.scanned.get(pathname) ?? durable.scannedAt(pathname),
   };
 }
 
-async function makeInput(
+async function refreshAuthorship(
   registry: AgentRegistry,
+  flows: Flow[],
   files: FileEntry[],
   cycle: CycleEvidence,
-  now: number,
-  overrides: ReaperActuationOverrides = {},
-): Promise<ReaperInput> {
-  const flows = (overrides.loadFlows ?? loadFlows)();
-  const prior = cycleEvidence(cycle);
-  const authorship = await authorshipEvidence(registry.readOnlySnapshot(), flows, files, prior);
+  budget?: { remaining: number },
+): Promise<void> {
+  if (!files.length) return;
+  const prior = cycleEvidence(cycle, budget ? files : undefined);
+  const authorship = await authorshipEvidence(registry, flows, files, prior, budget);
   /* Only what changed is written: a path newly proven owner-authored, and a
      clean stamp that moved. A cycle that proves nothing new writes nothing. */
   const authored = [...authorship.userAuthoredPaths].filter((pathname) => !prior.authored(pathname));
@@ -246,6 +246,17 @@ async function makeInput(
     if (!(error instanceof FileTransactionBusyError)) throw error;
     console.warn("[reaper] authorship evidence not saved this cycle:", error.message);
   }
+}
+
+async function makeInput(
+  registry: AgentRegistry,
+  files: FileEntry[],
+  cycle: CycleEvidence,
+  now: number,
+  overrides: ReaperActuationOverrides = {},
+): Promise<ReaperInput> {
+  const flows = (overrides.loadFlows ?? loadFlows)();
+  await refreshAuthorship(registry, flows, files, cycle);
   return {
     now,
     reviewerProcesses: observeHeadlessReviewers(flows, overrides),
@@ -352,12 +363,15 @@ function migrationSourceHasLiveOwner(
   snapshot: RegistryFile,
   conversation: RegistryConversation,
   probe: LivenessProbe,
+  registry?: AgentRegistry,
 ): boolean {
   const migration = conversation.migration;
   if (!migration) return false;
   const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId);
   if (!source) return false;
   if (identityAlive(source.host?.tmuxHost?.agent, probe)) return true;
+  if (registry) return registry.reaperHasLiveEntry(source.path, conversation.engine, probe)
+    || registry.reaperHasLiveReceipt(conversation.id, probe, conversation.engine);
   if (Object.values(snapshot.entries).some((entry) =>
     entry.key.engine === conversation.engine
     && entry.artifactPath === source.path
@@ -366,6 +380,53 @@ function migrationSourceHasLiveOwner(
     receipt.engine === conversation.engine
     && receipt.conversationId === conversation.id
     && receiptIsLive(snapshot, receipt, probe));
+}
+
+/** A waiting-turn marker alone can outlive the turn. Protect current work,
+ * keeping the native entry lookup keyed to the migration's source generation. */
+function migrationSourceIsWorking(snapshot: RegistryFile, conversation: RegistryConversation, probe: LivenessProbe,
+  registry?: AgentRegistry): boolean {
+  const source = conversation.generations.find(generation => generation.id === conversation.migration?.sourceGenerationId);
+  if (!source) return false;
+  const entry = snapshot.entries[`${conversation.engine}:${source.id}`];
+  const busy = conversation.turn.state === "busy";
+  if (!busy && !entry?.structuredHost?.activeTurnRef) return false;
+  if (entry?.artifactPath === source.path && entryIsLive(entry, probe)) return true;
+  if (!busy) return false;
+  if (identityAlive(source.host?.tmuxHost?.agent, probe)) return true;
+  if (registry) return registry.reaperHasLiveReceipt(conversation.id, probe, conversation.engine);
+  return registryRowsMatching(snapshot, "receipts", "conversationId", conversation.id).some(receipt =>
+    receipt.engine === conversation.engine && receiptIsLive(snapshot, receipt, probe));
+}
+
+/** Native work can precede the registry checkpoint. Bind that read to the
+ * migration's source owner and artifact, including replacement at the same path.
+ * The writer compares versions only; it never parses a transcript under lock. */
+function migrationSourceObservation(snapshot: RegistryFile, conversation: RegistryConversation): string {
+  const source = conversation.generations.find(generation => generation.id === conversation.migration?.sourceGenerationId);
+  const entry = source ? snapshot.entries[`${conversation.engine}:${source.id}`] : null;
+  let version = "absent";
+  if (source) {
+    try {
+      const stat = fs.statSync(source.path, { bigint: true, throwIfNoEntry: false });
+      if (stat) version = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    } catch { version = "unreadable"; }
+  }
+  return JSON.stringify([conversation.engine, conversation.migration, conversation.turn, source, entry, version]);
+}
+
+async function migrationSourceHasNativeWork(snapshot: RegistryFile, conversation: RegistryConversation, now: number): Promise<boolean> {
+  const engine = conversation.engine;
+  const source = conversation.generations.find(generation => generation.id === conversation.migration?.sourceGenerationId);
+  const entry = source ? snapshot.entries[`${conversation.engine}:${source.id}`] : null;
+  if (!source || entry?.artifactPath !== source.path || entry.status === "dead"
+    || !entry.structuredHost?.process || processIdentityStatus(entry.structuredHost.process) !== "alive"
+    || (engine !== "claude" && engine !== "codex")) return false;
+  const evidence = await readEvidenceWithin(() => readTranscriptCutEvidence(engine, source.path),
+    10_000, "migration source turn evidence is unavailable");
+  return evidence.readable && evidence.value.verified && evidence.value.turn === "busy"
+    && evidence.value.lastWork !== null && evidence.value.lastWork.at <= now
+    && processIdentityStatus(entry.structuredHost.process) === "alive";
 }
 
 /* The hygiene pass needs two identity fields of every conversation and held
@@ -499,11 +560,25 @@ export async function terminalizeStaleUndeliverableHeldDeliveries(
       }
     }
     if (!noProgress) continue;
+    if (owned.some(conversation => migrationSourceIsWorking(snapshot, conversation, probe))) continue;
+    const observations = new Map(owned.map(conversation => [conversation.id, migrationSourceObservation(snapshot, conversation)]));
+    let nativeWork = false;
+    for (const conversation of owned) {
+      if (await migrationSourceHasNativeWork(snapshot, conversation, now)) { nativeWork = true; break; }
+    }
+    if (nativeWork) continue;
     const reason =
       `delivery cancelled because its owning account migration made no progress for ${MIGRATION_INTENT_PROGRESS_TIMEOUT_MS}ms; send again to authorize a fresh delivery`;
     /* The stop takes the write lock for the intent's own conversations and
        gives it up between the slices of its engine-wide opt-out. */
-    if (!(await registry.stopMigrationIntent(intent.id, { expectedRevision: intent.revision, reason })).acquired) continue;
+    if (!(await registry.stopMigrationIntent(intent.id, { expectedRevision: intent.revision, reason,
+      canStop: current => !owned.some(conversation => {
+        const latest = current.conversations[conversation.id];
+        return latest?.migration?.intentId === intent.id
+          && (migrationSourceIsWorking(current, latest, probe)
+            || migrationSourceObservation(current, latest) !== observations.get(conversation.id));
+      }),
+    })).acquired) continue;
     const settledSnapshot = registry.readOnlySnapshot();
     for (const id of activeIds) {
       if (settledSnapshot.heldDeliveries[id]?.state === "failed") terminalized.add(id);
@@ -512,14 +587,106 @@ export async function terminalizeStaleUndeliverableHeldDeliveries(
   return [...terminalized];
 }
 
-export async function runReaperCycle(options: {
+async function reconcilePagedDeliveryHygiene(registry: AgentRegistry, now: number): Promise<void> {
+  const liveness = { now: () => now };
+  const probe = livenessProbe(liveness);
+  for (const id of registry.reaperKeys("uncertain")) {
+    const delivery = registry.reaperDelivery(id);
+    if (!delivery || !uncertainDeliveryPastGrace(delivery, probe)) continue;
+    const written = await registry.deliveryWrite({ label: "delivery.hygiene", operationId: delivery.command.operationId }, () =>
+      registry.terminalizeStaleUndeliverableHeldDelivery(delivery, liveness));
+    if (!written.acquired) return;
+    await yieldToRuntime();
+  }
+  for (const id of registry.reaperKeys("intents")) {
+    const intent = registry.reaperIntent(id);
+    if (!intent) continue;
+    if (intent.state === "stopped" && intent.stopSweep) await registry.reaperContinueMigrationStop(id);
+    let progress = migrationIntentLastProgressAt({ conversations: {} }, intent);
+    for (const conversation of registry.reaperMigrationConversations(id)) {
+      progress = Math.max(progress, migrationIntentLastProgressAt({ conversations: { [conversation.id]: conversation } }, intent));
+    }
+    const stale = progress > now || now - progress >= MIGRATION_INTENT_PROGRESS_TIMEOUT_MS;
+    if (intent.state === "draining" && stale) {
+      const stamp = createHash("sha256");
+      let working = false;
+      let verifiedProgress = migrationIntentLastProgressAt({ conversations: {} }, intent);
+      for (const conversation of registry.reaperMigrationConversations(id)) {
+        const view = registry.reaperMigrationView(conversation);
+        const observation = migrationSourceObservation(view, conversation);
+        verifiedProgress = Math.max(verifiedProgress,
+          migrationIntentLastProgressAt({ conversations: { [conversation.id]: conversation } }, intent));
+        if (migrationSourceIsWorking(view, conversation, probe, registry)
+          || await migrationSourceHasNativeWork(view, conversation, now)) {
+          working = true;
+          break;
+        }
+        stamp.update(JSON.stringify([conversation.id, observation]));
+        await yieldToRuntime();
+      }
+      if (!working && (verifiedProgress > now || now - verifiedProgress >= MIGRATION_INTENT_PROGRESS_TIMEOUT_MS)) {
+        const observed = stamp.digest("hex");
+        const reason = `delivery cancelled because its owning account migration made no progress for ${MIGRATION_INTENT_PROGRESS_TIMEOUT_MS}ms; send again to authorize a fresh delivery`;
+        await registry.reaperStopMigrationIntent(id, intent.revision, reason, () => {
+          const current = registry.reaperIntent(id);
+          if (current?.updatedAt !== intent.updatedAt) return false;
+          const fresh = createHash("sha256");
+          for (const conversation of registry.reaperMigrationConversations(id)) {
+            const view = registry.reaperMigrationView(conversation);
+            if (migrationSourceIsWorking(view, conversation, probe, registry)) return false;
+            fresh.update(JSON.stringify([conversation.id, migrationSourceObservation(view, conversation)]));
+          }
+          return fresh.digest("hex") === observed;
+        });
+      }
+    }
+    for (const conversation of registry.reaperMigrationConversations(id)) {
+      const migration = conversation.migration!;
+      if (migration.phase === "rolled-back") {
+        for (const delivery of registry.reaperMigrationDeliveries(conversation.id)) {
+          const written = await registry.deliveryWrite({ label: "delivery.hygiene", operationId: delivery.command.operationId }, () =>
+            registry.terminalizeRolledBackMigrationDelivery(delivery.id, id, ROLLED_BACK_MIGRATION_DELIVERY_REASON));
+          if (!written.acquired) return;
+        }
+        if (registry.reaperIntent(id)?.state !== "draining") {
+          await registry.deliveryWrite({ label: "migration.rollback" }, () => registry.clearRolledBackConversationMigration(conversation.id, id));
+        }
+      } else if (intent.state === "draining" && !stale && migration.phase === "requested") {
+        const sourceGone = () => {
+          const current = registry.reaperConversation(conversation.id);
+          return current?.migration?.intentId === id && current.migration.phase === "requested"
+            && current.migration.revision === migration.revision && registry.reaperIntent(id)?.state === "draining"
+            && !migrationSourceHasLiveOwner(registry.reaperMigrationView(current), current, probe, registry);
+        };
+        if (!sourceGone()) continue;
+        const reason = `delivery cancelled because source conversation ${conversation.id} has no live owner; send again to authorize a fresh delivery`;
+        for (const delivery of registry.reaperMigrationDeliveries(conversation.id)) {
+          const written = await registry.deliveryWrite({ label: "delivery.hygiene", operationId: delivery.command.operationId }, () =>
+            registry.reaperCancelLostSourceDelivery(delivery, reason, sourceGone));
+          if (!written.acquired) break;
+        }
+      }
+      await yieldToRuntime();
+    }
+  }
+}
+
+type ReaperCycleOptions = {
   registry?: AgentRegistry;
   files: FileEntry[];
   now?: number;
   actuation?: ReaperActuationOverrides;
-}): Promise<ReaperReport> {
-  const registry = options.registry ?? agentRegistry();
-  const now = options.now ?? Date.now();
+};
+
+/** Recovered pending work comes from durable launch/delivery rows every pass. */
+export async function reconcileReaperRegistry(registry: AgentRegistry, now: number, actuation?: ReaperActuationOverrides): Promise<void> {
+  try {
+    if (registry.usesPagedInventory()) {
+      await registry.reconcilePendingSupersedence();
+    }
+  } catch (error) {
+    console.error("[reaper] pending supersedence reconciliation failed", error);
+  }
   /* Stale undeliverable held-delivery convergence (#652): a delivery-uncertain
      attempt whose owning migration has settled and whose conversation has no
      live host/receipt can never resolve, yet it keeps counting as an owed turn
@@ -529,7 +696,8 @@ export async function runReaperCycle(options: {
      so it runs regardless of `LLV_REAPER_ENABLED`; failure never blocks the
      reaper. */
   try {
-    await terminalizeStaleUndeliverableHeldDeliveries(registry, now, {});
+    if (registry.usesPagedInventory()) await reconcilePagedDeliveryHygiene(registry, now);
+    else await terminalizeStaleUndeliverableHeldDeliveries(registry, now, {});
   } catch (error) {
     console.error("[reaper] stale undeliverable held-delivery convergence failed", error);
   }
@@ -540,7 +708,13 @@ export async function runReaperCycle(options: {
      of the runtime client, byte-stable when there is nothing to do. */
   try {
     /* Off the loop; refused, the next cycle converges it (C4). */
-    if (registry.failedSpawnDeliveryCandidates()) {
+    if (registry.usesPagedInventory()) {
+      for (const key of registry.reaperKeys("initial")) {
+        const written = await registry.deliveryWrite({ label: "delivery.hygiene" }, () => registry.reaperFailedSpawnDelivery(key));
+        if (!written.acquired) break;
+        await yieldToRuntime();
+      }
+    } else if (registry.failedSpawnDeliveryCandidates()) {
       await registry.deliveryWrite({ label: "delivery.hygiene" }, () => registry.terminalizeFailedSpawnDeliveriesNow());
     }
   } catch (error) {
@@ -561,25 +735,41 @@ export async function runReaperCycle(options: {
      is bounded and idempotent; its failure never blocks the reaper. */
   try {
     const inventorySidecar = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1";
-    const hasSpawnWork = !inventorySidecar || registry.openSpawnReceipts().length > 0
-      // A starting entry is never archived, so the liveness rows hold every one.
-      || registryLivenessRows(registry.readOnlySnapshot()).entries.some(entry => entry.status === "starting");
+    const pageRegistry = registry.usesPagedInventory();
+    const hasSpawnWork = !inventorySidecar || (pageRegistry
+      ? !registry.reaperKeys("open").next().done || !registry.reaperKeys("starting").next().done
+      : registry.openSpawnReceipts().length > 0
+        || registryLivenessRows(registry.readOnlySnapshot()).entries.some(entry => entry.status === "starting"));
     if (hasSpawnWork) {
-      const runtimeClientForSpawns = (options.actuation?.runtimeClient ?? runtimeHostClient)();
-      await (options.actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
-        // The sidecar never activates the serving release, including after a
-        // restart. Its pending launches still converge without owner backfill.
+      const runtimeClientForSpawns = (actuation?.runtimeClient ?? runtimeHostClient)();
+      await (actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
         repairFailures: !inventorySidecar,
+        pageRegistry,
+        now: () => now,
       });
     }
   } catch (error) {
     console.error("[reaper] stale structured spawn convergence failed", error);
   }
   try {
-    await registry.deliveryWrite({ label: "registry.archive" }, () => registry.archiveInactiveRows());
+    await registry.deliveryWrite({ label: "registry.archive" }, () => registry.archiveInactiveRows(undefined, true));
   } catch (error) {
     console.error("[reaper] registry archive convergence failed",error);
   }
+  const prior = retirementSampleSequence();
+  try {
+    await registry.retireSupersededArchive();
+  } catch (error) {
+    console.error("[reaper] registry archive retirement failed",error);
+  } finally {
+    if (retirementSampleSequence() !== prior) console.info("registry.retire",JSON.stringify(retirementDiagnostics(prior)));
+  }
+}
+
+/** Authorship evidence, the actuation journal and the last report are durable. */
+export async function publishReaperReport(options: ReaperCycleOptions): Promise<ReaperReport> {
+  const registry = options.registry ?? agentRegistry();
+  const now = options.now ?? Date.now();
   const cycle: CycleEvidence = { authored: new Set(), scanned: new Map() };
   const report = evaluateReaper(await makeInput(registry, options.files, cycle, now, options.actuation));
   const completed = await runEvaluatedReaper(report, {
@@ -588,6 +778,30 @@ export async function runReaperCycle(options: {
   });
   writeJsonDurably(REPORT_FILE(), completed);
   return completed;
+}
+
+/** The report evaluates process ownership separately from the durable
+    authorship proof budget. Keep the report fresh even with no catalog yet. */
+export async function publishPagedReaperReport(registry: AgentRegistry, now = Date.now(), actuation?: ReaperActuationOverrides): Promise<ReaperReport> {
+  const cycle: CycleEvidence = { authored: new Set(), scanned: new Map() };
+  const completed = await publishReaperReport({ registry, files: [], now, actuation });
+  const budget = { remaining: AUTHORSHIP_CYCLE_BUDGET_BYTES };
+  const flows = (actuation?.loadFlows ?? loadFlows)();
+  for await (const { rows } of inventoryCatalogPages()) {
+    if (budget.remaining <= 0) break;
+    await refreshAuthorship(registry, flows, rows.map(row => row.file), cycle, budget);
+    cycle.authored.clear();
+    cycle.scanned.clear();
+    await yieldToRuntime();
+  }
+  return completed;
+}
+
+export async function runReaperCycle(options: ReaperCycleOptions): Promise<ReaperReport> {
+  const registry = options.registry ?? agentRegistry();
+  const now = options.now ?? Date.now();
+  await reconcileReaperRegistry(registry, now, options.actuation);
+  return publishReaperReport({ ...options, registry, now });
 }
 
 export function readReaperReport(): ReaperReport | null {

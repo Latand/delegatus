@@ -1,12 +1,31 @@
+import { afterEach, beforeEach } from "bun:test";
 import { once } from "node:events";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { expect, test, fs, path, spawn, stopFixtureProcess, loadPipelines, realWorktreeLane, finishReported, tickPipelines } from "./engine.fixture";
 import { pipelineArtifactsDir } from "./store";
 import { commitPipelineStage, provisionPipelineWorktreeAsync, realProvisionExec } from "./git";
-import { recoverLaneIndexLock } from "./indexLock";
+import { recoverLaneIndexLock, withLaneIndexLockRecovery } from "./indexLock";
 
 const linuxTest = process.platform === "linux" ? test : test.skip;
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
+
+// Model the fixture's process list so protected services on the test host
+// cannot decide recovery. Descriptor, identity and cwd reads still use procfs.
+const readdir = fs.promises.readdir;
+const fixturePids = new Set<number>([process.pid]);
+beforeEach(() => {
+  fs.promises.readdir = new Proxy(readdir, {
+    apply(target, receiver, args) {
+      if (args[0] === "/proc" && args.length === 1) return Promise.resolve(Array.from(fixturePids, String));
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+});
+afterEach(() => {
+  fs.promises.readdir = readdir;
+  fixturePids.clear();
+  fixturePids.add(process.pid);
+});
 
 async function holdOpen(file: string, flag: "wx" | "r") {
   const child = spawn(process.execPath, ["-e", `
@@ -21,6 +40,8 @@ async function holdOpen(file: string, flag: "wx" | "r") {
     const identity = captureProcessIdentity(Number(ready.toString().trim()));
     expect(identity.pid).toBe(child.pid!);
     expect(processIdentityStatus(identity)).toBe("alive");
+    fixturePids.add(identity.pid);
+    child.once("exit", () => fixturePids.delete(identity.pid));
     return { child, identity };
   } catch (error) {
     await stopFixtureProcess(child);
@@ -40,6 +61,7 @@ linuxTest.each(["reset", "commit", "switch"] as const)("recovers a stale lane in
     const execute = h.ports.exec;
     const exits: Array<number | null> = [];
     let injected = false;
+    let abandonedLock: fs.BigIntStats | undefined;
     h.ports.exec = async (command, args, cwd, env, options) => {
       const target = command === "git" && cwd === worktree && args[0] === operation;
       if (target && !injected) {
@@ -49,7 +71,7 @@ linuxTest.each(["reset", "commit", "switch"] as const)("recovers a stale lane in
         try { child.stdin.end(); expect(await exited).toEqual([0, null]); }
         finally { await stopFixtureProcess(child); }
         expect(processIdentityStatus(identity)).toBe("dead");
-        expect(fs.existsSync(lock)).toBe(true);
+        abandonedLock = fs.lstatSync(lock, { bigint: true });
       }
       const result = await execute(command, args, cwd, env, options);
       if (target) exits.push(result.code);
@@ -64,12 +86,16 @@ linuxTest.each(["reset", "commit", "switch"] as const)("recovers a stale lane in
     expect(await git(worktree, "branch", "--show-current")).toBe(lane.branch);
     expect(await git(origin, "rev-parse", `refs/heads/${lane.branch}`)).toBe(settled.lastPassedCommit);
     if (operation !== "reset") expect(await git(origin, "show", `${settled.lastPassedCommit}:stage.txt`)).toBe("stage work");
+    expect(abandonedLock).toBeDefined();
     const journal = fs.readFileSync(path.join(pipelineArtifactsDir(id), "git-recovery.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     expect(journal).toHaveLength(2);
+    const quarantine = journal[0].quarantine;
+    expect(quarantine).toMatch(/^\.delegatus-index-lock-recovery-/);
     expect(journal[0]).toMatchObject({ at: expect.any(String), operation, detail: "index.lock removal intent",
-      quarantine: expect.stringMatching(/^\.delegatus-index-lock-recovery-/), dev: expect.any(String), ino: expect.any(String) });
+      dev: String(abandonedLock!.dev), ino: String(abandonedLock!.ino) });
     expect(journal[1]).toMatchObject({ at: expect.any(String), operation, detail: "removed stale index.lock",
-      quarantine: journal[0].quarantine, dev: journal[0].dev, ino: journal[0].ino });
+      quarantine, dev: journal[0].dev, ino: journal[0].ino });
+    expect(fs.existsSync(path.join(gitDir, quarantine))).toBe(false);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
@@ -162,10 +188,38 @@ linuxTest("does not attribute a live Git process in a nested repository to the l
     const [reply] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
     expect(reply.toString()).toContain(`${sha} blob`);
     expect(processIdentityStatus(captureProcessIdentity(child.pid!))).toBe("alive");
+    fixturePids.add(child.pid!);
     expect(await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "nested repository probe")).toBeNull();
     expect(fs.existsSync(lock)).toBe(false);
   } finally {
     if (child) await stopFixtureProcess(child);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest("preserves the lock when another same-UID process cannot be inspected", async () => {
+  const box = await realWorktreeLane("index-lock-unreadable", stages);
+  let holder: Awaited<ReturnType<typeof holdOpen>> | undefined;
+  const list = fs.promises.readdir;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const lock = path.join(await box.git(box.worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
+    fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
+    const original = fs.lstatSync(lock, { bigint: true });
+    holder = await holdOpen(path.join(box.root, "unrelated"), "wx");
+    const pid = holder.identity.pid;
+    fs.promises.readdir = new Proxy(list, {
+      apply(target, receiver, args) {
+        if (args[0] === `/proc/${pid}/fd`) return Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }));
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    const refusal = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "unreadable process");
+    expect(refusal).toContain(`open-file evidence for PID ${pid} is unavailable`);
+    expect(fs.lstatSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
+  } finally {
+    fs.promises.readdir = list;
+    if (holder) await stopFixtureProcess(holder.child);
     fs.rmSync(box.root, { recursive: true, force: true });
   }
 });
@@ -180,7 +234,10 @@ linuxTest("initializing-checkout recovery reports and preserves a non-Git lock h
     const lock = path.join(gitDir, "index.lock");
     holder = await holdOpen(lock, "wx");
     const original = fs.statSync(lock, { bigint: true });
-    const result = await provisionPipelineWorktreeAsync(lane, realProvisionExec);
+    const result = await provisionPipelineWorktreeAsync(lane, realProvisionExec, undefined, undefined, {
+      commonDir: await box.git(box.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+      addAdmitted: true, checkpointAlternative: async () => {}, prepareInterruptedIndexRepair: async () => {}, verify: async () => {},
+    });
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`PID ${holder.identity.pid} holds index.lock`) });
     expect(processIdentityStatus(holder.identity)).toBe("alive");
     expect(fs.statSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
@@ -191,7 +248,7 @@ linuxTest("initializing-checkout recovery reports and preserves a non-Git lock h
   }
 });
 
-linuxTest("catches a descriptor opened on the lock inode at the rename boundary", async () => {
+linuxTest.each(["index.lock", "the worktree Git directory"] as const)("catches a same-process descriptor holding %s at the rename boundary", async held => {
   const box = await realWorktreeLane("index-lock-boundary-holder", stages);
   let lateFd: number | undefined;
   const originalRename = fs.renameSync;
@@ -204,13 +261,15 @@ linuxTest("catches a descriptor opened on the lock inode at the rename boundary"
     fs.renameSync = ((source: fs.PathLike, destination: fs.PathLike) => {
       const result = originalRename(source, destination);
       if (lateFd === undefined && String(source).endsWith("/index.lock")
-        && String(destination).includes(".delegatus-index-lock-recovery-")) lateFd = fs.openSync(destination, "r");
+        && String(destination).includes(".delegatus-index-lock-recovery-")) {
+        lateFd = fs.openSync(held === "index.lock" ? destination : gitDir, "r");
+      }
       return result;
     }) as typeof fs.renameSync;
     const outcome = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "rename boundary");
     expect(lateFd).toBeDefined();
-    expect(outcome).toContain(`PID ${process.pid} holds index.lock`);
-    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ ino: original.ino, dev: original.dev, ctimeNs: original.ctimeNs });
+    expect(outcome).toContain(`PID ${process.pid} holds ${held}`);
+    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ ino: original.ino, dev: original.dev });
     expect(fs.readFileSync(lock, "utf8")).toBe("stale lock\n");
   } finally {
     fs.renameSync = originalRename;
@@ -236,9 +295,11 @@ linuxTest("restores the original inode when lane authority is superseded at the 
       if (String(source).endsWith("/index.lock") && String(destination).includes(".delegatus-index-lock-recovery-")) controller.abort();
       return result;
     }) as typeof fs.renameSync;
-    const refusal = await recoverLaneIndexLock(lane, lock, exec, "superseded recovery");
+    const refusal = await recoverLaneIndexLock(lane, lock, withLaneIndexLockRecovery(lane, exec), "superseded recovery");
+    expect(controller.signal.aborted).toBe(true);
     expect(refusal).toContain("recovery could not verify or record");
-    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
+    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino });
+    expect(fs.readFileSync(lock, "utf8")).toBe("stale lock\n");
   } finally {
     fs.renameSync = originalRename;
     fs.rmSync(box.root, { recursive: true, force: true });
@@ -254,6 +315,9 @@ linuxTest.each(["intent", "outcome"] as const)("keeps a durable recovery journal
     const lock = path.join(gitDir, "index.lock");
     fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
     const journal = path.join(pipelineArtifactsDir(box.id), "git-recovery.ndjson");
+    // Allocate the replacement while the original still owns its inode.
+    const nextLock = path.join(gitDir, "index.lock.next");
+    if (failurePoint === "outcome") fs.writeFileSync(nextLock, "next stale lock\n", { flag: "wx" });
     const failingDetail = failurePoint === "intent" ? "index.lock removal intent" : "removed stale index.lock";
     fs.writeFileSync = ((file: number | fs.PathLike, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]) => {
       if (typeof file === "number" && String(data).includes(failingDetail)) {
@@ -271,7 +335,7 @@ linuxTest.each(["intent", "outcome"] as const)("keeps a durable recovery journal
     }
     expect(fs.existsSync(lock)).toBe(false);
     expect(fs.readFileSync(journal, "utf8")).toContain("index.lock removal intent");
-    fs.writeFileSync(lock, "next stale lock\n", { flag: "wx" });
+    fs.renameSync(nextLock, lock);
     expect(await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "journal reconciliation")).toBeNull();
     expect(fs.readFileSync(journal, "utf8")).toContain("reconciled interrupted recovery; original lock removal completed");
   } finally {

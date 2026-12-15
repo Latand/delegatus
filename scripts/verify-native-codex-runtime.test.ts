@@ -3,13 +3,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { nativeBatches } from "./verify-native-codex-runtime";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
+const hasNestedRunner = effectiveTestRunnerCap(process.env) > 0;
 const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-test.each(["success", "failure"])("the native verifier uses the project test timeout and retains the %s verdict", outcome => {
+test("the native verifier gives host callback and MCP recovery contracts their own shared runs", () => {
+  const contracts = [
+    "src/lib/runtime/codexAppServerHost.test.ts",
+    "src/lib/runtime/codexAppServerHost.callbacks.test.ts",
+    "src/lib/runtime/codexAppServerHost.mcpRecovery.test.ts",
+  ];
+  for (const files of [nativeBatches().flat(), nativeBatches("--shared-only").flat()]) {
+    expect(files.filter(file => contracts.includes(file))).toEqual(contracts);
+  }
+  expect(nativeBatches("--engine-only").flat().filter(file => contracts.includes(file))).toEqual([]);
+});
+
+test.skipIf(!hasNestedRunner).each(["success", "failure"])("the native verifier uses the project test timeout and retains the %s verdict", outcome => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-runner-timeout-"));
   roots.push(root);
   const target = path.join(root, "src/lib/runtime/codexSteerDelivery.integration.test.ts");
@@ -51,7 +66,7 @@ mock.module("node:child_process", () => ({
   if (outcome === "failure") expect(output).toContain('expect(received).toBe(expected)');
 });
 
-test.skipIf(process.platform !== "linux")("the native verifier's private environment admits its real nested test runner", () => {
+test.skipIf(!hasNestedRunner || process.platform !== "linux")("the native verifier's private environment admits its real nested test runner", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-runner-admission-"));
   roots.push(root);
   fs.symlinkSync(import.meta.dir, path.join(root, "scripts"), "dir");

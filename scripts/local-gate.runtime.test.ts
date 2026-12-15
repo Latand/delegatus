@@ -11,6 +11,7 @@ import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import configureNext from "../next.config";
 import { PHASE_DEVELOPMENT_SERVER, PHASE_PRODUCTION_BUILD } from "next/constants";
 import { createGateTestFixtures } from "./gateTest.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 const owned: ProcessIdentity[] = [];
@@ -101,7 +102,7 @@ test.each(["bin/guide.md", "src/runtime-host/guide.md"])("runtime prose plans ex
 test("cold runtime builds reject invalid dynamic route/page contracts and tooling errors", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-next-contracts-")); roots.push(dir);
   symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"), "dir");
-  for (const file of ["tsconfig.json", "tsconfig.production.json", "bin/envAlias.mjs"])
+  for (const file of ["tsconfig.json", "tsconfig.production.json", "bin/envAlias.mjs", "public/audio/dictation-capture.js"])
     { mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); writeFileSync(path.join(dir, file), readFileSync(path.join(root, file))); }
   writeFileSync(path.join(dir, "production.config.ts"), readFileSync(path.join(root, "next.config.ts")));
   // App-specific worker entries need the full repository. Keep production's
@@ -196,7 +197,7 @@ test("the engine and shared selections are exactly the hosted job's selection, s
   for (const file of shared) expect(readFileSync(path.join(root, file), "utf8"), file).not.toMatch(startsCodex);
   for (const file of engine) expect(readFileSync(path.join(root, file), "utf8"), file).toMatch(startsCodex);
 });
-test("the shared native runner needs no Codex fixture and exposes no executable to its tests", () => {
+test.skipIf(effectiveTestRunnerCap(process.env) === 0)("the shared native runner needs no Codex fixture and exposes no executable to its tests", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-shared-native-")); roots.push(dir);
   const shared = nativeBatches("--shared-only").flat();
   for (const file of shared) {

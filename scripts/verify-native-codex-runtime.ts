@@ -51,7 +51,11 @@ export const files = [
   "src/lib/runtime/codexSteerDelivery.integration.test.ts",
   "src/lib/runtime/deliveryLongTurn.native.test.ts",
   "src/lib/runtime/codexTurnProfile.test.ts",
+  // Restart scenarios launch real fixture processes. Give each group its
+  // own file budget in the shared comparator.
   "src/lib/runtime/codexAppServerHost.test.ts",
+  "src/lib/runtime/codexAppServerHost.callbacks.test.ts",
+  "src/lib/runtime/codexAppServerHost.mcpRecovery.test.ts",
   "src/lib/runtime/claudeStreamBrokerHost.test.ts",
   "src/lib/runtime/structuredDeliveryQueue.test.ts",
   "src/lib/runtime/structuredDeliveryController.test.ts",
@@ -168,7 +172,7 @@ if (import.meta.main) {
   // admission accounting as well as the manager connection, or those services
   // escape the publication's work slice and lose its queue-wait credit. The
   // step token also keeps their services visible to cancellation cleanup.
-  for (const key of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LLV_OWNED_RUN_CPU_SLICE", "LLV_OWNED_RUN_CPU_QUOTA", "LLV_GATE_MEM", "LLV_CPU_WAIT_ROOTS", "LLV_GATE_SLOT_LEASE", "LLV_GATE_STEP", "LLV_SIGNAL_SANDBOX"]) {
+  for (const key of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LLV_OWNED_RUN_CPU_SLICE", "LLV_OWNED_RUN_CPU_QUOTA", "LLV_GATE_MEM", "LLV_CPU_WAIT_ROOTS", "LLV_GATE_SLOT_LEASE", "LLV_GATE_STEP", "LLV_SIGNAL_SANDBOX", "LLV_GATE_TEST_RUNNERS"]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
   for (const key of ISOLATED_ROOT_KEYS) {

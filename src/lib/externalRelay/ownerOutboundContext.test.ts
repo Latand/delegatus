@@ -29,6 +29,40 @@ function ports(rows: OutboundMessage[] = [{ ...question, messageId: 17, text: "R
     messages: async (bot, chat, topic, before) => rows.filter(m => m.botId === bot && m.chatId === chat && m.topicId === topic && m.date <= before) };
 }
 
+test("an explicit clone receipt restores its send group without a stored bot token", async () => {
+  const req = request("missing-parent"), owner = ownerTierFor({ ownerTier: true }, req)!;
+  const senderId = `clone:${relay.id}:first`;
+  const cloneQuestion = { ...question, botId: senderId, origin: "review" as const };
+  const p = ports([cloneQuestion, { ...cloneQuestion, messageId: 19 }, question]);
+  p.botId = () => null;
+  p.reference = async key => key === "missing-parent" ? { ...reference, messageId: 18, senderId } : null;
+  const context = await resolveOwnerOutboundContext(req, owner, relay, p);
+  expect(context?.resolution).toBe("explicit_parent");
+  expect(context?.questionIds).toEqual(["missing-parent", "local_outbound_19"]);
+  p.reference = async () => ({ ...reference, senderId: `clone:${relay.id}:other` });
+  expect(await resolveOwnerOutboundContext(req, owner, relay, p)).toBeNull();
+});
+
+test("a legacy clone reference resolves from the exact clone receipt while old bot receipts still resolve", async () => {
+  const req = request("legacy-parent"), owner = ownerTierFor({ ownerTier: true }, req)!;
+  const senderId = `clone:${relay.id}:first`;
+  const cloneQuestion = { ...question, botId: senderId, origin: "review" as const };
+  const p = ports([cloneQuestion, { ...cloneQuestion, messageId: 19 }]);
+  p.reference = async key => key === "legacy-parent" ? { ...reference, messageId: 18 } : null;
+  expect(await resolveOwnerOutboundContext(req, owner, relay, p)).toMatchObject({
+    resolution: "explicit_parent", questionIds: ["legacy-parent", "local_outbound_19"],
+  });
+
+  const botReq = request("legacy-parent"), botOwner = ownerTierFor({ ownerTier: true }, botReq)!;
+  const botRows = ports([{ ...question, messageId: 18 }]);
+  botRows.reference = p.reference;
+  expect(await resolveOwnerOutboundContext(botReq, botOwner, relay, botRows)).toMatchObject({ resolution: "explicit_parent" });
+
+  const ambiguous = ports([cloneQuestion, { ...question, messageId: 18 }]);
+  ambiguous.reference = p.reference;
+  expect(await resolveOwnerOutboundContext(req, owner, relay, ambiguous)).toBeNull();
+});
+
 test("unthreaded answer follows full options in the real owner prompt and service rows are deduplicated", async () => {
   const req = request(); const owner = ownerTierFor({ ownerTier: true }, req)!;
   owner.localContext = await resolveOwnerOutboundContext(req, owner, relay, ports());
@@ -38,6 +72,10 @@ test("unthreaded answer follows full options in the real owner prompt and servic
   const prompt = ownerRunPrompt(req, owner, 3);
   expect(prompt.indexOf("Which sample?")).toBeLessThan(prompt.indexOf("так, 1"));
   expect(prompt.match(/Report\./g)).toHaveLength(1);
+  const sections = [...prompt.matchAll(/<conversation>\n([^]*?)\n<\/conversation>/g)];
+  expect(sections).toHaveLength(1);
+  const rows = JSON.parse(sections[0]![1]!) as typeof req.input.conversation;
+  expect(rows.map(row => row.id)).toEqual(["anchor", "local_outbound_18", "answer"]);
 });
 
 test("explicit missing parent wins over adjacent questions and preserves operator attribution", async () => {

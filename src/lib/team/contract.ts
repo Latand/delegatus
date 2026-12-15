@@ -149,6 +149,12 @@ export const MEMBER_REQUIRED_CODE = "member_required";
 
 /* ---- the seam ------------------------------------------------------------- */
 
+/** The first thing that keeps a browser from confirming an owner-only Telegram
+    action, in the order it is checked. `"unverified"` is a refusal that names no
+    step: no live member session, or a store that could not be read. */
+export const OWNER_TELEGRAM_GAPS = ["team", "owner", "pairing", "telegram_link", "telegram_account", "telegram_session"] as const;
+export type OwnerTelegramGap = (typeof OWNER_TELEGRAM_GAPS)[number];
+
 type RequestHeaders = { headers: Headers; cookies: { get(name: string): { value: string } | undefined } };
 
 export interface SubjectAuthorshipView {

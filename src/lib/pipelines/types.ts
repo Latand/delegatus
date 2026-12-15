@@ -200,9 +200,9 @@ export type PipelineEdgeActivation = {
   /** On a fail activation: the source's budget was spent, so this is the
       one handoff past it (#1868). It spends no reviewed round, and the
       target's pass follows the source's pass edge. A terminal source
-      re-checks the final fix once before completion. */
+      completes on the final fix. */
   budgetSpent?: true;
-  /** The single terminal check after a spent budget's final fix. */
+  /** A terminal re-check retained from an older controller or review grant. */
   budgetRecheck?: true;
 };
 
@@ -275,6 +275,13 @@ export type PipelineAttemptDefinition = {
 
 export type PipelineGraphEditAction = "add-stage" | "remove-stage" | "reorder-stage" | "set-edge" | "override-stage";
 
+/** The actor role of a graph edit the controller makes without an operator request. */
+export const PIPELINE_CONTROLLER_ROLE = "pipeline-controller";
+
+/** Why the controller made a graph edit by itself. */
+export const PIPELINE_GRAPH_EDIT_CAUSES = ["codex-cybersecurity-refusal"] as const;
+export type PipelineGraphEditCause = typeof PIPELINE_GRAPH_EDIT_CAUSES[number];
+
 /** One accepted graph edit, as the pipeline's own journal keeps it. */
 export type PipelineGraphEdit = {
   /** Increments per pipeline, and keeps incrementing past trimmed entries. */
@@ -296,6 +303,9 @@ export type PipelineGraphEdit = {
   /** An account value explicitly set or cleared by this override. */
   accountOverride?: string | null;
   summary: string;
+  /** Set on a controller edit: the condition that made it. A record from a
+      later release can carry a cause this one does not name. */
+  cause?: PipelineGraphEditCause;
   runtimeSwitch?: { attempt: number; id: string };
 };
 
@@ -514,10 +524,14 @@ export type PipelineStageAttempt = {
     actionAt?: string;
     /** Persisted before sending; a lost acknowledgment still owes cancellation on control. */
     continuationRequestedAt?: string;
+    /** First bounded receipt reconciliation after a newer provider cut appeared. */
+    receiptWaitStartedAt?: string;
     switchedAccountId?: string;
     failedAccounts?: string[];
     capacityProbes?: number;
     retryCancelled?: boolean;
+    /** Current custody obstacle for the parked refusal's exact host. */
+    hostRetirementBlockedBy?: string;
     /** A parked quota cut owes a fresh retry-stage after resumeAt. An operator
         control change or a different park cancels this obligation. */
     stageRetry?: { controlGeneration: string | null; detail: string; fallback?: boolean };
@@ -770,6 +784,8 @@ export type PipelineStageAttempt = {
     commitCustody?: { branch: string; tree: string; paths: string[] };
     committedSha?: string;
     republishQueued?: true;
+    /** An environmental refusal grants a retry of the accepted tree only. */
+    preserveTree?: true;
     reviewRequired?: boolean;
     /** The park the refusal would have caused (its cause and action on the
         first line). Every park after the repair starts with that line. */
@@ -782,6 +798,9 @@ export type PipelineStageAttempt = {
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
   publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  /** One privacy-only metadata rewrite may replace the unpublished tip while
+      retaining its verified published ancestor and a fresh commit receipt. */
+  publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };
   /** Spawn calls this attempt has made across its activations, immediate
       handshake retries included (#1678). Each consumed one client attempt id,
       so the next retry index starts here. Persisted before the call is made:
@@ -793,6 +812,8 @@ export type PipelineStageAttempt = {
   /** Proven fenced first messages replaced in this attempt. Retained across
       successful spawn handshakes and controller restarts; at most three. */
   fencedMessageRetries?: number;
+  /** A failed setup writer already received its automatic replacement. */
+  spawnWriterRetried?: true;
   /** Socketless recovery hands a failed launch back to its runnable Viewer
       for at most ten minutes. Ownership changes and controller restarts keep
       this deadline; successful retirement clears it before replacement. */
@@ -827,6 +848,8 @@ export type PipelineStageAttempt = {
       the engine made it on its own. */
   launchedBy?: PipelineHandLaunch;
   output: string | null;
+  /** Exact commit verified when an operator or agent skipped this attempt with acceptedSha. */
+  acceptedSkipSha?: string;
   verdict: StageVerdict | null;
   /** A committed fixer self-fail accepted for independent review. Keeps the
       original verdict while publication recovery retries the accepted head. */
@@ -1010,6 +1033,8 @@ export type PipelineUnconfirmedHost = {
   conversationId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  launchId?: string | null;
+  parkedRefusal?: true;
   operationId: string | null;
   detail: string;
   at: string;
@@ -1070,7 +1095,7 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
-    cause: "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
+    cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
 
@@ -1094,6 +1119,8 @@ export type PipelinePublicationFailure = {
   retryableDeadline?: boolean;
   /** The proven deadline expired during CPU admission before checks started. */
   admissionDeadline?: true;
+  /** The local preparation could not reserve memory headroom for types. */
+  memoryAdmissionDeferred?: true;
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
@@ -1107,7 +1134,9 @@ export type PipelinePublicationResult = (
   | { ok: true; sha: string; remote: "published" | "unavailable"; detail?: string; uncertain?: boolean }
   | { ok: true; sha: string; remote: "unreachable"; detail: string; uncertain?: boolean }
   | { ok: false; error: string }
-) & { failure?: PipelinePublicationFailure; outcome?: "not-landed" | "superseded" };
+) & { failure?: PipelinePublicationFailure; outcome?: "not-landed" | "superseded";
+  /** Monotonic phase timings and sampled local preparation peak. */
+  phaseTimings?: { preparationMs: number; checksMs: number; transportMs: number; peakRssBytes?: number } };
 
 export type PipelineDelivery = {
   target: PipelineDeliveryTarget;
@@ -1125,6 +1154,9 @@ export type PipelineDelivery = {
   /** A final-fix body refresh deferred while Git proved publication. The body
       is reconstructed from this summary and the PR's later verified body. */
   pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; nextAttemptAt?: string };
+  /** A Git-verified pass handed off to review while the forge could not list
+      its first PR. The controller retries discovery/creation from this pass. */
+  pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
   operation?: {
     id: string;
     /** Pending reservation consumed by this execution. Keeps logical recovery
@@ -1239,6 +1271,8 @@ export type PipelineRemoteAction = {
   settledAt?: string;
   error?: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor | null;
+  /** Full commit requested by an exact skip, retained before Git runs. */
+  acceptedSha?: string;
   /** Older intents can misattribute agent skips to the operator; actor alone is no waiver. */
   operatorCriticSkip?: true;
   retryReceipt?: { launchId: string; state: import("./engine").PipelineSpawnReceipt["state"]; claimId?: string };
@@ -1332,6 +1366,12 @@ export type Pipeline = {
       transient Git or network failure (#2115, #2176, #2220). Cleared when
       provisioning succeeds or parks. */
   provisioningWait?: PipelineBoundedWait;
+  /** Server-owned controller evidence. Never returned by a public projection. */
+  provisioningJob?: import("./provisioningRecord").ProvisioningRecord;
+  /** The controller verified this lane's checkout before preparing dependencies. */
+  checkoutVerified?: true;
+  lastProvisioningInterruption?: import("./provisioningRecord").ProvisionInterruption;
+  provisioningStep?: import("./provisioningRecord").ProvisioningStepView;
   srcPath: string | null;
   srcConversationId: string | null;
   /** The seat's parallel self that created the lane on the seat's behalf
@@ -1621,7 +1661,7 @@ export type PatchPipelineRequest = {
   link?: string | number | Array<string | number>;
   /** for attach-link: overrides whether the number is a PR or an issue. */
   kind?: import("@/lib/forge/workLinks").WorkLinkKind;
-  /** attach-link only: true marks partial delivery, false clears it. */
+  /** attach-link only: true marks partial delivery, false marks full delivery. */
   part?: boolean;
   /** Creator transcript used by set-src. */
   srcPath?: string;

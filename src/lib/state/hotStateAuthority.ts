@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { withFileTransactionSync } from "./fileTransaction";
+import { withFileTransactionAttempt, withFileTransactionSync } from "./fileTransaction";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 
 export const HOT_STATE_BACKEND = "sqlite-v1" as const;
@@ -13,6 +13,8 @@ export type HotStateAuthorityMode = "legacy" | "preparing" | "sqlite" | "fencing
 
 export interface HotStateCheckpoint {
   acknowledgedAt: string;
+  /** The acknowledging Viewer stopped its provisioning controller for this fence. */
+  provisioningStopped?: true;
   revisions: {
     flows: number;
     pipelines: number;
@@ -59,6 +61,7 @@ function validCheckpoint(value: unknown): value is HotStateCheckpoint {
     ? [revisions.flows, revisions.pipelines, revisions.pipelinesArchive, revisions.workflows]
     : [];
   return typeof checkpoint.acknowledgedAt === "string"
+    && (checkpoint.provisioningStopped === undefined || checkpoint.provisioningStopped === true)
     && values.length === 4
     && values.every((revision) => Number.isInteger(revision) && revision >= 0);
 }
@@ -213,6 +216,7 @@ function writeHotStateAuthority(
     releaseReadyAt?: string;
     activationOwner?: ProcessIdentity;
     retirementOwner?: ProcessIdentity;
+    beforeWrite?: (next: HotStateAuthority) => void;
   } = {},
 ): HotStateAuthority {
   if (options.releaseReadyAt && !options.activationReadyAt) {
@@ -234,19 +238,39 @@ function writeHotStateAuthority(
   };
   if (!Number.isInteger(authority.epoch) || authority.epoch < 1) throw new Error("hot-state authority epoch is invalid");
   if (previous && authority.epoch < previous.epoch) throw new Error("hot-state authority epoch cannot regress");
+  options.beforeWrite?.(authority);
   durableAtomicWrite(authorityFile(directory), authority);
   return authority;
+}
+
+/** One attempt at the generation fence shared by all authority publishers. */
+export function withHotStateAuthorityAttempt<T>(directory: string, run: () => T): T {
+  return withFileTransactionAttempt(authorityFile(directory), "hot-state authority is busy", run);
 }
 
 export function publishHotStateAuthority(
   directory: string,
   mode: HotStateAuthorityMode,
   releaseRevision: string | null,
-  options: { checkpoint?: HotStateCheckpoint; epoch?: number; activationReadyAt?: string; releaseReadyAt?: string; activationOwner?: ProcessIdentity; retirementOwner?: ProcessIdentity } = {},
+  options: {
+    checkpoint?: HotStateCheckpoint;
+    epoch?: number;
+    activationReadyAt?: string;
+    releaseReadyAt?: string;
+    activationOwner?: ProcessIdentity;
+    retirementOwner?: ProcessIdentity;
+    expectedCurrent?: HotStateAuthority | null;
+  } = {},
 ): HotStateAuthority {
   if (releaseRevision !== null && !validRevision(releaseRevision)) throw new Error("hot-state release revision is invalid");
-  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () =>
-    writeHotStateAuthority(directory, readHotStateAuthority(directory), mode, releaseRevision, options));
+  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
+    const current = readHotStateAuthority(directory);
+    const expected = options.expectedCurrent;
+    if (expected !== undefined && (expected === null ? current !== null : !sameAuthority(current, expected))) {
+      throw new Error("hot-state authority changed before publication");
+    }
+    return writeHotStateAuthority(directory, current, mode, releaseRevision, options);
+  });
 }
 
 /** Restore the previous semantic state through a newer epoch if the transient
@@ -256,6 +280,7 @@ export function restoreHotStateAuthority(
   directory: string,
   authority: HotStateAuthority | null,
   expectedCurrent: HotStateAuthority,
+  beforeWrite?: (next: HotStateAuthority) => void,
 ): HotStateAuthority | null {
   return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
     const current = readHotStateAuthority(directory);
@@ -271,6 +296,7 @@ export function restoreHotStateAuthority(
         ...(authority?.releaseReadyAt ? { releaseReadyAt: authority.releaseReadyAt } : {}),
         ...(authority?.activationOwner ? { activationOwner: authority.activationOwner } : {}),
         epoch: current!.epoch + 1,
+        beforeWrite,
       },
     );
   });
@@ -280,8 +306,10 @@ export function acknowledgeHotStateFence(
   directory: string,
   request: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
   revisions: HotStateCheckpoint["revisions"],
+  { wait = true, provisioningStopped }: { wait?: boolean; provisioningStopped?: true } = {},
 ): HotStateAuthority {
-  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
+  const transaction = wait ? withFileTransactionSync : withFileTransactionAttempt;
+  return transaction(authorityFile(directory), "hot-state authority is busy", () => {
     const current = readHotStateAuthority(directory);
     if (!current
       || current.mode !== "fencing"
@@ -297,7 +325,9 @@ export function acknowledgeHotStateFence(
     }
     return writeHotStateAuthority(directory, current, "fencing", current.releaseRevision, {
       epoch: current.epoch,
-      checkpoint: { acknowledgedAt: new Date().toISOString(), revisions },
+      checkpoint: { acknowledgedAt: new Date().toISOString(), revisions, ...(provisioningStopped ? { provisioningStopped } : {}) },
+      ...(current.activationReadyAt ? { activationReadyAt: current.activationReadyAt } : {}),
+      ...(current.releaseReadyAt ? { releaseReadyAt: current.releaseReadyAt } : {}),
     });
   });
 }

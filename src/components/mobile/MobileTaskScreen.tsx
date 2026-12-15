@@ -31,7 +31,7 @@ import { PhoneTaskSpend } from "@/components/kanban/TaskSpend";
 import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewButton";
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
-import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, pipelineNeedsYou, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
+import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
 import { attemptNavTarget, latestAttempt, resolveStageNavFile, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fileModelLabel } from "@/components/utils";
@@ -345,7 +345,7 @@ function AskCard({ file, now, onOpen }: { file: FileEntry; now: number; onOpen: 
         {state.badge ? (
           <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-warning-soft px-[7px] text-caption font-semibold leading-none text-warning">{t(BADGE_LABEL[state.badge])}</span>
         ) : null}
-        <span className="inline-flex shrink-0"><EngineMark engine={file.engine} size={16} /></span>
+        <span className="inline-flex shrink-0"><EngineMark engine={file.engine} size={16} working={state.key === "working"} /></span>
         {model ? <span className="min-w-0 truncate">{model}</span> : null}
         {state.seconds !== null ? <><Sep /><span className="shrink-0">{humanizeDuration(blockAgeSeconds(state.seconds))}</span></> : null}
       </span>
@@ -704,19 +704,11 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const move = (from: TaskStatus, to: TaskStatus, receipt: boolean, options: StatusMoveOptions = {}): void => {
     const raw = stored.current.get(taskId);
     if (!raw || (from === to && !Object.hasOwn(options, "hold") && !Object.hasOwn(options, "restoreHold"))) return;
-    const previousHold = controller.holdFor(raw) ?? null;
-    let settled: StatusMoveOutcome | null = null;
-    const operation = controller.move(raw, to, options);
-    const undo = (outcome: StatusMoveOutcome) => {
-      if (outcome.kind !== "saved") return;
-      move(to, from, false, { fenced: true, lineage: outcome.lineage, restoreHold: previousHold });
-    };
-    if (receipt) showReceipt(t("mobile2.kanban.moved", { column: t(STATUS_LABEL[to]) }), { kind: "undo", run: () => {
-      if (settled) undo(settled);
-      else void operation.then(undo);
-    } });
-    void operation.then((outcome: StatusMoveOutcome) => {
-      settled = outcome;
+    void controller.move(raw, to, options).then((outcome: StatusMoveOutcome) => {
+      if (outcome.kind === "saved" && receipt) showReceipt(t("mobile2.kanban.moved", { column: t(STATUS_LABEL[outcome.task.status]) }), {
+        kind: "undo",
+        run: () => move(outcome.task.status, outcome.from, false, { fenced: true, lineage: outcome.lineage, restoreHold: outcome.fromHold }),
+      });
       if (outcome.kind === "failed") showReceipt(t("kanban.moveFailed", { title: receiptTitle, error: outcome.error }), null, { error: true });
       else if (outcome.kind === "conflict") showReceipt(t("kanban.movedElsewhere", { title: receiptTitle, status: t(STATUS_LABEL[outcome.serverStatus]) }), null, { error: true });
     });
@@ -825,7 +817,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   }, [landed, drafts, projectPipelines, onOpenPipeline, taskId]);
   const laneBlock = (summary: KanbanPipeline) => {
     const { pipeline } = summary;
-    const needs = pipelineNeedsYou(pipeline);
+    /* Amber only where a form waits on the operator; a parked lane is its seat's. */
+    const needs = laneState(pipeline).owner === "you";
     /* A live lane shows its stages as the pipeline screen draws them (#2148):
        numbered rows with who runs each, and the current stage's report and
        "Open conversation", so the usual next tap is on this screen. A
@@ -980,8 +973,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   selected={entry === status}
                   trailing={entry === status ? <Check className="h-4 w-4 text-accent" aria-hidden /> : undefined}
                   onSelect={() => {
-                    close();
-                    move(status, entry, true);
+                    if (entry === "blocked") setHoldEditing(true);
+                    else { close(); move(status, entry, true); }
                   }}
                   attrs={{ "data-phone-task-status": entry }}
                 />

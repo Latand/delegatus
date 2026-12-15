@@ -1,3 +1,4 @@
+import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { DELEGATUS_COAUTHOR, repositoryPublicationSource } from "./repositoryCommitIdentity";
+import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 test("hooks stay in the shared home across a container-to-host launch and sandbox reapplication", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-shared-home-"));
@@ -83,8 +85,8 @@ function fixture(engine?: "claude" | "codex", worktree = false) {
   return { root: cwd, source, machine, env, run, ok, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-function mailbox(root: string, name: string, email: string): string {
-  const repo = path.join(root, "mailbox-source"); fs.mkdirSync(repo);
+function mailbox(root: string, name: string, email: string, footer?: string): string {
+  const repo = fs.mkdtempSync(path.join(root, "mailbox-source-"));
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "missing-mailbox-config"),
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
     GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
@@ -95,15 +97,19 @@ function mailbox(root: string, name: string, email: string): string {
   };
   run(["init", "-q", "-b", "mailbox"]);
   fs.writeFileSync(path.join(repo, "change.txt"), "mailbox change\n");
-  run(["add", "change.txt"]); run(["commit", "-q", "-m", "mailbox change"]);
+  run(["add", "change.txt"]);
+  run(["commit", "-q", "-m", "mailbox change", ...(footer ? ["-m", footer] : [])]);
   return run(["format-patch", "--stdout", "-1"]);
 }
 
 test("git am adds one repository coauthor and --no-verify refuses to publish without it", async () => {
   const f = fixture();
-  const userName = "Repository Fixture", userEmail = "repo-fixture@example.invalid";
+  const userName = "Repository Fixture", userEmail = fixtureNoreply;
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  seedForgeCommitAccount();
   try {
-    f.ok(["config", "user.name", userName]); f.ok(["config", "user.email", userEmail]);
+    f.ok(["config", "user.name", userName]);
     const source = await repositoryPublicationSource(f.root, f.source);
     Object.assign(f.env, agentPublicationIdentityEnv(source));
     const patch = mailbox(f.root, userName, userEmail);
@@ -116,10 +122,26 @@ test("git am adds one repository coauthor and --no-verify refuses to publish wit
     const before = f.ok(["rev-parse", "HEAD"]);
     const bypass = f.run(["am", "--no-verify", patchFile]);
     expect(bypass.exitCode).not.toBe(0);
-    expect(bypass.stderr.toString()).toContain("add a new commit on top");
+    expect(bypass.stderr.toString()).toContain("run git am without --no-verify");
     expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
     f.run(["am", "--abort"]);
-  } finally { f.close(); }
+
+    const address = ["noreply", "tools.example.invalid"].join("@");
+    const expected = `Co-Authored-By: Build Agent <${address}>`;
+    const doubled = expected.replace("<", "<<").replace(">", ">>");
+    fs.writeFileSync(patchFile, mailbox(f.root, userName, userEmail, `${doubled}\n${DELEGATUS_COAUTHOR}`));
+    const malformed = f.run(["am", "--no-verify", patchFile]);
+    expect(malformed.exitCode).not.toBe(0);
+    expect(malformed.stderr.toString()).toContain("run git am without --no-verify");
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+    f.ok(["am", "--abort"]);
+    f.ok(["am", patchFile]);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${expected}\n${DELEGATUS_COAUTHOR}`);
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    f.close();
+  }
 });
 
 test("machine-policy git am keeps its existing identity and trailer behavior under --no-verify", () => {
@@ -132,6 +154,130 @@ test("machine-policy git am keeps its existing identity and trailer behavior und
     expect(bypass.exitCode, bypass.stderr.toString()).toBe(0);
     expect(f.ok(["log", "-1", "--format=%an%n%ae"])).toBe(`${machine.GIT_AUTHOR_NAME}\n${machine.GIT_AUTHOR_EMAIL}`);
     expect(f.ok(["log", "-1", "--format=%B"])).not.toContain(DELEGATUS_COAUTHOR);
+  } finally { f.close(); }
+});
+
+test("machine-policy commits normalize attribution before a no-verify commit and after a repository hook", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const engine = `Co-Authored-By: Engine <${address}>`;
+    const signoff = `Signed-Off-By: Engine <${address}>`;
+    const plain = `Co-Authored-By: Engine ${address}`;
+    const doubled = `Signed-Off-By: Engine <<${address}>>`;
+    const other = `Reviewed-by: Reviewer <${["reviewer", "tools.example.invalid"].join("@")}>`;
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", plain, "-m", `${other}\n${engine}`]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}`);
+    fs.writeFileSync(path.join(f.root, ".git/hooks/commit-msg"),
+      `#!/bin/sh\nprintf '\\n%s\\n%s\\n' '${doubled}' '${doubled}' >> "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}\n${signoff}`);
+  } finally { f.close(); }
+});
+
+test("trailer blocks span metadata paragraphs and validate editor output at the ref boundary", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const canonical = `Co-Authored-By: Engine <${address}>`;
+    const doubledContinuation = `Co-Authored-By: Engine\n  <<${address}>>`;
+    const base = f.ok(["rev-parse", "HEAD"]);
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", doubledContinuation,
+      "-m", "Refs: test-123\n  continued", "-m", canonical]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${canonical}\nRefs: test-123 continued`);
+    expect([...commitMessageFindings(f.root, base)]).toEqual([]);
+    const before = f.ok(["rev-parse", "HEAD"]);
+
+    const editor = path.join(f.root, "fixture-editor");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical.replaceAll("'", "'\\''").replace("<", "<<").replace(">", ">>")}' > "$1"\n`, { mode: 0o700 });
+    const refused = f.run(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(refused.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical}' '# editor note' '${DELEGATUS_COAUTHOR}' > "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    const committed = f.ok(["log", "-1", "--format=%B"]);
+    expect(committed).toBe(`edited subject\n\n${canonical}\n${DELEGATUS_COAUTHOR}`);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${canonical}\n${DELEGATUS_COAUTHOR}`);
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"], { ...f.env, GIT_EDITOR: editor });
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(committed);
+  } finally { f.close(); }
+});
+
+test("body examples stay attributable while split footer credits normalize", () => {
+  const f = fixture();
+  try {
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const address = ["noreply", "vendor.example.com"].join("@");
+    const engine = `Co-authored-by: Sample Agent <${address}>`;
+    const bodyExample = `Example: literal attribution syntax\n${engine}`;
+    f.ok(["commit", "--allow-empty", "-m", "document attribution", "-m", bodyExample,
+      "-m", "Refs: test-123", "-m", DELEGATUS_COAUTHOR]);
+    const message = f.ok(["log", "-1", "--format=%B"]);
+    expect(message).toContain(bodyExample);
+    expect(message.endsWith(`Refs: test-123\n${DELEGATUS_COAUTHOR}`)).toBe(true);
+    expect(commitMessageFindings(f.root, base).has("email_address")).toBe(true);
+  } finally { f.close(); }
+});
+
+const codexCredit = `Co-Authored-By: Codex <${["noreply", "openai.com"].join("@")}>`;
+
+test.each([
+  ["Change-Id", ["Change-Id: fixture-change", codexCredit], ["Change-Id: fixture-change", codexCredit, DELEGATUS_COAUTHOR]],
+  ["Bug", ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR], ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR]],
+  ["See-also", ["See-also: related change"], ["See-also: related change", DELEGATUS_COAUTHOR]],
+] as const)("a %s footer keeps one managed credit through commit and amend", async (_key, input, expected) => {
+  const f = fixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  try {
+    seedForgeCommitAccount();
+    f.ok(["config", "user.name", "Repository Fixture"]);
+    const source = await repositoryPublicationSource(f.root, f.source);
+    Object.assign(f.env, agentPublicationIdentityEnv(source), {
+      GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+    });
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const subject = "record agent work";
+    f.ok(["commit", "--allow-empty", "-m", subject, "-m", input.join("\n")]);
+    const commit = f.ok(["rev-parse", "HEAD"]);
+    const message = f.ok(["show", "-s", "--format=%B"]);
+    const trailers = f.ok(["show", "-s", "--format=%(trailers:only)"]);
+    const findings = [...commitMessageFindings(f.root, base)];
+
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect({ message, trailers, findings, unchanged: f.ok(["rev-parse", "HEAD"]) === commit }).toEqual({
+      message: `${subject}\n\n${expected.join("\n")}`,
+      trailers: expected.join("\n"),
+      findings: [],
+      unchanged: true,
+    });
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    f.close();
+  }
+});
+
+test("ref guard permits historical branch creation and fast-forward but checks an edited commit", () => {
+  const f = fixture();
+  try {
+    f.ok(["checkout", "-q", "-b", "historical"], f.machine);
+    f.ok(["commit", "--allow-empty", "-m", "historical without managed attribution"], f.machine);
+    const historical = f.ok(["rev-parse", "HEAD"]);
+    f.ok(["checkout", "-q", "main"], f.env);
+    expect(f.run(["branch", "historical-tip", historical]).exitCode).toBe(0);
+    f.ok(["merge", "--ff-only", "historical"], f.env);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(historical);
+
+    f.ok(["commit", "--allow-empty", "-m", "guarded commit for editor test"], f.env);
+    const before = f.ok(["rev-parse", "HEAD"]);
+    const editor = path.join(f.root, "bad-editor");
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited' '' 'Co-Authored-By: Engine <<${address}>>' > "$1"\n`, { mode: 0o700 });
+    const rejected = f.run(["commit", "--no-verify", "--allow-empty", "--amend", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(rejected.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
   } finally { f.close(); }
 });
 

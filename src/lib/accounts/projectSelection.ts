@@ -1,4 +1,4 @@
-import { selectHeadlessAccount } from "./headlessSelection";
+import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSelection";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
@@ -119,7 +119,7 @@ export type ProjectAccountSelection =
 
 export interface ProjectAccountSelectionInput {
   project: string | null;
-  engine: BindingEngine | "copilot";
+  engine: BindingEngine | "copilot" | "antigravity";
   accounts: readonly { id: string; authPresent: boolean }[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
@@ -156,6 +156,8 @@ export interface ProjectAccountSelectionInput {
   excludedIds?: readonly string[];
   /** Accounts this launch has terminal evidence are temporarily unavailable. */
   unavailableIds?: readonly string[];
+  /** Automatic seat replacement uses subscription capacity. Quota rotation also requires fresh usage below its threshold. */
+  ranking?: AccountCapacityRanking;
   /**
    * Historical caller hint, retained for compatibility. Every unpinned launch
    * now ranks its permitted accounts by capacity and binding reset (#2018),
@@ -186,7 +188,7 @@ export interface ProjectAccountSelectionInput {
  *   is not a candidate and is not consulted, which is the whole point.
  */
 export function selectProjectAccount(input: ProjectAccountSelectionInput): ProjectAccountSelection {
-  const allowed = input.engine === "copilot" ? null : allowedAccountIdsForProject(input.project, input.engine, input.bindings);
+  const allowed = input.engine === "copilot" || input.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const requestedId = input.requestedId?.trim() || null;
   /* Turbo's paid-credit approval names accounts for this project only. */
   const guarded = (id: string) => {
@@ -216,20 +218,19 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   const preferred = allowed === null || (input.preferredId && allowed.includes(input.preferredId))
     ? input.preferredId ?? null
     : null;
-  const fallbackIds = new Set(input.engine === "copilot" ? []
+  const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
-  const choose = (pool: typeof candidates) => selectHeadlessAccount(
-    pool,
+  const selected = selectHeadlessAccount(
+    candidates,
     [...input.observations],
     preferred,
     [...(input.excludedIds ?? [])],
     input.now,
     input.model,
     id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+    input.ranking,
+    requestedId ? undefined : fallbackIds,
   );
-  const primary = requestedId ? candidates : candidates.filter(account => !fallbackIds.has(account.id));
-  const primarySelection = choose(primary);
-  const selected = primarySelection.kind === "available" ? primarySelection : choose(candidates);
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : allowed ?? permitted.map((account) => account.id);
   return selected.kind === "exhausted"

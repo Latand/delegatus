@@ -1120,6 +1120,240 @@ test("SDK tool dispatch reaches the authenticated route, replays the admission a
   } finally { await connected.client.close(); await connected.server.close(); http.stop(true); f.cleanup(); }
 }, 150_000);
 
+test("workspace callers read a durable check through the MCP fence and HTTP route", async () => {
+  const { POST } = await import("@/app/api/recorded-check/route");
+  const { viewerMcpBindings, viewerMcpToolPolicy, productionViewerControlDependencies, productionDomainDependencies } = await import("@/lib/mcp/bindings");
+  const { createMcpToolService, createViewerMcpServer, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+  const { withWorkspaceMcpFence } = await import("@/lib/mcp/workspaceFence");
+  const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
+  const { installSpawnCapabilityResolver, internalServiceHeaders } = await import("@/lib/agent/callerClaims");
+  const { createWorkspace } = await import("@/lib/team/workspaces");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "recorded-workspace-"));
+  roots.push(root);
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const project = "receipt-project", at = "2026-10-29T12:00:00Z";
+  const team = teamStore();
+  projections.push(resetTeamStoreForTests);
+  const member = { id: "fixture-member", name: "Fixture member", role: "member", status: "active", color: "teal",
+    telegram: null, createdAt: at, createdBy: "claim", revokedAt: null } as const;
+  const owner = { ...member, id: "fixture-owner", name: "Fixture owner", role: "owner" } as const;
+  team.insertMember(owner);
+  team.insertMember(member);
+  const { workspace } = createWorkspace(team, owner, { id: `w_${"a".repeat(32)}`, name: "Fixture workspace",
+    projects: [project] }, { now: () => new Date(at) });
+  team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
+  const registry = new AgentRegistry();
+  setAgentRegistryForTests(registry);
+  let capabilitiesLive = true;
+  installSpawnCapabilityResolver(value => capabilitiesLive ? registry.conversationIdForSpawnCapabilityDigest(value) : null);
+  projections.push(() => installSpawnCapabilityResolver(null));
+  const register = (name: string) => {
+    const id = `conversation_receipt_${name}` as const;
+    const hash = digest(name);
+    const sessionId = [hash.slice(0, 8), hash.slice(8, 12), `4${hash.slice(13, 16)}`, `8${hash.slice(17, 20)}`, hash.slice(20, 32)].join("-");
+    const scratch = path.join(root, name);
+    fs.mkdirSync(scratch);
+    const artifactPath = path.join(scratch, `rollout-2026-10-29T12-00-00-${sessionId}.jsonl`);
+    fs.writeFileSync(artifactPath, "");
+    const capability = randomBytes(32).toString("base64url");
+    const spawned = registry.beginSpawnRequest({ engine: "codex", cwd: scratch, explicitProject: project, conversationId: id,
+      transport: "structured", spawnCapabilityDigest: createHash("sha256").update(capability).digest("hex"),
+      launchProfile: emptyLaunchProfile({ cwd: scratch, project, title: "Recorded receipt fixture", role: "worker",
+        workspace: { memberId: member.id, workspaceId: workspace.id } }) });
+    if (spawned.kind !== "created") throw new Error("fixture spawn admission failed");
+    const key = { engine: "codex" as const, sessionId };
+    const settled = registry.settleSpawn(spawned.receipt.launchId, { key, artifactPath, cwd: scratch, accountId: null,
+      status: "unhosted", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    if (settled.kind === "conflict") throw new Error(settled.code);
+    return { id, key, scratch, artifactPath, capability, launch: spawned.receipt.launchId };
+  };
+  const origin = register("origin");
+  const successor = register("successor");
+  const foreign = register("foreign");
+  const role = resolvePipelineRole({ role: { roleId: "builder" }, engine: "codex", model: null, effort: null }, "run",
+    () => ({ engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: "Fixture build contract." })).role;
+  if (!role) throw new Error("fixture build role was not resolved");
+  const pipeline = buildPipeline({ id: "receipt-lane", task: "Recorded receipt access", project, repoDir: root,
+    stages: [
+      { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Fixture", next: "review", effectiveRole: role },
+      { id: "review", kind: "run", role: { roleId: "builder" }, prompt: "Review fixture", next: null,
+        onFail: { to: "build", maxRounds: 2, onExhausted: "park" }, effectiveRole: role },
+    ],
+    srcPath: null, srcConversationId: null, now: at });
+  pipeline.state = "running";
+  pipeline.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
+  const attempt = (actor: typeof origin, n: number, state: PipelineStageAttempt["state"], stage = "build", stageOrder = 0): PipelineStageAttempt => {
+    registry.rememberMembership(actor.id, { kind: "pipeline", containerId: pipeline.id, role: "builder", slot: `${stage}:${n}`,
+      stageId: stage, stageOrder, round: n, parentConversationId: null });
+    return { n, state, launchId: actor.launch, effectiveRole: role, conversationId: actor.id, sessionId: actor.key.sessionId,
+      agentPath: actor.artifactPath, paneId: null, flowId: null, startedAt: at, completedAt: null, input: null, activatedBy: null,
+      output: null, verdict: null, error: null };
+  };
+  const first = attempt(origin, 1, "failed"), retry = attempt(successor, 2, "running"), reviewAttempt = attempt(foreign, 1, "failed", "review", 1);
+  pipeline.runs = [{ stageId: "build", attempts: [first, retry] }, { stageId: "review", attempts: [reviewAttempt] }];
+  savePipelines([pipeline]);
+  expect(findPipelineRecord(pipeline.id)).toMatchObject({ state: "running", cursor: { stageId: "build" }, runs: pipeline.runs });
+  expect(registry.conversation(successor.id)?.generations.at(-1)?.id).toBe(successor.key.sessionId);
+  expect(registry.spawnReceipt(successor.launch)).toMatchObject({ conversationId: successor.id, key: successor.key });
+  const manifest = await buildManifest({ cwd: origin.scratch, deadline: Date.now() + 60_000, executionMs: 1000,
+    executionEnvironment: {}, selection: ["receipt-fixture"], configurationDigest: digest("receipt-configuration"),
+    roots: [{ directory: origin.scratch, purpose: "evidence" }],
+    inputs: [{ root: origin.scratch, file: path.basename(origin.artifactPath) }], outputs: [{ root: origin.scratch, file: "output" }],
+    completion: { root: origin.scratch, file: "complete.json" } });
+  manifest.deadlineUptimeMs = 60_000;
+  const host = { pid: 1, startIdentity: "fixture-start", bootEpoch: "fixture-boot" };
+  const descriptor = { version: 1 as const, runId: digest("receipt-run"), manifest, argv: ["fixture"], recorder: host,
+    directoryIdentity: wire.physical(origin.scratch), startedAt: Date.parse(at), startedUptimeMs: 1, deadlineUptimeMs: manifest.deadlineUptimeMs };
+  const evidence = Array.from({ length: 17 }, (_, index) => ({ file: `fixture-${index}`, sha256: digest(index), bytes: 1 }));
+  const row = rowSchema.parse({ id: descriptor.runId, request: digest("receipt-request"),
+    binding: { project, pipeline: pipeline.id, stage: "build", attempt: 1, launch: origin.launch, conversation: origin.id,
+      session: origin.key.sessionId, runtimeFence: "fixture-fence", endpoint: "fixture", host },
+    log: path.join(origin.scratch, "check.log"), descriptor: { ...descriptor, wrapper: null, descriptorDigest: descriptorDigest(descriptor) },
+    revision: 1, admission: "accepted", reason: "retained fixture", notification: null, acknowledgement: null,
+    result: { state: "unknown", reason: "retained fixture", terminal: null, complete: false, visited: 1, completed: 1, failed: 0,
+      evidence, evidenceCount: evidence.length, evidenceDigest: digest(evidence), digest: digest("receipt-result"), revision: 1, history: [] } });
+  const store = new RecordedCheckStore();
+  try { await store.write(row, null); } finally { store.close(); }
+  let afterRoute: (() => void) | undefined;
+  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const response = await POST(new NextRequest(request));
+    afterRoute?.();
+    return response;
+  } });
+  servers.push(http);
+  process.env.LLV_VIEWER_CONTROL_URL = http.url.origin;
+  const sdk = createViewerMcpServer(withWorkspaceMcpFence(createMcpToolService(
+    viewerMcpBindings(undefined, productionViewerControlDependencies(true)), new MemoryMcpReceiptStore(), viewerMcpToolPolicy()), productionDomainDependencies));
+  const client = new Client({ name: "recorded-workspace-fixture", version: "1" });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  const read = { action: "read", receiptId: row.id, clientRequestId: "receipt-read" };
+  const call = async (actor: typeof origin, args: Record<string, unknown> = read) => {
+    process.env.LLV_SPAWN_CAPABILITY = actor.capability;
+    process.env.TMPDIR = actor.scratch;
+    return (await client.callTool({ name: "recorded_check", arguments: args })).structuredContent;
+  };
+  const direct = (actor: typeof origin, args: Record<string, unknown> = read, project?: string) => fetch(new URL(`/api/recorded-check${project ? `?project=${encodeURIComponent(project)}` : ""}`, http.url), {
+    method: "POST", headers: { "content-type": "application/json", "x-llv-spawn-capability": actor.capability,
+      ...internalServiceHeaders("mcp") }, body: JSON.stringify(args),
+  });
+  const binding = { receiptId: row.id, sourceDigest: row.descriptor.descriptorDigest,
+    evidenceDirectory: statePath("evidence", "recorded-checks", pipeline.id, row.id) };
+  try {
+    await Promise.all([client.connect(left), sdk.connect(right)]);
+    const originalRead = await call(origin);
+    expect(originalRead, JSON.stringify(originalRead)).toMatchObject({ ok: true, ...binding, nextCursor: 16, result: { evidence: evidence.slice(0, 16) } });
+    expect(await call(successor, { ...read, cursor: 16 })).toMatchObject({ ok: true, ...binding, nextCursor: null, result: { evidence: evidence.slice(16) } });
+    const denied = await call(foreign);
+    expect(denied).toMatchObject({ ok: false, code: "workspace_forbidden", retryable: false });
+    expect(denied).not.toHaveProperty("receiptId");
+    const foreignHttp = await direct(foreign);
+    expect(foreignHttp.status).toBe(403);
+    const foreignBody = await foreignHttp.json();
+    expect(foreignBody).not.toHaveProperty("receiptId");
+    expect(await (await direct(foreign, { ...read, receiptId: digest("missing-run") })).json()).toEqual(foreignBody);
+    const malformed = { action: "read", receiptId: row.id };
+    const malformedExisting = await direct(foreign, malformed);
+    const malformedMissing = await direct(foreign, { ...malformed, receiptId: digest("missing-run") });
+    expect(malformedExisting.status).toBe(403);
+    expect(await malformedExisting.json()).toEqual(await malformedMissing.json());
+    attempt(foreign, 2, "running");
+    expect(await call(foreign)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    for (const action of ["handoff", "acknowledge"]) {
+      expect(await call(origin, { ...read, action })).toMatchObject({ ok: false, code: "workspace_forbidden", details: { check: "tool" } });
+      const mutation = action === "handoff" ? { ...read, action, ticket: "workspace-mutation-ticket" }
+        : { ...read, action, resultRevision: row.result!.revision, resultDigest: row.result!.digest,
+          evidenceDigest: row.result!.evidenceDigest, disposition: "adopt-retained" };
+      const refused = await direct(origin, mutation);
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).toMatchObject({ code: "workspace_forbidden", check: "route-target" });
+      const permittedUrlProject = await direct(origin, mutation, project);
+      expect(permittedUrlProject.status).toBe(403);
+      expect(await permittedUrlProject.json()).toMatchObject({ code: "workspace_forbidden" });
+    }
+    expect(ledger.readRecorded(store => store.get(row.id)?.acknowledgement, null)).toBeNull();
+    expect(recordedRootHeld(origin.scratch)).toBeTrue();
+
+    retry.state = "needs_decision";
+    pipeline.state = "running";
+    pipeline.cursor!.state = "pending";
+    savePipelines([pipeline]);
+    expect(await call(successor)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    retry.state = "running";
+    pipeline.cursor!.state = "running";
+    retry.input = "input from a later graph activation";
+    retry.activatedBy = { stageId: "review", attempt: 1, edge: "fail" };
+    pipeline.cursor!.input = retry.input;
+    pipeline.cursor!.activatedBy = retry.activatedBy;
+    savePipelines([pipeline]);
+    expect(await call(successor)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    retry.input = null;
+    retry.activatedBy = null;
+    pipeline.cursor!.input = null;
+    pipeline.cursor!.activatedBy = null;
+    savePipelines([pipeline]);
+
+    const evidencePage = RecordedCheckStore.prototype.evidencePage;
+    const revokeDuringPage = spyOn(RecordedCheckStore.prototype, "evidencePage").mockImplementation(function (
+      this: RecordedCheckStore, ...args: Parameters<typeof evidencePage>
+    ) {
+      const page = evidencePage.apply(this, args);
+      team.removeWorkspaceMember(workspace.id, member.id);
+      return page;
+    });
+    try {
+      const refused = await direct(origin);
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).not.toHaveProperty("result");
+      expect(revokeDuringPage).toHaveBeenCalledTimes(1);
+    } finally {
+      revokeDuringPage.mockRestore();
+      team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
+    }
+
+    // The route has read the real page when the transport loses access.
+    afterRoute = () => team.removeWorkspaceMember(workspace.id, member.id);
+    const revoked = await call(origin);
+    afterRoute = undefined;
+    expect(revoked).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    expect(revoked).not.toHaveProperty("result");
+    expect((await direct(origin)).status).toBe(403);
+    team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
+    expect(await call(origin)).toMatchObject({ ok: true, ...binding });
+
+    const getRow = RecordedCheckStore.prototype.get;
+    const rotateAfterAdmission = spyOn(RecordedCheckStore.prototype, "get").mockImplementation(function (
+      this: RecordedCheckStore, ...args: Parameters<typeof getRow>
+    ) {
+      const result = getRow.apply(this, args);
+      if (args[0] === row.id) capabilitiesLive = false;
+      return result;
+    });
+    try {
+      const rotated = await direct(origin);
+      expect(rotated.status).toBe(403);
+      expect(await rotated.json()).not.toHaveProperty("result");
+      expect(rotateAfterAdmission).toHaveBeenCalled();
+    } finally {
+      rotateAfterAdmission.mockRestore();
+      capabilitiesLive = true;
+    }
+
+    afterRoute = () => { retry.state = "failed"; savePipelines([pipeline]); };
+    const settledAfterRead = await call(successor, { ...read, cursor: 16 });
+    afterRoute = undefined;
+    expect(settledAfterRead).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    expect(settledAfterRead).not.toHaveProperty("result");
+    expect(await call(successor, { ...read, cursor: 16 })).toMatchObject({ ok: false });
+    expect((await direct(successor)).status).toBe(403);
+    expect(await call(origin)).toMatchObject({ ok: true, ...binding });
+    expect(ledger.readRecorded(store => store.get(row.id), null)?.binding).toEqual(row.binding);
+  } finally {
+    await client.close();
+    await sdk.close();
+  }
+});
+
 for (const mode of ["restart", "wait", "source-changed"]) test(`native handoff releases abandoned capacity and preserves a live holder: ${mode}`, async () => {
   const wait = mode !== "restart";
   const f = await fixture(true);
@@ -1254,15 +1488,16 @@ test("a seat revoked during asynchronous receipt-read admission receives no resu
     completeOrchestratorSeatIntent({ project: "fixture", clientRequestId: request, conversationId: conversation, path: pathname });
   };
   designate(other.id, other.generations.at(-1)!.path, "read-original-seat");
-  const open = ledger.openRecordedChecks; let calls = 0;
-  const race = spyOn(ledger, "openRecordedChecks").mockImplementation(async (...args) => {
-    const store = await open(...args);
-    if (++calls === 2) designate(f.launch.conversationId, f.host.identity.path!, "read-successor-seat");
-    return store;
+  const executionState = ledger.recordedExecutionState;
+  const race = spyOn(ledger, "recordedExecutionState").mockImplementation(current => {
+    const execution = executionState(current);
+    designate(f.launch.conversationId, f.host.identity.path!, "read-successor-seat");
+    return execution;
   });
   try {
     await expect(recordedCheck({ action: "read", receiptId: row.id, clientRequestId: "revoked-read" }, other.id)).rejects.toThrow("consumer changed during read");
-    expect(calls).toBe(2); expect(recordedRootHeld(f.work)).toBeTrue();
+    expect(race).toHaveBeenCalledTimes(1);
+    expect(recordedRootHeld(f.work)).toBeTrue();
   } finally { race.mockRestore(); f.cleanup(); }
 }, 60_000);
 

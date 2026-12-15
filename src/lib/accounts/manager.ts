@@ -2,9 +2,11 @@ import { codexServiceTierRefusal, tierOffers, CodexServiceTierUnavailableError }
 import { accountsCollectionRevision } from "./accountsStore";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { accountForSpawn, activeCodexAccountId, codexAccountListed, codexAccountsMutationLocked, codexHomeOwningSessionPath, CorruptCodexAccountsError, createManagedCodexAccount, listCodexAccounts, setActiveCodexAccount, UnknownAccountError, type CodexAccount } from "./codex";
-import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
+import { activeClaudeAccountId, claudeAccountForSpawn, claudeAccountListed, claudeAccountsMutationLocked, claudeHomeOwningTranscript, claudeAccountEnvironment, CorruptClaudeAccountsError, createManagedClaudeAccount, listClaudeAccounts, listClaudeAccountsAsync, readClaudeProviderRuntime, setActiveClaudeAccount, UnknownClaudeAccountError } from "./claude";
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "./claudeLogin";
 import { managedCodexRuntime } from "./codexRuntime";
+import { activeAntigravityAccountId, antigravityAccountContext, antigravityAccountForSpawn, antigravityAuthCheckedAt, antigravityHomeOwningSessionPath, listAntigravityAccounts } from "./antigravity";
+import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import { activeCopilotAccountId, copilotAccountContext, copilotAccountForSpawn, copilotConfigCheckedAt, copilotHomeOwningSessionPath, copilotLoginCommand, copilotSignedInUser, createManagedCopilotAccount, listCopilotAccounts, setActiveCopilotAccount, UnknownCopilotAccountError } from "./copilot";
 import { copilotLoginSupervisor } from "./copilotLogin";
 import type { AccountContext, AccountEngineName, AccountManager, AccountSummary, CopilotAccountSummary, ProjectSpawnRequest, ProjectSpawnResolution } from "./contracts";
@@ -31,6 +33,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     resetsAt: value?.resetsAt ?? null,
   })).slice(0, 3);
   const verdict = accountQuotaVerdict(observations, accountId, now, model);
+  const authAge = now - Date.parse(observation?.authCheckedAt ?? "");
   return {
     model: model ?? null,
     selectedAccountId: accountId,
@@ -40,7 +43,7 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     observationAt: observation?.observedAt ?? null,
     authCheckedAt: observation?.authCheckedAt ?? null,
     observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= 300_000,
-    authFresh: !!observation && now >= Date.parse(observation.authCheckedAt) && now - Date.parse(observation.authCheckedAt) <= 300_000,
+    authFresh: authAge >= 0 && authAge <= 300_000,
     windows,
   };
 }
@@ -122,7 +125,11 @@ export async function resolveHealthySpawnAccount(
   project: string | null = null,
   model?: string | null,
   serviceTier?: { id: string; model: string; required: boolean },
+  ranking?: ProjectSpawnRequest["ranking"],
 ): Promise<HealthySpawnAccountResolution> {
+  if (engine === "antigravity") {
+    return antigravityAccountForSpawn(requested ?? null);
+  }
   if (engine === "copilot") {
     const selected = selectProjectAccount({
       project: null,
@@ -161,14 +168,18 @@ export async function resolveHealthySpawnAccount(
   const allowed = allowedAccountIds === null ? null : new Set(allowedAccountIds);
   const registry = agentRegistry();
   const routing = routedAccountId(engine) ?? undefined;
+  const claudeAccounts = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
+    ? recordUnreadable && named ? new Set([named]) : undefined
+    : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
   const selectionInput = {
     project,
     engine,
-    accounts: engine === "claude" ? listClaudeAccounts() : listCodexAccounts(),
+    accounts: engine === "claude" ? claudeAccounts : listCodexAccounts(),
     observations: registry.quotaObservations(engine),
     bindings,
     preferredId: routing ?? null,
     model,
+    ranking,
     /* Both historical launch hints now share reset-aware capacity ranking. */
     unbound: "engine-default" as const,
   };
@@ -268,10 +279,16 @@ export async function resolveHealthySpawnAccount(
      the machine picked with the fence unread. That is the same thing the Codex
      branch's `hasAutomatic` guard above refuses, one branch over. The choice
      still stands; there is simply nothing behind it to fall back to. */
-  const accounts = recordUnreadable
-    ? listClaudeAccounts().filter((account) => account.id === named)
-    : listClaudeAccounts().filter((account) =>
-      allowed === null || allowed.has(account.id) || account.id === named);
+  const selectionTime = Date.now();
+  const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
+    accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
+  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
+  const accounts = named === null ? claudeAccounts.filter(account => {
+    const capacity = claudeCapacity.get(account.id);
+    return ranking
+      ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
+      : capacity !== "exhausted";
+  }) : claudeAccounts;
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -329,7 +346,7 @@ export async function resolveHealthySpawnAccount(
 export class ProjectAccountRefusedError extends Error {
   constructor(
     readonly resolution: Exclude<ProjectSpawnResolution, { kind: "available" }>,
-    readonly engine: "claude" | "codex",
+    readonly engine: "claude" | "codex" | "antigravity",
     project: string | null,
     /** What the seam behind the rule said, when the rule reported a pool the
         selection survived and something further in refused it anyway. Kept in
@@ -372,6 +389,9 @@ export function resolveProjectSpawnAccount(
 ): AccountContext {
   const resolution = accountManager.resolveProjectSpawn(engine, { project, preferredId: preferredAccountId ?? null, model });
   if (resolution.kind !== "available") {
+    if (engine === "antigravity") throw new Error(resolution.kind === "exhausted"
+      ? "Antigravity account has exhausted its 5-hour quota"
+      : "no Antigravity CLI account is available");
     if (engine === "copilot") throw new Error(resolution.kind === "exhausted"
       ? "all signed-in Copilot accounts have exhausted their monthly quota"
       : "no signed-in Copilot account is available");
@@ -519,8 +539,46 @@ function copilotSummary(id: string): CopilotAccountSummary {
   };
 }
 
+function antigravitySummary(id: string): AccountSummary {
+  const account = listAntigravityAccounts().find((item) => item.id === id);
+  if (!account) throw new Error(`unknown antigravity account: ${id}`);
+  const observation = agentRegistry().quotaObservations("antigravity").find((row) => row.accountId === id);
+  const observedMs = observation ? Date.parse(observation.observedAt) : Number.NaN;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const session = observation?.limits?.session ?? null;
+  const activeLimit = Boolean(
+    observation?.limits
+    && isAntigravitySessionWindowActive(session, nowSec),
+  );
+  const fresh = observation?.authenticated === true
+    && Number.isFinite(observedMs)
+    && Date.now() >= observedMs
+    && Date.now() - observedMs <= 5 * 60_000;
+  return {
+    id: account.id,
+    label: account.label,
+    kind: account.kind,
+    active: activeAntigravityAccountId() === id,
+    auth: {
+      state: account.auth === "signed_in" ? "authenticated" : account.auth === "signed_out" ? "signed_out" : "unknown",
+      method: "google",
+      email: null,
+      plan: account.tierName,
+      checkedAt: antigravityAuthCheckedAt(),
+    },
+    limits: activeLimit && observation?.limits ? {
+      state: fresh ? "fresh" : "stale",
+      session: observation.limits.session,
+      weekly: observation.limits.weekly,
+      checkedAt: observation.observedAt,
+    } : unavailableLimits(),
+    login: null,
+  };
+}
+
 function summary(engine: AccountEngineName, id: string): AccountSummary {
   if (engine === "copilot") return copilotSummary(id);
+  if (engine === "antigravity") return antigravitySummary(id);
   const account = (engine === "claude" ? listClaudeAccounts() : listCodexAccounts()).find((item) => item.id === id);
   if (!account) throw new Error(`unknown ${engine} account: ${id}`);
   if (engine === "claude" && "provider" in account && account.provider) {
@@ -536,7 +594,7 @@ function summary(engine: AccountEngineName, id: string): AccountSummary {
 }
 
 export class AccountAuthenticationRequiredError extends Error {
-  constructor(readonly engine: "claude" | "codex", readonly accountId: string) {
+  constructor(readonly engine: "claude" | "codex" | "antigravity", readonly accountId: string) {
     super(`${engine} account requires authentication`);
     this.name = "AccountAuthenticationRequiredError";
   }
@@ -597,6 +655,9 @@ export async function selectAccount(engine: AccountEngineName, id: string, routi
     setActiveCopilotAccount(id);
     return copilotSummary(id);
   }
+  if (engine === "antigravity") {
+    return antigravitySummary(id);
+  }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const snapshot = await accountProbeSnapshot(() => {
       const account = (engine === "claude" ? listClaudeAccounts() : listCodexAccounts()).find(item => item.id === id);
@@ -624,10 +685,12 @@ export const accountManager: AccountManager = {
       claude: { active: activeClaudeAccountId(), accounts: listClaudeAccounts().map((item) => summary("claude", item.id)) },
       codex: { active: activeCodexAccountId(), accounts: listCodexAccounts().map((item) => summary("codex", item.id)) },
       copilot: { active: activeCopilotAccountId() ?? "", accounts: listCopilotAccounts().map((item) => copilotSummary(item.id)) },
+      antigravity: { active: activeAntigravityAccountId(), accounts: listAntigravityAccounts().map((item) => antigravitySummary(item.id)) },
     };
   },
   async add(engine, label) {
     if (engine === "copilot") return copilotSummary(createManagedCopilotAccount(label).id);
+    if (engine === "antigravity") throw new Error("Antigravity CLI uses the host machine's signed-in Google account; multi-account switching is not yet supported");
     return await afterAccountMutationAdmission(() => {
       const item = engine === "claude" ? createManagedClaudeAccount(label) : createManagedCodexAccount(label);
       return summary(engine, item.id);
@@ -645,9 +708,17 @@ export const accountManager: AccountManager = {
   },
   resolveSpawn(engine, requested) {
     if (engine === "copilot") return copilotAccountForSpawn(requested ?? null);
+    if (engine === "antigravity") return antigravityAccountForSpawn(requested ?? null);
     return contextForSpawn(engine, requested ?? routedAccountId(engine) ?? undefined);
   },
   resolveHeadlessSpawn(engine, requested, excludedIds, project, model, unavailableIds) {
+    if (engine === "antigravity") {
+      try {
+        return { kind: "available", account: antigravityAccountForSpawn(requested ?? null) };
+      } catch {
+        return { kind: "unavailable" };
+      }
+    }
     if (engine === "copilot") {
       const selected = selectProjectAccount({
         project: null,
@@ -694,6 +765,13 @@ export const accountManager: AccountManager = {
      else, and when all of them are out of capacity that is reported, never
      resolved by widening the set. */
   resolveProjectSpawn(engine, request) {
+    if (engine === "antigravity") {
+      try {
+        return { kind: "available", account: antigravityAccountForSpawn(request.requestedId ?? request.preferredId ?? null) };
+      } catch {
+        return { kind: "unavailable", allowedAccountIds: [] };
+      }
+    }
     if (engine === "copilot") {
       const selected = selectProjectAccount({
         project: null,
@@ -723,6 +801,7 @@ export const accountManager: AccountManager = {
       bindings: accountProjectBindings(),
       requestedId: request.requestedId,
       requireCapacity: request.requireCapacity,
+      ranking: request.ranking,
       model: request.model,
       /* The caller's continuity hint outranks the engine's routing as an
          ORDERING, and neither one widens the candidate set. */
@@ -735,9 +814,18 @@ export const accountManager: AccountManager = {
     return { kind: "available", account: contextForSpawn(engine, selected.accountId ?? undefined, request.project),
       ...(engine === "claude" && selected.accountId ? { accountSelection: claudeSelectionSnapshot(observations, selected.accountId, request.model, selectionNow) } : {}) };
   },
-  resolveTranscriptOwner(engine, transcript) {
+  resolveTranscriptOwner(engine, transcript, registry = agentRegistry()) {
+    if (engine === "antigravity") {
+      const recorded = registry.transcriptAccountId("antigravity", transcript);
+      const accounts = listAntigravityAccounts();
+      const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
+      if (byRecord) return antigravityAccountContext(byRecord);
+      const home = antigravityHomeOwningSessionPath(transcript);
+      const byHome = home ? accounts.find((candidate) => candidate.home === home) : undefined;
+      return byHome ? antigravityAccountContext(byHome) : null;
+    }
     if (engine === "copilot") {
-      const recorded = agentRegistry().transcriptAccountId("copilot", transcript);
+      const recorded = registry.transcriptAccountId("copilot", transcript);
       const accounts = listCopilotAccounts();
       const byRecord = recorded ? accounts.find((candidate) => candidate.id === recorded) : undefined;
       if (byRecord) return copilotAccountContext(byRecord);
@@ -749,7 +837,7 @@ export const accountManager: AccountManager = {
        names the owning account directly. Path-layout derivation below stays
        as recovery for artifacts the registry never saw — it collapses once
        transcript roots stop being account-scoped. */
-    const recorded = agentRegistry().transcriptAccountId(engine, transcript);
+    const recorded = registry.transcriptAccountId(engine, transcript);
     if (recorded) {
       if (engine === "claude") {
         const item = listClaudeAccounts().find((candidate) => candidate.id === recorded);

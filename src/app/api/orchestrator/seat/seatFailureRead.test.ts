@@ -53,8 +53,17 @@ test("the seat read hides a failed automatic replacement when its incumbent is a
 test("no working seat keeps the failed designation and its terminal time", async () => {
   beginOrchestratorSeatIntent({ project: "atlas", mandate: "Run the board.", clientRequestId: "failed_designation", mode: "spawn", now: AT });
   failOrchestratorSeatIntent("atlas", "failed_designation", "database is locked", "2026-10-11T17:11:00.000Z");
-  expect(await read()).toMatchObject({ seat: null, lastFailure: { error: "database is locked", terminalizedAt: "2026-10-11T17:11:00.000Z" } });
+  expect(await read()).toMatchObject({ seat: null, exists: false, lastFailure: { error: "database is locked", terminalizedAt: "2026-10-11T17:11:00.000Z" } });
   expect(liveness).not.toHaveBeenCalled();
+});
+
+test("a retained designation with a missing activation path stays distinct from an empty seat", async () => {
+  beginOrchestratorSeatIntent({ project: "atlas", mandate: "Run the board.", clientRequestId: "missing_activation", mode: "existing", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "atlas", clientRequestId: "missing_activation",
+    conversationId: "conversation_missing_activation", path: path.join(sandbox, "deleted-activation.jsonl"), now: AT });
+  if (activated.kind !== "activated") throw new Error("fixture seat did not activate");
+  const retained = await read();
+  expect(retained).toMatchObject({ exists: false, seat: { conversationId: "conversation_missing_activation", path: activated.seat.path } });
 });
 
 test("an unknown host observation keeps the failure visible", async () => {
@@ -97,4 +106,20 @@ test("a seat status poll resolves task projects once for the whole seat history"
     console.info("seat history alias reads", aliasReads);
     expect(aliasReads).toBeLessThan(80);
   } finally { stat.mockRestore(); load.mockRestore(); }
+});
+
+test("the seat read carries the standing recovery alarm only for the seat it was recorded against", async () => {
+  const active = healthySeat();
+  const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
+  const { emptySeatTickState } = await import("@/lib/monitor/types");
+  const alarm = { conversationId: active.conversationId!, seatEpoch: active.seatEpoch, reason: "host-claim" as const,
+    since: "2026-10-11T17:05:00.000Z", lostAt: "2026-10-11T17:03:00.000Z", lastLostAt: "2026-10-11T17:05:00.000Z" };
+  expect((await read()).recoveryAlarm).toBeNull();
+  writeSeatTickState("atlas", { ...emptySeatTickState(), seatEpoch: active.seatEpoch, hostRecoveryAlarm: alarm });
+  expect((await read()).recoveryAlarm).toMatchObject({
+    kind: "replacement-failed", role: "orchestrator", conversationId: active.conversationId, seatEpoch: active.seatEpoch,
+    since: "2026-10-11T17:03:00.000Z", recovered: false, nextAttemptAt: null,
+  });
+  writeSeatTickState("atlas", { ...emptySeatTickState(), seatEpoch: active.seatEpoch, hostRecoveryAlarm: { ...alarm, seatEpoch: active.seatEpoch + 1 } });
+  expect((await read()).recoveryAlarm).toBeNull();
 });

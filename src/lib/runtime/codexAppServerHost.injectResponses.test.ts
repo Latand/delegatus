@@ -176,47 +176,31 @@ plugins = false
     drift: () => { currentBinding = { ...currentBinding, writerClaim: "fixture-owner:2" }; },
     dropAck: () => { dropInjectAck = true; },
     killChild: () => processChild!.kill("SIGKILL"),
-    admit(text = "injected fixture context") {
+    admit(text = "injected fixture context", turnId?: string | null) {
       const result = journal.executeOperation({ kind: "inject", conversationId: "fixture-conversation",
-        idempotencyKey: "inject-once", text, contentDigest: structuredContent(text, []).contentDigest });
+        idempotencyKey: "inject-once", text, contentDigest: structuredContent(text, []).contentDigest,
+        ...(turnId !== undefined ? { turnId } : {}) });
       return () => journal.operationResult(result.operationId)!.receipt;
     },
     async stop() { releaseFirst(); await host.release(); journal.close(); server.stop(true); fs.rmSync(root, { recursive: true, force: true }); },
   };
 }
 
-test("real Codex: proof after 10 seconds settles the original receipt in the same turn with one injection", async () => {
+test("real Codex: active-turn injection is explicitly refused before the unbound RPC", async () => {
   const f = await fixture();
   try {
+    expect(f.host.supportsActiveTurnInject).toBe(false);
     const send = await f.host.send({ id: "start-fixture-turn", text: "start fixture turn" });
     expect(send.outcome).toBe("turn-started");
-    const turnId = (send as { turnId: string }).turnId;
     await until(() => f.requests.length === 1);
     const at = f.rpcOut.length;
-    const receipt = f.admit();
-    /* The provider holds its answer until releaseFirst, so a drain that waited
-       for the proof could not return here at all. */
+    const receipt = f.admit("active turn context");
     await f.queue.drain();
-    expect(receipt().status).toBe("delivering");
-    // The proof is withheld for ten seconds of real time before it is released.
-    await Bun.sleep(10_500);
-    // A later pass must preserve the acknowledged operation, never abandon or replay it.
-    await f.queue.drain();
-    expect(receipt().status).toBe("delivering");
+    expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
     expect(f.requests).toHaveLength(1);
-    f.releaseFirst();
-    await until(() => receipt().status === "delivered");
-    expect(receipt().turnId).toBe(turnId);
-    expect(f.requests).toHaveLength(2);
-    const input = f.requests[1]!.body.input!;
-    expect(input.some(item => JSON.stringify(item).includes("injected fixture context"))).toBe(true);
-    expect(input.some(item => JSON.stringify(item).includes("REPLY-1"))).toBe(true);
-    expect(f.rpcOut.slice(at).map(r => r.method)).toEqual(["thread/inject_items"]);
-    await until(() => f.notes.some(n => n.method === "turn/completed"));
+    expect(f.rpcOut.slice(at).some(r => r.method === "thread/inject_items")).toBe(false);
     expect(f.notes.filter(n => n.method === "turn/started")).toHaveLength(1);
-    expect(f.notes.find(n => n.method === "turn/completed")!.params?.turn?.id).toBe(turnId);
-    await f.queue.drain();
-    expect(f.rpcOut.slice(at).filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+    expect(f.rpcOut.slice(at).some(r => r.method === "turn/steer" || r.method === "turn/start")).toBe(false);
   } finally { await f.stop(); }
 }, 45_000 + STARTUP_ALLOWANCE_MS);
 
@@ -224,7 +208,7 @@ test("real Codex: idle injection persists with no generation", async () => {
   const f = await fixture();
   try {
     const at = f.rpcOut.length;
-    const receipt = f.admit();
+    const receipt = f.admit("explicit idle context", null);
     await f.queue.drain();
     await until(() => receipt().status === "delivered");
     expect(f.requests).toHaveLength(0);
@@ -233,22 +217,18 @@ test("real Codex: idle injection persists with no generation", async () => {
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 
-test("real Codex: interrupt runs while observation is pending; ending without proof settles uncertain", async () => {
+test("real Codex: live context refusal leaves interrupt independent and writes nothing", async () => {
   const f = await fixture();
   try {
     const send = await f.host.send({ id: "start-interrupted-turn", text: "start fixture turn" });
     await until(() => f.requests.length === 1);
     const receipt = f.admit();
     await f.queue.drain();
-    expect(receipt().status).toBe("delivering");
-    /* This is an independently requested interrupt, not an injection fallback.
-       It settles while the observation is still pending in its thirty-second
-       window, so it cannot have waited for that observation. */
+    expect(receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
     const interrupted = await f.interrupt((send as { turnId: string }).turnId);
     expect(interrupted.status).toBe("interrupted");
-    await until(() => receipt().status === "uncertain");
     await f.queue.drain();
-    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
+    expect(f.rpcOut.filter(r => r.method === "thread/inject_items")).toHaveLength(0);
   } finally { await f.stop(); }
 }, 20_000 + STARTUP_ALLOWANCE_MS);
 

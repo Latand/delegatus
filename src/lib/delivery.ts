@@ -1,3 +1,4 @@
+import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
 import { orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "@/lib/orchestrator/seats";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
 import type { AgentEngine } from "@/lib/agent/cli";
@@ -9,6 +10,7 @@ import { listFiles } from "@/lib/scanner";
 import { pathAllowed } from "@/lib/scanner/roots";
 import { transcriptLiveOwnership, type TranscriptLiveOwnership } from "@/lib/scanner/transcripts";
 import { recoverDeadStructuredConversation, StructuredResumeUnpublishedError } from "@/lib/runtime/structuredRecovery";
+import { structuredDeliveryHostForConversation } from "@/lib/runtime/structuredDeliveryController";
 import { StageAttemptSettledError } from "@/lib/runtime/stageGitEnvironment";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { ActuationLease } from "@/lib/deliveryActuation";
@@ -90,12 +92,16 @@ export interface DeliverySuccess {
   ok: true;
   target: string | null;
   outcome?: "delivered-to-live" | "resumed" | "held" | "pending" | "reconfigured" | "queued" | "delivering" | "delivered";
+  reason?: "claude-delivery-unresolved";
   imagePaths?: string[];
   /** Set when delivery started a successor host for a finished conversation. */
   spawned?: boolean;
   structured?: true;
   operationId?: string;
   receipt?: RuntimeOperationReceipt;
+  waitReason?: string;
+  detail?: string;
+  deadlineAt?: string;
   /** Set when an account switch named an account outside the project's pool:
       the switch was carried out and attributed, and the answer says so. */
   accountOverride?: AccountOverrideNotice;
@@ -109,6 +115,7 @@ export function migrationDeliveryOutcome(outcome: DeliveryOutcome): "delivered" 
 }
 
 function failure(error: unknown, status = 500, actuation?: "started"): DeliveryFailure {
+  if (error instanceof RegistryTransactionError) return { ok: false, outcome: "failed", error: error.message, code: error.code, status: 503 };
   if (error instanceof DeliveryAdmissionRefusedError) return { ok: false, outcome: "failed", error: error.message, code: error.code, status: 409, admission: "refused" };
   if (error instanceof StructuredResumeUnpublishedError) return { ok: false, outcome: "failed", error: error.message, code: "structured_revival_impossible", status: 503 };
   if (error instanceof StageAttemptSettledError) return { ok: false, outcome: "failed", error: error.refusal, code: error.code, status: 409 };
@@ -154,13 +161,17 @@ export async function resumeConversation(
   const rejected = supersededRejection(registry, known);
   if (rejected) return rejected;
   const recover = overrides.recover ?? recoverDeadStructuredConversation;
-  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => ({
-    ok: true,
-    target: null,
-    outcome: recovered.hold ? "held" : "resumed",
-    spawned: recovered.spawned,
-    structured: true,
-  });
+  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => {
+    const unresolved = structuredDeliveryHostForConversation(recovered.conversationId, registry)?.resumeDeliveryUnresolved === true;
+    return {
+      ok: true,
+      target: null,
+      outcome: recovered.hold || unresolved ? "held" : "resumed",
+      ...(unresolved ? { reason: "claude-delivery-unresolved" as const } : {}),
+      spawned: recovered.spawned,
+      structured: true,
+    };
+  };
   try {
     const recovered = await recover({ path: filePath }, { registry });
     if (recovered) return bridged(recovered);
@@ -218,7 +229,8 @@ export interface ConversationMessage {
   origin?: MessageOrigin;
   /** How a structured host treats a turn already running. Absent keeps the
       send default, which interrupts it; `queue` waits until the host is idle,
-      and `context-or-queue` adds native context to a supported active host. */
+      and `context-or-queue` adds native context only when the active host can
+      bind it to that turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-or-queue";
 }
 
@@ -262,7 +274,7 @@ type AgentTranscript = FileEntry & { engine: AgentEngine };
 
 /** A transcript of an engine the registry keeps conversations for. */
 function agentTranscript(entry: FileEntry): entry is AgentTranscript {
-  return entry.engine === "claude" || entry.engine === "codex" || entry.engine === "copilot";
+  return entry.engine === "claude" || entry.engine === "codex" || entry.engine === "copilot" || entry.engine === "antigravity";
 }
 
 /**
@@ -367,6 +379,7 @@ export async function deliverConversationMessage(message: ConversationMessage, o
             ok: true,
             target: recovered.spawned ? null : structured.target,
             outcome: "held",
+            ...(structured.waitReason ? { waitReason: structured.waitReason, detail: structured.detail, deadlineAt: structured.deadlineAt } : {}),
             spawned: recovered.spawned,
             structured: true,
             operationId: structured.operationId,

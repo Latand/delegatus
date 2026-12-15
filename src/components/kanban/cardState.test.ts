@@ -36,13 +36,10 @@ const routed = (pipeline: Pipeline, owner: AttentionRouteMark["owner"], extra: P
 
 const motion = (key: TaskMotion["key"]): TaskMotion => ({ key, reason: null, since: null, holdStillSet: false, due: false });
 
+/* A lane's stop is never a card's reason (`kanbanModel`): «Needs you» holds forms only. */
 function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCard {
-  const reasons = pipelines.flatMap((pipeline) => {
-    const found = laneNeed(pipeline);
-    return found && !found.cleared ? [found.need] : [];
-  });
   return {
-    needsYou: reasons.length > 0, reasons, members: [], task: { id: "t1" } as BoardTask, motion: motion("stopped"),
+    needsYou: false, reasons: [], members: [], task: { id: "t1" } as BoardTask, motion: motion("stopped"),
     pipelines: pipelines.map((pipeline) => ({ pipeline })),
     ...extra,
   } as unknown as KanbanCard;
@@ -57,11 +54,15 @@ test("a stop routed to the seat is the orchestrator's, in plain words, and offer
   expect(cardAnswers(state)).toBe(false);
 });
 
-test("a stop no seat can take is the operator's, with «Answer»", () => {
-  const state = cardState(card([lane("commit", "needs_decision")]), NOW / 1000)!;
-  expect(state.owner).toBe("you");
-  expect(cardStateText(en, state, clock)).toBe("Needs your answer: the build commit failed");
-  expect(cardAnswers(state)).toBe(true);
+test("a stop no form and no seat takes waits in grey with its reason, and offers no «Answer»", () => {
+  const stopped = lane("commit", "needs_decision");
+  expect(laneNeed(stopped)?.cleared).toBeNull();
+  const state = cardState(card([stopped]), NOW / 1000)!;
+  expect(state.owner).toBe("waiting");
+  expect(state.subject.kind).toBe("lane");
+  expect(cardStateText(en, state, clock)).toBe("Lane on hold: the build commit failed");
+  expect(cardStateText(uk, state, clock)).toBe("Лінія стоїть: коміт «build» не вдався");
+  expect(cardAnswers(state)).toBe(false);
 });
 
 test("a wait the seat escalated to a decision form is the operator's, and names the form", () => {
@@ -140,5 +141,21 @@ test("a lane's owner follows §5.1's table", () => {
   expect(laneState(lane("closed", "closed", { closedAt: iso(1) })).owner).toBe("done");
   const checks = lane("checks", "completed", { cursor: null, merge: { state: "waiting-checks", requestedAt: iso(9), prNumber: 5, updates: [] } as unknown as Pipeline["merge"] });
   expect(laneState(checks).owner).toBe("waiting");
-  expect(laneState(lane("open", "needs_decision")).owner).toBe("you");
+  expect(laneState(lane("open", "needs_decision")).owner).toBe("waiting");
+});
+
+test("a message stuck in delivery is named as what it is, owes no answer, and yields to an ask beside it", () => {
+  const verifier = { path: "/fixture/verifier.jsonl", durableLineage: { kind: "spawn", role: "verifier", memberships: [] } };
+  const delivery = { subject: "conversation", kind: "delivery", key: "delivery-1", file: verifier, reason: { kind: "delivery", id: "delivery-1", header: null }, since: NOW / 1000 - 600 };
+  const stuck = cardState(card([], { reasons: [delivery] as never, needsYou: false, motion: motion("working") }), NOW / 1000)!;
+  expect(stuck.owner).toBe("waiting");
+  expect(stuck.subject.kind).toBe("fault");
+  expect(cardStateText(en, stuck, clock)).toBe("Message not delivered · Verifier");
+  expect(cardStateText(uk, stuck, clock)).toBe("Повідомлення не доставлено · Верифікатор");
+  expect(cardAnswers(stuck)).toBe(false);
+  const question = { subject: "conversation", kind: "question", key: "ask-1", file: verifier, reason: { kind: "question", id: "ask-1", header: "Unit" }, since: NOW / 1000 - 300 };
+  const both = cardState(card([], { reasons: [delivery, question] as never, needsYou: true }), NOW / 1000)!;
+  expect(both.owner).toBe("you");
+  expect(both.subject.kind === "conversation" && both.subject.need.kind).toBe("question");
+  expect(cardAnswers(both)).toBe(true);
 });

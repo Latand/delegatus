@@ -6,6 +6,7 @@ import type { DismissedBy } from "@/lib/attention/dismissalTypes";
 import type { TFunction } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
+import { seatTranslator } from "@/lib/seatWords";
 
 import { attentionReason, reasonAsksOperator, type ConversationReason } from "../attention";
 import type { NeedReason } from "./needReason";
@@ -115,8 +116,10 @@ export function reasonLine(t: TFunction, reason: ConversationReason): string {
 export function decisionLine(t: TFunction, file: FileEntry, now: number = Date.now() / 1000): string | null {
   const reason = attentionReason(file, now);
   if (!reason || !reasonAsksOperator(reason)) return null;
-  const decision = decisionText(t, reason);
-  const role = roleLabel(t, file);
+  /* Legatus's own wait reads under Legatus's name, the appended role included. */
+  const words = seatTranslator(t, file.project);
+  const decision = decisionText(words, reason);
+  const role = roleLabel(words, file);
   return role ? `${decision} · ${role}` : decision;
 }
 

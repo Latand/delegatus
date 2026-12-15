@@ -1,3 +1,5 @@
+import type { WorkCutMode } from "./protectedWorkInventory";
+import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { recoverCheckoutDeployments, settleCheckoutDeployment } from "./deployments";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -7,6 +9,7 @@ import { releaseDrain, writeDrain } from "./drain";
 import { launcherControlFile, publishLauncherRequest, type LauncherRecord } from "./launcher";
 import { switchDeadline, SWITCH_OVERRUN } from "../../../bin/launcher-deadline.mjs";
 export interface ApplyIntent {
+  protectedWork?: DeploymentWorkVerdict;
   requestId: string; target: string; releasePointer?: string; rollbackPointer: string | null; launcherPid: number; launcherIdentity: string | null;
   /** What the launcher, web and the runtime host served when the apply began.
       The three need not agree with each other or with the pointer: a checkout
@@ -24,10 +27,16 @@ export function writeAtomic(file: string, value: unknown): void {
 }
 export class ApplyController {
   current: ApplyIntent | null = null;
-  constructor(private readonly directory: string) {
+  constructor(private readonly directory: string, private readonly captureWork?: (id: string, mode: WorkCutMode) => DeploymentWorkVerdict,
+    private readonly now: () => number = Date.now) {
     try { const value = JSON.parse(readFileSync(join(directory, "apply.json"), "utf8"));
       if (typeof value.requestId !== "string" || !/^[a-f0-9]{40}$/.test(value.target)) throw new Error("Invalid apply intent");
       this.current = value;
+      // A terminal bootstrap or older launcher can cross the switch without a
+      // Viewer dispatch. A successor cannot reconstruct a missing census.
+      if (value.deploymentId && value.state === "switching" && !value.protectedWork && this.captureWork) {
+        this.patch({ protectedWork: this.captureWork(value.deploymentId, "unknown") });
+      }
       if (value.state === "building") { this.restoreUntaken(); this.patch({ state: "failed", detail: "The Viewer stopped during the build" }); }
     } catch (error) { if (existsSync(join(directory, "apply.json"))) throw error; }
     recoverCheckoutDeployments(directory, this.current);
@@ -52,8 +61,16 @@ export class ApplyController {
     // A recovered switch keeps the original expiry even if a writer supplies
     // another switchedAt timestamp.
     if (patch.state === "switching") {
-      patch = { ...patch, switchedAt: this.current.switchedAt ?? patch.switchedAt ?? new Date().toISOString(),
-        switchDeadlineAt: this.current.switchDeadlineAt ?? switchDeadline({ ...this.current, ...patch }) };
+      if (this.current.deploymentId && !this.current.protectedWork && this.captureWork) {
+        patch = { ...patch, protectedWork: this.captureWork(this.current.deploymentId, "switch") };
+      }
+      const switchedAt = this.current.switchedAt ?? patch.switchedAt ?? new Date(this.now()).toISOString();
+      patch = { ...patch, switchedAt,
+        switchDeadlineAt: this.current.switchDeadlineAt ?? switchDeadline({ ...this.current, ...patch, switchedAt }) };
+    }
+    if (this.captureWork && this.current.deploymentId && (!this.current.protectedWork || patch.admissionRefused) && !patch.protectedWork
+      && (patch.state === "failed" || patch.state === "done")) {
+      patch = { ...patch, protectedWork: this.captureWork(this.current.deploymentId, patch.state === "done" ? "unknown" : "no-restart") };
     }
     this.current = { ...this.current, ...patch }; this.save();
   }
@@ -74,13 +91,13 @@ export class ApplyController {
     if (existsSync(record.requestFile)) throw new Error("A launcher request is already pending");
     if (!autoGateId) writeDrain(join(this.directory, "auto-drain.json"), { id: intent.requestId, target: intent.target, since: intent.startedAt, until: Date.now() + 10 * 60_000, persistent: true });
     rmSync(`${record.requestFile}.result.json`, { force: true });
-    this.patch({ state: "switching", externalRestart: false, switchedAt: new Date().toISOString() });
+    this.patch({ state: "switching", externalRestart: false });
     try {
       publishLauncherRequest(record.requestFile, { requestId: intent.requestId, role: "relaunch", target: intent.target,
         rollbackPointer: intent.rollbackPointer, requestedAt: intent.startedAt, ...(autoGateId ? { autoGateId } : {}) });
     } catch (error) {
       this.restoreUntaken(record);
-      this.patch({ state: "failed", detail: "The launcher request could not be published" });
+      this.patch({ state: "failed", admissionRefused: true, detail: "The launcher request could not be published" });
       this.releaseAdmission(record, intent);
       throw error;
     }

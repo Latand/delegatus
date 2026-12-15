@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +7,7 @@ import { isolatedEnvironment } from "../local-gate";
 import { applyReturn, configFile, Demux, health, mapArguments, markUnhealthy, outputConflict, parseControl, parseProbe, readUstar, redact, remoteEnvironment, resolveTarget, returnPlan, scanBudgetMs, shapeOf, ship, sshFailure, UNHEALTHY_MS, type Control, type Tree } from "./client";
 import { git } from "./harness.fixture";
 import { envClass } from "./env-classes";
-import { completion, ISOLATED_KEYS, PERSISTENT_KEYS, ustarEntry } from "./serve";
+import { commandEnvironment, completion, ISOLATED_KEYS, PERSISTENT_KEYS, ustarEntry, type Manifest } from "./serve";
 
 const made: string[] = [];
 afterEach(() => { for (const dir of made.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -172,6 +172,41 @@ test("serve.ts isolates every key isolatedEnvironment replaces", () => {
   expect(replaced.filter(key => !ISOLATED_KEYS.includes(key) && !PERSISTENT_KEYS.includes(key))).toEqual([]);
   // T17: an isolated check never goes remote.
   expect(isolated.LLV_GATE_RUNNER).toBe("off");
+});
+
+test("two remote gate file workers share runner-local package caches through isolation", () => {
+  const runnerHome = scratch(), run = scratch(), callerHome = scratch();
+  const home = spyOn(os, "homedir").mockReturnValue(runnerHome);
+  const tree = gitTree();
+  const keys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"] as const;
+  const sent = remoteEnvironment(Object.fromEntries(keys.map(key => [key, path.join(callerHome, key)])), tree.root, tree.root);
+  expect(sent).toEqual({ env: {}, outputs: {} });
+  const manifest: Manifest = { version: 1, id: "000000000001", kind: "git", tree: "0".repeat(40),
+    argv: ["bun", "scripts/local-gate-tests.ts"], cwd: ".", shape: "local-gate-tests", env: {}, outputs: [], chrome: false };
+  const worker = (name: string, env: Record<string, string>) =>
+    isolatedEnvironment(path.join(run, name), env as NodeJS.ProcessEnv);
+  try {
+    const source = { NODE_ENV: "test" } as const;
+    const command = commandEnvironment(run, manifest, source);
+    const first = worker("worker-a", command), second = worker("worker-b", command);
+    expect(first.HOME).not.toBe(second.HOME);
+    expect(first.XDG_CACHE_HOME).not.toBe(second.XDG_CACHE_HOME);
+    for (const [key, segments] of [
+      ["BUN_INSTALL_CACHE_DIR", [".bun", "install", "cache"]], ["UV_CACHE_DIR", [".cache", "uv"]], ["GOMODCACHE", ["go", "pkg", "mod"]],
+    ] as const) {
+      const cache = path.join(runnerHome, ...segments);
+      expect(first[key]).toBe(cache);
+      expect(second[key]).toBe(cache);
+      fs.mkdirSync(first[key]!, { recursive: true });
+      fs.writeFileSync(path.join(first[key]!, "entry"), key);
+      expect(fs.readFileSync(path.join(second[key]!, "entry"), "utf8")).toBe(key);
+    }
+    const overrides = Object.fromEntries(keys.map(key => [key, path.join(runnerHome, "configured", key)]));
+    fs.writeFileSync(path.join(runnerHome, ".gate-runner.env"), keys.map(key => `${key}=${overrides[key]}`).join("\n"));
+    expect(worker("worker-c", commandEnvironment(run, manifest, source))).toMatchObject(overrides);
+    fs.unlinkSync(path.join(runnerHome, ".gate-runner.env"));
+    expect(worker("worker-d", commandEnvironment(run, manifest, { ...source, ...overrides }))).toMatchObject(overrides);
+  } finally { home.mockRestore(); }
 });
 
 // T8 (stream side).

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { runClaimedRequest, advertisedSlots, runningCount } from "./runner";
 import { sweepExternalRelayOrphans } from "./poller";
 import { readRunLedger, updateRelayStore } from "./store";
@@ -25,7 +25,7 @@ afterAll(() => { accountManager.resolveHeadlessSpawn = originalSelection; fs.rmS
 
 function relay(apiBase: string): PairedRelay {
   return { id: "relay_recovery", origin: apiBase.replace(/\/v1$/, ""), api_base: apiBase, name: "Fixture", description: "",
-    credential: "x".repeat(43), owner: { namespace: "test", id: "owner", display_name: "Owner", handle: null },
+    credential: "x".repeat(43), owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
     pairedAt: "2026-01-01T00:00:00.000Z", paused: false,
     limits: { max_response_bytes: 1_048_576, max_wait_s: 25, max_answer_chars: 4000 },
     targets: [{ id: "target_1", name: "Target", answered_by: "install", fallback: "service", enabled: true,
@@ -87,7 +87,7 @@ test("lease heartbeat advances while the runner event loop is synchronously bloc
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
     done = runClaimedRequest(paired, request, undefined, { timeoutMs: 15_000, ownerPorts: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_lease_stall" } }),
-      observe: async () => { if (!ownerDone) await heldOwner; return { state: "ended", finalText: "Ready" }; },
+      observe: async () => { if (!ownerDone) await heldOwner; return { state: "ended", finalText: relayReply("Ready") }; },
       stop: async () => { throw new Error("settled owner work must not be stopped"); }, pollMs: 5,
     } });
     const first = await nextFrame();
@@ -143,7 +143,7 @@ test("accepted completion retries a refused capacity marker and sweep finishes c
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
   const completion = runClaimedRequest(paired, request, undefined, { ownerPorts: {
     launch: async () => ({ status: 202, body: { conversationId: "conversation_marker_retry" } }),
-    observe: async () => ({ state: "ended", finalText: "Accepted" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Accepted") }),
     stop: async () => { throw new Error("settled owner work must not be stopped"); }, pollMs: 1,
   } }).then(value => ({ value }), error => ({ error }));
   try {

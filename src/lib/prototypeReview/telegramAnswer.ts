@@ -1,14 +1,15 @@
 import { loadTasksForList } from "@/lib/tasks/store";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary } from "./model";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
+import { FULL_TELEGRAM_PROTOTYPE_REFERENCE as fullReference, LEGACY_TELEGRAM_PROTOTYPE_REFERENCE as legacyReference,
+  hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "./reference";
 import { loadSeatRounds } from "./seatRounds";
 import { prototypeTextLength } from "./textLength";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { DecidePrototypeInput, PrototypeAnswer, PrototypeReviewRound } from "./types";
 
 export function prototypeReference(round: Pick<PrototypeReviewRound, "id">): string {
-  return `#proto-${round.id.slice(3, 11)}`;
+  return `#proto-${round.id}`;
 }
 
 /** Human-readable titles never supply identity or grammar. */
@@ -25,7 +26,7 @@ export function prototypeCopyLine(round: PrototypeReviewRound, variant?: number)
 }
 
 export function normalizeTelegramAnswer(text: string): string {
-  return text.normalize("NFC").replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~])/g, "$1")
+  return unescapeTelegramPrototypeReply(text)
     .split(/\r?\n/).map(line => line.replace(/[^\S\n]+/g, " ").trim()).join("\n");
 }
 export type PrototypeAnswerMatch = { round: PrototypeReviewRound; input: DecidePrototypeInput; error?: never }
@@ -33,12 +34,13 @@ export type PrototypeAnswerMatch = { round: PrototypeReviewRound; input: DecideP
 
 /** Structured choices are conveniences; every remaining word is an owner note. */
 export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, replyContext = false): PrototypeAnswerMatch {
-  const originalReply = text.normalize("NFC").replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~])/g, "$1");
-  const refs = originalReply.match(/#proto-[a-f0-9]{8}\b/gi) ?? [];
+  const originalReply = unescapeTelegramPrototypeReply(text);
+  const refs = originalReply.match(fullReference) ?? [];
+  if ((originalReply.match(legacyReference) ?? []).length) return { round, error: "це старе посилання не підтверджує раунд; відкрийте повний раунд у Delegatus" };
   if (!refs.length && !replyContext) return { round, error: "додайте посилання на раунд" };
-  if (refs.length && (refs.length !== 1 || refs[0]!.toLowerCase() !== prototypeReference(round))) return { round, error: "вкажіть один раунд" };
+  if (refs.length && (refs.length !== 1 || refs[0]!.toLowerCase() !== prototypeReference(round).toLowerCase())) return { round, error: "вкажіть один раунд" };
   if (prototypeTextLength(originalReply) > 20_000) return { round, error: "скоротіть відповідь до 20000 символів" };
-  const body = originalReply.replace(/^\s*Прототип «[^»]*»\s*/iu, "").replace(/#proto-[a-f0-9]{8}\b/i, "");
+  const body = originalReply.replace(/^\s*Прототип «[^»]*»\s*/iu, "").replace(fullReference, "");
   const questions = round.questions ?? [];
   const chosen = new Set<number>();
   const selected = new Map<string, PrototypeAnswer>();
@@ -59,6 +61,7 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
       choice[1]!.split(",").forEach(n => chosen.add(Number(n)));
       continue;
     }
+    const explicitAnswerList = /^відповіді(?:\s+|$)/i.test(segment);
     let words = segment.replace(/^відповіді(?:\s+|$)/i, "");
     const recommendation = /^(?:рекомендовані|рекомендованные|рекомендованное|recommended)(?=$|[^\p{L}\p{N}_])/iu.exec(words);
     if (recommendation && questions.length) {
@@ -69,10 +72,12 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
       if (words.trim()) notes.push(words);
       continue;
     }
-    words = words.replace(/(?<![\p{L}\p{N}_])([1-9]\d*)(\s*(?::\s*)?)([a-z]+\+?|\+)(?![\p{L}\p{N}_])/giu, (token, number: string, gap: string, letters: string) => {
-      // Spaced words such as "2 days" and numbered custom prose stay notes.
-      // Compact choices and single option letters must name a declared option.
-      if (gap && letters.replace("+", "").length > 1 && /[m-z]/i.test(letters)) return token;
+    const completeShorthand = /^(?:[1-9]\d*\s*(?::\s*)?[a-z]+\+?)(?:[\s,;]+[1-9]\d*\s*(?::\s*)?[a-z]+\+?)*$/iu.test(words.trim());
+    const canParseBundle = explicitAnswerList || completeShorthand;
+    words = words.replace(/(?<![\p{L}\p{N}_])([1-9]\d*)(\s*(?::\s*)?)([a-z]+\+?|\+)(?![\p{L}\p{N}_])/giu, (token, number: string, gap: string, letters: string, offset: number) => {
+      // A number followed by prose is a custom answer. Spaced bundles such as
+      // "2: ab" are shorthand only in an Answers list or a complete shorthand expression.
+      if ((!canParseBundle && offset !== 0) || (gap && !canParseBundle)) return token;
       const q = questions[Number(number) - 1];
       const options = [...letters.replace("+", "").toLowerCase()].map(c => c.charCodeAt(0) - 97);
       const prior = q && selected.get(q.id);
@@ -122,15 +127,28 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
 }
 
 /** Match all retained rounds before filtering: a short-reference collision refuses identity.
-    Only the runner's saved request record admits replay of an already recorded decision. */
+    An owner may replace Legatus's answer. Replaying a human answer requires the runner's saved request. */
 export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] = loadTasksForList(), replayReviewId?: string,
   seatRounds: readonly PrototypeReviewRound[] = loadSeatRounds(), replyToText?: string): PrototypeAnswerMatch | null {
-  const explicit = /#proto-[a-f0-9]{8}\b/i.test(normalizeTelegramAnswer(text));
+  const explicit = hasTelegramPrototypeReference(normalizeTelegramAnswer(text));
   const identity = explicit ? text : replyToText ?? "";
-  const references = normalizeTelegramAnswer(identity).match(/#proto-[a-f0-9]{8}\b/gi) ?? [];
+  const normalizedIdentity = normalizeTelegramAnswer(identity);
+  const allReferences = normalizedIdentity.match(fullReference) ?? [];
+  // Current decision forms place their canonical reference on a dedicated
+  // line. Ignore incidental references in project/task names on that parent.
+  const identityLines = normalizedIdentity.split("\n").map(line => line.trim());
+  // Current forms reserve line 2 for the canonical reference, independently
+  // of the project and task lines. Keep project text out
+  // of identity parsing even when its valid display name contains a ref.
+  const headerLine = identityLines[1];
+  const headerReference = /^#?\s*🧪 /.test(identityLines[0] ?? "") && headerLine
+    && headerLine.match(fullReference)?.[0] === headerLine ? headerLine : undefined;
+  if (explicit && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
+  if (!explicit && !headerReference && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
+  const references = !explicit && headerReference ? [headerReference] : allReferences;
   if (!explicit && new Set(references.map(ref => ref.toLowerCase())).size !== 1) return null;
-  const line = normalizeTelegramAnswer(identity).split("\n").find(line => /#proto-[a-f0-9]{8}\b/i.test(line));
-  const ref = line?.match(/#proto-[a-f0-9]{8}\b/i)?.[0].toLowerCase();
+  const line = !explicit && headerReference ? headerReference : references[0];
+  const ref = line?.match(fullReference)?.[0].toLowerCase();
   if (!ref) return null;
   const matches: Array<{ task?: BoardTask; round: PrototypeReviewRound }> = [
     ...tasks.flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),
@@ -139,7 +157,8 @@ export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] =
   if (matches.length !== 1) return null;
   const { task, round } = matches[0]!;
   const replay = replayReviewId === round.id && !!round.decision;
-  if (task ? runsElsewhere(task) || (!replay && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id)
-    : !!round.decision && !replay) return null;
+  const current = !round.decision || round.decision.decidedBy?.kind === "legatus";
+  if (task ? runsElsewhere(task) || (!replay && (!current || task.prototypeReviews?.at(-1)?.id !== round.id))
+    : !current && !replay) return null;
   return parsePrototypeAnswer(round, text, !explicit);
 }

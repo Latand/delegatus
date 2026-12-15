@@ -1,11 +1,14 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { captureProcessIdentity } from "@/lib/processIdentity";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
 import { setBoardFileForTests } from "@/lib/board/store";
 import type { Flow } from "@/lib/flows/types";
 import type { FileEntry } from "@/lib/types";
@@ -14,7 +17,10 @@ import { readReaperStateDocument } from "@/lib/reaperState";
 
 import {
   killHeadlessReviewerIfMatches,
+  publishPagedReaperReport,
+  publishReaperReport,
   readReaperReport,
+  reconcileReaperRegistry,
   runReaperCycle,
   terminalizeStaleUndeliverableHeldDeliveries,
 } from "./reaperRuntime";
@@ -23,6 +29,7 @@ const originalStateDir = process.env.LLV_STATE_DIR;
 const originalEnabled = process.env.LLV_REAPER_ENABLED;
 
 afterEach(() => {
+  setSystemTime();
   setBoardFileForTests(null);
   if (originalStateDir === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = originalStateDir;
@@ -45,6 +52,88 @@ test("runtime cycle persists an API report in dry-run mode by default", async ()
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("the maintenance report is durable without a whole-registry read", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-keyed-reaper-report-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  const filename = path.join(directory, "agent-registry.json");
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  const transcript = path.join(directory, "quiet.jsonl");
+  fs.writeFileSync(transcript, JSON.stringify({
+    type: "event_msg", payload: { type: "user_message", message: "Owner message" },
+  }) + "\n");
+  const files = [runtimeFile(transcript, now / 1000 - 3600)];
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const full = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw new Error("whole registry read"); });
+  try {
+    const report = await publishReaperReport({ registry, files, now, actuation: { loadFlows: () => [] } })
+      .finally(() => { full.mockRestore(); registry.close(); });
+    expect(readReaperReport()).toEqual(report);
+    const restarted = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+    try {
+      expect(readReaperReport()).toEqual(report);
+      await publishReaperReport({ registry: restarted, files, now: now + 60_000, actuation: { loadFlows: () => [] } });
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now + 60_000).toISOString());
+    } finally { restarted.close(); }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a fresh reaper report and queued hygiene survive reopening on a large registry", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paged-reaper-"));
+  process.env.LLV_STATE_DIR = directory;
+  delete process.env.LLV_REAPER_ENABLED;
+  const filename = path.join(directory, "agent-registry.json");
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  setSystemTime(new Date(now - 30 * 60_000));
+  const history = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.15));
+  const open = () => new AgentRegistry(filename, undefined, undefined, {
+    sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
+    onSqliteSnapshotLoad: () => { throw new Error("whole registry load"); },
+  });
+  let registry: AgentRegistry | undefined = open();
+  const key = { engine: "codex" as const, sessionId: "archive-reaper-fixture" };
+  const actuation = { runtimeClient: () => null, loadFlows: () => [] };
+  const worker = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
+  try {
+    const launch = registry.beginSpawnRequest({ engine: "codex", cwd: directory, accountId: "fixture",
+      transport: "tmux", launchProfile: emptyLaunchProfile({ cwd: directory, title: "Recover pending maintenance work" }) });
+    registry.upsert({ key, artifactPath: path.join(directory, "archivable.jsonl"), cwd: directory,
+      accountId: "fixture", status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+    const db = new Database(history.filename);
+    try { db.run("UPDATE registry_rows SET row_order=-1 WHERE collection='entries' AND row_key=?", [`codex:${key.sessionId}`]); }
+    finally { db.close(); }
+    const report = await publishPagedReaperReport(registry, now, actuation);
+    expect(readReaperReport()).toEqual(report);
+    // The process ends after reporting and before it can claim either cleanup.
+    registry.close();
+    registry = undefined;
+    process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
+    const reopened = open();
+    try {
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now).toISOString());
+      const noBulk = spyOn(reopened, "prepareReadOnlySnapshot").mockImplementation(() => { throw new Error("whole registry preparation"); });
+      try {
+        await publishPagedReaperReport(reopened, now + 60_000, actuation);
+        await reconcileReaperRegistry(reopened, now + 60_000, actuation);
+      } finally { noBulk.mockRestore(); }
+      expect(reopened.spawnReceipt(launch.receipt.launchId)?.state).toBe("failed");
+      expect(readReaperReport()?.generatedAt).toBe(new Date(now + 60_000).toISOString());
+    } finally { reopened.close(); }
+    const proof = new Database(history.filename, { readonly: true });
+    try {
+      expect(proof.query("SELECT row_key FROM registry_cold WHERE collection='entries' AND row_key=?").get(`codex:${key.sessionId}`))
+        .toEqual({ row_key: `codex:${key.sessionId}` });
+    } finally { proof.close(); }
+  } finally {
+    if (worker === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
+    else process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = worker;
+    registry?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("runtime cycle enters active mode only for the exact opt-in flag", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-active-"));
@@ -1489,15 +1578,23 @@ test("sidecar failure-repair policy survives a real process restart without gran
 });
 
 
-test("an idle inventory sidecar does not open spawn hygiene writers", async () => {
+test.each(["off", "sqlite"] as const)("inventory sidecar opens spawn hygiene writers only with work (%s)", async sqliteMode => {
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  setSystemTime(now);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-sidecar-idle-"));
   const previous = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
   process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
-  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode });
   const hygiene = spyOn(registry, "terminalizeAbandonedSpawnEntries");
   try {
     await runReaperCycle({ registry, files: [], actuation: { loadFlows: () => [], runtimeClient: () => null } });
     expect(hygiene).not.toHaveBeenCalled();
+    const key = { engine: "codex" as const, sessionId: "orphan-start" };
+    registry.upsert({ key, artifactPath: path.join(directory, "orphan.jsonl"), cwd: directory, accountId: null,
+      status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+    await reconcileReaperRegistry(registry, now + 30 * 60_000, { loadFlows: () => [], runtimeClient: () => null });
+    expect(hygiene).toHaveBeenCalledTimes(1);
+    expect(registry.hostEntry(key)?.status).toBe("dead");
   } finally {
     hygiene.mockRestore(); registry.close();
     if (previous === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
@@ -1505,3 +1602,160 @@ test("an idle inventory sidecar does not open spawn hygiene writers", async () =
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+for (const phase of ["waiting-turn", "requested", "preparing"] as const) {
+  for (const working of [true, false]) {
+    test(`the no-progress migration limit protects only a working live source in ${phase} (working=${working})`, async () => {
+      setSystemTime(Date.parse("2026-11-17T12:00:00Z"));
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-working-switch-"));
+      const registry = new AgentRegistry(path.join(directory, "registry.json"));
+      try {
+        const conversation = registry.ensureConversation("codex", path.join(directory, "working.jsonl"), "source");
+        const generation = conversation.generations.at(-1)!;
+        registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: generation.path,
+          cwd: directory, accountId: "source", launchProfile: generation.launchProfile, status: "live", host: null,
+          structuredHost: { kind: "codex-app-server", endpoint: "fixture:working", process: captureProcessIdentity(process.pid),
+            eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 0, activeTurnRef: working ? "working-turn" : null, pendingAttention: [], activeFlags: [] },
+          claimEpoch: 0, claimOwner: null, pendingAction: null });
+        const intent = registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
+          requestId: "working-switch", expectedRevision: registry.engineRouting("codex").revision });
+        registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!, phase });
+        const held = registry.holdDelivery(conversation.id, "new requirement", "working-switch-message");
+        expect(registry.conversation(conversation.id)?.migration?.phase).toBe(phase);
+        await terminalizeStaleUndeliverableHeldDeliveries(registry, Date.now() + 6 * 60_000);
+        expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe(working ? "draining" : "stopped");
+        expect(registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe(working ? "held" : "failed");
+      } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+    });
+  }
+}
+
+
+test("a target that becomes working during stop admission keeps its migration and queued message", async () => {
+  setSystemTime(Date.parse("2026-11-17T12:00:00Z"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-working-during-stop-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const conversation = registry.ensureConversation("codex", path.join(directory, "working.jsonl"), "source");
+  const generation = conversation.generations.at(-1)!;
+  const intent = registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
+    requestId: "working-during-stop", expectedRevision: registry.engineRouting("codex").revision });
+  const held = registry.holdDelivery(conversation.id, "keep this instruction", "working-during-stop-message");
+  let entered!: () => void, release!: () => void;
+  const admitted = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const original = registry.deliveryWrite.bind(registry);
+  const admission = spyOn(registry, "deliveryWrite").mockImplementation((async (...args: Parameters<typeof original>) => {
+    if (args[0].label === "migration.stop") { entered(); await gate; }
+    return original(...args);
+  }) as typeof original);
+  let sweep: Promise<string[]> | undefined;
+  try {
+    sweep = terminalizeStaleUndeliverableHeldDeliveries(registry, Date.now() + 6 * 60_000);
+    await admitted;
+    registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!, phase: "requested" });
+    registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: generation.path,
+      cwd: directory, accountId: "source", launchProfile: generation.launchProfile, status: "live", host: null,
+      structuredHost: { kind: "codex-app-server", endpoint: "fixture:working", process: captureProcessIdentity(process.pid),
+        eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 0, activeTurnRef: "working-turn", pendingAttention: [], activeFlags: [] },
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    release(); await sweep;
+    expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe("draining");
+    expect(registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe("held");
+  } finally { release(); await sweep; admission.mockRestore(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+for (const phase of ["waiting-turn", "requested", "preparing"] as const) {
+  for (const working of [true, false]) {
+    test(`native-only work survives the no-progress migration limit in ${phase} (working=${working})`, async () => {
+      setSystemTime(Date.parse("2026-11-17T12:00:00Z"));
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-reaper-working-switch-"));
+      const registry = new AgentRegistry(path.join(directory, "registry.json"));
+      try {
+        const conversation = registry.ensureConversation("codex", path.join(directory, "working.jsonl"), "source");
+        const generation = conversation.generations.at(-1)!;
+        registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: generation.path,
+          cwd: directory, accountId: "source", launchProfile: generation.launchProfile, status: "live", host: null,
+          structuredHost: { kind: "codex-app-server", endpoint: "fixture:working", process: captureProcessIdentity(process.pid),
+            eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+          claimEpoch: 0, claimOwner: null, pendingAction: null });
+        fs.writeFileSync(generation.path, [
+          { type: "event_msg", timestamp: new Date(Date.now() - 1000).toISOString(), payload: { type: "task_started", turn_id: "working-turn" } },
+          { type: "response_item", timestamp: new Date().toISOString(), payload: { type: "function_call", call_id: "work", name: "exec_command", arguments: "{}" } },
+        ].map(row => JSON.stringify(row)).join("\n") + "\n");
+        if (!working) fs.appendFileSync(generation.path, JSON.stringify({ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete" } }) + "\n");
+        const { readTranscriptCutEvidence } = await import("./runtime/liveness");
+        expect(await readTranscriptCutEvidence("codex", generation.path)).toMatchObject({ verified: true, turn: working ? "busy" : "terminal" });
+        const intent = registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
+          requestId: "working-switch", expectedRevision: registry.engineRouting("codex").revision });
+        registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!, phase });
+        const held = registry.holdDelivery(conversation.id, "new requirement", "working-switch-message");
+        expect(registry.conversation(conversation.id)?.migration?.phase).toBe(phase);
+        await terminalizeStaleUndeliverableHeldDeliveries(registry, Date.now() + 6 * 60_000);
+        expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe(working ? "draining" : "stopped");
+        expect(registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe(working ? "held" : "failed");
+      } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+    });
+  }
+}
+
+
+
+for (const phase of ["waiting-turn", "requested", "preparing"] as const) {
+  test.each(["append", "replace", "idle", "dead", "replaced-owner"] as const)(
+    `native migration evidence is fenced during ${phase} stop admission (%s)`, async mutation => {
+      const accepted = Date.parse("2026-11-17T12:00:00Z");
+      setSystemTime(accepted);
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-native-migration-admission-"));
+      const registry = new AgentRegistry(path.join(directory, "registry.json"));
+      const conversation = registry.ensureConversation("codex", path.join(directory, "source.jsonl"), "source");
+      const generation = conversation.generations.at(-1)!;
+      const entry = registry.upsert({ key: { engine: "codex", sessionId: generation.id }, artifactPath: generation.path,
+        cwd: directory, accountId: "source", launchProfile: generation.launchProfile, status: "live", host: null,
+        structuredHost: { kind: "codex-app-server", endpoint: "fixture:source", process: captureProcessIdentity(process.pid),
+          eventCursor: 0, protocolVersion: "fixture", writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 0, claimOwner: null, pendingAction: null });
+      const intent = registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
+        requestId: "native-migration-admission", expectedRevision: registry.engineRouting("codex").revision });
+      registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!, phase });
+      const held = registry.holdDelivery(conversation.id, "retain instruction", "native-migration-message");
+      const idle = JSON.stringify({ type: "event_msg", timestamp: new Date(accepted).toISOString(), payload: { type: "task_complete" } }) + "\n";
+      fs.writeFileSync(generation.path, idle);
+      let admissions = 0;
+      const original = registry.deliveryWrite.bind(registry);
+      const admission = spyOn(registry, "deliveryWrite").mockImplementation((async (...args: Parameters<typeof original>) => {
+        if (args[0].label === "migration.stop" && ++admissions === 1) {
+          const content = mutation === "idle" ? idle : [
+            { type: "event_msg", timestamp: new Date(accepted).toISOString(), payload: { type: "task_started", turn_id: "native-turn" } },
+            { type: "response_item", timestamp: new Date(accepted).toISOString(), payload: { type: "function_call", call_id: "work", name: "exec_command", arguments: "{}" } },
+          ].map(row => JSON.stringify(row)).join("\n") + "\n";
+          if (mutation === "replace") {
+            fs.writeFileSync(`${generation.path}.next`, content);
+            fs.renameSync(`${generation.path}.next`, generation.path);
+          } else fs.appendFileSync(generation.path, content);
+          if (mutation === "dead") registry.upsert({ ...entry, status: "dead", structuredHost: null });
+          if (mutation === "replaced-owner") registry.upsert({ ...entry,
+            structuredHost: { ...entry.structuredHost!, process: { ...captureProcessIdentity(process.pid), startIdentity: "replaced-process" }, writerClaimEpoch: 1 } });
+        }
+        return original(...args);
+      }) as typeof original);
+      try {
+        await terminalizeStaleUndeliverableHeldDeliveries(registry, accepted + 6 * 60_000);
+        expect(admissions).toBe(1);
+        expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe("draining");
+        expect(registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe("held");
+        // A new process reads the changed work outside the original stop writer.
+        const code = `
+          const { AgentRegistry } = await import(${JSON.stringify(new URL("./agent/registry.ts", import.meta.url).pathname)});
+          const { terminalizeStaleUndeliverableHeldDeliveries } = await import(${JSON.stringify(new URL("./reaperRuntime.ts", import.meta.url).pathname)});
+          const registry = new AgentRegistry(${JSON.stringify(path.join(directory, "registry.json"))});
+          await terminalizeStaleUndeliverableHeldDeliveries(registry, ${accepted + 6 * 60_000});
+          registry.close();`;
+        const restarted = spawnSync(process.execPath, ["-e", code], { env: process.env, encoding: "utf8" });
+        expect(restarted.status).toBe(0);
+        const working = mutation === "append" || mutation === "replace";
+        expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe(working ? "draining" : "stopped");
+        expect(registry.readOnlySnapshot().heldDeliveries[held.id]?.state).toBe(working ? "held" : "failed");
+      } finally { admission.mockRestore(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+    });
+}

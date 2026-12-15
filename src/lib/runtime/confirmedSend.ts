@@ -9,7 +9,7 @@ import type { RegistryFile } from "@/lib/agent/registry";
 async function legacyConfirmedSend(file: RegistryFile, operationId: string, consumeCanonicalTurn = true,
   preloaded?: { ledger: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger; states: import("./claudeStreamBrokerHost").ClaudeDeliveryState[] }): Promise<boolean> {
   const owner = file.deliveryOperationOwners[operationId];
-  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer")) return false;
+  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")) return false;
   if (owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return false;
   const delivery = file.heldDeliveries[owner.deliveryId];
@@ -108,7 +108,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
 
 /** One reader owns both arrival evidence and its terminal turn association. */
 export interface ConfirmedSendEvidence {
-  source: "canonical" | "claude-native-result" | "claude-native-input";
+  source: "canonical" | "claude-native-result" | "claude-native-input" | "antigravity-ledger";
   turnId: string | null;
   sessionId?: string;
   inputUuid?: string;
@@ -118,13 +118,25 @@ export interface ConfirmedSendEvidence {
 export async function readConfirmedSendEvidence(file: RegistryFile, operationId: string,
   consumeCanonicalTurn = true): Promise<ConfirmedSendEvidence | null> {
   const owner = file.deliveryOperationOwners[operationId];
-  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer")
+  if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")
     || owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return null;
   const conversation = file.conversations[owner.conversationId];
   const generationId = owner.targetGenerationId ?? file.heldDeliveries[owner.deliveryId]?.generationId;
   const generation = conversation?.generations.find(candidate => candidate.id === generationId);
   if (!generation) return null;
+  if (conversation.engine === "antigravity") {
+    if (owner.batchId) return null;
+    try {
+      const { readAntigravityConfirmedDelivery } = await import("./antigravityAcpHost");
+      const proof = await readAntigravityConfirmedDelivery(generation.id, operationId, {
+        artifactPath: generation.path,
+      });
+      return proof ? { source: "antigravity-ledger", turnId: proof.turnId, sessionId: generation.id } : null;
+    } catch {
+      return null;
+    }
+  }
   if (conversation.engine === "claude") {
     try {
       const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");

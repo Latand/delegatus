@@ -201,7 +201,7 @@ test("reporting reads remain bounded with a large copy and root backlog", () => 
     db.transaction(() => {
       for (let n = 0; n < 10000; n++) {
         db.query("INSERT INTO copies VALUES(?,NULL,'legacy','unattributed',1,NULL,0,4096)").run(`copy-${n}`);
-        db.query("INSERT INTO roots VALUES(?,'lane','launch',1,1,'1:1',0,0,4096)").run(`root-${n}`);
+        db.query("INSERT INTO roots(directory,pipelineId,launchId,retainUntilClose,createdAt,identity,checkedAt,released,bytes) VALUES(?,'lane','launch',1,1,'1:1',0,0,4096)").run(`root-${n}`);
         db.query("INSERT INTO root_retention(directory,expiresAt) VALUES(?,1)").run(`root-${n}`);
       }
     })();
@@ -241,6 +241,72 @@ test("reporting reads remain bounded with a large copy and root backlog", () => 
     expect(f.store.retention(NOW).dueBytes).toBe(10000 * 4096);
     expect(f.store.unattributedCopies()).toEqual({ count: 10000, bytes: 10000 * 4096 });
   } finally { db.close(); f.store.close(); }
+});
+
+test("an incomplete production allocation keeps old bytes until a later full sample", async () => {
+  const { runAttemptTempSweep } = await import("./attemptTempProduction");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-allocation-refresh-")); roots.push(root);
+  const previousStateDir = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const clock = spyOn(Date, "now").mockReturnValue(NOW);
+  const first = statePath("scratch", "llv-stage-allocation-first"), second = statePath("scratch", "llv-stage-allocation-second");
+  fs.mkdirSync(first, { recursive: true }); fs.mkdirSync(second, { recursive: true });
+  const store = new AttemptTempStore();
+  store.register({ directory: first, pipelineId: null, launchId: "allocation-first", retainUntilClose: false, createdAt: NOW - 120_000 });
+  store.register({ directory: second, pipelineId: null, launchId: "allocation-second", retainUntilClose: false, createdAt: NOW - 120_000 });
+  store.measure(first, 8 * 1024 ** 3, NOW - 120_000);
+  store.measure(second, 2 * 1024 ** 3, NOW);
+  const measured: string[][] = [];
+  let complete = false;
+  const allocation = spyOn(filesystem, "measureAttemptAllocations").mockImplementation(async directories => {
+    measured.push([...directories]);
+    const result = new Map();
+    for (const directory of directories) {
+      const stat = fs.lstatSync(directory);
+      result.set(directory, directory !== first || complete
+        ? { identity: `${stat.dev}:${stat.ino}`, bytes: (directory === first ? 9 : 3) * 1024 ** 3, links: [] }
+        : null);
+    }
+    return result;
+  });
+  try {
+    const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true };
+    expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
+    expect(store.owner(first)?.bytes).toBe(8 * 1024 ** 3);
+    expect(measured).toEqual([[first, second]]);
+    clock.mockReturnValue(NOW + 61_000);
+    complete = true;
+    expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
+    expect(measured).toHaveLength(2);
+    expect(measured.map(paths => [...paths].sort())).toEqual([[first, second].sort(), [first, second].sort()]);
+    expect(store.owner(first)?.bytes).toBe(9 * 1024 ** 3);
+    expect(store.owner(second)?.bytes).toBe(3 * 1024 ** 3);
+  } finally {
+    allocation.mockRestore(); store.close(); clock.mockRestore();
+    if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousStateDir;
+  }
+});
+
+test("trash recovery adds owner-binding provenance to an existing ledger in place", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-trash-ledger-upgrade-")); roots.push(root);
+  const filename = path.join(root, "owners.sqlite"), directory = path.join(root, "llv-stage-prior");
+  const prior = new Database(filename);
+  prior.exec(`CREATE TABLE trash_recovery (
+    directory TEXT PRIMARY KEY, identity TEXT NOT NULL, cursor TEXT NOT NULL DEFAULT '', binding TEXT,
+    conflict INTEGER NOT NULL DEFAULT 0, matches TEXT NOT NULL DEFAULT '[]', restored INTEGER NOT NULL DEFAULT 0,
+    checkedAt REAL NOT NULL DEFAULT 0, turn INTEGER NOT NULL DEFAULT 0)`);
+  prior.query("INSERT INTO trash_recovery(directory,identity) VALUES(?,?)").run(directory, "1:2");
+  prior.close();
+  const store = new AttemptTempStore(filename);
+  try {
+    expect(store.trashRecoveryOwnerWasBound(directory)).toBeFalse();
+    const migrated = new Database(filename);
+    try {
+      expect(migrated.query<{ ownerBound: number }, [string]>("SELECT ownerBound FROM trash_recovery WHERE directory=?").get(directory))
+        .toEqual({ ownerBound: 0 });
+      expect(migrated.query<{ name: string }, []>("PRAGMA table_info(trash_recovery)").all()).toContainEqual(expect.objectContaining({ name: "ownerBound" }));
+    } finally { migrated.close(); }
+  } finally { store.close(); }
 });
 
 test("legacy reporting advances bounded pages across real helper restarts and skips an exhausted deadline", async () => {
@@ -732,7 +798,7 @@ test("legacy adoption resumes its cursor in another process without losing the i
   } finally { process.env.LLV_STATE_DIR = priorState; }
 });
 
-test("legacy adoption attributes a real producer manifest through its still-recorded owner", async () => {
+test("legacy adoption attributes a real producer manifest and retains the copy", async () => {
   const f = fixture(), directory = f.make("legacy-owner"), priorState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(f.root, "copy-state");
   try {
@@ -741,8 +807,8 @@ test("legacy adoption attributes a real producer manifest through its still-reco
     expect(evidence.destination).toBeDefined();
     const report = await sweepEvidenceCopies(f.store, { now: () => NOW, state: async () => "expired",
       scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true });
-    expect(report.adopted).toBe(1); expect(report.removed).toBe(1); expect(report.unattributed.count).toBe(0);
-    expect(fs.existsSync(evidence.destination!)).toBeFalse(); expect(fs.existsSync(directory)).toBeTrue();
+    expect(report).toMatchObject({ adopted: 1, sourceAttributed: 1, removed: 0, unattributed: { count: 0, bytes: 0 } });
+    expect(fs.existsSync(evidence.destination!)).toBeTrue(); expect(fs.existsSync(directory)).toBeTrue();
   } finally { process.env.LLV_STATE_DIR = priorState; f.store.close(); }
 });
 
@@ -829,6 +895,9 @@ const script = args[commandAt + 1];
 if (script.includes("sha256sum /tmp/sorted") && !script.includes("-delete")) {
   process.stdout.write("a".repeat(64) + "\\n"); process.exit(0);
 }
+if (script.includes("exec du -skx /attempt")) {
+  process.stdout.write("8\\t/attempt\\n"); process.exit(0);
+}
 // The namespace holds DAC_OVERRIDE: it lists what this user cannot.
 const grant = file => { if (!fs.lstatSync(file).isDirectory()) return; fs.chmodSync(file, 0o700); for (const entry of fs.readdirSync(file)) grant(file + "/" + entry); };
 // The no-evidence proof: the paths the evidence ledger links, passed after
@@ -850,8 +919,10 @@ if (script.includes("-delete")) {
 }
 `, { mode: 0o700 });
   const previousPath = process.env.PATH, previousImage = process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE;
+  const previousRmCode = process.env.DELEGATUS_RM_CODE;
   process.env.PATH = bin + path.delimiter + (previousPath ?? "");
   process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = "fixture-image";
+  if (kind === "permission-fallback") process.env.DELEGATUS_RM_CODE = "EACCES";
   const nativeOpendir = fs.promises.opendir.bind(fs.promises);
   const opendir = spyOn(fs.promises, "opendir").mockImplementation(async (target, options) => {
     if (kind === "namespace-only" && String(target).startsWith(f.root + path.sep) && path.basename(String(target)) === "private")
@@ -861,7 +932,10 @@ if (script.includes("-delete")) {
   const nativeRm = removal.removeTreeWithinAttemptBudget;
   const rm = spyOn(removal, "removeTreeWithinAttemptBudget").mockImplementation(async (target, started) => {
     if (kind === "permission-fallback" && String(target).startsWith(f.root + path.sep) && path.basename(String(target)).startsWith(".delegatus-trash-"))
-      throw Object.assign(new Error("fixture denied"), { code: "EACCES" });
+      return nativeRm(target, started, (async () => {
+        const error = Object.assign(new Error("fixture denied"), { stderr: `DELEGATUS_RM_CODE:${process.env.DELEGATUS_RM_CODE ?? "unknown"}` });
+        throw error;
+      }) as unknown as Parameters<typeof removal.removeTreeWithinAttemptBudget>[2]);
     return nativeRm(target, started);
   });
   try {
@@ -913,6 +987,7 @@ if (script.includes("-delete")) {
     try { fs.chmodSync(locked, 0o700); } catch { /* Removed or never made. */ }
     if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
     if (previousImage === undefined) delete process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE; else process.env.LLV_ATTEMPT_TEMP_CLEANUP_IMAGE = previousImage;
+    if (previousRmCode === undefined) delete process.env.DELEGATUS_RM_CODE; else process.env.DELEGATUS_RM_CODE = previousRmCode;
   }
 }
 
@@ -1695,12 +1770,13 @@ test("dry run records the decision without removing or spending the ledger", asy
   } finally { f.store.close(); }
 });
 
-test("disposable test repositories retire but linked worktrees remain for their owner", async () => {
+test("unknown checkouts and linked worktrees remain protected", async () => {
   const f = fixture(); const disposable = f.make("fixture"); const linked = f.make("linked");
   fs.mkdirSync(path.join(disposable, ".git")); fs.writeFileSync(path.join(disposable, ".git/HEAD"), "fixture");
   fs.writeFileSync(path.join(linked, ".git"), "gitdir: retained-metadata");
   try {
-    expect((await f.sweep()).removed).toBe(1); expect(fs.existsSync(disposable)).toBeFalse();
+    expect((await f.sweep()).removed).toBe(0); expect(fs.existsSync(disposable)).toBeTrue();
+    expect(fs.readFileSync(path.join(disposable, ".git/HEAD"), "utf8")).toBe("fixture");
     expect(fs.readFileSync(path.join(linked, "data")).length).toBe(4096);
   } finally { f.store.close(); }
 });
@@ -1950,7 +2026,7 @@ test("legacy adoption advances its bounded cursor across store restarts", () => 
 function legacyEvidence(f: ReturnType<typeof fixture>) {
   const directory = path.join(f.root, "scratch/llv-stage-AbC123");
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(path.join(directory, ".git")); fs.mkdirSync(path.join(directory, ".artifacts"));
+  fs.mkdirSync(path.join(directory, ".artifacts"));
   fs.writeFileSync(path.join(directory, ".artifacts/prototype.png"), "prototype bytes");
   fs.writeFileSync(path.join(directory, "report.webp"), "report bytes");
   fs.writeFileSync(path.join(directory, "scratch.bin"), "disposable");
@@ -2158,6 +2234,31 @@ for (const source of ["manifest", "active", "history"] as const) {
   });
 }
 
+test("manifest recovered quarantine honors the ledger permission retry time while another due root retires", async () => {
+  const f = await lostTrashFixture("manifest");
+  const retryAt = NOW + EXPIRED_HOLD_RETRY_MS;
+  const other = path.join(path.dirname(f.directory), "llv-stage-due-after-eacces");
+  try {
+    fs.renameSync(f.trash, f.directory);
+    f.store.register({ directory: f.directory, pipelineId: f.pipeline.id, launchId: "retention-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.defer(f.directory, retryAt);
+    f.store.queueTrashIntent(f.directory, f.identity);
+    fs.renameSync(f.directory, f.trash);
+    fs.mkdirSync(other); fs.writeFileSync(path.join(other, "payload"), "due root");
+    f.store.register({ directory: other, pipelineId: f.pipeline.id, launchId: "other-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.release(other); f.store.retainRoot(other, NOW - 1);
+
+    const report = await f.tick({ scheduledOnly: true });
+    expect(report).toMatchObject({ removed: 1 });
+    expect(report.outcomes).toContainEqual(expect.objectContaining({ directory: other, disposition: "removed" }));
+    expect(report.checked).toBe(1);
+    expect(f.store.owner(f.directory)?.checkedAt).toBe(retryAt);
+    expect(fs.readFileSync(path.join(f.trash, "capture.png"), "utf8")).toBe("retained payload");
+  } finally { f.close(); }
+});
+
 test.each(["nonmatching", "absent"] as const)("lost trash watches a %s manifest through the synchronous dispatch fence", async kind => {
   const f = await lostTrashFixture("manifest");
   try {
@@ -2341,9 +2442,16 @@ test.each(["journal-link", "trash-link", "acquired-original", "identity", "uid",
 test("lost trash recovery defers before enumeration when its tick deadline is exhausted", async () => {
   const f = await lostTrashFixture("manifest");
   try {
-    // Admit the sweep, then exhaust its budget before trash recovery starts.
-    let reads = 0;
-    const report = await f.tick({ runBudgetMs: 40_000, now: () => NOW + (reads++ === 0 ? 0 : 40_000) });
+    let elapsed = 0;
+    const report = await f.tick({
+      runBudgetMs: 40_000,
+      budgetNow: () => elapsed,
+      availableBytes: () => {
+        // This observation runs after admission and before trash recovery.
+        elapsed = 40_000;
+        return 1e12;
+      },
+    });
     expect(report.removed).toBe(0); expect(report.recovery).toEqual({ entries: 0, manifestEntries: 0, checks: 0, restored: 0 });
     expect(f.store.has(f.directory)).toBeFalse(); f.retained();
   } finally { f.close(); }
@@ -2525,6 +2633,37 @@ test("lost trash accepts agreeing manifest and recorded-check bindings", async (
     expect(report).toMatchObject({ removed: 1, errors: 0 });
     expect(fs.existsSync(f.journal)).toBeFalse(); expect(fs.existsSync(f.trash)).toBeFalse();
   } finally { f.close(); }
+});
+
+test("checkout progress above the old per-checkout cap reloads after a store restart", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "checkout-progress-chunks-")); roots.push(root);
+  const filename = path.join(root, "owners.sqlite"), repository = path.join(root, "checkout");
+  const reads = new Map<string, { version: { path: string; identity: string; mtimeMs: number; ctimeMs: number };
+    birthtimeMs: number; children: string[]; links: string[] }>();
+  for (let index = 0; index < 18_000; index++) {
+    const directory = path.join(repository, `${String(index).padStart(5, "0")}-${"p".repeat(1_800)}`);
+    reads.set(directory, { version: { path: directory, identity: "1:1", mtimeMs: 1, ctimeMs: 1 }, birthtimeMs: 1, children: [], links: [] });
+  }
+  let store = new AttemptTempStore(filename);
+  try {
+    expect(Buffer.byteLength(JSON.stringify([...reads]))).toBeGreaterThan(32 * 1024 ** 2);
+    store.saveCheckoutLinks(repository, NOW, reads);
+    store.close(); store = new AttemptTempStore(filename);
+    const replayed = store.loadCheckoutLinks(repository, NOW);
+    expect(replayed.size).toBe(reads.size);
+    const db = new Database(filename);
+    try {
+      const bytes = db.query<{ total: number }, []>("SELECT sum(bytes) AS total FROM checkout_link_progress_chunks").get()!.total;
+      expect(bytes).toBeLessThan(32 * 1024 ** 2);
+      db.exec("UPDATE checkout_link_progress_chunks SET reads='z1:broken' WHERE chunk=1");
+      // Returning the valid prefix would be an incomplete protection inventory.
+      expect(store.loadCheckoutLinks(repository, NOW).size).toBe(0);
+    } finally { db.close(); }
+    for (const index of [0, 9000, 17999]) {
+      const key = path.join(repository, String(index).padStart(5, "0") + "-" + "p".repeat(1_800));
+      expect(replayed.get(key)).toEqual(reads.get(key));
+    }
+  } finally { store.close(); }
 });
 
 

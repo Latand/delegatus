@@ -30,8 +30,8 @@ function gitSubcommand(argv: string[]): string | undefined {
 /** Linux exposes descriptors and cwd in the Viewer's PID namespace. A writer
     tied to this checkout or an uninspectable same-UID process can block
     recovery even when its descriptors cannot be read. */
-async function indexLockHolder(lock: string, gitDir: string, worktree: string, index: fs.BigIntStats,
-  exec: ExecPort, signal?: AbortSignal): Promise<string | null> {
+async function indexLockHolder(gitDir: string, worktree: string, index: fs.BigIntStats,
+  exec: ExecPort, signal?: AbortSignal, recoveryDirFd?: number): Promise<string | null> {
   if (process.platform !== "linux" || procBackend.name !== "linux") return "open-file evidence is unavailable on this platform";
   const deadline = performance.now() + 5_000;
   const checkDeadline = () => {
@@ -70,6 +70,8 @@ async function indexLockHolder(lock: string, gitDir: string, worktree: string, i
       }
       for (const fd of held ? [] : await fs.promises.readdir(`${proc}/fd`)) {
         checkDeadline();
+        // The caller keeps this directory descriptor open to anchor the recovery paths.
+        if (pid === process.pid && fd === String(recoveryDirFd)) continue;
         const descriptor = `${proc}/fd/${fd}`;
         try {
           const target = await fs.promises.readlink(descriptor);
@@ -198,11 +200,10 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
     const location = await exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index"], lane.worktreeDir, env, probe);
     const [topLevel, effectiveIndex] = location.stdout.trimEnd().split("\n");
     if (location.code !== 0 || !topLevel || `${effectiveIndex}.lock` !== lock || fs.realpathSync(topLevel) !== worktree) return refused;
-    if (!remove) {
-      const holder = await performanceSpans.wait("proc.scan", () => indexLockHolder(path.join(gitDir, "index.lock"), gitDir, worktree, index, exec, authority));
-      if (holder) return `index.lock recovery blocked: ${holder}`;
-      return "index.lock blocked the Git retry; inspect the worktree before retrying the stage";
-    }
+    // Leave the lock in place when a holder is already visible.
+    const holder = await performanceSpans.wait("proc.scan", () => indexLockHolder(gitDir, worktree, index, exec, authority));
+    if (holder) return `index.lock recovery blocked: ${holder}`;
+    if (!remove) return "index.lock blocked the Git retry; inspect the worktree before retrying the stage";
     if (authority?.aborted || !ownsRegistration()) return refused;
     const dirFd = fs.openSync(gitDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
     try {
@@ -253,7 +254,7 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
           return "index.lock changed during recovery; preserve the quarantined file and inspect the worktree";
         }
         let movedHolder: string | null;
-        try { movedHolder = await indexLockHolder(`/proc/self/fd/${dirFd}/${quarantineName}`, gitDir, worktree, index, exec, authority); }
+        try { movedHolder = await indexLockHolder(gitDir, worktree, index, exec, authority, dirFd); }
         catch (error) {
           restoreLock();
           throw error;
@@ -283,7 +284,7 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
 /** Retry the exact failed command once. Use the same executor so the lane's
     existing authority checks, cancellation and inherited fence still apply. */
 export function withLaneIndexLockRecovery(lane: Lane, exec: ExecPort): ExecPort {
-  return async (command, args, cwd, env, options) => {
+  const recover: ExecPort = async (command, args, cwd, env, options) => {
     const result = await exec(command, args, cwd, env, options);
     if (command !== "git" || path.resolve(cwd) !== path.resolve(lane.worktreeDir)) return result;
     const lock = refusedIndexLock(result);
@@ -296,4 +297,6 @@ export function withLaneIndexLockRecovery(lane: Lane, exec: ExecPort): ExecPort 
     const detail = await recoverLaneIndexLock(lane, next, exec, args[0]!, env, options, false);
     return { ...retry, stderr: detail ?? retry.stderr };
   };
+  recover.authoritySignal = exec.authoritySignal;
+  return recover;
 }

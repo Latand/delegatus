@@ -315,8 +315,14 @@ A completed lane is **eligible** when all of these hold:
    - the operator **accepted** it (`skip-stage` on it, or `accept-head`).
      `accept-head` arrives in S2, and S3 is built after S2 (§8), so the
      runner reads a record that already exists;
-3. at least one review stage exists. A lane with no review (a design stage
-   alone, a one-shot build) never merges on its own.
+3. if the graph declares a review gate, at least one review stage ran. An
+   ordinary completed lane whose graph has no review gate can queue its PR
+   under the same project setting, automatically or through `retry-merge`.
+   A read-only architect stage with declared outputs, no fail edge and no
+   captured review SHA counts as a design producer. When its revision is
+   published, the queue starts the base update from that revision.
+   Refresh lanes, proactive lanes and Git-only landing retain their review
+   requirements.
 
 Then the PR must be green (§4.3). A lane in `needs_review` or `needs_decision`
 has not completed, so it is never eligible.
@@ -442,13 +448,13 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    (`docs/design/merge-queue-refresh-capacity.md` §5) the runner updates a PR
    in the lane's own repository and branch, whose finished lane still owns the
    delivery, by itself: `git merge-tree` of the base tip into the PR head,
-   `git commit-tree` under the machine identity with dates pinned to the
+   `git commit-tree` under the owner's GitHub noreply identity with dates pinned to the
    recorded request, the exact commit recorded in `merge.updates[]` before a
    fast-forward push, then the required checks on that head and the merge. One
    such update runs per repository and base tip. A textual conflict, a fork, a
    proactive lane, or a lane without a checkout starts the same owned,
    visible refresh pipeline used for conflicts. It merges the forge's saved
-   base into the delivery branch locally, under the enforced machine identity,
+   base into the delivery branch locally under the owner's GitHub noreply identity,
    then runs resolution review and publication checks. GitHub update-branch is
    forbidden: its merge identity can fail the privacy gate. The original leaves
    the repository queue while the successor runs. The successor waits for its
@@ -750,7 +756,7 @@ starts. S2 needs S1's engine; S3 edits the same components as S2 and reads the
   orchestrator needs to pause merges during an incident.
 - **A per-pipeline merge override** ("never merge this one"). `stop-after-fix`
   and `accept-head` already give the operator a look before merge where they
-  asked for one, and a lane with no review stage never merges.
+  asked for one.
 - **A "Fix these findings" button on a parked card.** With the default changed,
   the lanes that still park are the ones whose creator chose it, and the issue
   names only the two buttons.

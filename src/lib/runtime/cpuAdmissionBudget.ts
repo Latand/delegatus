@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { cpuWaitRoots } from "./cpuWaitReporter";
+export { reportCpuWait } from "./cpuWaitReporter";
 import { cpuAdmissionFile } from "./cpuAdmission";
 
 const ROOTS = "LLV_CPU_WAIT_ROOTS";
@@ -9,9 +10,6 @@ export const CPU_WAIT_MAX_FILE_BYTES = 64 * 1024;
 export const CPU_WAIT_MAX_TOTAL_BYTES = 1024 * 1024;
 /** Finite recovery allowance when a legacy or damaged ledger cannot be trusted. */
 export const CPU_WAIT_UNKNOWN_RECOVERY_MS = 10 * 60_000;
-function roots(env: NodeJS.ProcessEnv): string[] {
-  return JSON.parse(env[ROOTS] ?? "[]") as string[];
-}
 /** Each bounded ancestor owns a private wait ledger; nested gates report to
  * all of them. Concurrent intervals count once, and cancellation stays live. */
 export function cpuWaitBudget(env: NodeJS.ProcessEnv) {
@@ -19,7 +17,7 @@ export function cpuWaitBudget(env: NodeJS.ProcessEnv) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(root, "budget-"));
   fs.chmodSync(dir, 0o700);
-  const childEnv: NodeJS.ProcessEnv = { ...env, [ROOTS]: JSON.stringify([...roots(env), dir]) };
+  const childEnv: NodeJS.ProcessEnv = { ...env, [ROOTS]: JSON.stringify([...cpuWaitRoots(env), dir]) };
   return {
     directory: dir,
     env: childEnv,
@@ -127,31 +125,11 @@ export function cpuWaitConfirmedElapsed(dir: string, now = Date.now()): number {
 /** The nearest plan owns this deadline; older sibling waits are not credited
  * to a fresh invocation. Every ancestor receives its own interval markers. */
 export function cpuInheritedWaitMs(env = process.env): number {
-  const directories = roots(env);
+  const directories = cpuWaitRoots(env);
   if (!directories.length) return 0;
   try { return cpuWaitElapsed(directories.at(-1)!); }
   catch { return 0; } // Unknown accounting cannot extend an owned command's deadline.
 }
-/** Heartbeats end stale intervals even if a waiting process is hard-killed. */
-export function reportCpuWait(env = process.env) {
-  const requiredRoots = roots(env);
-  const directories = [...new Set([...requiredRoots, ...(env.LLV_RECORDED_CHECK_WAIT_ROOT ? [env.LLV_RECORDED_CHECK_WAIT_ROOT] : [])])];
-  const files = directories.map(dir => path.join(dir, `${randomUUID()}.json`));
-  const start = Date.now();
-  const write = (end: number, closed = false) => {
-    for (const file of files) {
-      try { fs.writeFileSync(`${file}.next`, JSON.stringify({ start, end, closed }), { mode: 0o600 }); fs.renameSync(`${file}.next`, file); }
-      catch (error) {
-        const optionalAccounting = path.dirname(file) === env.LLV_RECORDED_CHECK_WAIT_ROOT && !requiredRoots.includes(path.dirname(file));
-        if (!optionalAccounting && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
-  };
-  write(start);
-  const timer = setInterval(() => write(Date.now()), 25);
-  return () => { clearInterval(timer); write(Date.now(), true); };
-}
-
 /** Execution time excludes queue waits, without disabling finite deadlines. */
 export function cpuBudgetTimer(timeoutMs: number, waited: () => number, expire: () => void): () => void {
   const start = Date.now();

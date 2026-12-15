@@ -112,3 +112,37 @@ export function progressForEvent(
     at: new Date().toISOString(),
   };
 }
+
+/** Removes the requested progress line from the start of a reply. The prompt
+ * asks for that line as its own message before the JSON answer, so it is
+ * narration wherever it appears. Each leading line that repeats a line of the
+ * note goes, with the blank lines around it; a reply that held nothing else is
+ * left without text, which no check accepts as an answer. Mention offsets
+ * (Unicode scalars) move with the text, and mentions inside the removed lines
+ * are dropped. Other answers pass unchanged. */
+export function withoutProgressNote(answer: unknown, note: string): unknown {
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return answer;
+  const raw = answer as Record<string, unknown>;
+  if (raw.action !== "reply" || typeof raw.text !== "string") return answer;
+  const key = (line: string) => line.replace(/\s+/gu, " ").trim();
+  const noteLines = new Set(note.split(/\r\n|\r|\n/u).map(key).filter(Boolean));
+  const text = raw.text;
+  let cut = 0, removed = false;
+  while (cut < text.length) {
+    const line = /^[^\r\n]*(?:\r\n|\r|\n)?/u.exec(text.slice(cut))![0];
+    const value = key(line);
+    if (value && !noteLines.has(value)) break;
+    removed ||= !!value;
+    cut += line.length;
+  }
+  if (!removed) return answer;
+  const removedScalars = [...text.slice(0, cut)].length;
+  const result: Record<string, unknown> = { ...raw, text: text.slice(cut) };
+  if (Array.isArray(raw.mentions)) result.mentions = raw.mentions.flatMap((mention: unknown) => {
+    const offset = mention && typeof mention === "object" ? (mention as { offset?: unknown }).offset : undefined;
+    // A malformed mention stays for the answer check to refuse.
+    if (typeof offset !== "number") return [mention];
+    return offset < removedScalars ? [] : [{ ...(mention as object), offset: offset - removedScalars }];
+  });
+  return result;
+}

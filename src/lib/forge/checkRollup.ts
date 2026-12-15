@@ -36,9 +36,11 @@ function checkOf(entry: Record<string, unknown>): { name: string; source: CheckS
   /* A pending run answers `conclusion: ""` and a zero `completedAt`. */
   const status = String(entry.status ?? "").toUpperCase();
   const conclusion = String(entry.conclusion ?? "").toUpperCase();
-  const app = entry.app && typeof entry.app === "object" ? entry.app as Record<string, unknown> : {};
-  const appId = typeof app.id === "number" && Number.isSafeInteger(app.id) ? app.id : null;
   const suite = entry.checkSuite && typeof entry.checkSuite === "object" ? entry.checkSuite as Record<string, unknown> : {};
+  const restApp = entry.app as { id?: unknown } | null | undefined;
+  const graphqlApp = suite.app as { databaseId?: unknown } | null | undefined;
+  const reportedAppId = restApp?.id ?? graphqlApp?.databaseId;
+  const appId = typeof reportedAppId === "number" && Number.isSafeInteger(reportedAppId) && reportedAppId > 0 ? reportedAppId : null;
   const workflowRun = suite.workflowRun && typeof suite.workflowRun === "object" ? suite.workflowRun as Record<string, unknown> : {};
   const workflow = workflowRun.workflow && typeof workflowRun.workflow === "object"
     ? workflowRun.workflow as Record<string, unknown> : {};

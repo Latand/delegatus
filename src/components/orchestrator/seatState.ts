@@ -1,19 +1,21 @@
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 
 import { isAccountMutationContention } from "@/lib/accounts/contentionMessage";
-import { currentConversationFile } from "@/lib/accounts/identity";
+import { currentConversationFile, isArchivedPredecessor } from "@/lib/accounts/identity";
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { currentSeatFailure, type SeatFailureRecord, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import { parseSeatDeputyViews, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { parseSeatRecoveryAlarmView, type SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import type { SeatRefs } from "@/lib/tasks/groupHide";
 import { taskMotion } from "@/lib/tasks/motion";
 import type { FileEntry } from "@/lib/types";
 
 import type { StripSurface } from "../agentCapabilities";
 import { diffTextLines } from "../feed/diff";
-import { attentionId } from "../attention";
+import { attentionReason, reasonAsksOperator } from "../attention";
 import type { IncumbentRotationCause, IncumbentTelegramAction, OrchestratorIncumbent } from "./incumbent";
 
 export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
@@ -40,12 +42,16 @@ export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
 export interface OrchestratorSeatStatus {
   seat: OrchestratorSeat | null;
   pending: OrchestratorSeat | null;
+  /** What the pending intent waits on and whether it may be closed. */
+  pendingBlocker?: SeatTransitionBlocker | null;
   /** The latest terminal failure that still needs attention. History remains
       durable after a healthy host or later designation clears this banner. */
   lastFailure?: SeatFailureRecord | null;
   /** The latest terminal request, including a failure whose banner cleared. */
   settledFailureRequestId?: string | null;
   hostObservation?: SeatHostObservation | null;
+  /** The standing block on this seat's recovery, for the owner only. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
   /** False once the active seat's transcript has left the disk — the operator
       closed the conversation card, so the panel returns to the draft. */
   exists: boolean;
@@ -98,9 +104,11 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   const raw = body as {
     seat?: unknown;
     pending?: unknown;
+    pendingBlocker?: unknown;
     lastFailure?: unknown;
     settledFailureRequestId?: unknown;
     hostObservation?: unknown;
+    recoveryAlarm?: unknown;
     exists?: unknown;
     viewerMcpRegistered?: unknown;
     previous?: unknown;
@@ -111,9 +119,11 @@ export function parseSeatStatus(body: unknown): OrchestratorSeatStatus {
   return {
     seat: seatOf(raw?.seat),
     pending: seatOf(raw?.pending),
+    ...(seatTransitionBlockerOf(raw?.pendingBlocker) ? { pendingBlocker: seatTransitionBlockerOf(raw?.pendingBlocker) } : {}),
     lastFailure: failureOf(raw?.lastFailure),
     ...(typeof raw?.settledFailureRequestId === "string" ? { settledFailureRequestId: raw.settledFailureRequestId } : {}),
     ...(raw?.hostObservation ? { hostObservation: hostObservationOf(raw.hostObservation) } : {}),
+    ...(parseSeatRecoveryAlarmView(raw?.recoveryAlarm) ? { recoveryAlarm: parseSeatRecoveryAlarmView(raw?.recoveryAlarm) } : {}),
     exists: raw?.exists !== false,
     viewerMcpRegistered: raw?.viewerMcpRegistered === true,
     previous: Array.isArray(raw?.previous) ? raw.previous.flatMap((entry) => previousSeatOf(entry) ?? []) : [],
@@ -323,7 +333,13 @@ function seatOf(value: unknown): OrchestratorSeat | null {
  * ambiguous failure whose key the server later reports as landed is history,
  * and must stop riding along as a banner over the conversation it created.
  */
-export type SeatSubmitFailure = { kind: "terminal" | "ambiguous"; error: string; clientRequestId: string };
+export type SeatSubmitFailure = {
+  kind: "terminal" | "ambiguous";
+  error: string;
+  clientRequestId: string;
+  /** Another request's pending intent refused this one: what it is and what clears it. */
+  blockedBy?: SeatTransitionBlocker;
+};
 
 /** A rotation ADVISORY and nothing more (`@/lib/orchestrator/health`): reaching
     the threshold changes what the panel says, never what it does. Slice B reads
@@ -487,11 +503,25 @@ export function rotateMandateLine(t: TFunction, view: RotateMandateView): string
  *  - `dead` — the host is gone, retired or unresumable; recovery is the
  *    banner's, and rotation is the way forward.
  */
-export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resumable" | "dead";
+export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resumable" | "dead" | "missing";
 
 /** What the dock's badge says from shared task motion, while retaining stronger
     lifecycle words for stalled, resumable, dead and unresolved seats. */
-export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
+export type SeatBadge = "needs-you" | "working" | "unresponsive" | Exclude<SeatLiveness, "live">;
+
+/**
+ * What the seat's own turn asks the operator, as an attention id: a question,
+ * a plan, a permission or a terminal prompt it stopped on. Its open questions
+ * in the report log are its reports and its forms, and a stuck delivery or a
+ * failed launch asks nobody (docs/design/legatus/build-plan.md, slice 1), so
+ * none of them makes the seat «need you».
+ */
+export function seatTurnAsks(file: FileEntry, now?: number): string | null {
+  /* An open report-log question ranks first in the queue's reading; the turn's own ask under it still counts. */
+  const reason = attentionReason(file.bridgeAsks?.length || file.bridgeAsk ? { ...file, bridgeAsks: [], bridgeAsk: null } : file, now);
+  if (!reason || !reasonAsksOperator(reason) || reason.kind === "delivery" || reason.kind === "launch") return null;
+  return reason.id;
+}
 
 /**
  * The badge a live seat wears: shared task motion for work and attention, or
@@ -507,15 +537,45 @@ export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
  * OPERATOR owes it.
  */
 export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
+  /* A standing loss of response outranks every word the transcript suggests:
+     «working» or «finished» beside «has not responded since …» would contradict
+     the alarm drawn under it. A recovered seat goes back to its own words. */
+  if (seatRecoveryLost(state.recoveryAlarm)) return "unresponsive";
   const motion = taskMotion({
     status: "assigned",
-    needsYou: Boolean(state.attention),
+    needsYou: Boolean(state.attention) || state.formsWaiting === true,
     working: state.liveness === "live" ? 1 : 0,
     inFlight: false,
     pipelines: [],
   }, 0);
   if (motion.key === "needs-you" || motion.key === "working") return motion.key;
   return state.liveness === "live" ? "working" : state.liveness;
+}
+
+/** The seat's state word, one per badge: the desktop seat header and the
+    Legatus phone card read it from the same derivation, so one seat never says
+    two words on two surfaces. */
+export const SEAT_BADGE_WORD: Record<SeatBadge, MessageKey> = {
+  "needs-you": "orchPanel.badgeNeedsYou",
+  working: "orchPanel.badgeWorking",
+  unresponsive: "orchPanel.badgeUnresponsive",
+  waiting: "orchPanel.badgeWaiting",
+  stalled: "orchPanel.badgeStalled",
+  resumable: "orchPanel.badgeResumable",
+  dead: "orchPanel.badgeDead",
+  resolving: "orchPanel.badgeResolving",
+  missing: "orchPanel.badgeTranscriptMissing",
+};
+
+/**
+ * Whether Legatus's open incident takes its seat's state word. It replaces a
+ * word that says the seat is well (working, waiting, finished, opening); a seat
+ * that is itself silent, gone or waiting on the operator keeps its own word,
+ * and the incident's section says the incident either way.
+ */
+export function seatIncidentShows(state: OrchestratorPanelState, incident: boolean | undefined): boolean {
+  if (!incident || state.kind !== "live") return false;
+  return !["needs-you", "unresponsive", "stalled", "dead", "missing"].includes(seatBadgeOf(state));
 }
 
 /**
@@ -573,12 +633,28 @@ export function resolveSeatFile(input: {
   currentPath: string | null;
 }): FileEntry | null {
   if (!input.conversationId) return null;
+  // Once status supplies an incumbent generation, a conversation-id hit may
+  // still be an archived stand-in. Bind only that generation and let the
+  // targeted transcript endpoint fill a board-window miss.
+  if (input.currentPath) {
+    const current = input.files.find((file) => file.path === input.currentPath);
+    if (current && !isArchivedPredecessor(current)) return current;
+    // The incumbent can still name a deleted or archived activation generation
+    // while the board already holds its replacement under the same durable id.
+    const recovered = currentConversationFile(input.files, input.conversationId);
+    if (!recovered || isArchivedPredecessor(recovered)) return null;
+    // The activation row cannot answer for another generation the incumbent
+    // names: the board has simply not learnt of that one yet.
+    return recovered.path === input.seatPath && input.currentPath !== input.seatPath ? null : recovered;
+  }
   const byId = currentConversationFile(input.files, input.conversationId);
-  if (byId) return byId;
+  if (byId && !isArchivedPredecessor(byId)) return byId;
+  if (byId && isArchivedPredecessor(byId)) return null;
   for (const path of [input.currentPath, input.seatPath]) {
     if (!path) continue;
     const entry = input.files.find((file) => file.path === path);
     if (!entry) continue;
+    if (isArchivedPredecessor(entry)) continue;
     /* The entry a path names may itself be a retired generation; its own id
        resolves forward to the one the operator is watching. */
     return (entry.conversationId ? currentConversationFile(input.files, entry.conversationId) : null) ?? entry;
@@ -597,15 +673,28 @@ export interface OrchestratorLiveState {
   seat: OrchestratorSeat;
   conversationId: string;
   liveness: SeatLiveness;
-  /** The attention id of the seat's conversation (`attentionId`), or null when
-      it is waiting on nobody. The QUEUE's own reading, verbatim — the dock must
-      count as waiting exactly what the island counts (issue #1167). */
+  /** The attention id of what the seat's own turn asks the operator (a
+      question, a plan, a permission), or null when it asks nothing
+      (`seatTurnAsks`). Its open questions in the report log, a stuck delivery
+      and a failed launch wait on nobody here, as in «Needs you». */
   attention: string | null;
+  /** A decision form of the seat's project waits for the operator: what
+      «Needs you» counts (docs/design/legatus/build-plan.md, slice 1). */
+  formsWaiting?: boolean;
   /** Why a `resolving` seat the server calls live has not bound, once the wait
       is past its bound; null whenever «opening» is still an honest answer. */
   bindFailure: SeatBindFailure | null;
   rotation: RotationHint | null;
   transition: SeatTransition | null;
+  /** The standing block on THIS seat's recovery (`status.recoveryAlarm` for
+      its own conversation); absent or null when there is none. */
+  recoveryAlarm?: SeatRecoveryAlarmView | null;
+}
+
+/** The seat has lost its response and has not been confirmed back: the alarm
+    says «has not responded since …», so no status word may say otherwise. */
+export function seatRecoveryLost(alarm: SeatRecoveryAlarmView | null | undefined): boolean {
+  return !!alarm && alarm.kind !== "unconfirmed-messages";
 }
 
 export type OrchestratorPanelState =
@@ -622,7 +711,7 @@ export type OrchestratorPanelState =
       carries a way through instead of spinning forever. */
   | { kind: "creating"; launchId: string | null; clientRequestId: string | null; designatedAt: string }
   /** A durable terminal error on the pending intent, with retry. */
-  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string }
+  | { kind: "intent-error"; error: string; retry: "fresh" | "same"; designatedAt: string; failedAt?: string; blockedBy?: SeatTransitionBlocker }
   | OrchestratorLiveState;
 
 export function deriveOrchestratorPanelState(input: {
@@ -647,12 +736,17 @@ export function deriveOrchestratorPanelState(input: {
   /** How long the dock has been unable to bind this seat's conversation, or
       null while it is bound (issue #1182). */
   unboundForMs?: number | null;
+  /** The direct seat transcript read reached a terminal outcome without a file. */
+  transcriptMissing?: boolean;
+  transcriptPending?: boolean;
   /** Epoch SECONDS, for the one reading that ages: the attention queue's
       stalled tier. Defaults to the wall clock, exactly as `attentionId` does. */
   now?: number;
+  /** A decision form of the seat's project waits for the operator. */
+  formsWaiting?: boolean;
 }): OrchestratorPanelState {
   const { status } = input;
-  const active = status?.seat && status.exists ? status.seat : null;
+  const active = status?.seat && (status.exists || input.file !== null || input.transcriptPending || input.transcriptMissing) ? status.seat : null;
   const pending = status?.pending ?? null;
   const clientError = unsettledClientError(status, input.submitFailure);
   const failure = currentSeatFailure(status?.lastFailure ?? null, active, status?.hostObservation ?? null);
@@ -661,7 +755,7 @@ export function deriveOrchestratorPanelState(input: {
   const failureTime = pending?.intent.error ? undefined : failure?.terminalizedAt;
 
   if (active?.conversationId) {
-    const liveness = seatLivenessOf({
+    const liveness = input.transcriptMissing ? "missing" : seatLivenessOf({
       file: input.file,
       surface: input.surface,
       incumbent: input.incumbent ?? null,
@@ -672,14 +766,17 @@ export function deriveOrchestratorPanelState(input: {
       seat: active,
       conversationId: active.conversationId,
       liveness,
-      attention: input.file ? attentionId(input.file, input.now) : null,
-      bindFailure: bindFailureOf({
+      attention: input.file ? seatTurnAsks(input.file, input.now) : null,
+      formsWaiting: input.formsWaiting === true,
+      bindFailure: !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
         liveness,
         hostLive: input.hostLive === true,
         file: input.file,
         unboundForMs: input.unboundForMs ?? null,
       }),
       rotation: rotationHintOf(input.file, liveness, input.incumbent ?? null),
+      ...(status?.recoveryAlarm?.conversationId === active.conversationId && status.recoveryAlarm.seatEpoch === active.seatEpoch
+        ? { recoveryAlarm: status.recoveryAlarm } : {}),
       transition: input.submitting
         ? { kind: "creating", launchId: pending?.intent.launchId ?? null }
         : pendingError
@@ -704,7 +801,8 @@ export function deriveOrchestratorPanelState(input: {
     return { kind: "intent-error", error: pendingError, retry: "fresh", designatedAt, ...(failureTime ? { failedAt: failureTime } : {}) };
   }
   if (clientError) {
-    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt };
+    return { kind: "intent-error", error: clientError.error, retry: clientError.retry, designatedAt,
+      ...(clientError.blockedBy ? { blockedBy: clientError.blockedBy } : {}) };
   }
   if (pending) {
     return {
@@ -778,9 +876,12 @@ export function orchestratorQuietBannerEligible(
 function unsettledClientError(
   status: OrchestratorSeatStatus | null,
   failure: SeatSubmitFailure | null,
-): { error: string; retry: "fresh" | "same" } | null {
+): { error: string; retry: "fresh" | "same"; blockedBy?: SeatTransitionBlocker } | null {
   if (!failure || seatRequestSettled(status, failure.clientRequestId)) return null;
-  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh" };
+  /* A refusal by another request's intent lasts only while that intent holds. */
+  if (failure.blockedBy && status && status.pending?.intent.clientRequestId !== failure.blockedBy.clientRequestId) return null;
+  return { error: failure.error, retry: failure.kind === "ambiguous" ? "same" : "fresh",
+    ...(failure.blockedBy ? { blockedBy: failure.blockedBy } : {}) };
 }
 
 /**
@@ -1000,15 +1101,66 @@ export function newSeatRequestId(): string {
 }
 
 /** How a confirm response that is not a success classifies. A 409 «already in
-    progress» is neither: the transition another request owns will settle on its
-    own, and the seat poll is what reports it. */
+    progress» for this very key is this submission still settling, and the seat
+    poll reports it. Held by ANOTHER request's intent, it is a refusal the
+    operator must see with what holds the seat and what clears it: pressed ten
+    times in silence, it looked like a button that does nothing. Nothing was
+    recorded for this key, so the next attempt takes a fresh one. */
+const BLOCKER_STATES: readonly SeatTransitionBlocker["state"][] = ["stranded", "launching", "unadmitted", "failing", "unknown"];
+
+/** The route's `blockedBy`, read defensively: anything malformed names nothing. */
+export function seatTransitionBlockerOf(raw: unknown): SeatTransitionBlocker | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.clientRequestId !== "string" || !value.clientRequestId) return null;
+  const state = BLOCKER_STATES.find(candidate => candidate === value.state) ?? "unknown";
+  return {
+    clientRequestId: value.clientRequestId,
+    seatEpoch: typeof value.seatEpoch === "number" && Number.isInteger(value.seatEpoch) ? value.seatEpoch : null,
+    launchId: typeof value.launchId === "string" ? value.launchId : null,
+    designatedAt: typeof value.designatedAt === "string" ? value.designatedAt : "",
+    automatic: value.automatic === true,
+    state,
+    clearsAt: typeof value.clearsAt === "string" && Number.isFinite(Date.parse(value.clearsAt)) ? value.clearsAt : null,
+    closable: value.closable === true,
+  };
+}
+
+/** How long a pending intent waits before the panel offers to close it. The
+    seat read retires an unsent launch at two minutes and an unadmitted one at
+    fifteen seconds before it answers, so an offer gated on those bounds would
+    never be seen: from thirty seconds a stranded launch can be closed until
+    the server retires it, and an intent the server cannot retire by itself
+    (a delivery, or a retirement that failed) stays closable for as long as
+    the read still shows it. Earlier than this an ordinary designation is
+    still on its way, so nothing flashes on every seat change. */
+export const STUCK_SEAT_INTENT_AFTER_MS = 30_000;
+
+/**
+ * The pending intent the panel offers to close: no live launch holds it, it
+ * still blocks the seat, and it has waited past {@link STUCK_SEAT_INTENT_AFTER_MS}.
+ * The blocker must name the intent the read still shows.
+ */
+export function stuckSeatIntent(status: OrchestratorSeatStatus | null, now = Date.now()): SeatTransitionBlocker | null {
+  const pending = status?.pending ?? null;
+  const blocker = status?.pendingBlocker ?? null;
+  if (!pending || pending.intent.error !== null || !blocker?.closable) return null;
+  if (blocker.clientRequestId !== pending.intent.clientRequestId || blocker.seatEpoch !== pending.seatEpoch) return null;
+  const age = now - Date.parse(pending.designatedAt);
+  return Number.isFinite(age) && age >= STUCK_SEAT_INTENT_AFTER_MS ? blocker : null;
+}
+
 export function classifySeatFailure(
   status: number,
-  body: { error?: unknown; code?: unknown } | null,
+  body: { error?: unknown; code?: unknown; blockedBy?: unknown } | null,
   clientRequestId: string,
 ): SeatSubmitFailure | null {
   const error = typeof body?.error === "string" && body.error ? body.error : `the seat route answered HTTP ${status}`;
-  if (status === 409 && body?.code === "seat_intent_in_progress") return null;
+  if (status === 409 && body?.code === "seat_intent_in_progress") {
+    const blockedBy = seatTransitionBlockerOf(body.blockedBy);
+    return blockedBy && blockedBy.clientRequestId !== clientRequestId
+      ? { kind: "terminal", error, clientRequestId, blockedBy } : null;
+  }
   /* Every 4xx is a refusal the server recorded (or never started): editing and
      retrying is safe, and must carry a fresh key so the corrected mandate is
      the one delivered. A 5xx or a thrown fetch leaves worker existence unknown. */

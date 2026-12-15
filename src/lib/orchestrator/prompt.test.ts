@@ -46,7 +46,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(72);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(78);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -137,7 +137,20 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(69)).toBe(true);
   expect(orchestratorMandateStale(70)).toBe(true);
   expect(orchestratorMandateStale(71)).toBe(true);
-  expect(orchestratorMandateStale(72)).toBe(false);
+  expect(orchestratorMandateStale(72)).toBe(true);
+  expect(orchestratorMandateStale(73)).toBe(true);
+  expect(orchestratorMandateStale(74)).toBe(true);
+  expect(orchestratorMandateStale(75)).toBe(true);
+  expect(orchestratorMandateStale(76)).toBe(true);
+  expect(orchestratorMandateStale(77)).toBe(true);
+  expect(orchestratorMandateStale(78)).toBe(false);
+});
+
+test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
+  const scaffold = ROLE_DEFAULTS.find(role => role.id === "legatus")?.promptScaffold ?? "";
+  expect(scaffold).toContain("A passed final fix completes a terminal lane without another review");
+  expect(scaffold).toContain("a failed fixer follows its failure path without another review");
+  expect(scaffold).toContain("Merge completed lanes after the project's required hosted checks are green when its merge setting is on");
 });
 
 /**
@@ -237,7 +250,16 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   69: "e49c2471d579841f641825c6a3d22c8ae2b391762da7c828520cdcc5844cfe58",
   70: "b8df998cd9afc152c79d07f0089c35bb7f2117963268796e22eb75cff4266ab6",
   71: "2d0d99f0e3441619166cb57b3f96a1aeb42c99d94fe234682b7354d1f37ebbeb",
+  // The reviewed branch independently used v72 with the release-switch rule.
+  // v73 combines it with main's bounded-operation and urgent-work rule.
+  // Its independent v72 fingerprint was 9c54d95c86beaf33d1da07833fc2d56fd747e5ba3d76371a924f51b26741b36d.
   72: "7921512350a6e0a8142c59f12f75cba0a29e67a3b2a1de466d86f731af3cf5b6",
+  73: "9a1b4982cd285e6775eebee02508596c2f4cdd00fd48ad01940410c9dbb938b1",
+  74: "55908c77a019fa1c8083229bf8e0e945fb4fd172365a84ed4a341010ed644d94",
+  75: "726f94f0d08ebdfed8cc5127e910f5b974898408b094be73c70ff36b05c99762",
+  76: "ae16cddf4fda06ba1b120e7087c15bdd6ca1a4887af7c820a2df90cfc36b0d0c",
+  77: "499148065d989f19a95c1306e15962e5dfacf1a4aa4563d556eb2c4f0dcf6adb",
+  78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -772,6 +794,23 @@ test("the decision-form mandate upgrades every shipped pointer once and preserve
    form is kept for what stays materially ambiguous. These tests prove how the
    text is composed and delivered; no model reads it here. */
 const v64Mandate = () => fs.readFileSync(path.join(import.meta.dir, "fixtures/mandate-v64.txt"), "utf8");
+
+test("fresh and upgraded mandates deliver the spent review policy", () => {
+  const v75Mandate = ORCHESTRATOR_SYSTEM_PROMPT.replace(
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.",
+    "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.",
+  );
+  for (const source of [ORCHESTRATOR_SYSTEM_PROMPT, v64Mandate(), v75Mandate]) {
+    const delivered = orchestratorMandateForDelivery(source);
+    expect(delivered).toContain("one final fix when the budget is spent");
+    expect(delivered).toContain("merge completed lanes after required hosted checks settle green");
+    expect(delivered).toContain("file residual findings as board tasks");
+    expect(delivered).toContain("No further review rounds in forms, questions or successor lanes");
+    expect(delivered).toContain("a final-fix pass completes the terminal lane");
+    expect(delivered).toContain("fixer failure follows its path without another review");
+    expect(delivered).not.toContain("re-check last fix once");
+  }
+});
 
 test("the v64 fixture is the text v64 shipped, and v65 changes only three lines", () => {
   const v64 = v64Mandate();

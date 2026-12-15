@@ -344,6 +344,32 @@ function fakeSpawn(
   };
 }
 
+for (const resume of [false, true]) {
+  test(`Claude guest owner handoff admits the seat tool on ${resume ? "resume" : "start"}`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-guest-handoff-"));
+    const captured: { args?: string[] } = {};
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
+    const options = {
+      sessionId, cwd: directory, readOnly: true, restricted: true, permissionMode: "plan", ownerRelayHandoffOnly: true,
+      eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), captured),
+    };
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      host = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+      const args = captured.args!;
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(args[args.indexOf("--tools") + 1]).toBe("Read");
+      expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read(./**),mcp__viewer__send_message_to_orchestrator");
+      expect(args).toContain("--restricted");
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
 test.each([
   { readOnly: false, sandbox: "full" },
   { readOnly: true, sandbox: "full" },
@@ -381,6 +407,9 @@ test.each([
         const expected = path.join(access.scratchDirectory!, "tmp");
         expect(path.dirname(access.scratchDirectory!)).toBe(directory);
         expect(captured.options?.env?.TMPDIR).toBe(expected);
+        /* Tools that read TMP or TEMP instead of TMPDIR land in the same scratch. */
+        expect(captured.options?.env?.TMP).toBe(expected);
+        expect(captured.options?.env?.TEMP).toBe(expected);
         expect(captured.options?.env?.LLV_EVIDENCE_DIR).toBe(access.env.LLV_EVIDENCE_DIR);
         expect(expected).not.toBe(sourceEnv.TMPDIR);
         const child = Bun.spawnSync([process.execPath, "-e",
@@ -653,6 +682,15 @@ test.each([
       const denied = args[args.indexOf("--disallowedTools") + 1];
       expect(denied.includes("Edit,Write,NotebookEdit")).toBe(sandbox === null);
       expect(captured.options?.env).toMatchObject({ LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource });
+      /* A host re-hosted at startup gets its own on-disk attempt scratch as
+         TMPDIR, TMP and TEMP, like the launch it replaces. */
+      const temporary = captured.options?.env?.TMPDIR ?? "";
+      expect(path.basename(temporary)).toBe("tmp");
+      expect(path.dirname(path.dirname(temporary))).toBe(path.join(directory, "state", "scratch"));
+      expect(path.basename(path.dirname(temporary))).toMatch(sandbox === "restricted" || sandbox === null ? /^llv-read-only-stage-/ : /^llv-stage-/);
+      expect(fs.statSync(temporary).isDirectory()).toBeTrue();
+      expect(captured.options?.env?.TMP).toBe(temporary);
+      expect(captured.options?.env?.TEMP).toBe(temporary);
       expect(captured.options?.env?.LLV_STATE_DIR).toBe(path.join(
         captured.options?.env?.XDG_CONFIG_HOME ?? "", "agent-log-viewer", "state",
       ));
@@ -2619,6 +2657,10 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(Date.parse(retrying.retryAt) - Date.parse(retrying.at)).toBe(30_000);
     expect(Date.parse(retrying.at)).toBeGreaterThanOrEqual(before - 1);
 
+    const cursor = (await host.health()).eventCursor;
+    child.emitJson({ type: "keep_alive" });
+    expect(await host.health()).toMatchObject({ eventCursor: cursor, providerRetry: retrying, activeTurnRef: "turn-retry" });
+
     child.emitJson({ type: "control_request", request_id: "permission-safety", request: {
       subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf $R/*.json" },
       decision_reason: "Dangerous rm operation on possibly-empty variable path: $R/*.json", decision_reason_type: "safetyCheck",
@@ -4017,7 +4059,7 @@ describe("ClaudeStreamBrokerHost", () => {
     await expect(host.release()).resolves.toBeUndefined();
   });
 
-  for (const outcome of ["accepted", "refused", "replaced", "new descendant"] as const) {
+  for (const outcome of ["accepted", "refused", "replaced", "new descendant", "authority changed"] as const) {
     test(`a promise-based termination capture is awaited and revalidated (${outcome})`, async () => {
       const ledger = new RecordingDeliveryLedger();
       const child = new FakeClaude(ledger);
@@ -4035,7 +4077,13 @@ describe("ClaudeStreamBrokerHost", () => {
       const entered = new Promise<void>(resolve => { enter = resolve; });
       const admitted = new Promise<boolean>(resolve => { finish = resolve; });
       host.setTerminationCapture(() => { enter(); return admitted; });
-      const stopped = host.releaseIfOwned(root);
+      let authorityChecks = 0;
+      const stopped = host.releaseIfOwned(root, async () => {
+        authorityChecks++;
+        return outcome === "authority changed" && authorityChecks > 0
+          ? { status: 409, error: "scope retirement target changed: verdict turn-settled: conversation turn changed" }
+          : null;
+      });
       try {
         await entered;
         expect(child.signals).toEqual([]);
@@ -4046,6 +4094,11 @@ describe("ClaudeStreamBrokerHost", () => {
         if (outcome === "accepted") expect(await stopped).toBe(true);
         else await expect(stopped).rejects.toThrow();
         expect(child.signals.length > 0).toBe(outcome === "accepted");
+        if (outcome === "authority changed") {
+          expect(authorityChecks).toBe(1);
+          expect(child.stdin.writableEnded).toBe(false);
+          expect(child.signals).toEqual([]);
+        }
       } finally {
         identity = "5150:owned";
         host.setTerminationCapture(null);
@@ -5379,6 +5432,30 @@ describe("native evidence with admission contained", () => {
   const result = (child: FakeClaude, inputUuids: unknown[], ordinal: number) => child.emitJson({ type: "result", session_id: sessionId,
     uuid: resultUuid(ordinal), subtype: "success", user_message_uuid: inputUuids.at(-1), user_message_uuids: inputUuids });
 
+  function observeConfirmationTimers(host: ClaudeStreamBrokerHost, ...entryIds: string[]) {
+    const port = host as unknown as { armDeliveryConfirmation(id: string, timeoutMs?: number): void };
+    const arm = port.armDeliveryConfirmation.bind(host);
+    const observed = new Map<string, { expire: () => void; delay: number }>();
+    const observe = spyOn(port, "armDeliveryConfirmation").mockImplementation((id, ms) => {
+      if (!entryIds.includes(id)) return arm(id, ms);
+      const schedule = globalThis.setTimeout;
+      const timer = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0) => {
+        const handle = schedule(run, 600_000);
+        observed.set(id, { expire: () => { clearTimeout(handle); run(); }, delay });
+        return handle;
+      }) as typeof setTimeout);
+      try { arm(id, ms); } finally { timer.mockRestore(); }
+    });
+    return {
+      forEntry(id: string) {
+        const timer = observed.get(id);
+        if (!timer) throw new Error(`fixture confirmation timer was not armed for ${id}`);
+        return timer;
+      },
+      restore: () => observe.mockRestore(),
+    };
+  }
+
   const evidenceOwner = (entry: QueueEntry) => ({
     deliveryOperationOwners: { [entry.id]: { command: { kind: "send" }, conversationId: "fixture", deliveryId: "fixture",
       targetGenerationId: sessionId, contentDigest: normalizeQueueEntry(entry).contentDigest } }, heldDeliveries: {},
@@ -5389,6 +5466,22 @@ describe("native evidence with admission contained", () => {
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
     return { held, release };
+  }
+  const persistenceBudgetMs = 30_000;
+  const deadlineMs = 500;
+  function sendObserved(host: ClaudeStreamBrokerHost, entry: QueueEntry, onWritten?: () => void) {
+    const written = barrier();
+    const receipt = host.send(entry, undefined, undefined, mark => {
+      if (mark === "claude-write-end") {
+        onWritten?.();
+        written.release();
+      }
+    });
+    const dispatched = Promise.race([written.held, receipt.then(value => {
+      throw new Error(`Claude settled ${entry.id} before writing: ${JSON.stringify(value)}`);
+    })]);
+    void dispatched.catch(() => {});
+    return { dispatched, receipt };
   }
 
   // Hold real persistence at each suspension point. The actual 500 ms timer
@@ -5401,12 +5494,16 @@ describe("native evidence with admission contained", () => {
       expect(fs.existsSync(nativeFile())).toBe(false);
       const ledger = new FileClaudeDeliveryLedger();
       const { host, child, store } = await openNative(directory, options => {
-        options.nativeQueuedSend = true; options.requestTimeoutMs = 500; options.memoryQueuePath = path.join(directory, "hook");
+        options.nativeQueuedSend = true; options.requestTimeoutMs = persistenceBudgetMs; options.memoryQueuePath = path.join(directory, "hook");
       }, ledger);
       const entry = { id: "incumbent", text: "fixture incumbent" };
       const reached = barrier(), hold = barrier(), expired = barrier(), bufferedExpired = barrier();
       let outputDeadlines = 0;
-      const internals = host as unknown as { nativeWork: Promise<void>; noteNativeFailure(phase: string, error: unknown, observation?: ClaudeDeliveryState): void };
+      const internals = host as unknown as {
+        nativeWork: Promise<void>;
+        requestTimeoutMs: number;
+        noteNativeFailure(phase: string, error: unknown, observation?: ClaudeDeliveryState): void;
+      };
       const failure = internals.noteNativeFailure.bind(host);
       const onFailure = spyOn(internals, "noteNativeFailure").mockImplementation((phase, error, observation) => {
         failure(phase, error, observation);
@@ -5472,9 +5569,12 @@ describe("native evidence with admission contained", () => {
             contentDigest: normalizeQueueEntry(previous).contentDigest, turnId: previous.id });
           await ledger.recordNativeTurnBoundary(sessionId, { ...native, resultUuid: resultUuid(62), turnId: previous.id, status: "completed" });
         }
-        const first = host.send(entry); void first.catch(() => {});
-        await until(() => users(child).length === 1);
-        await expect(first).rejects.toThrow("timed out");
+        // The broker arms the confirmation timer after this write mark.
+        // Keep the short deadline for the missing echo and the held reducer.
+        const first = sendObserved(host, entry, () => { internals.requestTimeoutMs = deadlineMs; });
+        await first.dispatched;
+        expect(users(child)).toHaveLength(1);
+        await expect(first.receipt).rejects.toThrow("Claude delivery confirmation timed out");
         if (seam.startsWith("load-")) {
           // Force the real cold lookup. The earlier closed proof requires sync.
           (ledger as unknown as { nativeSessions: Map<string, unknown> }).nativeSessions.clear();
@@ -5495,18 +5595,25 @@ describe("native evidence with admission contained", () => {
         }
         expect(store.load(sessionId).filter(event => event.kind === "item" && event.deliveryEcho)).toHaveLength(
           seam === "hook" || seam.startsWith("publication-") && publicationKind === "native-admission-restored" ? 1 : 0);
-        const follow = host.send({ id: "follow", text: "fixture follow" }); void follow.catch(() => {});
+        // The reducer and buffered output have already acknowledged their
+        // real 500 ms deadlines. Give subsequent dispatch and result I/O
+        // room to finish on a contended filesystem.
+        internals.requestTimeoutMs = persistenceBudgetMs;
+        const follow = sendObserved(host, { id: "follow", text: "fixture follow" });
+        expect(users(child)).toHaveLength(1);
         hold.release(); await internals.nativeWork;
         const confirmed = await readConfirmedSendEvidence(evidenceOwner(entry), entry.id);
         if (seam === "write-error") expect(confirmed).toBeNull();
         else expect(confirmed).toMatchObject({ source: "claude-native-input", turnId: entry.id });
         expect(host.supportsQueuedSend).toBe(true); expect(host.acceptsInputDuringTurn).toBe(true);
-        await until(() => users(child).length === 2);
-        const after = host.send({ id: "after", text: "fixture after release" }); void after.catch(() => {});
-        await until(() => users(child).length === 3);
+        await follow.dispatched;
+        expect(users(child)).toHaveLength(2);
+        const after = sendObserved(host, { id: "after", text: "fixture after release" });
+        await after.dispatched;
+        expect(users(child)).toHaveLength(3);
         result(child, users(child).map(input => input.uuid), 71);
-        expect(await follow).toMatchObject({ turnId: entry.id });
-        expect(await after).toMatchObject({ turnId: entry.id });
+        expect(await follow.receipt).toMatchObject({ turnId: entry.id });
+        expect(await after.receipt).toMatchObject({ turnId: entry.id });
         expect(users(child)).toHaveLength(3);
       } finally {
         hold.release(); armed = false;
@@ -5519,14 +5626,21 @@ describe("native evidence with admission contained", () => {
   test("buffered output deadlines keep a confirmed follow-up on the running-turn queue route", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-buffered-queue-"));
     const { host, child, ledger, store } = await openNative(directory, options => {
-      options.nativeQueuedSend = true; options.requestTimeoutMs = 500;
+      options.nativeQueuedSend = true; options.requestTimeoutMs = persistenceBudgetMs;
     }, new FileClaudeDeliveryLedger());
-    const reached = barrier(), hold = barrier(), expired = barrier(), dispatched = barrier(), settled = barrier();
-    const internals = host as unknown as { nativeWork: Promise<void>; noteNativeFailure(phase: string, error: unknown, observation?: ClaudeDeliveryState): void };
+    const reached = barrier(), hold = barrier(), replayExpired = barrier(), bufferedExpired = barrier();
+    const dispatched = barrier(), settled = barrier();
+    const followWritten = Promise.withResolvers<void>();
+    void followWritten.promise.catch(() => {});
+    const internals = host as unknown as {
+      nativeWork: Promise<void>;
+      requestTimeoutMs: number;
+      noteNativeFailure(phase: string, error: unknown, observation?: ClaudeDeliveryState): void;
+    };
     const failure = internals.noteNativeFailure.bind(host);
     const onFailure = spyOn(internals, "noteNativeFailure").mockImplementation((phase, error, observation) => {
       failure(phase, error, observation);
-      if (phase === "reducer" && !observation) expired.release();
+      if (phase === "reducer") (observation ? replayExpired : bufferedExpired).release();
     });
     const consume = ledger.recordNativeConsumed.bind(ledger);
     ledger.recordNativeConsumed = async (...args) => {
@@ -5538,12 +5652,17 @@ describe("native evidence with admission contained", () => {
     const entry = { id: "incumbent", text: "fixture incumbent" };
     const cleanups: Array<() => void> = [];
     try {
-      const first = host.send(entry); void first.catch(() => {});
-      await until(() => users(child).length === 1); await expect(first).rejects.toThrow("timed out");
+      const first = sendObserved(host, entry, () => { internals.requestTimeoutMs = deadlineMs; });
+      await first.dispatched;
+      expect(users(child)).toHaveLength(1);
+      await expect(first.receipt).rejects.toThrow("Claude delivery confirmation timed out");
       echo(child, users(child)[0]!); await reached.held;
       child.emitJson({ type: "assistant", session_id: sessionId, uuid: resultUuid(99),
         message: { role: "assistant", content: [{ type: "text", text: "fixture continuation" }] } });
-      await expired.held;
+      await Promise.all([replayExpired.held, bufferedExpired.held]);
+      // Both intentional observation deadlines have fired. Dispatch and
+      // terminal evidence still need the normal persistence budget.
+      internals.requestTimeoutMs = persistenceBudgetMs;
       expect(await readConfirmedSendEvidence(evidenceOwner(entry), entry.id)).toMatchObject({ source: "claude-native-input" });
       expect(host.supportsQueuedSend).toBe(true); expect(host.acceptsInputDuringTurn).toBe(true);
       journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
@@ -5571,12 +5690,26 @@ describe("native evidence with admission contained", () => {
         }, progress,
       }, () => host);
       const originalSend = host.send.bind(host);
-      const send = spyOn(host, "send").mockImplementation((...args) => { dispatched.release(); return originalSend(...args); });
+      const send = spyOn(host, "send").mockImplementation((entry, firstDispatch, authorize, observeTiming) => {
+        dispatched.release();
+        const receipt = originalSend(entry, firstDispatch, authorize, mark => {
+          if (mark === "claude-write-end") followWritten.resolve();
+          observeTiming?.(mark);
+        });
+        void receipt.then(value => {
+          followWritten.reject(new Error(`Claude settled ${entry.id} before writing: ${JSON.stringify(value)}`));
+        }, followWritten.reject);
+        return receipt;
+      });
       cleanups.push(() => send.mockRestore());
       const draining = queue.drain();
-      await dispatched.held;
+      await Promise.race([dispatched.held, draining.then(() => {
+        throw new Error("Claude queue drained before dispatching the follow-up");
+      })]);
       expect(users(child)).toHaveLength(1);
-      hold.release(); await until(() => users(child).length === 2);
+      hold.release();
+      await followWritten.promise;
+      expect(users(child)).toHaveLength(2);
       result(child, users(child).map(input => input.uuid), 98);
       await draining; await internals.nativeWork; await settled.held;
       expect(journal.operationResult(operationId)?.receipt).toMatchObject({ status: "delivered", turnId: entry.id });
@@ -5620,13 +5753,16 @@ describe("native evidence with admission contained", () => {
     const { host, child, ledger } = await openNative(directory, options => { options.nativeQueuedSend = true; options.requestTimeoutMs = 500; });
     const internals = host as unknown as { nativeWork: Promise<void> };
     const confirm = ledger.confirmNativeResult.bind(ledger);
+    const timers = fence === "other-input" ? observeConfirmationTimers(host, "incumbent", "other") : null;
     try {
       const first = host.send({ id: "incumbent", text: "fixture incumbent" }); void first.catch(() => {});
       await until(() => users(child).length === 1);
       if (fence === "other-input") {
         const other = host.send({ id: "other", text: "fixture unresolved" }); void other.catch(() => {});
         await until(() => users(child).length === 2);
+        timers!.forEntry("incumbent").expire();
         await expect(first).rejects.toThrow("timed out");
+        timers!.forEntry("other").expire();
         await expect(other).rejects.toThrow("timed out");
       } else {
         echo(child, users(child)[0]!); await first;
@@ -5645,7 +5781,8 @@ describe("native evidence with admission contained", () => {
       });
       expect(users(child)).toHaveLength(fence === "other-input" ? 2 : 1);
     } finally {
-      ledger.confirmNativeResult = confirm; await host.release(); fs.rmSync(directory, { recursive: true, force: true });
+      timers?.restore(); ledger.confirmNativeResult = confirm;
+      await host.release(); fs.rmSync(directory, { recursive: true, force: true });
     }
   });
 
@@ -5759,6 +5896,11 @@ describe("native evidence with admission contained", () => {
     { option: false, setting: "1", version: "2.1.325", enabled: false },
     { option: true, setting: "0", version: "2.1.325", enabled: false },
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
+    { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
+    { option: true, setting: "0", version: "2.1.334", enabled: false },
+    { option: true, setting: "1", version: "2.1.332", enabled: false },
+    { option: true, setting: "1", version: "2.1.335", enabled: false },
+    { option: true, setting: "1", version: "2.1.337", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {
@@ -5770,6 +5912,41 @@ describe("native evidence with admission contained", () => {
     });
     try { expect(host.supportsQueuedSend).toBe(enabled); }
     finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test.each(["included", "omitted"] as const)("a native follower stays pending past the echo timeout and is %s in the result", async membership => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-confirmation-"));
+    const { host, child, ledger, store } = await openNative(directory, options => { options.nativeQueuedSend = true; });
+    const follower = { id: "follower", text: "fixture follower" };
+    const timers = observeConfirmationTimers(host, follower.id);
+    try {
+      const incumbent = host.send({ id: "incumbent", text: "fixture incumbent" });
+      void incumbent.catch(() => {});
+      await until(() => users(child).length === 1);
+      echo(child, users(child)[0]!);
+      await incumbent;
+      const sent = host.send(follower);
+      let outcome: string | null = null;
+      void sent.then(() => { outcome = "delivered"; }, () => { outcome = "uncertain"; });
+      await until(() => users(child).length === 2);
+      const confirmation = timers.forEntry(follower.id);
+      const elapsed = 3 * 60_000;
+      if (confirmation.delay <= elapsed) confirmation.expire();
+      expect(confirmation.delay).toBe(10 * 60_000);
+      expect(outcome).toBeNull();
+      result(child, users(child).slice(0, membership === "included" ? 2 : 1).map(input => input.uuid), 1);
+      if (membership === "included") {
+        expect(await sent).toMatchObject({ turnId: "incumbent" });
+        expect(await host.send(follower)).toMatchObject({ turnId: "incumbent" });
+      } else {
+        await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === "incumbent"));
+        expect(outcome).toBeNull();
+        confirmation.expire();
+        await expect(sent).rejects.toThrow("Claude delivery confirmation timed out");
+        expect(ledger.load(sessionId).find(row => row.entry.id === follower.id)?.delivered).toBe(false);
+      }
+      expect(users(child)).toHaveLength(2);
+    } finally { timers.restore(); await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
 
   test("native admission permits two followers, defers overflow and settles a prefix without phantom turns", async () => {

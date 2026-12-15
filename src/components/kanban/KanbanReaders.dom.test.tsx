@@ -130,7 +130,7 @@ function task(id: string, status: TaskStatus, text: string, files: readonly File
 const idlePorts: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void }) {
+function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void; overview?: boolean; onReaderClosed?: (file: FileEntry) => void }) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -138,7 +138,9 @@ function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: 
   const closedPaths: string[] = [];
   const render = (next: { tasks?: BoardTask[]; focus?: string | null } = {}) => flushSync(() => root.render(
     <KanbanBoard
-      project="fixture"
+      project={options.overview ? "__overview__" : "fixture"}
+      {...(options.overview ? { overview: { names: { fixture: "fixture" }, onOpenProject: () => {}, keep: () => true } } : {})}
+      {...(options.onReaderClosed ? { onReaderClosed: options.onReaderClosed } : {})}
       /* No seat in play here, and known to be none: the board reads none itself. */
       seatRefs={null}
       groups={[]}
@@ -182,6 +184,11 @@ const cardEl = (host: HTMLElement, id: string) => [...host.querySelectorAll<HTML
 const readerIn = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]");
 const composerIn = (reader: HTMLElement | null) => reader?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
 const remembered = () => JSON.parse(localStorage.getItem(`${READER_STORAGE_PREFIX}fixture`) ?? "[]") as Array<{ key: string; folded: boolean }>;
+/* The observable end state, awaited instead of slept on. */
+async function until(done: () => boolean): Promise<void> {
+  for (let waited = 0; waited < 3000 && !done(); waited += 10) await tick(10);
+  if (!done()) throw new Error("the board never settled");
+}
 /* The window shows an agent once its first read settled. */
 async function shownIn(host: HTMLElement, key?: string): Promise<HTMLElement> {
   for (let waited = 0; waited < 3000; waited += 10) {
@@ -624,4 +631,69 @@ test.each([false, true])("a task's reader offers Retry only for its current laun
     click(retry);
     expect(retried).toEqual([file.spawn!.launchId]);
   }
+});
+
+/* A reload reads the address back, so a conversation the operator opened from a
+   tile must be in it while it is open (the same typed entry a catalog click writes). */
+test("a tile's conversation types the address with one history entry, and a second tile moves it", async () => {
+  const first = conversation(1);
+  const second = conversation(2);
+  const tasks = [task("a", "assigned", "Repair old links", [first, second])];
+  const { host } = mount({ tasks, files: [first, second] });
+  /* Earlier cases in this file leave their own entries behind. */
+  dom.history.replaceState(null, "", "/");
+  const before = dom.history.length;
+  expect(dom.location.hash).toBe("");
+
+  const tiles = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")];
+  expect(tiles.length).toBe(2);
+  click(tiles[0]);
+  await shownIn(host);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_1");
+  expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", path: first.path, project: "fixture" } });
+  expect(dom.history.length).toBe(before + 1);
+
+  /* The same conversation again coalesces; a different one is its own entry. */
+  click(tiles[0]);
+  expect(dom.history.length).toBe(before + 1);
+  click(tiles[1]);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_2");
+  expect(dom.history.length).toBe(before + 2);
+});
+
+/* The Overview board has no page handler for a closed reader, so the board takes
+   back the entry its own tile open wrote: a reload after the close stays on the
+   Overview, with no conversation to reopen. */
+test("a tile opened on the Overview types the conversation's own project and its close takes it out of the address", async () => {
+  const first = conversation(1);
+  const tasks = [task("a", "assigned", "Repair old links", [first])];
+  const { host } = mount({ tasks, files: [first], overview: true });
+  dom.history.replaceState(null, "", "/");
+  expect(dom.location.hash).toBe("");
+
+  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")][0]);
+  const reader = await shownIn(host);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_1");
+  expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", project: "fixture" } });
+  expect(JSON.stringify(dom.history.state)).not.toContain("__overview__");
+
+  click(reader.querySelector("[data-reader-close]"));
+  await until(() => !readerIn(host));
+  /* What a reload reads: no conversation, no typed entry. */
+  expect(dom.location.hash).toBe("");
+  expect(dom.history.state).toBeNull();
+  expect(readerIn(host)).toBeNull();
+});
+
+test("a project board hands its closed reader to the page and leaves the address to it", async () => {
+  const first = conversation(1);
+  const closed: string[] = [];
+  const { host } = mount({ tasks: [task("a", "assigned", "Repair old links", [first])], files: [first], onReaderClosed: (file) => closed.push(file.path) });
+  dom.history.replaceState(null, "", "/");
+  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")][0]);
+  const reader = await shownIn(host);
+  click(reader.querySelector("[data-reader-close]"));
+  await until(() => !readerIn(host));
+  expect(closed).toEqual([first.path]);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_1");
 });

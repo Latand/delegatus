@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { installArchiveRetirement } from "./registryArchiveRetirement";
 import { installRegistryEndings } from "./registryEndings";
 
 /* Identity comes from the indexed cold mapping, and the archive version must
@@ -18,6 +19,15 @@ const MAPPED_RECORDS_VIEW = `CREATE VIEW registry_records AS
   SELECT collection,row_key,value_json,row_order FROM registry_hot_rows
   UNION ALL SELECT c.collection,c.row_key,a.value_json,a.row_order
   FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id`;
+
+/** An exhaustive handoff read requires every cold row to be reachable by
+ * its indexed identity, including mappings installed after the last open. */
+export function registryHandoffViewComplete(db: Database): boolean {
+  const read = db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_schema WHERE name=?");
+  if (read.get("registry_records")?.sql !== RECORDS_VIEW) return false;
+  return !db.query(`SELECT 1 FROM registry_cold c LEFT JOIN registry_archive a ON a.id=c.archive_id
+    WHERE a.id IS NULL OR a.collection IS NOT c.collection OR a.row_key IS NOT c.row_key LIMIT 1`).get();
+}
 
 /** Cold mappings whose archive version carries another identity. The indexed
     view would drop them, so their presence keeps the conserving view. */
@@ -70,6 +80,12 @@ export function installRegistryArchive(db: Database): void {
     `CREATE INDEX IF NOT EXISTS registry_archive_launch ON registry_archive(collection,json_extract(value_json,'$.evidence.launchId'),row_order)`,
     `CREATE INDEX IF NOT EXISTS registry_archive_session ON registry_archive(collection,json_extract(value_json,'$.key.sessionId'),row_order)`,
     `CREATE INDEX IF NOT EXISTS registry_archive_status ON registry_archive(collection,json_extract(value_json,'$.status'),row_order)`,
+    `CREATE INDEX IF NOT EXISTS registry_archive_retired_host_cut
+      ON registry_archive(json_extract(value_json,'$.updatedAt'),row_order)
+      WHERE collection='entries' AND json_extract(value_json,'$.hostExitProcess.pid') IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS registry_hot_retired_host_cut
+      ON registry_rows(json_extract(value_json,'$.updatedAt'),row_order)
+      WHERE collection='entries' AND json_extract(value_json,'$.hostExitProcess.pid') IS NOT NULL`,
     `CREATE INDEX IF NOT EXISTS registry_hot_operation ON registry_rows(collection,json_extract(value_json,'$.structuredHostOperationId'))`,
     `CREATE TRIGGER IF NOT EXISTS registry_archive_immutable_update BEFORE UPDATE ON registry_archive
       BEGIN SELECT RAISE(ABORT,'registry archive versions are immutable'); END`,
@@ -101,6 +117,7 @@ export function installRegistryArchive(db: Database): void {
     db.run(wanted);
   }).immediate();
   installRegistryEndings(db);
+  installArchiveRetirement(db);
 }
 
 /* Each archivable collection's own test, in the order the pass reads them.
@@ -194,6 +211,17 @@ export const ARCHIVE_CANDIDATES = `WITH hot(hot_collection,hot_key) AS MATERIALI
  */
 export function archiveCandidates(db: Database, limit: number): ArchiveCandidate[] {
   return db.query<ArchiveCandidate, [number]>(ARCHIVE_CANDIDATES).all(limit);
+}
+
+/** Cap the candidates from each disjoint collection before the final merge.
+ * The maintenance sidecar cannot keep a temporary index of all hot keys. */
+export function boundedArchiveCandidates(db: Database, limit: number): ArchiveCandidate[] {
+  const branches = ARCHIVE_CANDIDATE_BRANCHES.map(predicate => `
+    SELECT * FROM (SELECT collection,row_key,row_order FROM registry_hot_rows r
+      WHERE ${predicate} ORDER BY row_order,row_key LIMIT ?1)`);
+  return db.query<ArchiveCandidate, [number]>(`SELECT collection,row_key FROM (
+    ${branches.join(" UNION ALL ")}
+  ) ORDER BY row_order,collection,row_key LIMIT ?1`).all(limit);
 }
 
 /** Move only terminal evidence. Unknown or outstanding work stays hot; keyed

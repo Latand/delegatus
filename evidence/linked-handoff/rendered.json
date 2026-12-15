@@ -1,0 +1,653 @@
+{
+  "command": "LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'one-click linking' (isolated roots, gate-slot.sh)",
+  "readings": {
+    "blocked-proxy-1440-light-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-1440-light-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-1440-dark-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-1440-dark-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-768-light-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-768-light-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-768-dark-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-768-dark-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-390-light-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-390-light-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-390-dark-en": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "blocked-proxy-390-dark-uk": {
+      "cut": {
+        "[data-linked-state=\"host-rewritten\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-1440-light-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-1440-light-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-1440-dark-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-1440-dark-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-768-light-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-768-light-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-768-dark-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-768-dark-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-390-light-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-390-light-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-390-dark-en": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "waiting-390-dark-uk": {
+      "cut": {
+        "[data-linked-match]": [],
+        "a[data-linked-confirm]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-1440-light-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-1440-light-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-1440-dark-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-1440-dark-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-768-light-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-768-light-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-768-dark-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-768-dark-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-390-light-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-390-light-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-390-dark-en": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "failed-check-390-dark-uk": {
+      "cut": {
+        "[data-linked-peer-error]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-1440-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-1440-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-1440-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-1440-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-768-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-768-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-768-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-768-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-390-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-390-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-390-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-390-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-match]": [],
+        "[data-link-authorize-link]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-1440-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-1440-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-1440-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-1440-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-768-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-768-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-768-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-768-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-390-light-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-390-light-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-390-dark-en": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    },
+    "confirm-blocked-390-dark-uk": {
+      "cut": {
+        "[data-link-authorize-heading]": [],
+        "[data-link-authorize-blocked=\"open-to-internet\"]": []
+      },
+      "overflow": {
+        "page": false,
+        "surface": false
+      },
+      "small": []
+    }
+  }
+}
