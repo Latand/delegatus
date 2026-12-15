@@ -84,11 +84,11 @@ Both sides keep their behaviour. Use the Git publication identity and attributio
       { id: "refresh", kind: "run", role: merger, ...runtime, next: "review", onFail: null,
         "prompt": `Merge current origin/${base} into this PR's delivery branch ${target.branch} as a merge commit on top of ${refresh.head}. ${facts}
 Resolve every conflict so the PR keeps its behaviour and ${base} keeps everything it merged. Never rebase, force-push or call GitHub update-branch. Use the Git publication identity and attribution chosen at launch. Keep your engine's noreply Co-Authored-By trailer.
-Run tests of files the PR touches and files the resolution changed, by explicit path using the project's test command and the assembled gate guidance, with isolated HOME, XDG_CONFIG_HOME, TMPDIR and LLV_STATE_DIR, and a closed LLV_VIEWER_CONTROL_URL.
+Identify the tests covering the resolution for the controller to run after review. Only parse or compile changed sources before review.
 If resolving a conflict would change either side's behaviour, run git merge --abort and report needs_decision with exactly one finding naming the file:line, the @@ hunk header and the behaviour each resolution would change. This stage has no fail edge. Never guess.` },
       { id: "review", kind: "run", role: { roleId: "reviewer" }, ...runtime, next: null,
         onFail: { to: "fix", maxRounds: 1, onExhausted: "advance" },
-        "prompt": `Review only the refresh merge on PR #${merge.prNumber}: git show --remerge-diff of the merge commit on top of the admitted PR head ${refresh.head}, plus ${base}'s changes to files the PR touches (git diff ${refresh.head}...<merge>^2 -- <those files>). Confirm no hunk of either side was lost or changed in behaviour and focused tests pass on the merged head.` },
+        "prompt": `Review only the refresh merge on PR #${merge.prNumber}: git show --remerge-diff of the merge commit on top of the admitted PR head ${refresh.head}, plus ${base}'s changes to files the PR touches (git diff ${refresh.head}...<merge>^2 -- <those files>). Confirm no hunk of either side was lost or changed in behaviour and check the coverage of the resolution by static inspection.` },
       { id: "fix", kind: "run", role: merger, ...runtime, next: "review", onFail: null,
         "prompt": `Fix the resolution findings on this PR's delivery branch ${target.branch}. Never rebase, force-push or call update-branch. Your verdict is pass unless blocked.` },
     ],

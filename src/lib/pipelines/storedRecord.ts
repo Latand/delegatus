@@ -862,6 +862,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       .every(at => at === undefined || typeof at === "string" && Number.isFinite(Date.parse(at)))
     && ["pending", "running", "settled"].includes(operation.state));
   return operationValid
+    && (delivery.untestedSha === undefined || typeof delivery.untestedSha === "string" && /^[a-f0-9]{40}$/.test(delivery.untestedSha))
     && (delivery.pullRequestRefusal === undefined || Boolean(delivery.pullRequestRefusal
       && Number.isSafeInteger(delivery.pullRequestRefusal.epoch) && delivery.pullRequestRefusal.epoch === delivery.epoch
       && /^[0-9a-f]{40}$/i.test(delivery.pullRequestRefusal.sha)

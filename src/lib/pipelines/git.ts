@@ -2551,9 +2551,27 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       return executed;
     };
     let result: PipelinePublishResult;
+    let draftNumber: number | undefined;
     try {
       result = (await executePipelinePublication(reservation.pipeline, fencedExec, abort.signal, { acceptedSha: request.acceptedSha,
         publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }));
+      if (result.ok && result.remote === "published" && reservation.pipeline.delivery?.operation?.policy === "light"
+        && (result.sha !== reservation.pipeline.baseRef || reservation.pipeline.delivery.target.pr !== undefined)) {
+        // Manual and Cloud-first pushes have no passing stage to open the
+        // draft. Run the same privacy and PR ownership checks under this
+        // executor's fence and publish the verified link with its outcome.
+        const snapshot = structuredClone(reservation.pipeline);
+        snapshot.publishedCommit = result.sha;
+        Object.assign(snapshot.delivery!.operation!, { state: "settled", result });
+        const producer = snapshot.runs.flatMap(run => run.attempts).filter(a => !a.historical && a.state === "passed")
+          .sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? ""))[0];
+        if (!producer) throw new Error("early publication requires an accepted producer");
+        const { ensureStagePullRequest } = await import("./stagePullRequest");
+        const draft = await ensureStagePullRequest(snapshot, producer, fencedExec, result.sha, undefined,
+          { authorize: () => { revalidate(); return !abort.signal.aborted; } });
+        if (!draft.ok) result = { ok: false, error: draft.error };
+        else draftNumber = snapshot.delivery!.target.pr;
+      }
       // A refusal of a head that changes nothing cannot be the stage's doing.
       if (failureEvidence && !result.ok) {
         const changed = await publicationChangedPaths(reservation.pipeline, request.acceptedSha, fencedExec);
@@ -2617,7 +2635,13 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         : result.error;
       const timing = publicationPhaseDetail(result.phaseTimings);
       deliveryJournal(current, "recovery", `${result.ok ? `publication verified: ${result.remote}` : `publication refused: ${result.error}`}${timing}`);
-      if (result.ok && result.remote === "published") current.publishedCommit = result.sha;
+      if (result.ok && result.remote === "published") {
+        current.publishedCommit = result.sha;
+        if (delivery.operation.policy === "light") {
+          delivery.untestedSha = result.sha;
+          if (draftNumber !== undefined) delivery.target.pr = draftNumber;
+        }
+      }
       tx.put(current);
       return result;
     }), lockIdentity);
@@ -2711,7 +2735,10 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
         current.delivery.operation.passedStage = true;
       }
       current.delivery.operation = { ...current.delivery.operation, state: "settled", result };
-      if (result.ok) current.publishedCommit = operation.sha;
+      if (result.ok) {
+        current.publishedCommit = operation.sha;
+        if (operation.policy === "light") current.delivery.untestedSha = operation.sha;
+      }
       else if ((current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
         && current.lastPassedCommit === operation.sha) current.stateDetail = result.error;
       const timing = publicationPhaseDetail(result.phaseTimings);
@@ -2931,6 +2958,16 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
   let push: ExecResult;
   let privacySlot: PublicationPrivacySlot | undefined;
   try {
+    if (light && !receiptFile) {
+      // Projects without the prepared hook still get the installed privacy
+      // scanner. Their native hook receives the same light policy.
+      const scanner = path.join(canonicalRoot, "scripts/privacy-publication-gate.ts");
+      const checked = await exec(canonicalRuntime, [scanner, "--repository", pipeline.worktreeDir, "--base", pipeline.baseRef,
+        "--require-known-values", "--check-commits", "--added-lines"], pipeline.worktreeDir, pushEnv, { timeoutMs: budget.ms });
+      if (checked.code !== 0) return failure("checking interim publication privacy", checked);
+      const current = await currentPipelineBranchHead(pipeline, exec);
+      if (!current.ok || current.sha !== acceptedSha) return { ok: false, error: "the accepted head moved during interim privacy checks" };
+    }
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
       Object.assign(pushEnv, {

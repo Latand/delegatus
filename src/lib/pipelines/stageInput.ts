@@ -38,7 +38,7 @@ async function composeResolvedStageText(
     await validateStageContext(context, checkout);
     return scrubStageText(await withoutStoredLessonsAsync(renderStagePrompt(
       pipeline, stage, role, previousOutput, effectiveWorkerLimit(pipeline.project).value,
-      resolveStageTestGuidance(), context,
+      resolveStageTestGuidance(undefined, pipeline), context,
     )));
   });
 }
@@ -91,7 +91,7 @@ async function composeCurrentStageInput(
   };
   const limit = MAX_STRUCTURED_TEXT_BYTES - reserveBytes;
   const workerLimit = effectiveWorkerLimit(pipeline.project).value;
-  const testGuidance = resolveStageTestGuidance();
+  const testGuidance = resolveStageTestGuidance(undefined, pipeline);
   await validateStageContext(context, worktreeDir || pipeline.repoDir);
   const full = renderStagePrompt(pipeline, stage, role, previousOutput, workerLimit, testGuidance, context);
   const filter = async (text: string) => scrubStageText(await withoutStoredLessonsAsync(text));

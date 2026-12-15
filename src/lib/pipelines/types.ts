@@ -1161,6 +1161,8 @@ export type PipelineDelivery = {
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
+  /** A draft still waiting for the final publication plan. */
+  untestedSha?: string;
   operation?: {
     id: string;
     /** Pending reservation consumed by this execution. Keeps logical recovery
@@ -1593,6 +1595,7 @@ export type CreatePipelineRequest = {
    to one and forgotten in the other is the defect this constant prevents. */
 export const PIPELINE_ACTIONS = [
   "publish",
+  "publish-early",
   "set-delivery-remote",
   "takeover",
   "start",

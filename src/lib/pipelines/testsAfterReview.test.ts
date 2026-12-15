@@ -1,5 +1,8 @@
-import { expect, test, fs, path, tickPipelines } from "./engine.fixture";
+import { expect, test, fs, path, rawPatchPipeline, savePipelines, tickPipelines } from "./engine.fixture";
 import { current, fixture, isolatePublicationGit, stages } from "./publicationRecovery.fixture";
+import { reconcileDraftLabel } from "./stagePullRequest";
+import { withDeliveryPublicationDetail } from "./store";
+import { settledPublicationForHead } from "./publicationEvidence";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 
 isolatePublicationGit();
@@ -45,7 +48,7 @@ test("settlement records the exact input tree and merge eligibility reads the du
     delete review.reviewTreeSha;
     expect(mergeEligible(lane)).toBe(true);
   } finally { f.close(); }
-});
+}, 30_000);
 
 test("a concurrent commit during review parks with the expected and observed heads", async () => {
   const f = await reviewing();
@@ -60,7 +63,7 @@ test("a concurrent commit during review parks with the expected and observed hea
     expect(lane.lastPassedCommit).toBe(f.sha);
     expect(lane.runs[1]!.attempts[0]!.reviewHeadSha).toBeNull();
   } finally { f.close(); }
-});
+}, 30_000);
 
 test.each([1, 2])("the last pass alone publishes with a review budget of %i", async rounds => {
   const f = await fixture(undefined, loop(rounds), "new");
@@ -159,3 +162,86 @@ test("two failed final repairs exhaust the durable budget with the hook diagnost
     expect(lane.runs[1]!.attempts).toHaveLength(1);
   } finally { f.close(); }
 }, 30_000);
+
+function observePrivacy(f: Awaited<ReturnType<typeof fixture>>) {
+  const calls: string[][] = [];
+  const execute = f.h.ports.exec;
+  f.h.ports.exec = async (command, args, ...rest) => {
+    if (args[0]?.endsWith("privacy-publication-gate.ts")) {
+      calls.push([...args]);
+      return { code: 0, stdout: "PRIVACY GATE: PASS", stderr: "" };
+    }
+    return execute(command, args, ...rest);
+  };
+  return calls;
+}
+
+test("early publication is authorized, privacy checked and cannot satisfy final publication at the same SHA", async () => {
+  const f = await reviewing();
+  try {
+    const pushes = observePush(f);
+    const privacy = observePrivacy(f);
+    for (const action of ["publish-early", "publish"] as const) {
+      expect((await rawPatchPipeline(current().id, { action }, f.h.ports, null)).status).toBe(403);
+    }
+    expect(current().delivery?.operation).toBeUndefined();
+    const requested = await rawPatchPipeline(current().id, { action: "publish-early" }, f.h.ports);
+    expect(requested.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    const interim = current();
+    expect(interim.delivery?.operation?.result).toMatchObject({ ok: true, remote: "published" });
+    expect(pushes()).toEqual([`light ${f.sha}`]);
+    expect(privacy).toHaveLength(1);
+    expect(privacy[0]).toContain("--added-lines");
+    expect(interim.delivery?.target.pr).toBe(17);
+    expect(withDeliveryPublicationDetail(interim).stateDetail).toContain("not tested yet");
+    expect(settledPublicationForHead(interim, f.sha)).toBeNull();
+    await f.finish(2);
+    expect(current().state, current().stateDetail ?? "").toBe("completed");
+    expect(pushes()).toEqual([`light ${f.sha}`, `full ${f.sha}`]);
+    expect(settledPublicationForHead(current(), f.sha)).toMatchObject({ remote: "published" });
+    expect(withDeliveryPublicationDetail(current()).stateDetail).not.toContain("not tested yet");
+  } finally { f.close(); }
+}, 30_000);
+
+test("a Cloud successor receives a light push before it can start", async () => {
+  const f = await fixture(undefined, stages, "new");
+  try {
+    const row = current();
+    row.stages[1]!.runtime = "codex-cloud";
+    savePipelines([row]);
+    const pushes = observePush(f);
+    const privacy = observePrivacy(f);
+    const sha = await f.commit("implementation");
+    await f.finish();
+    expect(pushes(), current().stateDetail ?? "").toEqual([`light ${sha}`]);
+    expect(privacy).toHaveLength(1);
+    expect(current().publishedCommit).toBe(sha);
+    expect(current().cursor?.stageId).toBe("review");
+    expect(current().delivery?.target.pr).toBe(17);
+  } finally { f.close(); }
+}, 30_000);
+
+test("the draft label follows exact forge evidence even after a lost reply", async () => {
+  const head = "b".repeat(40);
+  let draft = false, labelled = false, owner = true;
+  const calls: string[] = [];
+  const mark = (early: boolean) => reconcileDraftLabel("fixture/project", 7, head, early, ".", async (_, args) => {
+    calls.push(args[1]!);
+    if (args[1] === "view") return { code: 0, stderr: "", stdout: JSON.stringify({
+      headRefOid: head, state: "OPEN", isDraft: draft, labels: labelled ? [{ name: "not tested yet" }] : [],
+    }) };
+    if (args[1] === "ready") draft = true;
+    if (args[1] === "edit") labelled = args.includes("--add-label");
+    return { code: 1, stderr: "reply lost", stdout: "" };
+  }, () => owner);
+  expect((await mark(true)).ok).toBeTrue();
+  expect(draft && labelled).toBeTrue();
+  owner = false;
+  expect((await mark(false)).ok).toBeFalse();
+  expect(labelled).toBeTrue();
+  owner = true;
+  expect((await mark(false)).ok).toBeTrue();
+  expect(labelled).toBeFalse();
+  expect(calls.filter(call => call === "edit")).toHaveLength(2);
+});

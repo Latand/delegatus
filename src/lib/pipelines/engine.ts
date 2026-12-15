@@ -6167,8 +6167,13 @@ async function retryTerminalStagePublication(
     pipeline.stateDetail = "publication repair changed the reviewed content; review of the repaired head pending";
     return;
   }
+  if (policy === "light") {
+    await advancePipeline(pipeline, stage, ports, attempt);
+    return;
+  }
   const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () => ensureStagePullRequest(pipeline, attempt, ports.exec)));
   if (!pr.ok) { await handlePullRequestRefusal(pipeline, attempt, pr, ports, persist); return; }
+  delete pipeline.delivery?.untestedSha;
   await advancePipeline(pipeline, stage, ports, attempt);
 }
 
@@ -7503,8 +7508,13 @@ async function commitPassedStage(
     await keepPassedStageUnpublished(pipeline, attempt, published.detail);
     return;
   }
+  if (policy === "light") {
+    await advancePipeline(pipeline, stage, ports, attempt);
+    return;
+  }
   const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () => ensureStagePullRequest(pipeline, attempt, ports.exec)));
   if (!pr.ok) { await handlePullRequestRefusal(pipeline, attempt, pr, ports, persist); return; }
+  delete pipeline.delivery?.untestedSha;
   await advancePipeline(pipeline, stage, ports, attempt);
 }
 
@@ -9470,7 +9480,7 @@ async function spawnCorrelatedRunStage(
         }
       }
       if (attempt.activation?.prepareInput || prepareInput) {
-        if (restartStagePrompt(renderStagePrompt(pipeline, bound, attempt.effectiveRole, previousOutput, effectiveWorkerLimit(pipeline.project).value, resolveStageTestGuidance()), attempt) !== spawnInput.prompt) throw new ActivationSuperseded();
+        if (restartStagePrompt(renderStagePrompt(pipeline, bound, attempt.effectiveRole, previousOutput, effectiveWorkerLimit(pipeline.project).value, resolveStageTestGuidance(undefined, pipeline)), attempt) !== spawnInput.prompt) throw new ActivationSuperseded();
         const expected = JSON.stringify(pipeline);
         const abort = new AbortController();
         const revalidate = pipelineRecordRevalidator(pipeline.id, (current) => {
@@ -11594,7 +11604,7 @@ async function tickRunStage(
         attempt.effectiveRole,
         attempt.activatedBy ? attempt.input ?? "" : attempt.input ?? normalizedOutput(pipeline),
         effectiveWorkerLimit(pipeline.project).value,
-        resolveStageTestGuidance(),
+        resolveStageTestGuidance(undefined, pipeline),
       );
       const prompt = restartStagePrompt(stagePrompt, attempt);
       /* The retried attempt supersedes its predecessor's round (issue #383):
@@ -18300,12 +18310,37 @@ async function applyPipelinePatch(
     return result;
   }
 
-  if (req.action === "publish") {
+  if (req.action === "publish" || req.action === "publish-early") {
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
+    const early = req.action === "publish-early" || (pipeline.publishAfterReview && pipeline.state !== "completed"
+      && !resumablePassedPublication(pipeline) && !passedStageCustodyPark(pipeline, currentStage(pipeline) ? currentAttempt(pipeline, currentStage(pipeline)!.id) : null));
+    if (early) {
+      return scopedMutation(async (pipelines, persist) => {
+        const current = pipelines.find(lane => lane.id === id);
+        if (!current) return { error: "pipeline not found", status: 404 };
+        if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: "early publication requires the creator, project seat or operator", status: 403 };
+        if (!current.publishAfterReview || !publishesRemoteBranch(current) || !current.delivery?.target.remote
+          || current.delivery.epoch !== pipeline.delivery?.epoch || !current.delivery.active
+          || !["running", "paused", "needs_decision"].includes(current.state) || current.closedAt || current.hiddenAt
+          || !current.cursor || current.cursor.state === "committing" || current.lastPassedCommit === current.baseRef
+          || current.lastPassedCommit !== pipeline.lastPassedCommit || !/^[a-f0-9]{40}$/.test(current.lastPassedCommit)
+          || req.acceptedSha !== undefined && req.acceptedSha !== current.lastPassedCommit) {
+          return { error: "early publication requires a current accepted commit before final checks", status: 409 };
+        }
+        const op = current.delivery.operation;
+        if (op && op.state !== "settled") return { error: "another publication is still settling", status: 409 };
+        const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha: current.lastPassedCommit, policy: "light",
+          unchangedHead: true }, !!op && op.state === "settled" && !op.result?.ok);
+        if (!reserved.ok) return { error: reserved.error, status: 409 };
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      });
+    }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
@@ -18460,7 +18495,15 @@ async function applyPipelinePatch(
         retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
-      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,
+      const policy = current.publishAfterReview && resumesPass && attempt && currentStage(current)
+        ? passPublicationPolicy(current, currentStage(current)!, attempt) : "full";
+      if (!policy && attempt && currentStage(current)) {
+        await advancePipeline(current, currentStage(current)!, ports, attempt);
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      }
+      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha, policy: policy ?? "full",
         ...(resumesPass ? { publishedSha: current.publishedCommit ?? null } : {}) }, true);
       if (!reserved.ok) return { error: reserved.error, status: 409 };
       if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = "publication accepted; remote verification pending";
