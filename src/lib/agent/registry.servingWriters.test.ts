@@ -17,7 +17,7 @@ import type { HostState } from "@/lib/runtime/engineHost";
 import { bindCodexHostPersistence, demoteSkippedStructuredRegistryHosts, reconcileDeadStructuredRegistryHostOffLoop, reconcileDeadStructuredRegistryHostsOffLoop } from "@/lib/runtime/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { handOverHostForDemotion } from "@/lib/runtime/structuredDeliveryController";
-import { interruptionObligationDirectory, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
+import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
 import { writeStagedRecovery } from "@/lib/runtime/structuredSpawn";
 import type { FileEntry } from "@/lib/types";
 import { blockingWaitDiagnostics, resetBlockingWaitsForTests } from "@/lib/blockingWaits";
@@ -56,16 +56,18 @@ function fixture(shared = false, writerDeadlineMs?: number) {
   return { root, registry, sqliteFilename, artifactPath, profile, seed };
 }
 
-/** The child releases independently, so a synchronous regression cannot deadlock
- * its own release timer. Include the timer after recovery in the measurement. */
+/** The serving loop must run the release timer while its writer is pending.
+ * The child has a separate fallback so a blocking regression cannot deadlock. */
 async function held<T>(f: ReturnType<typeof fixture>, operation: () => Promise<T>, revoke?: () => void): Promise<T> {
   const holder = registryLockHolder(f.sqliteFilename);
+  const holdMs = 180;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let tick: ReturnType<typeof setTimeout> | undefined;
+  let release: ReturnType<typeof setTimeout> | undefined;
   let pulse: ReturnType<typeof setInterval> | undefined;
   resetBlockingWaitsForTests(() => {});
   try {
-    await holder.hold(180);
+    await holder.hold(1_000);
     const start = performance.now();
     let previousTick = start;
     let maxGap = 0;
@@ -78,21 +80,36 @@ async function held<T>(f: ReturnType<typeof fixture>, operation: () => Promise<T
     const progress = new Promise<{ elapsed: number; pending: boolean }>(resolve => {
       tick = setTimeout(() => resolve({ elapsed: performance.now() - start, pending: !finished }), 10);
     });
+    // Measure the entire contended interval, including the last partial tick.
+    // The durable writes after release have their own filesystem latency.
+    const contention = new Promise<{ gap: number; pending: boolean }>((resolve, reject) => {
+      release = setTimeout(() => {
+        const sample = { gap: Math.max(maxGap, performance.now() - previousTick), pending: !finished };
+        holder.release().then(() => resolve(sample), reject);
+      }, holdMs);
+    });
     if (revoke) timer = setTimeout(revoke, 5);
-    const result = await operation().then(value => ({ value }), error => ({ error })).finally(() => { finished = true; });
-    const sample = await progress;
+    const [result, sample, wait] = await Promise.all([
+      operation().then(value => ({ value }), error => ({ error })).finally(() => { finished = true; }),
+      progress, contention,
+    ]);
     await new Promise<void>(resolve => setTimeout(resolve, 5));
     maxGap = Math.max(maxGap, performance.now() - previousTick);
-    console.info(`[registry serving timer] first=${sample.elapsed.toFixed(2)} ms maxGap=${maxGap.toFixed(2)} ms`);
-    expect(maxGap).toBeLessThan(50);
-    if (!revoke) expect(sample.pending).toBe(true);
+    console.info(`[registry serving timer] first=${sample.elapsed.toFixed(2)} ms heldGap=${wait.gap.toFixed(2)} ms maxGap=${maxGap.toFixed(2)} ms`);
+    expect(wait.gap).toBeLessThan(50);
+    // Through recovery, also catch a stall as long as the original lock hold.
+    expect(maxGap).toBeLessThan(holdMs);
+    if (!revoke) {
+      expect(sample.pending).toBe(true);
+      expect(wait.pending).toBe(true);
+    }
     expect(sample.elapsed).toBeLessThan(50);
     expect(blockingWaitDiagnostics().sites["registry-lock"]).toBeUndefined();
     expect(blockingWaitDiagnostics().sites["registry-revision-retry"]).toBeUndefined();
     if ("error" in result) throw result.error;
     return result.value;
   } finally {
-    clearTimeout(timer); clearTimeout(tick); clearInterval(pulse);
+    clearTimeout(timer); clearTimeout(tick); clearTimeout(release); clearInterval(pulse);
     await holder.close();
   }
 }
@@ -301,9 +318,13 @@ for (const noOwedTurn of [false, true]) test(`demotion handoff admits its marker
   f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!,
     process: captureProcessIdentity(state.pid!, undefined, state.processStartIdentity) } });
   try {
+    // Viewer startup seals the interruption journal before serving a handoff.
+    // Keep that migration outside the timed writer wait and measure the first cut.
+    const directory = interruptionObligationDirectory(f.registry.filename);
+    await initializeRecipientInterruptionIndex(directory);
     expect(await held(f, () => handOverHostForDemotion(f.registry, KEY, state, { seats: () => [] }, async () => state))).toBe(true);
     expect(f.registry.readOnlySnapshot().entries[`codex:${SESSION}`]?.pendingAction).toBe("handoff");
-    expect(interruptionObligationStore(interruptionObligationDirectory(f.registry.filename)).list()).toHaveLength(noOwedTurn ? 0 : 1);
+    expect(interruptionObligationStore(directory).list()).toHaveLength(noOwedTurn ? 0 : 1);
   } finally { f.registry.close(); }
 });
 
