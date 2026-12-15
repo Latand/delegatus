@@ -11,6 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
 const exec = promisify(execFile);
@@ -41,6 +42,14 @@ const directoryVersionHolds = (directory: RepositoryDirectoryVersion, current: f
   && `${current.dev}:${current.ino}` === directory.identity
   && (directory.mount || current.mtimeMs === directory.mtimeMs && current.ctimeMs === directory.ctimeMs);
 type CheckoutDirectoryRead = { version: RepositoryDirectoryVersion; birthtimeMs: number; children: string[]; links: string[] };
+/** A large synchronous replay can allocate several generations of stat
+ * objects before the runtime collects them. Let the dedicated Bun helper
+ * recycle that storage between batches, before its RSS checkpoint yields. */
+export function checkoutMemoryCheckpoint(count: number) {
+  if (count > 0 && count % 65536 === 0 && typeof Bun !== "undefined" && process.memoryUsage.rss() >= SWEEP_RECYCLE_RSS_BYTES)
+    Bun.gc(true);
+}
+
 /** A checkpoint stores directory listings, including the edges that let the
  * reader reconstruct the walk. Every reused listing is checked against disk. */
 export type CheckoutLinkProgress = {
@@ -244,13 +253,6 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
     const versionOf = (observed: fs.Stats, mount?: true): RepositoryDirectoryVersion =>
       ({ path: current, identity: `${observed.dev}:${observed.ino}`, mtimeMs: observed.mtimeMs, ctimeMs: observed.ctimeMs, ...(mount ? { mount } : {}) });
     if (before.dev !== rootDevice) return record(versionOf(before, true), before.birthtimeMs, [], []);
-    const previous = saved?.get(current);
-    if (previous && !previous.version.mount && previous.birthtimeMs === before.birthtimeMs
-      && directoryVersionHolds(previous.version, before)) {
-      directories.push(previous.version);
-      for (const link of previous.links) links.push(link);
-      return previous.children;
-    }
     // The kernel stamps a directory from a coarse clock, and some file systems
     // store whole seconds. An entry made in the same granule as the
     // directory's previous change leaves its timestamps as they were, so a
@@ -301,11 +303,28 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   // the result after it is returned.
   const walk = () => new Promise<void>((resolve, reject) => {
     const pending = [directory];
-    let running = 0, failed = false, failure: unknown;
+    let running = 0, failed = false, failure: unknown, visited = 0;
     const pump = () => {
       while (!failed && running < REPOSITORY_WALK_CONCURRENCY && pending.length) {
-        running++;
         const current = pending.pop()!;
+        // A validated directory listing has no asynchronous work. Replaying
+        // hundreds of thousands through a promise chain per directory can
+        // exhaust the worker before it reaches the first new listing.
+        checkoutMemoryCheckpoint(++visited);
+        const cached = saved?.get(current);
+        if (cached && !cached.version.mount) {
+          try {
+            checkBudget();
+            const stat = fs.lstatSync(current);
+            if (stat.dev === rootDevice && cached.birthtimeMs === stat.birthtimeMs && directoryVersionHolds(cached.version, stat)) {
+              directories.push(cached.version);
+              for (const link of cached.links) links.push(link);
+              for (const child of cached.children) pending.push(child);
+              continue;
+            }
+          } catch (error) { failed = true; failure = error; break; }
+        }
+        running++;
         Promise.resolve().then(() => { checkBudget(); return visit(current); })
           .then(children => { for (const child of children) pending.push(child); }, error => { if (!failed) { failed = true; failure = error; } })
           .finally(() => { running--; pump(); });
@@ -358,7 +377,9 @@ async function repositoryLinkTargets(repository: string, timeout?: number, toler
   // remainder of this checkout is still being traversed. Revalidate the full
   // inventory at the authority boundary so that such a late link cannot turn
   // an earlier negative into deletion permission.
+  let verified = 0;
   for (const directory of tolerateChange ? [] : inventory.directories) {
+    checkoutMemoryCheckpoint(++verified);
     if (attemptTempRemaining(deadline - performance.now()) <= 0)
       throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
     const current = fs.lstatSync(directory.path, { throwIfNoEntry: false });
@@ -417,7 +438,8 @@ export class RepositoryLinkInventory {
   }
   private now() { return (this.options.now ?? Date.now)(); }
   private directoriesUnchanged(directories: readonly RepositoryDirectoryVersion[]) {
-    return directories.every(directory => {
+    return directories.every((directory, index) => {
+      checkoutMemoryCheckpoint(index);
       checkAttemptTempDeadline();
       return directoryVersionHolds(directory, fs.lstatSync(directory.path, { throwIfNoEntry: false }));
     });
@@ -637,9 +659,57 @@ function linkChain(scan: ProcessScan, file: string): string[] {
   return chain;
 }
 
-/** An unreadable process can hold any attempt root through its cwd or an open file. */
-export function attemptProcessScanComplete(scan: ProcessScan): boolean {
-  return !scan.unverified && scan.processes.every(proc => proc.uninspectable === undefined);
+/** Recognise only a user manager and the specific service processes which
+ * disable procfs inspection. A process name alone never clears the scan.
+ * All readable references remain in the final path and descriptor guards. */
+function managedServiceProcess(proc: ProcessScan["processes"][number], procRoot: string): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || proc.stamped || !proc.uninspectable || !Number.isSafeInteger(proc.pid)) return false;
+  const unit = "0::/user.slice/user-" + uid + ".slice/user@" + uid + ".service/";
+  const observe = (pid: number) => {
+    if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+    const dir = path.join(procRoot, String(pid));
+    const read = (file: string) => fs.readFileSync(path.join(dir, file), "utf8");
+    const stat = () => {
+      const line = read("stat");
+      const fields = line.slice(line.lastIndexOf(")") + 1).trim().split(/\s+/);
+      if (!line.startsWith(pid + " (") || !/^[RSDI]$/.test(fields[0]!) || !/^[1-9]\d*$/.test(fields[19]!)) return "";
+      return [fields[1], fields[3], fields[19]].join(" ");
+    };
+    const before = stat();
+    if (!before || fs.statSync(dir).uid !== uid) return null;
+    const group = read("cgroup").trim(), name = read("comm").trim(), args = read("cmdline");
+    if (stat() !== before || read("cgroup").trim() !== group) return null;
+    const [parent, session, start] = before.split(" ").map(Number);
+    if (!parent || !session || !start) return null;
+    return { pid, name, args, group, parent, session, start };
+  };
+  type Row = NonNullable<ReturnType<typeof observe>>;
+  const manager = (row: Row | null, child: Row) => !!row && row.name === "systemd" && row.parent === 1
+    && row.session === row.pid && row.start <= child.start && row.group === unit + "init.scope"
+    && /^\/(?:usr\/)?lib\/systemd\/systemd\0--user\0$/.test(row.args);
+  try {
+    const row = observe(proc.pid);
+    if (!row || row.name !== proc.uninspectable) return false;
+    if (row.name === "systemd") return manager(row, row);
+    if (row.name === "(sd-pam)") return row.session === row.parent && row.group === unit + "init.scope"
+      && row.args === "(sd-pam)\0" && manager(observe(row.parent), row);
+    const leader = row.session === row.pid ? row : observe(row.parent);
+    if (!leader || leader.pid !== row.session || leader.session !== leader.pid || leader.start > row.start
+      || leader.group !== row.group || !manager(observe(leader.parent), leader)) return false;
+    if (row.group === unit + "app.slice/gpg-agent.service" && leader.name === "gpg-agent"
+      && leader.args === "/usr/bin/gpg-agent\0--supervised\0")
+      return row === leader || row.name === "scdaemon" && row.args === "scdaemon\0--multi-server\0";
+    return row.group === unit + "app.slice/gcr-ssh-agent.service" && leader.name === "gcr-ssh-agent"
+      && /^\/(?:usr\/)?lib(?:exec)?\/gcr-ssh-agent\0/.test(leader.args)
+      && row.name === "ssh-agent" && ["ssh", ".ssh"].some(name =>
+        row.args === "/usr/bin/ssh-agent\0-D\0-a\0/run/user/" + uid + "/gcr/" + name + "\0");
+  } catch { return false; }
+}
+
+/** Any other unreadable process may hold the root through a cwd or file. */
+export function attemptProcessScanComplete(scan: ProcessScan, procRoot = "/proc"): boolean {
+  return !scan.unverified && scan.processes.every(proc => proc.uninspectable === undefined || managedServiceProcess(proc, procRoot));
 }
 
 /** Idle processes can still depend on a symlink in their checkout. Resolve

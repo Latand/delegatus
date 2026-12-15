@@ -1,3 +1,4 @@
+import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -125,6 +126,7 @@ import { sessionKeyId, type SessionKey } from "./sessionKey";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
 import { archiveCandidates, archiveInactiveRegistryRows, boundedArchiveCandidates, installRegistryArchive } from "./registryArchive";
+import { observeSupersededArchive, retirementApproval, retirementDue, RETIREMENT_CYCLE_BATCHES, retireSupersededArchiveBatch, type RetirementObservation } from "./registryArchiveRetirement";
 import { protectionConversation, protectionDelivery, protectionEntry, type WorktreeProtection } from "./worktreeProtection";
 
 /** Whether every named table, view, index and trigger exists; a plain read. */
@@ -558,8 +560,12 @@ const DEFERRED_LOOKUP_INDEXES = new Set([
   "launchId", "requestDigest", "supersedes.conversationId", "structuredHost.kind",
   "parentConversationId", "launchProfile.parentConversationId", "pendingSpawnCapability.operationId", "runtimeConversationId",
 ]);
-function registryLookupIndexes(): ReturnType<typeof declaredIndexes> {
+// Readers sharing a database with a pre-archive writer must not build the
+// newer expression indexes before its serving owner runs the migration.
+const LEGACY_LOOKUP_FIELDS = new Set(["conversationId", "artifactPath", "command.operationId", "alias"]);
+function registryLookupIndexes(allowMigration: boolean): ReturnType<typeof declaredIndexes> {
   return declaredIndexes(Object.entries(LOOKUP_PATHS)
+    .filter(([field]) => allowMigration || LEGACY_LOOKUP_FIELDS.has(field))
     .filter(([field]) => field !== "custodyState" && field !== "migration.custodyState" && !DEFERRED_LOOKUP_INDEXES.has(field))
     .map(([field, jsonPath]) => `CREATE INDEX IF NOT EXISTS registry_lookup_${field.replaceAll(".", "_")} ON registry_rows(collection, json_extract(value_json, '${jsonPath}'), row_order)${field === "alias" ? " WHERE collection = 'conversationAliases'" : ""}`));
 }
@@ -1686,6 +1692,17 @@ type MergedRows = { archived: ArchivedRows; rows: Record<string, unknown>; keys:
 const mergedRows = new WeakMap<object, MergedRows>();
 /** The deliveries and store stamp an operation owner of one view reads against. */
 type OwnerView = { deliveries: { read: () => RegistryFile["heldDeliveries"] }; stamp: string };
+type OwnerDependency = { operationId: string; deliveryId: string; version: number | null };
+
+// An archived delivery has an immutable version. Absence is stable too
+// (null), but a hot delivery (undefined) must be read in its own snapshot.
+function ownerDeliveryVersion(view: OwnerView, id: string): number | null | undefined {
+  const deliveries = view.deliveries.read();
+  const version = mergedRows.get(deliveries)?.archived.ids.get(id);
+  if (version !== undefined) return version;
+  return id in deliveries ? undefined : null;
+}
+
 const ownerViews = new WeakMap<object, OwnerView>();
 type MergedArchiveReader = (() => Record<string, unknown>) & { primeSteps: () => Generator<void> };
 
@@ -1839,14 +1856,15 @@ export class SqliteAgentRegistryStore {
   private writerSnapshotStarted = false;
   private snapshotChangeId = 0;
   private readOnlyHotFile: RegistryFile | null = null;
-  private readonly coldReaderRows = new MeasuredCache<number, { stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
+  private readonly coldReaderRows = new MeasuredCache<string, { key: string; stamp: string; row: unknown }>("cold-readers", "agent/sqliteRegistryStore");
   /** Normalized archived rows whose reading depends on nothing but their
-      immutable version and, for a grant-bearing row, the decision pinned on
-      it. They outlive commits, which the stamped cache above cannot: one
+      immutable version and the pinned grant decision or delivery version.
+      They outlive commits, which the stamped cache above cannot: one
       writer committing every few dozen milliseconds left every pass over the
       history parsing all of it again (#2761). Bounded by stored bytes. */
   private coldStable = {
-    rows: new MeasuredCache<number, { identity: string | null; pinned: (string[] | undefined)[] | undefined; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes * 2, "source-utf16"),
+    limit: COLD_STABLE_ROW_BYTES,
+    rows: new MeasuredCache<string, { identity: string | null; pinned: (string[] | undefined)[] | undefined; owner?: OwnerDependency; row: unknown; bytes: number }>("cold-stable", "agent/sqliteRegistryStore", entry => entry.bytes, "source-utf16"),
     bytes: 0,
   };
   /** Immutable grant/operation projections only, never archived payloads.
@@ -1894,8 +1912,8 @@ export class SqliteAgentRegistryStore {
   private mergedShapes = new Map<RowCollection, MergedKeyShape>();
   /** Counts forgotten cold grant decisions; a change rebuilds the grant-bearing collections. */
   private coldGrantForgets = 0;
-  /** Per projector, its result for each current archived version. */
-  private readonly coldRowProjectionResults = new Map<string, Map<number, unknown>>();
+  /** Per projector and version, results normalized under each mapped key. */
+  private readonly coldRowProjectionResults = new Map<string, Map<number, ReadonlyMap<string, { value: unknown } | null>>>();
   private coldGrantCursor: { changeId: number; stamp: string } | null = null;
   private processlessArchiveEntries = new Map<string, number>();
   private processlessArchiveSchemaVersion: number | null = null;
@@ -2032,6 +2050,9 @@ export class SqliteAgentRegistryStore {
           PRIMARY KEY(collection, row_key)
         );
         `);
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reserve'").get()) {
+          for (const sql of legatusReservationSchema) db.exec(sql);
+        }
         // The current connection may reopen a database restored from a
         // predecessor that had no launch-setup index.
         if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));
@@ -2096,11 +2117,11 @@ export class SqliteAgentRegistryStore {
     ).get());
     // Recovery indexes are prepared separately with a yield between each
     // build; the remaining constructor indexes share the startup fence.
-    registryLookupIndexes().install(this.db, path.dirname(filename));
+    registryLookupIndexes(options.allowArchiveMigration !== false).install(this.db, path.dirname(filename));
     /* A receipt's grant decision selects the lineage edges its launch created.
        The archive indexes that field; without the hot half each decision parsed
        every edge, about 6 ms apiece over a retained registry (#2761). */
-    registryEvidenceIndexes.install(this.db, path.dirname(filename));
+    if (options.allowArchiveMigration !== false) registryEvidenceIndexes.install(this.db, path.dirname(filename));
     const livenessProjectionReady = this.meta("liveness_projection_version") === "2";
     /* An installed projection at the current version needs nothing, and a
        transaction that would create nothing still takes the write lock. */
@@ -2672,9 +2693,15 @@ export class SqliteAgentRegistryStore {
       // Archived properties are lazy database readers. Resolve them in the
       // dependency order while the connection is open; afterward each issued
       // mutable snapshot owns ordinary cloned row values.
-      for (const collection of ROW_COLLECTIONS) {
-        const rows = file[collection] as Record<string, unknown>;
-        for (const key of Object.keys(rows)) void rows[key];
+      try {
+        for (const collection of ROW_COLLECTIONS) {
+          const rows = file[collection] as Record<string, unknown>;
+          for (const key of Object.keys(rows)) void rows[key];
+        }
+      } catch (error) {
+        // A retired version leaves this issued snapshot expired. Other
+        // snapshots may still be materialized from the old connection.
+        if (!(error instanceof DatabaseReplacedError)) throw error;
       }
     }
   }
@@ -2688,12 +2715,17 @@ export class SqliteAgentRegistryStore {
   }
 
   private onDatabaseReopened(db: BunDatabase, previousDb?: BunDatabase): void {
-    this.resetNativeArtifacts();
-    if (previousDb) {
-      this.snapshotReadDatabase = previousDb;
-      try { this.preserveIssuedSnapshots(); }
-      finally { this.snapshotReadDatabase = null; }
+    this.snapshotReadDatabase = previousDb ?? null;
+    try {
+      if (previousDb) this.preserveIssuedSnapshots();
+    } finally {
+      this.snapshotReadDatabase = null;
+      try { this.resetReopenedDatabase(db); }
+      finally { this.resetNativeArtifacts(); }
     }
+  }
+
+  private resetReopenedDatabase(db: BunDatabase): void {
     this.fileIdentityRead = null;
     this.databaseReopens += 1;
     this.processlessArchiveEntries.clear();
@@ -2948,18 +2980,18 @@ export class SqliteAgentRegistryStore {
 
   /** The view brought up to date from the journal when it names a few row
       changes since this view, none of them a conversation and none a moved
-      archived version; null otherwise. A longer or trimmed journal, a commit
-      the journal does not name, a conversation change and an archive pass
+      archived version; null otherwise. A longer or trimmed journal,
+      a conversation change and an archive pass
       belong to the cooperative preparation. */
   private replayBoundedJournal(): StampedSnapshot | null {
-    const cold = this.coldViewCache;
-    if (!this.readOnlyCache || !cold || !this.changesReady || this.writerHeld) return null;
+    if (!this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld) return null;
     /* One read transaction decides and replays: a commit landing between the
        two would otherwise be replayed without having been judged. */
     const ownsTransaction = !this.db.inTransaction;
     if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
-      const replayed = this.journalIsBounded(cold.coldIds)
+      const cold = this.coldViewCache;
+      const replayed = cold && this.journalIsBounded(cold.coldIds)
         ? measureRegistryRead("registry.snapshot", () => finishSteps(this.refreshSnapshotSteps(true)), true)
         : null;
       if (ownsTransaction) this.db.exec("COMMIT");
@@ -2975,7 +3007,8 @@ export class SqliteAgentRegistryStore {
     const journal = this.db.query<{ first: number; last: number }, []>(`
       SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
              (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
-    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last <= this.snapshotChangeId) return false;
+    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return false;
+    if (journal.last === this.snapshotChangeId) return true;
     if (journal.last - this.snapshotChangeId > PREPARED_REPLAY_CHANGES) return false;
     const version = this.db.query<{ archive_id: number }, [string, string]>("SELECT archive_id FROM registry_cold WHERE collection=? AND row_key=?");
     for (const change of this.db.query<{ collection: string; row_key: string }, [number]>(
@@ -3065,7 +3098,7 @@ export class SqliteAgentRegistryStore {
                  of versions that have left the archive. */
               for (const [projector, results] of priorReader.coldRowProjectionResults) {
                 let left = results.size;
-                const kept = new Map<number, unknown>();
+                const kept = new Map<number, ReadonlyMap<string, { value: unknown } | null>>();
                 reader.coldRowProjectionResults.set(projector, kept);
                 for (const [id, result] of results) {
                   if (left-- <= 0) break;
@@ -3227,10 +3260,11 @@ export class SqliteAgentRegistryStore {
 
   private readOnlySnapshotMeasured(): SqliteRegistrySnapshot {
     const revision = this.revision();
+    const stamp = this.storeStamp();
     /* The revision alone cannot say the rows are the ones cached: a commit that
        rewrites a row without advancing it would leave the decision over the old
        rows standing in every whole-file read. */
-    if (this.readOnlyCache?.revision === revision && this.readOnlyCache.stamp === this.storeStamp()) return this.readOnlyCache;
+    if (this.readOnlyCache?.revision === revision && this.readOnlyCache.stamp === stamp) return this.readOnlyCache;
     const increment = this.refreshSnapshot();
     if (increment) return increment;
     return this.loadSnapshot(true);
@@ -3612,6 +3646,11 @@ export class SqliteAgentRegistryStore {
       the same read transaction. A missing owner is synthesized just as it is
       by the complete loader; legacy fallback fields must not come from an
       already-normalized previous view. */
+  hasLegatusReservation(operationId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'registry_legatus_reservations'").get()
+      && !!this.db.query("SELECT 1 FROM registry_legatus_reservations WHERE operation = ?").get(operationId);
+  }
+
   private loadOwnerInTransaction(operationId: string): RegistryFile["deliveryOperationOwners"][string] | undefined {
     const stored = this.db.query<{ value_json: string }, [string,string]>(
       `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get("deliveryOperationOwners",operationId);
@@ -3689,16 +3728,35 @@ export class SqliteAgentRegistryStore {
 
   /** `admitted` says the caller already holds the read transaction the replay runs in. */
   private *refreshSnapshotSteps(admitted = false): Generator<void, StampedSnapshot | null> {
-    const previous = this.readOnlyCache;
-    if (!previous || !this.changesReady) return null;
+    if (!this.readOnlyCache || !this.changesReady) return null;
     const ownsTransaction = !this.db.inTransaction && !admitted;
     if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
-      const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq;
-      if (first > this.snapshotChangeId + 1 || this.changeId() < this.snapshotChangeId
-        || (first === 0 && this.storeStamp() !== previous.stamp)) {
+      // BEGIN can reopen the connection and invalidate the previous view.
+      const previous = this.readOnlyCache;
+      if (!previous) {
         if (ownsTransaction) this.db.exec("COMMIT");
         return null;
+      }
+      const first = this.db.query<{ seq: number }, []>("SELECT COALESCE(MIN(seq),0) AS seq FROM registry_changes").get()!.seq;
+      const last = this.changeId();
+      const stamp = this.storeStamp();
+      if (first > this.snapshotChangeId + 1 || last < this.snapshotChangeId
+        || (first === 0 && stamp !== previous.stamp)) {
+        if (ownsTransaction) this.db.exec("COMMIT");
+        return null;
+      }
+      // Row, metadata and cold-map writers all advance the journal. The
+      // retirement pass only changes its own bookkeeping and unmapped rows.
+      if (last === this.snapshotChangeId && previous.stamp.split(":")[2] === stamp.split(":")[2]) {
+        if (ownsTransaction) this.db.exec("COMMIT");
+        if (this.coldKeysStamp === previous.stamp) this.coldKeysStamp = stamp;
+        if (this.coldGrantCursor?.stamp === previous.stamp) this.coldGrantCursor.stamp = stamp;
+        const writer = this.writerSnapshotCache;
+        if (writer && writer.view === previous.file && writer.revision === previous.revision && writer.stamp === previous.stamp) {
+          writer.stamp = stamp;
+        }
+        return this.readOnlyCache = { ...previous, stamp };
       }
       const changeRows = this.stepStatement<{ collection: string; row_key: string }, [number]>(
         "SELECT collection,row_key FROM registry_changes WHERE seq>? ORDER BY seq").iterate(this.snapshotChangeId);
@@ -3743,7 +3801,7 @@ export class SqliteAgentRegistryStore {
       const file = { ...this.readOnlyHotFile! };
       yield* this.refreshColdKeySteps();
       yield* this.refreshCollectionOrdersSteps(changes);
-      const dataVersion = this.storeStamp().split(":")[0]!;
+      const dataVersion = stamp.split(":")[0]!;
       const changedCollections = new Set<RowCollection>();
       const affectedOwners = new Set<string>();
       /* Rows whose grant decision a journalled change can reach: the changed
@@ -3917,7 +3975,6 @@ export class SqliteAgentRegistryStore {
         (file as unknown as Record<string, unknown>)[kind] = ordered;
       }
       const revision = Number(this.meta("revision") ?? 0);
-      const stamp = this.storeStamp();
       yield* this.refreshGrantDecisionsSteps(revision,stamp);
       /* The archive's mapping is unchanged when every row the journal names
          holds the archived version it held, or none as before. */
@@ -4153,6 +4210,39 @@ export class SqliteAgentRegistryStore {
       return moved;
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* closed */ }
+      throw error;
+    }
+  }
+
+  prepareArchiveRetirement(): RetirementObservation | undefined {
+    if (!this.changesReady) return;
+    const approval = retirementApproval(this.db);
+    if (approval) return observeSupersededArchive(this.db,approval);
+  }
+
+  archiveRetirementDue(generation: string, now: number) {
+    return retirementDue(this.db,generation,now);
+  }
+
+  retireSupersededArchive(observation?: RetirementObservation, now = Date.now(), batchIndex = 0,
+    generation = observation?.generation, work?: { observed: number; due: number }): number {
+    assertStateStartupMutation(path.dirname(this.filename), "agent registry archive retirement");
+    const held = this.writerHeld;
+    if (!held) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const approval = retirementApproval(this.db);
+      if (!this.changesReady || !approval || (generation && approval.generation !== generation) || batchIndex >= RETIREMENT_CYCLE_BATCHES) {
+        this.writerHeld = false;
+        this.db.exec("ROLLBACK");
+        return 0;
+      }
+      this.writerHeld = false;
+      const retired = retireSupersededArchiveBatch(this.db,approval,now,observation,work);
+      this.db.exec("COMMIT");
+      return retired;
+    } catch (error) {
+      this.writerHeld = false;
+      try { this.db.exec("ROLLBACK"); } catch { /* retain original failure */ }
       throw error;
     }
   }
@@ -4449,24 +4539,23 @@ export class SqliteAgentRegistryStore {
     if (!this.snapshotReadDatabase && this.fileIdentityThisTurn() !== identity) {
       throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
     }
-    /* An operation owner normalizes against its delivery, which commits
-       can change; every other archived row reads the same until its
-       pinned grant decision is replaced. */
-    const stable = collection !== "deliveryOperationOwners";
-    if (stable) {
-      const kept = this.coldStable.rows.get(id);
-      if (kept && kept.identity === identity && (kept.pinned === pinnedGrants
+    const cacheKey = `${id}:${grantDecisionKey(collection, key)}`;
+    // Keep only the delivery version, never a reference to an older view.
+    const kept = this.coldStable.rows.get(cacheKey);
+    if (kept && kept.identity === identity
+      && (kept.owner ? view && kept.owner.operationId === key
+        && ownerDeliveryVersion(view, kept.owner.deliveryId) === kept.owner.version : !view)
+      && (kept.pinned === pinnedGrants
         || kept.pinned?.length === pinnedGrants?.length && kept.pinned?.every((list, index) => {
           const other = pinnedGrants![index];
           return list === other || list?.length === other?.length && list?.every((server, at) => server === other![at]);
         }))) {
-        this.coldStable.rows.delete(id); this.coldStable.rows.set(id,kept);
-        return kept.row;
-      }
+      this.coldStable.rows.delete(cacheKey); this.coldStable.rows.set(cacheKey,kept);
+      return kept.row;
     }
-    const cached = this.coldReaderRows.get(id);
-    if (cached?.stamp === stamp) {
-      this.coldReaderRows.delete(id); this.coldReaderRows.set(id,cached);
+    const cached = this.coldReaderRows.get(cacheKey);
+    if (cached?.stamp === stamp && cached.key === key) {
+      this.coldReaderRows.delete(cacheKey); this.coldReaderRows.set(cacheKey,cached);
       return cached.row;
     }
     /* The identity above may be the answer kept for this synchronous run.
@@ -4479,7 +4568,7 @@ export class SqliteAgentRegistryStore {
     if (!this.snapshotReadDatabase && reopens !== this.databaseReopens) {
       throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
     }
-    if (!raw) throw new Error("registry archive version is missing");
+    if (!raw) throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
     this.onRowPayloadRead?.(collection,1);
     this.onRowPayloadParse?.(collection,1);
     const value = parseSqliteJson(raw.value_json, this.db) as { deliveryId?: string };
@@ -4487,6 +4576,15 @@ export class SqliteAgentRegistryStore {
     const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: value },
       ...(delivery ? { heldDeliveries: { [delivery.id]: delivery } } : {}) });
     let row = (normalized[collection] as Record<string, unknown>)[key];
+    // The fallback below searches all deliveries and cannot use this key.
+    let owner: OwnerDependency | undefined;
+    if (view && typeof value.deliveryId === "string" && value.deliveryId && row) {
+      const state = (row as RegistryFile["deliveryOperationOwners"][string]).terminalState;
+      if (state === "delivered" || state === "failed") {
+        const version = ownerDeliveryVersion(view, value.deliveryId);
+        if (version !== undefined) owner = { operationId: key, deliveryId: value.deliveryId, version };
+      }
+    }
     if (row === undefined && collection === "deliveryOperationOwners" && deliveries) {
       // The complete loader also synthesizes an owner from its delivery
       // when an archived legacy owner is malformed. Keep that behavior for
@@ -4505,20 +4603,23 @@ export class SqliteAgentRegistryStore {
       }
     }
     row = deepFreeze(row);
-    if (stable) {
-      const previous = this.coldStable.rows.get(id);
-      if (previous) { this.coldStable.bytes -= previous.bytes; this.coldStable.rows.delete(id); }
-      this.coldStable.rows.set(id,{ identity,pinned: pinnedGrants,row,bytes: raw.value_json.length });
-      this.coldStable.bytes += raw.value_json.length;
-      while (this.coldStable.bytes > COLD_STABLE_ROW_BYTES && this.coldStable.rows.size > 1) {
-        const [oldest,evicted] = this.coldStable.rows.entries().next().value!;
-        this.coldStable.rows.delete(oldest);
-        this.coldStable.bytes -= evicted.bytes;
+    if (!view || owner) {
+      const cache = this.coldStable;
+      const bytes = raw.value_json.length * 2; // Same UTF-16 charge as the cache metric.
+      if (bytes > cache.limit) return row;
+      const previous = cache.rows.get(cacheKey);
+      if (previous) { cache.bytes -= previous.bytes; cache.rows.delete(cacheKey); }
+      while (cache.bytes + bytes > cache.limit && cache.rows.size) {
+        const [oldest, evicted] = cache.rows.entries().next().value!;
+        cache.rows.delete(oldest);
+        cache.bytes -= evicted.bytes;
       }
+      cache.rows.set(cacheKey, { identity, pinned: pinnedGrants, owner, row, bytes });
+      cache.bytes += bytes;
       return row;
     }
-    this.coldReaderRows.delete(id);
-    this.coldReaderRows.set(id,{ stamp,row });
+    this.coldReaderRows.delete(cacheKey);
+    this.coldReaderRows.set(cacheKey,{ key,stamp,row });
     while (this.coldReaderRows.size > 128) this.coldReaderRows.delete(this.coldReaderRows.keys().next().value!);
     return row;
   }
@@ -4858,7 +4959,8 @@ export class SqliteAgentRegistryStore {
         // Only the effective lists escape; the row payload remains evictable.
         let decision = this.coldGrantDecisions.get(id);
         if (!decision) {
-          const raw = this.db.query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id)!;
+          const raw = this.db.query<{ value_json: string }, [number]>("SELECT value_json FROM registry_archive WHERE id=?").get(id);
+          if (!raw) throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
           this.onRowPayloadRead?.(collection,1);
           this.onRowPayloadParse?.(collection,1);
           const dependencies = new Set<string>();
@@ -5247,35 +5349,58 @@ export class SqliteAgentRegistryStore {
        it an accessor per row for one pass over projected values. */
     const keys = mergedKeysOf(rows) ?? Object.keys(rows);
     if (!cold?.size) return keys.map(key => [key, projector.project(rows[key] as never)]);
+    if (databaseFileIdentity(this.filename) !== identity) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
     let results = this.coldRowProjectionResults.get(projector.id);
     if (!results) this.coldRowProjectionResults.set(projector.id,results = new Map());
-    const missing: Array<[string, number]> = [];
-    for (const [key,id] of cold) if (!results.has(id)) missing.push([key,id]);
-    if (missing.length) {
-      if (databaseFileIdentity(this.filename) !== identity) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
-      const keyOf = new Map(missing.map(([key,id]) => [id,key]));
+    const missing = new Map<number, string[]>();
+    for (const [key,id] of cold) {
+      if (results.get(id)?.has(key)) continue;
+      const mapped = missing.get(id);
+      if (mapped) mapped.push(key);
+      else missing.set(id,[key]);
+    }
+    if (missing.size) {
+      const ids = [...missing.keys()];
       const select = (count: number) => this.db.query<{ id: number; value_json: string }, number[]>(
         `SELECT id,value_json FROM registry_archive WHERE id IN (${Array.from({ length: count },() => "?").join(",")})`);
-      for (let offset = 0; offset < missing.length; offset += 500) {
-        const batch = missing.slice(offset,offset+500).map(([,id]) => id);
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const batch = ids.slice(offset,offset+500);
         const reopens = this.databaseReopens;
         const stored = select(batch.length).all(...batch);
+        const storedIds = new Set(stored.map(({ id }) => id));
+        if (storedIds.size !== batch.length || batch.some(id => !storedIds.has(id))) {
+          throw new DatabaseReplacedError("registry archive version was retired; request a fresh snapshot");
+        }
         // The statement moved this connection to a file that replaced the view's.
         if (reopens !== this.databaseReopens) throw new DatabaseReplacedError("registry view was replaced; request a fresh snapshot");
         this.onRowPayloadRead?.(collection,stored.length);
         this.onRowPayloadParse?.(collection,stored.length);
         for (const { id,value_json: json } of stored) {
-          const key = keyOf.get(id)!;
-          const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: parseSqliteJson(json, this.db) } });
-          const row = (normalized[collection] as Record<string, unknown>)[key];
-          results.set(id,row === undefined ? undefined : deepFreeze(projector.project(row as never)));
+          const mapped = missing.get(id)!;
+          const projected = new Map(results.get(id));
+          const value = parseSqliteJson(json, this.db);
+          for (const [index,key] of mapped.entries()) {
+            // Projectors may return a field of the normalized input, which
+            // freezing would otherwise share across two mapped identities.
+            const input = index === mapped.length - 1 ? value : structuredClone(value);
+            const normalized = this.normalizePartial({ version: 2,entries: {},receipts: {},[collection]: { [key]: input } });
+            const row = (normalized[collection] as Record<string, unknown>)[key];
+            projected.set(key,row === undefined ? null : { value: deepFreeze(projector.project(row as never)) });
+          }
+          results.set(id,projected);
         }
       }
     }
-    return keys.map(key => {
+    const projected: Array<[string, unknown]> = [];
+    for (const key of keys) {
       const id = cold.get(key);
-      return [key, id === undefined ? projector.project(rows[key] as never) : results.get(id)];
-    });
+      if (id === undefined) projected.push([key,projector.project(rows[key] as never)]);
+      else {
+        const result = results.get(id)?.get(key);
+        if (result) projected.push([key,result.value]);
+      }
+    }
+    return projected;
   }
 
   /** The callback must finish inside the transaction; no lazy object escapes. */
@@ -8055,17 +8180,17 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** Names the stored database as this connection sees it, in two O(1)
+  /** Names the stored database as this connection sees it, in O(1)
       counters: `data_version` moves on every commit by any other connection,
       in this process or another, whatever it wrote and whether or not it
       advanced the revision; `total_changes()` moves on every row this
-      connection writes, including writes a rollback discarded. Read inside a
-      transaction, it is fixed for the transaction's snapshot. */
+      connection writes, including writes a rollback discarded. The schema
+      version also fences the logical journal proof across schema edits. */
   private storeStamp(): string {
-    const stamp = this.db.query<{ dataVersion: number; changes: number }, []>(
-      "SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS changes",
+    const stamp = this.db.query<{ dataVersion: number; changes: number; schema: number }, []>(
+      "SELECT (SELECT data_version FROM pragma_data_version) AS dataVersion, total_changes() AS changes, (SELECT schema_version FROM pragma_schema_version) AS schema",
     ).get()!;
-    return `${stamp.dataVersion}:${stamp.changes}`;
+    return `${stamp.dataVersion}:${stamp.changes}:${stamp.schema}`;
   }
 
   /** Runs a startup migration as one immediate transaction, one statement

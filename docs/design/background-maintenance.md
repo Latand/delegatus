@@ -94,7 +94,15 @@ removed before the pause stays recorded, and it runs again within a minute.
 
 ## Back-off
 
-A pass that removed nothing and produced errors, or was ended by a crash, a
+The file scanner waits 30 seconds after a failed generation. Consecutive
+failures double the delay up to 10 minutes. A complete scan clears the wait.
+The Viewer records the generation, trigger, failure reason, sampled peak RSS
+when available and next retry in `state/maintenance/file-scan.json`. All refresh
+callers share the wait, including requests queued before the failure. Polls
+can still read the last validated snapshot. Reader cancellation and a changed
+file that withholds publication leave the failure count alone.
+
+A cleanup pass that removed nothing and produced errors, or was ended by a crash, a
 memory cap, a time cap or unreadable process owners, waits 1 h, then 4 h, 16 h,
 and once a day from then on. A pass that removed something or ended cleanly
 resets the wait. Deferrals and a release handover leave it unchanged. The wait
@@ -103,11 +111,10 @@ failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
 it.
 
-A disk that got worse ends a wait early, for every job: a volume that turned
-critical since the failed pass, at once; and, 15 minutes or more after that pass,
-a new pressure episode (the disk recovered in between) or a critical volume
-that lost at least 40% of the free space the pass left. A stable or slowly
-falling disk waits.
+A volume that turns critical after the failed pass ends a cleanup wait
+immediately. After 15 minutes, a new pressure episode following recovery or
+a critical volume losing at least 40% of its remaining free space also ends
+the wait. A stable or slowly falling disk waits.
 
 A disk-cleaner pass that ends before the last scratch page hands its place to the
 next pass of the same project and mode, so every page gets its turn across capped

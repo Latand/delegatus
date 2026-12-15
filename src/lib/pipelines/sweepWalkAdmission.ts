@@ -14,8 +14,9 @@ export class SweepWalkDeferred extends Error {
 
 /** The helper's tree grew past its memory cap and was ended. */
 export class SweepMemoryCapExceeded extends Error {
-  constructor(label: string, readonly rssBytes: number, capBytes: number) {
-    super(`${label} exceeded its ${Math.round(capBytes / 1024 ** 2)} MiB memory cap`);
+  constructor(label: string, readonly rssBytes: number, capBytes: number,
+    readonly termination: "rss" | "SIGKILL" | "exit-137" = "rss") {
+    super(termination !== "rss" ? label + " ended by " + termination + " (memory cause unconfirmed)" : `${label} exceeded its ${Math.round(capBytes / 1024 ** 2)} MiB memory cap`);
   }
 }
 /** The request ran past its deadline and its helper was ended. */

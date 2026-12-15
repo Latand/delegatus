@@ -99,13 +99,14 @@ test("a fresh reaper report and queued hygiene survive reopening on a large regi
   const worker = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
   try {
     const launch = registry.beginSpawnRequest({ engine: "codex", cwd: directory, accountId: "fixture",
-      transport: "tmux", launchProfile: emptyLaunchProfile({ cwd: directory }) });
+      transport: "tmux", launchProfile: emptyLaunchProfile({ cwd: directory, title: "Recover pending maintenance work" }) });
     registry.upsert({ key, artifactPath: path.join(directory, "archivable.jsonl"), cwd: directory,
       accountId: "fixture", status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
     const db = new Database(history.filename);
     try { db.run("UPDATE registry_rows SET row_order=-1 WHERE collection='entries' AND row_key=?", [`codex:${key.sessionId}`]); }
     finally { db.close(); }
-    expect(await publishPagedReaperReport(registry, now, actuation)).toEqual(readReaperReport());
+    const report = await publishPagedReaperReport(registry, now, actuation);
+    expect(readReaperReport()).toEqual(report);
     // The process ends after reporting and before it can claim either cleanup.
     registry.close();
     registry = undefined;
@@ -1577,15 +1578,23 @@ test("sidecar failure-repair policy survives a real process restart without gran
 });
 
 
-test("an idle inventory sidecar does not open spawn hygiene writers", async () => {
+test.each(["off", "sqlite"] as const)("inventory sidecar opens spawn hygiene writers only with work (%s)", async sqliteMode => {
+  const now = Date.parse("2026-07-12T12:00:00.000Z");
+  setSystemTime(now);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-sidecar-idle-"));
   const previous = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;
   process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER = "1";
-  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode });
   const hygiene = spyOn(registry, "terminalizeAbandonedSpawnEntries");
   try {
     await runReaperCycle({ registry, files: [], actuation: { loadFlows: () => [], runtimeClient: () => null } });
     expect(hygiene).not.toHaveBeenCalled();
+    const key = { engine: "codex" as const, sessionId: "orphan-start" };
+    registry.upsert({ key, artifactPath: path.join(directory, "orphan.jsonl"), cwd: directory, accountId: null,
+      status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+    await reconcileReaperRegistry(registry, now + 30 * 60_000, { loadFlows: () => [], runtimeClient: () => null });
+    expect(hygiene).toHaveBeenCalledTimes(1);
+    expect(registry.hostEntry(key)?.status).toBe("dead");
   } finally {
     hygiene.mockRestore(); registry.close();
     if (previous === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER;

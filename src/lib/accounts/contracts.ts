@@ -92,6 +92,8 @@ export type ProjectSpawnRequest = {
   requestedId?: string | null;
   /** Automatically selected recovery target: require current capacity without substituting another account. */
   requireCapacity?: boolean;
+  /** Use subscription capacity for an automatic seat replacement. */
+  ranking?: "seat-recovery";
   /**
    * An account this launch would rather use, with nobody having named it: the
    * one a previous attempt of the same work already ran on, say.

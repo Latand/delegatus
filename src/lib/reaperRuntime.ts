@@ -1,4 +1,5 @@
-import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { retirementDiagnostics, retirementSampleSequence } from "@/lib/agent/registryArchiveRetirement";
+import { registryLivenessRows, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -734,12 +735,19 @@ export async function reconcileReaperRegistry(registry: AgentRegistry, now: numb
      is bounded and idempotent; its failure never blocks the reaper. */
   try {
     const inventorySidecar = process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1";
-    const runtimeClientForSpawns = (actuation?.runtimeClient ?? runtimeHostClient)();
-    await (actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
-      repairFailures: !inventorySidecar,
-      pageRegistry: registry.usesPagedInventory(),
-      now: () => now,
-    });
+    const pageRegistry = registry.usesPagedInventory();
+    const hasSpawnWork = !inventorySidecar || (pageRegistry
+      ? !registry.reaperKeys("open").next().done || !registry.reaperKeys("starting").next().done
+      : registry.openSpawnReceipts().length > 0
+        || registryLivenessRows(registry.readOnlySnapshot()).entries.some(entry => entry.status === "starting"));
+    if (hasSpawnWork) {
+      const runtimeClientForSpawns = (actuation?.runtimeClient ?? runtimeHostClient)();
+      await (actuation?.terminalizeStaleSpawns ?? terminalizeStaleStructuredSpawns)(registry, runtimeClientForSpawns, {
+        repairFailures: !inventorySidecar,
+        pageRegistry,
+        now: () => now,
+      });
+    }
   } catch (error) {
     console.error("[reaper] stale structured spawn convergence failed", error);
   }
@@ -747,6 +755,14 @@ export async function reconcileReaperRegistry(registry: AgentRegistry, now: numb
     await registry.deliveryWrite({ label: "registry.archive" }, () => registry.archiveInactiveRows(undefined, true));
   } catch (error) {
     console.error("[reaper] registry archive convergence failed",error);
+  }
+  const prior = retirementSampleSequence();
+  try {
+    await registry.retireSupersededArchive();
+  } catch (error) {
+    console.error("[reaper] registry archive retirement failed",error);
+  } finally {
+    if (retirementSampleSequence() !== prior) console.info("registry.retire",JSON.stringify(retirementDiagnostics(prior)));
   }
 }
 

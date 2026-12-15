@@ -325,7 +325,9 @@ async function listFilesInternal(
 ): Promise<FileCatalogScan> {
   if (options.signal?.aborted) throw new DOMException("file scan cancelled", "AbortError");
   const persist = options.persist === true;
-  const stagedResourceScope = options.onResourceSnapshot !== undefined;
+  // The worker always uses asynchronous process observation, even when
+  // nobody subscribed to the early resource frame.
+  const stagedResourceScope = options.onResourceSnapshot !== undefined || process.env.LLV_FILE_SCANNER_WORKER === "1";
   const demote = stagedResourceScope
     ? undefined
     : archivedTranscriptPaths();

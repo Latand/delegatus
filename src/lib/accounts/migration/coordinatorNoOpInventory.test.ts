@@ -297,6 +297,17 @@ for (const archiveOnly of [false, true]) {
       registry.recordDeliveryOutcome(held.id, "delivered");
       deliveryId = held.id;
     } finally { registry.close(); }
+    // The full snapshot enumerates compatibility keys. Give it the same
+    // delivered event in a hot row even when the paged side has no copy.
+    const wholeFilename = path.join(path.dirname(transcript), "whole.json");
+    const reference = wholeFilename.replace(/\.json$/, ".sqlite");
+    fs.copyFileSync(registry.filename.replace(/\.json$/, ".sqlite"), reference);
+    const hot = new Database(reference);
+    try {
+      hot.run("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,0)", [alias, JSON.stringify(owner)]);
+      hot.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.conversationId',?,'$.deliveredAt',?)
+        WHERE collection='heldDeliveries' AND row_key=?`, [alias, deliveredAt, deliveryId]);
+    } finally { hot.close(); }
     const db = new Database(registry.filename.replace(/\.json$/, ".sqlite"));
     try {
       db.run("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,0)", [alias, JSON.stringify(owner)]);
@@ -306,8 +317,6 @@ for (const archiveOnly of [false, true]) {
       if (archiveOnly) db.run("DELETE FROM registry_rows WHERE collection='heldDeliveries' AND row_key=?", [deliveryId]);
       db.run("INSERT INTO registry_cold VALUES ('heldDeliveries',?,?)", [deliveryId, version]);
     } finally { db.close(); }
-    const wholeFilename = path.join(path.dirname(transcript), "whole.json");
-    fs.copyFileSync(registry.filename.replace(/\.json$/, ".sqlite"), wholeFilename.replace(/\.json$/, ".sqlite"));
     const whole = new AgentRegistry(wholeFilename, undefined, undefined, { sqliteMode: "sqlite" });
     const paged = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
     try {
@@ -341,20 +350,34 @@ test("a cold catalog repair commits the fork and replays its board placement aft
   const open = () => new AgentRegistry(filename, undefined, undefined, {
     sqliteMode: "sqlite", sqliteFilename: history.filename, deferColdKeyInitialization: true,
     onSqliteSnapshotLoad: () => { throw new Error("whole registry load"); },
-    onSqliteRowPayloadRead: (_, count) => { maxRead = Math.max(maxRead, count); },
+    onSqliteRowPayloadRead: (collection, count) => {
+      if (count > INVENTORY_PAGE_SIZE) throw new Error(`unbounded read of ${count} ${collection} rows`);
+      maxRead = Math.max(maxRead, count);
+    },
   });
   const registry = open();
   let provisional: `conversation_${string}`;
   try {
     await pagedInventoryPoll(registry)();
     expect(registry.inventoryAdoptedFork(fork)).toBeNull();
-    provisional = registry.ensureConversation("codex", fork, "fixture").id;
   } finally { registry.close(); }
+  const setup = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: history.filename });
+  try {
+    provisional = setup.ensureConversation("codex", fork, "fixture").id;
+    const original = setup.inventoryPathFacts("codex", source, null).conversation!.id;
+    for (const [id, operationId] of [[original, "source-unconfirmed"], [provisional, "fork-unconfirmed"]] as const) {
+      const delivery = setup.holdDelivery(id, operationId, operationId, "text", [], null, { operationId });
+      setup.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
+    }
+  } finally { setup.close(); }
   const db = new Database(history.filename);
   try {
     const alias = db.query("INSERT INTO registry_rows VALUES ('conversationAliases',?,?,?)");
     db.transaction(() => {
       for (let index = 0; index < 257; index++) alias.run(`conversation_old-fork-${index}`, JSON.stringify(provisional), 10_000 + index);
+      // Older adoptions left the uncertainty on the operation owner alone.
+      db.run(`UPDATE registry_rows SET value_json=json_remove(value_json,'$.incomingDeliveryHealth')
+        WHERE collection='conversations' AND row_key=?`, [provisional]);
     })();
   } finally { db.close(); }
   const repairing = open();
@@ -367,10 +390,12 @@ test("a cold catalog repair commits the fork and replays its board placement aft
   try {
     await reconcileInventoryCatalogRepairs(restarted);
     const owner = restarted.inventoryPathFacts("codex", source, null).conversation;
-    expect(owner?.providerForkPaths).toEqual([fork]);
-    expect(restarted.inventoryPathFacts("codex", fork, null).conversation?.id).toBe(owner?.id);
-    expect(restarted.canonicalConversationId("conversation_old-fork-256")).toBe(owner?.id);
-    expect(restarted.canonicalConversationId(provisional)).toBe(owner?.id);
+    if (!owner) throw new Error("Missing fork source after reopening the registry");
+    expect(owner.providerForkPaths).toEqual([fork]);
+    expect(owner.incomingDeliveryHealth?.uncertain).toBe(2);
+    expect(restarted.inventoryPathFacts("codex", fork, null).conversation?.id).toBe(owner.id);
+    expect(restarted.canonicalConversationId("conversation_old-fork-256")).toBe(owner.id);
+    expect(restarted.canonicalConversationId(provisional)).toBe(owner.id);
     expect(boardFor("viewer").pathAliases?.[fork]).toBe(source);
     expect(maxRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
   } finally { restarted.close(); }

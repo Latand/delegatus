@@ -25,10 +25,10 @@ type ReviewRead = { kind: "loading" } | { kind: "failed" } | { kind: "read"; vie
  * «Replace» opens the seat's own rotate draft, so the operator still confirms
  * it and the server still checks the incumbent's epoch. «Review messages»
  * opens, under the words, the very messages the count is kept from: when each
- * was admitted, who sent it and its opening words, read for this seat's
- * conversation only. Nothing here sends, resends or replaces.
+ * was admitted, who sent it and its opening words. The operator can
+ * acknowledge each operation there and refresh the seat's count.
  */
-export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversation, opening = false, touch = false, framed = false }: {
+type SeatRecoveryAlarmProps = {
   alarm: SeatRecoveryAlarmView;
   /** The seat's project key: the review reads this seat's messages. */
   project: string;
@@ -36,13 +36,22 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
   onReplace?: () => void;
   /** Opens the seat's conversation from the review. Absent: the review offers no link. */
   onOpenConversation?: (from: HTMLElement) => void;
+  /** Refreshes the seat status that supplies the alarm. */
+  onAcknowledged: () => Promise<void>;
   /** The replace draft is opening. */
   opening?: boolean;
   /** Phone: the buttons take the 44 px touch floor. */
   touch?: boolean;
   /** Inside a card of its own (the phone's seat card) rather than as a band under a header. */
   framed?: boolean;
-}) {
+};
+
+export function SeatRecoveryAlarm(props: SeatRecoveryAlarmProps) {
+  const { project, alarm } = props;
+  return <SeatRecoveryAlarmBody key={JSON.stringify([project, alarm.conversationId, alarm.seatEpoch])} {...props} />;
+}
+
+function SeatRecoveryAlarmBody({ alarm, project, onReplace, onOpenConversation, onAcknowledged, opening = false, touch = false, framed = false }: SeatRecoveryAlarmProps) {
   const { locale, t } = useLocale();
   /* Zero before the first client frame: the dates then read against the alarm's own day. */
   const seconds = useNowSeconds();
@@ -51,7 +60,10 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
   const [reviewing, setReviewing] = useState(false);
   const [read, setRead] = useState<ReviewRead>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const [acknowledging, setAcknowledging] = useState<string | null>(null);
+  const [acknowledgeFailed, setAcknowledgeFailed] = useState<string | null>(null);
   const listId = useId();
+  const reviewUrl = `/api/orchestrator/seat/unconfirmed?project=${encodeURIComponent(project)}`;
   useEffect(() => {
     if (!reviewing) return;
     const controller = new AbortController();
@@ -59,7 +71,7 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
     setRead({ kind: "loading" });
     void (async () => {
       try {
-        const response = await fetch(`/api/orchestrator/seat/unconfirmed?project=${encodeURIComponent(project)}`, { cache: "no-store", signal: controller.signal });
+        const response = await fetch(reviewUrl, { cache: "no-store", signal: controller.signal });
         const view = response.ok ? parseSeatUnconfirmedMessages(await response.json()) : null;
         if (controller.signal.aborted) return;
         /* The answer must be for the seat this alarm stands for; another one's messages are never shown under it. */
@@ -69,7 +81,27 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
       }
     })();
     return () => controller.abort();
-  }, [reviewing, attempt, project, alarm.conversationId, alarm.seatEpoch]);
+  }, [reviewing, attempt, reviewUrl, alarm.conversationId, alarm.seatEpoch]);
+  async function acknowledge(operationId: string) {
+    setAcknowledging(operationId);
+    setAcknowledgeFailed(null);
+    try {
+      const { conversationId, seatEpoch } = alarm;
+      const response = await fetch(reviewUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId, seatEpoch, operationId }),
+      });
+      if (!response.ok) {
+        setAcknowledgeFailed(operationId);
+        return;
+      }
+      setRead({ kind: "loading" });
+      setAttempt(value => value + 1);
+      await onAcknowledged();
+    } catch { setAcknowledgeFailed(operationId); }
+    finally { setAcknowledging(null); }
+  }
   const button = `inline-flex ${touch ? "min-h-11" : "h-8"} shrink-0 items-center gap-1.5 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`;
   const replace = copy.action.kind === "replace" ? onReplace : undefined;
   return (
@@ -118,19 +150,28 @@ export function SeatRecoveryAlarm({ alarm, project, onReplace, onOpenConversatio
               {read.view.rows.length ? (
                 <ol className="flex flex-col gap-1.5" data-seat-unconfirmed-list="">
                   {read.view.rows.map((row) => (
-                    <li key={row.operationId} data-seat-unconfirmed-row={row.operationId} className="flex flex-col gap-0.5 rounded-[8px] border border-border bg-card px-2.5 py-1.5">
-                      <span className="text-label text-muted">
-                        {[
-                          seatRecoveryAlarmTime(row.admittedAt, locale, now),
-                          row.sender.kind === "operator" ? t("seatAlarm.list.fromYou")
-                            : t("seatAlarm.list.fromAgent", { role: row.sender.role ? roleNameById(t, row.sender.role) : t("seatAlarm.list.agent") }),
-                          t(row.settled ? "seatAlarm.list.ended" : "seatAlarm.list.open"),
-                        ].join(" · ")}
-                      </span>
-                      <span data-seat-unconfirmed-text="" className="whitespace-pre-wrap break-words text-primary">
-                        {row.text || t("seatAlarm.list.noText")}
-                        {row.images ? ` ${t("seatAlarm.list.images", { count: row.images })}` : ""}
-                      </span>
+                    <li key={row.operationId} data-seat-unconfirmed-row={row.operationId}
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-[8px] border border-border bg-card px-2.5 py-1.5">
+                      <div className="flex min-w-0 flex-1 basis-32 flex-col gap-0.5">
+                        <span className="text-label text-muted">
+                          {[
+                            seatRecoveryAlarmTime(row.admittedAt, locale, now),
+                            row.sender.kind === "operator" ? t("seatAlarm.list.fromYou")
+                              : t("seatAlarm.list.fromAgent", { role: row.sender.role ? roleNameById(t, row.sender.role) : t("seatAlarm.list.agent") }),
+                            t(row.settled ? "seatAlarm.list.ended" : "seatAlarm.list.open"),
+                          ].join(" · ")}
+                        </span>
+                        <span data-seat-unconfirmed-text="" className="whitespace-pre-wrap break-words text-primary">
+                          {row.text || t("seatAlarm.list.noText")}
+                          {row.images ? ` ${t("seatAlarm.list.images", { count: row.images })}` : ""}
+                        </span>
+                      </div>
+                      <button type="button" data-seat-unconfirmed-acknowledge=""
+                        onClick={() => void acknowledge(row.operationId)} disabled={acknowledging !== null} className={button}>
+                        {acknowledging === row.operationId ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
+                        {t("seatAlarm.list.acknowledge")}
+                      </button>
+                      {acknowledgeFailed === row.operationId ? <span role="status" className="basis-full">{t("seatAlarm.list.acknowledgeFailed")}</span> : null}
                     </li>
                   ))}
                 </ol>

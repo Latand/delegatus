@@ -90,11 +90,18 @@ const VOICE_SCENES: Record<string, Record<string, unknown>> = {
   "voice-timer": { timerTelegram: true },
 };
 const voice: Record<string, unknown> = { ...voiceBase, ...(VOICE_SCENES[SETTINGS_SCENE ?? ""] ?? {}) };
+const REMOTE_PLAN_PORT = 53682;
+const REMOTE_PLAN_PAGE = `https://auth.openai.com/api/accounts/authorize?redirect_uri=${encodeURIComponent(`http://127.0.0.1:${REMOTE_PLAN_PORT}/auth/callback`)}`;
+const REMOTE_PLAN_WAITING: PlanStatus = { state: "connecting", awaitingCallback: true, callbackPort: REMOTE_PLAN_PORT, pendingAuthorizeUrl: REMOTE_PLAN_PAGE };
 const PLAN_SCENES: Record<string, PlanStatus> = {
   disconnected: { state: "not_connected" },
   connecting: { state: "connecting" },
   waiting: { state: "connecting", awaitingCallback: true },
   refused: { state: "connecting", awaitingCallback: true },
+  remote: { state: "not_connected" },
+  "remote-denied": { state: "not_connected" },
+  // The page was reloaded or Settings reopened while the attempt waited.
+  "remote-returned": REMOTE_PLAN_WAITING,
   ended: { state: "connecting", awaitingCallback: true },
   connected: { state: "connected", account: { email: "Example account" }, acknowledged: true },
   firstUse: { state: "connected", acknowledged: false },
@@ -245,6 +252,10 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     if (method === "DELETE") {
       planStatus = { state: "not_connected", revocationConfirmed: true };
       return json({ revocationConfirmed: true });
+    }
+    if (body.action === "sign-in" && planScene.startsWith("remote")) {
+      planStatus = REMOTE_PLAN_WAITING;
+      return json({ authorizeUrl: REMOTE_PLAN_PAGE, callbackPort: REMOTE_PLAN_PORT });
     }
     if (body.action === "cancel") planStatus = { state: "not_connected" };
     // A pasted address from another attempt is refused and the attempt keeps waiting.
