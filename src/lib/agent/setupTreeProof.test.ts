@@ -3,15 +3,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { antigravityChildEnv } from "@/lib/runtime/antigravityAcpHost";
 import { AgentRegistry, failedUnstagedLaunchSetup } from "./registry";
 import { beginLegacySpawnFixture } from "./registryTestFixtures";
+import { captureSetupScope, type SetupScope } from "./setupTreeProof";
 
 const linux = test.skipIf(process.platform !== "linux");
 const at = Date.parse("2026-01-01T00:00:00Z");
+const uid = process.getuid?.() ?? 0;
+const manager = `/user.slice/user-${uid}.slice/user@${uid}.service`;
+const unit = "delegatus-agent-antigravity-123456abcdef.scope";
+const group = manager + "/delegatus.slice/delegatus-agents.slice/delegatus-agents-work.slice/" + unit;
+const mount = "/sys/fs/cgroup";
+const waiter = captureProcessIdentity(5_000_001, undefined, "5000001:1");
+const native = captureProcessIdentity(5_000_002, undefined, "5000002:2");
 let directory: string;
 let registry: AgentRegistry;
 let restore: () => void;
-let pids: string[] | null;
+let events: string;
+let onRead: (() => void) | undefined;
 
 function open() {
   return new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined,
@@ -21,16 +31,28 @@ function open() {
 beforeEach(() => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "setup-proof-"));
   registry = open();
-  // Only test-owned processes participate. Read their real kernel environments.
-  pids = [String(process.pid)];
-  const reader: { readdir(dir: string): Promise<string[]> } = fs.promises;
-  const read = reader.readdir.bind(reader);
-  const spy = spyOn(reader, "readdir").mockImplementation(async dir => {
-    if (dir !== "/proc") return read(dir);
-    if (!pids) throw Object.assign(new Error("procfs missing"), { code: "ENOENT" });
-    return pids;
+  events = directory + group + "/cgroup.events";
+  fs.mkdirSync(path.dirname(events), { recursive: true });
+  fs.writeFileSync(events, "populated 0\nfrozen 0\n");
+  onRead = undefined;
+  const files: {
+    readFile(file: string, encoding: "utf8"): Promise<string>;
+    stat(file: string, options: { bigint: true }): Promise<fs.BigIntStats>;
+    readdir(file: string): Promise<string[]>;
+  } = fs.promises;
+  const read = files.readFile.bind(files);
+  const stat = files.stat.bind(files);
+  const list = files.readdir.bind(files);
+  const resolve = (file: string) => typeof file === "string" && file.startsWith(mount + "/")
+    ? directory + file.slice(mount.length) : file;
+  const readSpy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
+    if (file === mount + group + "/cgroup.events") onRead?.();
+    if (/^\/proc\/\d+\/cgroup$/.test(file)) return "0::" + group + "/agent\n";
+    return read(resolve(file), encoding);
   });
-  restore = () => spy.mockRestore();
+  const statSpy = spyOn(files, "stat").mockImplementation((file, options) => stat(resolve(file), options));
+  const listSpy = spyOn(files, "readdir").mockImplementation(file => list(resolve(file)));
+  restore = () => { readSpy.mockRestore(); statSpy.mockRestore(); listSpy.mockRestore(); };
 });
 
 afterEach(() => {
@@ -39,172 +61,236 @@ afterEach(() => {
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function failedSetup() {
+function begin() {
   const { receipt: { launchId, admissionOwner } } = beginLegacySpawnFixture(registry, {
-    engine: "codex", cwd: directory, transport: "structured",
+    engine: "antigravity", cwd: directory, transport: "structured",
   });
   if (!admissionOwner) throw new Error("missing fixture admission");
   const marker = registry.rotateSpawnCapabilityForReceipt(launchId);
   registry.beginStructuredHostSetup(launchId, admissionOwner, at);
-  // Above the Linux PID ceiling, in this boot and PID namespace.
-  const root = captureProcessIdentity(5_000_001, undefined, "5000001:1");
-  registry.recordStructuredHostSetup(launchId, admissionOwner, root);
-  expect(registry.confirmStructuredHostSetupCleanup(launchId, admissionOwner, {})).toBeFalse();
-  registry.failStructuredSpawn(launchId, "setup failed", { announce: false });
-  expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupTreeUnverified).toBeTrue();
-  return { launchId, marker, root };
+  registry.recordStructuredHostSetupWaiter(launchId, admissionOwner, waiter);
+  registry.recordStructuredHostSetup(launchId, admissionOwner);
+  return { launchId, admissionOwner, marker };
 }
 
-linux("an absent marker covers dead roots and releases the deploy census across reopen", async () => {
-  const { launchId, root } = failedSetup();
-  expect(registry.launchSetupBlocker()).toBe(launchId);
-  await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
-  registry.close();
-  registry = open();
-  const saved = registry.spawnReceipt(launchId);
-  if (!saved) throw new Error("missing persisted receipt");
-  expect(saved).toMatchObject({ state: "failed", admissionOwner: null,
-    hostSetup: { cleanupConfirmed: true, cleanupCovered: [root], cleanupUnresolvedPids: [] } });
-  expect(saved.hostSetup?.cleanupTreeUnverified).toBeUndefined();
-  expect(failedUnstagedLaunchSetup(saved)).toBeTrue();
-  expect(registry.launchSetupBlocker()).toBeNull();
-});
+function failedSetup(scoped = true) {
+  const launch = begin();
+  const { launchId, admissionOwner } = launch;
+  const stat = fs.statSync(directory + manager, { bigint: true });
+  const scope: SetupScope = { waiter, native, unit, uid, work: true, manager: `${stat.dev}:${stat.ino}` };
+  registry.recordStructuredHostSetup(launchId, admissionOwner, native);
+  expect(registry.confirmStructuredHostSetupCleanup(launchId, admissionOwner, scoped ? { cleanupScope: scope } : {})).toBeFalse();
+  registry.failStructuredSpawn(launchId, "setup failed", { announce: false });
+  expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupTreeUnverified).toBeTrue();
+  return launch;
+}
 
-linux("a detached descendant retaining the launch marker blocks only its own receipt", async () => {
-  const live = failedSetup();
-  const gone = failedSetup();
-  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
-    env: { ...process.env, LLV_SPAWN_CAPABILITY: live.marker }, detached: true,
+async function repair(apply: boolean) {
+  const results: { launchId: string; verdict: string; proof?: string }[] = [];
+  await registry.repairUnverifiedLaunchSetups(apply, result => results.push(result));
+  return results;
+}
+
+async function expectFenced(launchId: string) {
+  const before = registry.spawnReceipt(launchId);
+  await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+  for (const apply of [false, true]) expect(await repair(apply)).toMatchObject([{ launchId, verdict: "leave-alone" }]);
+  expect(registry.spawnReceipt(launchId)).toEqual(before);
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+}
+
+function script(args: string[] = []) {
+  const preload = path.join(directory, "fixture.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    for (const method of ["readFile", "stat", "readdir"]) {
+      const original = fs.promises[method].bind(fs.promises);
+      fs.promises[method] = (file, ...args) => original(
+        typeof file === "string" ? file.replace(/^\\/sys\\/fs\\/cgroup\\//, process.env.LLV_STATE_DIR + "/") : file, ...args);
+    }
+  `);
+  const result = Bun.spawnSync([process.execPath, "--preload", preload, "scripts/reconcile-launch-setup.ts", ...args], {
+    env: { ...process.env, LLV_STATE_DIR: directory, LLV_AGENT_REGISTRY_SQLITE: "sqlite" },
   });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  return result.stdout.toString().trim();
+}
+
+linux("an observed scope survives deferred failure replay and collection releases deploy across reopen", async () => {
+  const { launchId, admissionOwner } = begin();
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
   try {
-    pids = [String(process.pid), String(child.pid)];
+    const engine = captureProcessIdentity(child.pid);
+    expect(await captureSetupScope(waiter, engine, unit.replace("123456", "987654"))).toBeUndefined();
+    const scope = await captureSetupScope(waiter, engine, unit);
+    expect(scope).toMatchObject({ unit, work: true, native: engine, waiter, uid });
+    child.kill();
+    await child.exited;
+    expect(await captureSetupScope(waiter, engine, unit)).toBeUndefined();
+    await registry.retainDeferredSetupFailure(registry.spawnReceipt(launchId)!, admissionOwner, "setup refused", {
+      refused: [{ identity: engine, engine: true }], cleanupScope: scope, cleanupTreeUnverified: true,
+    });
+    registry.close();
+    registry = open();
+    expect((await registry.reconcileDeferredSetupFailures(1, () => {})).terminalized).toEqual([launchId]);
+    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupScope).toEqual(scope);
+    expect(registry.launchSetupBlocker()).toBe(launchId);
+    fs.rmSync(path.dirname(events), { recursive: true });
+    expect(await repair(false)).toMatchObject([{ launchId, verdict: "would-confirm", proof: "collected scope" }]);
     await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
-    expect(registry.launchSetupBlocker()).toBe(live.launchId);
-    expect(registry.spawnReceipt(live.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();
-    expect(registry.spawnReceipt(gone.launchId)?.hostSetup?.cleanupConfirmed).toBeTrue();
+    registry.close();
+    registry = open();
+    const saved = registry.spawnReceipt(launchId)!;
+    expect(saved).toMatchObject({ state: "failed", admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true, cleanupCovered: [waiter, engine], cleanupUnresolvedPids: [] } });
+    expect(saved.hostSetup?.cleanupTreeUnverified).toBeUndefined();
+    expect(failedUnstagedLaunchSetup(saved)).toBeTrue();
+    expect(registry.launchSetupBlocker()).toBeNull();
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await child.exited;
   }
 });
 
-const files: { readFile(file: string, encoding: "utf8"): Promise<string> } = fs.promises;
-
-for (const source of ["stat", "status", "environ"]) for (const code of ["ENOENT", "ESRCH", "EIO"]) {
-  linux(`a process returning ${code} while reading ${source} is ${code === "EIO" ? "unverified" : "gone"}`, async () => {
-    const { launchId } = failedSetup();
-    const read = files.readFile.bind(files);
-    const spy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
-      if (file === `/proc/${process.pid}/${source}`) throw Object.assign(new Error("process read failed"), { code });
-      return read(file, encoding);
-    });
-    try { await registry.reconcileFailedLaunchSetup(Date.now() + 5_000); }
-    finally { spy.mockRestore(); }
-    expect(registry.launchSetupBlocker()).toBe(code === "EIO" ? launchId : null);
-    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(code === "EIO" ? undefined : true);
-  });
-}
-
-for (const [kind, complete] of [
-  ["sshd", true], ["sshd-session", true], ["32 hops", true], ["33 hops", false],
-  ["other root before sshd", false], ["missing ancestor", false], ["parent is init", false],
-  ["unreadable cgroup", false], ["agent scope", false], ["nested scope", false], ["different user", false],
-] as const) {
-  linux(`an inaccessible environment requires both a login scope and SSH ancestry (${kind})`, async () => {
-    const { launchId } = failedSetup();
-    const read = files.readFile.bind(files);
-    const denied = Object.assign(new Error("access denied"), { code: "EACCES" });
-    const uid = process.getuid!();
-    const status = (name: string, owner: number, parent: number) => `Name:\t${name}\nUid:\t${owner}\nPPid:\t${parent}\n`;
-    const spy = spyOn(files, "readFile").mockImplementation(async (file, encoding) => {
-      if (file === `/proc/${process.pid}/status`) return status("login", uid, kind === "parent is init" ? 1 : 5_000_001);
-      if (file === `/proc/${process.pid}/environ`) throw denied;
-      if (file === `/proc/${process.pid}/cgroup`) {
-        if (kind === "unreadable cgroup") throw denied;
-        const scope = kind === "agent scope" ? "delegatus-agent-work.scope"
-          : kind === "nested scope" ? "session-42.scope/child" : "session-42.scope";
-        return `0::/user.slice/user-${kind === "different user" ? uid + 1 : uid}.slice/${scope}\n`;
-      }
-      const parent = /^\/proc\/(50000\d\d)\/status$/.exec(file);
-      if (parent) {
-        if (kind === "missing ancestor") throw Object.assign(new Error("parent exited"), { code: "ENOENT" });
-        const pid = Number(parent[1]);
-        const hop = pid - 5_000_000;
-        if (kind === "other root before sshd" && hop === 1) return status("shell", 0, pid + 1);
-        if (hop < (kind === "32 hops" ? 32 : kind === "33 hops" ? 33 : 2)) return status("shell", 100, pid + 1);
-        return status(kind === "sshd-session" ? kind : "sshd", 0, 1);
-      }
-      return read(file, encoding);
-    });
-    try { await registry.reconcileFailedLaunchSetup(Date.now() + 5_000); }
-    finally { spy.mockRestore(); }
-    expect(registry.launchSetupBlocker()).toBe(complete ? null : launchId);
-    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBe(complete ? true : undefined);
-  });
-}
-
-for (const kind of ["empty", "unreadable", "missing marker", "marker changed", "late process", "live survivor", "unresolved pid"] as const) {
-  linux(`unverified cleanup stays fenced with ${kind} evidence`, async () => {
-    const { launchId } = failedSetup();
-    if (kind === "empty") pids = [];
-    if (kind === "unreadable") pids = null;
-    registry.agentStateWrite(file => {
-      const receipt = file.receipts[launchId]!;
-      if (kind === "missing marker") receipt.spawnCapabilityDigest = null;
-      if (kind === "live survivor") receipt.hostSetup!.cleanupSurvivors = [captureProcessIdentity(process.pid)];
-      if (kind === "unresolved pid") receipt.hostSetup!.cleanupUnresolvedPids = [process.pid];
-    });
-    const pending = registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
-    if (kind === "marker changed") registry.rotateSpawnCapabilityForReceipt(launchId);
-    if (kind === "late process") registry.agentStateWrite(file => {
-      file.receipts[launchId]!.hostSetup!.processes.push(captureProcessIdentity(process.pid));
-    });
-    await pending;
-    expect(registry.launchSetupBlocker()).toBe(launchId);
-    expect(registry.spawnReceipt(launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();
-  });
-}
-
-linux("the seat script previews without writing, applies once and skips unrelated receipts", () => {
+linux("an unmarked Antigravity descendant blocks deploy and the seat script until verified exit", async () => {
   const { launchId, marker } = failedSetup();
-  const other = failedSetup();
-  const completed = failedSetup();
-  registry.agentStateWrite(file => {
-    const staged = file.receipts[completed.launchId]!;
-    staged.state = "completed";
-    staged.key = { engine: "codex", sessionId: "completed-setup" };
-    const setup = file.receipts[other.launchId]!.hostSetup!;
-    setup.cleanupCovered = [other.root];
-    delete setup.cleanupTreeUnverified;
-  });
-  const unrelated = registry.spawnReceipt(other.launchId);
+  const env = antigravityChildEnv({ ...process.env, LLV_SPAWN_CAPABILITY: marker }, directory);
+  expect(env.LLV_SPAWN_CAPABILITY).toBeUndefined();
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { detached: true, env });
   const before = registry.spawnReceipt(launchId);
-  const preload = path.join(directory, "fixture.ts");
-  fs.writeFileSync(preload, `
-    import fs from "node:fs";
-    const read = fs.promises.readdir.bind(fs.promises);
-    fs.promises.readdir = (dir, ...args) => dir === "/proc"
-      ? Promise.resolve(process.env.FIXTURE_UNREADABLE ? [] : [String(process.pid)]) : read(dir, ...args);
-  `);
-  const run = (args: string[] = [], env: Record<string, string> = {}) => {
-    const result = Bun.spawnSync([process.execPath, "--preload", preload, "scripts/reconcile-launch-setup.ts", ...args], {
-      env: { ...process.env, LLV_STATE_DIR: directory, LLV_AGENT_REGISTRY_SQLITE: "sqlite", ...env },
-    });
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
-    return result.stdout.toString().trim();
-  };
-  const proof = { launchId, roots: [{ pid: 5_000_001, status: "dead" }], markerFound: false, censusComplete: true };
-  expect(JSON.parse(run())).toEqual({ ...proof, verdict: "would-confirm" });
-  expect(JSON.parse(run(["--apply"], { LLV_SPAWN_CAPABILITY: marker }))).toEqual({
-    ...proof, markerFound: true, verdict: "leave-alone", reason: "live launch marker",
-  });
-  expect(JSON.parse(run(["--apply"], { FIXTURE_UNREADABLE: "1" }))).toEqual({
-    ...proof, markerFound: null, censusComplete: false, verdict: "leave-alone", reason: "incomplete process census",
-  });
+  try {
+    fs.writeFileSync(events, "populated 1\n");
+    await expectFenced(launchId);
+    expect(JSON.parse(script(["--apply"]))).toMatchObject({ launchId, verdict: "leave-alone" });
+    expect(child.exitCode).toBeNull();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await child.exited;
+  }
+  fs.writeFileSync(events, "populated 0\n");
+  const proof = { launchId, proof: "empty scope", roots: [waiter, native].map(root => ({ pid: root.pid, status: "dead" })) };
+  expect(JSON.parse(script())).toEqual({ ...proof, verdict: "would-confirm" });
   expect(registry.spawnReceipt(launchId)).toEqual(before);
   expect(registry.launchSetupBlocker()).toBe(launchId);
-  expect(JSON.parse(run(["--apply"]))).toEqual({ ...proof, verdict: "confirmed" });
+  expect(JSON.parse(script(["--apply"]))).toEqual({ ...proof, verdict: "confirmed" });
   expect(registry.launchSetupBlocker()).toBeNull();
-  expect(registry.spawnReceipt(other.launchId)).toEqual(unrelated);
-  expect(run(["--apply"])).toBe("");
+  expect(script(["--apply"])).toBe("");
+});
+
+for (const mode of ["deploy", "apply"]) {
+  linux(`a marked parent forks and exits during ${mode} inspection`, async () => {
+    const { launchId, marker } = failedSetup();
+    const members = new Map([["parent", marker]]);
+    onRead = () => {
+      members.set("child", members.get("parent")!);
+      members.delete("parent");
+      fs.writeFileSync(events, `populated ${Number(members.size > 0)}\n`);
+      onRead = undefined;
+    };
+    if (mode === "deploy") await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    else expect(await repair(true)).toMatchObject([{ launchId, verdict: "leave-alone" }]);
+    expect([...members]).toEqual([["child", marker]]);
+    expect(registry.launchSetupBlocker()).toBe(launchId);
+    members.clear();
+    fs.writeFileSync(events, "populated 0\n");
+    if (mode === "deploy") await registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    else expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed" }]);
+    expect(registry.launchSetupBlocker()).toBeNull();
+  });
+}
+
+linux("a different caller with registry access cannot preview or confirm a marked launch", async () => {
+  const { launchId, marker } = failedSetup();
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+    env: { ...process.env, LLV_SPAWN_CAPABILITY: marker },
+  });
+  const caller = spyOn(process, "getuid").mockReturnValue(uid === 0 ? 1 : 0);
+  try {
+    // Even an empty view of another manager must not count.
+    await expectFenced(launchId);
+    expect(child.exitCode).toBeNull();
+  } finally {
+    caller.mockRestore();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await child.exited;
+  }
+  expect(await repair(true)).toMatchObject([{ launchId, verdict: "confirmed" }]);
+});
+
+for (const kind of ["EACCES", "EIO", "missing events", "malformed", "conflict", "missing manager",
+  "replaced manager", "unbound root", "extra root", "live survivor", "unresolved pid"] as const) {
+  linux(`unverified cleanup stays fenced with ${kind} evidence`, async () => {
+    const { launchId } = failedSetup();
+    if (kind === "EACCES" || kind === "EIO") onRead = () => { throw Object.assign(new Error(kind), { code: kind }); };
+    if (kind === "missing events") fs.unlinkSync(events);
+    if (kind === "malformed") fs.writeFileSync(events, "frozen 0\n");
+    if (kind === "conflict") fs.writeFileSync(events, "populated 0\npopulated 1\n");
+    if (kind === "missing manager") fs.rmSync(directory + manager, { recursive: true });
+    if (kind === "replaced manager") onRead = () => {
+      fs.renameSync(directory + manager, directory + "/prior");
+      fs.mkdirSync(path.dirname(events), { recursive: true });
+      fs.writeFileSync(events, "populated 0\n");
+      onRead = undefined;
+    };
+    registry.agentStateWrite(file => {
+      const setup = file.receipts[launchId]!.hostSetup!;
+      if (kind === "unbound root") setup.cleanupScope!.native.startIdentity = "5000002:3";
+      if (kind === "extra root") setup.processes.push(captureProcessIdentity(5_000_003, undefined, "5000003:3"));
+      if (kind === "live survivor") setup.cleanupSurvivors = [captureProcessIdentity(process.pid)];
+      if (kind === "unresolved pid") setup.cleanupUnresolvedPids = [process.pid];
+    });
+    await expectFenced(launchId);
+  });
+}
+
+for (const kind of ["scope", "marker", "process"] as const) {
+  linux(`the writer rejects a change of ${kind} during inspection`, async () => {
+    const { launchId } = failedSetup();
+    onRead = () => {
+      onRead = undefined;
+      if (kind === "marker") registry.rotateSpawnCapabilityForReceipt(launchId);
+      else registry.agentStateWrite(file => {
+        const setup = file.receipts[launchId]!.hostSetup!;
+        if (kind === "scope") setup.cleanupScope!.unit = unit.replace("123456", "987654");
+        else setup.processes.push(captureProcessIdentity(process.pid));
+      });
+    };
+    expect(await repair(true)).toMatchObject([{ launchId, verdict: "leave-alone", reason: "custody changed or proof expired" }]);
+    expect(registry.launchSetupBlocker()).toBe(launchId);
+  });
+}
+
+linux("legacy receipts require a verified kernel reboot, including through the seat script", async () => {
+  const { launchId } = failedSetup(false);
+  await expectFenced(launchId);
+  expect(JSON.parse(script(["--apply"]))).toMatchObject({ launchId, verdict: "leave-alone" });
+  const prior = ["aaaaaaaa", "bbbb", "cccc", "dddd", "eeeeeeeeeeee"].join("-");
+  for (const epoch of [null, "unknown", native.bootEpoch!.replace(/pid:\[\d+\]/, "pid:[1]"),
+    native.bootEpoch!.replace(/^linux:[^:]+:/, `linux:${prior}:`)]) {
+    registry.agentStateWrite(file => {
+      for (const root of file.receipts[launchId]!.hostSetup!.processes) root.bootEpoch = epoch;
+    });
+    if (!epoch?.includes(prior)) await expectFenced(launchId);
+  }
+  expect(JSON.parse(script())).toMatchObject({ launchId, verdict: "would-confirm", proof: "previous boot" });
+  expect(registry.launchSetupBlocker()).toBe(launchId);
+  expect(JSON.parse(script(["--apply"]))).toMatchObject({ launchId, verdict: "confirmed", proof: "previous boot" });
+  expect(registry.launchSetupBlocker()).toBeNull();
+});
+
+linux("the seat script leaves unrelated setups and staged launches untouched", () => {
+  const ordinary = failedSetup();
+  const staged = failedSetup();
+  registry.agentStateWrite(file => {
+    const setup = file.receipts[ordinary.launchId]!.hostSetup!;
+    setup.cleanupCovered = [waiter, native];
+    delete setup.cleanupTreeUnverified;
+    const receipt = file.receipts[staged.launchId]!;
+    receipt.state = "completed";
+    receipt.key = { engine: "antigravity", sessionId: "completed-setup" };
+  });
+  const snapshots = () => [registry.spawnReceipt(ordinary.launchId), registry.spawnReceipt(staged.launchId)];
+  const before = snapshots();
+  expect(script(["--apply"])).toBe("");
+  expect(snapshots()).toEqual(before);
 });
