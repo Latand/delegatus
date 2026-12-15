@@ -2,7 +2,6 @@ import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentS
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { queueUsageLimit, usageLimitDetail } from "@/lib/monitor/usageLimit";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -17,7 +16,6 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { openRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { StructuredSendRefusedError, StructuredDispatchDeferredError, type EngineHost } from "./engineHost";
-import type { StructuredMessageRequest, StructuredMessageResult } from "./structuredMessageDelivery";
 import { interruptionObligationDirectory, accountGuardObligationRevision, accountGuardObligationStore, submittedContinuationOutcome, STAGE_CUT_RESOLUTION, REVIEWER_CUT_RESOLUTION } from "./interruptionObligations";
 
 function pipelineOwner(conversationId: string, registry?: AgentRegistry) {
@@ -74,6 +72,7 @@ async function notifyLimitedConversation(registry: AgentRegistry, conversation: 
   if (!project) return;
   const accounts = engine === "claude" ? await listClaudeAccountsAsync() : listCodexAccounts();
   const label = accounts.find(item => item.id === generation.accountId)?.label ?? engine + " account";
+  if (registry.conversation(conversation.id)?.generations.at(-1)?.id !== generation.id) return;
   const at = reset ?? accountQuotaVerdict(registry.quotaObservations(engine), generation.accountId, Date.now(), generation.launchProfile.model).resetsAt;
   const title = generation.launchProfile.title?.slice(0, 140) || "Conversation " + conversation.id.slice(-8);
   await queueUsageLimit(project, incident, usageLimitDetail(title, label, at));
@@ -107,39 +106,49 @@ const shared = process as typeof process & { __llvAccountGuardPasses?: WeakMap<A
 const passes = shared.__llvAccountGuardPasses ??= new WeakMap<AgentRegistry, GuardPassState>();
 export const ACCOUNT_GUARD_FALLBACK_MS = 30_000;
 
+export type GuardSamples = Record<"codex" | "claude", ReturnType<AgentRegistry["quotaObservations"]>>;
+type GuardHosts = readonly { key: SessionKey; host: EngineHost }[];
+
 async function runAccountCreditGuard(registry: AgentRegistry,
-  hosts: readonly { key: SessionKey; host: EngineHost }[],
+  readHosts: GuardHosts | ((samples: GuardSamples) => GuardHosts),
   stop: (key: SessionKey, host: EngineHost) => Promise<boolean>,
-  operatorStopped: (conversationId: string, since: string) => Promise<boolean>,
-  _resumeCurrent: (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>): Promise<void> {
+  operatorStopped: (conversationId: string, since: string) => Promise<boolean>): Promise<void> {
   const state = passes.get(registry)!;
   const store = state.store;
-  const blockedAccounts = new Set(registry.quotaObservations("codex")
-    .filter(row => accountCreditGuardBlock("codex", row.accountId, row.limits)).map(row => row.accountId));
-  const stops = await Promise.allSettled([...hosts.map(async item => {
-    if (item.key.engine !== "codex" || blockedAccounts.size === 0) return;
+  const samples = { codex: registry.quotaObservations("codex"), claude: registry.quotaObservations("claude") };
+  const hosts = typeof readHosts === "function" ? readHosts(samples) : readHosts;
+  const stops = await Promise.allSettled(hosts.map(async item => {
+    const engine = item.key.engine;
+    if (engine !== "codex" && engine !== "claude") return;
     const entry = registry.hostEntry(item.key);
     if (!entry?.artifactPath) return;
     const conversation = registry.conversationForPath(entry.artifactPath);
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation || generation.id !== item.key.sessionId) return;
-    if (!generation.accountId || !blockedAccounts.has(generation.accountId)) return;
-    /* Turbo's paid-credit approval covers this project's conversations on the named accounts only. */
-    if (turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, generation.launchProfile), generation.accountId)) return;
+    const accountId = generation.accountId;
+    if (!accountId) return;
+    const blocked = (readings: typeof samples.codex) =>
+      accountQuotaVerdict(readings, accountId, Date.now(), generation.launchProfile.model).capacity === "exhausted"
+      && !(engine === "codex" && turboCreditExemptFor(conversationProjectKey(conversation.projectOwnership, generation.launchProfile), accountId));
+    if (!blocked(samples[engine])) return;
     const owner = pipelineOwner(conversation.id, registry);
     if (owner && openRuntimeSwitch(owner.attempt)) return;
     const reviewer = registry.conversationMemberships(conversation.id).some(membership => membership.kind === "flow" && membership.role === "reviewer");
     const seat = activeOrchestratorSeats().find(item => item.conversationId?.startsWith("conversation_")
       && registry.canonicalConversationId(item.conversationId as ViewerConversationId) === conversation.id);
     const health = await item.host.health().catch(() => null);
-    const stillBlocked = () => accountCreditGuardBlock("codex", generation.accountId, registry.quotaObservations("codex").find(row => row.accountId === generation.accountId)?.limits);
+    const stillBlocked = () => {
+      const current = registry.conversation(conversation.id)?.generations.at(-1);
+      return current?.id === generation.id && current.accountId === accountId
+        && registry.hostEntry(item.key)?.claimEpoch === entry.claimEpoch && blocked(registry.quotaObservations(engine));
+    };
     if (!stillBlocked()) return;
     const facts = item.host.agentControlState?.() ?? (health && hostControlFactsFromHealth(health));
     const turnRef = facts ? facts.turnId : checkpointControlFacts(entry.structuredHost).turnId;
     if (!turnRef && (facts ? facts.status !== "active" && facts.status !== "attention" : entry.status !== "live")) return;
-    const { obligation: currentCut } = await store.record({ conversationId: conversation.id, engine: "codex", hostKey: sessionKeyId(item.key), path: generation.path,
+    const { obligation: currentCut } = await store.record({ conversationId: conversation.id, engine, hostKey: sessionKeyId(item.key), path: generation.path,
       owner: health?.pid ? { pid: health.pid, startIdentity: health.processStartIdentity } : entry.structuredHost?.process ?? null,
-      claimEpoch: entry.claimEpoch, turnRef, boundary: "paid-credit-guard", reason: "account-guard",
+      claimEpoch: entry.claimEpoch, turnRef, boundary: "usage-limit", reason: "account-guard",
       checkpoint: { lastEventKind: null, lastEventAt: Date.now() }, seat: seat ? { project: seat.project, seatEpoch: seat.seatEpoch } : null,
       ...(owner?.stage?.kind === "run" ? { answeredBy: STAGE_CUT_RESOLUTION } : reviewer ? { answeredBy: REVIEWER_CUT_RESOLUTION } : {}) });
     // A native directory cursor can move while older pointers are removed.
@@ -157,10 +166,10 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       if (!discharged) break;
     }
     if (!stillBlocked()) return;
-    if (!await stop(item.key, item.host)) throw new Error("paid-credit guard could not confirm host termination");
-  })]);
+    if (!await stop(item.key, item.host)) throw new Error("usage guard could not confirm host termination");
+  }));
   const failures = stops.filter((result): result is PromiseRejectedResult => result.status === "rejected");
-  if (failures.length) throw new AggregateError(failures.map(result => result.reason), "paid-credit guard termination remains pending");
+  if (failures.length) throw new AggregateError(failures.map(result => result.reason), "usage guard termination remains pending");
   const { obligations: page, nextCursor, acknowledge } = await store.scanPage();
   for (const obligation of page) {
     if (obligation.reason !== "account-guard") continue;
@@ -193,7 +202,8 @@ async function runAccountCreditGuard(registry: AgentRegistry,
     const entry = registry.hostEntry(obligation.hostKey);
     if (entry && entry.status !== "dead" && entry.status !== "unhosted") continue;
     if (!pipelineOwner(conversation.id, registry) && !obligation.seat) {
-      await notifyLimitedConversation(registry, conversation, obligation.id);
+      const key = obligation.turnRef ? JSON.stringify([conversation.id, generation.id, obligation.turnRef]) : obligation.id;
+      await notifyLimitedConversation(registry, conversation, key);
     }
     await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(),
       resolution: "usage limit reached, explicit continuation required" });
@@ -202,10 +212,9 @@ async function runAccountCreditGuard(registry: AgentRegistry,
   state.cursor = nextCursor ?? "";
 }
 
-type GuardHosts = Parameters<typeof runAccountCreditGuard>[1];
-export function enforceAccountCreditGuard(registry: AgentRegistry, hosts: GuardHosts | (() => GuardHosts),
+export function enforceAccountCreditGuard(registry: AgentRegistry, hosts: Parameters<typeof runAccountCreditGuard>[1],
   stop: Parameters<typeof runAccountCreditGuard>[2], operatorStopped: Parameters<typeof runAccountCreditGuard>[3],
-  resumeCurrent: Parameters<typeof runAccountCreditGuard>[4], options: { onlyIfChanged?: boolean; now?: number } = {}): Promise<void> {
+  options: { onlyIfChanged?: boolean; now?: number } = {}): Promise<void> {
   let state = passes.get(registry);
   const directory = interruptionObligationDirectory(registry.filename);
   if (!state) {
@@ -222,7 +231,7 @@ export function enforceAccountCreditGuard(registry: AgentRegistry, hosts: GuardH
     && state.hosts === hostToken && now < state.fallbackAt) return Promise.resolve();
   const current = state;
   const work = withViewerOperation("controller.account-credit-guard", () =>
-    runAccountCreditGuard(registry, typeof hosts === "function" ? hosts() : hosts, stop, operatorStopped, resumeCurrent));
+    runAccountCreditGuard(registry, hosts, stop, operatorStopped));
   current.running = work.then(() => {
     // Remember the revision that was actually inspected. Changes during any
     // await stay dirty, including a cut or receipt this pass wrote itself.

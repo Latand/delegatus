@@ -93,7 +93,7 @@ test.each([99, 100])("the real runtime stop pass honors and rechecks the account
   const health = f.host.health.bind(f.host);
   f.host.health = async () => ({ ...await health(), status: "active", activeTurnRef: "paid-turn" });
   let stops = 0;
-  const run = () => enforceAccountCreditGuard(f.registry, [{ key: f.key, host: f.host }], async () => { stops++; return false; }, async () => false, async () => null);
+  const run = () => enforceAccountCreditGuard(f.registry, [{ key: f.key, host: f.host }], async () => { stops++; return false; }, async () => false);
   try {
     setCodexAccountSpendCredits(a.id, true);
     await run();

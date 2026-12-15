@@ -23,7 +23,8 @@ import { spawnDiagnosticErrorForRegistry } from "@/lib/agent/spawnDiagnostics";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { assertPipelineTurnAllowed, enforceAccountCreditGuard, observeUsageLimit, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
+import { modelTierWindows } from "@/lib/types";
+import { type GuardSamples, assertPipelineTurnAllowed, enforceAccountCreditGuard, observeUsageLimit, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
@@ -1908,8 +1909,11 @@ export async function bindStructuredDeliveryQueue(
   let diagnosedGuard: Promise<void> | null = null;
   let nextGuardLogAt = 0;
   let suppressedGuardFailures = 0;
-  const guardHosts = () => {
-    if (!registry.quotaObservations("codex").some(row => accountCreditGuardBlock("codex", row.accountId, row.limits))) {
+  const guardHosts = (samples: GuardSamples) => {
+    const atLimit = (engine: "claude" | "codex") => samples[engine].some(row =>
+      row.limitReached || accountCreditGuardBlock(engine, row.accountId, row.limits)
+      || [row.limits?.session, row.limits?.weekly, ...modelTierWindows(row.limits)].some(window => window && window.usedPercent >= 100));
+    if (!atLimit("codex") && !atLimit("claude")) {
       guardHostPage.reset();
       return [];
     }
@@ -1922,16 +1926,7 @@ export async function bindStructuredDeliveryQueue(
     guardHosts,
     async (key, host) => hosts.get(sessionKeyId(key)) === host
       && (await state.terminateActiveHost?.(key) ?? false),
-    (id, since) => hasRuntimeSwitchKill(client, id, since, [], true), async request => {
-      const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
-      const authorize = () => {
-        if (stopped || state.activeQueue !== queue) throw new StructuredSendRefusedError("delivery controller changed during credit-guard recovery");
-      };
-      const authorizeRecovery = () => { authorize(); request.recoveryAuthorityGuard?.(); };
-      return enqueueStructuredMessage({ ...request, admissionGuard: authorize, recoveryAuthorityGuard: authorizeRecovery }, { enabled: () => true,
-        registry: () => registry, client: () => client, recover: dependencies.recover, kick: requestDrain,
-        authorizeDispatch: authorizeRecovery, interruptionContinuation: true });
-    }, { onlyIfChanged: onlyIfChanged && !guardHostPage.pending }).finally(() => {
+    (id, since) => hasRuntimeSwitchKill(client, id, since, [], true), { onlyIfChanged: onlyIfChanged && !guardHostPage.pending }).finally(() => {
       guarding = null;
       if (guardHostPage.pending && !stopped && state.activeQueue === queue) scheduleDrain();
     });

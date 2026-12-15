@@ -562,12 +562,8 @@ export interface SeatTickSources {
       the panel itself reads. Absent: none. Null: read skipped or unavailable. */
   workerAsks?: (project: string, seatConversationId?: string, pauses?: SeatAgendaPauses) => Promise<readonly SeatTickWorkerAskInput[] | import("./types").SeatTickAgendaInput | null>;
   seatTurnOutcome?: (conversationId: string) => Promise<SeatTurnOutcome | null>;
-  /** `rotate` is the seat command's rotation, supplied by the tick controller
-      so the quota module never imports the seat command graph itself. */
-  recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
-    reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
-    ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+  /** A quota cut retains the current seat and its unanswered request. */
+  recoverQuota?: typeof recoverSeatQuotaFromTick;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;

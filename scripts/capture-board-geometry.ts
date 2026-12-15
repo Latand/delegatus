@@ -2902,20 +2902,12 @@ async function seedAccounts(project: string): Promise<void> {
     engine: "claude" as const, accountId, authenticated: true, authCheckedAt: at, observedAt: at, bootId: "capture", provenance: live,
     limits: { session: window(session, 3, 300), weekly: window(weekly, 90, 10_080), plan, capturedAt: nowS },
   });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [claude("default", 34, 61, "max"), claude(claudeB.id, 12, 28, "max"), claude(claudeC.id, 71, 88, "pro")],
-    signature: null, bootId: "capture", now: at, minimumGapMs: 60_000,
-  });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([claude("default", 34, 61, "max"), claude(claudeB.id, 12, 28, "max"), claude(claudeC.id, 71, 88, "pro")]);
+  agentRegistry().recordQuotaObservations([{
       engine: "codex", accountId: "default", authenticated: true, authCheckedAt: at, observedAt: at, bootId: "capture", provenance: live,
       limits: { session: window(22, 2, 300), weekly: window(47, 70, 10_080), plan: "pro", capturedAt: nowS },
       resetCredits: { availableCount: 0, expiresAt: null },
-    }],
-    signature: null, bootId: "capture", now: at, minimumGapMs: 60_000,
-  });
+    }]);
   for (const [engine, accountId] of [["claude", "default"], ["claude", claudeB.id], ["codex", "default"]] as const) {
     const result = bindAccountToProject(engine, accountId, project);
     if (!result.ok) throw new Error(`binding ${engine} ${accountId} to the project failed: ${result.code}`);

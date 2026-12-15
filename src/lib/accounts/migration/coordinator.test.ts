@@ -2939,7 +2939,7 @@ describe("explicit conversation switches", () => {
     const settled = store.conversation(reseated.id)!;
     expect(settled.migration?.phase).toBe("committed");
     expect(store.snapshot().migrationIntents[settled.migration!.intentId]).toMatchObject({ scope: "conversation", state: "complete" });
-    /* One thread moved: engine auto-balance stays free to act. */
+    /* A conversation switch leaves legacy engine policy untouched. */
     const policy = store.autoBalancePolicy("codex");
     expect(policy.cooldownUntil).toBeNull();
     expect(policy.lastOutcome).toBeNull();
@@ -2963,7 +2963,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
   function committedPair(store: AgentRegistry, names: [string, string]) {
     store.reconcileConversations(names.map((name) => observation(`/${name}.jsonl`, "a", "idle")));
     const conversations = names.map((name) => store.conversationForPath(`/${name}.jsonl`)!);
-    store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId: `lanes-${names.join("-")}`, expectedRevision: store.engineRouting("codex").revision });
+    for (const row of conversations) store.requestConversationReseat(row.id, "b");
     return conversations;
   }
 

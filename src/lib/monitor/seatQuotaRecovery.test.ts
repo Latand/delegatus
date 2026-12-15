@@ -9,7 +9,6 @@ import os from "node:os";
 import path from "node:path";
 import { recoverSeatQuota, readSeatQuotaControlPage, readSeatQuotaObligation, seatQuotaDispatchGuard, type SeatQuotaObservation, type SeatQuotaRecoveryPorts } from "./seatQuotaRecovery";
 import { setAgentRegistryForTests } from "@/lib/agent/registry";
-import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
 import { RegistryTransactionError } from "@/lib/agent/registryTransaction";
 import { SeatTickWork } from "./seatTickWork";
 
@@ -29,14 +28,11 @@ function harness() {
       terminalProviderMessage: { ts: CUT, text: "You've hit your session limit", errorClass: "rate_limit", usageLimit: { resetsAt: RESET / 1000 } } },
     request: { operationId: "original-operation", clientMessageId: "original-submission", createdAt: new Date(CUT - 1000).toISOString() },
     capacity: "exhausted", observedAt: CUT, resetsAt: RESET / 1000 };
-  const sent: StructuredMessageRequest[] = [];
-  const h = { seat: seat as typeof seat | null, observation, now: CUT + 1, stopped: false, held: false, current: true, sent,
-    observeHook: undefined as (() => void) | undefined, controlHook: undefined as (() => void) | undefined };
+  const h = { seat: seat as typeof seat | null, observation, now: CUT + 1, held: false, current: true,
+    observeHook: undefined as (() => void) | undefined };
   const ports: SeatQuotaRecoveryPorts = {
     now: () => h.now, seat: () => h.seat, held: () => h.held, current: () => h.current,
     observe: async () => { h.observeHook?.(); return h.observation; },
-    stopped: async () => { h.controlHook?.(); return h.stopped; },
-    send: async (request, eligible) => { if (await eligible()) sent.push(request); },
   };
   return { h, ports, recover: () => recoverSeatQuota("fixture", ports), read: () => readSeatQuotaObligation("fixture"),
     guard: () => seatQuotaDispatchGuard("fixture", ports) };
@@ -69,7 +65,6 @@ test.each(["recovered", "rotated", "deadline", "permanent"] as const)("quota obs
       expect(await result).toBe(scenario === "recovered");
       expect(calls).toBe(scenario === "recovered" ? 2 : 1);
     }
-    expect(f.h.sent).toEqual([]);
     expect(f.read()?.state ?? null).toBe(scenario === "recovered" ? "owed" : null);
   } finally { work.close(); }
 });
@@ -77,8 +72,6 @@ test.each(["recovered", "rotated", "deadline", "permanent"] as const)("quota obs
 
 test("a quota cut retains the original request across ticks and reset without rotation or dispatch", async () => {
   const f = harness();
-  let rotations = 0;
-  f.ports.rotate = async () => { rotations++; throw new Error("unexpected rotation"); };
   expect(await f.recover()).toBe(true);
   const original = f.read();
   expect(original?.state).toBe("owed");
@@ -87,8 +80,6 @@ test("a quota cut retains the original request across ticks and reset without ro
   f.h.observation.observedAt = f.h.now;
   expect(await f.recover()).toBe(true);
   expect(f.read()).toEqual(original);
-  expect(f.h.sent).toEqual([]);
-  expect(rotations).toBe(0);
   await expect(f.guard()).rejects.toThrow("Explicit continuation");
   f.h.observation.evidence.externalPromptAfterCut = true;
   expect(await f.recover()).toBe(false);
@@ -99,7 +90,6 @@ test("high utilization alone never rotates the seat", async () => {
   const f = harness();
   f.h.observation.evidence = { turn: "terminal", message: null };
   f.h.observation.usedPercent = 99;
-  f.ports.rotate = async () => { throw new Error("unexpected rotation"); };
   expect(await f.recover()).toBe(false);
   expect(f.read()).toBeNull();
 });

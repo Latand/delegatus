@@ -1510,13 +1510,6 @@ function tickAccounting(filename: string, project: string): SeatTickAccounting {
   return guardedSeatTickPort(new SeatTickAccounting(filename, project), "accounting");
 }
 
-/** The quota path's rotation port. This controller already loads the seat
- * command module lazily; the quota module, which the runtime delivery
- * controller imports, must not reference it at all. */
-const quotaSeatRotation: typeof executeOrchestratorRotation = async (...args) =>
-  (await import("@/lib/orchestrator/seatCommand")).executeOrchestratorRotation(...args);
-const reconcileQuotaPendingRotation = async (project: string, admission?: Pick<import("@/lib/orchestrator/seatCommand").SeatLaunchAdmission, "replacementHold">) =>
-  (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project, undefined, admission);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
 const SEAT_QUOTA_WAIT = "Orchestrator stopped at its usage limit.";
 
@@ -2610,8 +2603,8 @@ async function check(
   let quotaDiagnostic: string | null = null;
   let quotaReason: SeatQuotaWaitReason = "capacity";
   const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
-  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
-    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+  try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical,
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }); }
   catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
@@ -2836,7 +2829,9 @@ async function check(
       const result = await deliverWake({ conversationId: recipient.conversationId!, path: recipient.path!, pid: null, images: [],
         clientMessageId, text, policy: "queue", origin: delegatusMessageOrigin("seat-tick", canonical),
         admissionGuard: guard, recoveryAuthorityGuard: guard });
-      return wakeReached(result);
+      // A durable structured operation owns further delivery and any seat handoff.
+      // Re-submitting it on each tick could reach both sides of a rotation.
+      return wakeReached(result) || (result.ok && result.structured === true && !!result.operationId);
     });
   }
 

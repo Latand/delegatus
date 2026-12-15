@@ -17,14 +17,13 @@ import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import type { executeOrchestratorRotation, SeatLaunchAdmission } from "@/lib/orchestrator/seatCommand";
 import { seatLaunchNeverDispatched, type OrchestratorSeat } from "@/lib/orchestrator/seatRecords";
 import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "@/lib/pipelines/durableEvidence";
 import { classifyProviderCondition } from "@/lib/pipelines/providerConditions";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
-import { idleContinuationDeliveryRetryEvidence, type StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
+import { idleContinuationDeliveryRetryEvidence } from "@/lib/runtime/structuredMessageDelivery";
 import { StructuredDispatchDeferredError, StructuredSendRefusedError } from "@/lib/runtime/engineHost";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "@/lib/runtime/recoveryNotices";
@@ -72,18 +71,11 @@ export interface SeatQuotaRecoveryPorts {
   now(): number;
   seat(project: string): Seat | null;
   observe(project: string, seat: Seat, cutAt?: number): Promise<SeatQuotaObservation | null>;
-  stopped(conversationId: string, since: string, cursor: number, through?: number): Promise<boolean | { stopped: boolean; cursor: number; complete: boolean; through?: number }>;
   current(observation: SeatQuotaObservation): boolean;
-  send(request: StructuredMessageRequest, eligible: () => Promise<boolean>): Promise<void>;
   held(project: string): boolean;
   delivery?(row: SeatQuotaObligation): "absent" | "pending" | "delivered" | "failed" | "unknown"
     | Promise<"absent" | "pending" | "delivered" | "failed" | "unknown">;
-  rotate?: typeof executeOrchestratorRotation;
-  reconcilePendingRotation?(project: string, admission?: Pick<SeatLaunchAdmission, "replacementHold">): Promise<void>;
-  /** Wait, bounded by the tick, for the launch a rotation dispatched under
-      this key to settle; {@link awaitQuotaLaunchSettlement} by default. */
-  awaitLaunch?(clientRequestId: string): Promise<void>;
-  reportRotationWait?(detail: string, reason: SeatQuotaWaitReason): void;
+  reportLimit?(detail: string, reason: SeatQuotaWaitReason): void;
 }
 
 /** Retained stop intents are read incrementally, at most one native page. */
@@ -411,22 +403,19 @@ export async function recoverSeatQuota(project: string, ports = defaultSeatQuota
     }
     const accounts = observation?.engine === "claude" ? await listClaudeAccountsAsync() : listCodexAccounts();
     const label = accounts.find(account => account.id === row?.accountId)?.label ?? "selected account";
-    ports.reportRotationWait?.(usageLimitDetail("Orchestrator", label, row.resetsAt), "capacity");
+    ports.reportLimit?.(usageLimitDetail("Orchestrator", label, row.resetsAt), "capacity");
     return true;
   }
   return !!observation && cut(observation) !== null && cut(observation) !== row?.cutAt;
 }
 
-export function recoverSeatQuotaFromTick(project: string, rotate: typeof executeOrchestratorRotation,
-  reportRotationWait?: SeatQuotaRecoveryPorts["reportRotationWait"],
-  ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts(),
-  reconcilePendingRotation?: SeatQuotaRecoveryPorts["reconcilePendingRotation"]): Promise<boolean> {
-  return recoverSeatQuota(project, { ...ports, rotate, reportRotationWait, reconcilePendingRotation });
+export function recoverSeatQuotaFromTick(project: string,
+  reportLimit?: SeatQuotaRecoveryPorts["reportLimit"],
+  ports: SeatQuotaRecoveryPorts = defaultSeatQuotaRecoveryPorts()): Promise<boolean> {
+  return recoverSeatQuota(project, { ...ports, reportLimit });
 }
 
-
-export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
-  rotate?: typeof executeOrchestratorRotation): SeatQuotaRecoveryPorts {
+export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient): SeatQuotaRecoveryPorts {
   const registry = agentRegistry();
   const seatFor = (project: string): Seat | null => {
     const authority = orchestratorSeatForOrUnknown(project);
@@ -436,7 +425,6 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
       ? { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, designatedAt: seat.designatedAt } : null;
   };
   return {
-    rotate,
     now: Date.now, seat: seatFor, held: project => !!activeDrain()
       || !effectiveSeatTickSettings(readSeatTickSettings(project), Date.now(), 3_600_000).enabled,
     observe: async (project, seat, cutAt) => {
@@ -529,15 +517,6 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
             && (!fresh || liveFreshObservation(sample, Date.now()));
         } };
     },
-    stopped: async (conversationId, since, cursor, through) => {
-      const client = clientFor();
-      if (!client) throw new Error("runtime control evidence unavailable");
-      // The existing retained stop intents survive receipt compaction. Advance
-      // one durable page per check instead of re-reading global stop history.
-      const watermark = through ?? (await client.readSnapshot!("metadata")).snapshotSeq;
-      if (!Number.isSafeInteger(watermark) || watermark < cursor) throw new Error("seat quota control watermark unavailable");
-      return readSeatQuotaControlPage(client, conversationId, since, cursor, watermark);
-    },
     current: observation => observation.stillCurrent?.() === true
       && (observation.transcriptVerified === false || stageTurnEvidenceCurrent(observation.evidence) === true),
     delivery: async row => {
@@ -554,6 +533,5 @@ export function defaultSeatQuotaRecoveryPorts(clientFor = runtimeHostClient,
       }
       return admission.state === "delivered" ? "delivered" : "pending";
     },
-    send: async () => { throw new StructuredSendRefusedError("Explicit continuation required"); },
   };
 }

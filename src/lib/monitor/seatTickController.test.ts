@@ -3095,3 +3095,12 @@ test("seat tick delivers one limit notice per incident and retains the delivery 
   expect(notices(ready)).toHaveLength(2);
   expect(notices(ready)[1]!.text).not.toContain("Reset at");
 });
+
+test("a queued limit notice belongs to its durable operation across later ticks", async () => {
+  const seat = { conversationId: CONVERSATION, seatEpoch: 7, path: "seat.jsonl" };
+  const ready = harness({ seat, delivery: { ok: true, structured: true, target: "structured", outcome: "queued", operationId: "limit-operation" } });
+  await queueUsageLimit(PROJECT, "incident-queued", usageLimitDetail("Build", "Main subscription", null));
+  await runSeatTickCheck(PROJECT, ready.deps);
+  await runSeatTickCheck(PROJECT, ready.deps);
+  expect(ready.sent.filter(item => item.clientMessageId?.startsWith("usage-limit-"))).toHaveLength(1);
+});

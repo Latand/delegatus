@@ -628,25 +628,17 @@ export async function seedDemoAccounts(home: string, now: number): Promise<void>
   const window = (usedPercent: number, resetsAfter: number, windowMinutes: number) => ({ usedPercent, resetsAt: nowS + resetsAfter, windowMinutes });
   const observation = (engine: "claude" | "codex", accountId: string) => ({ engine, accountId, authenticated: true, authCheckedAt: at, observedAt: at, bootId: "readme", provenance: live });
 
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [
+  agentRegistry().recordQuotaObservations([
       { ...observation("codex", "default"), limits: { session: window(27, 3 * 3_600 + 1_260, 300), weekly: window(46, 3 * DAY + 5 * 3_600, 10_080), plan: "pro", capturedAt: nowS }, resetCredits: { availableCount: 0, expiresAt: null } },
       { ...observation("codex", codexSide.id), limits: { session: window(4, 4 * 3_600, 300), weekly: window(12, 6 * DAY, 10_080), plan: "plus", capturedAt: nowS }, resetCredits: { availableCount: 0, expiresAt: null } },
-    ],
-    signature: null, bootId: "readme", now: at, minimumGapMs: 60_000,
-  });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [
+    ]);
+  agentRegistry().recordQuotaObservations([
       {
         ...observation("claude", "default"),
         limits: { session: window(38, 2 * 3_600 + 600, 300), weekly: window(52, 4 * DAY + 2 * 3_600, 10_080), flagship: { ...window(61, 4 * DAY + 2 * 3_600, 10_080), tier: "opus" }, plan: "max", capturedAt: nowS },
       },
       { ...observation("claude", claudeWork.id), limits: { session: window(9, 4 * 3_600, 300), weekly: window(23, 5 * DAY, 10_080), plan: "max", capturedAt: nowS } },
-    ],
-    signature: null, bootId: "readme", now: at, minimumGapMs: 60_000,
-  });
+    ]);
 }
 
 /**

@@ -1,3 +1,5 @@
+import { deliverUsageLimits } from "@/lib/monitor/usageLimit";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -59,7 +61,7 @@ test.each(["reconciliation", "record", "update"] as const)("guard %s yields whil
       await cuts.update(existing!.obligation.id, { state: "submitted", operationId: "same-continuation" });
       expect(await accountGuardObligationStore(interruptionObligationDirectory(f.registry.filename)).list())
         .toMatchObject([{ id: existing!.obligation.id, state: "submitted", operationId: "same-continuation" }]);
-    } else await enforceAccountCreditGuard(f.registry, [], async () => true, async () => false, async () => null);
+    } else await enforceAccountCreditGuard(f.registry, [], async () => true, async () => false);
     console.info(`[credit guard] contended ${operation} pass ${(performance.now() - started).toFixed(1)} ms, timer progressed: ${fired}`);
     expect(fired).toBe(true);
     await exited;
@@ -80,7 +82,7 @@ test("unchanged guard polls read no settled interruption history", async () => {
     path: f.conversation.generations[0]!.path, owner: null, claimEpoch: null, turnRef: "history", boundary: "restart",
     reason: "viewer-restart", checkpoint: { lastEventKind: null, lastEventAt: null }, seat: null,
     answeredBy: "already continued" }).obligation;
-  const poll = () => enforceAccountCreditGuard(f.registry, [], async () => true, async () => false, async () => null);
+  const poll = () => enforceAccountCreditGuard(f.registry, [], async () => true, async () => false);
   try {
     // Finish the one-time upgrade backfill before measuring steady polls.
     await poll();
@@ -121,7 +123,7 @@ test("the guard persists one cut before attempting to stop its source host", asy
   };
   try {
     for (let pass = 0; pass < 2; pass++) await expect(enforceAccountCreditGuard(f.registry, [{ key: f.key, host: f.host }], stop,
-      async () => { throw new Error("failed termination cannot recover"); }, async () => { throw new Error("failed termination cannot resume"); }))
+      async () => { throw new Error("failed termination cannot recover"); }))
       .rejects.toThrow("termination remains pending");
     expect(keys).toHaveLength(2);
     expect(new Set(keys).size).toBe(1);
@@ -145,7 +147,7 @@ test("guard recovery advances past a page of unreadable receipts to reach health
     }
     let visited = 0;
     for (let pass = 0; pass < 3; pass++) await enforceAccountCreditGuard(f.registry, [], async () => true,
-      async () => { visited++; return true; }, async () => { throw new Error("operator stop cannot resume"); });
+      async () => { visited++; return true; });
     expect(visited).toBe(1);
     const persisted = JSON.parse(fs.readFileSync(path.join(directory, `${cut.id}.json`), "utf8"));
     expect(persisted).toMatchObject({ state: "discharged", resolution: "operator stopped the conversation after the guard" });
@@ -181,7 +183,7 @@ test("a guarded stop discharges every older owed cut in bounded pages before its
           loopTurns,
         });
         return false;
-      }, async () => { continuations++; return false; }, async () => { continuations++; return null; })
+      }, async () => { continuations++; return false; })
         .catch(error => { failure = error; });
     } finally { clearImmediate(progress); }
     expect(atStop).toHaveLength(1);
@@ -195,4 +197,43 @@ test("a guarded stop discharges every older owed cut in bounded pages before its
     expect((failure as AggregateError).errors.map(error => error.message))
       .toEqual(["paid-credit guard could not confirm host termination"]);
   } finally { await f.cleanup(); }
+});
+
+test("a spent subscription stops its active turn and reports once even after a reset", async () => {
+  const f = migrationDeliveryFixture();
+  const at = Date.parse("2026-12-15T10:00:00Z");
+  const clock = spyOn(Date, "now").mockReturnValue(at);
+  try {
+    const sample = (accountId: string, usedPercent: number) => f.registry.recordQuotaObservation({
+      engine: "codex", accountId, authenticated: true, authCheckedAt: new Date(at).toISOString(),
+      observedAt: new Date(at).toISOString(), bootId: "fixture", provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly: { usedPercent, resetsAt: at / 1000 + 60 }, plan: "pro", capturedAt: at / 1000 },
+    });
+    sample("account-a", 100);
+    sample("account-b", 10);
+    const health = f.host.health.bind(f.host);
+    f.host.health = async () => ({ ...await health(), status: "active", activeTurnRef: "limited-turn" });
+    const notices: string[] = [];
+    let stops = 0;
+    const project = conversationProjectKey(f.conversation.projectOwnership, f.conversation.generations[0]!.launchProfile)!;
+    const poll = async () => {
+      await enforceAccountCreditGuard(f.registry, stops ? [] : [{ key: f.key, host: f.host }], async () => {
+        stops++;
+        f.registry.upsert({ ...f.registry.hostEntry(f.key)!, status: "dead", structuredHost: null });
+        return true;
+      }, async () => false);
+      await deliverUsageLimits(project, async (_key, text) => { notices.push(text); return true; });
+    };
+    await poll();
+    await poll();
+    clock.mockReturnValue(at + 120_000);
+    sample("account-a", 1);
+    await poll();
+    expect(stops).toBe(1);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("2026-12-15T10:01:00.000Z");
+    expect(f.registry.conversation(f.conversation.id)?.generations).toHaveLength(1);
+    expect(f.registry.conversation(f.conversation.id)?.migration).toBeNull();
+    expect(fs.existsSync(f.conversation.generations[0]!.path)).toBe(true);
+  } finally { clock.mockRestore(); await f.cleanup(); }
 });
