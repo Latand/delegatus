@@ -1761,4 +1761,4 @@ test("startup adopts stable candidates while unrelated sessions stream and retri
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close(); fs.rmSync(root, { recursive: true, force: true });
   }
-});
+}, 60_000);

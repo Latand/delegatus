@@ -2247,7 +2247,8 @@ async function readCheckpointedStartupRuntime(
       const read = await client.startupSessionEvidence!([conversationId], { ...startupRuntimeReadOptions(), includeEvidence: true });
       if (!read || read.generation !== witness.generation) return;
       checkpoint.sessions.set(conversationId, { stamp: read.sessions[0]!, evidence: read.evidence ?? null });
-      onProgress?.(++completed, conversationIds.length);
+      completed++;
+      onProgress?.(completed, conversationIds.length);
       return;
     }
     const session = await client.readSession!({ conversationId }, startupRuntimeReadOptions());
@@ -2257,7 +2258,8 @@ async function readCheckpointedStartupRuntime(
       conversationId: session.conversationId, host: session.host, turn: session.turn, recentReceipts: session.recentReceipts,
     };
     checkpoint.sessions.set(conversationId, { stamp: stamps.get(conversationId)!, evidence });
-    onProgress?.(++completed, conversationIds.length);
+    completed++;
+    onProgress?.(completed, conversationIds.length);
   }, assertStartupReadActive);
   if (completed !== conversationIds.length) return null;
   const sessions = conversationIds.flatMap(id => {
