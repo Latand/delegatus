@@ -3,21 +3,30 @@ import { decidePrototype, prototypeDelivery, type PrototypeDelivery } from "@/li
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound, withPrototypeState } from "@/lib/prototypeReview/store";
 import { PrototypeError } from "@/lib/prototypeReview/input";
-import { prototypeCopyLine, type PrototypeAnswerMatch } from "@/lib/prototypeReview/telegramAnswer";
+import type { PrototypeRoute } from "@/lib/prototypeReview/telegramAnswer";
 import { prototypeWorld, type PrototypeWorld } from "@/lib/prototypeReview/world";
 
 /** An owner control with the runner's normal lease and cancellation lifetime. */
-export function runPrototypeAnswer(match: PrototypeAnswerMatch, replyTo: string, authorize: () => void,
+export function runPrototypeAnswer(match: PrototypeRoute, replyTo: string, authorize: () => void,
   ports: { world?: PrototypeWorld; delivery?: PrototypeDelivery; telegramUserId?: string } = {}): EphemeralAgentRun {
   let cancelled = false;
   const guard = () => { if (cancelled) throw new Error("cancelled"); authorize(); };
   const started = Date.now();
   const done = Promise.resolve().then(async () => {
     guard();
+    const reply = (text: string) => {
+      guard();
+      return { status: "done" as const, answer: { action: "reply", text, reply_to: replyTo }, durationMs: Date.now() - started, code: null, signal: null };
+    };
+    if (match === "unavailable") return reply("Ця форма недоступна. Відкрийте актуальну форму в Delegatus.");
     const { round } = match;
-    const expected = prototypeCopyLine(round, round.variants[0]?.number);
+    const title = round.title.replace(/#proto-\S+|\bpr_[a-f0-9]+\b|\b[a-f0-9]{8,}\b/gi, "").trim();
+    const form = title ? `форми «${title}»` : "цієї форми";
+    const decided = `Рішення для ${form} уже записано.`;
+    const expired = `Термін дії ${form} минув. Відкрийте актуальну форму в Delegatus.`;
     let text: string;
-    if (match.error !== undefined) text = `Не записав: ${match.error}. Уточніть відповідь одним текстовим reply. Формат: ${expected}`;
+    if ("closed" in match) text = match.closed === "decided" ? decided : expired;
+    else if (match.error !== undefined) text = `Не записав: ${match.error}. Яку відповідь обираєте для ${form}? Дайте відповідь на повідомлення з формою.`;
     else {
       try {
         if (await withPrototypeState(() => decidePrototype({ kind: "operator-in-process", authorize: guard, telegramUserId: ports.telegramUserId }, round.taskId, match.input, ports.world))) {
@@ -38,11 +47,13 @@ export function runPrototypeAnswer(match: PrototypeAnswerMatch, replyTo: string,
           : decision.delivery.state === "sent" ? "Оркестратор отримав його." : "Рішення збережено в Delegatus; стан доставки оркестратору — у вебрев’ю."}`;
       } catch (error) {
         guard();
-        text = `Не записав: ${error instanceof PrototypeError ? error.message : "рішення зараз недоступне"}. Формат: ${expected}`;
+        const reason = error instanceof PrototypeError ? error.message : "рішення зараз недоступне";
+        text = reason === "prototype round is already decided" ? decided
+          : reason === "prototype round is no longer waiting" || reason === "review not found" ? expired
+          : `Не записав рішення для ${form}: ${reason}.`;
       }
     }
-    guard();
-    return { status: "done" as const, answer: { action: "reply", text, reply_to: replyTo }, durationMs: Date.now() - started, code: null, signal: null };
+    return reply(text);
   }).catch(() => ({ status: cancelled ? "cancelled" as const : "failed" as const,
     answer: null, durationMs: Date.now() - started, code: null, signal: null }));
   // Done settles like an agent run even when the lease or authority was revoked.

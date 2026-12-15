@@ -28,7 +28,7 @@ import { ownerHandoffEvidence, ownerRelayAuthorized, liveOwnerRelayRequest, owne
 import { ownerForwardContext } from "./ownerForward";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
-import { matchPrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
+import { routePrototypeAnswer } from "@/lib/prototypeReview/telegramAnswer";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
 import { runOwnerAgent, ownerContinuationPrompt, prepareOwnerPrompt, ownerAnswer, ownerFailureAnswer, ownerFailureCustody, ownerFailureHandoffStatus, type OwnerRunPorts } from "./ownerRun";
@@ -819,7 +819,7 @@ export async function runClaimedRequest(
     const requester = request.input.requester;
     // Non-owner guest delivery stays in the closed, request-local answer profile.
     const ownerMessage = ownerTierFor({ ownerTier: true }, request);
-    let prototypeMatch: Promise<ReturnType<typeof matchPrototypeAnswer>> | undefined;
+    let prototypeMatch: Promise<ReturnType<typeof routePrototypeAnswer>> | undefined;
     const ownerPrototype = () => prototypeMatch ??= (async () => {
       if (!ownerMessage) return null;
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
@@ -827,12 +827,13 @@ export async function runClaimedRequest(
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
       const trigger = request.input.conversation.find(message => message.id === ownerMessage.messageId);
       const parent = request.input.conversation.find(message => message.id === trigger?.reply_to && message.author.self);
-      const match = matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
-      if (match || !trigger?.reply_to) return match;
+      const match = routePrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
+      if (!trigger?.reply_to || (match && match !== "unavailable")) return match;
       const context = await resolveOwnerOutboundContext(request, ownerMessage, relay).catch(() => null);
       const localParent = context?.resolution === "explicit_parent" && context.origins[trigger.reply_to] === "review"
         ? context.conversation.find(message => message.id === trigger.reply_to)?.text : undefined;
-      return localParent ? matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) : null;
+      return localParent === undefined ? match
+        : routePrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) ?? "unavailable";
     })();
     const elevationSettings = () => target.ownerTier || target.requesters || recovery ? readRelayStore() : null;
     const matchingElevation = (current: ReturnType<typeof elevationSettings>) => {
@@ -894,7 +895,10 @@ export async function runClaimedRequest(
         answer: { action: "reply", text: reply.text, reply_to: reply.message,
           ...(caps?.rich ? { format: "plain", buttons: [], attachments: [] } : {}) } });
     }
-    if (dmTrigger) {
+    // Both task commands and an open project question can consume a private
+    // reply. Resolve its form first, including a locally recovered parent.
+    const prototype = await ownerPrototype();
+    if (!prototype && dmTrigger) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       if (!leaseHeld()) return await finish(declined(leaseId, "busy"));
       const answer = await answerDmTask(relay, request, dmTrigger, caps!, deadline.at, leaseHeld);
@@ -903,7 +907,7 @@ export async function runClaimedRequest(
     }
     // The owner's reply to «which project?» hands the earlier request over
     // itself, before any agent or intent probe reads the message.
-    if (!recovery && openProjectQuestion(relay, request)) {
+    if (!prototype && !recovery && openProjectQuestion(relay, request)) {
       const leaseHeld = () => acked && !leaseUnavailable && !releaseRequested && !activeDrain() && Date.now() < deadline.at;
       const answer = leaseHeld() ? await answerProjectFollowUp(relay, request, caps!, leaseHeld) : null;
       if (answer) {
@@ -926,7 +930,6 @@ export async function runClaimedRequest(
     const earlyMemberDecline = memberDecline();
     if (earlyMemberDecline) return await finish(earlyMemberDecline);
     const profile = answerProfileFor(requester);
-    const prototype = await ownerPrototype();
     const prototypeGrant = prototype && requesterEntries(relay, target).find(entry => entry.kind === "paired-owner"
       && entry.source === "earlier-switch" && canonicalRelayProject(entry.project) === canonicalRelayProject(target.project));
     // Settings can change while the transport starts and waits for a heartbeat.
@@ -1584,7 +1587,7 @@ export async function runClaimedRequest(
       if (!launchedRun) throw new Error("external relay launch unavailable");
       // Record launched children and authenticated owner controls. The profile
       // identifies prototype decisions that used no agent or account capacity.
-      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype ? { prototype: prototype.round.id } : {}) } : profile);
+      if ((launchedRun.pid || owner || usingCloud) && !recorder?.begun) recorder?.begin(usingCloud ? "codex-cloud" : target.engine, target.model, owner ? { ...profile, owner: true, ...(prototype && prototype !== "unavailable" ? { prototype: prototype.round.id } : {}) } : profile);
       await changeRunAsync(requestId, (current) => ({
         ...current,
         childPid: launchedRun.pid,

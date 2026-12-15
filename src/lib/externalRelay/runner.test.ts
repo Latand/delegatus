@@ -374,7 +374,7 @@ for (const scenario of ["references", "lease-lost", "revoked", "revoked-with-two
   } finally { await server.close(); }
 });
 
-for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} text follows the ordinary relay path`, async () => {
+for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "superseded"] as const) test(`prototype ${scenario} leaves decisions intact and only members use ordinary routing`, async () => {
   const round = telegramRound();
   const held = telegramTask([round]);
   if (scenario === "decided") round.decision = { chosen: [1], comment: "Earlier", at: round.createdAt,
@@ -395,8 +395,11 @@ for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "su
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_ordinary" } }; },
         observe: async () => ({ state: "ended", finalText: relayReply("Normal") }), stop: async () => {}, pollMs: 5 },
     });
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Normal" } });
-    expect(launches).toBe(scenario === "member" || scenario === "owner-off-unknown" ? 0 : 1);
+    const expected = scenario === "member" ? "Normal"
+      : scenario === "decided" ? `Рішення для форми «${round.title}» уже записано`
+      : scenario === "superseded" ? `Термін дії форми «${round.title}» минув` : "Ця форма недоступна";
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining(expected) } });
+    expect(launches).toBe(0);
     expect(JSON.stringify(loadTasks())).toBe(before);
   } finally { await server.close(); }
 });

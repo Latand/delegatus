@@ -1356,6 +1356,56 @@ async function refusedForProject(sender: ReturnType<typeof actor>, chat = questi
 }
 const caps = { rich: false, plainMax: 1000 };
 
+test("private form replies leave an earlier project question open, even when the form names a project", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { openProjectQuestion } = await import("@/lib/externalRelay/ownerProjectQuestion");
+  const { telegramRound, telegramTask } = await import("@/lib/prototypeReview/telegram.fixture");
+  const { prototypeCopyLine, prototypeReference } = await import("@/lib/prototypeReview/telegramAnswer");
+  const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
+  await questionProjects();
+  const sender = actor(undefined, "builder", "claude", true);
+  actor("project-b");
+  await refusedForProject(sender);
+  dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const directives = await captureDirectives();
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay,
+      origin: server.origin, api_base: `${server.origin}/v1` })) }));
+    const relay = readRelayStore().relays[0]!;
+    const round = telegramRound("private-form");
+    round.title = "Atlas Compose";
+    round.questions![1]!.options.push({ label: "Tablet" });
+    saveTasks([telegramTask([round])]);
+    const parent = { id: "form", text: `🧪 Форма рішення · ${round.title}\n${prototypeReference(round)}`, reply_to: null, self: true, author: "relay" };
+    const send = async (id: string, text: string, reply = true) => {
+      const request = questionWire(id, [...(reply ? [parent] : []), { id, text, reply_to: reply ? parent.id : null }], id,
+        { guest: false, type: "private" });
+      const question = openProjectQuestion(relay, request);
+      expect(question?.requestId).toBe("owner-request");
+      const result = await runClaimedRequest(relay, request, undefined, { leaseWorker: false, command: "/missing-agent" });
+      expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: id } });
+      expect(openProjectQuestion(relay, request)).toEqual(question);
+      expect(directives.sent).toEqual([]);
+      return result?.outcome === "answered" ? result.answer.text : "";
+    };
+    const decision = () => loadTasks()[0]!.prototypeReviews![0]!.decision;
+    for (const clarification of [await send("parent-only", "b"), await send("tag-only", `${prototypeCopyLine(round)}, 2)z`, false)]) {
+      expect(clarification).toContain(round.title);
+      expect(clarification).toContain("?");
+      expect(clarification).not.toMatch(/#|pr_|[a-f0-9]{8}/i);
+    }
+    expect(decision()).toBeUndefined();
+    const edited = `${prototypeCopyLine(round)} , 2)c ,`;
+    expect(await send("edited-copy", edited)).toContain("1a 2c 3a");
+    expect(decision()?.answers?.map(answer => answer.options)).toEqual([[0], [2], [0]]);
+    expect(decision()?.originalReply).toBe(edited);
+    expect(await send("closed-parent", "Fix the Atlas report")).toContain("уже записано");
+    expect(decision()?.originalReply).toBe(edited);
+  } finally { directives.restore(); await server.close(); }
+});
+
 test("a guest owner's project answer hands the earlier request over once, with its own words", async () => {
   const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
