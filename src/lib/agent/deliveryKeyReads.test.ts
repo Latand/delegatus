@@ -7,7 +7,7 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { lookupOriginalSend } from "@/lib/runtime/sendSettlement";
 import { AgentRegistry, compareDeliveryAdmission, DELIVERY_KEY_ROW_LIMIT, deliveryRegistryEntriesForKey, normalizeRegistry } from "./registry";
 import { deliveryPredecessorSelections, openDeliverySelection, registryHasDeliveryPredecessor, registryKeysMatching, registryKeysMatchingBounded, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
-import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { memoryDeliveryEvidence } from "@/lib/memory/deliveryEvidence";
 
 const roots: string[] = [];

@@ -673,7 +673,7 @@ test.each(["path-pending", "starting", "closed", "closed-pending"] as const)("ne
    successor's turn, and the stage settles on the successor's verdict. No host, socket or account is touched. */
 test("a stage conversation switched to another account continues on the message held for the switch and settles on the successor's verdict without the fail edge (#1695 K6c)", async () => {
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
-  const { advanceConversationMigration, reconcileMigrations } = await import("@/lib/accounts/migration/coordinator");
+  const { advanceConversationMigration, recoverConversationDeliveries } = await import("@/lib/accounts/migration/manualSwitch");
   const { preflightCodexSource } = await import("@/lib/accounts/migration/provider");
   const { applyStructuredReconfigure } = await import("@/lib/runtime/structuredReconfigure");
   const { procBackend } = await import("@/lib/proc");
@@ -789,7 +789,7 @@ test("a stage conversation switched to another account continues on the message 
       return "delivered" as const;
     },
   };
-  const tick = () => reconcileMigrations(provider, port, registry, { remapBoardPaths: (project) => boardFor(project), transferBoardPathPlacements: () => {} });
+  const tick = () => recoverConversationDeliveries(provider, port, registry, { remapBoardPaths: (project) => boardFor(project), transferBoardPathPlacements: () => {} });
   await tick();
   await tick();
   expect(delivered).toEqual([{ path: successorPath, operationId: held.command.operationId }]);

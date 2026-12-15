@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import type { AccountContext } from "@/lib/accounts/contracts";

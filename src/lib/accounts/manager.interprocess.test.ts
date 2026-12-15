@@ -17,7 +17,7 @@ const { activeCodexAccountId, createManagedCodexAccount } = await import("./code
 const { activeClaudeAccountId, createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
 const { accountMutationRevisionForTests, withAccountMutationLock } = await import("./accountMutation");
 const { agentRegistry, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
-const { syncCompatibilityRouting } = await import("./migration/controller");
+const { syncCompatibilityRouting } = await import("../maintenance/viewer");
 
 function selfPidNamespace(): string | null {
   try { return fs.readlinkSync("/proc/self/ns/pid"); }
@@ -298,7 +298,7 @@ async function controllerSelectionRace(): Promise<void> {
   const readyPath = path.join(caseDir, "snapshot-ready");
   const releasePath = path.join(caseDir, "snapshot-release");
   const selectorDonePath = path.join(caseDir, "selector-done");
-  const controllerPath = path.join(import.meta.dir, "migration/controller.ts");
+  const controllerPath = path.join(import.meta.dir, "../maintenance/viewer.ts");
   const managerPath = path.join(import.meta.dir, "manager.ts");
   const registryPath = path.join(import.meta.dir, "../agent/registry.ts");
   const env = {

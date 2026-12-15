@@ -4,7 +4,7 @@ import { AgentRegistry, type RegistryConversation } from "@/lib/agent/registry";
 import { buildPipeline, loadPipelines, savePipelines } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { captureProcessIdentity } from "@/lib/processIdentity";
-import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import type { RuntimeHostClient } from "./client";
 import { deliverHeldStructuredMessage } from "./structuredMessageDelivery";
 import { StructuredRecoveryHeldForUpdateError } from "./structuredRecovery";

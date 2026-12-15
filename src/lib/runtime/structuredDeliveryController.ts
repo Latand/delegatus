@@ -23,7 +23,7 @@ import { spawnDiagnosticErrorForRegistry } from "@/lib/agent/spawnDiagnostics";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
-import { assertPipelineTurnAllowed, enforceAccountCreditGuard, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
+import { assertPipelineTurnAllowed, enforceAccountCreditGuard, observeUsageLimit, pipelineRequiresReaderUpgrade } from "./accountCreditGuard";
 import { assertProactiveTaskExecution, proactiveConversationContext, proactiveConversationTaskIds, proactiveTasksRequireDispatchGuard, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
@@ -55,7 +55,7 @@ import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activi
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 
-import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { DELIVERY_RECOVERY_INTERVAL_MS, requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
 import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
@@ -750,7 +750,7 @@ async function publishHostState(
      transition; this wakes the coordinator for the switches nobody owns — an
      engine drain, an active-account reseat — which otherwise wait on a 60s
      poll. */
-  if (turn === "idle" && pendingAccountSwitch(registry, conversationId)) requestAccountMigrationTick();
+  if (turn === "idle" && pendingAccountSwitch(registry, conversationId)) requestDeliveryRecoveryTick();
   const producerKind = runtimeHostKindForEngine(adopted.key.engine);
   const producerKey = [
     "structured-host",
@@ -1176,11 +1176,11 @@ export async function bindStructuredDeliveryQueue(
           progressStore.note(record.operationId, record.conversationId, {
             waitReason: "wake-lost",
             detail: "no delivery pass reached it when due",
-            nextWakeMs: ACCOUNT_MIGRATION_PASS_INTERVAL_MS,
+            nextWakeMs: DELIVERY_RECOVERY_INTERVAL_MS,
           });
           lost = true;
         }
-        if (lost) requestAccountMigrationTick();
+        if (lost) requestDeliveryRecoveryTick();
       },
       coalescesConversation: (conversationId) => isCurrentOrchestratorSeat(
         conversationIdsResolvingTo(registry.readOnlySnapshot(), conversationId as ViewerConversationId)),
@@ -2439,6 +2439,9 @@ export async function bindStructuredDeliveryQueue(
             // losing its alert must never advance the producer cursor.
             if (!policyObserved && entry?.key.engine === "codex" && entry.artifactPath) {
               observeCodexSubagentEvent(registry, entry.artifactPath, next.value);
+            }
+            if (!policyObserved && conversationId && next.value.kind === "turn-ended" && next.value.status === "error") {
+              await observeUsageLimit(registry, conversationId, item.key, next.value.turnId);
             }
             policyObserved = true;
             for (const [index, tail] of pendingTails.entries()) {

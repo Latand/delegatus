@@ -1,8 +1,7 @@
-type MigrationTick = () => Promise<void>;
+type RecoveryTick = () => Promise<void>;
 
-/** How often the account-migration controller runs a pass with nobody asking:
-    the latest a reservation it holds is looked at again. */
-export const ACCOUNT_MIGRATION_PASS_INTERVAL_MS = 60_000;
+/** Fallback interval for reconciling outstanding sends and explicit account changes. */
+export const DELIVERY_RECOVERY_INTERVAL_MS = 60_000;
 
 /** How long one coordinator pass waits for its conversations' lanes before it
     ends; a lane still running keeps its conversation and asks for the next
@@ -14,7 +13,7 @@ export const HELD_DRAIN_PASS_BUDGET_MS = 5_000;
 export const ADVANCEMENT_LEASE_MS = HELD_DRAIN_PASS_BUDGET_MS;
 
 interface ControllerSignalState {
-  tick: MigrationTick | null;
+  tick: RecoveryTick | null;
   scheduled: boolean;
 }
 
@@ -22,19 +21,19 @@ interface ControllerSignalState {
    separate bundle realms. Their shared process object carries the controller
    registration and coalescing state across those evaluations. */
 const signalHost = process as typeof process & {
-  __llvAccountMigrationSignal?: ControllerSignalState;
+  __llvDeliveryRecoverySignal?: ControllerSignalState;
 };
 
-const signal = signalHost.__llvAccountMigrationSignal ??= { tick: null, scheduled: false };
+const signal = signalHost.__llvDeliveryRecoverySignal ??= { tick: null, scheduled: false };
 
-export function registerAccountMigrationTick(tick: MigrationTick): () => void {
+export function registerDeliveryRecoveryTick(tick: RecoveryTick): () => void {
   signal.tick = tick;
   return () => {
     if (signal.tick === tick) signal.tick = null;
   };
 }
 
-export function requestAccountMigrationTick(): void {
+export function requestDeliveryRecoveryTick(): void {
   if (signal.scheduled || signal.tick === null) return;
   signal.scheduled = true;
   queueMicrotask(() => {
@@ -42,7 +41,7 @@ export function requestAccountMigrationTick(): void {
     const tick = signal.tick;
     if (tick === null) return;
     void tick().catch((error) => {
-      console.error("[account migration controller] requested reconciliation failed", error);
+      console.error("[delivery recovery] requested reconciliation failed", error);
     });
   });
 }

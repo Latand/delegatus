@@ -77,7 +77,7 @@ const cases: Array<{ name: string; setup: string; run: string; check: string }> 
   { name: "syncCompatibilityRouting", setup: `${registrySetup}
       const accounts = await import("./codex"); const account = accounts.createManagedCodexAccount("Account B");
       registry.setEngineRouting("codex", account.id);
-      const { syncCompatibilityRouting } = await import("./migration/controller");`,
+      const { syncCompatibilityRouting } = await import("../maintenance/viewer");`,
     run: `await syncCompatibilityRouting(registry);`,
     check: `assert.equal(accounts.activeCodexAccountId(), account.id);` },
   { name: "beginOrchestratorSeatIntent", setup: seatSetup,

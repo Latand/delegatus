@@ -9,7 +9,7 @@ import type { AccountContext } from "./accounts/contracts";
 import { AgentRegistry, setAgentRegistryForTests, type ConversationObservation } from "./agent/registry";
 import { RegistryTransactionError } from "./agent/registryTransaction";
 import { emptyLaunchProfile } from "./accounts/migration/contracts";
-import { drainHeldDeliveries } from "./accounts/migration/coordinator";
+import { drainHeldDeliveries } from "./accounts/migration/manualSwitch";
 import { deliverConversationMessage, migrationDeliveryOutcome, resumeConversation, type DeliveryFailure } from "./delivery";
 import { withConversationActuation } from "./deliveryActuation";
 import { defaultPipelinePorts } from "./pipelines/engine";

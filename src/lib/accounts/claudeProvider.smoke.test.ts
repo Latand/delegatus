@@ -54,7 +54,7 @@ test.skipIf(process.env.LLV_CLAUDE_PROVIDER_SMOKE !== "1")("production host fenc
     const { freshSpecFor, resumeSpecForSession } = await import("@/lib/agent/cli");
     const { claudeStructuredHostOptions } = await import("@/lib/runtime/structuredSpawn");
     const { ClaudeStreamBrokerHost } = await import("@/lib/runtime/claudeStreamBrokerHost");
-    const { claudeQuotaObservation } = await import("./migration/quotaController");
+    const { claudeQuotaObservation } = await import("./quotaSampler");
     const { GET: status } = await import("@/app/api/accounts/claude/[id]/status/route");
     const { NextRequest } = await import("next/server");
     fs.mkdirSync(process.env.LLV_CLAUDE_HOME!, { recursive: true });

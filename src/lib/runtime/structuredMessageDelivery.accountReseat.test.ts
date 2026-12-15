@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, expect, test } from "bun:test";
 
 import { AgentRegistry } from "@/lib/agent/registry";
-import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type SuccessorProviderPort, type TurnState } from "@/lib/accounts/migration/contracts";
 import { projectLaunchConversations } from "@/lib/agent/spawnProjection";
 import type { RuntimeHostClient } from "./client";
@@ -598,47 +598,6 @@ test("a send held behind a busy turn's reseat names the wait for the turn on its
     .toMatchObject({ state: "in-flight", reason: "switch-after-turn" });
 });
 
-test("a live structured send starts an active-account reseat and holds the operator message", async () => {
-  const { registry, conversation } = registryWithConversation();
-  registry.setEngineRouting("codex", "seat-active");
-  const nativeGeneration = conversation.generations.at(-1)!;
-  let commands = 0;
-  let migrationTicks = 0;
-  const client = {
-    readSession: sessionReader(async () => snapshot(conversation.id)),
-    command: async () => {
-      commands += 1;
-      throw new Error("the predecessor host received a fenced message");
-    },
-  } as unknown as RuntimeHostClient;
-
-  const result = await enqueueStructuredMessage({
-    path: artifactPath,
-    conversationId: conversation.id,
-    clientMessageId: "live-account-reseat",
-    text: "continue after migration",
-  }, {
-    enabled: () => true,
-    client: () => client,
-    registry: () => registry,
-    requestMigrationTick: () => { migrationTicks += 1; },
-  });
-
-  expect(result).toMatchObject({ ok: true, structured: true, target: conversation.id, outcome: "held" });
-  expect({ commands, migrationTicks }).toEqual({ commands: 0, migrationTicks: 1 });
-  expect(registry.conversationForPath(artifactPath)).toMatchObject({
-    id: conversation.id,
-    migration: { targetId: "seat-active", phase: "requested" },
-    generations: [{ id: nativeGeneration.id, path: nativeGeneration.path, accountId: "seat-source" }],
-  });
-  expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{
-    clientMessageId: "live-account-reseat",
-    text: "continue after migration",
-    state: "held",
-  }]);
-  expect(Object.values(registry.snapshot().heldDeliveries)).toHaveLength(1);
-});
-
 test("a live continuation keeps an in-flight conversation reseat ahead of active routing", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
   registry.setEngineRouting("claude", "seat-previously-limited");
@@ -889,12 +848,9 @@ test("runtime synchronization without published ownership durably admits a selec
   }]);
 });
 
-test("a matching account keeps the direct structured delivery path", async () => {
+test.each(["seat-source", "other"])("routing to %s keeps direct structured delivery on the source", async route => {
   const { registry, conversation } = registryWithConversation();
-  registry.setEngineRouting("codex", "seat-source");
-  registry.requestConversationMigrationToActiveAccount = (() => {
-    throw new Error("matching-account delivery attempted a migration write");
-  }) as typeof registry.requestConversationMigrationToActiveAccount;
+  registry.setEngineRouting("codex", route);
   let commands = 0;
 
   const result = await enqueueStructuredMessage({

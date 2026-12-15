@@ -14,9 +14,6 @@ import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import * as activity from "@/lib/scanner/activity";
 import { addStructuredRestartConversation, recipientDispatchPipeline, runtimeJournalClient } from "./startupRecipient.fixture";
 import { savePipelines } from "@/lib/pipelines/store";
-import { scheduleInventoryAfterStartup } from "@/lib/accounts/migration/controller";
-import { reconcilePagedMigrationInventory } from "@/lib/accounts/migration/coordinator";
-import type { FileEntry } from "@/lib/types";
 import * as startupStatus from "./startupStatus";
 import { structuredStartupStatus } from "./startupStatus";
 import { STRUCTURED_STARTUP_PASS_DEADLINE_MS } from "./startupWork";
@@ -374,21 +371,9 @@ test.each(["slices", "admission"] as const)("Viewer startup finishes with contin
       }
       return result;
     });
-    const inventory = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
-    const writes = spyOn(inventory, "reconcileConversations");
-    let launch: Promise<void> | undefined;
-    let check: (() => void) | undefined;
     const progress = spyOn(startupStatus, "markStructuredHostStartupProgress").mockImplementation(value => {
       report(value);
       if (!value.membership) return;
-      if (!check) scheduleInventoryAfterStartup(() => {
-        launch = reconcilePagedMigrationInventory(inventory, workers.map(({ artifactPath }) => ({
-          path: artifactPath, engine: "codex", fmt: "codex", cwd: root, parent: null,
-          size: 0, mtime: NOW / 1000, activity: "idle", nativeForkSourceThreadId: null,
-        } as FileEntry)));
-      }, run => { check = run; });
-      else if (clock < 180_000) check();
-      expect(launch).toBeUndefined();
       counts.push(value.membership.completed);
       // Meter the wait between slices so a restart loop reaches the real pass deadline.
       clock += 10_000;
@@ -407,11 +392,7 @@ test.each(["slices", "admission"] as const)("Viewer startup finishes with contin
       expect(registry.spawnReceipt(launchId)?.state).toBe("starting");
       expect(registry.hostEntry({ engine: "codex", sessionId: retirementSession(29) })).toMatchObject({ status: "live", claimEpoch: 3 });
       expect(registry.conversation(workers[29]!.conversation.id)?.turn.state).toBe("busy");
-      check!();
-      await launch;
-      expect(writes.mock.calls.flatMap(([rows]) => rows)).toHaveLength(workers.length);
-      expect(Math.max(...writes.mock.calls.map(([rows]) => rows.length))).toBeLessThanOrEqual(4);
-    } finally { evidence.mockRestore(); progress.mockRestore(); writes.mockRestore(); inventory.close(); peer.close(); }
+    } finally { evidence.mockRestore(); progress.mockRestore(); peer.close(); }
   } finally {
     time.mockRestore(); setSystemTime();
     await bindStructuredDeliveryQueue([], { registry, client: null });

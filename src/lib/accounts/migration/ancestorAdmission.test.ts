@@ -14,7 +14,7 @@ import { emptyLaunchProfile } from "./contracts";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { applyStructuredReconfigure } from "@/lib/runtime/structuredReconfigure";
-import { advanceConversationMigration } from "./coordinator";
+import { advanceConversationMigration } from "./manualSwitch";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { dispatchStructuredControl } from "@/lib/runtime/structuredControls";
 import { applyConversationMigration } from "./conversationCommand";

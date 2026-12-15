@@ -16,7 +16,7 @@ import {
   initializeOperatorSpawnCapabilityAtStartup,
   runIdentityWaveMigrationWithoutBlockingStartup,
   runStructuredHostStartup,
-  scheduleAccountMigrationController,
+  scheduleViewerMaintenance,
   startCurrentReleaseControllers,
   viewerReleaseOwnsTraffic,
 } from "@/lib/viewerInstrumentation";
@@ -487,21 +487,21 @@ test("current release starts flow and pipeline recovery and watchdog while accou
       loadFlowPipelineController: async () => ({
         startFlowPipelineController,
       }),
-      loadAccountMigrationController: async () => {
+      loadViewerMaintenance: async () => {
         starts.push("account-loaded");
-        return { startAccountMigrationController: async () => { starts.push("account"); } };
+        return { startViewerMaintenance: async () => { starts.push("account"); } };
       },
     },
   );
   await Promise.resolve();
 
-  expect(starts).toEqual(["startup"]);
+  expect(starts).toEqual(["startup", "account-loaded"]);
   expect(watchdogs).toHaveLength(1);
   expect(watchdogs[0]!.delayMs).toBe(FLOW_PIPELINE_WATCHDOG_MS);
 
   watchdogs[0]!.callback();
   await Promise.resolve();
-  expect(starts).toEqual(["startup", "watchdog"]);
+  expect(starts).toEqual(["startup", "account-loaded", "watchdog"]);
 });
 
 test("the Telegram report scheduler starts with the release that owns traffic", async () => {
@@ -513,7 +513,7 @@ test("the Telegram report scheduler starts with the release that owns traffic", 
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
     },
   );
@@ -532,7 +532,7 @@ test("automatic host retirement starts with the release that owns traffic, not w
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadStructuredHostRetirement: async () => ({ startStructuredHostRetirement: () => { started.push("host-retirement"); } }),
     },
   );
@@ -550,7 +550,7 @@ test("the seat tick starts with the release that owns traffic — one clock, one
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadSeatTick: async () => ({ startSeatTick: () => { started.push("seat-tick"); return true; } }),
     },
   );
@@ -563,7 +563,7 @@ test("a seat tick that cannot start does not take the other controllers down", a
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadStructuredHostRetirement: async () => ({ startStructuredHostRetirement: () => { started.push("host-retirement"); } }),
       loadSeatTick: async () => { throw new Error("seat state unavailable"); },
     },
@@ -577,9 +577,9 @@ test("a host retirement sweep that cannot start does not take the other controll
     {},
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => {
+      loadViewerMaintenance: async () => {
         started.push("account-loaded");
-        return { startAccountMigrationController: async () => { started.push("account"); } };
+        return { startViewerMaintenance: async () => { started.push("account"); } };
       },
       loadStructuredHostRetirement: async () => { throw new Error("runtime state unavailable"); },
     },
@@ -601,7 +601,7 @@ test("the release that owns traffic re-provisions the Telegram connector without
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
       loadTelegramConnectorBoot: async () => ({
         provisionTelegramConnectorAtStartup: async () => {
@@ -625,7 +625,7 @@ test("a Telegram connector that cannot be provisioned does not take the other co
     { LLV_ACCOUNT_CONTROLLER_DISABLED: "1" },
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => ({ ensureTelegramReportScheduler: () => { started.push("telegram-report"); } }),
       loadTelegramConnectorBoot: async () => { throw new Error("telegram state unavailable"); },
     },
@@ -641,7 +641,7 @@ test("a Telegram scheduler that cannot start does not take the other controllers
     {},
     {
       loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-      loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+      loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
       loadTelegramReportScheduler: async () => { throw new Error("telegram state unavailable"); },
     },
   );
@@ -652,7 +652,7 @@ test("a Telegram scheduler that cannot start does not take the other controllers
 
 test("cold boot enables the controller while readiness receives the first runtime turn", async () => {
   let controllerStarts = 0;
-  scheduleAccountMigrationController(async () => {
+  scheduleViewerMaintenance(async () => {
     controllerStarts += 1;
     const busyUntil = performance.now() + 150;
     while (performance.now() < busyUntil) {
@@ -1128,7 +1128,7 @@ test("the role mapping retirement pass runs with the serving release, first, and
   const started: string[] = [];
   const loaders = (retire: () => unknown) => ({
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipelines"); } }),
-    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+    loadViewerMaintenance: async () => ({ startViewerMaintenance: async () => { started.push("account"); } }),
     loadRoleMappingRetirements: async () => ({ applyRoleMappingRetirements: retire }),
   });
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders(() => { started.push("retire"); return { state: "unchanged" }; }));

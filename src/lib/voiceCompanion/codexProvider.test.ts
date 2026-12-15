@@ -12,7 +12,7 @@ import { CompanionLiveSessions } from "./liveSession";
 import type { LiveProvider } from "./provider";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import type { QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
-import { durableQuotaObservation } from "@/lib/accounts/migration/quotaController";
+import { durableQuotaObservation } from "@/lib/accounts/quotaSampler";
 import { selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
 import { VoiceTimers, voiceTimerStore, voiceTimersFile } from "./voiceTimers";
 

@@ -4,7 +4,6 @@ import { CorruptClaudeAccountsError, InvalidClaudeAccountLabelError, UnknownClau
 import { claudeLoginSupervisor, LIVE_CLAUDE_LOGIN_PHASES } from "@/lib/accounts/claudeLogin";
 import { forgetAccountProjectBindings } from "@/lib/accounts/projectBindings";
 import { AccountArchiveUnavailableError, AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountRemovalBlockers, accountRemovalLiveWork, legacyRemovalResponse, removalErrno, removalResponse } from "@/lib/accounts/removal";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { AccountMutationBusyError, ACCOUNT_STORE_BUSY_MESSAGE, afterAccountMutationAdmission, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -100,7 +99,6 @@ export async function POST(req: NextRequest) {
     if (body.id !== "default") return failure(400, "invalid_request", "Only Main can be restored");
     try {
       await withAccountMutationLockAsync(() => restoreLegacyClaudeAccount(), { caller: "Claude Main restore", holder: "Claude catalog restore" });
-      requestAccountMigrationTick();
       return NextResponse.json({ restored: { id: "default" } });
     } catch (error) {
       if (error instanceof AccountMutationBusyError) return failure(503, "account_store_busy", ACCOUNT_STORE_BUSY_MESSAGE);
@@ -206,13 +204,11 @@ export async function DELETE(req: NextRequest) {
         if (account.kind === "legacy") {
           const retirement = hideLegacyClaudeAccount();
           const bindingsCleared = forgetBindings(account.id);
-          requestAccountMigrationTick();
           return NextResponse.json({ ...legacyRemovalResponse(account.id, account.home, retirement), ...bindingsCleared });
         }
         if (login && LIVE_CLAUDE_LOGIN_PHASES.has(login.phase)) await claudeLoginSupervisor.cancel(login.operationId);
         const removal = await removeManagedClaudeAccountAsync(account.id);
         const bindingsCleared = forgetBindings(account.id);
-        requestAccountMigrationTick();
         return NextResponse.json({ ...removalResponse(account.id, removal), ...bindingsCleared });
       } catch (error) {
         if (error instanceof AccountMutationBusyError) return failure(503, "account_store_busy", ACCOUNT_STORE_BUSY_MESSAGE);

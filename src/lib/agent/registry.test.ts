@@ -1080,12 +1080,12 @@ describe("agent registry", () => {
     const before = store.snapshot();
     store.retireAccount("codex", "work", "default");
     const retired = store.snapshot();
-    store.setAutoBalancePolicy("claude", false, store.autoBalancePolicy("claude").revision);
+    store.setEngineRouting("claude", "unchanged");
 
     store.restoreSnapshot(retired, before);
 
     expect(store.engineRouting("codex").activeAccountId).toBe("work");
-    expect(store.autoBalancePolicy("claude").enabled).toBeFalse();
+    expect(store.engineRouting("claude").activeAccountId).toBe("unchanged");
   });
 
   test("writes receipts and a canonical atomic entry", () => {
@@ -1991,15 +1991,14 @@ describe("agent registry", () => {
     expect(store.conversationForPath("/late-provider-artifact.jsonl")?.id).toBe(source.id);
   });
 
-  test("coalesces durable intents and enforces policy compare-and-set", () => {
+  test("only explicit intents can be coalesced", () => {
     const store = registry();
-    const first = store.upsertMigrationIntent("claude", "a", "auto", "first");
+    expect(() => store.upsertMigrationIntent("claude", "a", "auto", "first")).toThrow("retired");
+    const first = store.upsertMigrationIntent("claude", "a", "manual", "first");
     const latest = store.upsertMigrationIntent("claude", "b", "manual", "second");
     expect(latest.id).toBe(first.id);
     expect(latest.targetId).toBe("b");
     expect(latest.revision).toBe(2);
-    expect(() => store.setAutoBalancePolicy("claude", true, 1)).toThrow("revision is stale");
-    expect(store.setAutoBalancePolicy("claude", true, 0).enabled).toBe(true);
   });
 
   test("normalizes legacy v2 migration fields for restart recovery", () => {
@@ -2262,8 +2261,8 @@ describe("agent registry", () => {
     const intent = store.commitMigrationIntent({
       engine: "codex",
       targetId: "target",
-      origin: "auto",
-      requestId: "auto-before-correlation",
+      origin: "manual",
+      requestId: "manual-before-correlation",
       expectedRevision: store.engineRouting("codex").revision,
       scope: "active",
     });
@@ -2274,15 +2273,14 @@ describe("agent registry", () => {
 
     expect(store.conversationForPath(childPath)?.id).toBe(begun.receipt.conversationId);
     expect(store.conversation(begun.receipt.conversationId)?.migrationOptOut).toMatchObject({ targetId: "target" });
-    const later = store.commitMigrationIntent({
+    expect(() => store.commitMigrationIntent({
       engine: "codex",
       targetId: "target",
       origin: "auto",
       requestId: "auto-after-correlation",
       expectedRevision: store.engineRouting("codex").revision,
       scope: "all",
-    });
-    expect(later.state).toBe("complete");
+    })).toThrow("Automatic account migration has retired");
     expect(store.conversation(begun.receipt.conversationId)).toMatchObject({
       migration: null,
       migrationOptOut: { targetId: "target" },
@@ -3785,7 +3783,7 @@ describe("account migration retry identity (#708)", () => {
     });
     store.setEngineRouting("codex", "b");
 
-    const touched = store.requestConversationMigrationToActiveAccount(conversation.id);
+    const touched = store.conversation(conversation.id)!;
 
     expect(touched.migration).toMatchObject({
       phase: "failed-recoverable",

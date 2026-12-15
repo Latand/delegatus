@@ -6,7 +6,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { AgentRegistry } from "@/lib/agent/registry";
-import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries, recoverConversationDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -3923,7 +3923,7 @@ test(`a published Codex successor receives its migration-held ${policy} message 
     },
   };
 
-  await reconcileMigrations(provider, {
+  await recoverConversationDeliveries(provider, {
     async deliver({ delivery, path: deliveryPath, clientMessageId }) {
       return await deliverHeldStructuredMessage({
         conversationId: conversation.id,
@@ -4131,7 +4131,7 @@ test("a published Claude successor receives its migration-held message once, und
     now: () => "2026-07-13T12:01:00.000Z",
   });
 
-  await reconcileMigrations(provider, {
+  await recoverConversationDeliveries(provider, {
     async deliver({ delivery, path: deliveryPath, clientMessageId }) {
       return await deliverHeldStructuredMessage({
         conversationId: conversation.id,

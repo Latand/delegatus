@@ -133,8 +133,9 @@ says the pipeline stopped, or when you are curious.
   and a pill in the header brings it back.
 - In a running stage's conversation, the runtime pill in the composer
   switches that stage to another model, effort, speed or account.
-- When a stage hits a usage limit, Delegatus moves it to another allowed
-  account by itself.
+- When a stage hits a usage limit, Delegatus stops the stage and alerts the
+  orchestrator once. Ask it to move that stage to an eligible account or
+  retry manually after the reset.
 
 When a pipeline stops, its card says why. Press **Answer** for a decision, or
 use **Pipeline actions** in the card's ⋯:

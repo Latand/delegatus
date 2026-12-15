@@ -349,7 +349,7 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
         registry.ensureConversation("codex", pathname, MIGRATION_STOP_SOURCE);
         started.set(decision.start, pathname);
       } else if ("send" in decision) {
-        intents.set(decision.names, registry.requestConversationMigrationToActiveAccount(cast(decision.send)).migration!.intentId);
+        intents.set(decision.names, registry.conversation(cast(decision.send))!.migration!.intentId);
       } else if ("reseat" in decision) {
         registry.requestConversationReseat(cast(decision.reseat), decision.target);
       } else if ("rollBack" in decision) {
@@ -372,7 +372,7 @@ async function runOrdering(row: OrderingRow, clockName: OrderingClock, plan: Swe
     step();
     const sent: Record<string, string> = {};
     for (const name of [...Object.keys(ORDERING_CAST), ...started.keys()]) {
-      const target = activeMigrationTarget(registry.requestConversationMigrationToActiveAccount(cast(name)));
+      const target = activeMigrationTarget(registry.conversation(cast(name))!);
       if (target) sent[name] = target;
     }
 

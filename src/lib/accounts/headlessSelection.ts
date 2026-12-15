@@ -1,4 +1,4 @@
-import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime } from "./migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
 import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
@@ -194,21 +194,7 @@ export function accountQuotaVerdict(observations: DurableQuotaObservation[], acc
       ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null };
 }
 
-/**
- * Selects an authenticated account for an unattended spawn. Confirmed fresh
- * headroom wins, then an account whose quota is unknown. Exhaustion is only
- * reported when every authenticated account has a fresh zero-capacity sample,
- * a Claude spent window before its reset, or a paid-credit guard hold.
- *
- * Within each retry tier, accounts above the existing balance threshold (25%
- * remaining in EVERY governing window) spend their soonest binding reset first.
- * The binding window has the least headroom; tied binding windows use their
- * latest reset. If any adequately provisioned candidate lacks a future binding
- * reset, that whole group uses headroom order. This is a total order even with
- * three accounts and partial reset data. Equal resets, or no adequate account,
- * use most headroom, then the routing preference, then account id. No capacity
- * is refused by this ranking; smaller balances remain available fallbacks.
- */
+/** Fix identity before looking at usage. A spent default remains selected. */
 export function selectHeadlessAccount(
   accounts: SelectableAccount[],
   observations: DurableQuotaObservation[],
@@ -222,59 +208,13 @@ export function selectHeadlessAccount(
   ranking?: AccountCapacityRanking,
   fallbackIds: ReadonlySet<string> = new Set(),
 ): HeadlessAccountSelection {
-  const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
-  const excluded = new Set(excludedIds);
-  const candidates = accounts
-    .filter((account) => account.authPresent)
-    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking) }))
-    .filter((candidate) => candidate.capacity.kind !== "unavailable");
-  if (!candidates.length) return { kind: "unavailable" };
-  if (ranking === "seat") {
-    const ranked = candidates.flatMap(({ account, capacity: verdict }) => {
-      const sample = byAccount.get(account.id);
-      if (verdict.kind !== "available" || sample?.limitReached) return [];
-      const used = seatQuotaUsedPercent(sample, now, model);
-      return used !== null && used < SEAT_QUOTA_ROTATION_PERCENT ? [{ account, used }] : [];
-    }).sort((left, right) => Number(fallbackIds.has(left.account.id)) - Number(fallbackIds.has(right.account.id))
-      || Number(excluded.has(left.account.id)) - Number(excluded.has(right.account.id))
-      || left.used - right.used
-      || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
-      || left.account.id.localeCompare(right.account.id));
-    if (ranked[0]) return { kind: "available", accountId: ranked[0].account.id };
-    if (candidates.some(candidate => candidate.capacity.kind !== "exhausted")) return { kind: "unavailable" };
-  } else {
-    const primary = candidates.filter(candidate => !fallbackIds.has(candidate.account.id));
-    const pick = (pool: typeof candidates) => {
-      for (const attempted of [false, true]) {
-        const tier = pool.filter(candidate => excluded.has(candidate.account.id) === attempted);
-        const available = tier.flatMap(candidate => candidate.capacity.kind === "available" ? [{ ...candidate.capacity, account: candidate.account }] : []);
-        const adequate = available.filter(candidate => candidate.remaining > AUTO_BALANCE_THRESHOLD);
-        const resetOrder = adequate.length > 0 && adequate.every(candidate => candidate.resetsAt !== null);
-        available.sort((left, right) => {
-          const leftAdequate = left.remaining > AUTO_BALANCE_THRESHOLD;
-          const rightAdequate = right.remaining > AUTO_BALANCE_THRESHOLD;
-          return Number(rightAdequate) - Number(leftAdequate)
-            || (resetOrder && leftAdequate && rightAdequate ? left.resetsAt! - right.resetsAt! : 0)
-            || right.remaining - left.remaining
-            || Number(right.account.id === preferredId) - Number(left.account.id === preferredId)
-            || left.account.id.localeCompare(right.account.id);
-        });
-        if (available[0]) return available[0].account;
-        const unknown = tier.filter(candidate => candidate.capacity.kind === "unknown")
-          .sort((left, right) => Number(right.account.id === preferredId) - Number(left.account.id === preferredId) || left.account.id.localeCompare(right.account.id));
-        if (unknown[0]) return unknown[0].account;
-      }
-      return null;
-    };
-    const preferredPrimary = pick(primary);
-    const primaryCapacity = primary.find(candidate => candidate.account === preferredPrimary)?.capacity;
-    // Unknown quota and paid-only capacity cannot shield a primary from a
-    // fallback with confirmed subscription headroom.
-    const fallbackWithHeadroom = primaryCapacity?.kind === "available" && primaryCapacity.remaining > 0 ? null
-      : pick(candidates.filter(({ account, capacity }) => fallbackIds.has(account.id) && capacity.kind === "available" && capacity.remaining > 0));
-    const selected = fallbackWithHeadroom ?? preferredPrimary ?? pick(candidates);
-    if (selected) return { kind: "available", accountId: selected.id };
-  }
-  const resets = candidates.flatMap((candidate) => candidate.capacity.kind === "exhausted" && candidate.capacity.resetsAt !== null ? [candidate.capacity.resetsAt] : []);
-  return { kind: "exhausted", resetsAt: resets.length ? Math.min(...resets) : null };
+  const selected = accounts.find(account => account.id === preferredId)
+    ?? accounts.find(account => !fallbackIds.has(account.id))
+    ?? accounts[0];
+  if (!selected?.authPresent || excludedIds.includes(selected.id)) return { kind: "unavailable" };
+  const sample = observations.find(row => row.accountId === selected.id);
+  const verdict = capacity(sample, now, model, paidCredits?.(selected.id), ranking);
+  if (verdict.kind === "unavailable") return verdict;
+  if (verdict.kind === "exhausted") return { kind: "exhausted", resetsAt: verdict.resetsAt };
+  return { kind: "available", accountId: selected.id };
 }

@@ -186,15 +186,11 @@ test("Claude store uncertainty preserves authoritative live authentication resul
   try {
     for (const authenticated of [true, false]) {
       const observedAt = new Date().toISOString();
-      agentRegistry().recordQuotaEvaluation({
-        engine: "claude",
-        observations: [{
+      agentRegistry().recordQuotaObservations([{
           engine: "claude", accountId: account.id, authenticated, authCheckedAt: observedAt,
           limits: null, provenance: { source: "live", reason: null, staleSince: null },
           observedAt, bootId: "store-route-test",
-        }],
-        signature: null, bootId: "store-route-test", now: observedAt, minimumGapMs: 0,
-      });
+        }]);
       const body = await (await GET()).json();
       expect(body.claude.accounts.find((item: { id: string }) => item.id === account.id).auth.state)
         .toBe(authenticated ? "authenticated" : "signed_out");
@@ -270,9 +266,7 @@ test("managed authentication projects only a durable live controller observation
   const body = await response.json() as { codex: { accounts: { id: string; loginState: string; deviceAuth: unknown }[] } };
   expect(body.codex.accounts.find((item) => item.id === account.id)).toEqual(expect.objectContaining({ loginState: "pending", deviceAuth: null }));
   const observedAt = new Date().toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex",
       accountId: account.id,
       authenticated: true,
@@ -281,12 +275,7 @@ test("managed authentication projects only a durable live controller observation
       provenance: { source: "live", reason: null, staleSince: null },
       observedAt,
       bootId: "route-test",
-    }],
-    signature: null,
-    bootId: "route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
   const valid = await GET();
   const validBody = await valid.json() as { codex: { accounts: { id: string; loginState: string; deviceAuth: unknown }[] } };
 
@@ -298,9 +287,7 @@ test("credential-bearing accounts project a fresh negative auth observation as s
   const account = createManagedCodexAccount("Signed out");
   authenticateCodex(account);
   const observedAt = new Date().toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex",
       accountId: account.id,
       authenticated: false,
@@ -309,12 +296,7 @@ test("credential-bearing accounts project a fresh negative auth observation as s
       provenance: { source: "live", reason: "unsupported-account-type", staleSince: null },
       observedAt,
       bootId: "signed-out-route-test",
-    }],
-    signature: null,
-    bootId: "signed-out-route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as {
     codex: { accounts: Array<{ id: string; authPresent: boolean; auth: { state: string } }> };
@@ -329,9 +311,7 @@ test("credential-bearing Codex accounts project a legacy failed quota check as u
   const account = createManagedCodexAccount("Auth error");
   authenticateCodex(account);
   const observedAt = new Date().toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex",
       accountId: account.id,
       authenticated: false,
@@ -340,12 +320,7 @@ test("credential-bearing Codex accounts project a legacy failed quota check as u
       provenance: { source: "unavailable", reason: "quota-probe-failed", staleSince: null },
       observedAt,
       bootId: "auth-error-route-test",
-    }],
-    signature: null,
-    bootId: "auth-error-route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as {
     codex: { accounts: Array<{ id: string; authPresent: boolean; auth: { state: string } }> };
@@ -360,9 +335,7 @@ test("Claude provider reauthentication projects stored credentials as signed out
   const account = createManagedClaudeAccount("Expired Claude");
   authenticateClaude(account);
   const observedAt = new Date().toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "claude",
       accountId: account.id,
       authenticated: true,
@@ -371,12 +344,7 @@ test("Claude provider reauthentication projects stored credentials as signed out
       provenance: { source: "unavailable", reason: "oauth-reauthentication-required", staleSince: null },
       observedAt,
       bootId: "claude-reauth-route-test",
-    }],
-    signature: null,
-    bootId: "claude-reauth-route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as {
     claude: { accounts: Array<{ id: string; authPresent: boolean; auth: { state: string } }> };
@@ -391,9 +359,7 @@ test("legacy Main projects a fresh failed auth check as an error while keeping i
   fs.mkdirSync(process.env.LLV_CLAUDE_HOME!, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(process.env.LLV_CLAUDE_HOME!, ".credentials.json"), "{}", { mode: 0o600 });
   const observedAt = new Date().toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "claude",
       accountId: "default",
       authenticated: false,
@@ -402,12 +368,7 @@ test("legacy Main projects a fresh failed auth check as an error while keeping i
       provenance: { source: "unavailable", reason: "quota-probe-failed", staleSince: null },
       observedAt,
       bootId: "legacy-main-error-route-test",
-    }],
-    signature: null,
-    bootId: "legacy-main-error-route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as {
     claude: { accounts: Array<{ id: string; kind: string; authPresent: boolean; auth: { state: string } }> };
@@ -423,9 +384,7 @@ test("future quota and auth observations remain ineligible", async () => {
   const account = createManagedCodexAccount("Future");
   setCodexAccountLoginPane(account.id, { paneId: "%future", windowName: "codex-login", startedAt: 0 });
   const observedAt = new Date(Date.now() + 60_000).toISOString();
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex",
       accountId: account.id,
       authenticated: true,
@@ -434,12 +393,7 @@ test("future quota and auth observations remain ineligible", async () => {
       provenance: { source: "live", reason: null, staleSince: null },
       observedAt,
       bootId: "future-route-test",
-    }],
-    signature: null,
-    bootId: "future-route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as { codex: { accounts: { id: string; loginState: string; effective: unknown }[] } };
   expect(body.codex.accounts.find((item) => item.id === account.id)).toEqual(expect.objectContaining({
@@ -707,17 +661,10 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
   setActiveClaudeAccount(active.id);
   const observedAt = new Date().toISOString();
   const nowS = Math.floor(Date.now() / 1000);
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [
+  agentRegistry().recordQuotaObservations([
       { engine: "claude", accountId: active.id, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test", provenance: { source: "live", reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent: 10, resetsAt: nowS + 2 * 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } },
       { engine: "claude", accountId: next.id, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test", provenance: { source: "live", reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent: 50, resetsAt: nowS + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } },
-    ],
-    signature: null,
-    bootId: "route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    ]);
 
   const body = await (await GET()).json() as { claude: { active: string; accounts: { id: string; nextChosen?: boolean }[] } };
   expect(body.claude.active).toBe(active.id);
@@ -782,9 +729,7 @@ test("accounts GET projects each account's reset credits and tier weeklies from 
   authenticateClaude(claude);
   const observedAt = new Date().toISOString();
   const nowS = Math.floor(Date.now() / 1000);
-  agentRegistry().recordQuotaEvaluation({
-    engine: "codex",
-    observations: [{
+  agentRegistry().recordQuotaObservations([{
       engine: "codex",
       accountId: codex.id,
       authenticated: true,
@@ -794,15 +739,8 @@ test("accounts GET projects each account's reset credits and tier weeklies from 
       observedAt,
       bootId: "route-test",
       resetCredits: { availableCount: 1, expiresAt: nowS + 20 * 86_400 },
-    }],
-    signature: null,
-    bootId: "route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
-  agentRegistry().recordQuotaEvaluation({
-    engine: "claude",
-    observations: [{
+    }]);
+  agentRegistry().recordQuotaObservations([{
       engine: "claude",
       accountId: claude.id,
       authenticated: true,
@@ -817,12 +755,7 @@ test("accounts GET projects each account's reset credits and tier weeklies from 
       provenance: { source: "live", reason: null, staleSince: null },
       observedAt,
       bootId: "route-test",
-    }],
-    signature: null,
-    bootId: "route-test",
-    now: observedAt,
-    minimumGapMs: 60_000,
-  });
+    }]);
 
   const body = await (await GET()).json() as {
     codex: { accounts: { id: string; resetCredits: unknown; limits: { tiers: unknown } }[] };

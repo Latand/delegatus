@@ -1,3 +1,4 @@
+import { queueUsageLimit, usageLimitDetail } from "@/lib/monitor/usageLimit";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
@@ -27,8 +28,8 @@ import { deferSpawnWork } from "./spawnDeferral";
 
 import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
-import { UnknownAccountError } from "@/lib/accounts/codex";
-import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { listCodexAccounts, UnknownAccountError } from "@/lib/accounts/codex";
+import { listClaudeAccountsAsync, UnknownClaudeAccountError } from "@/lib/accounts/claude";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
@@ -72,7 +73,7 @@ import { publishFilesRevision } from "@/lib/runtime/filesRevision";
 import { runtimeImageCapability, runtimeImageStore, type RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
 import { assertStructuredTextEnvelope, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { composeStructuredFirstMessage } from "@/lib/runtime/structuredFirstMessage";
-import { withRuntimeAdmissionRetry, queuedPinnedSpawnTitle, reconcileStructuredSpawnReplay, resolvePinnedSpawnAdmission, spawnStructuredConversation, structuredClaudePermissionMode } from "@/lib/runtime/structuredSpawn";
+import { withRuntimeAdmissionRetry, reconcileStructuredSpawnReplay, resolvePinnedSpawnAdmission, spawnStructuredConversation, structuredClaudePermissionMode } from "@/lib/runtime/structuredSpawn";
 import { structuredSpawnGap, spawnTransport, type SpawnTransport } from "@/lib/runtime/spawnTransport";
 import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "@/lib/pipelines/engine";
 import { loadPipelines } from "@/lib/pipelines/store";
@@ -158,12 +159,6 @@ function projectAccountRefusedResponse(error: ProjectAccountRefusedError | Membe
 function hiddenNoHealthyAccountResponse(error: unknown, project: string | null, hidden: boolean): NextResponse<ApiError> | null {
   if (!hidden || !(error instanceof NoHealthyClaudeAccountError)) return null;
   return NextResponse.json({ error: hiddenAccountsSelectionRefusal("claude", project ?? ""), code: "project_account_refused" }, { status: 409 });
-}
-
-function isSqliteBusy(error: unknown): boolean {
-  const code = error && typeof error === "object" && "code" in error ? error.code : null;
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return code === "SQLITE_BUSY" || /\bSQLITE_BUSY\b|database is (?:locked|busy)/i.test(message);
 }
 
 function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
@@ -724,7 +719,6 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   }
 
   let launchId: string | null = null;
-  let queuedPinnedAttempt = false;
   try {
     const deterministicTitleReplay = body.title === undefined || explicitTitle === derivedTitle;
     const identityWaveTitleReplay = existingAttempt?.identityWaveTitleBackfill === true
@@ -1105,6 +1099,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
          forbids, and the pool with no account left to launch on. Answered
          before any receipt exists, so there is nothing for a retry to replay
          onto an account this project does not allow. */
+      if (error instanceof ProjectAccountRefusedError && error.resolution.kind === "exhausted") throw error;
       if (error instanceof ProjectAccountRefusedError || error instanceof MemberAccountRefusedError) {
         return projectAccountRefusedResponse(error, spawnProject, !!workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && accountsHiddenFromMember(spawnProject, engine));
       }
@@ -1133,29 +1128,24 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         return await terminalizePinnedAccountFailure(error);
       }
     }
-    const requestedRetryAt = requestedAccountId && account.requestedAdmission?.kind === "retry-at"
-      ? account.requestedAdmission.retryAt
-      : null;
-    const retryDeadline = requestedRetryAt ? Date.parse(requestedRetryAt) : Number.NaN;
-    const queuedUntil = Number.isFinite(retryDeadline) && retryDeadline > Date.now()
-      ? new Date(retryDeadline).toISOString()
-      : null;
-    queuedPinnedAttempt = Boolean(queuedUntil && requestedAccountId);
-    if (tierResolution.tier && account.serviceTier === null) launchTier = null;
-    if (queuedUntil && requestedAccountId) {
-      account = dependencies.resolveSpawnAccount(engine, requestedAccountId);
+    const refusal = account.requestedAdmission?.kind === "retry-at" ? account.requestedAdmission : account.admission;
+    if (refusal?.kind === "retry-at" && engine !== "copilot") {
+      const reset = Date.parse(refusal.retryAt);
+      throw new ProjectAccountRefusedError({ kind: "exhausted", resetsAt: Number.isFinite(reset) ? reset / 1000 : null,
+        allowedAccountIds: [requestedAccountId ?? account.accountId] }, engine, spawnProject);
     }
+    if (tierResolution.tier && account.serviceTier === null) launchTier = null;
     if (typeof body.account === "string" && account.accountId !== body.account) {
       return await terminalizePinnedAccountFailure(new Error("the requested account is unavailable for this launch"));
     }
-    const pinFallback = Boolean(requestedAccountId && !queuedUntil && account.accountId !== requestedAccountId);
+    const pinFallback = Boolean(requestedAccountId && account.accountId !== requestedAccountId);
     /* Idempotency binds the caller's requested account even when policy
        degrades that pin to a fallback account. A replay can therefore recover
        the admitted fallback while a changed pin still conflicts. */
     if (existingAttempt) launchTier = existingAttempt.launchProfile.serviceTier ?? null;
     const digest = requestDigestForAccount(
       typeof requestedAccount === "string" ? requestedAccount : account.accountId,
-      pinFallback || queuedUntil !== null,
+      pinFallback,
     );
     const specForAccount = (
       launchAccount: HealthySpawnAccountResolution,
@@ -1201,9 +1191,6 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         }),
       };
     };
-    const queuedTitle = queuedUntil
-      ? queuedPinnedSpawnTitle(prefersUkrainian(req) ? "uk" : "en", queuedUntil)
-      : null;
     const pinTitle = pinFallback ? pinFallbackTitle(req) : null;
     const spec = specForAccount(account, pinTitle);
     workspaceAccountId = account.accountId;
@@ -1227,7 +1214,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           // The probe yielded before its refusal. A peer may already own this
           // exact request; the atomic fence returns that durable admission.
           const admittedAccount = typeof requestedAccount === "string" ? requestedAccount : fenced.receipt.accountId;
-          const admittedDigest = admittedAccount ? requestDigestForAccount(admittedAccount, pinFallback || queuedUntil !== null) : digest;
+          const admittedDigest = admittedAccount ? requestDigestForAccount(admittedAccount, pinFallback) : digest;
           if (fenced.receipt.requestDigest !== admittedDigest) {
             return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });
           }
@@ -1366,31 +1353,6 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     }) : null;
     const withAccountOverride = (body: SpawnResponse): SpawnResponse =>
       ({ ...body, ...(accountOverride ? { accountOverride } : {}), ...(runtime ? { runtime } : {}) });
-    let queuedReceipt = begun.receipt;
-    // A later quota observation cannot replace an already admitted payload or
-    // restart its deployment budget when the caller replays the same request.
-    if (queuedUntil && queuedTitle && requestedAccountId && !begun.receipt.queuedPinnedSpawn?.admissionDeadlineAt) {
-      const existingQueue = begun.receipt.queuedPinnedSpawn;
-      let queuedImageRefs: StructuredImageRef[];
-      if (existingQueue) {
-        queuedImageRefs = existingQueue.imageRefs;
-      } else {
-        try { queuedImageRefs = dependencies.storeImages(images); }
-        catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
-      }
-      queuedReceipt = (await registry.deliveryWriteOrBusy({ label: "registry.queuePinnedSpawn" }, registry.queuePinnedSpawn.bind(registry, begun.receipt.launchId, {
-        version: 1,
-        retryAt: queuedUntil,
-        accountId: requestedAccountId,
-        locale: prefersUkrainian(req) ? "uk" : "en",
-        spec,
-        ["prompt"]: prompt,
-        imageRefs: queuedImageRefs,
-        parentArtifactPath,
-        pipelineSourceConversationId,
-      }, queuedTitle)));
-      signalOperatorLaunch(queuedReceipt);
-    }
     const adoptMaterializedAttempt = async (receipt: typeof begun.receipt, agentPath: string): Promise<void> => {
       if (!pipelineSourceConversationId || !dependencies.adoptPipelineAttemptFromSource) return;
       const materialized = registry.readOnlySnapshot().receipts[receipt.launchId] ?? receipt;
@@ -1584,11 +1546,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       return queued;
     };
     if (begun.kind === "replay") {
-      const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(queuedReceipt);
-      let receipt = queuedReceipt;
+      const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(begun.receipt);
+      let receipt = begun.receipt;
       let initialMessage: SpawnResponse["initialMessage"] | undefined;
       const runtimeClient = structured ? dependencies.runtimeHostClient() : null;
-      if (runtimeClient && !queuedUntil) {
+      if (runtimeClient) {
         // Queued admission retains its deployment deadline. Host-setup
         // reconciliation starts after runtime acknowledgement retires it.
         if (!receipt.queuedPinnedSpawn?.admissionDeadlineAt) {
@@ -1655,31 +1617,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         && identityMaterializationFence(registry.readOnlySnapshot()).allowsReceipt(receipt, { structured })) {
         await adoptMaterializedAttempt(receipt, receipt.artifactPath);
       }
-      /* A prior request may have durably installed a queued pinned launch
-         before its response was lost. Once replay has observed that durable
-         queue, hand its foreground lease back so the due-queue reaper can own
-         the launch independently of this still-live Viewer process. */
-      if (queuedUntil && queuedReceipt.admissionOwner) {
-        queuedReceipt = (await registry.deliveryWriteOrBusy({ label: "registry.releaseSpawnActuation" }, registry.releaseSpawnActuation.bind(registry, queuedReceipt.launchId, queuedReceipt.admissionOwner))).receipt;
-        receipt = queuedReceipt;
-      }
       const response = withAccountOverride(spawnResponseForReceipt(receipt, receipt.artifactPath, {
         structured,
-        initialMessage: queuedUntil ? "queued" : initialMessage,
+        initialMessage,
       }));
       return NextResponse.json(response, { status: spawnReplayStatus(response, structured) });
-    }
-    if (queuedUntil) {
-      const releasedQueuedReceipt = queuedReceipt.admissionOwner
-        ? (await registry.deliveryWriteOrBusy({ label: "registry.releaseSpawnActuation" }, registry.releaseSpawnActuation.bind(registry, queuedReceipt.launchId, queuedReceipt.admissionOwner))).receipt
-        : queuedReceipt;
-      return NextResponse.json(
-        withAccountOverride(spawnResponseForReceipt(releasedQueuedReceipt, releasedQueuedReceipt.artifactPath, {
-          structured: true,
-          initialMessage: "queued",
-        })),
-        { status: 202 },
-      );
     }
     const runtimeClient = dependencies.runtimeHostClient();
     if (!runtimeClient) throw new Error("structured spawn runtime host is unavailable");
@@ -1696,18 +1638,6 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       return NextResponse.json({ code: "AUTO_UPDATE_DRAIN", ...updateHoldWait() }, { status: 503 });
     }
     const receipt = launchId ? registry.readOnlySnapshot().receipts[launchId] : null;
-    /* A queued pinned launch has reserved its durable identity, while no
-       process or host has been admitted. Preserve that receipt across a
-       transient SQLite failure so the caller can replay the same attempt key.
-       Failing it here would make the replay conflict with its own reservation. */
-    if (isSqliteBusy(error) && queuedPinnedAttempt && receipt?.accountPin && receipt.accountId
-      && receipt.state === "starting" && receipt.pane === null && receipt.key === null) {
-      return NextResponse.json({
-        error: error instanceof Error ? error.message : String(error),
-        code: "SQLITE_BUSY",
-        retryable: true,
-      }, { status: 500 });
-    }
     if (receipt && receipt.pane === null) await registry.failSpawnOffLoop(receipt.launchId, "spawn failed before pane binding");
     if (error instanceof SpawnParentError) return NextResponse.json({ error: error.message }, { status: error.status });
     if (error instanceof TeamError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
@@ -1718,6 +1648,17 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (error instanceof AccountProjectBindingsUnreadableError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (error instanceof ProjectAccountRefusedError || error instanceof MemberAccountRefusedError) {
       const refusedProject = explicitProject ?? projectForCwd(cwd);
+      if (refusedProject && error instanceof ProjectAccountRefusedError && error.resolution.kind === "exhausted") {
+        const hidden = !!workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && accountsHiddenFromMember(refusedProject, engine);
+        const id = error.resolution.allowedAccountIds[0];
+        let label = error.engine + " account";
+        if (!hidden && id) {
+          const accounts = error.engine === "claude" ? await listClaudeAccountsAsync() : error.engine === "codex" ? listCodexAccounts() : [];
+          label = accounts.find(row => row.id === id)?.label ?? label;
+        }
+        const incident = JSON.stringify(["spawn", clientAttemptId ?? [launchTitle, error.resolution.resetsAt], engine, id]);
+        await queueUsageLimit(refusedProject, incident, usageLimitDetail(launchTitle || "Agent launch", label, hidden ? null : error.resolution.resetsAt));
+      }
       return projectAccountRefusedResponse(error, refusedProject, !!workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && accountsHiddenFromMember(refusedProject, engine));
     }
     /* Typed terminal admission rejection (#393): the durable receipt already

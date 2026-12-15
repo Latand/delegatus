@@ -64,9 +64,7 @@ function bindBoth(): void {
 
 /** A live, fresh sample per account; `usedPercent` 100 is a confirmed exhaustion. */
 function quotas(registry: InstanceType<typeof AgentRegistry>, usage: Record<string, number>): void {
-  registry.recordQuotaEvaluation({
-    engine: "codex",
-    observations: Object.entries(usage).map(([accountId, usedPercent]) => ({
+  registry.recordQuotaObservations(Object.entries(usage).map(([accountId, usedPercent]) => ({
       engine: "codex" as const,
       accountId,
       authenticated: true,
@@ -80,12 +78,7 @@ function quotas(registry: InstanceType<typeof AgentRegistry>, usage: Record<stri
       provenance: { source: "live" as const, reason: null, staleSince: null },
       observedAt: new Date(NOW - 1_000).toISOString(),
       bootId: "boot-structured-placement",
-    })),
-    signature: null,
-    bootId: "boot-structured-placement",
-    now: new Date(NOW).toISOString(),
-    minimumGapMs: 60_000,
-  });
+    })));
 }
 
 function placedConversation() {

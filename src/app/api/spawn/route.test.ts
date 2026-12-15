@@ -20,7 +20,7 @@ import { rotateOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { spawnReplayStatus, spawnResponseForReceipt } from "@/lib/agent/spawnResponse";
 import { resolveSpawnLineage, resolveSpawnLineageParent, resolveSpawnParent, SpawnParentError } from "@/lib/agent/spawnParent";
 import { RuntimeHostUnavailableError, type RuntimeHostClient } from "@/lib/runtime/client";
-import { recoverPendingStructuredSpawns, terminalizeStaleStructuredSpawns } from "@/lib/runtime/structuredSpawn";
+import { terminalizeStaleStructuredSpawns } from "@/lib/runtime/structuredSpawn";
 import { StructuredRuntimeRequirementError } from "@/lib/proc/darwinIdentity";
 import { executeOrchestratorSeatRequest, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { beginDeputy, recordDeputyFork } from "@/lib/orchestrator/deputies";
@@ -1286,7 +1286,7 @@ test("an upgraded orchestrator retry accepts its pre-title receipt digest", asyn
   }
 });
 
-test("a queued pinned account survives restart and launches exactly once on the pin after admission", async () => {
+test("an exhausted pinned launch is refused without queuing a successor", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "account-pin-retry-"));
   const registryFile = path.join(cwd, "agent-registry.json");
   let store = new AgentRegistry(registryFile);
@@ -1378,82 +1378,18 @@ test("a queued pinned account survives restart and launches exactly once on the 
       }),
     }), dependencies);
 
-    const response = await post();
-    expect(response.status).toBe(202);
-    const queued = await response.json();
-    expect(queued).toMatchObject({ state: "starting", initialMessage: "queued" });
-    expect(spawnedAccounts).toEqual([]);
-    const receipt = store.spawnReceiptForClientAttempt("account_pin_retry_20260823")!;
-    expect(receipt).toMatchObject({
-      accountId: "account-a",
-      accountPin: true,
-      state: "starting",
-      queuedPinnedSpawn: {
-        version: 1,
-        accountId: "account-a",
-        retryAt,
-        ["prompt"]: "continue",
-      },
-    });
-    expect(receipt.launchProfile.title).toBe(`Pinned account quota is exhausted — queued until ${retryAt}`);
-    expect(projectLaunchConversations([], store.snapshot(), Date.now()).cards[0]).toMatchObject({
-      title: `Pinned account quota is exhausted — queued until ${retryAt}`,
-      spawn: { accountId: "account-a", accountPin: true },
-    });
-
-    store = new AgentRegistry(registryFile);
-    expect(store.spawnReceiptForClientAttempt("account_pin_retry_20260823")).toMatchObject({
-      launchId: queued.launchId,
-      conversationId: queued.conversationId,
-      state: "starting",
-      queuedPinnedSpawn: { retryAt, accountId: "account-a" },
-    });
-    expect(deferred).toHaveLength(0);
-    expect(spawnedAccounts).toEqual([]);
-
-    const recoveryClient = {
-      effectBatch: async () => [],
-      operationStatus: async () => null,
-      snapshot: async () => ({ revision: 0, sessions: [] }),
-      transitionOperation: async () => null,
-    } as unknown as RuntimeHostClient;
-    await recoverPendingStructuredSpawns(store, recoveryClient, {
-      now: () => Date.parse(retryAt) - 1,
-      resolveSpawnAccount: dependencies.resolveSpawnAccount,
-      resolvePinnedSpawnAdmission: dependencies.resolvePinnedSpawnAdmission,
-      spawnStructuredConversation: dependencies.spawnStructuredConversation,
-    });
-    expect(store.spawnReceiptForClientAttempt("account_pin_retry_20260823")).toMatchObject({
-      state: "starting",
-      admissionOwner: null,
-      queuedPinnedSpawn: { retryAt },
-    });
-    expect(spawnedAccounts).toEqual([]);
-
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await post();
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: "project_account_refused" });
+      expect(store.spawnReceiptForClientAttempt("account_pin_retry_20260823")).toBeNull();
+      store.close();
+      store = new AgentRegistry(registryFile);
+    }
     pinAdmissible = true;
-    const recover = async () => await recoverPendingStructuredSpawns(store, recoveryClient, {
-      now: () => Date.parse(retryAt) + 1,
-      resolveSpawnAccount: dependencies.resolveSpawnAccount,
-      resolvePinnedSpawnAdmission: dependencies.resolvePinnedSpawnAdmission,
-      spawnStructuredConversation: dependencies.spawnStructuredConversation,
-    });
-    await Promise.all([recover(), recover()]);
-    expect(spawnedAccounts).toEqual(["account-a"]);
-    const settledReceipt = store.spawnReceiptForClientAttempt("account_pin_retry_20260823")!;
-    const conversation = store.conversation(settledReceipt.conversationId)!;
-    expect(conversation).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-a" })],
-    });
-    expect(store.snapshot().entries[`claude:${settledReceipt.key!.sessionId}`]).toMatchObject({ accountId: "account-a" });
-
-    store.setEngineRouting("claude", "account-c");
-    expect(store.requestConversationMigrationToActiveAccount(conversation.id)).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-a" })],
-    });
+    expect(deferred).toHaveLength(0);
+    expect(spawnedAccounts).toHaveLength(0);
+    store.close();
   } finally {
     if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
     else process.env.LLV_SPAWN_TRANSPORT = previous.transport;
@@ -1468,7 +1404,7 @@ test("a queued pinned account survives restart and launches exactly once on the 
   }
 });
 
-test("queued pin recovery atomically refreshes a moved retry deadline and its card copy", async () => {
+test("a legacy quota queue is terminal after restart without actuation", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "account-pin-moved-retry-"));
   const registryFile = path.join(cwd, "agent-registry.json");
   const initialRetryAt = new Date(Date.now() + 60_000).toISOString();
@@ -1531,91 +1467,12 @@ test("queued pin recovery atomically refreshes a moved retry deadline and its ca
     },
   });
 
-  expect(tick).toEqual({ examined: 1, terminalized: [], recovered: [] });
-  const refreshed = restarted.spawnReceiptForClientAttempt("account_pin_moved_retry_20260824")!;
-  expect(refreshed).toMatchObject({
-    state: "starting",
-    admissionOwner: null,
-    queuedPinnedSpawn: { retryAt: movedRetryAt, accountId: "account-a" },
-  });
-  expect(refreshed.launchProfile.title).toBe(`Pinned account quota is exhausted — queued until ${movedRetryAt}`);
-  expect(projectLaunchConversations([], restarted.snapshot(), Date.parse(initialRetryAt) + 1).cards[0]?.title)
-    .toBe(`Pinned account quota is exhausted — queued until ${movedRetryAt}`);
-});
-
-test("a queued payload write failure terminalizes without publishing a deadline-only card", async () => {
-  const cwd = fs.mkdtempSync(path.join(routeSandbox, "account-pin-payload-failure-"));
-  const store = new AgentRegistry(path.join(cwd, "agent-registry.json"));
-  const retryAt = new Date(Date.now() + 60_000).toISOString();
-  const previous = {
-    transport: process.env.LLV_SPAWN_TRANSPORT,
-    hosts: process.env.LLV_STRUCTURED_HOSTS,
-    events: process.env.LLV_RUNTIME_EVENTS,
-    socket: process.env.LLV_RUNTIME_HOST_SOCKET,
-    ui: process.env.NEXT_PUBLIC_RUNTIME_UI,
-  };
-  process.env.LLV_SPAWN_TRANSPORT = "structured";
-  process.env.LLV_STRUCTURED_HOSTS = "1";
-  process.env.LLV_RUNTIME_EVENTS = "1";
-  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "runtime.sock");
-  process.env.NEXT_PUBLIC_RUNTIME_UI = "1";
-  try {
-    const account = {
-      engine: "claude" as const,
-      accountId: "account-a",
-      kind: "managed" as const,
-      home: path.join(cwd, "account-a"),
-      transcriptRoot: path.join(cwd, "account-a", "projects"),
-      env: { NODE_ENV: "test" as const },
-    };
-    const response = await POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
-      method: "POST",
-      headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "content-type": "application/json", "sec-fetch-site": "same-origin" },
-      body: JSON.stringify({
-        title: "Queue account payload",
-        engine: "claude",
-        model: "sonnet",
-        cwd,
-        ["prompt"]: "continue",
-        accountId: "account-a",
-        clientAttemptId: "account_pin_payload_failure_20260824",
-      }),
-    }), {
-      ...structuredRouteDependencies(cwd),
-      registry: () => store,
-      resolveHealthySpawnAccount: async () => ({
-        ...account,
-        requestedAdmission: {
-          kind: "retry-at" as const,
-          reason: "hard-limit" as const,
-          stale: false,
-          retryAt,
-        },
-      }),
-      resolveSpawnAccount: () => account,
-      storeImages: () => { throw new Error("image store unavailable"); },
-      defer: () => { throw new Error("a failed queue must not defer launch work"); },
-    });
-
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: "image store unavailable" });
-    expect(store.spawnReceiptForClientAttempt("account_pin_payload_failure_20260824")).toMatchObject({
-      state: "failed",
-      queuedPinnedSpawn: null,
-      launchProfile: { title: "Queue account payload" },
-    });
-  } finally {
-    if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
-    else process.env.LLV_SPAWN_TRANSPORT = previous.transport;
-    if (previous.hosts === undefined) delete process.env.LLV_STRUCTURED_HOSTS;
-    else process.env.LLV_STRUCTURED_HOSTS = previous.hosts;
-    if (previous.events === undefined) delete process.env.LLV_RUNTIME_EVENTS;
-    else process.env.LLV_RUNTIME_EVENTS = previous.events;
-    if (previous.socket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
-    else process.env.LLV_RUNTIME_HOST_SOCKET = previous.socket;
-    if (previous.ui === undefined) delete process.env.NEXT_PUBLIC_RUNTIME_UI;
-    else process.env.NEXT_PUBLIC_RUNTIME_UI = previous.ui;
-  }
+  expect(tick).toEqual({ examined: 1, terminalized: [begun.receipt.launchId], recovered: [] });
+  const stopped = restarted.spawnReceiptForClientAttempt("account_pin_moved_retry_20260824")!;
+  expect(stopped.state).toBe("failed");
+  expect(stopped.error).toContain("Usage limit reached");
+  restarted.close();
+  store.close();
 });
 
 test("a pinned account without a retry deadline falls back and records the degraded pin on the card", async () => {
@@ -1721,7 +1578,7 @@ test("a pinned account without a retry deadline falls back and records the degra
     });
     expect(store.snapshot().entries[`claude:${settledReceipt.key!.sessionId}`]).toMatchObject({ accountId: "account-b" });
     store.setEngineRouting("claude", "account-c");
-    expect(store.requestConversationMigrationToActiveAccount(conversation.id)).toMatchObject({
+    expect(store.conversation(conversation.id)).toMatchObject({
       pinnedAccountId: "account-a",
       migration: null,
       generations: [expect.objectContaining({ accountId: "account-b" })],

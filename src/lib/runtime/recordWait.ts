@@ -4,7 +4,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ownsItsSettlement, type AgentRegistry, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
 import { archivedOwnersEndedSince, hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
-import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS } from "@/lib/accounts/migration/controllerSignal";
+import { DELIVERY_RECOVERY_INTERVAL_MS } from "@/lib/runtime/deliveryRecoverySignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { migrationLaneRunning } from "@/lib/accounts/migration/lanes";
 import { actingOperation } from "@/lib/deliveryActuation";
@@ -76,7 +76,7 @@ export function recordWait(
       kind: reservation.command.kind,
       originalKey: reservation.clientMessageId,
       admittedAt: reservation.createdAt,
-      nextWakeMs: switching || wait.nextWakeMs === undefined ? ACCOUNT_MIGRATION_PASS_INTERVAL_MS : wait.nextWakeMs,
+      nextWakeMs: switching || wait.nextWakeMs === undefined ? DELIVERY_RECOVERY_INTERVAL_MS : wait.nextWakeMs,
       ...(wait.attempted ? { attempted: true } : {}),
       ...(wait.sinceMs !== undefined && Number.isFinite(wait.sinceMs) ? { sinceMs: wait.sinceMs } : {}),
     });
@@ -105,7 +105,7 @@ export function recordRearm(
       kind: reservation.command.kind,
       originalKey: reservation.clientMessageId,
       admittedAt: reservation.createdAt,
-      nextWakeMs: wait.nextWakeMs === undefined ? ACCOUNT_MIGRATION_PASS_INTERVAL_MS : wait.nextWakeMs,
+      nextWakeMs: wait.nextWakeMs === undefined ? DELIVERY_RECOVERY_INTERVAL_MS : wait.nextWakeMs,
     });
     const deadline = settlementDeadlineForRow(registry, { delivery: reservation });
     progress.deadline(operationId, deadline?.deadlineAt ?? null, deadline?.policy ?? null);
@@ -135,7 +135,7 @@ export function recordDirectWait(
       kind: owner.command.kind,
       originalKey: owner.clientMessageId,
       admittedAt: owner.createdAt,
-      nextWakeMs: wait.nextWakeMs === undefined ? ACCOUNT_MIGRATION_PASS_INTERVAL_MS : wait.nextWakeMs,
+      nextWakeMs: wait.nextWakeMs === undefined ? DELIVERY_RECOVERY_INTERVAL_MS : wait.nextWakeMs,
       ...(wait.attempted ? { attempted: true } : {}),
       ...(wait.sinceMs !== undefined && Number.isFinite(wait.sinceMs) ? { sinceMs: wait.sinceMs } : {}),
     });

@@ -11,7 +11,7 @@ import { statePath } from "@/lib/configDir";
 import { AgentRegistry, RegistryWriterBusyError } from "@/lib/agent/registry";
 import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { RuntimeJournal } from "@/runtime-host/journal";
-import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
+import { drainHeldDeliveries, recoverConversationDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type HeldDelivery } from "@/lib/accounts/migration/contracts";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -1915,7 +1915,7 @@ test("a reclaimed admission survives the migration orphan sweep until recovery p
     requestMigrationTick: () => {},
     recover: async () => {
       const reconciling = new AgentRegistry(registry.filename);
-      await reconcileMigrations({} as never, delivery, reconciling);
+      await recoverConversationDeliveries({} as never, delivery, reconciling);
       duringRecovery.state = reconciling.pendingDeliveries(conversation.id)
         .find((candidate) => candidate.clientMessageId === "reclaimed-orphan-sweep")?.state ?? null;
       duringRecovery.intent = reconciling.pendingDeliveries(conversation.id)
@@ -1932,7 +1932,7 @@ test("a reclaimed admission survives the migration orphan sweep until recovery p
   expect(duringRecovery.intent).toBe("reclaimed-host");
   expect(commands).toEqual([]);
 
-  await reconcileMigrations({} as never, delivery, registry);
+  await recoverConversationDeliveries({} as never, delivery, registry);
 
   expect(commands).toEqual(["reclaimed-orphan-sweep"]);
   expect(registry.pendingDeliveries(conversation.id)).toEqual([]);
@@ -1955,7 +1955,7 @@ test("the migration orphan sweep still terminalizes upgrade-era residue without 
 
   /* Residue of an upgrade was admitted before the serving process started; a
      reservation admitted since gets the reason settledStageSend.test.ts names. */
-  await reconcileMigrations({} as never, {
+  await recoverConversationDeliveries({} as never, {
     async deliver() {
       deliveryCalls += 1;
       return "delivered";
@@ -3385,7 +3385,6 @@ test("structured message routing holds composer delivery when migration owns the
     expectedRevision: registry.engineRouting("codex").revision,
     scope: "all",
   });
-  registry.requestConversationMigrationToActiveAccount(conversation.id);
   let commands = 0;
   let migrationTicks = 0;
   const client = {
@@ -4260,7 +4259,7 @@ test.each(["timeout", "revoked", "obsolete", "ended-after-read", "ended-during-r
             },
           }) ?? "delivery-uncertain",
       };
-      for (let pass = 0; pass < 3; pass++) await reconcileMigrations({} as never, delivery, registry);
+      for (let pass = 0; pass < 3; pass++) await recoverConversationDeliveries({} as never, delivery, registry);
 
       if (scenario === "pending") {
         expect(recoveries).toBe(1);
@@ -4361,7 +4360,7 @@ test("revoked-after-final-fence: queued seat rotation never dispatches under rev
           },
         }) ?? "delivery-uncertain",
     };
-    for (let pass = 0; pass < 3; pass++) await reconcileMigrations({} as never, delivery, registry);
+    for (let pass = 0; pass < 3; pass++) await recoverConversationDeliveries({} as never, delivery, registry);
     await rotation;
     expect(orchestratorSeatFor(project).active?.conversationId).toBe("conversation_replacement");
     expect(received.length).toBeLessThanOrEqual(1);
@@ -5290,11 +5289,11 @@ test("parallel B: a hostless fork's saved first question reaches the resumed hos
       recover: async () => { recordStructuredOwner(reopened, conversation); resumed = true;
         return { target: null, path: artifactPath, conversationId: conversation.id, spawned: true }; },
     }) ?? "delivery-uncertain" };
-  for (let pass = 0; pass < 3; pass++) await reconcileMigrations({} as never, port, reopened);
+  for (let pass = 0; pass < 3; pass++) await recoverConversationDeliveries({} as never, port, reopened);
   expect(resumed).toBe(true);
   expect(received).toEqual(["Explain the new failure"]);
   expect(reopened.pendingDeliveries(conversation.id)).toEqual([]);
-  await reconcileMigrations({} as never, port, reopened);
+  await recoverConversationDeliveries({} as never, port, reopened);
   expect(received).toHaveLength(1);
 });
 

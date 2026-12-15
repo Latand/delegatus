@@ -1,12 +1,15 @@
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { accountManager } from "@/lib/accounts/manager";
-import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { accountCreditGuardBlock } from "@/lib/accounts/creditPolicy";
 import { turboCreditExemptFor } from "@/lib/accounts/turboCreditExemption";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { queueUsageLimit, usageLimitDetail } from "@/lib/monitor/usageLimit";
+import { listCodexAccounts } from "@/lib/accounts/codex";
+import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
+import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
+import { durableStageTurnEvidence, stageTurnEvidenceCurrent } from "@/lib/pipelines/durableEvidence";
+import { classifyProviderCondition } from "@/lib/pipelines/providerConditions";
 import type { AgentRegistry, RegistryConversation } from "@/lib/agent/registry";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { findPipelineRecord, loadPipelinesForRetirement, pipelineRequiresNewerReader, PIPELINES_SCHEMA_VERSION } from "@/lib/pipelines/store";
@@ -14,7 +17,6 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { openRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { StructuredSendRefusedError, StructuredDispatchDeferredError, type EngineHost } from "./engineHost";
-import { delegatusMessageOrigin } from "./agentMessageAuthor";
 import type { StructuredMessageRequest, StructuredMessageResult } from "./structuredMessageDelivery";
 import { interruptionObligationDirectory, accountGuardObligationRevision, accountGuardObligationStore, submittedContinuationOutcome, STAGE_CUT_RESOLUTION, REVIEWER_CUT_RESOLUTION } from "./interruptionObligations";
 
@@ -64,6 +66,34 @@ export function assertPipelineTurnAllowed(conversationId: string, registry?: Age
   }
 }
 
+async function notifyLimitedConversation(registry: AgentRegistry, conversation: RegistryConversation, incident: string, reset?: number | null) {
+  const generation = conversation.generations.at(-1);
+  const engine = conversation.engine;
+  if (!generation?.accountId || (engine !== "claude" && engine !== "codex")) return;
+  const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
+  if (!project) return;
+  const accounts = engine === "claude" ? await listClaudeAccountsAsync() : listCodexAccounts();
+  const label = accounts.find(item => item.id === generation.accountId)?.label ?? engine + " account";
+  const at = reset ?? accountQuotaVerdict(registry.quotaObservations(engine), generation.accountId, Date.now(), generation.launchProfile.model).resetsAt;
+  const title = generation.launchProfile.title?.slice(0, 140) || "Conversation " + conversation.id.slice(-8);
+  await queueUsageLimit(project, incident, usageLimitDetail(title, label, at));
+}
+
+/** A terminal provider error has already ended this turn. Never enqueue a continuation. */
+export async function observeUsageLimit(registry: AgentRegistry, conversationId: string, key: SessionKey, turn: string) {
+  if (key.engine !== "codex" && key.engine !== "claude") return;
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || !generation || generation.id !== key.sessionId
+    || registry.conversationMemberships(conversation.id).some(item => item.kind === "pipeline" || item.kind === "orchestrator")) return;
+  const evidence = await durableStageTurnEvidence(key.engine, generation.path);
+  const message = evidence?.turn === "terminal" && evidence.terminalProviderMessage;
+  if (!message || !stageTurnEvidenceCurrent(evidence) || registry.conversation(conversation.id)?.generations.at(-1)?.id !== key.sessionId) return;
+  if (message.usageLimit || classifyProviderCondition(key.engine, message.errorClass, message.text).kind === "usage_limit") {
+    await notifyLimitedConversation(registry, conversation, JSON.stringify([conversation.id, key.sessionId, turn]), message.usageLimit?.resetsAt);
+  }
+}
+
 interface GuardPassState {
   registryRevision: number;
   obligationRevision: number;
@@ -77,25 +107,11 @@ const shared = process as typeof process & { __llvAccountGuardPasses?: WeakMap<A
 const passes = shared.__llvAccountGuardPasses ??= new WeakMap<AgentRegistry, GuardPassState>();
 export const ACCOUNT_GUARD_FALLBACK_MS = 30_000;
 
-function recoveryCustody(conversation: RegistryConversation): string {
-  const generation = conversation.generations.at(-1);
-  const migration = conversation.migration;
-  const reconfigure = conversation.reconfigure;
-  return JSON.stringify([conversation.id, generation?.id, generation?.path, generation?.accountId,
-    migration && [migration.operationId, migration.intentId, migration.revision, migration.phase, migration.targetId,
-      migration.sourceGenerationId, migration.creditGuard],
-    reconfigure && [reconfigure.operationId, reconfigure.revision, reconfigure.status]]);
-}
-
-/** Stop every locally owned credited turn at the cutoff. The durable cut is
- * written before releasing its host. Ordinary stages retain their controller's
- * retry policy; other conversations keep one continuation behind the existing
- * conversation-scoped migration and delivery receipts. */
 async function runAccountCreditGuard(registry: AgentRegistry,
   hosts: readonly { key: SessionKey; host: EngineHost }[],
   stop: (key: SessionKey, host: EngineHost) => Promise<boolean>,
   operatorStopped: (conversationId: string, since: string) => Promise<boolean>,
-  resumeCurrent: (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>): Promise<void> {
+  _resumeCurrent: (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>): Promise<void> {
   const state = passes.get(registry)!;
   const store = state.store;
   const blockedAccounts = new Set(registry.quotaObservations("codex")
@@ -165,129 +181,22 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(), resolution: "the orchestrator seat was rotated" });
       continue;
     }
-    const moved = sessionKeyId({ engine: conversation.engine, sessionId: generation.id }) !== obligation.hostKey;
-    const sourceIndex = conversation.generations.findIndex(item => sessionKeyId({ engine: conversation.engine, sessionId: item.id }) === obligation.hostKey);
-    const migrationSourceIndex = conversation.generations.findIndex(item => item.id === conversation.migration?.sourceGenerationId);
-    // Each guard reseat starts at the latest generation. The cut and its
-    // continuation identity still belong to the original interrupted turn.
-    const guardReseatIntent = conversation.creditGuardReseat
-      ? registry.migrationIntent(conversation.creditGuardReseat.intentId)
-      : undefined;
-    const retainedGuardLineage = guardReseatIntent?.scope === "conversation"
-      && guardReseatIntent.state === "stopped"
-      && guardReseatIntent.requestIds.includes(`reseat:${conversation.id}:${generation.id}`);
-    const migrationOwner = conversation.migration ? registry.migrationIntent(conversation.migration.intentId) : null;
-    const unrelatedMigrationOwnsRecovery = Boolean(migrationOwner?.state === "draining"
-      && conversation.migration?.intentId !== conversation.creditGuardReseat?.intentId);
-    // An engine-wide drain may already have enrolled this conversation even
-    // after a stopped guard reseat cleared its own migration. Keep the cut owed
-    // until that independent owner settles; otherwise its held-delivery fence
-    // can outlive the delivery when the drain is stopped.
-    if (unrelatedMigrationOwnsRecovery) continue;
-    if (moved && !retainedGuardLineage
-      && (!conversation.migration?.creditGuard || sourceIndex < 0 || migrationSourceIndex < sourceIndex)) {
-      await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(), resolution: "another runtime selection moved the conversation" });
+    const source = conversation.generations.find(item => sessionKeyId({ engine: conversation.engine, sessionId: item.id }) === obligation.hostKey);
+    if (!source || generation.id !== source.id) {
+      await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(), resolution: "conversation moved explicitly" });
       continue;
     }
-    const owner = pipelineOwner(conversation.id, registry);
-    const eligible = () => {
-      if (pipelineRequiresReaderUpgrade(conversation.id, registry)) return false;
-      const current = pipelineOwner(conversation.id, registry);
-      return !current || current.pipeline.state === "running" && !current.pipeline.closedAt
-        && !current.attempt.suspension && !openRuntimeSwitch(current.attempt);
-    };
-    if (!eligible() || conversation.reconfigure?.status === "applying") continue;
-    const custody = recoveryCustody(conversation);
     if (await operatorStopped(conversation.id, obligation.recordedAt)) {
       await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(), resolution: "operator stopped the conversation after the guard" });
       continue;
     }
-    // The stop may have failed after writing its cut. Never create a successor
-    // while the source still has a registered or recorded resident host.
     const entry = registry.hostEntry(obligation.hostKey);
     if (entry && entry.status !== "dead" && entry.status !== "unhosted") continue;
-    const project = owner?.pipeline.project ?? conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
-    const resolve = accountManager.resolveProjectSpawn.bind(accountManager);
-    const sourceCanResume = !conversation.migration || ["committed", "rolled-back"].includes(conversation.migration.phase);
-    const recoveredSource = !moved && sourceCanResume && generation.accountId && !blockedAccounts.has(generation.accountId)
-      ? resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true, requestedId: generation.accountId }) : null;
-    let selection = recoveredSource?.kind === "available" ? recoveredSource
-      : resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true,
-        ...(moved ? { requestedId: generation.accountId } : { unavailableIds: generation.accountId ? [generation.accountId] : [] }) });
-    if (moved && selection.kind !== "available") {
-      selection = resolve("codex", { project, model: generation.launchProfile.model, requireCapacity: true,
-        unavailableIds: generation.accountId ? [generation.accountId] : [] });
+    if (!pipelineOwner(conversation.id, registry) && !obligation.seat) {
+      await notifyLimitedConversation(registry, conversation, obligation.id);
     }
-    if (selection.kind !== "available" || !selection.account.accountId) continue;
-    const target = selection.account.accountId;
-    const assertSeatEpoch = () => {
-      if (obligation.seat && !activeOrchestratorSeats().some(seat => seat.project === obligation.seat!.project
-        && seat.seatEpoch === obligation.seat!.seatEpoch && seat.conversationId?.startsWith("conversation_")
-        && registry.canonicalConversationId(seat.conversationId as ViewerConversationId) === conversation.id)) {
-        throw new Error("paid-credit recovery lost orchestrator seat custody");
-      }
-    };
-    const authorizeTarget = () => {
-      if (!eligible()) throw new Error("paid-credit recovery lost pipeline custody");
-      const latest = registry.conversation(conversation.id);
-      if (!latest || latest.supersededBy || latest.reconfigure?.status === "applying"
-        || recoveryCustody(latest) !== custody) {
-        throw new Error("paid-credit recovery lost conversation custody");
-      }
-      const latestProfile = latest?.generations.at(-1)?.launchProfile;
-      const latestProject = pipelineOwner(conversation.id, registry)?.pipeline.project
-        ?? conversationProjectKey(latest?.projectOwnership, latestProfile);
-      const selected = resolve("codex", { project: latestProject, model: latestProfile?.model, requestedId: target, requireCapacity: true });
-      if (selected.kind !== "available" || selected.account.accountId !== target) throw new Error("paid-credit recovery target is no longer admissible");
-      // Resolve the target before the final seat check. Seat changes share the
-      // account mutation lock held around the eventual registry write.
-      assertSeatEpoch();
-    };
-    authorizeTarget();
-    if (target !== generation.accountId) {
-      const reseated = await withAccountMutationLockAsync(() =>
-        registry.deliveryWriteOrBusy({ label: "account-credit-guard.reseat", operationId: obligation.id }, () => {
-          authorizeTarget();
-          return registry.requestConversationReseat(conversation.id, target, undefined, undefined, true, obligation.id);
-        }), { caller: "account-credit-guard.reseat" });
-      // A stopped attempt on unchanged dead evidence leaves this obligation
-      // owed. Its durable receipt survives hygiene and the next process.
-      if (reseated.migration && !["committed", "rolled-back"].includes(reseated.migration.phase)) requestAccountMigrationTick();
-      continue;
-    }
-    if (obligation.state === "submitted") continue;
-    const current = registry.conversation(conversation.id);
-    if (current?.generations.at(-1)?.accountId !== target
-      || moved && current.migration?.phase !== "committed" && !retainedGuardLineage) continue;
-    authorizeTarget();
-    const deliveries = registry.conversationDeliverySnapshot({ conversationId: conversation.id });
-    const newerDelivery = Object.values(deliveries.heldDeliveries).some(delivery => delivery.clientMessageId !== obligation.id
-      && delivery.state !== "failed" && Date.parse(delivery.createdAt) > Date.parse(obligation.recordedAt));
-    if (newerDelivery) {
-      await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(), resolution: "a newer message continues the conversation" });
-      requestAccountMigrationTick();
-      continue;
-    }
-    const text = "The paid-credit guard stopped your previous turn. Continue the same work from the preserved transcript and checkout; verify interrupted operations before repeating them.";
-    const origin = delegatusMessageOrigin("runtime-host", project, generation.launchProfile.cwd);
-    if (!moved) {
-      const result = await resumeCurrent({ conversationId: conversation.id, path: generation.path,
-        clientMessageId: obligation.id, operationId: obligation.id, text, origin, recoveryAuthorityGuard: authorizeTarget });
-      if (result?.ok) await store.update(obligation.id, { state: result.outcome === "delivered" ? "delivered" : "submitted",
-        operationId: result.operationId, attempts: obligation.attempts + 1,
-        ...(result.outcome === "delivered" ? { resolvedAt: new Date().toISOString(), resolution: "delivered" } : {}) });
-      else throw new Error(result?.error ?? "credit-guard continuation could not be admitted");
-      continue;
-    }
-    const held = await registry.deliveryWriteOrBusy({ label: "account-credit-guard.continue", operationId: obligation.id }, () => {
-      authorizeTarget();
-      return registry.holdDelivery(conversation.id,
-      text,
-      obligation.id, "text", [], null, { operationId: obligation.id, kind: "send", policy: "queue", turnId: null,
-        origin });
-    });
-    await store.update(obligation.id, { state: "submitted", operationId: held.command.operationId, attempts: obligation.attempts + 1 });
-    requestAccountMigrationTick();
+    await store.update(obligation.id, { state: "discharged", resolvedAt: new Date().toISOString(),
+      resolution: "usage limit reached, explicit continuation required" });
   }
   acknowledge();
   state.cursor = nextCursor ?? "";

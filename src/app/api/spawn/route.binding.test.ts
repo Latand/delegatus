@@ -283,14 +283,7 @@ test("a bound pool with no capacity refuses the launch as a conflict, and the id
      a pool-blind pick would have taken — and which the reserved account being
      exhausted must not make reachable either. */
   globalStore.setEngineRouting("codex", spare);
-  globalStore.recordQuotaEvaluation({
-    engine: "codex",
-    observations: [sample(reserved, 100), sample(spare, 5)],
-    signature: null,
-    bootId: "boot-spawn-route-binding",
-    now: new Date(now).toISOString(),
-    minimumGapMs: 60_000,
-  });
+  globalStore.recordQuotaObservations([sample(reserved, 100), sample(spare, 5)]);
   setAgentRegistryForTests(globalStore);
 
   const cwd = fs.mkdtempSync(path.join(SANDBOX, "pool-capacity-"));

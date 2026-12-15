@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
 
-import { advanceConversationMigration, reconcileMigrations, type HeldDeliveryPort } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration, recoverConversationDeliveries, type HeldDeliveryPort } from "@/lib/accounts/migration/manualSwitch";
 import { applyConversationMigration } from "@/lib/accounts/migration/conversationCommand";
 import { emptyLaunchProfile, type HeldDelivery, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
@@ -424,7 +424,7 @@ type MutableRegistry = { mutate<T>(fn: (file: RegistryFile) => T): T };
 
 /** One pass of what runs on its own while nobody acts: the migration tick, then the reaper's delivery hygiene. */
 async function migrationTickAndReaper(registry: AgentRegistry, port: HeldDeliveryPort = { deliver: async () => "held" }): Promise<void> {
-  await reconcileMigrations(successorProvider(path.join(sandbox, "tick-never.jsonl")), port, registry, {
+  await recoverConversationDeliveries(successorProvider(path.join(sandbox, "tick-never.jsonl")), port, registry, {
     remapBoardPaths: (project) => boardFor(project),
     transferBoardPathPlacements: () => {},
   });

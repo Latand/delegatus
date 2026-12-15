@@ -105,7 +105,7 @@ function assertAndCreateBwrapSpawner(sandbox: string, operatorPasswdHome: string
 }
 
 describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quota reporting E2E with real agy (AGY_E2E=1)", () => {
-  test("runs real agy in bwrap, surfaces quota exhaustion through /api/limits, QuotaController, MCP account_limits, and card feed, expires cleanly after resetsAt, and reaps all PIDs", async () => {
+  test("runs real agy in bwrap, surfaces quota exhaustion through /api/limits, QuotaSampler, MCP account_limits, and card feed, expires cleanly after resetsAt, and reaps all PIDs", async () => {
     const t0 = performance.now();
     const envKeys = [
       "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
@@ -164,7 +164,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
         { parseAntigravityQuotaError },
         { readLimits },
         { GET: getLimits },
-        { QuotaController, liveQuotaProbe },
+        { QuotaSampler, liveQuotaProbe },
         { viewerMcpBindings },
         { buildFeed },
       ] = await Promise.all([
@@ -175,7 +175,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
         import("@/lib/limits/antigravityQuota"),
         import("@/lib/limits"),
         import("@/app/api/limits/route"),
-        import("@/lib/accounts/migration/quotaController"),
+        import("@/lib/accounts/quotaSampler"),
         import("@/lib/mcp/bindings"),
         import("@/components/feed/parse"),
       ]);
@@ -233,7 +233,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
       for (const pid of trackedPids) expect(isPidAlive(pid)).toBe(false);
 
       // 2. Append a parsed RESOURCE_EXHAUSTED record (same schema AntigravityAcpHost writes)
-      //    and verify the full Slice 4 surface: QuotaController -> /api/limits -> MCP account_limits -> feed card.
+      //    and verify the full Slice 4 surface: QuotaSampler -> /api/limits -> MCP account_limits -> feed card.
       const observedMs = Date.now();
       const parsed = parseAntigravityQuotaError(
         "RESOURCE_EXHAUSTED: Individual quota reached for gemini-3.8-flash. Resets in 2h 30m",
@@ -258,7 +258,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
       );
 
       let clockMs = observedMs + 30_000;
-      const controller = new QuotaController(registry, liveQuotaProbe, "slice4-e2e", () => clockMs);
+      const controller = new QuotaSampler(registry, liveQuotaProbe, "slice4-e2e", () => clockMs);
       await controller.tick("antigravity");
 
       const obs = registry.quotaObservations("antigravity");
@@ -306,7 +306,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity Slice 4 limits & quot
       ).items;
       expect(parsedFeed.some((item) => item.kind === "note" && item.text.includes("Individual quota reached"))).toBe(true);
 
-      // 3. Advance clock past resetsAt: QuotaController + readLimits clear the stale exhaustion.
+      // 3. Advance clock past resetsAt: QuotaSampler + readLimits clear the stale exhaustion.
       clockMs = parsed.resetsAt! * 1000 + 5_000;
       await controller.tick("antigravity");
       expect(registry.quotaObservations("antigravity")[0]?.limits).toBeNull();

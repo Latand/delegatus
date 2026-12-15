@@ -37,9 +37,7 @@ function seededRegistry(withHealthyQuota: boolean, turnState: "idle" | "busy" = 
     sqlite ? { sqliteMode: "sqlite", sqliteFilename: path.join(root, "registry.sqlite"), sqliteWriterDeadlineMs: deadlineMs } : { sqliteMode: "off" });
   registry.reconcileConversations([observation("/sessions/limited.jsonl", "limited", turnState)]);
   if (withHealthyQuota) {
-    registry.recordQuotaEvaluation({
-      engine: "codex",
-      observations: [{
+    registry.recordQuotaObservations([{
         engine: "codex",
         accountId: "default",
         authenticated: true,
@@ -48,12 +46,7 @@ function seededRegistry(withHealthyQuota: boolean, turnState: "idle" | "busy" = 
         provenance: { source: "live", reason: null, staleSince: null },
         observedAt: new Date().toISOString(),
         bootId: "boot",
-      }],
-      signature: null,
-      bootId: "boot",
-      now: new Date().toISOString(),
-      minimumGapMs: 0,
-    });
+      }]);
   }
   setAgentRegistryForTests(registry);
   return { registry, id: registry.conversationForPath("/sessions/limited.jsonl")!.id };
@@ -70,7 +63,7 @@ function reseatRequest(conversationId: string, body: Record<string, unknown>): N
 for (const refuse of [false, true]) test(`legacy reseat waits off-loop, correlates its migration and preserves a refused send (${refuse})`, async () => {
   const { registryLockHolder, whileRegistryWriterHeld } = await import("@/lib/agent/registryLockHolderFixture");
   const { blockingWaitDiagnostics, resetBlockingWaitsForTests } = await import("@/lib/blockingWaits");
-  const { advanceConversationMigration, drainHeldDeliveries } = await import("@/lib/accounts/migration/coordinator");
+  const { advanceConversationMigration, drainHeldDeliveries } = await import("@/lib/accounts/migration/manualSwitch");
   const { registry, id } = seededRegistry(true, "busy", true, refuse ? 80 : 5_000);
   const holder = registryLockHolder(path.join(roots.at(-1)!, "registry.sqlite"));
   const held = registry.holdDelivery(id, "accepted before reseat", "reseat-original-key");

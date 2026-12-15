@@ -53,10 +53,7 @@ import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccou
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/accountsStore";
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
-import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
-import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
 import {
   emptyLaunchProfile,
   DELIVERY_ATTEMPT_LIMIT,
@@ -80,14 +77,7 @@ import {
   type TurnState,
   type ViewerConversationId,
 } from "@/lib/accounts/migration/contracts";
-import {
-  NOT_CARRIED_DELIVERY_REASONS,
-  MIGRATION_DELIVERY_CANCELLATION_PREFIX,
-  migrationIntentCanEnroll,
-  ROLLED_BACK_MIGRATION_DELIVERY_REASON,
-  rolledBackMigrationOwnsDelivery,
-  STOPPED_MIGRATION_DELIVERY_REASON,
-} from "@/lib/accounts/migration/intentLiveness";
+import { NOT_CARRIED_DELIVERY_REASONS, MIGRATION_DELIVERY_CANCELLATION_PREFIX, ROLLED_BACK_MIGRATION_DELIVERY_REASON, rolledBackMigrationOwnsDelivery, STOPPED_MIGRATION_DELIVERY_REASON } from "@/lib/accounts/migration/intentLiveness";
 
 import type { AgentEngine, ResumeSpec } from "./cli";
 import {
@@ -1768,32 +1758,6 @@ function stopSweepKey(sweep: MigrationStopSweep): string {
   return `${sweep.stampedAt}#${sweep.order ?? ""}`;
 }
 
-/** Recovery evidence excludes probe clocks and the migration's own writes.
- * A fresh observation of the same limits cannot authorize the same dead
- * generation again. Admission sequence survives delivery compaction. */
-function creditGuardReseatEvidence(file: RegistryFile, conversation: RegistryConversation, targetId: string, cutId?: string): string {
-  const source = conversation.generations.at(-1)!;
-  const quota = (id: string | null) => {
-    const observation = id ? file.quotaObservations[conversation.engine][id] : undefined;
-    const limits = observation?.limits;
-    const window = (value: NonNullable<typeof limits>["weekly"]) => value
-      ? [value.usedPercent, value.resetsAt, value.windowMinutes ?? null] : null;
-    return [observation?.authenticated ?? null, limits?.plan ?? null,
-      observation?.limitReached ?? false,
-      observation?.resetCredits ? [observation.resetCredits.availableCount, observation.resetCredits.expiresAt] : null,
-      limits?.credits ? [limits.credits.hasCredits, limits.credits.balance, limits.credits.unlimited] : null,
-      window(limits?.session ?? null), window(limits?.weekly ?? null),
-      (limits?.tiers ?? []).map(tier => [tier.tier, window(tier)]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
-      window(limits?.flagship ?? null)];
-  };
-  const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: source.id })];
-  return crypto.createHash("sha256").update(JSON.stringify([conversation.id, source.id, source.path, source.accountId,
-    source.launchProfile.model, source.launchProfile.effort, source.launchProfile.fast, source.launchProfile.serviceTier ?? null,
-    [conversation.turn.state, conversation.turn.source, conversation.turn.terminalAt],
-    targetId, entry?.claimEpoch ?? null, entry?.structuredHost?.writerClaimEpoch ?? null,
-    conversation.deliveryAdmissionSeq ?? 0, cutId ?? null, quota(source.accountId), quota(targetId)])).digest("hex");
-}
-
 /** The opt-out a stop decided, as its sweep writes it. */
 function stopSweepDecision(intent: MigrationIntent, sweep: MigrationStopSweep): MigrationOptOut {
   return { targetId: intent.targetId, updatedAt: sweep.stampedAt, ...(sweep.order === undefined ? {} : { order: sweep.order }) };
@@ -2209,70 +2173,6 @@ function conversationMigrationForIntent(
   };
 }
 
-/**
- * #1279's eleventh automatic selector, and the one the inventory missed: a
- * spawn that SETTLES while an engine-wide drain is running is enrolled into it
- * at settlement.
- *
- * Nobody named an account for that enrollment. The spawn was reserved on its
- * BIRTH account before the drain existed, and this is the machine deciding by
- * itself that the settled conversation should follow the drain's target — so
- * for an AUTOMATIC intent it is an automatic selection and asks exactly what
- * every other one asks, through the same admission: this conversation's own
- * project's pool, and whether the target has room in it. Without it a spawn
- * reserved before the drain migrated project B onto a target only project A
- * allows, and an exhausted target or an unreadable record passed the same
- * point untouched.
- *
- * A MANUAL intent NAMED its target. That is a control, it is carried out, and
- * it reads no bindings at all — enrollment there is unrestricted, exactly as
- * it was.
- *
- * A refusal PARKS the caller at its current safe state. Settlement keeps the
- * conversation on its birth account. Retry keeps the migration failed and
- * carries the admission reason. No read failure escapes this function: the
- * spawn has already happened, and evidence this process cannot turn into a pool
- * must not be able to lose it. Every failure answers "not admitted", the same
- * direction the fence fails everywhere else.
- */
-type MigrationEnrollmentAdmission =
-  | { kind: "accepted" }
-  | { kind: "refused"; reason: string };
-
-function migrationEnrollmentAdmission(
-  file: RegistryFile,
-  conversation: RegistryConversation,
-  source: NativeGeneration,
-  intent: MigrationIntent,
-): MigrationEnrollmentAdmission {
-  if (intent.origin !== "auto") return { kind: "accepted" };
-  if (conversation.engine === "copilot" || conversation.engine === "antigravity") {
-    return { kind: "refused", reason: `account migration does not cover ${conversation.engine === "antigravity" ? "Antigravity" : "Copilot"} conversations` };
-  }
-  const project = conversationProjectKey(conversation.projectOwnership, source.launchProfile);
-  try {
-    const resolution = admitAutomaticAccountTarget({
-      project,
-      engine: conversation.engine,
-      targetId: intent.targetId,
-      model: source.launchProfile.model,
-      observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings: accountProjectBindings(),
-    });
-    return resolution.kind === "available"
-      ? { kind: "accepted" }
-      : {
-          kind: "refused",
-          reason: projectAccountRefusalDetail(resolution, conversation.engine, project ?? ""),
-        };
-  } catch (error) {
-    return {
-      kind: "refused",
-      reason: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
 function queueAbandonedMigrationCleanup(
   file: RegistryFile,
   conversation: RegistryConversation,
@@ -2415,6 +2315,30 @@ function settleDeliveriesAtCommit(
     failInitialSpawnReceiptForDelivery(file, delivery);
     syncDeliveryOperationOwnerState(file, delivery, decision === "attempted" ? "unverified" : "lost");
   }
+}
+
+/** Old automatic switches cannot own the conversation or dispatch their saved sends. */
+function retireAutomaticSwitch(file: RegistryFile, conversation: RegistryConversation): void {
+  const migration = conversation.migration;
+  if (!migration || migration.phase === "committed" || migration.phase === "rolled-back") return;
+  const intent = file.migrationIntents[migration.intentId];
+  if (!migration.creditGuard && intent?.origin !== "auto") return;
+  const at = now();
+  queueAbandonedMigrationCleanup(file, conversation, at);
+  abandonPendingContinuityPaths(conversation);
+  for (const id of registryOpenDeliveryKeys(file, conversation.id, ["held"], "", 100)) {
+    const delivery = file.heldDeliveries[id];
+    if (delivery?.state === "held" && delivery.fencedBy === migration.operationId && delivery.conversationId === conversation.id) {
+      terminalizeHeldDelivery(file, delivery, STOPPED_MIGRATION_DELIVERY_REASON);
+    }
+  }
+  if (intent?.scope === "conversation") {
+    intent.state = "stopped";
+    intent.stoppedAt = intent.updatedAt = at;
+  }
+  delete conversation.creditGuardReseat;
+  conversation.migration = null;
+  conversation.updatedAt = at;
 }
 
 function terminalizeCancelledMigrationDeliveries(
@@ -2869,39 +2793,6 @@ function refenceHeldDeliveries(
   }
 }
 
-/* A spawn that began before an account switch remains attributable to its
-   birth account. The already-active engine-wide migration intent still
-   applies to the new conversation through the existing coordinator
-   contract — and through the SAME admission the drain itself uses, since
-   an automatic intent enrolling a conversation nobody named is the
-   eleventh automatic selection (#1279); a conversation-scoped reseat moves
-   only its own thread. The migration record is the shared construction, so
-   settlement cannot drift from the two paths that queue the same move.
-   Answers whether the conversation was enrolled. */
-function enrollSettledSpawnInDrain(file: RegistryFile, conversation: RegistryConversation, at: string): boolean {
-  const activeIntent = Object.values(file.migrationIntents).find((intent) =>
-    intent.engine === conversation.engine
-    && engineScopedIntent(intent)
-    && migrationIntentCanEnroll(file, intent, Date.parse(at)));
-  const source = conversation.generations.at(-1);
-  if (!activeIntent || conversation.pinnedAccountId || !source
-    || source.accountId === activeIntent.targetId || conversation.migration
-    || migrationEnrollmentAdmission(file, conversation, source, activeIntent).kind !== "accepted") return false;
-  conversation.migration = conversationMigrationForIntent(
-    conversation,
-    source,
-    activeIntent,
-    migrationTurnIsBusy(file, conversation) ? "waiting-turn" : "requested",
-    at,
-  );
-  conversation.updatedAt = at;
-  return true;
-}
-
-/** Whether `launchId` names this conversation's fresh launch, still settling,
-    on the account its current generation runs on (#2051). A settled launch no
-    longer speaks for the account: from then on the conversation is ordinary
-    work the lazy move may carry. */
 /** The account each conversation's fresh launch chose, for every launch still
     settling: staged, its first message not yet delivered (#2051). */
 function settlingLaunchAccounts(file: RegistryFile): Map<ViewerConversationId, string | null> {
@@ -2911,20 +2802,6 @@ function settlingLaunchAccounts(file: RegistryFile): Map<ViewerConversationId, s
     accounts.set(resolveConversationAlias(file, receipt.conversationId), receipt.accountId);
   }
   return accounts;
-}
-
-function settlingLaunchChoseAccount(
-  file: RegistryFile,
-  conversationId: ViewerConversationId,
-  generation: RegistryConversation["generations"][number],
-  launchId: string | null | undefined,
-): boolean {
-  const receipt = launchId ? file.receipts[launchId] : undefined;
-  return Boolean(receipt
-    && receipt.purpose === "launch"
-    && (receipt.state === "starting" || receipt.state === "path-pending")
-    && resolveConversationAlias(file, receipt.conversationId) === conversationId
-    && receipt.accountId === generation.accountId);
 }
 
 /** The in-flight migration a transaction is about to replace, whose held deliveries its replacement adopts. */
@@ -7471,33 +7348,6 @@ export class AgentRegistry {
       ? this.sqliteStore.conversationMigrationPhase(id) : this.readOnlySnapshot().conversations[id]?.migration?.phase ?? null);
   }
 
-  /** Re-read under the writer after admission: a stop or a newly enrolled
-      conversation must not be completed from an earlier controller page. */
-  completeSettledMigrationIntent(id: string, cooldownUntil: string): void {
-    this.mutate(file => {
-      const intent = file.migrationIntents[id];
-      if (!intent || intent.state !== "draining") return;
-      const owned = [{ field: "migration.intentId" as const, value: id }];
-      // Unknown predecessor/future phases remain unresolved, like live work.
-      if (registryKeysMatchingBounded(file, "conversations", [...owned,
-        { field: "migration.custodyState", value: "pending" }], 1).length) return;
-      if (intent.scope !== "conversation") {
-        const failed = registryKeysMatchingBounded(file, "conversations", [...owned, { field: "migration.phase", value: "failed-recoverable" }], 1).length > 0;
-        const policy = file.autoBalance[intent.engine];
-        const evidence = intent.evidence;
-        policy.cooldownUntil = cooldownUntil;
-        policy.lastOutcome = { at: now(), kind: failed ? "failed" : "switched",
-          fromId: evidence?.sourceId ?? null, fromPercent: evidence?.sourcePercent ?? null,
-          toId: evidence?.targetId ?? null, toPercent: evidence?.targetPercent ?? null,
-          window: evidence?.sourceWindow ?? null, detail: failed ? "one or more sessions need operator recovery" : null };
-        policy.lastTrigger = evidence;
-        if (evidence) policy.departed[evidence.sourceId] = now();
-        policy.revision += 1;
-      }
-      intent.state = "complete";
-      intent.updatedAt = now();
-    }, { deliveryOnly: true });
-  }
 
   /** Retention evidence for one pending runtime effect. SQLite selectors run
       in one keyed read transaction without materializing unrelated history. */
@@ -10477,11 +10327,6 @@ export class AgentRegistry {
       file.conversationRevision[conversation.engine] += 1;
       file.engineRouting[conversation.engine].revision += 1;
     }
-    /* A fresh launch staged ahead of its first message joins a running drain
-       only once that message is delivered, at finalization (#2051): until
-       then the thread has no turn, and a migration fenced on it would hold the
-       very message it waits for. */
-    if (finalize || receipt.purpose !== "launch") enrollSettledSpawnInDrain(file, conversation, createdAt);
     conversation.updatedAt = createdAt;
     file.conversations[conversation.id] = conversation;
 
@@ -10574,11 +10419,6 @@ export class AgentRegistry {
       receipt.state = "completed";
       receipt.error = null;
       receipt.completionMode = "route-completed";
-      /* The drain enrollment staging deferred for a fresh launch (#2051). */
-      if (receipt.purpose === "launch" && enrollSettledSpawnInDrain(file, conversation, entry.updatedAt)) {
-        file.conversationRevision[conversation.engine] += 1;
-        file.engineRouting[conversation.engine].revision += 1;
-      }
       if (receipt.supersedes) {
         stageOrRecordSupersedenceInFile(file, receipt.supersedes.conversationId, receipt.conversationId, receipt.supersedes.reason);
       }
@@ -10620,10 +10460,6 @@ export class AgentRegistry {
       receipt.state = "completed";
       receipt.error = null;
       receipt.completionMode = receipt.completionMode ?? "route-recovered";
-      if (receipt.purpose === "launch" && enrollSettledSpawnInDrain(file, conversation, entry.updatedAt)) {
-        file.conversationRevision[conversation.engine] += 1;
-        file.engineRouting[conversation.engine].revision += 1;
-      }
       if (receipt.supersedes) {
         stageOrRecordSupersedenceInFile(file, receipt.supersedes.conversationId, receipt.conversationId, receipt.supersedes.reason);
       }
@@ -13106,20 +12942,7 @@ export class AgentRegistry {
     evidence?: MigrationIntent["evidence"];
     scope?: MigrationScope;
   }): MigrationIntent {
-    /* #1279. An AUTOMATIC engine-wide migration used to set one global target
-       and then queue every unpinned conversation without ever asking which
-       project each one belonged to. A target allowed for one project therefore
-       dragged another project's work onto an account its own pool forbids, and
-       a binding record nobody could read stopped none of it — the fence was
-       simply not on this path.
-       The pool is read HERE, before the transaction, so an unreadable record
-       refuses before the routing revision moves: the engine's default account
-       is what every later automatic pick starts from, and moving it on evidence
-       this process cannot read is the routing change the rule forbids.
-       A MANUAL migration names its target outright. It is a control, it is
-       carried out — outside the pool included — and an unreadable record does
-       not veto it, so it reads no bindings at all. */
-    const bindings = input.origin === "auto" ? accountProjectBindings() : null;
+    if (input.origin !== "manual") throw new Error("Automatic account migration has retired");
     return withAccountMutationLock(() => this.mutate((file) => {
       const repeated = Object.values(file.migrationIntents).find((intent) =>
         intent.engine === input.engine && intent.requestIds.includes(input.requestId));
@@ -13127,7 +12950,6 @@ export class AgentRegistry {
       const route = file.engineRouting[input.engine];
       if (route.revision !== input.expectedRevision) throw new MigrationRevisionError(input.expectedRevision, route.revision);
       let intent = Object.values(file.migrationIntents).find((candidate) => candidate.engine === input.engine && candidate.state === "draining" && engineScopedIntent(candidate));
-      if (intent?.origin === "manual" && input.origin === "auto") return clone(intent);
       const changedAt = now();
       if (intent) {
         intent.requestIds.push(input.requestId);
@@ -13162,7 +12984,7 @@ export class AgentRegistry {
          it. A manual migration to the same target withdraws that decision
          along with the opt-outs already written; an automatic one honours it. */
       const stopSweeps = pendingStopSweeps(file, input.engine);
-      const withdrawn = input.origin === "manual" ? stopSweeps.filter((stopped) => stopped.targetId === input.targetId) : [];
+      const withdrawn = stopSweeps.filter((stopped) => stopped.targetId === input.targetId);
       const unwithdrawn = stopSweeps.filter((stopped) => !withdrawn.includes(stopped));
       for (const conversation of Object.values(file.conversations)) {
         if (conversation.engine !== input.engine) continue;
@@ -13179,10 +13001,9 @@ export class AgentRegistry {
           }
           continue;
         }
-        if (input.origin === "manual" && standing?.targetId === input.targetId) {
+        if (standing?.targetId === input.targetId) {
           withdrawMigrationOptOut(file, conversation, unwithdrawn, changedAt);
         }
-        if (input.origin === "auto" && standing?.targetId === input.targetId) continue;
         const source = conversation.generations.at(-1);
         if (!source || source.accountId === null || source.accountId === input.targetId) {
           if (source && conversation.migration && conversation.migration.phase !== "committed") {
@@ -13195,25 +13016,8 @@ export class AgentRegistry {
           continue;
         }
         /* A launch still waiting on its first message stays where the pool put
-           it (#2051): a migration now would hold that message behind a move
-           that waits for the turn it starts. Finalization enrolls it into this
-           drain once the message is delivered. */
+           it (#2051): settlement keeps that original account. */
         if (settlingLaunches.has(conversation.id) && settlingLaunches.get(conversation.id) === source.accountId) continue;
-        /* The decision the engine-wide loop was missing, taken here at the
-           per-conversation boundary because that is the only place the project
-           is known: this conversation's own project's pool, and whether the
-           target has room in it. A conversation whose project forbids the
-           target, or whose target is out of capacity, is PARKED — left exactly
-           where it is running, on the account it is already on, while the rest
-           of the engine moves. */
-        if (bindings && admitAutomaticAccountTarget({
-          project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
-          engine: input.engine,
-          targetId: input.targetId,
-          model: source.launchProfile.model,
-          observations: Object.values(file.quotaObservations[input.engine]),
-          bindings,
-        }).kind !== "available") continue;
         const readiness = migrationReadiness(file, conversation);
         if ((input.scope ?? "all") === "active" && readiness === "deferred") continue;
         scoped += 1;
@@ -13233,159 +13037,18 @@ export class AgentRegistry {
     }));
   }
 
-  /**
-   * The lazy half of the same automatic move (#1279): a send arrives, this
-   * conversation is still on the account it was launched on, the engine's
-   * routing has since moved, and the Viewer decides BY ITSELF that the work
-   * should follow. Nobody named this conversation and nobody named its project,
-   * so it is an automatic selection and obeys the automatic rule.
-   *
-   * Read the record before anything moves: an unreadable one throws, because
-   * "the boundary cannot be seen" must never arrive at this seam wearing the
-   * answer that means "there is none". Read and allowed, a target the project's
-   * pool forbids or that has a confirmed zero-capacity sample PARKS — the
-   * conversation is returned exactly as it stands and the send lands on the
-   * account it is already running on, which crosses nothing.
-   */
   conversationMigrationTargetWithPendingDelivery(id: ViewerConversationId): string | null {
     const snapshot = this.readOnlySnapshot();
     const conversation = snapshot.conversations[resolveConversationAlias(snapshot, id)];
     return conversation ? migrationTargetWithPendingDelivery(snapshot, conversation) : null;
   }
 
-  requestConversationMigrationToActiveAccount(
-    id: ViewerConversationId,
-    options: { launchId?: string | null } = {},
-  ): RegistryConversation {
-    const bindings = accountProjectBindings();
-    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings));
-  }
-
-  private requestConversationMigrationToActiveAccountInFile(
-    file: RegistryFile,
-    id: ViewerConversationId,
-    options: { launchId?: string | null },
-    bindings: ReturnType<typeof accountProjectBindings>,
-  ): RegistryConversation {
-    const canonicalId = resolveConversationAlias(file, id);
-    const conversation = file.conversations[canonicalId];
-    if (!conversation) throw new Error("viewer conversation is unknown");
-    settleStoppedMigration(file, conversation);
-    if (conversation.pinnedAccountId) return clone(conversation);
-    /* Account migration covers Claude and Codex only. */
-    if (conversation.engine === "copilot" || conversation.engine === "antigravity") return clone(conversation);
-    const targetId = file.engineRouting[conversation.engine].activeAccountId;
-    const source = conversation.generations.at(-1);
-    if (!targetId || !source || source.accountId === null || source.accountId === targetId) return clone(conversation);
-    /* The launch's own first message (#2051). The launch picked this account
-       moments ago by the automatic rule, where the project's pool ranks
-       accounts by room and routing only breaks a tie. Moving the
-       conversation now strands its mandate behind a migration of a thread
-       with no turn yet: a Claude move waits for a transcript only that
-       held message can start, and a committed move drops the held message. */
-    if (settlingLaunchChoseAccount(file, canonicalId, source, options.launchId)) return clone(conversation);
-    /* A conversation-scoped reseat already chose this thread's successor.
-       Lazy routing on message admission must leave that migration and its
-       held continuation on the chosen account. */
-    if (file.migrationIntents[conversation.migration?.intentId ?? ""]?.scope === "conversation"
-      && migrationTargetWithPendingDelivery(file, conversation)) return clone(conversation);
-    if (admitAutomaticAccountTarget({
-      project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
-      engine: conversation.engine,
-      targetId,
-      model: source.launchProfile.model,
-      observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings,
-    }).kind !== "available") return clone(conversation);
-    /* Past its first message the same holds: the pool placed this thread by
-       room, and while that account is still allowed and still has room a
-       send keeps it there rather than following routing into a migration. */
-    if (placedAccountHolds({
-      project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
-      engine: conversation.engine,
-      accountId: source.accountId,
-      model: source.launchProfile.model,
-      observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings,
-    })) return clone(conversation);
-    /* A failed-recoverable migration stays parked (#708). Re-arming it from a
-       lazy active-account request minted a fresh operation identity on every
-       later touch of the conversation, and a fresh identity means a fresh
-       provider journal, which means the provider cannot recognise the fork
-       the previous attempt already created. Recovery is an explicit retry. */
-    if (conversation.migration?.targetId === targetId
-      && !["committed", "rolled-back"].includes(conversation.migration.phase)) {
-      return clone(conversation);
-    }
-
-    /* Whether the conversation is opted out of the routed account is one
-       decision, read once: the opt-out that stands, stored already or still
-       on its way from the sweep of a stop. While a stop is writing, the
-       stored slot by itself is behind. It can be empty while a stop of the
-       routed account is on its way, and it can still name the routed account
-       after a newer, unswept stop of another account replaced that opt-out.
-       The stops of the routed account by themselves miss that newer stop as
-       well, and the conversation then stayed off an account it was free to
-       move to until the sweep arrived. Every return above leaves the
-       conversation as it is, so the decision is read here, where the intents
-       are listed anyway, and a send that an earlier check stops lists
-       nothing. With no stop writing, this is the stored slot. */
-    if (standingMigrationOptOut(conversation, pendingStopSweeps(file, conversation.engine))?.targetId === targetId) {
-      return clone(conversation);
-    }
-    const changedAt = now();
-    let intent = Object.values(file.migrationIntents)
-      .filter((candidate) => candidate.engine === conversation.engine && candidate.targetId === targetId && candidate.state !== "stopped" && engineScopedIntent(candidate))
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
-    if (!intent) {
-      intent = {
-        id: crypto.randomUUID(),
-        engine: conversation.engine,
-        targetId,
-        origin: "manual",
-        revision: 1,
-        state: "draining",
-        createdAt: changedAt,
-        updatedAt: changedAt,
-        requestIds: [`lazy:${file.engineRouting[conversation.engine].revision}:${canonicalId}`],
-        evidence: null,
-        stoppedAt: null,
-      };
-      file.migrationIntents[intent.id] = intent;
-    } else {
-      if (intent.state !== "draining") intent.revision += 1;
-      intent.state = "draining";
-      intent.updatedAt = changedAt;
-    }
-
-    const phase = migrationReadiness(file, conversation) === "busy" ? "waiting-turn" : "requested";
-    const replaced = inFlightMigration(conversation);
-    queueAbandonedMigrationCleanup(file, conversation, changedAt);
-    conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt);
-    adoptFencedDeliveries(file, conversation, replaced);
-    conversation.updatedAt = changedAt;
-    file.conversationRevision[conversation.engine] += 1;
-    file.engineRouting[conversation.engine].revision += 1;
-    return clone(conversation);
-  }
-
-  /** One-click successor reseat of a rate-limited conversation (issue #97).
-      Lineage-safe by construction: a thread whose current generation already
-      runs on `targetId` (a committed migration fork) returns unchanged, and an
-      in-flight migration keeps sole ownership of the successor seat — repeat
-      requests never mint a second successor. Unlike
-      {@link requestConversationMigrationToActiveAccount} the target account is
-      explicit and the intent is conversation-scoped: only this conversation
-      moves, engine routing for future spawns stays with the Accounts panel
-      (issue #40), new spawns are never adopted into the drain, and the single
-      engine-wide drain intent (if any) is neither reused nor retargeted. */
+  /** Explicit account changes belong to one conversation and leave routing intact. */
   requestConversationReseat(
     id: ViewerConversationId,
     targetId: string,
     reconfigureOwner?: { operationId: string; revision: number },
     profile?: Pick<LaunchProfile, "model" | "effort" | "fast" | "serviceTier">,
-    creditGuard?: true,
-    creditGuardCutId?: string,
   ): RegistryConversation {
     return this.mutate((file) => {
       const canonicalId = resolveConversationAlias(file, id);
@@ -13394,6 +13057,7 @@ export class AgentRegistry {
       if (conversation.engine === "copilot" || conversation.engine === "antigravity") {
         throw new Error(`account migration does not cover ${conversation.engine === "antigravity" ? "Antigravity" : "Copilot"} conversations`);
       }
+      retireAutomaticSwitch(file, conversation);
       settleStoppedMigration(file, conversation);
       if (reconfigureOwner
         && (conversation.reconfigure?.operationId !== reconfigureOwner.operationId
@@ -13403,12 +13067,6 @@ export class AgentRegistry {
       }
       const source = conversation.generations.at(-1);
       if (!source || source.accountId === null || source.accountId === targetId) return clone(conversation);
-      const guardEvidence = creditGuard && !reconfigureOwner ? creditGuardReseatEvidence(file, conversation, targetId, creditGuardCutId) : null;
-      const previousGuard = conversation.creditGuardReseat;
-      const sourceEntry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: source.id })];
-      if (guardEvidence && previousGuard?.evidence === guardEvidence
-        && (!sourceEntry || sourceEntry.status === "dead" || sourceEntry.status === "unhosted")
-        && file.migrationIntents[previousGuard.intentId]?.state === "stopped") return clone(conversation);
       /* A pane's profile and reseat commit together. A refused writer or a
          failed reseat leaves both untouched, with no separate rollback. */
       if (profile) writeConversationLaunchProfile(file, conversation, source, profile);
@@ -13443,10 +13101,7 @@ export class AgentRegistry {
         conversation.migration = { ...conversation.migration, pendingContinuityPaths: [] };
       }
 
-      // An explicit reseat that joins an existing migration is a no-op. Keep
-      // the automatic dead-generation receipt until a new operation is truly
-      // accepted, or cleanup can make the unchanged guard retry it again.
-      if (!guardEvidence && previousGuard) delete conversation.creditGuardReseat;
+      delete conversation.creditGuardReseat;
 
       const changedAt = now();
       /* Naming the target withdraws the opt-out from it, written already or
@@ -13459,7 +13114,7 @@ export class AgentRegistry {
         ? reconfigureMigrationRequestId(reconfigureOwner)
         : `reseat:${canonicalId}:${source.id}`;
       let intent = Object.values(file.migrationIntents)
-        .filter((candidate) => candidate.scope === "conversation"
+        .filter((candidate) => candidate.scope === "conversation" && candidate.origin === "manual"
           && candidate.engine === conversation.engine
           && candidate.targetId === targetId
           && candidate.state !== "stopped"
@@ -13493,8 +13148,6 @@ export class AgentRegistry {
       const phase = migrationReadiness(file, conversation) === "busy" ? "waiting-turn" : "requested";
       queueAbandonedMigrationCleanup(file, conversation, changedAt);
       conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt);
-      if (creditGuard) conversation.migration.creditGuard = true;
-      if (guardEvidence) conversation.creditGuardReseat = { intentId: intent.id, evidence: guardEvidence };
       adoptFencedDeliveries(file, conversation, replaced, reconfigureOwner ? conversation.reconfigure ?? null : null);
       conversation.updatedAt = changedAt;
       file.conversationRevision[conversation.engine] += 1;
@@ -13504,10 +13157,10 @@ export class AgentRegistry {
   }
 
   upsertMigrationIntent(engine: MigrationEngine, targetId: string, origin: MigrationOrigin, requestId: string, evidence: MigrationIntent["evidence"] = null): MigrationIntent {
+    if (origin !== "manual") throw new Error("Automatic account migration has retired");
     return this.mutate((file) => {
       const active = Object.values(file.migrationIntents).find((intent) => intent.engine === engine && intent.state === "draining" && engineScopedIntent(intent));
       if (active) {
-        if (active.origin === "manual" && origin === "auto") return clone(active);
         if (!active.requestIds.includes(requestId)) active.requestIds.push(requestId);
         if (active.targetId !== targetId || active.origin !== origin) { active.targetId = targetId; active.origin = origin; active.revision += 1; active.evidence = evidence; }
         active.updatedAt = now();
@@ -13677,13 +13330,7 @@ export class AgentRegistry {
       if (!intent || intent.state === "stopped") throw new Error("migration intent is inactive");
       const source = conversation.generations.at(-1);
       if (!source) throw new Error("conversation has no source generation");
-      const admission = migrationEnrollmentAdmission(file, conversation, source, intent);
-      if (admission.kind === "refused") {
-        const changedAt = now();
-        conversation.migration = { ...current, error: admission.reason, updatedAt: changedAt };
-        conversation.updatedAt = changedAt;
-        return clone(conversation);
-      }
+      if (intent.origin !== "manual" || current.creditGuard) throw new Error("Select an account explicitly to continue");
       if (intent.state === "complete" && current.phase === "failed-recoverable") {
         intent.state = "draining";
         intent.updatedAt = now();
@@ -13754,6 +13401,10 @@ export class AgentRegistry {
         || !successorMatchesReceipt) {
         throw new Error("migration succession ownership is stale");
       }
+      const owner = file.migrationIntents[migration.intentId];
+      if (migration.phase !== "committed" && (owner?.origin === "auto" || migration.creditGuard)) {
+        throw new Error("Automatic account migration has retired");
+      }
       if (migration.phase === "committed") {
         const current = conversation.generations.at(-1);
         if (current?.id === successor.id && current.path === successor.path) return clone(conversation);
@@ -13785,13 +13436,17 @@ export class AgentRegistry {
       };
       settleStopOptOuts(file, conversation);
       conversation.generations.push(generation);
-      if (!migration.creditGuard) delete conversation.creditGuardReseat;
+      delete conversation.creditGuardReseat;
       conversation.continuityPaths = conversation.continuityPaths.filter((pathname) => pathname !== generation.path);
       const committedContinuityPaths = new Set(migration.pendingContinuityPaths);
       conversation.abandonedContinuityPaths = conversation.abandonedContinuityPaths.filter(
         (pathname) => !committedContinuityPaths.has(pathname),
       );
       conversation.migration = { ...migration, phase: "committed", updatedAt: now() };
+      if (owner?.scope === "conversation" && owner.state === "draining") {
+        owner.state = "complete";
+        owner.updatedAt = committedAt;
+      }
       // A retry that reached the requested account fulfills its failed switch hold.
       // Holds aimed at a different account belong to a different choice.
       if (conversation.switchHold?.accountId === successor.accountId) conversation.switchHold = null;
@@ -14031,77 +13686,6 @@ export class AgentRegistry {
     });
   }
 
-  recordQuotaEvaluation(input: {
-    engine: AgentEngine;
-    observations: DurableQuotaObservation[];
-    signature: string | null;
-    evidence?: MigrationIntent["evidence"];
-    bootId: string;
-    now: string;
-    minimumGapMs: number;
-  }): { sustained: boolean; routeRevision: number; policy: AutoBalancePolicy } {
-    return this.mutate((file) => {
-      for (const observation of input.observations) {
-        if (observation.engine === input.engine) file.quotaObservations[input.engine][observation.accountId] = observation;
-      }
-      const policy = file.autoBalance[input.engine];
-      policy.lastCheckAt = input.now;
-      let sustained = false;
-      if (!input.signature) {
-        policy.sustain = null;
-      } else if (!policy.sustain || policy.sustain.signature !== input.signature || policy.sustain.bootId !== input.bootId) {
-        policy.sustain = { signature: input.signature, firstAt: input.now, lastAt: input.now, bootId: input.bootId };
-      } else {
-        const firstAt = Date.parse(policy.sustain.firstAt);
-        policy.sustain.lastAt = input.now;
-        sustained = Number.isFinite(firstAt) && Date.parse(input.now) - firstAt >= input.minimumGapMs;
-        if (sustained) {
-          policy.sustain = null;
-          policy.lastTrigger = input.evidence ?? null;
-        }
-      }
-      policy.revision += 1;
-      return { sustained, routeRevision: file.engineRouting[input.engine].revision, policy: clone(policy) };
-    });
-  }
-
-  setAutoBalancePolicy(engine: AgentEngine, enabled: boolean, expectedRevision?: number): AutoBalancePolicy {
-    return this.mutate((file) => {
-      const policy = file.autoBalance[engine];
-      if (expectedRevision !== undefined && policy.revision !== expectedRevision) throw new Error("automatic balance policy revision is stale");
-      policy.enabled = enabled;
-      if (!enabled) policy.sustain = null;
-      policy.revision += 1;
-      return clone(policy);
-    });
-  }
-
-  recordAutoBalanceOutcome(
-    engine: AgentEngine,
-    outcome: "complete" | "stopped" | "failed-partial",
-    evidence: AutoBalancePolicy["lastTrigger"],
-    cooldownUntil: string,
-  ): AutoBalancePolicy {
-    return this.mutate((file) => {
-      const policy = file.autoBalance[engine];
-      policy.cooldownUntil = cooldownUntil;
-      policy.lastOutcome = {
-        at: now(),
-        kind: outcome === "complete" ? "switched" : outcome === "failed-partial" ? "failed" : "skipped",
-        fromId: evidence?.sourceId ?? null,
-        fromPercent: evidence?.sourcePercent ?? null,
-        toId: evidence?.targetId ?? null,
-        toPercent: evidence?.targetPercent ?? null,
-        window: evidence?.sourceWindow ?? null,
-        detail: outcome === "failed-partial" ? "one or more sessions need operator recovery" : null,
-      };
-      policy.lastTrigger = evidence;
-      if (evidence) policy.departed[evidence.sourceId] = now();
-      policy.revision += 1;
-      return clone(policy);
-    });
-  }
-
   holdDelivery(
     conversationId: ViewerConversationId,
     text: string,
@@ -14123,7 +13707,6 @@ export class AgentRegistry {
     /* One UTF-8 bound covers every payload kind, including image captions. */
     assertStructuredTextEnvelope(text);
     const recoveryIntent = admission.recoveryIntent ?? null;
-    const bindings = admission.reseatToActiveAccount ? accountProjectBindings() : null;
     return this.mutate((file) => {
       /* A send that arrives after a stop is not held behind the migration the
          stop ended: the rollback is written first, as it stood when the stop
@@ -14145,12 +13728,7 @@ export class AgentRegistry {
         if (existing?.state === "delivered") syncDeliveryOperationOwnerState(file, existing);
         return terminalReplay;
       }
-      // Authorize the reservation and its account move inside ONE mutation.
-      // A later reservation failure rolls back the executable migration too.
       if (!existing) admission.admissionGuard?.();
-      if (admission.reseatToActiveAccount && bindings) {
-        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings);
-      }
       /* The stale terminal failed record stays for audit but releases the
          client message id: the new reservation below owns the key from now on
          (a dead conversation stays continuable — its poisoned key retires). */

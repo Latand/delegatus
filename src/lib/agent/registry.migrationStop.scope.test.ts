@@ -12,14 +12,14 @@ function archive(registry: AgentRegistry) {
   for (let pass = 0; pass < 10; pass++) if (!registry.archiveInactiveRows(1000)) return;
   throw new Error("fixture archive did not converge");
 }
-function fixture(creditGuard?: true) {
+function fixture() {
   setSystemTime(new Date("2030-01-01T00:00:00.000Z"));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stop-scope-")); roots.push(root);
   const f = buildMigrationStopFixture(root, { sourceConversations: 1249, targetConversations: 20,
     otherEngineConversations: 10, deliveredDeliveries: 1249 });
   const registry = new AgentRegistry(f.filename, () => false, undefined, { sqliteMode: "sqlite" });
   const id = f.sourceConversationIds[0]! as `conversation_${string}`;
-  const reseat = registry.requestConversationReseat(id, MIGRATION_STOP_TARGET, undefined, undefined, creditGuard);
+  const reseat = registry.requestConversationReseat(id, MIGRATION_STOP_TARGET);
   archive(registry);
   return { ...f, registry, id, reseatIntent: reseat.migration!.intentId };
 }
@@ -91,7 +91,7 @@ test("a pending conversation stop leaves a foreign send eligible for the engine'
     await f.registry.stopMigrationIntent(f.reseatIntent); pause.mockRestore();
     const foreign = f.sourceConversationIds[1]! as `conversation_${string}`;
     expect(f.registry.conversation(foreign)?.migrationOptOut).toBeNull();
-    expect(f.registry.requestConversationMigrationToActiveAccount(foreign).migration).toMatchObject({ intentId: f.intentId,
+    expect(f.registry.conversation(foreign)!.migration).toMatchObject({ intentId: f.intentId,
       targetId: MIGRATION_STOP_TARGET });
     const before = f.registry.conversation(foreign);
     await f.registry.continueMigrationStop(f.reseatIntent);
@@ -113,27 +113,3 @@ test("a later conversation stop leaves an earlier engine stop's foreign opt-outs
     }
   } finally { f.registry.close(); }
 });
-
-test("one simulated hour of unchanged dead-generation retries creates no repeated stop or foreign archive versions", async () => {
-  const f = fixture(true); const observed = countForeignWrites(f.registry, f.id);
-  try {
-    const before = archiveCount(f.sqliteFilename);
-    let stops = 0;
-    for (let interval = 1; interval <= 12; interval++) {
-      setSystemTime(new Date(Date.parse("2030-01-01T00:00:00.000Z") + interval * 5 * 60_000));
-      const migration = f.registry.conversation(f.id)?.migration;
-      if (migration) {
-        await f.registry.stopMigrationIntent(migration.intentId);
-        f.registry.clearRolledBackConversationMigration(f.id, migration.intentId);
-        archive(f.registry);
-        stops++;
-      }
-      f.registry.requestConversationReseat(f.id, MIGRATION_STOP_TARGET, undefined, undefined, true);
-    }
-    const versions = archiveCount(f.sqliteFilename) - before;
-    console.log(JSON.stringify({ simulatedHours: 1, stops, foreignWrites: observed.writes.length, archiveVersionsPerHour: versions }));
-    expect(stops).toBe(1);
-    expect(observed.writes).toHaveLength(0);
-    expect(versions).toBeLessThanOrEqual(1);
-  } finally { observed.restore(); f.registry.close(); }
-}, 240_000);

@@ -4,14 +4,9 @@ import { spawn } from "node:child_process";
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import { agentRegistry } from "@/lib/agent/registry";
-import { accountManager } from "@/lib/accounts/manager";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
-import type { SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { enforceAccountCreditGuard } from "./accountCreditGuard";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
-import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { accountGuardObligationStore, interruptionObligationDirectory, interruptionObligationStore } from "./interruptionObligations";
 
 const restorePipelineTick = registerPipelineTick(async () => {});
@@ -27,134 +22,6 @@ function observe(registry: ReturnType<typeof agentRegistry>, accountId: string, 
     provenance: { source: "live", reason: null, staleSince: null },
     limits: { session: null, weekly: { usedPercent, resetsAt: null }, plan: "pro", capturedAt: Date.now() / 1000,
       credits: { hasCredits: true, balance: "10", unlimited: false } } });
-}
-
-for (const step of ["reseat", "continue", "resume"] as const) for (const replacement of ["applying", "applied", "migration", "generation"] as const) {
-  test(`a newer ${replacement} owner retains custody while guard ${step} admission waits`, async () => {
-    const f = migrationDeliveryFixture();
-    const cuts = interruptionObligationStore(interruptionObligationDirectory(f.registry.filename));
-    const source = f.conversation.generations.at(-1)!;
-    const cut = cuts.record({ conversationId: f.conversation.id, engine: "codex", hostKey: `codex:${f.key.sessionId}`,
-      path: source.path, owner: null, claimEpoch: 1, turnRef: "custody-turn", boundary: "paid-credit-guard",
-      reason: "account-guard", checkpoint: { lastEventKind: null, lastEventAt: null }, seat: null }).obligation;
-    f.registry.upsert({ ...f.registry.readOnlySnapshot().entries[cut.hostKey]!, status: "dead", structuredHost: null });
-    const provider: SuccessorProviderPort = { virtualSource: true, create: async input => {
-      const successor = path.join(f.root, `${input.targetAccountId}.jsonl`);
-      fs.copyFileSync(source.path, successor);
-      return { operationId: input.operationId, nativeId: `native-${input.targetAccountId}`, path: successor,
-        continuityPaths: [successor], historyHash: "fixture", host: { kind: "codex-app-server", identity: input.targetAccountId,
-          epoch: 1, verifiedAt: "2026-01-01T00:00:00.000Z" } };
-    }, verify: async () => {} };
-    let transfers = 0;
-    let expected: ReturnType<typeof f.registry.conversation>;
-    const transfer = async () => {
-      transfers++;
-      const profile = source.launchProfile;
-      if (replacement === "applying" || replacement === "applied") {
-        f.registry.claimConversationReconfigure(f.conversation.id, { operationId: "operator-switch", revision: 1,
-          profile, accountId: "account-c" });
-        if (replacement === "applied") f.registry.settleConversationReconfigure(f.conversation.id, "operator-switch", 1, "applied");
-      } else {
-        f.registry.requestConversationReseat(f.conversation.id, "account-c");
-        if (replacement === "generation") await advanceConversationMigration(f.conversation.id, f.registry, provider, { deferBoardRepair: true });
-      }
-      expected = f.registry.conversation(f.conversation.id);
-    };
-    const select = spyOn(accountManager, "resolveProjectSpawn").mockImplementation((engine, request) => ({
-      kind: "available", account: { engine, accountId: request?.requestedId ?? "account-b", kind: "managed",
-        home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" } },
-    }));
-    const write = f.registry.deliveryWriteOrBusy.bind(f.registry);
-    const admission = spyOn(f.registry, "deliveryWriteOrBusy").mockImplementation(async (correlation, callback) => {
-      if (correlation.label === `account-credit-guard.${step}`) await transfer();
-      return write(correlation, callback);
-    });
-    try {
-      if (step === "continue") {
-        f.registry.requestConversationReseat(f.conversation.id, "account-b", undefined, undefined, true);
-        await advanceConversationMigration(f.conversation.id, f.registry, provider, { deferBoardRepair: true });
-      }
-      if (step !== "resume") observe(f.registry, "account-a", 99);
-      const receipts = f.registry.conversationDeliverySnapshot({ conversationId: f.conversation.id }).heldDeliveries;
-      await expect(enforceAccountCreditGuard(f.registry, [], async () => true, async () => false, async request => {
-        await transfer();
-        request.recoveryAuthorityGuard!();
-        throw new Error("stale continuation was authorized");
-      })).rejects.toThrow("paid-credit recovery lost conversation custody");
-      expect(transfers).toBe(1);
-      expect(f.registry.conversation(f.conversation.id)).toEqual(expected!);
-      expect(f.registry.conversationDeliverySnapshot({ conversationId: f.conversation.id }).heldDeliveries).toEqual(receipts);
-      expect(cuts.list()).toMatchObject([{ id: cut.id, state: "owed", attempts: 0 }]);
-    } finally { admission.mockRestore(); select.mockRestore(); await f.cleanup(); }
-  });
-}
-
-for (const state of ["owed", "submitted"] as const) for (const loss of ["exhaustion", "binding removal"] as const) {
-  test(`a ${state} continuation survives ${loss} of its committed successor`, async () => {
-    const f = migrationDeliveryFixture();
-    const cuts = interruptionObligationStore(interruptionObligationDirectory(f.registry.filename));
-    const cut = cuts.record({ conversationId: f.conversation.id, engine: "codex", hostKey: `codex:${f.key.sessionId}`,
-      path: f.conversation.generations[0]!.path, owner: null, claimEpoch: 1, turnRef: "interrupted-turn",
-      boundary: "paid-credit-guard", reason: "account-guard", checkpoint: { lastEventKind: null, lastEventAt: Date.now() }, seat: null }).obligation;
-    f.registry.upsert({ ...f.registry.readOnlySnapshot().entries[cut.hostKey]!, status: "dead", structuredHost: null });
-    observe(f.registry, "account-a", 99);
-    observe(f.registry, "account-b", 1);
-    observe(f.registry, "account-c", 1);
-    let removed = false;
-    const selection = spyOn(accountManager, "resolveProjectSpawn").mockImplementation((engine, request) => {
-      const result = selectProjectAccount({ ...request, engine, project: request?.project ?? "fixture",
-        accounts: ["account-a", "account-b", "account-c"].map(id => ({ id, authPresent: true })),
-        observations: f.registry.quotaObservations("codex"), now: Date.now(),
-        bindings: ["account-a", ...removed ? [] : ["account-b"], "account-c"].map(accountId => ({ engine: "codex", accountId,
-          project: request?.project ?? "fixture", createdAt: new Date().toISOString() })) });
-      return result.kind === "available" ? { kind: "available", account: { engine, accountId: result.accountId!, kind: "managed",
-        home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" } } } : result;
-    });
-    const created: string[] = [];
-    const provider: SuccessorProviderPort = { virtualSource: true, create: async input => {
-      expect(f.registry.readOnlySnapshot().entries[cut.hostKey]?.status).toBe("dead");
-      const current = f.registry.conversation(f.conversation.id)!.generations.at(-1)!;
-      expect(current.launchProfile.cwd).toBe(f.root);
-      const successor = path.join(f.root, `${input.targetAccountId}.jsonl`);
-      fs.copyFileSync(current.path, successor);
-      created.push(input.targetAccountId);
-      return { operationId: input.operationId, nativeId: `native-${input.targetAccountId}`, path: successor,
-        continuityPaths: [successor], historyHash: "fixture", host: { kind: "codex-app-server", identity: input.targetAccountId,
-          epoch: 1, verifiedAt: new Date().toISOString() } };
-    }, verify: async () => {} };
-    try {
-      f.registry.requestConversationReseat(f.conversation.id, "account-b", undefined, undefined, true);
-      await advanceConversationMigration(f.conversation.id, f.registry, provider, { deferBoardRepair: true });
-      expect(f.registry.conversation(f.conversation.id)?.migration?.phase).toBe("committed");
-      await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client,
-        hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
-      if (state === "submitted") {
-        await kickStructuredDeliveryQueue();
-        expect(cuts.list()[0]!.state).toBe("submitted");
-      }
-      if (loss === "exhaustion") observe(f.registry, "account-b", 99);
-      else removed = true;
-      await kickStructuredDeliveryQueue();
-      await kickStructuredDeliveryQueue();
-      expect(f.registry.conversation(f.conversation.id)?.migration?.targetId).toBe("account-c");
-      await advanceConversationMigration(f.conversation.id, f.registry, provider, { deferBoardRepair: true });
-      await kickStructuredDeliveryQueue();
-      const writes: string[] = [];
-      const delivery = { deliver: async (input: { path: string; clientMessageId: string }) => {
-        expect(input.path).toBe(path.join(f.root, "account-c.jsonl"));
-        writes.push(input.clientMessageId); return "delivered" as const;
-      } };
-      await drainHeldDeliveries(f.conversation.id, delivery, f.registry);
-      await kickStructuredDeliveryQueue();
-      await drainHeldDeliveries(f.conversation.id, delivery, f.registry);
-      expect(writes).toEqual([cut.id]);
-      expect(cuts.list()).toMatchObject([{ id: cut.id, state: "delivered" }]);
-      expect(created).toEqual(["account-b", "account-c"]);
-      const generations = f.registry.conversation(f.conversation.id)!.generations;
-      expect(generations.map(item => item.accountId)).toEqual(["account-a", "account-b", "account-c"]);
-      expect(generations.every(item => fs.existsSync(item.path) && item.launchProfile.cwd === f.root)).toBe(true);
-    } finally { selection.mockRestore(); await f.cleanup(); }
-  });
 }
 
 test.each(["reconciliation", "record", "update"] as const)("guard %s yields while another process owns the obligation journal lock", async operation => {

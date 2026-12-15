@@ -1514,7 +1514,7 @@ test("a hand-off whose supplied operation id names another key's owner is refuse
 });
 
 test("a hand-off during a switch holds neither the switch nor the message", async () => {
-  const { advanceConversationMigration } = await import("@/lib/accounts/migration/coordinator");
+  const { advanceConversationMigration } = await import("@/lib/accounts/migration/manualSwitch");
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-handoff-switch-"));
   try {

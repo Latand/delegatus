@@ -20,11 +20,10 @@ import {
 } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { structuredHostsEnabled } from "./flags";
-import { readRetiredAccountIds } from "@/lib/accounts/accountsStore";
 import type { AgentEngine } from "@/lib/agent/cli";
-import { deliveryFence } from "@/lib/accounts/migration/coordinator";
+import { deliveryFence } from "@/lib/accounts/migration/manualSwitch";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
-import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { requestDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import { actingOperation, actuationBusy, withConversationActuation, type ActuationLease } from "@/lib/deliveryActuation";
 import { orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "@/lib/orchestrator/seats";
 import { deputyDeliveryRefusal, deputyMessageKey, deputyNamingIn, productionDeputyPrincipal, readDeputyFileOrNull } from "@/lib/orchestrator/deputies";
@@ -646,17 +645,6 @@ interface HeldAdmissionWait {
   detail?: string | null;
 }
 
-/** The engine's routed account a send may reseat onto. Routing left on an
-    account the operator removed (a hidden Main, a retired one) names nothing:
-    spawn admission refuses that account, so reseating onto it would fail the
-    message. An unreadable accounts registry keeps the routing as it is. */
-function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
-  const routed = registry.engineRouting(engine).activeAccountId;
-  if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
-  const retired = readRetiredAccountIds(engine);
-  return retired.kind === "known" && retired.ids.has(routed) ? null : routed;
-}
-
 async function holdDuringRuntimeSynchronization(
   request: StructuredMessageRequest,
   registry: AgentRegistry,
@@ -669,18 +657,7 @@ async function holdDuringRuntimeSynchronization(
   const unresolvedConversation = request.conversationId?.startsWith("conversation_")
     ? registry.conversation(request.conversationId as ViewerConversationId)
     : registry.conversationForPath(request.path);
-  const unresolvedGeneration = unresolvedConversation?.generations.at(-1);
-  const activeAccountId = unresolvedConversation
-    ? deliveryRoutingAccountId(registry, unresolvedConversation.engine)
-    : null;
-  const accountReseatWithoutOwner = !owner
-    && unresolvedConversation !== null
-    && unresolvedConversation !== undefined
-    && unresolvedGeneration?.accountId !== null
-    && unresolvedGeneration?.accountId !== undefined
-    && activeAccountId !== null
-    && unresolvedGeneration.accountId !== activeAccountId;
-  if (!owner && !accountReseatWithoutOwner && !allowReclaimed) {
+  if (!owner && !allowReclaimed) {
     const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
@@ -772,8 +749,6 @@ async function holdDuringRuntimeSynchronization(
     if (!replay && request.admissionGuard
       && registry.deliveryAdmissionForKey(conversation.id, idempotencyKey).outcome !== "admitted") request.admissionGuard();
     const generation = conversation.generations.at(-1);
-    const activeAccountId = deliveryRoutingAccountId(registry, conversation.engine);
-    const needsAccountReseat = activeAccountId && generation?.accountId && generation.accountId !== activeAccountId;
     /* The registry write lock is waited for off the event loop. */
     const place = async (): Promise<HeldDelivery> => {
       const held = await registry.holdDeliveryOffLoop(
@@ -784,8 +759,7 @@ async function holdDuringRuntimeSynchronization(
         refs,
         contentDigest,
         commandInput(request, conversation.engine),
-        { recoveryIntent: allowReclaimed ? "reclaimed-host" : null, admissionGuard: request.admissionGuard,
-          ...(needsAccountReseat ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
+        { recoveryIntent: allowReclaimed ? "reclaimed-host" : null, admissionGuard: request.admissionGuard },
         request.admissionGuardAsync,
       );
       if (!held) throw new ReservationWriterBusyError();
@@ -979,7 +953,7 @@ async function recoverReclaimedMessage(
   const admitted = await holdDuringRuntimeSynchronization(
     request,
     registry,
-    dependencies.requestMigrationTick ?? requestAccountMigrationTick,
+    dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick,
     true,
     synchronizationImageAdmission(dependencies, rawImages),
     { progress, reason: "recovering-host", detail: "the conversation's host was reclaimed" },
@@ -1561,7 +1535,7 @@ export async function enqueueStructuredMessage(
     return holdDuringRuntimeSynchronization(
       request,
       registry,
-      dependencies.requestMigrationTick ?? requestAccountMigrationTick,
+      dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick,
       false,
       synchronizationImageAdmission(dependencies, rawImages),
       { progress, reason: "evidence-unreadable", detail: "the runtime host is unreachable" },
@@ -1577,7 +1551,7 @@ export async function enqueueStructuredMessage(
     return holdDuringRuntimeSynchronization(
       request,
       registry,
-      dependencies.requestMigrationTick ?? requestAccountMigrationTick,
+      dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick,
       false,
       synchronizationImageAdmission(dependencies, rawImages),
       { progress, reason: "evidence-unreadable", detail: `the runtime session could not be read: ${error instanceof Error ? error.message : String(error)}` },
@@ -1682,7 +1656,7 @@ export async function enqueueStructuredMessage(
     return holdDuringRuntimeSynchronization(
       request,
       registry,
-      dependencies.requestMigrationTick ?? requestAccountMigrationTick,
+      dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick,
       false,
       synchronizationImageAdmission(dependencies, rawImages),
       { progress, reason: "awaiting-host", detail: "no runtime session is registered for the conversation" },
@@ -1718,7 +1692,7 @@ export async function enqueueStructuredMessage(
   if (rejected) return rejected;
   const currentConversation = registry.conversation(session.conversationId as ViewerConversationId);
   if (!currentConversation) return ownershipUnavailable();
-  let conversation: RegistryConversation = currentConversation;
+  const conversation: RegistryConversation = currentConversation;
   const idempotencyKey = request.clientMessageId?.trim() || `queue_${crypto.randomUUID()}`;
   const overlong = refusedIdempotencyKey(idempotencyKey);
   if (overlong) return overlong;
@@ -1836,8 +1810,6 @@ export async function enqueueStructuredMessage(
   const replay = await liveReplay(existingReservation);
   if (replay) return replay;
   const generation = conversation.generations.at(-1);
-  const activeAccountId = deliveryRoutingAccountId(registry, conversation.engine);
-  const needsAccountReseat = activeAccountId && generation?.accountId && generation.accountId !== activeAccountId;
   /* Conflict preflight computes candidate refs and digest before writing.
      A changed payload under an existing client message id rejects with zero
      blob publication, GC, or registry effects. First admissions publish
@@ -1887,8 +1859,7 @@ export async function enqueueStructuredMessage(
         refs,
         content.contentDigest,
         commandInput(request, conversation.engine),
-        { admissionGuard: request.admissionGuard,
-          ...(needsAccountReseat && request.kind !== "inject" ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
+        { admissionGuard: request.admissionGuard },
         request.admissionGuardAsync,
       );
       if (!held) throw new ReservationWriterBusyError();
@@ -1896,36 +1867,6 @@ export async function enqueueStructuredMessage(
     };
     return rawImages.length && dependencies.withImageAdmissionLock ? dependencies.withImageAdmissionLock(admit) : admit();
   });
-  let reseatReservation: HeldDelivery | null = null;
-  /* Reserve the send and request its active-account reseat in one mutation
-     before any predecessor republish or recovery can run. */
-  if (needsAccountReseat) {
-    try {
-      if (request.kind === "inject") {
-        // Injection keeps its existing source-thread admission rules.
-        const reseatFor = conversation.id;
-        const reseat = await registry.deliveryWrite({ label: "migration.reseat-request" }, () => {
-          if (!terminalReplay) request.admissionGuard?.();
-          return registry.requestConversationMigrationToActiveAccount(reseatFor, { launchId: request.launchId });
-        });
-        if (!reseat.acquired) return refusedBeforeReservation(deliveryFailure(new Error(REGISTRY_WRITER_BUSY)));
-        conversation = reseat.value;
-      } else {
-        reseatReservation = await admitDurably();
-        if (reseatReservation.state === "delivered") {
-          return deliveredReservationReplay(reseatReservation, idempotencyKey, conversation.id, false);
-        }
-        if (reseatReservation.state === "failed") {
-          return { ok: false, structured: true, outcome: "failed",
-            error: reseatReservation.error || "delivery target is unavailable", status: 409,
-            operationId: reseatReservation.command.operationId };
-        }
-        conversation = registry.conversation(conversation.id)!;
-      }
-    } catch (error) {
-      return deliveryFailure(error);
-    }
-  }
   /**
    * #1560: an injection is never parked behind an account switch.
    *
@@ -1977,21 +1918,13 @@ export async function enqueueStructuredMessage(
          A deterministic refusal before admission closes the MCP receipt with
          its actual reason instead of leaving it unknown forever. */
       if (!isRuntimeHostTransportFailure(error)) {
-        if (reseatReservation) {
-          const failure = deliveryFailure(error);
-          const settled = await endReservationForRequest(registry, progress, reseatReservation, failure.error);
-          if (!settled.ended) return request.kind === "inject"
-            ? injectionAckUnavailable(reseatReservation.command.operationId, "context injection refusal awaits the registry writer")
-            : acceptedHeld(reseatReservation.command.operationId);
-          return { ...failure, operationId: reseatReservation.command.operationId };
-        }
         return refusedBeforeReservation(deliveryFailure(error));
       }
     }
   }
   const recoveryRequired = !migrationOwnsSend
     && requiresDeadConversationRecovery(session, registry, conversation);
-  let recoveryReservation: HeldDelivery | null = reseatReservation;
+  let recoveryReservation: HeldDelivery | null = null;
   if (recoveryRequired) {
     /* The WHOLE message is reserved before the host is raised — the text and
        the attachment bytes, under one key, through the one admission every
@@ -2186,7 +2119,7 @@ export async function enqueueStructuredMessage(
         };
       }
       recordWait(progress, registry, reservation, { reason: "switching-accounts" });
-      (dependencies.requestMigrationTick ?? requestAccountMigrationTick)();
+      (dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick)();
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       const waitReason = switchWaitReason(registry, reservation.conversationId);
       const deadline = settlementDeadlineForRow(registry, { delivery: reservation });
@@ -2361,7 +2294,7 @@ export async function enqueueStructuredMessage(
         : requeueRefused
           ? { reason: "checking", detail: "the requeue waited past its lock deadline" }
           : { reason: "conversation-busy", detail: "an earlier delivery on this conversation is still being claimed" });
-      (dependencies.requestMigrationTick ?? requestAccountMigrationTick)();
+      (dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick)();
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       if (assigned.command.kind === "inject") {
         return { ok: false, structured: true, outcome: "failed",
@@ -2441,7 +2374,7 @@ export async function enqueueStructuredMessage(
         await registry.deliveryWrite({ label: "delivery.settle", operationId: result.operationId },
           () => registry.recordDeliveryOutcome(settledId, "failed", receipt.reason ?? "structured host delivery failed",
             verdict?.disposition, null, verdict?.primaryFailure));
-        requestMigrationProgress(registry, conversation.id, dependencies.requestMigrationTick ?? requestAccountMigrationTick);
+        requestMigrationProgress(registry, conversation.id, dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick);
       }
       settleRecord(progress, result.operationId, receipt.status === "uncertain" ? "uncertain" : "failed", receipt.reason || "structured host delivery failed");
       return {
@@ -2458,7 +2391,7 @@ export async function enqueueStructuredMessage(
       const settledId = claimedReservationId;
       await registry.deliveryWrite({ label: "delivery.settle", operationId: result.operationId },
         () => registry.recordDeliveryOutcome(settledId, "delivered"));
-      requestMigrationProgress(registry, conversation.id, dependencies.requestMigrationTick ?? requestAccountMigrationTick);
+      requestMigrationProgress(registry, conversation.id, dependencies.requestMigrationTick ?? requestDeliveryRecoveryTick);
       settleRecord(progress, result.operationId, "delivered", null);
     }
     /* The journal holds it now. The queue may already continue the record,

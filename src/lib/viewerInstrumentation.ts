@@ -110,7 +110,7 @@ interface CurrentReleaseControllerLoaders {
   /** Optional for the same reason as the loaders below. The stale role
       mapping pass (docs/design/model-sizing-tiers.md §5). */
   loadRoleMappingRetirements?: () => Promise<{ applyRoleMappingRetirements: () => unknown }>;
-  loadAccountMigrationController: () => Promise<{ startAccountMigrationController: () => Promise<void> }>;
+  loadViewerMaintenance: () => Promise<{ startViewerMaintenance: () => Promise<void> }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
@@ -393,9 +393,9 @@ export function accountControllerDelayMs(env: Readonly<Record<string, string | u
   return Number.isFinite(configured) ? Math.max(0, configured) : 0;
 }
 
-export function scheduleAccountMigrationController(start: () => Promise<void>, delayMs: number): void {
+export function scheduleViewerMaintenance(start: () => Promise<void>, delayMs: number): void {
   const run = () => {
-    start().catch((error) => { console.error("[account migration controller] initial durable reconciliation failed", error); });
+    start().catch((error) => { console.error("[viewer maintenance] initial durable reconciliation failed", error); });
   };
   const timer = setTimeout(() => {
     if (delayMs > 0) run();
@@ -481,7 +481,7 @@ export async function startCurrentReleaseControllers(
   env: Readonly<Record<string, string | undefined>> = process.env,
   loaders: CurrentReleaseControllerLoaders = {
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
-    loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
+    loadViewerMaintenance: () => import("@/lib/maintenance/viewer"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -735,9 +735,8 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[voice timers] start failed", error instanceof Error ? error.name : "unknown");
   }
-  if (env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return;
-  const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());
-  scheduleAccountMigrationController(startAccountMigrationController, accountControllerDelayMs(env));
+  const { startViewerMaintenance } = await loaded(loaders.loadViewerMaintenance());
+  scheduleViewerMaintenance(startViewerMaintenance, accountControllerDelayMs(env));
 }
 
 /** Keep the seat tick fenced through transient recovery failures. The signal

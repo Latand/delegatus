@@ -1,3 +1,4 @@
+import { queueUsageLimit, usageLimitDetail } from "./usageLimit";
 // Reconciliation and deploy settlement retain the original path so existing
 // main-side failures keep their test identities after the suite split.
 import { describe, expect, spyOn, test, fs, path, SANDBOX, runSeatTickCheck, SEAT_TICK_WAKE_UNRESOLVED_REF, startSeatTick, stopSeatTick, writeDrain, drainFile, releaseDrain, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, settleRecordFromJournal, readSeatTickState, writeSeatTickState, SeatTickAccounting, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, emptySeatTickState, PROJECT, CONVERSATION, SUCCESSOR, NOW, MINUTE, pipelineRecord, harness, OVERDUE, RECENT, OPEN_LANE, HELD, childFixture, childRig, ago, ownLane, ageTranscript, sweepRegistryRow, agendaOf, endedTurnUnderADeadHost, STANDING_BOARD, unresolvedCardsOn, standingProject, MIGRATION_REFUSAL, REPORT_SHA, reportDeploys, settledLane, reportPort } from "./seatTickController.fixture";
@@ -3073,4 +3074,24 @@ describe("seat authentication recovery through production seams", () => {
       await f.check(); expect(f.spawns).toHaveLength(0); expect(f.row().authIncident).toBeUndefined(); expect(f.reports()).toHaveLength(0); expect(f.cloneSends).toHaveLength(0);
     });
   });
+});
+
+test("seat tick delivers one limit notice per incident and retains the delivery key across refusal", async () => {
+  const seat = { conversationId: CONVERSATION, seatEpoch: 7, path: "seat.jsonl" };
+  const failed = harness({ seat, deliveryThrows: true });
+  const detail = usageLimitDetail("Review", "Main subscription", NOW / 1000);
+  await queueUsageLimit(PROJECT, "incident-first", detail);
+  await runSeatTickCheck(PROJECT, failed.deps);
+  const notices = (rig: ReturnType<typeof harness>) => rig.sent.filter(item => item.clientMessageId?.startsWith("usage-limit-"));
+  expect(notices(failed)).toHaveLength(1);
+  const ready = harness({ seat });
+  await runSeatTickCheck(PROJECT, ready.deps);
+  await queueUsageLimit(PROJECT, "incident-first", detail);
+  await runSeatTickCheck(PROJECT, ready.deps);
+  expect(notices(ready)).toHaveLength(1);
+  expect(notices(ready)[0]).toMatchObject({ text: detail, conversationId: CONVERSATION, clientMessageId: notices(failed)[0]!.clientMessageId });
+  await queueUsageLimit(PROJECT, "incident-next", usageLimitDetail("Review", "Main subscription", null));
+  await runSeatTickCheck(PROJECT, ready.deps);
+  expect(notices(ready)).toHaveLength(2);
+  expect(notices(ready)[1]!.text).not.toContain("Reset at");
 });

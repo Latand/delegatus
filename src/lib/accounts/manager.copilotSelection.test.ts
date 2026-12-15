@@ -105,9 +105,9 @@ test("Copilot capacity flows from transcript probe through the registry into hea
   writeQuotaEvent(capacity.home, crypto.randomUUID(), capacityAt, 90);
   setActiveCopilotAccount(exhausted.id);
 
-  const { QuotaController, liveQuotaProbe } = await import("./migration/quotaController");
+  const { QuotaSampler, liveQuotaProbe } = await import("./quotaSampler");
   const registry = agentRegistry();
-  const controller = new QuotaController(registry, {
+  const controller = new QuotaSampler(registry, {
     list: (engine) => engine === "copilot" ? [exhausted, capacity] : [],
     active: () => exhausted.id,
     credentialIdentity: (engine, account) => liveQuotaProbe.credentialIdentity?.(engine, account) ?? null,

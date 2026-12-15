@@ -2353,7 +2353,7 @@ test("the executor's fence reads the switch record and the project's allowed acc
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { applyStructuredReconfigure } = await import("@/lib/runtime/structuredReconfigure");
-const { advanceConversationMigration } = await import("@/lib/accounts/migration/coordinator");
+const { advanceConversationMigration } = await import("@/lib/accounts/migration/manualSwitch");
 
 for (const engine of ["codex", "claude"] as const) for (const scenario of ["success", "target-root-0777", "target-root-changed", "continuation-refusal"] as const) {
   test(`account-only applyNow through engine and reconfigure: ${engine} ${scenario}`, async () => {

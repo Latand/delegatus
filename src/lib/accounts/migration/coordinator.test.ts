@@ -1,22 +1,17 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { CodexAppServerError } from "@/lib/accounts/codexAppServer";
 import { AgentRegistry, MigrationRevisionError, type ConversationObservation } from "@/lib/agent/registry";
-import { structuredHostFixture } from "@/lib/agent/registryTestFixtures";
 import { boardFor, mutateBoard, setBoardFileForTests } from "@/lib/board/store";
 import { terminalizeStaleUndeliverableHeldDeliveries } from "@/lib/reaperRuntime";
-import { tailRecordsResult } from "@/lib/scanner/activity";
-import type { FileEntry } from "@/lib/types";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
-import { stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
 
-import { advanceConversationMigration, createMigrationIntent, drainHeldDeliveries, previewMigration, reconcileMigrationInventory, reconcileMigrations } from "./coordinator";
+import { advanceConversationMigration, drainHeldDeliveries, recoverConversationDeliveries } from "./manualSwitch";
 import { emptyLaunchProfile, type MigrationEngine, type ProviderReceipt, type SuccessorProviderPort } from "./contracts";
-import { oauthFailureWithRecoveryTail } from "./fixtures/claudeRecoveryTail";
-import { CodexForkOutcomeUnknownError, RegisteredSuccessorProvider, SuccessorPendingError } from "./provider";
+import { CodexForkOutcomeUnknownError, SuccessorPendingError } from "./provider";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "./intentLiveness";
 import { createMigrationDeliveryPort } from "./deliveryPort";
 import { DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
@@ -79,37 +74,6 @@ function observation(
   };
 }
 
-async function withIncompleteTailRead<T>(pathname: string, run: () => Promise<T>): Promise<T> {
-  const originalOpenSync = fs.openSync;
-  const originalReadSync = fs.readSync;
-  const originalCloseSync = fs.closeSync;
-  const targetFds = new Set<number>();
-  fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-    const fd = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-    if (path.resolve(String(target)) === pathname) targetFds.add(fd);
-    return fd;
-  }) as typeof fs.openSync;
-  fs.readSync = ((fd: number, ...args: unknown[]) => {
-    if (targetFds.has(fd) && typeof args[3] === "number" && args[3] > 0) {
-      const error = new Error("inventory tail EIO") as NodeJS.ErrnoException;
-      error.code = "EIO";
-      throw error;
-    }
-    return Reflect.apply(originalReadSync, fs, [fd, ...args]);
-  }) as typeof fs.readSync;
-  fs.closeSync = ((fd: number) => {
-    targetFds.delete(fd);
-    return originalCloseSync(fd);
-  }) as typeof fs.closeSync;
-  try {
-    return await run();
-  } finally {
-    fs.openSync = originalOpenSync;
-    fs.readSync = originalReadSync;
-    fs.closeSync = originalCloseSync;
-  }
-}
-
 async function withInterruptedTailRead<T>(
   pathname: string,
   mode: "eio" | "short",
@@ -144,32 +108,6 @@ async function withInterruptedTailRead<T>(
     fs.readSync = originalReadSync;
     fs.closeSync = originalCloseSync;
   }
-}
-
-function inventoryEntry(pathname: string, overrides: Partial<FileEntry> = {}): FileEntry {
-  const stat = fs.statSync(pathname);
-  return {
-    path: pathname,
-    root: "codex-sessions",
-    name: path.basename(pathname),
-    project: "repo",
-    title: path.basename(pathname),
-    engine: "codex",
-    kind: "session",
-    fmt: "codex",
-    parent: null,
-    mtime: stat.mtimeMs / 1000,
-    size: stat.size,
-    activity: "recent",
-    activityReason: "jsonl_turn_completed",
-    derivationComplete: true,
-    proc: null,
-    pid: null,
-    model: "gpt-5.6-sol",
-    pendingQuestion: null,
-    waitingInput: null,
-    ...overrides,
-  };
 }
 
 function provider(
@@ -212,21 +150,23 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-describe("durable account migration coordinator", () => {
-  test("generic scanner titles stay writable until one semantic title freezes", async () => {
+describe("explicit conversation switches", () => {
+  test("a saved automatic switch cannot take over an explicit choice after restart", () => {
     const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "semantic-title.jsonl");
-    fs.writeFileSync(pathname, "{}\n");
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, { title: "Codex session" })]);
-    expect(store.conversationForPath(pathname)?.generations.at(-1)?.launchProfile.title).toBeNull();
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, { title: "Implement semantic spawn titles" })]);
-    expect(store.conversationForPath(pathname)?.generations.at(-1)?.launchProfile.title).toBe("Implement semantic spawn titles");
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, { title: "A later scanner guess" })]);
-    expect(store.conversationForPath(pathname)?.generations.at(-1)?.launchProfile.title).toBe("Implement semantic spawn titles");
+    const row = store.ensureConversation("codex", "/sessions/saved-progress.jsonl", "source");
+    const prior = store.requestConversationReseat(row.id, "old-target");
+    const snapshot = store.snapshot();
+    snapshot.migrationIntents[prior.migration!.intentId]!.origin = "auto";
+    fs.writeFileSync(store.filename, JSON.stringify(snapshot));
+    const reopened = new AgentRegistry(store.filename);
+    const requested = reopened.requestConversationReseat(row.id, "chosen");
+    expect(requested.generations).toEqual(prior.generations);
+    expect(requested.migration?.targetId).toBe("chosen");
+    expect(reopened.migrationIntent(prior.migration!.intentId)?.state).toBe("stopped");
+    expect(reopened.migrationIntent(requested.migration!.intentId)?.origin).toBe("manual");
+    reopened.close();
   });
+
 
   for (const engine of ["claude", "codex"] as const satisfies readonly MigrationEngine[]) {
     for (const sourceTitle of [null, engine === "claude" ? "Claude session" : "Codex session"] as const) {
@@ -292,403 +232,6 @@ describe("durable account migration coordinator", () => {
     }
   }
 
-  test("inventory builds path ownership from one registry snapshot", async () => {
-    const store = registry();
-    const firstPath = path.join(path.dirname(store.filename), "first.jsonl");
-    const secondPath = path.join(path.dirname(store.filename), "second.jsonl");
-    fs.writeFileSync(firstPath, JSON.stringify({ type: "event_msg", timestamp: "2026-07-11T00:00:00.000Z", payload: { type: "task_complete" } }) + "\n");
-    fs.writeFileSync(secondPath, JSON.stringify({ type: "event_msg", timestamp: "2026-07-11T00:00:00.000Z", payload: { type: "task_complete" } }) + "\n");
-    store.reconcileConversations([observation(firstPath, "default", "idle")]);
-    let snapshotCalls = 0;
-    const originalSnapshot = store.readOnlySnapshot.bind(store);
-    store.readOnlySnapshot = (() => { snapshotCalls += 1; return originalSnapshot(); }) as typeof store.readOnlySnapshot;
-    store.conversationForPath = (() => { throw new Error("inventory must use its snapshot index"); }) as typeof store.conversationForPath;
-    store.launchProfileForPath = (() => { throw new Error("inventory must use its snapshot index"); }) as typeof store.launchProfileForPath;
-    const files = [firstPath, secondPath].map((pathname): FileEntry => ({
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: path.basename(pathname),
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: Date.now() / 1000,
-      size: fs.statSync(pathname).size,
-      activity: "idle",
-      proc: null,
-      pid: null,
-      model: null,
-      pendingQuestion: null,
-      waitingInput: null,
-    }));
-
-    await reconcileMigrationInventory(store, files);
-
-    expect(snapshotCalls).toBe(1);
-  });
-
-  test("an incomplete inventory tail read preserves a busy migration until same-identity recovery", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "incomplete-inventory-tail.jsonl");
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      "x".repeat(150_000),
-      JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_complete" } }),
-      "",
-    ].join("\n"));
-    store.reconcileConversations([observation(pathname, "a", "busy")]);
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "incomplete-inventory-tail",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "all",
-    });
-    expect(store.conversationForPath(pathname)?.migration?.phase).toBe("waiting-turn");
-
-    const stat = fs.statSync(pathname);
-    const file: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Incomplete inventory tail",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "recent",
-      proc: null,
-      pid: null,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-    const originalOpenSync = fs.openSync;
-    const originalReadSync = fs.readSync;
-    const originalCloseSync = fs.closeSync;
-    const targetFds = new Set<number>();
-    fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-      const fd = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-      if (path.resolve(String(target)) === pathname) targetFds.add(fd);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, ...args: unknown[]) => {
-      if (targetFds.has(fd) && typeof args[3] === "number" && args[3] > 0) {
-        const error = new Error("inventory tail EIO") as NodeJS.ErrnoException;
-        error.code = "EIO";
-        throw error;
-      }
-      return Reflect.apply(originalReadSync, fs, [fd, ...args]);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => {
-      targetFds.delete(fd);
-      return originalCloseSync(fd);
-    }) as typeof fs.closeSync;
-    const counts = { create: 0, verify: 0 };
-    try {
-      await reconcileMigrationInventory(store, [file]);
-      expect(store.conversationForPath(pathname)?.turn.state).toBe("busy");
-      await advanceConversationMigration(store.conversationForPath(pathname)!.id, store, provider(["/after-inventory-recovery.jsonl"], counts));
-      expect(counts.create).toBe(0);
-    } finally {
-      fs.openSync = originalOpenSync;
-      fs.readSync = originalReadSync;
-      fs.closeSync = originalCloseSync;
-    }
-
-    await reconcileMigrationInventory(store, [file]);
-    expect(store.conversationForPath(pathname)?.turn.state).toBe("terminal");
-    await advanceConversationMigration(store.conversationForPath(pathname)!.id, store, provider(["/after-inventory-recovery.jsonl"], counts));
-    expect(counts.create).toBe(1);
-    expect(store.conversationForPath("/after-inventory-recovery.jsonl")?.migration?.phase).toBe("committed");
-  });
-
-  for (const priorState of ["idle", "terminal", "busy", "unknown"] as const) {
-    test(`an incomplete busy tail is non-releasable after a durable ${priorState} observation`, async () => {
-      const store = registry();
-      const pathname = path.join(path.dirname(store.filename), `incomplete-current-busy-${priorState}.jsonl`);
-      fs.writeFileSync(pathname, [
-        JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-        "x".repeat(150_000),
-        JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }),
-        "",
-      ].join("\n"));
-      store.reconcileConversations([observation(pathname, "a", priorState)]);
-      const conversation = store.conversationForPath(pathname)!;
-      const intent = store.upsertMigrationIntent("codex", "b", "manual", `incomplete-current-busy-${priorState}`);
-      store.setConversationMigration(conversation.id, {
-        intentId: intent.id,
-        phase: "waiting-turn",
-        targetId: "b",
-        revision: intent.revision,
-        sourceGenerationId: conversation.generations[0]!.id,
-        operationId: `incomplete-current-busy-${priorState}`,
-        error: null,
-        errorCode: null,
-        providerReceipt: null,
-        updatedAt: "2026-07-16T12:00:00.000Z",
-      });
-      const stat = fs.statSync(pathname);
-      const file: FileEntry = {
-        path: pathname,
-        root: "codex-sessions",
-        name: path.basename(pathname),
-        project: "repo",
-        title: `Current busy after ${priorState}`,
-        engine: "codex",
-        kind: "session",
-        fmt: "codex",
-        parent: null,
-        mtime: stat.mtimeMs / 1000,
-        size: stat.size,
-        activity: "live",
-        proc: "running",
-        pid: process.pid,
-        model: "gpt-5.6-sol",
-        pendingQuestion: null,
-        waitingInput: null,
-      };
-      const counts = { create: 0, verify: 0 };
-
-      await withIncompleteTailRead(pathname, async () => {
-        await reconcileMigrationInventory(store, [file]);
-        expect(store.conversationForPath(pathname)?.turn.state).toBe(
-          priorState === "busy" || priorState === "unknown" ? priorState : "unknown",
-        );
-        await advanceConversationMigration(conversation.id, store, provider([`/should-wait-${priorState}.jsonl`], counts));
-        expect(counts.create).toBe(0);
-        expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
-      });
-
-      await reconcileMigrationInventory(store, [file]);
-      expect(store.conversationForPath(pathname)?.turn.state).toBe("busy");
-      await advanceConversationMigration(conversation.id, store, provider([`/still-waiting-${priorState}.jsonl`], counts));
-      expect(counts.create).toBe(0);
-      expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
-    });
-  }
-
-  test("an incomplete first observation stays unknown until same-identity recovery", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "incomplete-first-observation.jsonl");
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      "x".repeat(150_000),
-      JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }),
-      "",
-    ].join("\n"));
-    const stat = fs.statSync(pathname);
-    const file: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Incomplete first observation",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "live",
-      proc: "running",
-      pid: process.pid,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-
-    await withIncompleteTailRead(pathname, async () => {
-      await reconcileMigrationInventory(store, [file]);
-      expect(store.conversationForPath(pathname)?.turn.state).toBe("unknown");
-    });
-    await reconcileMigrationInventory(store, [file]);
-    expect(store.conversationForPath(pathname)?.turn.state).toBe("busy");
-  });
-
-  test("a requested migration revalidates an uncertain turn before creating its successor", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "requested-turn-revalidation.jsonl");
-    const started = JSON.stringify({
-      type: "event_msg",
-      timestamp: "2026-07-16T12:00:00.000Z",
-      payload: { type: "task_started" },
-    }).padEnd(256);
-    const completed = JSON.stringify({
-      type: "event_msg",
-      timestamp: "2026-07-16T12:01:00.000Z",
-      payload: { type: "task_complete" },
-    }).padEnd(256);
-    expect(started).toHaveLength(completed.length);
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      "x".repeat(150_000),
-      started,
-      "",
-    ].join("\n"));
-    store.reconcileConversations([observation(pathname, "a", "idle")]);
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "requested-turn-revalidation",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "all",
-    });
-    const conversation = store.conversationForPath(pathname)!;
-    const operationId = conversation.migration!.operationId;
-    expect(conversation.migration?.phase).toBe("requested");
-    const stat = fs.statSync(pathname);
-    const file: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Requested turn revalidation",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "live",
-      activityReason: "jsonl_turn_open",
-      proc: "running",
-      pid: process.pid,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-    const counts = { create: 0, verify: 0 };
-    const successor = provider(["/requested-turn-successor.jsonl"], counts);
-
-    await withIncompleteTailRead(pathname, async () => {
-      await reconcileMigrationInventory(store, [file]);
-      expect(store.conversation(conversation.id)).toMatchObject({
-        turn: { state: "unknown" },
-        migration: { phase: "requested", operationId },
-      });
-      await advanceConversationMigration(conversation.id, store, successor);
-      expect(counts.create).toBe(0);
-    });
-
-    await reconcileMigrationInventory(store, [file]);
-    expect(store.conversation(conversation.id)).toMatchObject({
-      turn: { state: "busy" },
-      migration: { phase: "requested", operationId },
-    });
-    await advanceConversationMigration(conversation.id, store, successor);
-    expect(counts.create).toBe(0);
-
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      "x".repeat(150_000),
-      completed,
-      "",
-    ].join("\n"));
-    fs.utimesSync(pathname, stat.atime, new Date(stat.mtimeMs + 1_000));
-    const completedStat = fs.statSync(pathname);
-    file.size = completedStat.size;
-    file.mtime = completedStat.mtimeMs / 1000;
-    file.activity = "recent";
-    file.activityReason = "jsonl_turn_completed";
-    await reconcileMigrationInventory(store, [file]);
-    await advanceConversationMigration(conversation.id, store, successor);
-    await advanceConversationMigration(conversation.id, store, successor);
-
-    expect(counts.create).toBe(1);
-    expect(store.conversation(conversation.id)).toMatchObject({
-      migration: { phase: "committed", operationId },
-      generations: [{ path: pathname }, { path: "/requested-turn-successor.jsonl" }],
-    });
-  });
-
-  for (const restoredPhase of ["preparing", "successor-starting"] as const) {
-    test(`a restored ${restoredPhase} migration stays fenced through EIO and busy recovery`, async () => {
-      const store = registry();
-      const pathname = path.join(path.dirname(store.filename), `restored-${restoredPhase}-turn.jsonl`);
-      fs.writeFileSync(pathname, [
-        JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-        "x".repeat(150_000),
-        JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }),
-        "",
-      ].join("\n"));
-      store.reconcileConversations([observation(pathname, "a", "terminal")]);
-      store.commitMigrationIntent({
-        engine: "codex",
-        targetId: "b",
-        origin: "manual",
-        requestId: `restored-${restoredPhase}-turn`,
-        expectedRevision: store.engineRouting("codex").revision,
-        scope: "all",
-      });
-      let conversation = store.conversationForPath(pathname)!;
-      conversation = store.transitionConversationMigration(
-        conversation.id,
-        conversation.migration!.revision,
-        ["requested"],
-        { phase: "preparing" },
-      );
-      if (restoredPhase === "successor-starting") {
-        conversation = store.transitionConversationMigration(
-          conversation.id,
-          conversation.migration!.revision,
-          ["preparing"],
-          { phase: "successor-starting" },
-        );
-      }
-      const operationId = conversation.migration!.operationId;
-      const stat = fs.statSync(pathname);
-      const file: FileEntry = {
-        path: pathname,
-        root: "codex-sessions",
-        name: path.basename(pathname),
-        project: "repo",
-        title: `Restored ${restoredPhase} turn`,
-        engine: "codex",
-        kind: "session",
-        fmt: "codex",
-        parent: null,
-        mtime: stat.mtimeMs / 1000,
-        size: stat.size,
-        activity: "live",
-        activityReason: "jsonl_turn_open",
-        derivationComplete: true,
-        proc: "running",
-        pid: process.pid,
-        model: "gpt-5.6-sol",
-        pendingQuestion: null,
-        waitingInput: null,
-      };
-      const counts = { create: 0, verify: 0 };
-      const successor = provider([`/restored-${restoredPhase}-successor.jsonl`], counts);
-
-      await withIncompleteTailRead(pathname, async () => {
-        await reconcileMigrationInventory(store, [file]);
-        await advanceConversationMigration(conversation.id, store, successor);
-        expect(store.conversation(conversation.id)).toMatchObject({
-          turn: { state: "unknown" },
-          migration: { phase: restoredPhase, operationId },
-        });
-        expect(counts.create).toBe(0);
-      });
-
-      await reconcileMigrationInventory(store, [file]);
-      await advanceConversationMigration(conversation.id, store, successor);
-      expect(store.conversation(conversation.id)).toMatchObject({
-        turn: { state: "busy" },
-        migration: { phase: restoredPhase, operationId },
-      });
-      expect(counts.create).toBe(0);
-    });
-  }
-
   for (const fence of [
     { name: "newly busy direct advance", phase: "requested", turn: "busy", route: "direct" },
     { name: "unknown direct retry", phase: "requested", turn: "unknown", route: "retry" },
@@ -750,7 +293,7 @@ describe("durable account migration coordinator", () => {
       const successor = provider([`/provider-fence-${fence.route}-successor.jsonl`], counts);
       const advance = async () => {
         if (fence.route === "reconcile") {
-          await reconcileMigrations(successor, { async deliver() { return "delivered"; } }, store);
+          await recoverConversationDeliveries(successor, { async deliver() { return "delivered"; } }, store);
         } else {
           await advanceConversationMigration(conversation.id, store, successor);
         }
@@ -884,252 +427,6 @@ describe("durable account migration coordinator", () => {
     expect(store.conversation(conversation.id)?.migration).toMatchObject(expected);
   });
 
-  test("65 complete inventory turns stay warm, identity-aware, and caller-owned", async () => {
-    const store = registry();
-    const fixtureDir = path.join(path.dirname(store.filename), "warm-inventory-turns");
-    fs.mkdirSync(fixtureDir, { recursive: true });
-    const files: FileEntry[] = [];
-    const terminal = JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_complete" } }).padEnd(128);
-    const busy = JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }).padEnd(128);
-    expect(busy).toHaveLength(terminal.length);
-    for (let index = 0; index < 65; index += 1) {
-      const pathname = path.join(fixtureDir, `rollout-${String(index).padStart(3, "0")}.jsonl`);
-      fs.writeFileSync(pathname, [
-        JSON.stringify({ type: "session_meta", payload: { cwd: "/repo/warm-inventory" } }),
-        "x".repeat(150_000),
-        terminal,
-        "",
-      ].join("\n"));
-      files.push(inventoryEntry(pathname));
-    }
-    const originalOpenSync = fs.openSync;
-    const originalReadSync = fs.readSync;
-    const originalCloseSync = fs.closeSync;
-    const targetFds = new Set<number>();
-    let tailReads = 0;
-    fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-      const fd = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-      if (path.resolve(String(target)).startsWith(fixtureDir + path.sep)) targetFds.add(fd);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, ...args: unknown[]) => {
-      if (targetFds.has(fd) && typeof args[3] === "number" && args[3] > 0) tailReads += 1;
-      return Reflect.apply(originalReadSync, fs, [fd, ...args]);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => {
-      targetFds.delete(fd);
-      return originalCloseSync(fd);
-    }) as typeof fs.closeSync;
-    try {
-      await reconcileMigrationInventory(store, files);
-      const cold = tailReads;
-      await reconcileMigrationInventory(store, files);
-      const warm = tailReads;
-      const first = files[0]!;
-      fs.writeFileSync(first.path, [
-        JSON.stringify({ type: "session_meta", payload: { cwd: "/repo/warm-inventory" } }),
-        "x".repeat(150_000),
-        busy,
-        "",
-      ].join("\n"));
-      fs.utimesSync(first.path, Date.now() / 1000, first.mtime + 1);
-      Object.assign(first, inventoryEntry(first.path, { activity: "live", activityReason: "jsonl_turn_open" }));
-      await reconcileMigrationInventory(store, files);
-      const last = files.at(-1)!;
-      const callerOwned = tailRecordsResult(last.path, last.size, last.mtime * 1000).records;
-      callerOwned.reverse();
-      const retained = tailRecordsResult(last.path, last.size, last.mtime * 1000).records;
-      expect({ cold, warm, changed: tailReads }).toEqual({ cold: 65, warm: 65, changed: 66 });
-      expect(store.conversationForPath(first.path)?.turn.state).toBe("busy");
-      expect(retained.at(-1)).toMatchObject({ payload: { type: "task_complete" } });
-    } finally {
-      fs.openSync = originalOpenSync;
-      fs.readSync = originalReadSync;
-      fs.closeSync = originalCloseSync;
-    }
-  });
-
-  test("migration metadata shares one bounded prefix across 65 identities and warm cycles", async () => {
-    const store = registry();
-    const fixtureDir = path.join(path.dirname(store.filename), "migration-head-prefixes");
-    fs.mkdirSync(fixtureDir, { recursive: true });
-    const files: FileEntry[] = [];
-    for (let index = 0; index < 65; index += 1) {
-      const pathname = path.join(fixtureDir, `rollout-${String(index).padStart(3, "0")}.jsonl`);
-      fs.writeFileSync(pathname, [
-        JSON.stringify({ type: "session_meta", payload: { cwd: `/repo/prefix-${String(index).padStart(3, "0")}`, timestamp: "2026-07-16T12:00:00.000Z" } }),
-        "x".repeat(150_000),
-        JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:01:00.000Z", payload: { type: "task_complete" } }),
-        "",
-      ].join("\n"));
-      files.push(inventoryEntry(pathname));
-    }
-    const originalOpenSync = fs.openSync;
-    const originalReadSync = fs.readSync;
-    const originalCloseSync = fs.closeSync;
-    const targetFds = new Set<number>();
-    let prefixReads = 0;
-    fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-      const fd = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-      if (path.resolve(String(target)).startsWith(fixtureDir + path.sep)) targetFds.add(fd);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, ...args: unknown[]) => {
-      if (targetFds.has(fd) && args[2] === 65_536 && args[3] === 0) prefixReads += 1;
-      return Reflect.apply(originalReadSync, fs, [fd, ...args]);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => {
-      targetFds.delete(fd);
-      return originalCloseSync(fd);
-    }) as typeof fs.closeSync;
-    try {
-      await reconcileMigrationInventory(store, files);
-      const cold = prefixReads;
-      await reconcileMigrationInventory(store, files);
-      const warm = prefixReads;
-      const first = files[0]!;
-      fs.utimesSync(first.path, Date.now() / 1000, first.mtime + 1);
-      Object.assign(first, inventoryEntry(first.path));
-      await reconcileMigrationInventory(store, files);
-      expect({ cold, warm, changed: prefixReads }).toEqual({ cold: 65, warm: 65, changed: 66 });
-    } finally {
-      fs.openSync = originalOpenSync;
-      fs.readSync = originalReadSync;
-      fs.closeSync = originalCloseSync;
-    }
-  });
-
-  test("a complete busy tail outranks an older incomplete mtime fallback", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "busy-after-incomplete-restart.jsonl");
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      "x".repeat(150_000),
-      JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }),
-      "",
-    ].join("\n"));
-    store.reconcileConversations([observation(pathname, "a", "idle")]);
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "busy-after-incomplete-restart",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "all",
-    });
-    const conversation = store.conversationForPath(pathname)!;
-    const stat = fs.statSync(pathname);
-    const file: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Busy after incomplete restart",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "idle",
-      activityReason: "mtime_old",
-      derivationComplete: false,
-      proc: null,
-      pid: null,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-    const counts = { create: 0, verify: 0 };
-
-    await reconcileMigrationInventory(store, [file]);
-    await advanceConversationMigration(conversation.id, store, provider(["/must-remain-fenced.jsonl"], counts));
-
-    expect(store.conversation(conversation.id)).toMatchObject({
-      turn: { state: "busy" },
-      migration: { phase: "requested" },
-    });
-    expect(counts.create).toBe(0);
-  });
-
-  test("an explicit pane-at-composer verdict releases a complete busy tail", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "pane-at-composer-release.jsonl");
-    fs.writeFileSync(pathname, [
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", model: "gpt-5.6-sol" } }),
-      JSON.stringify({ type: "event_msg", timestamp: "2026-07-16T12:00:00.000Z", payload: { type: "task_started" } }),
-      "",
-    ].join("\n"));
-    store.reconcileConversations([observation(pathname, "a", "busy")]);
-    const stat = fs.statSync(pathname);
-    const file: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Pane at composer release",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "idle",
-      activityReason: "pane_at_composer",
-      derivationComplete: true,
-      proc: "running",
-      pid: process.pid,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-
-    await reconcileMigrationInventory(store, [file]);
-
-    expect(store.conversationForPath(pathname)?.turn.state).toBe("idle");
-    const conversation = store.conversationForPath(pathname)!;
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "pane-at-composer-provider-release",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "all",
-    });
-    const counts = { create: 0, verify: 0 };
-    const successor = provider(["/pane-at-composer-successor.jsonl"], counts);
-    await advanceConversationMigration(conversation.id, store, successor);
-    await advanceConversationMigration(conversation.id, store, successor);
-    expect(counts.create).toBe(1);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("committed");
-  });
-
-  test("a standard account switch migrates active conversations and defers inactive history", async () => {
-    const store = registry();
-    store.reconcileConversations([
-      observation("/inactive-history.jsonl", "managed", "idle"),
-      observation("/active-turn.jsonl", "managed", "busy"),
-    ]);
-
-    const preview = await previewMigration("codex", "default", store);
-    expect(preview.counts).toEqual({ total: 2, idle: 0, busy: 1, deferred: 1, alreadyTarget: 0 });
-
-    const result = await createMigrationIntent(
-      "codex",
-      "default",
-      "manual",
-      "active-scope-switch",
-      preview.previewRevision,
-      "active",
-      store,
-    );
-
-    expect(result.intent.state).toBe("draining");
-    expect(store.engineRouting("codex").activeAccountId).toBe("default");
-    expect(store.conversationForPath("/active-turn.jsonl")?.migration).toMatchObject({ targetId: "default", phase: "waiting-turn" });
-    expect(store.conversationForPath("/inactive-history.jsonl")?.migration).toBeNull();
-  });
-
   test("automatic balance preserves an opt-out until a later manual selection", () => {
     const store = registry();
     store.reconcileConversations([observation("/opted-out-turn.jsonl", "managed", "busy")]);
@@ -1143,15 +440,14 @@ describe("durable account migration coordinator", () => {
     });
     store.setMigrationIntentState(first.id, "stopped", first.revision);
 
-    const automatic = store.commitMigrationIntent({
+    expect(() => store.commitMigrationIntent({
       engine: "codex",
       targetId: "default",
       origin: "auto",
       requestId: "later-automatic-selection",
       expectedRevision: store.engineRouting("codex").revision,
       scope: "active",
-    });
-    expect(automatic.state).toBe("complete");
+    })).toThrow("Automatic account migration has retired");
     expect(store.conversationForPath("/opted-out-turn.jsonl")).toMatchObject({
       migration: { phase: "rolled-back" },
       migrationOptOut: { targetId: "default" },
@@ -1169,131 +465,6 @@ describe("durable account migration coordinator", () => {
       migration: { targetId: "default", phase: "waiting-turn" },
       migrationOptOut: null,
     });
-  });
-
-  test("lazy activation invalidates previews and advances a reactivated intent once", async () => {
-    const store = registry();
-    store.reconcileConversations([observation("/lazy-fence.jsonl", "a", "idle")]);
-    const initialIntent = store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "route-to-b",
-      expectedRevision: store.engineRouting("codex").revision,
-      scope: "active",
-    });
-    expect(initialIntent).toMatchObject({ state: "complete", revision: 1 });
-    const stalePreview = await previewMigration("codex", "default", store);
-    const conversation = store.conversationForPath("/lazy-fence.jsonl")!;
-
-    const activated = store.requestConversationMigrationToActiveAccount(conversation.id);
-    const reactivatedIntent = store.snapshot().migrationIntents[initialIntent.id]!;
-    expect(activated.migration).toMatchObject({ targetId: "b", revision: 2, phase: "requested" });
-    expect(reactivatedIntent).toMatchObject({ state: "draining", revision: 2 });
-    expect(() => store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "default",
-      origin: "manual",
-      requestId: "stale-preview-to-default",
-      expectedRevision: stalePreview.previewRevision,
-      scope: "active",
-    })).toThrow(MigrationRevisionError);
-    expect(() => store.setMigrationIntentState(initialIntent.id, "stopped", initialIntent.revision))
-      .toThrow("migration intent revision is stale");
-
-    const routingRevision = store.engineRouting("codex").revision;
-    store.requestConversationMigrationToActiveAccount(conversation.id);
-    expect(store.engineRouting("codex").revision).toBe(routingRevision);
-    expect(store.snapshot().migrationIntents[initialIntent.id]?.revision).toBe(2);
-  });
-
-  test("an idle conversation with a live host stays in the eager switch scope", async () => {
-    const store = registry();
-    store.reconcileConversations([observation("/live-idle.jsonl", "managed", "idle")]);
-    store.upsert({
-      key: { engine: "codex", sessionId: "019f4906-3f67-\x37b72-9fbc-9ec3b5ad1326" },
-      artifactPath: "/live-idle.jsonl",
-      cwd: "/repo",
-      accountId: "managed",
-      status: "idle",
-      host: null,
-      claimEpoch: 0,
-      claimOwner: null,
-      pendingAction: null,
-    });
-
-    const preview = await previewMigration("codex", "default", store);
-
-    expect(preview.counts).toEqual({ total: 1, idle: 1, busy: 0, deferred: 0, alreadyTarget: 0 });
-  });
-
-  test("host readiness changes invalidate migration previews", async () => {
-    const store = registry();
-    const key = { engine: "codex" as const, sessionId: "019f4906-3f67-\x37b72-9fbc-9ec3b5ad1327" };
-    store.reconcileConversations([observation("/readiness-fence.jsonl", "managed", "idle")]);
-    const deferredPreview = await previewMigration("codex", "default", store);
-
-    store.upsert({
-      key,
-      artifactPath: "/readiness-fence.jsonl",
-      cwd: "/repo",
-      accountId: "managed",
-      status: "live",
-      host: null,
-      claimEpoch: 0,
-      claimOwner: null,
-      pendingAction: null,
-    });
-
-    await expect(createMigrationIntent(
-      "codex",
-      "default",
-      "manual",
-      "stale-deferred-preview",
-      deferredPreview.previewRevision,
-      "active",
-      store,
-    )).rejects.toBeInstanceOf(MigrationRevisionError);
-
-    const livePreview = await previewMigration("codex", "default", store);
-    expect(livePreview.counts).toEqual({ total: 1, idle: 1, busy: 0, deferred: 0, alreadyTarget: 0 });
-    const liveRevision = livePreview.previewRevision;
-    store.upsert({
-      key,
-      artifactPath: "/readiness-fence.jsonl",
-      cwd: "/repo",
-      accountId: "managed",
-      status: "idle",
-      host: null,
-      claimEpoch: 0,
-      claimOwner: null,
-      pendingAction: null,
-    });
-    expect(store.engineRouting("codex").revision).toBe(liveRevision);
-
-    store.markUnhosted(key);
-    await expect(createMigrationIntent(
-      "codex",
-      "default",
-      "manual",
-      "stale-live-preview",
-      liveRevision,
-      "active",
-      store,
-    )).rejects.toBeInstanceOf(MigrationRevisionError);
-
-    const refreshedPreview = await previewMigration("codex", "default", store);
-    expect(refreshedPreview.counts).toEqual({ total: 1, idle: 0, busy: 0, deferred: 1, alreadyTarget: 0 });
-    const result = await createMigrationIntent(
-      "codex",
-      "default",
-      "manual",
-      "refreshed-preview",
-      refreshedPreview.previewRevision,
-      "active",
-      store,
-    );
-    expect(result.intent.state).toBe("complete");
   });
 
   test("delivery placement and Stop invalidate readiness-sensitive previews", async () => {
@@ -1349,18 +520,6 @@ describe("durable account migration coordinator", () => {
     const settledRevision = store.engineRouting("codex").revision;
     store.rollbackConversationMigration(conversation.id, intent.revision);
     expect(store.engineRouting("codex").revision).toBe(settledRevision);
-  });
-
-  test("preview reads the controller inventory without rewriting the registry", async () => {
-    const store = registry();
-    store.reconcileConversations([observation("/owned.jsonl", "managed", "idle")]);
-    const before = fs.statSync(store.filename, { bigint: true });
-
-    const preview = await previewMigration("codex", "default", store);
-
-    const after = fs.statSync(store.filename, { bigint: true });
-    expect(preview.counts).toEqual({ total: 1, idle: 0, busy: 0, deferred: 1, alreadyTarget: 0 });
-    expect(after.ino).toBe(before.ino);
   });
 
   test("an in-progress successor receipt remains pending for observer settlement", async () => {
@@ -1707,7 +866,7 @@ describe("durable account migration coordinator", () => {
 
     const restarted = new AgentRegistry(store.filename);
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver(input) {
         delivered.push(input.clientMessageId);
         return "delivered";
@@ -1769,7 +928,7 @@ describe("durable account migration coordinator", () => {
     expect(arranged.board.prefs.manual).toEqual([targetPath]);
 
     const restarted = new AgentRegistry(store.filename);
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, restarted);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, restarted);
 
     expect(boardFor(project)).toMatchObject({
       pathAliases: { [sourcePath]: targetPath, [forkPath]: targetPath },
@@ -1799,7 +958,7 @@ describe("durable account migration coordinator", () => {
     ]);
     expect(arranged.ok).toBeTrue();
 
-    await reconcileMigrations(
+    await recoverConversationDeliveries(
       mappedProvider(sources, successors, continuityPaths),
       { async deliver() { return "delivered"; } },
       store,
@@ -1901,7 +1060,7 @@ describe("durable account migration coordinator", () => {
     expect(arranged.ok).toBeTrue();
     expect(arranged.board.prefs.manual).toHaveLength(104);
 
-    await reconcileMigrations(
+    await recoverConversationDeliveries(
       mappedProvider(sources, successors, forks),
       { async deliver() { return "delivered"; } },
       store,
@@ -1937,7 +1096,7 @@ describe("durable account migration coordinator", () => {
     const old = store.holdDelivery(conversation.id, "fixture payload", "board-retry-delivery");
     const delivered: string[] = [];
 
-    await reconcileMigrations(
+    await recoverConversationDeliveries(
       provider(["/repair-target.jsonl"]),
       { async deliver(input) { delivered.push(input.clientMessageId); return "delivered"; } },
       store,
@@ -1950,7 +1109,7 @@ describe("durable account migration coordinator", () => {
     expect(store.snapshot().migrationIntents[store.conversation(conversation.id)!.migration!.intentId]?.state).toBe("complete");
     expect(store.conversation(conversation.id)?.migration?.boardProject).toBeNull();
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
     expect(store.conversation(conversation.id)?.migration?.boardProject).toBe(project);
     expect(boardFor(project).pathAliases).toEqual({ "/repair-source.jsonl": "/repair-target.jsonl" });
   });
@@ -1976,7 +1135,7 @@ describe("durable account migration coordinator", () => {
     );
 
     expect(store.conversation(conversation.id)?.migration?.boardProject).toBeNull();
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
     expect(store.conversation(conversation.id)?.migration?.boardProject).toBe(project);
   });
 
@@ -2031,7 +1190,7 @@ describe("durable account migration coordinator", () => {
     commitCurrentSuccessor(store, current.id, { id: "group-target", path: "/group-target.jsonl", accountId: "b" }, current.migration!.revision);
     store.reconcileConversations([observation("/group-target.jsonl", "b", "idle", "worker", "canonical-project")]);
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
     expect(boardFor("canonical-project").pathAliases).toEqual({ "/group-source.jsonl": "/group-target.jsonl" });
     expect(store.conversation(conversation.id)?.migration?.boardProject).toBe("canonical-project");
@@ -2067,7 +1226,7 @@ describe("durable account migration coordinator", () => {
         observation(targetPath, "b", "idle", "worker", newProject),
       ]);
 
-      await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+      await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
       expect(boardFor(oldProject).prefs[placement]).toEqual([]);
       expect(boardFor(newProject).prefs[placement]).toEqual(placement === "hidden" ? [sourcePath, targetPath] : [targetPath]);
@@ -2102,7 +1261,7 @@ describe("durable account migration coordinator", () => {
       observation(targetPath, "b", "idle", "worker", "outage-new-project"),
     ]);
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
     expect(boardFor("outage-old-project").prefs.manual).toEqual([]);
     expect(boardFor("outage-new-project")).toMatchObject({
@@ -2140,7 +1299,7 @@ describe("durable account migration coordinator", () => {
       observation("/project-target.jsonl", "b", "idle", "worker", "canonical-project"),
     ]);
 
-    await reconcileMigrations(
+    await recoverConversationDeliveries(
       provider([]),
       { async deliver() { return "delivered"; } },
       store,
@@ -2152,7 +1311,7 @@ describe("durable account migration coordinator", () => {
       observation("/project-target.jsonl", "b", "idle", "worker", "final-project"),
     ]);
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
     expect(boardFor("stale-project").prefs.hidden).toEqual(["/stays-in-source.jsonl"]);
     expect(boardFor("canonical-project").prefs.hidden).toEqual([]);
@@ -2202,27 +1361,6 @@ describe("durable account migration coordinator", () => {
     }
   });
 
-  test("unowned inventory stays outside previews and committed migration scope", async () => {
-    const store = registry();
-    store.reconcileConversations([
-      observation("/owned.jsonl", "managed", "idle"),
-      observation("/scanner-artifact.log", null, "busy"),
-    ]);
-
-    const preview = await previewMigration("codex", "default", store);
-    expect(preview.counts).toEqual({ total: 1, idle: 0, busy: 0, deferred: 1, alreadyTarget: 0 });
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "default",
-      origin: "manual",
-      requestId: "owned-only",
-      expectedRevision: preview.previewRevision,
-    });
-
-    expect(store.conversationForPath("/owned.jsonl")?.migration).toMatchObject({ targetId: "default" });
-    expect(store.conversationForPath("/scanner-artifact.log")?.migration).toBeNull();
-  });
-
   test("reconciliation rolls back an unowned annotation persisted by an older build", async () => {
     const store = registry();
     store.reconcileConversations([observation("/legacy-scanner-artifact.log", null, "busy")]);
@@ -2242,7 +1380,7 @@ describe("durable account migration coordinator", () => {
     });
     const calls = { create: 0, verify: 0 };
 
-    await reconcileMigrations(provider([], calls), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([], calls), { async deliver() { return "delivered"; } }, store);
 
     expect(calls).toEqual({ create: 0, verify: 0 });
     expect(store.conversation(conversation.id)?.migration?.phase).toBe("rolled-back");
@@ -2297,7 +1435,7 @@ describe("durable account migration coordinator", () => {
       error: expect.stringContaining("migration was stopped"),
     }]);
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2492,7 +1630,7 @@ describe("durable account migration coordinator", () => {
     });
     expect(cancelled.error).toContain("migration was stopped");
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2512,7 +1650,7 @@ describe("durable account migration coordinator", () => {
 
     const restarted = new AgentRegistry(store.filename);
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2580,12 +1718,12 @@ describe("durable account migration coordinator", () => {
         return "delivered" as const;
       },
     };
-    await reconcileMigrations(provider([]), delivery, duringDeployment);
-    await reconcileMigrations(provider([]), delivery, duringDeployment);
+    await recoverConversationDeliveries(provider([]), delivery, duringDeployment);
+    await recoverConversationDeliveries(provider([]), delivery, duringDeployment);
     expect(duringDeployment.pendingDeliveries(conversation.id)[0]).toMatchObject({ state: "assigned" });
 
     hostReady = true;
-    await reconcileMigrations(provider([]), delivery, duringDeployment);
+    await recoverConversationDeliveries(provider([]), delivery, duringDeployment);
 
     expect(delivered).toEqual(["deployment-window"]);
     expect(duringDeployment.pendingDeliveries(conversation.id)).toEqual([]);
@@ -2604,7 +1742,7 @@ describe("durable account migration coordinator", () => {
           `upgrade-orphan-${batch}-${index}`,
         ).id);
       }
-      await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+      await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
     }
 
     store.compactDeliveryReservations();
@@ -2645,7 +1783,7 @@ describe("durable account migration coordinator", () => {
     expect(await terminalizeStaleUndeliverableHeldDeliveries(restarted)).toEqual([]);
 
     const delivered: Array<{ clientMessageId: string; path: string; text: string }> = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId, path, delivery }) {
         delivered.push({ clientMessageId, path, text: delivery.text });
         return "delivered";
@@ -2718,7 +1856,7 @@ describe("durable account migration coordinator", () => {
     expect(assigned).toMatchObject({ state: "assigned", attempts: 0 });
 
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2753,7 +1891,7 @@ describe("durable account migration coordinator", () => {
     store.rollbackConversationMigration(conversation.id, revision);
     const reauthorized = store.holdDelivery(conversation.id, "send again", "rolled-back-reauthorized");
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
     expect(reauthorized.id).toBe(original.id);
     expect(store.snapshot().heldDeliveries[reauthorized.id]).toMatchObject({
@@ -2782,7 +1920,7 @@ describe("durable account migration coordinator", () => {
       return pending;
     };
 
-    await reconcileMigrations(provider([]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider([]), { async deliver() { return "delivered"; } }, store);
 
     expect(reauthorized.id).toBe("owned-by-rollback");
     expect(store.snapshot().heldDeliveries[reauthorized.id!]).toMatchObject({
@@ -2797,10 +1935,10 @@ describe("durable account migration coordinator", () => {
     const assigned = store.holdDelivery(conversation.id, "sent after the rollback", "post-rollback-repeat");
     const port = { async deliver() { return "delivered" as const; } };
 
-    await reconcileMigrations(provider([]), port, store);
-    await reconcileMigrations(provider([]), port, store);
+    await recoverConversationDeliveries(provider([]), port, store);
+    await recoverConversationDeliveries(provider([]), port, store);
     await terminalizeStaleUndeliverableHeldDeliveries(store);
-    await reconcileMigrations(provider([]), port, store);
+    await recoverConversationDeliveries(provider([]), port, store);
 
     expect(store.conversation(conversation.id)?.migration).toMatchObject({ phase: "rolled-back" });
     expect(store.snapshot().heldDeliveries[assigned.id]).toMatchObject({ state: "delivered", attempts: 1, error: null });
@@ -2814,7 +1952,7 @@ describe("durable account migration coordinator", () => {
     expect(await terminalizeStaleUndeliverableHeldDeliveries(store)).toEqual(["owned-by-rollback"]);
     expect(store.conversation(conversation.id)?.migration).toMatchObject({ phase: "rolled-back" });
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2862,7 +2000,7 @@ describe("durable account migration coordinator", () => {
     store.commitMigrationIntent({ engine: "codex", targetId: "b", origin: "manual", requestId: "root-lifecycle", expectedRevision: store.engineRouting("codex").revision });
     const old = store.holdDelivery(conversation.id, "fixture payload", "root-delivery");
     const delivered: string[] = [];
-    await reconcileMigrations(provider(["/root-successor.jsonl"]), {
+    await recoverConversationDeliveries(provider(["/root-successor.jsonl"]), {
       async deliver(input) {
         delivered.push(input.clientMessageId);
         return "delivered";
@@ -2897,7 +2035,7 @@ describe("durable account migration coordinator", () => {
     });
 
     const delivered: string[] = [];
-    await reconcileMigrations(provider(["/pre-intent-successor.jsonl"]), {
+    await recoverConversationDeliveries(provider(["/pre-intent-successor.jsonl"]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -2925,7 +2063,7 @@ describe("durable account migration coordinator", () => {
     expect(fresh).toMatchObject({ state: "assigned", generationId: current.id, attempts: 0 });
 
     const delivered: string[] = [];
-    await reconcileMigrations(provider([]), {
+    await recoverConversationDeliveries(provider([]), {
       async deliver({ clientMessageId }) {
         delivered.push(clientMessageId);
         return "delivered";
@@ -3053,7 +2191,7 @@ describe("durable account migration coordinator", () => {
     await advanceConversationMigration(conversation.id, store, cleanupProvider);
     expect(Object.keys(store.snapshot().pendingSuccessorCleanups)).toHaveLength(1);
     const restarted = new AgentRegistry(store.filename);
-    await reconcileMigrations(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
+    await recoverConversationDeliveries(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
     expect(cleanupAttempts).toBe(2);
     expect(Object.keys(restarted.snapshot().pendingSuccessorCleanups)).toHaveLength(0);
   });
@@ -3107,8 +2245,8 @@ describe("durable account migration coordinator", () => {
         async verify() {},
         async cleanup(value) { cleaned.push(value.nativeId); },
       };
-      await reconcileMigrations(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
-      await reconcileMigrations(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
+      await recoverConversationDeliveries(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
+      await recoverConversationDeliveries(cleanupProvider, { async deliver() { return "delivered"; } }, restarted);
       expect(cleaned).toEqual([`successor-${action}`]);
       expect(Object.keys(restarted.snapshot().pendingSuccessorCleanups)).toHaveLength(0);
       expect(restarted.conversation(conversation.id)?.generations).toHaveLength(1);
@@ -3170,8 +2308,8 @@ describe("durable account migration coordinator", () => {
           return "delivered" as const;
         },
       };
-      await reconcileMigrations(cleanupProvider, delivery, restarted);
-      await reconcileMigrations(cleanupProvider, delivery, restarted);
+      await recoverConversationDeliveries(cleanupProvider, delivery, restarted);
+      await recoverConversationDeliveries(cleanupProvider, delivery, restarted);
 
       expect(cleaned).toEqual([`retired-successor-${engine}`]);
       expect(delivered).toEqual([]);
@@ -3313,7 +2451,7 @@ describe("durable account migration coordinator", () => {
     const counts = { create: 0, verify: 0 };
     let reconciles = 0;
 
-    await reconcileMigrations(provider(["/after-queued-send.jsonl"], counts), {
+    await recoverConversationDeliveries(provider(["/after-queued-send.jsonl"], counts), {
       async deliver() {
         throw new Error("uncertain journal delivery was actuated again");
       },
@@ -3328,51 +2466,6 @@ describe("durable account migration coordinator", () => {
     expect(counts.create).toBe(1);
     expect(store.pendingDeliveries(conversation.id)).toEqual([]);
     expect(store.conversation(conversation.id)?.migration?.phase).toBe("committed");
-  });
-
-  test("successor commit invalidates migration previews while exact replay stays stable", async () => {
-    const store = registry();
-    store.reconcileConversations([observation("/preview-source.jsonl", "default", "idle")]);
-    const conversation = store.conversationForPath("/preview-source.jsonl")!;
-    const preview = await previewMigration("codex", "default", store);
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "preview-successor",
-      expectedRevision: preview.previewRevision,
-      scope: "all",
-    });
-    const revision = store.conversation(conversation.id)!.migration!.revision;
-    store.transitionConversationMigration(conversation.id, revision, ["requested"], { phase: "preparing" });
-    store.transitionConversationMigration(conversation.id, revision, ["preparing"], { phase: "successor-starting" });
-    store.transitionConversationMigration(conversation.id, revision, ["successor-starting"], {
-      phase: "verifying",
-      providerReceipt: {
-        operationId: store.conversation(conversation.id)!.migration!.operationId,
-        nativeId: "preview-successor",
-        path: "/preview-successor.jsonl",
-        continuityPaths: [],
-        historyHash: "preview",
-        host: { kind: "codex-app-server", identity: "preview", epoch: 1, verifiedAt: "2026-07-10T12:01:00.000Z" },
-      },
-    });
-    const beforeCommit = store.engineRouting("codex").revision;
-    const successor = { id: "preview-successor", path: "/preview-successor.jsonl", accountId: "b" };
-    commitCurrentSuccessor(store, conversation.id, successor, revision);
-    const afterCommit = store.engineRouting("codex").revision;
-
-    expect(afterCommit).toBe(beforeCommit + 1);
-    expect(() => store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "default",
-      origin: "manual",
-      requestId: "stale-preview-after-successor",
-      expectedRevision: preview.previewRevision,
-      scope: "all",
-    })).toThrow(MigrationRevisionError);
-    commitCurrentSuccessor(store, conversation.id, successor, revision);
-    expect(store.engineRouting("codex").revision).toBe(afterCommit);
   });
 
   test("a return-to-source retarget cleans a stale successor after clearing migration state", async () => {
@@ -3800,60 +2893,6 @@ describe("durable account migration coordinator", () => {
     expect(failed.migration?.error).not.toContain("preflight");
   });
 
-  test("a current pane wall releases a mid-turn reseat on the next inventory pass", async () => {
-    /* Issue #97: the engine printed a live usage wall mid-turn — that turn
-       will never complete, so the reseat must not park in waiting-turn until
-       the reset hour. The wall itself is the release evidence. */
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "walled-mid-turn.jsonl");
-    fs.writeFileSync(pathname, JSON.stringify({ type: "event_msg", timestamp: "2026-07-10T18:00:00.000Z", payload: { type: "task_started" } }) + "\n");
-    store.reconcileConversations([observation(pathname, "limited", "busy")]);
-    const conversation = store.conversationForPath(pathname)!;
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-
-    const counts = { create: 0, verify: 0 };
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, { activity: "stalled", activityReason: undefined })]);
-    await advanceConversationMigration(conversation.id, store, provider(["/walled-successor.jsonl"], counts));
-    expect(counts.create).toBe(0);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, {
-      activity: "stalled",
-      activityReason: undefined,
-      rateLimit: { source: "pane", accountId: "limited", window: "session", resetAt: 1_784_000_000 },
-    })]);
-    expect(store.conversation(conversation.id)?.turn.state).toBe("idle");
-    const advanced = await advanceConversationMigration(conversation.id, store, provider(["/walled-successor.jsonl"], counts));
-    expect(counts.create).toBe(1);
-    expect(advanced.migration?.phase).toBe("committed");
-  });
-
-  test("a stalled open turn with no process or registered host releases its waiting-turn reseat", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "dead-stalled-turn.jsonl");
-    fs.writeFileSync(pathname, JSON.stringify({
-      type: "event_msg",
-      timestamp: "2026-07-22T15:00:00.000Z",
-      payload: { type: "task_started" },
-    }) + "\n");
-    store.reconcileConversations([observation(pathname, "limited", "busy")]);
-    const conversation = store.conversationForPath(pathname)!;
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, {
-      activity: "stalled",
-      activityReason: "jsonl_turn_stalled",
-      proc: null,
-      pid: null,
-    })]);
-
-    expect(store.conversation(conversation.id)?.turn.state).toBe("idle");
-    const counts = { create: 0, verify: 0 };
-    const advanced = await advanceConversationMigration(conversation.id, store, provider(["/dead-stalled-successor.jsonl"], counts));
-    expect(counts.create).toBe(1);
-    expect(advanced.migration?.phase).toBe("committed");
-  });
-
   test("a released dead Codex source can migrate after an unclosed transcript turn", async () => {
     const store = registry();
     const pathname = path.join(path.dirname(store.filename), "released-dead-codex.jsonl");
@@ -3887,331 +2926,6 @@ describe("durable account migration coordinator", () => {
     expect(advanced.migration?.phase).toBe("committed");
   });
 
-  test("a registered structured host keeps a stalled open turn fenced", async () => {
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "hosted-stalled-turn.jsonl");
-    fs.writeFileSync(pathname, JSON.stringify({
-      type: "event_msg",
-      timestamp: "2026-07-22T15:00:00.000Z",
-      payload: { type: "task_started" },
-    }) + "\n");
-    store.reconcileConversations([observation(pathname, "limited", "busy")]);
-    const conversation = store.conversationForPath(pathname)!;
-    store.upsert({
-      key: { engine: "codex", sessionId: conversation.generations[0]!.id },
-      artifactPath: pathname,
-      cwd: "/repo",
-      accountId: "limited",
-      status: "live",
-      host: null,
-      structuredHost: {
-        kind: "codex-app-server",
-        endpoint: "stdio:4242",
-        process: { pid: 4242, startIdentity: "4242:test" },
-        eventCursor: 10,
-        protocolVersion: "1",
-        writerClaimEpoch: 1,
-        activeTurnRef: "turn-live",
-        pendingAttention: [],
-        activeFlags: [],
-      },
-      claimEpoch: 1,
-      claimOwner: "test-owner",
-      pendingAction: null,
-    });
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, {
-      activity: "stalled",
-      activityReason: "jsonl_turn_stalled",
-      proc: null,
-      pid: null,
-    })]);
-
-    expect(store.conversation(conversation.id)?.turn.state).toBe("busy");
-    const counts = { create: 0, verify: 0 };
-    await advanceConversationMigration(conversation.id, store, provider(["/must-stay-fenced.jsonl"], counts));
-    expect(counts.create).toBe(0);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
-  });
-
-  test("a dead null-host Claude OAuth failure releases reseat and carries the input held for it (#1709)", async () => {
-    /* Issue #516: the Claude CLI died on an OAuth failure — the transcript
-       ends in a structured `authentication_failed` API-error record and no
-       host remains to append a `result` record. The reseat must read that
-       record as the terminal turn, create exactly one successor, and settle
-       the pre-migration reservation without host actuation — even when the
-       process crashes right after the terminal inventory is persisted, so the
-       whole release runs through a reopened registry — and repeated ticks
-       stay stable. A later explicit action owns the successor delivery. */
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "oauth-dead-source.jsonl");
-    const successorPath = "/oauth-successor.jsonl";
-    fs.writeFileSync(pathname, JSON.stringify({
-      type: "user",
-      timestamp: "2026-07-17T15:00:00.000Z",
-      message: { role: "user", content: [{ type: "text", text: "continue" }] },
-    }) + "\n");
-    store.reconcileConversations([{
-      ...observation(pathname, "expired", "busy"),
-      engine: "claude",
-    }]);
-    const conversation = store.conversationForPath(pathname)!;
-    expect(conversation.generations.at(-1)?.host ?? null).toBeNull();
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-    const held = store.holdDelivery(conversation.id, "continue after reseat", "oauth-held-client");
-    expect(held).toMatchObject({ state: "held", generationId: null, clientMessageId: "oauth-held-client" });
-
-    fs.appendFileSync(pathname, JSON.stringify({
-      type: "assistant",
-      timestamp: "2026-07-17T15:00:01.000Z",
-      isApiErrorMessage: true,
-      error: "authentication_failed",
-      message: {
-        role: "assistant",
-        model: "<synthetic>",
-        stop_reason: "stop_sequence",
-        stop_sequence: "",
-        content: [{ type: "text", text: "OAuth authentication failed · run /login" }],
-      },
-    }) + "\n");
-    const entry = inventoryEntry(pathname, {
-      root: "claude-projects",
-      engine: "claude",
-      fmt: "claude",
-      model: "claude-fable-5",
-      activity: "stalled",
-      activityReason: undefined,
-    });
-    const counts = { create: 0, verify: 0 };
-    const baseProvider = provider([successorPath], counts);
-    const createdOperations: string[] = [];
-    const migrationProvider: SuccessorProviderPort = {
-      ...baseProvider,
-      async create(input) {
-        createdOperations.push(input.operationId);
-        return baseProvider.create(input);
-      },
-    };
-    const sends: { path: string; clientMessageId: string }[] = [];
-    const deliveryPort = {
-      async deliver(input: { path: string; clientMessageId: string }) {
-        sends.push({ path: input.path, clientMessageId: input.clientMessageId });
-        return "delivered" as const;
-      },
-    };
-
-    await reconcileMigrationInventory(store, [entry]);
-    expect(store.conversation(conversation.id)?.turn.state).toBe("terminal");
-    const operationId = store.conversation(conversation.id)!.migration!.operationId;
-
-    /* Crash boundary: the process dies right after the terminal inventory is
-       persisted — before migration reconciliation, successor commit, or
-       delivery. Every recovery pass runs through the reopened registry. */
-    const restarted = new AgentRegistry(store.filename);
-    expect(restarted.conversation(conversation.id)?.turn.state).toBe("terminal");
-    await reconcileMigrations(migrationProvider, deliveryPort, restarted);
-    const committed = restarted.conversation(conversation.id)!;
-    expect(committed.migration).toMatchObject({ phase: "committed" });
-    expect(committed.migration?.operationId).toBe(operationId);
-    expect(createdOperations).toEqual([operationId]);
-    expect(counts.create).toBe(1);
-    expect(committed.generations).toHaveLength(2);
-    expect(committed.generations.at(-1)?.path).toBe(successorPath);
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "oauth-held-client" }]);
-    expect(restarted.snapshot().migrationIntents[committed.migration!.intentId]).toMatchObject({ scope: "conversation", state: "complete" });
-    expect(restarted.snapshot().heldDeliveries[held.id]).toMatchObject({ state: "delivered", attempts: 1 });
-
-    const fresh = restarted.holdDelivery(conversation.id, "fresh fixture", "oauth-fresh-client");
-    await drainHeldDeliveries(conversation.id, deliveryPort, restarted);
-    expect(fresh).toMatchObject({ state: "assigned", generationId: committed.generations.at(-1)?.id });
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "oauth-held-client" }, { path: successorPath, clientMessageId: "oauth-fresh-client" }]);
-
-    await reconcileMigrations(migrationProvider, deliveryPort, restarted);
-    await drainHeldDeliveries(conversation.id, deliveryPort, restarted);
-    await reconcileMigrations(migrationProvider, deliveryPort, restarted);
-    await advanceConversationMigration(conversation.id, restarted, migrationProvider);
-    expect(counts.create).toBe(1);
-    expect(createdOperations).toEqual([operationId]);
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "oauth-held-client" }, { path: successorPath, clientMessageId: "oauth-fresh-client" }]);
-    expect(restarted.conversation(conversation.id)?.migration?.phase).toBe("committed");
-    expect(restarted.conversation(conversation.id)?.migration?.operationId).toBe(operationId);
-    expect(restarted.conversation(conversation.id)?.generations).toHaveLength(2);
-    expect(restarted.snapshot().heldDeliveries[fresh.id]).toMatchObject({ state: "delivered", attempts: 1 });
-  });
-
-  test("recovery records on an unhosted predecessor release reseat and carry the input held for it (#1709)", async () => {
-    /* Issue #516 production acceptance blocker: after the terminal OAuth
-       failure released the turn, a recovery attempt appended a replayed
-       continuation prompt, the synthetic `No response requested.` no-op, the
-       inherited reporting prompt, and the interrupt sentinel its host wrote on
-       the way out. The predecessor is unhosted and none of those records are
-       provider work, so the reseat must still complete with one successor.
-       The pre-migration reservation settles without host actuation, and
-       repeated ticks through a reopened registry stay converged. */
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "recovery-tail-source.jsonl");
-    const successorPath = "/recovery-tail-successor.jsonl";
-    fs.writeFileSync(pathname, oauthFailureWithRecoveryTail().map((record) => JSON.stringify(record)).join("\n") + "\n");
-    store.reconcileConversations([{ ...observation(pathname, "expired", "busy"), engine: "claude" }]);
-    const conversation = store.conversationForPath(pathname)!;
-    expect(conversation.generations.at(-1)?.host ?? null).toBeNull();
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-    const held = store.holdDelivery(conversation.id, "fixture payload", "recovery-held-client");
-    const entry = inventoryEntry(pathname, {
-      root: "claude-projects",
-      engine: "claude",
-      fmt: "claude",
-      model: "claude-fable-5",
-      activity: "stalled",
-      activityReason: undefined,
-    });
-    const counts = { create: 0, verify: 0 };
-    const baseProvider = provider([successorPath], counts);
-    const createdOperations: string[] = [];
-    const migrationProvider: SuccessorProviderPort = {
-      ...baseProvider,
-      async create(input) {
-        createdOperations.push(input.operationId);
-        return baseProvider.create(input);
-      },
-    };
-    const sends: { path: string; clientMessageId: string }[] = [];
-    const deliveryPort = {
-      async deliver(input: { path: string; clientMessageId: string }) {
-        sends.push({ path: input.path, clientMessageId: input.clientMessageId });
-        return "delivered" as const;
-      },
-    };
-
-    await reconcileMigrationInventory(store, [entry]);
-
-    expect(store.conversation(conversation.id)?.turn).toMatchObject({ state: "terminal", source: "lifecycle" });
-    const operationId = store.conversation(conversation.id)!.migration!.operationId;
-    const restarted = new AgentRegistry(store.filename);
-    await reconcileMigrations(migrationProvider, deliveryPort, restarted);
-
-    const committed = restarted.conversation(conversation.id)!;
-    expect(committed.migration).toMatchObject({ phase: "committed" });
-    expect(createdOperations).toEqual([operationId]);
-    expect(committed.generations.map((generation) => generation.path)).toEqual([pathname, successorPath]);
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "recovery-held-client" }]);
-    expect(restarted.snapshot().heldDeliveries[held.id]).toMatchObject({ state: "delivered", attempts: 1 });
-
-    const fresh = restarted.holdDelivery(conversation.id, "fresh fixture", "recovery-fresh-client");
-    await drainHeldDeliveries(conversation.id, deliveryPort, restarted);
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "recovery-held-client" }, { path: successorPath, clientMessageId: "recovery-fresh-client" }]);
-
-    await reconcileMigrationInventory(restarted, [entry]);
-    await reconcileMigrations(migrationProvider, deliveryPort, restarted);
-    await drainHeldDeliveries(conversation.id, deliveryPort, restarted);
-    expect(counts.create).toBe(1);
-    expect(sends).toEqual([{ path: successorPath, clientMessageId: "recovery-held-client" }, { path: successorPath, clientMessageId: "recovery-fresh-client" }]);
-    expect(restarted.conversation(conversation.id)?.generations).toHaveLength(2);
-    expect(restarted.snapshot().migrationIntents[committed.migration!.intentId]).toMatchObject({ scope: "conversation", state: "complete" });
-    expect(restarted.snapshot().heldDeliveries[fresh.id]).toMatchObject({ state: "delivered", attempts: 1 });
-  });
-
-  test("a registered host keeps a recovery tail busy until it exits", async () => {
-    /* The same records under a live registered host are not release evidence:
-       the host can still append real provider work, so the turn stays busy and
-       the successor waits. Once the host is gone the release applies. */
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "hosted-recovery-tail.jsonl");
-    fs.writeFileSync(pathname, oauthFailureWithRecoveryTail().map((record) => JSON.stringify(record)).join("\n") + "\n");
-    store.reconcileConversations([{ ...observation(pathname, "expired", "busy"), engine: "claude" }]);
-    const conversation = store.conversationForPath(pathname)!;
-    const key = { engine: "claude" as const, sessionId: conversation.generations[0]!.id };
-    const hostEntry = {
-      key,
-      artifactPath: pathname,
-      cwd: "/repo",
-      accountId: "expired",
-      claimEpoch: 1,
-      claimOwner: "test-owner",
-      pendingAction: null,
-    };
-    store.upsert({
-      ...hostEntry,
-      status: "live",
-      host: null,
-      structuredHost: structuredHostFixture({ pid: 4102, startIdentity: "4102:recovery" }),
-    });
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-    const entry = inventoryEntry(pathname, {
-      root: "claude-projects",
-      engine: "claude",
-      fmt: "claude",
-      model: "claude-fable-5",
-      activity: "stalled",
-      activityReason: undefined,
-    });
-    const counts = { create: 0, verify: 0 };
-    const successorProvider = provider(["/hosted-recovery-successor.jsonl"], counts);
-
-    await reconcileMigrationInventory(store, [entry]);
-    await advanceConversationMigration(conversation.id, store, successorProvider);
-
-    expect(store.conversation(conversation.id)?.turn.state).toBe("busy");
-    expect(counts.create).toBe(0);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("waiting-turn");
-
-    store.upsert({ ...hostEntry, status: "unhosted", host: null, structuredHost: null });
-
-    await reconcileMigrationInventory(store, [entry]);
-    await advanceConversationMigration(conversation.id, store, successorProvider);
-
-    expect(store.conversation(conversation.id)?.turn.state).toBe("terminal");
-    expect(counts.create).toBe(1);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("committed");
-  });
-
-  test("a host registered after the released inventory fences successor creation", async () => {
-    /* The release is transcript evidence, so a host that appears between the
-       inventory tick and provider creation must still fence the successor. */
-    const store = registry();
-    const pathname = path.join(path.dirname(store.filename), "raced-recovery-tail.jsonl");
-    fs.writeFileSync(pathname, oauthFailureWithRecoveryTail().map((record) => JSON.stringify(record)).join("\n") + "\n");
-    store.reconcileConversations([{ ...observation(pathname, "expired", "busy"), engine: "claude" }]);
-    const conversation = store.conversationForPath(pathname)!;
-    expect(store.requestConversationReseat(conversation.id, "healthy").migration?.phase).toBe("waiting-turn");
-    await reconcileMigrationInventory(store, [inventoryEntry(pathname, {
-      root: "claude-projects",
-      engine: "claude",
-      fmt: "claude",
-      model: "claude-fable-5",
-      activity: "stalled",
-      activityReason: undefined,
-    })]);
-    expect(store.conversation(conversation.id)?.turn.state).toBe("terminal");
-    const hostEntry = {
-      key: { engine: "claude" as const, sessionId: conversation.generations[0]!.id },
-      artifactPath: pathname,
-      cwd: "/repo",
-      accountId: "expired",
-      claimEpoch: 1,
-      claimOwner: "test-owner",
-      pendingAction: null,
-    };
-    store.upsert({
-      ...hostEntry,
-      status: "live",
-      host: null,
-      structuredHost: structuredHostFixture({ pid: 4102, startIdentity: "4102:recovery" }),
-    });
-    const counts = { create: 0, verify: 0 };
-    const successorProvider = provider(["/raced-recovery-successor.jsonl"], counts);
-
-    await advanceConversationMigration(conversation.id, store, successorProvider);
-    expect(counts.create).toBe(0);
-
-    store.upsert({ ...hostEntry, status: "unhosted", host: null, structuredHost: null });
-    await advanceConversationMigration(conversation.id, store, successorProvider);
-
-    expect(counts.create).toBe(1);
-    expect(store.conversation(conversation.id)?.migration?.phase).toBe("committed");
-  });
-
   test("a conversation reseat completes without booking the engine auto-balance outcome or cooldown", async () => {
     const store = registry();
     store.reconcileConversations([
@@ -4220,7 +2934,7 @@ describe("durable account migration coordinator", () => {
     ]);
     const reseated = store.conversationForPath("/reseat-source.jsonl")!;
     store.requestConversationReseat(reseated.id, "healthy");
-    await reconcileMigrations(provider(["/reseat-successor.jsonl"]), { async deliver() { return "delivered"; } }, store);
+    await recoverConversationDeliveries(provider(["/reseat-successor.jsonl"]), { async deliver() { return "delivered"; } }, store);
 
     const settled = store.conversation(reseated.id)!;
     expect(settled.migration?.phase).toBe("committed");
@@ -4230,443 +2944,7 @@ describe("durable account migration coordinator", () => {
     expect(policy.cooldownUntil).toBeNull();
     expect(policy.lastOutcome).toBeNull();
 
-    /* The engine-wide drain keeps its outcome/cooldown contract. */
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "engine-after-reseat",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
-    await reconcileMigrations(provider(["/engine-successor-1.jsonl", "/engine-successor-2.jsonl"]), { async deliver() { return "delivered"; } }, store);
-    const balanced = store.autoBalancePolicy("codex");
-    expect(balanced.cooldownUntil).not.toBeNull();
-    expect(balanced.lastOutcome?.kind).toBe("switched");
-  });
-});
-
-describe("Codex canonical root conversation and fork recovery (#708)", () => {
-  const SOURCE_THREAD = "019f9557-0000-\x37000-8000-00000000aaaa";
-
-  function accountRoot(base: string, id: string) {
-    const home = path.join(base, id);
-    const transcriptRoot = path.join(home, "sessions");
-    fs.mkdirSync(transcriptRoot, { recursive: true, mode: 0o700 });
-    fs.chmodSync(home, 0o700);
-    fs.chmodSync(transcriptRoot, 0o700);
-    return { engine: "codex" as const, accountId: id, kind: "managed" as const, home, transcriptRoot, env: { ...process.env } };
-  }
-
-  function sessionMeta(id: string, forkedFromId?: string): string {
-    return JSON.stringify({ type: "session_meta", payload: { id, cwd: "/repo", ...(forkedFromId ? { forked_from_id: forkedFromId } : {}) } }) + "\n";
-  }
-
-  function fileEntry(pathname: string): FileEntry {
-    const stat = fs.statSync(pathname);
-    return {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: path.basename(pathname),
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "idle",
-      proc: null,
-      pid: null,
-      model: null,
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-  }
-
-  test.each(["filesystem", "fractional"] as const)("five recoverable failures in a row leave one fork artifact and one operation identity (%s mtime)", async (mtime) => {
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-multi-failure-"));
-    roots.push(base);
-    const source = accountRoot(base, "a");
-    const target = accountRoot(base, "b");
-    const sourcePath = path.join(source.transcriptRoot, `rollout-${SOURCE_THREAD}.jsonl`);
-    fs.writeFileSync(sourcePath, sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    if (mtime === "fractional") {
-      const inventoryTime = Date.now();
-      const modifiedAt = (inventoryTime + 1_000.5) / 1000;
-      fs.utimesSync(sourcePath, modifiedAt, modifiedAt);
-      const mtimeMs = fs.statSync(sourcePath).mtimeMs;
-      expect(mtimeMs % 1).toBeGreaterThan(0);
-      const clock = spyOn(Date, "now").mockReturnValue(inventoryTime);
-      try {
-        await reconcileMigrationInventory(store, [fileEntry(sourcePath)]);
-        const observedAt = store.conversationForPath(sourcePath)!.turn.observedAt!;
-        expect(Date.parse(observedAt)).toBeGreaterThanOrEqual(mtimeMs);
-        await reconcileMigrationInventory(store, [fileEntry(sourcePath)]);
-        expect(store.conversationForPath(sourcePath)!.turn.observedAt).toBe(observedAt);
-      } finally {
-        clock.mockRestore();
-      }
-    } else {
-      await reconcileMigrationInventory(store, [fileEntry(sourcePath)]);
-    }
-    store.reconcileConversations([observation(sourcePath, "a", "idle")]);
-    const conversation = store.conversationForPath(sourcePath)!;
-    store.commitMigrationIntent({
-      engine: "codex",
-      targetId: "b",
-      origin: "manual",
-      requestId: "multi-failure",
-      expectedRevision: store.engineRouting("codex").revision,
-    });
-    const operationId = store.conversation(conversation.id)!.migration!.operationId;
-
-    let forkCalls = 0;
-    let targetAuthenticated = false;
-    const client = (home: string) => ({
-      async readAccount() {
-        return home === target.home && !targetAuthenticated
-          ? { account: null, requiresOpenaiAuth: true }
-          : { account: { type: "chatgpt" }, requiresOpenaiAuth: true };
-      },
-      async forkThread() {
-        forkCalls += 1;
-        const id = `019f9c11-0000-7000-8000-${String(forkCalls).padStart(12, "0")}`;
-        const forkPath = path.join(source.transcriptRoot, `rollout-${id}.jsonl`);
-        fs.writeFileSync(forkPath, sessionMeta(id, SOURCE_THREAD), { mode: 0o600 });
-        return { id, path: forkPath };
-      },
-      async resumeThread(id: string) { return { id, path: null }; },
-      async readThread(id: string) { return { id, path: null }; },
-      async setThreadName() {},
-      async setThreadGoal() {},
-      close() {},
-    });
-    const provider = new RegisteredSuccessorProvider({
-      accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => source },
-      startCodex: async (home: string) => client(home) as never,
-      claudeStatus: async () => ({ loggedIn: false }),
-      spawnClaude: async () => { throw new Error("unexpected Claude spawn"); },
-      journalRoot: path.join(base, "provider-journal"),
-      /* Pinned to this test's registry and to a no-op publisher: nothing here
-         may reach the shared runtime registry or start a real Codex host. */
-      registry: store,
-      publishCodexHost: async () => async () => {},
-      now: () => "2026-07-26T02:00:00.000Z",
-    } as never);
-
-    /* The incident, five times over: the post-fork step fails recoverably, and
-       every later touch of the conversation used to re-arm it with a brand new
-       operation identity — a fresh provider journal, so a fresh fork. */
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const failed = await advanceConversationMigration(conversation.id, store, provider);
-      expect(failed.migration).toMatchObject({ phase: "failed-recoverable" });
-      store.setEngineRouting("codex", "b");
-      store.requestConversationMigrationToActiveAccount(conversation.id);
-      expect(store.conversation(conversation.id)!.migration).toMatchObject({
-        phase: "failed-recoverable",
-        operationId,
-      });
-      store.retryConversationMigration(conversation.id, store.conversation(conversation.id)!.migration!.revision);
-    }
-
-    expect(store.conversation(conversation.id)!.migration!.operationId).toBe(operationId);
-    expect(forkCalls).toBe(1);
-    const forkFiles = fs.readdirSync(source.transcriptRoot).filter((name) => name !== path.basename(sourcePath));
-    expect(forkFiles).toHaveLength(1);
-
-    targetAuthenticated = true;
-    const committed = await advanceConversationMigration(conversation.id, store, provider);
-
-    expect(committed.migration).toMatchObject({ phase: "committed" });
-    expect(forkCalls).toBe(1);
-    expect(Object.values(store.snapshot().conversations)).toHaveLength(1);
-  });
-
-  test("lookalike fork cards collapse into the root conversation and their board placement follows", async () => {
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-backfill-"));
-    roots.push(base);
-    const sessions = path.join(base, "sessions");
-    fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    const rootPath = path.join(sessions, `rollout-${SOURCE_THREAD}.jsonl`);
-    fs.writeFileSync(rootPath, sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    const forkPaths = ["bb01", "bb02", "bb03"].map((suffix) => {
-      const id = `019f9c11-0000-7000-8000-0000000${suffix}0`;
-      const pathname = path.join(sessions, `rollout-${id}.jsonl`);
-      /* Each artifact is a full snapshot: its own header first, then the source
-         conversation's replayed `session_meta`. */
-      fs.writeFileSync(pathname, sessionMeta(id, SOURCE_THREAD) + sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-      return pathname;
-    });
-    const files = [rootPath, ...forkPaths].map(fileEntry);
-
-    /* The board the operator was actually looking at: the root and every fork
-       as sibling manual cards, with one fork already hidden by hand. */
-    const root = store.ensureConversation("codex", rootPath, "a");
-    for (const forkPath of forkPaths) store.ensureConversation("codex", forkPath, "a");
-    mutateBoard("repo", boardFor("repo").revision, [
-      { kind: "restore", path: rootPath, placement: "manual" },
-      ...forkPaths.map((forkPath) => ({ kind: "restore" as const, path: forkPath, placement: "manual" as const })),
-      { kind: "close", path: forkPaths[2]! },
-      { kind: "set-favorite", id: root.id, favorite: true },
-    ]);
-    expect(boardFor("repo").prefs.manual).toContain(forkPaths[0]!);
-    expect(boardFor("repo").prefs.hidden).toContain(forkPaths[2]!);
-
-    await reconcileMigrationInventory(store, files);
-
-    const conversations = Object.values(store.snapshot().conversations);
-    expect(conversations).toHaveLength(1);
-    expect(conversations[0]!.id).toBe(root.id);
-    expect(new Set(conversations[0]!.providerForkPaths)).toEqual(new Set(forkPaths));
-    /* Nothing was moved or removed — every transcript is still on disk and
-       still listed on the surviving conversation. */
-    for (const forkPath of forkPaths) {
-      expect(fs.existsSync(forkPath)).toBeTrue();
-      expect(conversations[0]!.continuityPaths).toContain(forkPath);
-      expect(store.conversationForPath(forkPath)?.id).toBe(root.id);
-    }
-    const board = boardFor("repo");
-    for (const forkPath of forkPaths.slice(0, 2)) expect(board.pathAliases?.[forkPath]).toBe(rootPath);
-    expect(board.prefs.manual).toContain(rootPath);
-    /* Hiding a duplicate is a statement about the duplicate: the hidden fork is
-       left unaliased so the surviving root card stays on the board. */
-    expect(board.pathAliases?.[forkPaths[2]!]).toBeUndefined();
-    expect(board.prefs.hidden).toEqual([forkPaths[2]!]);
-    expect(board.prefs.favorites).toContain(root.id);
-
-    const revisionAfterFirstPass = boardFor("repo").revision;
-    await reconcileMigrationInventory(store, files);
-
-    expect(Object.values(store.snapshot().conversations)).toHaveLength(1);
-    expect(boardFor("repo").revision).toBe(revisionAfterFirstPass);
-  });
-
-  test("adopting a fork that never drew a card leaves the pinned root card pinned", async () => {
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-unplaced-fork-"));
-    roots.push(base);
-    const sessions = path.join(base, "sessions");
-    fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    const rootPath = path.join(sessions, `rollout-${SOURCE_THREAD}.jsonl`);
-    fs.writeFileSync(rootPath, sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    const forkId = "019f9c11-0000-\x37000-8000-00000000cc10";
-    const forkPath = path.join(sessions, `rollout-${forkId}.jsonl`);
-    fs.writeFileSync(forkPath, sessionMeta(forkId, SOURCE_THREAD) + sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    const files = [rootPath, forkPath].map(fileEntry);
-
-    /* The ordinary case, and the one the board is most exposed to: the operator
-       pinned the root, and the fork was adopted before it ever rendered, so it
-       holds no membership of any kind. The root's pin is the only thing keeping
-       an idle conversation on the board — it has no automatic column. */
-    const root = store.ensureConversation("codex", rootPath, "a");
-    mutateBoard("repo", boardFor("repo").revision, [
-      { kind: "restore", path: rootPath, placement: "manual" },
-    ]);
-    expect(boardFor("repo").prefs.manual).toEqual([rootPath]);
-    expect(boardFor("repo").explicitManual).toEqual([rootPath]);
-
-    await reconcileMigrationInventory(store, files);
-
-    const board = boardFor("repo");
-    expect(board.prefs.manual).toEqual([rootPath]);
-    expect(board.explicitManual).toEqual([rootPath]);
-    expect(board.pathAliases?.[forkPath]).toBe(rootPath);
-    const conversations = Object.values(store.snapshot().conversations);
-    expect(conversations).toHaveLength(1);
-    expect(conversations[0]!.id).toBe(root.id);
-    expect(fs.existsSync(forkPath)).toBeTrue();
-
-    const revisionAfterFirstPass = board.revision;
-    const forkPathsAfterFirstPass = conversations[0]!.providerForkPaths;
-    await reconcileMigrationInventory(store, files);
-
-    const replayed = Object.values(store.snapshot().conversations);
-    expect(replayed).toHaveLength(1);
-    expect(replayed[0]!.providerForkPaths).toEqual(forkPathsAfterFirstPass);
-    expect(boardFor("repo").revision).toBe(revisionAfterFirstPass);
-    expect(boardFor("repo").prefs.manual).toEqual([rootPath]);
-    expect(boardFor("repo").explicitManual).toEqual([rootPath]);
-  });
-
-  test("one unreadable board leaves every other project reconciled", async () => {
-    /* `boardFor` used to run unguarded, so a single unusable board threw
-       `BoardStoreError` out of `reconcileMigrationInventory` and aborted the
-       whole controller cycle and reaper pass — for every project, not just the
-       broken one. Placement repair is the only thing that may be lost. */
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-unreadable-board-"));
-    roots.push(base);
-    const sessions = path.join(base, "sessions");
-    fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    const projects = ["alpha-project", "beta-project"];
-    const files: FileEntry[] = [];
-    const rootPaths: string[] = [];
-    projects.forEach((project, index) => {
-      const rootId = `019f9c11-0000-\x37000-8000-0000000000${index}a`;
-      const forkId = `019f9c11-0000-\x37000-8000-0000000000${index}b`;
-      const rootPath = path.join(sessions, `rollout-${rootId}.jsonl`);
-      const forkPath = path.join(sessions, `rollout-${forkId}.jsonl`);
-      fs.writeFileSync(rootPath, sessionMeta(rootId), { mode: 0o600 });
-      fs.writeFileSync(forkPath, sessionMeta(forkId, rootId) + sessionMeta(rootId), { mode: 0o600 });
-      rootPaths.push(rootPath);
-      files.push(...[rootPath, forkPath].map((pathname) => ({ ...fileEntry(pathname), project })));
-      store.ensureConversation("codex", rootPath, "a");
-    });
-    /* Valid JSON the board cannot mean — the shape a hand edit leaves. Bytes
-       that are not JSON at all are imported as a recorded gap now (#1870), so
-       they no longer refuse a read; this shape still does. */
-    fs.writeFileSync(
-      path.join(path.dirname(store.filename), "board.json"),
-      JSON.stringify({ projects: { "alpha-project": { schemaVersion: 2 } } }),
-      { mode: 0o600 },
-    );
-
-    const warnings: unknown[][] = [];
-    const originalWarn = console.warn;
-    console.warn = (...args: unknown[]) => { warnings.push(args); };
-    try {
-      const snapshot = await reconcileMigrationInventory(store, files);
-
-      /* Every project is reconciled: two conversations, each having adopted its
-         own fork rather than minting a lookalike root card. */
-      const conversations = Object.values(snapshot.conversations);
-      expect(conversations).toHaveLength(2);
-      for (const rootPath of rootPaths) {
-        expect(store.conversationForPath(rootPath)).not.toBeNull();
-        expect(store.conversation(store.conversationForPath(rootPath)!.id)?.providerForkPaths).toHaveLength(1);
-      }
-    } finally {
-      console.warn = originalWarn;
-    }
-    const skipped = warnings.filter((call) => call[0] === "[account-migration] adopted fork board placement skipped");
-    expect(skipped.map((call) => (call[1] as { project: string }).project).sort()).toEqual([...projects].sort());
-  });
-
-  test("a project whose forks are already aliased takes no board write on replay", async () => {
-    /* The replay claim only held because `remapBoardPaths` reduced to a no-op
-       — after taking the board write lock, writing a queue ticket, fsyncing and
-       re-reading the file, on every 60s controller tick and every reaper pass.
-       An already-aliased project must not reach the store at all. */
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-aliased-replay-"));
-    roots.push(base);
-    const sessions = path.join(base, "sessions");
-    fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    const forkId = "019f9c11-0000-\x37000-8000-00000000ee10";
-    const rootPath = path.join(sessions, `rollout-${SOURCE_THREAD}.jsonl`);
-    const forkPath = path.join(sessions, `rollout-${forkId}.jsonl`);
-    fs.writeFileSync(rootPath, sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    fs.writeFileSync(forkPath, sessionMeta(forkId, SOURCE_THREAD) + sessionMeta(SOURCE_THREAD), { mode: 0o600 });
-    const files = [rootPath, forkPath].map(fileEntry);
-    store.ensureConversation("codex", rootPath, "a");
-    mutateBoard("repo", boardFor("repo").revision, [{ kind: "restore", path: forkPath, placement: "manual" }]);
-
-    /* First pass through the real store: the alias is what a replay must see. */
-    await reconcileMigrationInventory(store, files);
-    expect(boardFor("repo").pathAliases?.[forkPath]).toBe(rootPath);
-    const settledRevision = boardFor("repo").revision;
-
-    /* The replay runs against the real store, so the work the production path
-       would do is observable in the state database: reaching the store at all
-       takes the collection lease, which writes to `state.sqlite` (#1870). */
-    const database = path.join(path.dirname(store.filename), "state.sqlite");
-    const signature = stateDatabaseSignature(database);
-
-    await reconcileMigrationInventory(store, files);
-
-    expect(stateDatabaseSignature(database)).toBe(signature);
-    expect(boardFor("repo").revision).toBe(settledRevision);
-
-    /* And the store is not reached at all, not merely reached to no effect. */
-    const remapCalls: string[] = [];
-    await reconcileMigrationInventory(store, files, {
-      remapBoardPaths(project) {
-        remapCalls.push(project);
-        return boardFor(project);
-      },
-    });
-
-    expect(remapCalls).toEqual([]);
-    expect(boardFor("repo").revision).toBe(settledRevision);
-    expect(Object.values(store.snapshot().conversations)).toHaveLength(1);
-  });
-
-  test("a scanned fork edge is read off the entry, and only an undescribed entry reopens the header", async () => {
-    const store = registry();
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-708-carried-edge-"));
-    roots.push(base);
-    const sessions = path.join(base, "sessions");
-    fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
-    const forkId = "019f9c11-0000-\x37000-8000-00000000dd10";
-    const rootPath = path.join(sessions, `rollout-${SOURCE_THREAD}.jsonl`);
-    const forkPath = path.join(sessions, `rollout-${forkId}.jsonl`);
-    /* Padded past the bounded prefix so a header read is a full 64 KiB request
-       at offset zero, and the turn tail is read from a different offset. */
-    const padding = "x".repeat(150_000) + "\n";
-    fs.writeFileSync(rootPath, sessionMeta(SOURCE_THREAD) + padding, { mode: 0o600 });
-    fs.writeFileSync(forkPath, sessionMeta(forkId, SOURCE_THREAD) + sessionMeta(SOURCE_THREAD) + padding, { mode: 0o600 });
-    /* What the scanner hands reconciliation: cwd, session start and the fork
-       edge are all already resolved from the one header read the scan did. */
-    const described = (pathname: string, nativeForkSourceThreadId: string | null): FileEntry => ({
-      ...fileEntry(pathname),
-      cwd: "/repo",
-      sessionStartedAt: "2026-07-26T02:00:00.000Z",
-      nativeForkSourceThreadId,
-    });
-    /* The conversation the operator has been using all along: the fork is
-       adopted into an owner that already exists, exactly as a live cycle finds
-       it. */
-    store.ensureConversation("codex", rootPath, "a");
-
-    const originalOpenSync = fs.openSync;
-    const originalReadSync = fs.readSync;
-    const originalCloseSync = fs.closeSync;
-    const fixtureFds = new Set<number>();
-    let headerReads = 0;
-    fs.openSync = ((target: fs.PathLike, ...args: unknown[]) => {
-      const fd = Reflect.apply(originalOpenSync, fs, [target, ...args]) as number;
-      if (path.resolve(String(target)).startsWith(sessions + path.sep)) fixtureFds.add(fd);
-      return fd;
-    }) as typeof fs.openSync;
-    fs.readSync = ((fd: number, ...args: unknown[]) => {
-      if (fixtureFds.has(fd) && args[3] === 0) headerReads += 1;
-      return Reflect.apply(originalReadSync, fs, [fd, ...args]);
-    }) as typeof fs.readSync;
-    fs.closeSync = ((fd: number) => {
-      fixtureFds.delete(fd);
-      return originalCloseSync(fd);
-    }) as typeof fs.closeSync;
-    try {
-      await reconcileMigrationInventory(store, [
-        described(rootPath, null),
-        described(forkPath, SOURCE_THREAD),
-      ]);
-      const carried = headerReads;
-
-      /* The same edge, from an entry nobody described — a fixture, or a scan
-         snapshot written before the field existed. The header is the fallback,
-         so a pre-existing orphan fork is still adopted. */
-      const undescribedStore = registry();
-      undescribedStore.ensureConversation("codex", rootPath, "a");
-      headerReads = 0;
-      await reconcileMigrationInventory(undescribedStore, [rootPath, forkPath].map(fileEntry));
-      const fallbackReads = headerReads;
-
-      expect({ carried, fallbackReads }).toEqual({ carried: 0, fallbackReads: 2 });
-      for (const owner of [store, undescribedStore]) {
-        const conversations = Object.values(owner.snapshot().conversations);
-        expect(conversations).toHaveLength(1);
-        expect(conversations[0]!.providerForkPaths).toEqual([forkPath]);
-        expect(owner.conversationForPath(forkPath)?.id).toBe(owner.conversationForPath(rootPath)?.id);
-      }
-    } finally {
-      fs.openSync = originalOpenSync;
-      fs.readSync = originalReadSync;
-      fs.closeSync = originalCloseSync;
-    }
+    expect(store.conversationForPath("/engine-source.jsonl")?.migration).toBeNull();
   });
 });
 
@@ -4709,7 +2987,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
 
     const startedAt = performance.now();
     const pass = await Promise.race([
-      reconcileMigrations(provider([]), port, store, { passBudgetMs: 50 }).then(() => "returned"),
+      recoverConversationDeliveries(provider([]), port, store, { passBudgetMs: 50 }).then(() => "returned"),
       settle(1_500).then(() => "still waiting"),
     ]);
     expect(pass).toBe("returned");
@@ -4719,12 +2997,12 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
 
     /* A later pass skips the conversation whose lane still works. */
     store.holdDelivery(first!.id, "after the hung one", "lane-hung-2");
-    await reconcileMigrations(provider([]), port, store, { passBudgetMs: 50 });
+    await recoverConversationDeliveries(provider([]), port, store, { passBudgetMs: 50 });
     expect([...delivered].sort()).toEqual(["lane-free-1", "lane-hung-1"]);
 
     release!();
     await until(() => store.pendingDeliveries(first!.id).every((item) => item.clientMessageId !== "lane-hung-1"));
-    await reconcileMigrations(provider([]), port, store, { passBudgetMs: 50 });
+    await recoverConversationDeliveries(provider([]), port, store, { passBudgetMs: 50 });
     expect([...delivered].sort()).toEqual(["lane-free-1", "lane-hung-1", "lane-hung-2"]);
     expect(delivered.filter(key => key.startsWith("lane-hung"))).toEqual(["lane-hung-1", "lane-hung-2"]);
     expect(store.pendingDeliveries(first!.id)).toEqual([]);
@@ -4761,7 +3039,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
 
     const startedAt = performance.now();
     const pass = await Promise.race([
-      reconcileMigrations(switching, port, store, { passBudgetMs: 50, advancementLeaseMs: 50 }).then(() => "returned"),
+      recoverConversationDeliveries(switching, port, store, { passBudgetMs: 50, advancementLeaseMs: 50 }).then(() => "returned"),
       settle(1_500).then(() => "still waiting"),
     ]);
     expect(pass).toBe("returned");
@@ -4777,7 +3055,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
     await until(() => releaseCreate !== null);
     releaseCreate!();
     await until(() => delivered.includes("permit-hung-1"));
-    await reconcileMigrations(switching, port, store, { passBudgetMs: 50, advancementLeaseMs: 50 });
+    await recoverConversationDeliveries(switching, port, store, { passBudgetMs: 50, advancementLeaseMs: 50 });
     expect(store.conversation(hung!.id)!.migration).toMatchObject({ phase: "committed" });
     expect(delivered.filter((key) => key === "permit-hung-1")).toHaveLength(1);
     expect(calls.create.get(hung!.id)).toBe(1);
@@ -4811,7 +3089,7 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
       },
       async verify() {},
     };
-    await reconcileMigrations(counted, { async deliver() { return "delivered" as const; } }, store, { passBudgetMs: 2_000, advancementLeaseMs: 1_000 });
+    await recoverConversationDeliveries(counted, { async deliver() { return "delivered" as const; } }, store, { passBudgetMs: 2_000, advancementLeaseMs: 1_000 });
     for (const name of names) expect(store.conversationForPath(`/${name}.jsonl`)!.migration).toMatchObject({ phase: "committed" });
     expect(most).toBe(1);
   });
@@ -4832,14 +3110,14 @@ describe("per-conversation lanes in the account-migration coordinator", () => {
         return new Promise<never>(() => {});
       },
     });
-    await reconcileMigrations(provider([]), port, store, { passBudgetMs: 30 });
+    await recoverConversationDeliveries(provider([]), port, store, { passBudgetMs: 30 });
     const stalled = { ...progress.get(acting.command.operationId)! };
     expect(stalled.waitReason).toBe("dispatching");
     expect(typeof stalled.stalledSince).toBe("string");
 
     const follower = store.holdDelivery(conversation!.id, "follower fixture", "stall-acting-2");
     for (let pass = 0; pass < 3; pass += 1) {
-      await reconcileMigrations(provider([]), port, store, { passBudgetMs: 30 });
+      await recoverConversationDeliveries(provider([]), port, store, { passBudgetMs: 30 });
     }
     expect(calls).toBe(1);
     expect(progress.get(acting.command.operationId)).toMatchObject({
@@ -4913,9 +3191,9 @@ test("parallel B: the normal drain delivers a hostless reclaimed first send afte
     expect(delivery.text).toBe("Explain the new failure");
     return "delivered" as const;
   } };
-  await reconcileMigrations({} as SuccessorProviderPort, port, restarted);
+  await recoverConversationDeliveries({} as SuccessorProviderPort, port, restarted);
   expect(sends).toEqual([held.command.operationId]);
   expect(restarted.pendingDeliveries(conversation.id)).toEqual([]);
-  await reconcileMigrations({} as SuccessorProviderPort, port, restarted);
+  await recoverConversationDeliveries({} as SuccessorProviderPort, port, restarted);
   expect(sends).toHaveLength(1);
 });

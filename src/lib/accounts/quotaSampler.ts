@@ -25,8 +25,8 @@ import { readAntigravityTranscriptLimits } from "@/lib/limits/antigravityTranscr
 import { recordLimitSamples } from "@/lib/limitsHistoryStore";
 import type { LimitWindow } from "@/lib/types";
 
-import type { DurableQuotaObservation } from "./contracts";
-import { codexSignOutConfirmed, quotaWindowTime, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./quotaPolicy";
+import type { DurableQuotaObservation } from "./migration/contracts";
+import { codexSignOutConfirmed, quotaWindowTime, type QuotaEngine, type QuotaObservation, type QuotaResetCredits } from "./migration/quotaPolicy";
 
 type QuotaAccount = ClaudeAccount | CodexAccount | CopilotAccount | AntigravityAccount;
 
@@ -407,7 +407,7 @@ export function probeTimeout(timeoutMs: number): Promise<never> {
   });
 }
 
-export class QuotaController {
+export class QuotaSampler {
   /** A timed-out provider retains only its own account's probe slot until
    * it settles, so a held account cannot starve the next readings for spares. */
   private readonly pendingProbes = new Set<string>();
@@ -462,7 +462,6 @@ export class QuotaController {
     }, { holder: "quota snapshot" });
     if (!snapshot || remainingMs() <= 0) return "deferred";
     const now = this.now();
-    let evaluated = false;
     let catalogAfter: QuotaAccount[] | undefined;
     const results = await Promise.allSettled(snapshot.accounts.map(async ({ account, identity }) => {
       const owner = JSON.stringify([engine, account.id]);
@@ -504,12 +503,7 @@ export class QuotaController {
         if (remainingMs() <= 0) return false;
         return this.commitReading(engine, account, observation, reason, now, remainingMs, () =>
           currentRevision === accountsCollectionRevision() && snapshot.revision === currentRevision
-          && snapshot.routing === this.registry.engineRouting(engine).revision && snapshot.active === active,
-        () => {
-          if (evaluated) return false;
-          evaluated = true;
-          return true;
-        });
+          && snapshot.routing === this.registry.engineRouting(engine).revision && snapshot.active === active);
       };
       try {
         return await commit();
@@ -523,7 +517,7 @@ export class QuotaController {
   }
 
   private async commitReading(engine: QuotaEngine, account: QuotaAccount, observation: QuotaObservation | null,
-    reason: string | null, now: number, remainingMs: () => number, current: () => boolean, evaluate: () => boolean): Promise<boolean> {
+    reason: string | null, now: number, remainingMs: () => number, current: () => boolean): Promise<boolean> {
     const accepted = await withViewerOperation("registry.write", () => this.registry.accountMutationWrite("quota.commit", () => {
       // A switch (including switch-away-and-back), removal or login mutation
       // invalidates the read. Never let an old probe restore retired state.
@@ -611,20 +605,7 @@ export class QuotaController {
       if (readings.length) {
         const durable = readings.map(reading => reading.durable);
         const changed = durable.filter(observation => !isDeepStrictEqual(previous, observation));
-        if (engine === "copilot" || engine === "antigravity" || !evaluate()) {
-          if (changed.length) this.registry.recordQuotaObservations(changed);
-          return readings;
-        }
-        // A cached provider answer carries its original timestamps. Rewriting
-        // it only advances the policy revision and invalidates every reader.
-        // An active sustain window still needs its time-based evaluation.
-        if (!changed.length && !this.registry.autoBalancePolicy(engine).sustain) return readings;
-        this.registry.recordQuotaEvaluation({
-          engine,
-          observations: durable,
-          signature: null, evidence: null, bootId: this.bootId,
-          now: new Date(now).toISOString(), minimumGapMs: 60_000,
-        });
+        if (changed.length) this.registry.recordQuotaObservations(changed);
       }
       return readings;
     }, undefined, { waitMs: Math.min(2_000, remainingMs()) }));

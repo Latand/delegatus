@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
 import { attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachCommand, type AttachResolution } from "@/lib/agent/attachCommand";
 import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
-import { deliveryFence } from "@/lib/accounts/migration/coordinator";
+import { deliveryFence } from "@/lib/accounts/migration/manualSwitch";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";

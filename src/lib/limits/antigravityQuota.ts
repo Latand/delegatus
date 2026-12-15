@@ -176,7 +176,7 @@ export function antigravitySessionWindowExpiresAt(
   return null;
 }
 
-/** Shared active-window check across `/api/limits`, `QuotaController`, `accountManager.status`,
+/** Shared active-window check across `/api/limits`, `QuotaSampler`, `accountManager.status`,
  * MCP `account_limits`, and `AntigravityFooterRow` so every surface expires identically. */
 export function isAntigravitySessionWindowActive(
   session: Pick<LimitWindow, "resetsAt" | "observedAt" | "windowMinutes"> | null | undefined,

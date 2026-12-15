@@ -45,103 +45,25 @@ test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite 
   expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(95);
 });
 
-test.each(["claude", "codex"] as const)("%s spends the soonest binding window before a larger balance", (engine) => {
-  const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET)].map(sample => ({ ...sample, engine }));
-  for (const pool of [accounts, [...accounts].reverse()]) {
-    expect(selectHeadlessAccount(pool, samples, "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
-  }
-  samples[0]!.limits!.session!.usedPercent = 50;
-  expect(selectHeadlessAccount(accounts, samples, "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
-});
-
-test.each([74, 75, 99, 100])("a soon-resetting account at %i percent used only wins with adequate headroom", (used) => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 10, RESET + 86_400), observation("spare", used, RESET)], "default", [], NOW))
-    .toEqual({ kind: "available", accountId: used < 75 ? "spare" : "default" });
-});
-
-test("small balances stay eligible and keep headroom order when no account is adequate", () => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 90, RESET), observation("spare", 80, RESET + 86_400)], "default", [], NOW))
-    .toEqual({ kind: "available", accountId: "spare" });
-  expect(selectHeadlessAccount([accounts[0]!], [observation("default", 99, RESET)], null, [], NOW))
-    .toEqual({ kind: "available", accountId: "default" });
-});
-
-test.each([
-  ["unknown", null], ["at reset", Math.floor(NOW / 1_000)], ["past reset", Math.floor(NOW / 1_000) - 1],
-] as const)("an unknown or passed binding reset (%s) falls back to headroom for the group", (_label, reset) => {
-  const third = { id: "third", authPresent: true };
-  const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET), observation("third", 30, reset)];
-  for (const pool of [[...accounts, third], [third, ...accounts], [...accounts].reverse().concat(third)]) {
-    expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
-  }
-});
-
-test("equal resets use headroom, routing preference, then stable id", () => {
-  const samples = [observation("default", 10, RESET), observation("spare", 30, RESET)];
-  expect(selectHeadlessAccount(accounts, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
-  samples[1]!.limits!.session!.usedPercent = 10;
-  expect(selectHeadlessAccount(accounts, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
-  expect(selectHeadlessAccount([...accounts].reverse(), samples, null, [], NOW)).toEqual({ kind: "available", accountId: "default" });
-});
-
-test("the tightest window binds; tied windows use the latest reset and unknown stays unknown", () => {
-  const a = observation("default", 5, RESET);
-  a.limits!.weekly = { usedPercent: 50, resetsAt: RESET + 86_400 };
-  const b = observation("spare", 50, RESET + 3_600);
-  const pick = () => selectHeadlessAccount(accounts, [a, b], "default", [], NOW);
-  expect(pick()).toEqual({ kind: "available", accountId: "spare" });
-  a.limits!.session!.usedPercent = 50;
-  expect(pick()).toEqual({ kind: "available", accountId: "spare" });
-  a.limits!.weekly.resetsAt = null;
-  expect(pick()).toEqual({ kind: "available", accountId: "default" });
-});
-
-test("only the launch model's own tier can set Claude's binding reset", () => {
-  const a = { ...observation("default", 5, RESET), engine: "claude" as const };
-  a.limits!.weekly = { usedPercent: 20, resetsAt: RESET };
-  a.limits!.tiers = [{ tier: "opus", usedPercent: 50, resetsAt: RESET + 86_400 }, { tier: "sonnet", usedPercent: 100, resetsAt: RESET }];
-  const b = { ...observation("spare", 50, RESET + 3_600), engine: "claude" as const };
-  expect(selectHeadlessAccount(accounts, [a, b], "default", [], NOW, "opus")).toEqual({ kind: "available", accountId: "spare" });
-  expect(selectHeadlessAccount(accounts, [a, b], "default", [], NOW, "haiku")).toEqual({ kind: "available", accountId: "default" });
-});
-
-test("stale or cached reset evidence cannot outrank confirmed live headroom; retry order still leads", () => {
-  const a = observation("default", 10, RESET + 86_400);
-  const b = observation("spare", 50, RESET);
-  for (const changed of [
-    { ...b, observedAt: new Date(NOW - 6 * 60_000).toISOString() },
-    { ...b, provenance: { source: "cache" as const, reason: "offline", staleSince: b.observedAt } },
-  ]) expect(selectHeadlessAccount(accounts, [a, changed], "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
-  expect(selectHeadlessAccount(accounts, [a, b], "spare", ["spare"], NOW)).toEqual({ kind: "available", accountId: "default" });
-});
-
-test("reset ranking preserves the paid-credit guard", () => {
-  const guarded = observation("spare", 99, RESET);
-  guarded.limits!.credits = { hasCredits: true, balance: "10", unlimited: false };
-  expect(selectHeadlessAccount(accounts, [observation("default", 50, RESET + 86_400), guarded], "spare", [], NOW))
-    .toEqual({ kind: "available", accountId: "default" });
-});
-
-test("headless selection chooses the authenticated account with the most fresh quota headroom", () => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 100), observation("spare", 25)], "default", [], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
+for (const engine of ["codex", "claude"] as const) {
+  for (const spare of [true, false]) test(engine + " uses the chosen account before inspecting capacity, spare " + spare, () => {
+    const pool = spare ? accounts : accounts.slice(0, 1);
+    const samples = [observation("default", 100, RESET), observation("spare", 10, RESET - 1000)].map(row => ({ ...row, engine }));
+    for (const route of ["default", null]) {
+      expect(selectHeadlessAccount(pool, samples, route, [], NOW)).toEqual({ kind: "exhausted", resetsAt: RESET });
+      expect(selectHeadlessAccount(pool, [observation("default", 50, RESET), ...samples.slice(1)], route, [], NOW))
+        .toEqual({ kind: "available", accountId: "default" });
+    }
+    expect(selectHeadlessAccount(pool, samples, "default", ["default"], NOW)).toEqual({ kind: "unavailable" });
+    if (spare) expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
   });
-});
-
-test("headless selection uses an unobserved account before declaring confirmed exhaustion", () => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 100)], "default", [], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
-  });
-});
+}
 
 test("a fresh transcript-reconciled usage limit removes that account from automatic admission (#1371)", () => {
   const limited = observation("default", 100, Math.floor(NOW / 1_000) + 900);
   limited.provenance = { source: "transcript", reason: "transcript-reconciled", staleSince: null };
   expect(selectHeadlessAccount(accounts, [limited, observation("spare", 25)], "default", [], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
+    kind: "exhausted", resetsAt: Math.floor(NOW / 1_000) + 900,
   });
 });
 
@@ -167,8 +89,7 @@ function copilotSnapshot(accountId: string, usedPercent: number, resetsAt: numbe
 test("a stale exhausted Copilot monthly window blocks that account until reset", () => {
   const reset = Math.floor(NOW / 1_000) + 86_400;
   expect(selectHeadlessAccount(accounts, [copilotSnapshot("default", 100, reset), observation("spare", 10)], "default", [], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
+    kind: "exhausted", resetsAt: reset,
   });
 });
 
@@ -204,12 +125,12 @@ test("stale signed-out observations remain unknown for every engine; fresh sign-
   expect(selectHeadlessAccount(singleAccount, [freshSignedOut], "default", [], NOW)).toEqual({ kind: "unavailable" });
 });
 
-test("headless selection reports the earliest account recovery when every account is exhausted", () => {
+test("headless selection reports the selected account reset when every account is exhausted", () => {
   const firstReset = Math.floor(NOW / 1_000) + 900;
   const secondReset = Math.floor(NOW / 1_000) + 1_800;
   expect(selectHeadlessAccount(accounts, [observation("default", 100, secondReset), observation("spare", 100, firstReset)], null, [], NOW)).toEqual({
     kind: "exhausted",
-    resetsAt: firstReset,
+    resetsAt: secondReset,
   });
 });
 
@@ -239,20 +160,6 @@ test("the hold verdict keeps an expired reset that selection reports as unknown,
   expect(accountQuotaVerdict([observation("default", 100)], "default", NOW)).toMatchObject({ capacity: "exhausted", resetsAt: null });
 });
 
-test("headless retry prefers an eligible account that has not already failed", () => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 20), observation("spare", 30)], "default", ["default"], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
-  });
-});
-
-test("headless retry chooses an untried unknown-capacity account before a tried account with known headroom", () => {
-  expect(selectHeadlessAccount(accounts, [observation("default", 20)], "default", ["default"], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
-  });
-});
-
 test("headless selection distinguishes missing authentication from exhausted quota", () => {
   expect(selectHeadlessAccount([{ id: "default", authPresent: false }], [], "default", [], NOW)).toEqual({ kind: "unavailable" });
 });
@@ -260,14 +167,13 @@ test("headless selection distinguishes missing authentication from exhausted quo
 test("headless selection excludes fresh live signed-out evidence even when credentials remain on disk", () => {
   const signedOut = { ...observation("default", 20), authenticated: false };
   expect(selectHeadlessAccount(accounts, [signedOut], "default", [], NOW)).toEqual({
-    kind: "available",
-    accountId: "spare",
+    kind: "unavailable",
   });
 });
 
 test("headless selection treats a fresh reached-limit reading as exhausted while its windows still have room", () => {
   const reached = { ...observation("default", 10), limitReached: true };
-  expect(selectHeadlessAccount(accounts, [reached], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+  expect(selectHeadlessAccount(accounts, [reached], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: null });
   expect(selectHeadlessAccount([accounts[0]!], [reached], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: null });
   // A later reading that says it is no longer reached, or a mark past the freshness horizon, restores it.
   expect(selectHeadlessAccount([accounts[0]!], [{ ...reached, limitReached: false }], "default", [], NOW)).toEqual({ kind: "available", accountId: "default" });
@@ -278,7 +184,7 @@ test("headless selection treats a fresh reached-limit reading as exhausted while
 
 test("headless selection honours a fresh reached-limit reading that carries no percentage window", () => {
   const bare = { ...observation("default", 0), limitReached: true, limits: { session: null, weekly: null, plan: "pro", capturedAt: Math.floor((NOW - 1_000) / 1_000) } };
-  expect(selectHeadlessAccount(accounts, [bare], "default", [], NOW)).toEqual({ kind: "available", accountId: "spare" });
+  expect(selectHeadlessAccount(accounts, [bare], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: null });
   expect(selectHeadlessAccount([accounts[0]!], [bare], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: null });
   // A probe that read the marker but no limits at all says the same.
   expect(selectHeadlessAccount([accounts[0]!], [{ ...bare, limits: null }], "default", [], NOW)).toEqual({ kind: "exhausted", resetsAt: null });

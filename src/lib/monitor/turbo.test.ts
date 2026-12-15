@@ -467,7 +467,7 @@ test("a wake with both full overlays and a full agenda stays within 4,000 charac
 
 test("a project approval still requires the account spending opt-in", async () => {
   const { writeSeatTickSettings } = await import("./seatTickSettings");
-  const { selectProjectAccount, admitAutomaticAccountTarget } = await import("@/lib/accounts/projectSelection");
+  const { selectProjectAccount } = await import("@/lib/accounts/projectSelection");
   const observation = (accountId: string) => ({ engine: "codex" as const, accountId, authenticated: true, authCheckedAt: at,
     limits: { session: { usedPercent: 10, resetsAt: null }, weekly: { usedPercent: 99.5, resetsAt: Math.floor(now / 1000) + 3600 }, plan: "promax", capturedAt: Math.floor(now / 1000),
       credits: { hasCredits: true, balance: "412", unlimited: false } },
@@ -483,7 +483,6 @@ test("a project approval still requires the account spending opt-in", async () =
     expect(selectProjectAccount({ project, engine: "codex", accounts: [{ id: "acct-a", authPresent: true }], observations: [observation("acct-a")],
       bindings, requestedId: "acct-a", requireCapacity: true, now }).kind).toBe("exhausted");
   }
-  expect(admitAutomaticAccountTarget({ project, engine: "codex", observations: [observation("acct-a")], bindings: [], targetId: "acct-a", now }).kind).toBe("exhausted");
   // Expiry ends the exemption.
   expect(selectProjectAccount({ project, engine: "codex", accounts: [{ id: "acct-a", authPresent: true }], observations: [observation("acct-a")], bindings: [], requestedId: "acct-a", now: now + 3 * hour }).kind).toBe("exhausted");
 });

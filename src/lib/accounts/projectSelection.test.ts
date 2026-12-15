@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { AccountProjectBinding } from "./projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds, selectProjectAccount } from "./projectSelection";
+import { selectProjectAccount } from "./projectSelection";
 import { accountQuotaVerdict, selectHeadlessAccount } from "./headlessSelection";
 
 const NOW = Date.parse("2026-08-30T10:00:00.000Z");
@@ -37,7 +37,7 @@ test.each(["session", "weekly", "tier"] as const)("Claude selection and stage gu
       expect(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] })).toEqual(usedPercent === 100
         ? { kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED] }
         : { kind: "available", accountId: RESERVED });
-      expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
+      expect(selectProjectAccount(input)).toEqual(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] }));
       expect(accountQuotaVerdict(observations, SPARE, NOW, input.model).capacity).toBe("available");
     }
   }
@@ -62,7 +62,7 @@ test("a Claude stage selected at 99 percent is guarded only after a newer readin
     .toEqual({ kind: "exhausted", resetsAt: reset });
   expect(accountQuotaVerdict(observations, RESERVED, later, launch.model))
     .toEqual({ capacity: "exhausted", resetsAt: reset, observedAt: spent.observedAt });
-  expect(selectProjectAccount({ ...launch, observations, now: later })).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...launch, observations, now: later })).toMatchObject({ kind: "exhausted", resetsAt: reset });
   // Re-reading the launch snapshot still admits the original selection.
   expect(selectProjectAccount(launch)).toEqual({ kind: "available", accountId: RESERVED });
 });
@@ -76,31 +76,31 @@ test.each(["session", "weekly", "tier"] as const)("Claude %s exhaustion survives
   else sample.limits![window] = spent;
   const request = { project: ATLAS, engine: "claude" as const, model: "fable", accounts: ACCOUNTS,
     observations: [sample], bindings: [], preferredId: RESERVED, now: NOW };
-  expect(selectProjectAccount(request)).toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...request, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount(request)).toMatchObject({ kind: "exhausted", resetsAt: reset });
+  expect(selectProjectAccount({ ...request, requestedId: RESERVED })).toMatchObject({ kind: "exhausted", resetsAt: reset });
   expect(selectProjectAccount({ ...request, accounts: [ACCOUNTS[0]!] })).toMatchObject({ kind: "exhausted", resetsAt: reset });
   expect(selectProjectAccount({ ...request, now: reset * 1000 })).toEqual({ kind: "available", accountId: RESERVED });
   if (window === "tier") expect(selectProjectAccount({ ...request, model: "opus" })).toEqual({ kind: "available", accountId: RESERVED });
 });
 
-test("all allowed stale Claude windows spent report the earliest reset", () => {
+test("all allowed stale Claude windows spent report the selected reset", () => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const observations = [observation(RESERVED, 100, reset + 3600), observation(SPARE, 100, reset)];
   for (const item of observations) item.observedAt = item.authCheckedAt = new Date(NOW - 600_000).toISOString();
   expect(selectProjectAccount({ project: ATLAS, engine: "claude", accounts: ACCOUNTS, observations, bindings: [], now: NOW }))
-    .toEqual({ kind: "exhausted", resetsAt: reset, allowedAccountIds: [RESERVED, SPARE] });
+    .toEqual({ kind: "exhausted", resetsAt: reset + 3600, allowedAccountIds: [RESERVED] });
 });
 
-test.each([1000, 600_000])("a spent Claude primary admits only its allowed fallback, observation age %i", age => {
+test.each([1000, 600_000])("a spent Claude primary remains selected with an allowed fallback, observation age %i", age => {
   const reset = Math.floor(NOW / 1000) + 3600;
   const sample = observation(RESERVED, 100, reset);
   sample.observedAt = sample.authCheckedAt = new Date(NOW - age).toISOString();
   const input = { project: ATLAS, engine: "claude" as const, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
     observations: [sample, observation(SPARE, 31), observation("account-outside", 0)],
     bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], preferredId: RESERVED, now: NOW };
-  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount(input)).toEqual(selectProjectAccount({ ...input, accounts: [ACCOUNTS[0]!] }));
   expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] })).toMatchObject({ kind: "exhausted", resetsAt: reset });
-  expect(selectProjectAccount({ ...input, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...input, requestedId: RESERVED })).toMatchObject({ kind: "exhausted", resetsAt: reset });
 });
 
 test.each([1000, 600_000])("a Claude spent window is eligible after its reset, observation age %i", age => {
@@ -151,14 +151,14 @@ function binding(accountId: string, project = ATLAS): AccountProjectBinding {
   return { engine: "claude", accountId, project, createdAt: new Date(NOW - 60_000).toISOString() };
 }
 
-test("unbound and bound unpinned work share reset ranking while a stage pin stays put", () => {
+test("unbound and bound unpinned work keep the configured account despite earlier resets elsewhere", () => {
   const reset = Math.floor(NOW / 1_000) + 86_400;
   const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS,
     observations: [observation(RESERVED, 10, reset + 86_400), observation(SPARE, 50, reset)],
     preferredId: RESERVED, now: NOW };
   for (const bindings of [[], [binding(RESERVED), binding(SPARE)]]) {
     for (const unbound of ["engine-default", "capacity"] as const) {
-      expect(selectProjectAccount({ ...input, bindings, unbound })).toEqual({ kind: "available", accountId: SPARE });
+      expect(selectProjectAccount({ ...input, bindings, unbound })).toEqual({ kind: "available", accountId: RESERVED });
       expect(selectProjectAccount({ ...input, bindings, unbound, requestedId: RESERVED })).toEqual({ kind: "available", accountId: RESERVED });
     }
   }
@@ -168,29 +168,6 @@ test("unbound and bound unpinned work share reset ranking while a stage pin stay
   });
 });
 
-test("a project with no binding uses capacity on both unpinned launch paths", () => {
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: ACCOUNTS,
-    observations: [observation(RESERVED, 100)],
-    bindings: [],
-    preferredId: RESERVED,
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
-
-  /* The reviewer seam: rate-limit-aware across every account, as it always was. */
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: ACCOUNTS,
-    observations: [observation(RESERVED, 100), observation(SPARE, 10)],
-    bindings: [],
-    preferredId: RESERVED,
-    unbound: "capacity",
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
-});
 
 test("a bound project draws only from its allowed set, whatever the routing prefers", () => {
   expect(selectProjectAccount({
@@ -204,36 +181,6 @@ test("a bound project draws only from its allowed set, whatever the routing pref
     preferredId: SPARE,
     now: NOW,
   })).toEqual({ kind: "available", accountId: RESERVED });
-});
-
-test("a terminally limited account is removed while failover stays inside the project pool (#1371)", () => {
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: [...ACCOUNTS, { id: "acct-outside", authPresent: true }],
-    observations: [
-      observation(RESERVED, 5),
-      observation(SPARE, 20),
-      observation("acct-outside", 0),
-    ],
-    bindings: [binding(RESERVED), binding(SPARE)],
-    preferredId: RESERVED,
-    unavailableIds: [RESERVED],
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
-});
-
-test("an unbound automatic retry excludes its limited account and remains capacity-aware (#1371)", () => {
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: ACCOUNTS,
-    observations: [observation(RESERVED, 5), observation(SPARE, 20)],
-    bindings: [],
-    preferredId: RESERVED,
-    unavailableIds: [RESERVED],
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
 });
 
 test("a stage naming an account the project forbids is refused, never reseated", () => {
@@ -275,18 +222,9 @@ test("every allowed account throttled is reported, and the idle unbound account 
     now: NOW,
   })).toEqual({ kind: "exhausted", resetsAt, allowedAccountIds: [RESERVED] });
 
-  /* The same inputs with the binding removed DO switch, which is what makes the
-     line above a fence rather than an accident of the fixture. */
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: ACCOUNTS,
+  expect(selectProjectAccount({ project: ATLAS, engine: "claude", accounts: ACCOUNTS,
     observations: [observation(RESERVED, 100, resetsAt), observation(SPARE, 0)],
-    bindings: [],
-    preferredId: RESERVED,
-    unbound: "capacity",
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
+    bindings: [], preferredId: RESERVED, now: NOW })).toEqual({ kind: "exhausted", resetsAt, allowedAccountIds: [RESERVED] });
 });
 
 test("a project bound to an account the catalog no longer holds refuses instead of falling back", () => {
@@ -301,56 +239,6 @@ test("a project bound to an account the catalog no longer holds refuses instead 
   })).toEqual({ kind: "unavailable", allowedAccountIds: ["acct-retired"] });
 });
 
-test("switching inside the allowed set stays automatic", () => {
-  const resetsAt = Math.floor(NOW / 1_000) + 900;
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "claude",
-    accounts: ACCOUNTS,
-    observations: [observation(RESERVED, 100, resetsAt), observation(SPARE, 20)],
-    bindings: [binding(RESERVED), binding(SPARE)],
-    preferredId: RESERVED,
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
-});
-
-test("a binding on one engine leaves the other engine's selection alone", () => {
-  expect(selectProjectAccount({
-    project: ATLAS,
-    engine: "codex",
-    accounts: ACCOUNTS,
-    observations: [],
-    bindings: [binding(RESERVED)],
-    preferredId: SPARE,
-    now: NOW,
-  })).toEqual({ kind: "available", accountId: SPARE });
-});
-
-
-test("project capacity and headless selection use the requested model's bucket", () => {
-  const sample = observation(RESERVED, 10);
-  sample.limits!.weekly = { usedPercent: 20, resetsAt: NOW / 1000 + 3600 };
-  sample.limits!.tiers = [
-    { tier: "fable", usedPercent: 10, resetsAt: NOW / 1000 + 3600 },
-    { tier: "opus", usedPercent: 100, resetsAt: NOW / 1000 + 7200 },
-  ];
-  for (const bindings of [[], [binding(RESERVED)]]) {
-    const select = (model: string) => selectProjectAccount({ project: ATLAS, engine: "claude", accounts: [ACCOUNTS[0]],
-      observations: [sample], bindings, unbound: "capacity", model, now: NOW });
-    for (const model of ["fable", "sonnet", "haiku", "unknown-model"]) {
-      expect(select(model)).toEqual({ kind: "available", accountId: RESERVED });
-    }
-    expect(select("opus").kind).toBe("exhausted");
-    sample.limits!.tiers![0].usedPercent = 100;
-    sample.limits!.tiers![1].usedPercent = 10;
-    expect(select("fable").kind).toBe("exhausted");
-    expect(select("opus").kind).toBe("available");
-    sample.limits!.tiers![0].usedPercent = 10;
-    sample.limits!.tiers![1].usedPercent = 100;
-  }
-});
-
-
 test.each(["claude", "codex"] as const)("automatic %s recovery target requires current capacity without substituting another account", engine => {
   const request = { project: ATLAS, engine, accounts: ACCOUNTS,
     observations: [{ ...observation(RESERVED, 100, Math.floor(NOW / 1000) + 3600), engine },
@@ -360,84 +248,11 @@ test.each(["claude", "codex"] as const)("automatic %s recovery target requires c
   expect(selectProjectAccount(request)).toEqual({ kind: "exhausted", resetsAt: Math.floor(NOW / 1000) + 3600,
     allowedAccountIds: [RESERVED] });
   expect(selectProjectAccount({ ...request, bindings: [] }).kind).toBe("exhausted");
-  expect(selectProjectAccount({ ...request, requireCapacity: false })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...request, requireCapacity: false }).kind).toBe("exhausted");
   expect(selectProjectAccount({ ...request, observations: [{ ...observation(RESERVED, 25), engine }] }))
     .toEqual({ kind: "available", accountId: RESERVED });
   expect(selectProjectAccount({ ...request, unavailableIds: [RESERVED] }).kind).toBe("unavailable");
   expect(selectProjectAccount({ ...request, bindings: [{ ...binding(SPARE), engine }] }).kind).toBe("not_allowed");
-});
-
-test("fallback binding waits for all primaries and yields when capacity returns", () => {
-  const reset = Math.floor(NOW / 1_000) + 3600;
-  const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS,
-    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
-  expect(selectProjectAccount({ ...input, observations: [observation(RESERVED, 32, reset + 3600), observation(SPARE, 70, reset)] }))
-    .toEqual({ kind: "available", accountId: RESERVED });
-  expect(selectProjectAccount({ ...input, observations: [observation(RESERVED, 100, reset), observation(SPARE, 70, reset)] }))
-    .toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...input, observations: [observation(RESERVED, 0, reset + 3600), observation(SPARE, 70, reset)] }))
-    .toEqual({ kind: "available", accountId: RESERVED });
-  for (const requestedChoice of ["explicit", "fenced"] as const) {
-    expect(selectProjectAccount({ ...input, observations: [observation(RESERVED, 0)], requestedId: SPARE, requestedChoice }))
-      .toEqual({ kind: "available", accountId: SPARE });
-  }
-});
-
-test.each([
-  ["claude", "weekly", 100], ["claude", "session", 101],
-  ["codex", "weekly", 101], ["codex", "session", 100],
-] as const)("%s automatic selection skips a primary at %s exhaustion (%i%%)", (engine, window, usedPercent) => {
-  const reset = NOW / 1000 + 3600;
-  const primary = { ...observation(RESERVED, 30, reset), engine };
-  primary.limits!.weekly = { usedPercent: 30, resetsAt: reset };
-  primary.limits![window] = { usedPercent, resetsAt: reset, observedAt: NOW / 1000 - 1 };
-  const companion = window === "session" ? "weekly" : "session";
-  primary.limits![companion]!.observedAt = NOW / 1000 - 600;
-  const fallback = { ...observation(SPARE, 60), engine };
-  fallback.limits!.weekly = { usedPercent: 65, resetsAt: reset };
-  const spareReset = reset - 1200;
-  const exhaustedFallback = { ...fallback, limits: { ...fallback.limits!, weekly: { usedPercent: 100, resetsAt: spareReset } } };
-  const input = { project: ATLAS, engine, accounts: [...ACCOUNTS, { id: "account-outside", authPresent: true }],
-    bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
-  for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, exhaustedFallback] }))
-      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED, SPARE], resetsAt: spareReset });
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback], requestedId: RESERVED, requireCapacity: true }))
-      .toEqual({ kind: "exhausted", allowedAccountIds: [RESERVED], resetsAt: reset });
-  }
-});
-
-test.each(["claude", "codex"] as const)("%s unknown quota yields to fresh fallback headroom", engine => {
-  const reset = NOW / 1000 + 3600;
-  const primary = { ...observation(RESERVED, 100, reset), engine };
-  primary.limits!.weekly = { usedPercent: 10, resetsAt: reset };
-  primary.limits!.session!.observedAt = NOW / 1000 - 600;
-  const fallback = { ...observation(SPARE, 60), engine };
-  fallback.limits!.weekly = { usedPercent: 50, resetsAt: reset };
-  const input = { project: ATLAS, engine, accounts: ACCOUNTS,
-    bindings: [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }], now: NOW };
-  for (const ranking of [undefined, "seat-recovery", "seat"] as const) {
-    expect(selectProjectAccount({ ...input, ranking, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
-    const singleton = selectProjectAccount({ ...input, ranking, unavailableIds: [SPARE], observations: [primary] });
-    expect(singleton.kind).toBe(engine === "claude" ? "exhausted" : ranking === "seat" ? "unavailable" : "available");
-  }
-});
-
-test.each(["claude", "codex"] as const)("%s seat recovery accepts a 97% fallback over an exhausted or stale primary", engine => {
-  const reset = NOW / 1000 + 3600;
-  const primary = { ...observation(RESERVED, 100, reset), engine };
-  primary.limits!.weekly = { usedPercent: 100, resetsAt: reset };
-  const fallback = { ...observation(SPARE, 97, reset), engine };
-  fallback.limits!.weekly = { usedPercent: 97, resetsAt: reset };
-  const bindings = [{ ...binding(RESERVED), engine }, { ...binding(SPARE), engine, fallback: true }];
-  const input = { project: ATLAS, engine, accounts: ACCOUNTS, bindings, now: NOW, ranking: "seat-recovery" as const };
-  expect(selectProjectAccount({ ...input, observations: [primary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...input, ranking: "seat", observations: [primary, fallback] }))
-    .toMatchObject({ kind: "unavailable", allowedAccountIds: [RESERVED, SPARE] });
-
-  const stalePrimary = { ...primary, observedAt: new Date(NOW - 10 * 60_000).toISOString(), authCheckedAt: new Date(NOW - 10 * 60_000).toISOString() };
-  expect(selectProjectAccount({ ...input, observations: [stalePrimary, fallback] })).toEqual({ kind: "available", accountId: SPARE });
 });
 
 test("seat replacement requires subscription capacity even with approval to spend credits", () => {
@@ -448,48 +263,4 @@ test("seat replacement requires subscription capacity even with approval to spen
     .toEqual({ kind: "available", accountId: RESERVED });
   expect(selectHeadlessAccount([ACCOUNTS[0]!], [spent], RESERVED, [], NOW, null, paid, "seat-recovery"))
     .toEqual({ kind: "exhausted", resetsAt: reset });
-});
-
-test("fallback priority covers every primary and remains scoped to engine and project", () => {
-  const third = "acct-third";
-  const reset = Math.floor(NOW / 1_000) + 3600;
-  const input = { project: ATLAS, engine: "claude" as const,
-    accounts: [...ACCOUNTS, { id: third, authPresent: true }],
-    bindings: [binding(RESERVED), binding(third), { ...binding(SPARE), fallback: true }], now: NOW };
-  const observations = [observation(RESERVED, 100, reset), observation(third, 32, reset + 3600), observation(SPARE, 70, reset)];
-  expect(selectProjectAccount({ ...input, observations })).toEqual({ kind: "available", accountId: third });
-  expect(selectProjectAccount({ ...input, observations, unavailableIds: [third] })).toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...input, observations, bindings: [binding(RESERVED), binding(third), binding(SPARE),
-    { ...binding(SPARE, "project-other"), fallback: true }] })).toEqual({ kind: "available", accountId: SPARE });
-  expect(selectProjectAccount({ ...input, engine: "codex", observations: observations.map(row => ({ ...row, engine: "codex" })) })).toEqual({ kind: "available", accountId: SPARE });
-});
-
-test("automatic migration to fallback waits for primary capacity to be exhausted", () => {
-  const input = { project: ATLAS, engine: "claude" as const, targetId: SPARE,
-    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
-  expect(admitAutomaticAccountTarget({ ...input, observations: [observation(RESERVED, 32), observation(SPARE, 70)] }).kind).toBe("unavailable");
-  expect(admitAutomaticAccountTarget({ ...input, observations: [observation(RESERVED, 100), observation(SPARE, 70)] })).toEqual({ kind: "available", accountId: SPARE });
-});
-
-test("fallback placement keeps ongoing work while new launches return to a primary", () => {
-  const input = { project: ATLAS, engine: "claude" as const,
-    observations: [observation(RESERVED, 0), observation(SPARE, 70)],
-    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
-  expect(placedAccountHolds({ ...input, accountId: SPARE })).toBe(true);
-  expect(selectProjectAccount({ ...input, accounts: ACCOUNTS })).toEqual({ kind: "available", accountId: RESERVED });
-});
-
-test("fallback covers blocked, limit-wait and credit-guarded primaries", () => {
-  const input = { project: ATLAS, engine: "claude" as const, accounts: ACCOUNTS,
-    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }], now: NOW };
-  for (const primary of [{ ...observation(RESERVED, 32), authenticated: false },
-    { ...observation(RESERVED, 32), limitReached: true }]) {
-    expect(selectProjectAccount({ ...input, observations: [primary, observation(SPARE, 70)] })).toEqual({ kind: "available", accountId: SPARE });
-  }
-  const guarded = observation(RESERVED, 99);
-  guarded.limits!.credits = { hasCredits: true, balance: "10", unlimited: false };
-  expect(selectProjectAccount({ ...input, engine: "codex",
-    bindings: input.bindings.map(row => ({ ...row, engine: "codex" })),
-    observations: [guarded, observation(SPARE, 70)].map(row => ({ ...row, engine: "codex" })) }))
-    .toEqual({ kind: "available", accountId: SPARE });
 });

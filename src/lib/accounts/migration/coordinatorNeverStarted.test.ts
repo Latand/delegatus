@@ -8,7 +8,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { procBackend } from "@/lib/proc";
 
-import { reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
+import { recoverConversationDeliveries, type HeldDeliveryPort } from "./manualSwitch";
 import { emptyLaunchProfile, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
 
 /*
@@ -88,7 +88,7 @@ function stagedLaunch() {
 /** The stranded shape the incident left behind: a send that did not say it was
     the launch's own opened the lazy move, and the first message sits behind it. */
 function strand(registry: AgentRegistry, conversationId: ViewerConversationId, launchId: string) {
-  const migration = registry.requestConversationMigrationToActiveAccount(conversationId).migration;
+  const migration = registry.requestConversationReseat(conversationId, "routed").migration;
   expect(migration).toMatchObject({ targetId: "routed", phase: "requested" });
   const held = registry.holdDelivery(conversationId, "the launch's mandate", `spawn_${launchId}`);
   expect(held).toMatchObject({ state: "held", attempts: 0 });
@@ -101,7 +101,7 @@ test("a never-started source ends its migration and its held first message is de
   const provider = forkingProvider();
   const port = recordingPort();
 
-  await reconcileMigrations(provider, port, registry);
+  await recoverConversationDeliveries(provider, port, registry);
 
   const conversation = registry.conversation(conversationId)!;
   expect(conversation.migration?.phase).toBe("rolled-back");
@@ -113,7 +113,7 @@ test("a never-started source ends its migration and its held first message is de
   expect(registry.pendingDeliveries(conversationId)).toEqual([]);
 
   /* The next send does not reopen the same move. */
-  expect(registry.requestConversationMigrationToActiveAccount(conversationId).migration?.phase).toBe("rolled-back");
+  expect(registry.conversation(conversationId)!.migration?.phase).toBe("rolled-back");
 });
 
 test("a live structured host idle at its composer does not stop a never-started source from ending", async () => {
@@ -145,7 +145,7 @@ test("a live structured host idle at its composer does not stop a never-started 
   strand(registry, conversationId, launchId);
   const port = recordingPort();
 
-  await reconcileMigrations(forkingProvider(), port, registry);
+  await recoverConversationDeliveries(forkingProvider(), port, registry);
 
   expect(registry.conversation(conversationId)?.migration?.phase).toBe("rolled-back");
   expect(port.delivered).toHaveLength(1);
@@ -161,7 +161,7 @@ test("a launch whose first message already ran still waits while its transcript 
   const provider = forkingProvider();
   const port = recordingPort();
 
-  await reconcileMigrations(provider, port, registry);
+  await recoverConversationDeliveries(provider, port, registry);
 
   expect(registry.conversation(conversationId)?.migration?.phase).toBe("requested");
   expect(provider.created).toBe(0);
@@ -188,7 +188,7 @@ test("a running conversation whose transcript is briefly missing still waits", a
   const provider = forkingProvider();
   const port = recordingPort();
 
-  await reconcileMigrations(provider, port, registry);
+  await recoverConversationDeliveries(provider, port, registry);
 
   expect(registry.conversation(conversationId)?.migration?.phase).toBe("requested");
   expect(provider.created).toBe(0);

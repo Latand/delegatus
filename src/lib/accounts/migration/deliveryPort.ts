@@ -7,7 +7,7 @@ import {
   type HeldStructuredMessageOutcome,
 } from "@/lib/runtime/structuredMessageDelivery";
 
-import type { HeldDeliveryPort } from "./coordinator";
+import type { HeldDeliveryPort } from "./manualSwitch";
 
 type HeldDeliveryInput = Parameters<HeldDeliveryPort["deliver"]>[0];
 
@@ -29,7 +29,7 @@ export interface MigrationDeliveryPortDependencies {
   actuates?: () => boolean;
 }
 
-/** The inventory sidecar's mark (`migration/controller.ts`). */
+/** Maintenance sidecars leave delivery to the serving Viewer. */
 function inventorySidecar(): boolean {
   return process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1";
 }

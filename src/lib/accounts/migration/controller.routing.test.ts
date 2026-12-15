@@ -21,7 +21,7 @@ const { createManagedClaudeAccount, activeClaudeAccountId } = await import("../c
 const credentials = await import("../claudeCredentials");
 const { trackAccountLeases } = await import("../accountMutation.contention.fixture");
 const { withAccountMutationLockAsync } = await import("../accountMutation");
-const { syncCompatibilityRouting } = await import("./controller");
+const { syncCompatibilityRouting } = await import("@/lib/maintenance/viewer");
 
 test("routing sync never queries credentials while holding admission", async () => {
   const account = createManagedClaudeAccount("Routing target");

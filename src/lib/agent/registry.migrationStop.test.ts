@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile, type HeldDelivery, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
-import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration } from "@/lib/accounts/migration/manualSwitch";
 import { MIGRATION_INTENT_PROGRESS_TIMEOUT_MS } from "@/lib/accounts/migration/intentLiveness";
 import { terminalizeStaleUndeliverableHeldDeliveries } from "@/lib/reaperRuntime";
 
@@ -241,17 +241,12 @@ test("until the sweep reaches a conversation, the stop's opt-out is read from th
     expect(later.createdAt > stampedAt).toBe(true);
 
     /* A send to an unswept conversation does not follow routing onto the stopped target. */
-    expect(registry.requestConversationMigrationToActiveAccount(unswept as typeof later.id).migration).toBeNull();
-    expect(registry.requestConversationMigrationToActiveAccount(later.id).migration).toMatchObject({ targetId: MIGRATION_STOP_TARGET, phase: "requested" });
-
-    /* An automatic migration to the same target leaves the stopped conversations where they are. */
-    const auto = registry.commitMigrationIntent({
+    expect(registry.conversation(unswept as typeof later.id)!.migration).toBeNull();
+    expect(registry.conversation(later.id)!.migration).toBeNull();
+    expect(() => registry.commitMigrationIntent({
       engine: "codex", targetId: MIGRATION_STOP_TARGET, origin: "auto", requestId: "auto-after-stop",
       expectedRevision: registry.engineRouting("codex").revision, scope: "all",
-    });
-    const enrolled = Object.values(registry.readOnlySnapshot().conversations)
-      .filter(conversation => conversation.migration?.intentId === auto.id).map(conversation => conversation.id);
-    expect(enrolled).toEqual([later.id]);
+    })).toThrow("Automatic account migration has retired");
 
     /* The sweep still writes the decision afterwards, and only onto the conversations it covered. */
     expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
@@ -368,7 +363,7 @@ test("a stop resumed after a later stop of another target leaves the later opt-o
       }
       /* A send does not follow routing onto the target that was just stopped. */
       step(5);
-      expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
+      expect(registry.conversation(id)!.migration).toBeNull();
     } finally {
       registry.close();
     }
@@ -430,7 +425,7 @@ const laterDecisions: Array<[string, (registry: AgentRegistry, fixture: Migratio
   }],
   ["an automatic migration back to the stopped target", async (registry) => {
     clock(1);
-    manualMigration(registry, MIGRATION_STOP_TARGET, "auto");
+    expect(() => manualMigration(registry, MIGRATION_STOP_TARGET, "auto")).toThrow("Automatic account migration has retired");
   }],
   ["a manual migration back to the stopped target", async (registry) => {
     clock(1);
@@ -471,7 +466,7 @@ for (const [name, decide] of laterDecisions) {
         /* What a send then does with three of the conversations: a pinned one, a plain one, the one a reseat named. */
         clock(7);
         for (const index of [0, 20, 40]) {
-          registry.requestConversationMigrationToActiveAccount(fixture.sourceConversationIds[index]! as ConversationId);
+          registry.conversation(fixture.sourceConversationIds[index]! as ConversationId);
         }
         outcome.push(decisions(registry));
       } finally {
@@ -569,7 +564,7 @@ test("a completion decided from a reading older than the stop does not end a swe
     /* The coordinator read the intent while it drained and writes its completion after the stop. */
     const completed = registry.setMigrationIntentState(fixture.intentId, "complete");
     expect(completed).toMatchObject({ state: "stopped", stopSweep: { stampedAt, optOut: true } });
-    expect(registry.requestConversationMigrationToActiveAccount(fixture.sourceConversationIds[5]! as ConversationId).migration).toBeNull();
+    expect(registry.conversation(fixture.sourceConversationIds[5]! as ConversationId)!.migration).toBeNull();
 
     expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
     const finished = registry.readOnlySnapshot();
@@ -933,7 +928,7 @@ test("a send after a stop is not held behind a migration the sweep has not reach
       expect(file.conversations[id]).toMatchObject({ migration: { phase: "rolled-back" }, migrationOptOut: { targetId: MIGRATION_STOP_TARGET } });
       /* The cancelled input is never claimed, and the send follows routing nowhere. */
       expect(registry.beginDeliveryAttempt(before.id, generation)).toBeNull();
-      expect(registry.requestConversationMigrationToActiveAccount(id).migration?.phase).toBe("rolled-back");
+      expect(registry.conversation(id)!.migration?.phase).toBe("rolled-back");
 
       expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
       expect(registry.readOnlySnapshot().heldDeliveries[after.id]).toMatchObject({ state: "assigned", generationId: generation });
@@ -1000,7 +995,7 @@ const firstWriters: Array<[string, (registry: AgentRegistry, scene: FirstWriterS
     return [migration?.targetId, migration?.phase];
   }],
   ["an engine-wide migration to another target", (registry) => manualMigration(registry, LATER_TARGET).state],
-  ["a send that follows routing", (registry, scene) => registry.requestConversationMigrationToActiveAccount(scene.id).migration?.phase],
+  ["a send that follows routing", (registry, scene) => registry.conversation(scene.id)!.migration?.phase],
   ["the claim of input assigned before the migration", (registry, scene) => registry.beginDeliveryAttempt(scene.assigned.id, scene.generation)?.state ?? null],
   ["the requeue of input whose outcome is unknown", (registry, scene) => registry.requeueUnactuatedDelivery(scene.uncertain.id).state],
   ["the hand-over of undispatched claims", (registry, scene) =>
@@ -1145,7 +1140,7 @@ test("stops decided in one instant keep the order they were made in, across a re
     /* The next send does not restart the migration that was just stopped. */
     for (const id of [fixture.sourceConversationIds[0]!, fixture.sourceConversationIds.at(-1)!] as ConversationId[]) {
       registry.clearRolledBackConversationMigration(id, later.id);
-      expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
+      expect(registry.conversation(id)!.migration).toBeNull();
     }
     /* Same time on both stops; the place each took is what tells them apart. */
     for (const id of fixture.sourceConversationIds) {
@@ -1303,7 +1298,7 @@ test("a clock set back across the creation of its conversations leaves a stop's 
       /* The rolled-back migration is spent and the hygiene pass clears it: the next send starts no migration. */
       for (const id of [fixture.sourceConversationIds[0]! as ConversationId, last]) {
         expect(registry.clearRolledBackConversationMigration(id, fixture.intentId)).toBe(true);
-        expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
+        expect(registry.conversation(id)!.migration).toBeNull();
       }
     } finally {
       registry.close();
@@ -1377,7 +1372,7 @@ for (const [name, change, expected] of changesBehindTheClock) {
         expect(registry.readOnlySnapshot().migrationIntents[fixture.intentId]!.stopSweep).toBeUndefined();
         const swept = registry.conversationForPath(pathname)!;
         clock(3);
-        const sent = registry.requestConversationMigrationToActiveAccount(swept.id).migration;
+        const sent = registry.conversation(swept.id)!.migration;
         expect({
           deferred,
           accounts: swept.generations.map(generation => generation.accountId),
@@ -1437,7 +1432,7 @@ test("a conversation that takes over one the scanner found before a stop keeps t
     expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
     expect(registry.conversation(begun.receipt.conversationId)!.migrationOptOut).toMatchObject({ targetId: MIGRATION_STOP_TARGET, updatedAt: at(5) });
     clock(8);
-    expect(registry.requestConversationMigrationToActiveAccount(begun.receipt.conversationId).migration).toBeNull();
+    expect(registry.conversation(begun.receipt.conversationId)!.migration).toBeNull();
   } finally {
     registry.close();
   }
@@ -1479,7 +1474,7 @@ for (const firstSweepPending of [false, true]) {
         else expect((await registry.stopMigrationIntent(later.id)).acquired).toBe(true);
         clock(3);
         registry.setEngineRouting("codex", MIGRATION_STOP_TARGET);
-        const sent = registry.requestConversationMigrationToActiveAccount(id);
+        const sent = registry.conversation(id)!;
         answers.push({ laterSweepPending, target: sent.migration?.targetId ?? null });
       } finally {
         registry.close();
@@ -1568,7 +1563,7 @@ test("a send orders an opt-out stored without a place against an unswept stop as
       else expect((await registry.stopMigrationIntent(later.id)).acquired).toBe(true);
       clock(3);
       registry.setEngineRouting("codex", MIGRATION_STOP_TARGET);
-      const target = (id: ConversationId) => registry.requestConversationMigrationToActiveAccount(id).migration?.targetId ?? null;
+      const target = (id: ConversationId) => registry.conversation(id)!.migration?.targetId ?? null;
       answers.push({ sweepPending, older: target(older!), sameInstant: target(sameInstant!) });
     } finally {
       registry.close();

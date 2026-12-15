@@ -115,9 +115,9 @@ test.each(["reseat", "select-account"])("Claude %s crosses MCP stdio and Viewer 
   const f = migrationFixture(`claude-${action}`, { engine: "claude" });
   const target = action === "reseat" ? "default" : "account-b";
   const now = new Date().toISOString();
-  f.registry.recordQuotaEvaluation({ engine: "claude", observations: [{ engine: "claude", accountId: "default",
+  f.registry.recordQuotaObservations([{ engine: "claude", accountId: "default",
     authenticated: true, authCheckedAt: now, limits: { session: { usedPercent: 5, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.now() },
-    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }], signature: null, bootId: "fixture", now, minimumGapMs: 0 });
+    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }]);
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
     typeof entry[1] === "string" && !/^(LLV_|DELEGATUS_|NEXT_PUBLIC_)/.test(entry[0])));
   Object.assign(env, {
@@ -251,9 +251,9 @@ test("MCP select-account defaults an unspecified Codex speed to false", async ()
 test("account-less reseat retains quota selection through HTTP and passes its receipt identity to the journal", async () => {
   const f = migrationFixture("automatic");
   const now = new Date().toISOString();
-  f.registry.recordQuotaEvaluation({ engine: "codex", observations: [{ engine: "codex", accountId: "default",
+  f.registry.recordQuotaObservations([{ engine: "codex", accountId: "default",
     authenticated: true, authCheckedAt: now, limits: { session: { usedPercent: 5, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.now() },
-    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }], signature: null, bootId: "fixture", now, minimumGapMs: 0 });
+    provenance: { source: "live", reason: null, staleSince: null }, observedAt: now, bootId: "fixture" }]);
   try {
     const result = await f.service.callTool("conversation_migration", { clientRequestId: "automatic", conversationId: f.id, action: "reseat" });
     expect(result).toMatchObject({ ok: true, reseat: "intended", targetId: "default", receipt: { status: "queued" } });

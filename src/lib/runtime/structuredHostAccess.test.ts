@@ -8,9 +8,7 @@ import {
   launchProfileCodexSandbox,
   launchProfileEngineReadOnly,
 } from "@/lib/accounts/migration/contracts";
-import { reconcileMigrationInventory } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry } from "@/lib/agent/registry";
-import type { FileEntry } from "@/lib/types";
 
 import {
   antigravityHostOptions,
@@ -200,59 +198,3 @@ test("resume successors preserve both explicit pipeline access axes", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
-
-test("inventory preserves both access axes from a pending structured launch receipt", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-access-inventory-"));
-  try {
-    const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, {
-      sqliteMode: "off",
-    });
-    const pathname = path.join(directory, "pending-stage.jsonl");
-    fs.writeFileSync(pathname, "{}\n");
-    const begun = registry.beginSpawnRequest({
-      engine: "codex",
-      cwd: directory,
-      transport: "structured",
-      expectedArtifactPath: pathname,
-      launchProfile: emptyLaunchProfile({
-        cwd: directory,
-        title: "Recover pending pipeline stage",
-        readOnly: false,
-        sandbox: "restricted",
-      }),
-    });
-    if (begun.kind !== "created") throw new Error("pending stage receipt was not created");
-    const stat = fs.statSync(pathname);
-    const entry: FileEntry = {
-      path: pathname,
-      root: "codex-sessions",
-      name: path.basename(pathname),
-      project: "repo",
-      title: "Pending pipeline stage",
-      engine: "codex",
-      kind: "session",
-      fmt: "codex",
-      parent: null,
-      mtime: stat.mtimeMs / 1000,
-      size: stat.size,
-      activity: "recent",
-      activityReason: "jsonl_turn_completed",
-      derivationComplete: true,
-      proc: null,
-      pid: null,
-      model: "gpt-5.6-sol",
-      pendingQuestion: null,
-      waitingInput: null,
-    };
-
-    await reconcileMigrationInventory(registry, [entry], { deferBoardRepair: true });
-
-    expect(registry.conversationForPath(pathname)?.generations.at(-1)?.launchProfile).toMatchObject({
-      readOnly: false,
-      sandbox: "restricted",
-    });
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
-});
-

@@ -6,7 +6,7 @@ import path from "node:path";
 import { setAgentRegistryForTests } from "@/lib/agent/registry";
 import { withoutWriterWait, registryLockHolder, sqliteRegistryFixture } from "@/lib/agent/registryLockHolderFixture";
 import { blockingWaitDiagnostics, resetBlockingWaitsForTests } from "@/lib/blockingWaits";
-import { drainHeldDeliveries } from "./migration/coordinator";
+import { drainHeldDeliveries } from "./migration/manualSwitch";
 import { emptyLaunchProfile } from "./migration/contracts";
 import { recoverManagedAccountRemoval, removeManagedAccountIntoArchive, retireAccountInPlace, retiredAccountArchive, type AccountRemovalJournalEntry } from "./removal";
 

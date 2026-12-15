@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import type { CodexAccount } from "@/lib/accounts/codex";
 import type { ClaudeAccount } from "@/lib/accounts/claude";
 
-import type { QuotaProbePort } from "./quotaController";
+import type { QuotaProbePort } from "../quotaSampler";
 
 const QUOTA_SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-controller-suite-"));
 const PREVIOUS_STATE = process.env.LLV_STATE_DIR;
@@ -15,7 +15,7 @@ process.env.LLV_STATE_DIR = path.join(QUOTA_SANDBOX, "state");
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { withAccountMutationLock, withAccountMutationLockAsync } = await import("@/lib/accounts/accountMutation");
-const { QuotaController, codexObservationFromProbe, durableQuotaObservation } = await import("./quotaController");
+const { QuotaSampler, codexObservationFromProbe, durableQuotaObservation } = await import("../quotaSampler");
 const { recordLiveObservation } = await import("../liveLimits");
 const { selectHeadlessAccount } = await import("../headlessSelection");
 
@@ -32,7 +32,7 @@ test("controller keeps a successful provider authentication with unknown limits"
     const account: ClaudeAccount = { id: "provider", label: "Provider", kind: "managed", home: path.join(root, "account"),
       projectsDir: path.join(root, "account", "projects"), authPresent: true, createdAt: 1,
       provider: { baseUrl: "http://127.0.0.1:9876", model: "fixture-model", smallFastModel: null } };
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => [account], active: () => account.id, credentialIdentity: () => "unchanged-fixture",
       async probe(engine, candidate, now) {
         return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, limits: null,
@@ -60,7 +60,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
     authenticated: true, authCheckedAt: now,
     limits: { session: { usedPercent, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
     provenance: { source: "live" as const, reason: null, staleSince: null }, observedAt: now });
-  const controller = new QuotaController(registry, { list: () => [account, spare], active: () => account.id, credentialIdentity: () => "stable",
+  const controller = new QuotaSampler(registry, { list: () => [account, spare], active: () => account.id, credentialIdentity: () => "stable",
     probe: async (_engine, candidate) => {
       if (candidate.id === spare.id) return reading(spare.id, 25);
       slowCalls++;
@@ -107,7 +107,7 @@ test.each(["session", "weekly"] as const)("partial Claude observations cannot cr
     registry.recordQuotaObservation(durableQuotaObservation(reading(account.id, now - 1_000,
       omitted === "session" ? 100 : 15, omitted === "weekly" ? 100 : 15), "fixture"));
     recordLiveObservation(reading(verified.id, now, 40, 40), "managed", { registry });
-    await new QuotaController(registry, { list: () => [account], active: () => account.id,
+    await new QuotaSampler(registry, { list: () => [account], active: () => account.id,
       probe: async () => partial }, "fixture", () => now).tick("claude");
     const stored = registry.quotaObservations("claude").find(row => row.accountId === account.id);
     expect(stored?.limits?.[omitted]).toMatchObject({ usedPercent: 100, observedAt: (now - 1000) / 1000 });
@@ -137,7 +137,7 @@ test("the spare commits during the 20-second cycle while its peer and credential
   const reading = (id: string) => ({ engine: "claude" as const, accountId: id, authenticated: true, authCheckedAt: now, observedAt: now,
     provenance: { source: "live" as const, reason: null, staleSince: null },
     limits: { session: { usedPercent: 40, resetsAt: null }, weekly: { usedPercent: 40, resetsAt: null }, plan: null, capturedAt: now / 1000 } });
-  const controller = new QuotaController(registry, {
+  const controller = new QuotaSampler(registry, {
     list: () => [account, spare], active: () => account.id,
     listAsync: async (_engine, only) => {
       if (!only) elapsed = 5_000;
@@ -177,7 +177,7 @@ test("expiry at the registry writer fences a reading that completed inside its p
       if (label === "quota.commit") remaining = 0;
       return operation();
     }, ...args));
-  const quota = new QuotaController(registry, { list: () => [account], active: () => account.id,
+  const quota = new QuotaSampler(registry, { list: () => [account], active: () => account.id,
     async probe(engine, candidate, now) {
       return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, limits: null,
         provenance: { source: "live", reason: null, staleSince: null }, observedAt: now };
@@ -196,7 +196,7 @@ test("quota probes wait behind account deletion mutations", async () => {
     const registry = new AgentRegistry(path.join(root, "registry.json"));
     const account: CodexAccount = { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 };
     let probes = 0;
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => [account],
       active: () => account.id,
       async probe(engine, candidate, now) {
@@ -225,7 +225,7 @@ test("quota probes wait behind account deletion mutations", async () => {
 
 test("Copilot quota probe reads its transcript and never starts an engine probe", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-copilot-transcript-"));
-  const { liveQuotaProbe } = await import("./quotaController");
+  const { liveQuotaProbe } = await import("../quotaSampler");
   const { managedCodexRuntime } = await import("@/lib/accounts/codexRuntime");
   const runtime = managedCodexRuntime();
   const spawnProbe = spyOn(runtime, "probeQuota").mockImplementation(async () => { throw new Error("Copilot quota checks must not spawn a process"); });
@@ -256,7 +256,7 @@ test("Copilot quota probe reads its transcript and never starts an engine probe"
 
 test("Antigravity quota probe reads transcript exhaustion with zero process spawns and clears after resetsAt", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-antigravity-transcript-"));
-  const { liveQuotaProbe } = await import("./quotaController");
+  const { liveQuotaProbe } = await import("../quotaSampler");
   const { managedCodexRuntime } = await import("@/lib/accounts/codexRuntime");
   const runtime = managedCodexRuntime();
   const spawnProbe = spyOn(runtime, "probeQuota").mockImplementation(async () => { throw new Error("Antigravity quota checks must not spawn a process"); });
@@ -313,7 +313,7 @@ test("Antigravity quota probe reads transcript exhaustion with zero process spaw
     expect(spawnProbe).not.toHaveBeenCalled();
 
     let clock = observedMs + 60_000;
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => [account],
       active: () => account.id,
       credentialIdentity: () => "ag-cred-v1",
@@ -353,7 +353,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
   const { accountManager } = await import("@/lib/accounts/manager");
   const { antigravityDefaultSessionsDir, recordAntigravityAuthState } = await import("@/lib/accounts/antigravity");
   const { accountLimitRows } = await import("@/lib/mcp/compactAnswers");
-  const { liveQuotaProbe } = await import("./quotaController");
+  const { liveQuotaProbe } = await import("../quotaSampler");
 
   const root = fs.mkdtempSync(path.join(QUOTA_SANDBOX, "ag-hardening-"));
   const prevStateDir = process.env.LLV_STATE_DIR;
@@ -393,7 +393,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
     resetCredits: null,
     limitReached: true,
   };
-  const controller = new QuotaController(registry, liveQuotaProbe, "ag-hardening", () => clock);
+  const controller = new QuotaSampler(registry, liveQuotaProbe, "ag-hardening", () => clock);
 
   try {
     // 1. Neither GET /api/limits nor accountManager.status("antigravity", "default") calls readOnlySnapshot().
@@ -483,7 +483,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
     // Even a day later with a failing probe, accountManager.status and GET /api/limits still clear the expired window.
     clock = at + 86_400_000;
     setSystemTime(new Date(clock));
-    const failingController = new QuotaController(
+    const failingController = new QuotaSampler(
       registry,
       { ...liveQuotaProbe, probe: async () => { throw new Error("test disk error"); } },
       "ag-hardening-fail",
@@ -494,7 +494,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
     expect((await accountManager.status("antigravity", "default", false)).limits.session).toBeNull();
 
     // 5. After a newer observation's reset passes, an older transcript with a LATER reset
-    //    must NEVER resurrect exhaustion on GET /api/limits, QuotaController.tick, or MCP,
+    //    must NEVER resurrect exhaustion on GET /api/limits, QuotaSampler.tick, or MCP,
     //    and must NEVER move observedAt backwards.
     for (const entry of fs.readdirSync(sessionsDir)) {
       fs.rmSync(path.join(sessionsDir, entry), { recursive: true, force: true });
@@ -571,7 +571,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
     // 5b. An intervening empty poll (5 newer sessions push the older transcript out of top-5)
     //     changes provenance.reason to "no quota exhaustion in newest 5 session files"
     //     WITHOUT clearing `lastQuotaEventAt`, so when the older transcript later re-enters
-    //     top-5, neither GET /api/limits (before tick) nor QuotaController.tick nor MCP
+    //     top-5, neither GET /api/limits (before tick) nor QuotaSampler.tick nor MCP
     //     can resurrect the already-reset account.
     const fillerDirs: string[] = [];
     for (let i = 1; i <= 5; i += 1) {
@@ -687,7 +687,7 @@ test("Antigravity EIO isolation preserves auth & HTTP 200, keeps host exhaustion
           tierName: "Pro",
           createdAt: 0,
         };
-        const subController = new QuotaController(subReg, {
+        const subController = new QuotaSampler(subReg, {
           list: () => [subAccount],
           active: () => "default",
           credentialIdentity: () => "stable-ag-cred",
@@ -873,7 +873,7 @@ test("Antigravity newest quota event decides: a newer confirmed reset overrides 
           tierName: "Pro",
           createdAt: 0,
         };
-        const ovController = new QuotaController(ovReg, {
+        const ovController = new QuotaSampler(ovReg, {
           list: () => [ovAccount],
           active: () => "default",
           credentialIdentity: () => "stable-ag-overlap",
@@ -942,7 +942,7 @@ test("Antigravity newest quota event decides: a newer confirmed reset overrides 
   }
 }, 15_000);
 
-test("quota visibility remains fresh when automatic balancing is disabled", async () => {
+test("quota sampling never changes routing even across repeated exhausted readings", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-controller-"));
   try {
     const registry = new AgentRegistry(path.join(root, "registry.json"));
@@ -972,13 +972,12 @@ test("quota visibility remains fresh when automatic balancing is disabled", asyn
         };
       },
     };
-    const controller = new QuotaController(registry, probe, "boot-visibility-test", () => current);
+    const controller = new QuotaSampler(registry, probe, "boot-visibility-test", () => current);
 
-    registry.setAutoBalancePolicy("codex", false);
     await controller.tick("codex");
     current += 60_000;
     await controller.tick("codex");
-    expect(listed).toBe(4);
+    expect(listed).toBeGreaterThanOrEqual(2);
     expect(registry.snapshot().quotaObservations.codex.default).toMatchObject({
       authenticated: true,
       limits: { session: { usedPercent: 100 } },
@@ -1002,7 +1001,7 @@ test("a failed probe keeps the last known limits instead of blanking them", asyn
     ];
     let current = Date.parse("2026-07-10T12:00:00.000Z");
     let fail = false;
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => accounts,
       active: () => "default",
       async probe(engine, account, now) {
@@ -1039,7 +1038,7 @@ test("a hung probe times out without delaying or blanking the other accounts", a
       { id: "default", label: "Main", kind: "legacy", home: "/homes/main", sessionsDir: "/homes/main/sessions", authPresent: true, loginPane: null, createdAt: 0 },
       { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
     ];
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => accounts,
       active: () => "default",
       async probe(engine, account, now) {
@@ -1072,7 +1071,7 @@ test("a live sign-out answer replaces the cached limits instead of hiding behind
     ];
     let current = Date.parse("2026-07-10T12:00:00.000Z");
     let signedOut = false;
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => accounts,
       active: () => "default",
       async probe(engine, account, now) {
@@ -1120,7 +1119,7 @@ test("a failed home records a closed code while the controller sweeps later home
       { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
     ];
     const visited: string[] = [];
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => accounts,
       active: () => "default",
       async probe(engine, account, now) {
@@ -1153,7 +1152,7 @@ test("paid credits survive window-only and failed periodic reads and accept an e
     sessionsDir: QUOTA_SANDBOX, authPresent: true, loginPane: null, createdAt: 1 };
   let credits: { hasCredits: boolean; balance: string; unlimited: boolean } | undefined = { hasCredits: true, balance: "10", unlimited: false };
   let fail = false;
-  const controller = new QuotaController(registry, { list: () => [account], active: () => account.id,
+  const controller = new QuotaSampler(registry, { list: () => [account], active: () => account.id,
     async probe(engine, candidate, now) {
       if (fail) throw Error("offline");
       return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, observedAt: now,
@@ -1181,7 +1180,7 @@ test.each(["session", "weekly"] as const)("periodic refresh retains a missing bl
   let limits: import("@/lib/types").EngineLimits = { session: { usedPercent: 99, resetsAt: null },
     weekly: { usedPercent: 99, resetsAt: null }, plan: "pro", capturedAt: now / 1000,
     credits: { hasCredits: true, balance: "10", unlimited: false } };
-  const controller = new QuotaController(registry, { list: () => [account], active: () => account.id,
+  const controller = new QuotaSampler(registry, { list: () => [account], active: () => account.id,
     credentialIdentity: () => "fixture", probe: async engine => ({ engine, accountId: account.id, authenticated: true,
       authCheckedAt: now, observedAt: now, provenance: { source: "live", reason: null, staleSince: null }, limits }) }, "fixture", () => now);
   const selection = () => selectHeadlessAccount([account], registry.quotaObservations("codex"), account.id, [], now).kind;
@@ -1202,7 +1201,7 @@ test("the controller records the probe's reset credits and carries them through 
     const registry = new AgentRegistry(path.join(root, "registry.json"));
     const account: CodexAccount = { id: "credited", label: "Account A", kind: "managed", home: "/homes/credited", sessionsDir: "/homes/credited/sessions", authPresent: true, loginPane: null, createdAt: 1 };
     let fail = false;
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => [account],
       active: () => account.id,
       async probe(engine, candidate, now) {
@@ -1241,7 +1240,7 @@ test("a quota probe still in flight leaves resume, send and spawn admission avai
   let finishProbe!: () => void;
   const started = new Promise<void>((resolve) => { entered = resolve; });
   const probeHeld = new Promise<void>((resolve) => { finishProbe = resolve; });
-  const controller = new QuotaController(registry, {
+  const controller = new QuotaSampler(registry, {
     list: () => [account], active: () => "default",
     async probe(engine, candidate, now) {
       entered();
@@ -1281,7 +1280,7 @@ for (const mutation of ["removed", "switched", "reauthenticated", "keychain", "n
     const ready = new Promise<void>((resolve) => { entered = resolve; });
     const held = new Promise<void>((resolve) => { release = resolve; });
     const now = Date.now();
-    const controller = new QuotaController(registry, {
+    const controller = new QuotaSampler(registry, {
       list: () => accounts, active: () => "default",
       credentialIdentity: () => credentialGeneration,
       async probe(engine, candidate) {
@@ -1300,7 +1299,7 @@ for (const mutation of ["removed", "switched", "reauthenticated", "keychain", "n
         }
         if (mutation === "keychain") credentialGeneration = "after";
         if (mutation === "reauthenticated") fs.writeFileSync(path.join(root, "auth.json"), "fixture-after-reauthentication");
-        if (mutation === "newer-read") registry.recordQuotaEvaluation({ engine: "codex", observations: [{ engine: "codex", accountId: "default", authenticated: false, authCheckedAt: new Date(now + 1000).toISOString(), limits: null, provenance: { source: "live", reason: null, staleSince: null }, observedAt: new Date(now + 1000).toISOString(), bootId: "newer" }], signature: null, evidence: null, bootId: "newer", now: new Date(now + 1000).toISOString(), minimumGapMs: 0 });
+        if (mutation === "newer-read") registry.recordQuotaObservations([{ engine: "codex", accountId: "default", authenticated: false, authCheckedAt: new Date(now + 1000).toISOString(), limits: null, provenance: { source: "live", reason: null, staleSince: null }, observedAt: new Date(now + 1000).toISOString(), bootId: "newer" }]);
       });
     } finally { release(); await tick; }
     const recorded = registry.snapshot().quotaObservations.codex.default;
@@ -1327,7 +1326,7 @@ test("a long provider wait never becomes an account mutation lease", async () =>
     providerDone = true;
     throw new Error("oauth-rate-limited fixture");
   } });
-  const controller = new QuotaController(registry, {
+  const controller = new QuotaSampler(registry, {
     list: () => { expect(fs.existsSync(lock)).toBeFalse(); return [account]; },
     active: () => { expect(fs.existsSync(lock)).toBeFalse(); return account.id; },
     probe: async () => { await runtime.probeQuota(account); throw new Error("fixture has no response"); },
@@ -1395,7 +1394,7 @@ test("identical cached quota observations do not rewrite registry history", asyn
   let now = Date.parse("2026-10-16T00:00:00Z");
   const account: CodexAccount = { id: "account-a", label: "Fixture", kind: "managed", home: path.join(root, "account"),
     sessionsDir: path.join(root, "account/sessions"), authPresent: true, loginPane: null, createdAt: 1 };
-  const controller = new QuotaController(registry, { list: () => [account], active: () => account.id, credentialIdentity: () => "fixture",
+  const controller = new QuotaSampler(registry, { list: () => [account], active: () => account.id, credentialIdentity: () => "fixture",
     probe: async engine => ({ engine, accountId: account.id, authenticated: true, authCheckedAt: now,
       limits: { session: { usedPercent: 10, resetsAt: null }, weekly: null, plan: "pro", capturedAt: now / 1000 },
       provenance: { source: "cache", reason: null, staleSince: null }, observedAt: now }),
@@ -1406,8 +1405,7 @@ test("identical cached quota observations do not rewrite registry history", asyn
     await controller.tick("codex");
     expect(registry.storageDiagnostics().revision).toBe(revision);
     const observations = registry.quotaObservations("codex");
-    registry.recordQuotaEvaluation({ engine: "codex", observations, signature: "fixture-sustain", bootId: "fixture-boot",
-      now: new Date(now).toISOString(), minimumGapMs: 60000 });
+    registry.recordQuotaObservations(observations);
     await controller.tick("codex");
     expect(registry.autoBalancePolicy("codex").sustain).toBeNull();
     now += 60000;
@@ -1431,7 +1429,7 @@ test("a Codex tick batches only authenticated live observations into forward his
         limits:{session:null,weekly:{usedPercent:25,resetsAt:now/1000+3600},plan:"pro",capturedAt:now/1000},
         provenance:{source:account.id===ids[2]?"cache":account.id===ids[1]?"transcript":"live",reason:null,staleSince:null},observedAt:now}; },
     };
-    const controller=new QuotaController(registry,probe,"fixture-boot",()=>now);
+    const controller=new QuotaSampler(registry,probe,"fixture-boot",()=>now);
     await controller.tick("codex");
     const history=readHistory();
     expect(history.series[`codex|${ids[0]}|weekly`]).toEqual([{t:now/1000,remaining:75}]);
@@ -1442,7 +1440,7 @@ test("a Codex tick batches only authenticated live observations into forward his
     expect(readHistory()).toEqual(history);
     registry.close();
     registry=new AgentRegistry(path.join(root,"registry.json"));
-    await new QuotaController(registry,probe,"reopened-fixture-boot",()=>now).tick("codex");
+    await new QuotaSampler(registry,probe,"reopened-fixture-boot",()=>now).tick("codex");
     expect(readHistory()).toEqual(history);
     registry.close();
   } finally {fs.rmSync(root,{recursive:true,force:true});}

@@ -6,10 +6,10 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 
-import { advanceConversationMigration, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration, recoverConversationDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { emptyLaunchProfile, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { MigrationTargetUnavailableError } from "@/lib/accounts/migration/safeHistoryCopy";
-import { registerAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
+import { registerDeliveryRecoveryTick } from "@/lib/runtime/deliveryRecoverySignal";
 import { runtimeReceiptForSend, sendReceiptFor } from "./sendSettlement";
 import { translate } from "@/lib/i18n";
 import { messageRowModel } from "@/components/conversation/messageRow";
@@ -357,7 +357,7 @@ test("a send to an idle host is answered at once and the switch's owner carries 
   const delivered: string[] = [];
   const port = { async deliver(input: { path: string; clientMessageId: string }) { delivered.push(input.path + ":" + input.clientMessageId); return "delivered" as const; } };
   const ticks: Promise<void>[] = [];
-  const tick = () => { const work = reconcileMigrations(provider, port, registry, { deferBoardRepair: true }); ticks.push(work); return work; };
+  const tick = () => { const work = recoverConversationDeliveries(provider, port, registry, { deferBoardRepair: true }); ticks.push(work); return work; };
   let allowCreate!: () => void;
   const creating = new Promise<void>(resolve => { allowCreate = resolve; });
   const ordinaryProvider = successorProvider(successorPath);
@@ -365,7 +365,7 @@ test("a send to an idle host is answered at once and the switch's owner carries 
     await creating;
     return ordinaryProvider.create(input);
   } };
-  const unregister = registerAccountMigrationTick(tick);
+  const unregister = registerDeliveryRecoveryTick(tick);
   let drain: Promise<unknown> | null = null;
   try {
     const client = {

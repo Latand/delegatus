@@ -5,7 +5,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
-import { reconcileMigrations } from "./coordinator";
+import { recoverConversationDeliveries } from "./manualSwitch";
 import { noSuccessor } from "./peakLoad.fixture";
 import { reconciliationCursor } from "./reconcileCursor";
 
@@ -34,7 +34,7 @@ test("unchanged outstanding discovery resumes across ordinary JSON and SQLite wr
         const cursor = reconciliationCursor(registry);
         cursor.intents.add("retained-intent");
         for (let pass = 0; pass < 4; pass++) {
-          await reconcileMigrations(noSuccessor, {
+          await recoverConversationDeliveries(noSuccessor, {
             async deliver() { throw new Error("unexpected dispatch"); },
             async reconcileUncertain({ delivery }) { seen.add(delivery.id); return "delivery-uncertain"; },
           }, registry, { passBudgetMs: 20_000 });
@@ -116,40 +116,12 @@ test("JSON imports preserve optional lineage through SQLite mirrors and reopenin
   }
 });
 
-test("intent completion conserves an unknown migration phase and commits a known ending atomically", () => {
-  for (const mode of ["off", "sqlite"] as const) {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "migration-intent-custody-"));
-    const filename = path.join(directory, "registry.json");
-    const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: mode });
-    try {
-      const conversation = registry.ensureConversation("codex", "/sessions/intent-custody.jsonl", "account-a");
-      const intent = registry.upsertMigrationIntent("codex", "account-b", "manual", "intent-custody");
-      registry.setConversationMigration(conversation.id, { intentId: intent.id, phase: "waiting-turn", targetId: "account-b",
-        revision: intent.revision, sourceGenerationId: conversation.generations[0]!.id, operationId: "intent-custody-operation",
-        error: null, errorCode: null, providerReceipt: null, updatedAt: "2026-11-17T06:00:00Z" });
-      const cooldown = "2026-11-17T07:00:00Z";
-      registry.completeSettledMigrationIntent(intent.id, cooldown);
-      expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe("draining");
-      registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!,
-        phase: "future-phase" as "waiting-turn" });
-      registry.completeSettledMigrationIntent(intent.id, cooldown);
-      expect(registry.readOnlySnapshot().migrationIntents[intent.id]?.state).toBe("draining");
-      expect(registry.autoBalancePolicy("codex").cooldownUntil).not.toBe(cooldown);
-      registry.setConversationMigration(conversation.id, { ...registry.conversation(conversation.id)!.migration!, phase: "rolled-back" });
-      registry.completeSettledMigrationIntent(intent.id, cooldown);
-      const after = registry.readOnlySnapshot();
-      expect(after.migrationIntents[intent.id]?.state).toBe("complete");
-      expect(after.autoBalance.codex.cooldownUntil).toBe(cooldown);
-    } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
-  }
-});
-
 test("a zero-budget migration pass reads nothing, including discovery and repair", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "migration-budget-"));
   const registry = new AgentRegistry(path.join(directory, "registry.json"));
   const read = spyOn(registry, "readOnlySnapshot");
   try {
-    await reconcileMigrations(noSuccessor, { async deliver() { throw new Error("unexpected dispatch"); } }, registry, { passBudgetMs: 0 });
+    await recoverConversationDeliveries(noSuccessor, { async deliver() { throw new Error("unexpected dispatch"); } }, registry, { passBudgetMs: 0 });
     expect(read).not.toHaveBeenCalled();
   } finally { read.mockRestore(); registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
@@ -167,7 +139,7 @@ test("large settled history is never reconstructed by an idle migration pass", a
   const read = spyOn(registry, "readOnlySnapshot");
   parsed.length = 0;
   try {
-    await reconcileMigrations(noSuccessor, { async deliver() { throw new Error("unexpected dispatch"); } }, registry);
+    await recoverConversationDeliveries(noSuccessor, { async deliver() { throw new Error("unexpected dispatch"); } }, registry);
     expect(read).not.toHaveBeenCalled();
     expect(parsed.filter(collection => collection === "heldDeliveries")).toHaveLength(0);
     expect(parsed.length).toBeLessThan(100);
@@ -187,10 +159,10 @@ test("a bounded discovery page resumes after a real process restart without redi
   db.close();
   const code = `
     import { AgentRegistry } from ${JSON.stringify(new URL("../../agent/registry.ts", import.meta.url).pathname)};
-    import { reconcileMigrations } from ${JSON.stringify(new URL("./coordinator.ts", import.meta.url).pathname)};
+    import { recoverConversationDeliveries } from ${JSON.stringify(new URL("./manualSwitch.ts", import.meta.url).pathname)};
     const registry = new AgentRegistry(process.argv[1], undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: process.argv[2] });
     const sent = [];
-    await reconcileMigrations({ async create() { throw new Error("unexpected successor"); }, async verify() {} },
+    await recoverConversationDeliveries({ async create() { throw new Error("unexpected successor"); }, async verify() {} },
       { async deliver({ delivery }) { sent.push(delivery.command.operationId); return "delivered"; } }, registry, { passBudgetMs: 20_000 });
     registry.close();
     console.log("RESULT " + JSON.stringify(sent));
@@ -230,7 +202,7 @@ test("positive discovery expiry resumes unchanged work and dispatches original a
   const code = `
     import fs from "node:fs";
     import { AgentRegistry } from ${JSON.stringify(new URL("../../agent/registry.ts", import.meta.url).pathname)};
-    import { reconcileMigrations } from ${JSON.stringify(new URL("./coordinator.ts", import.meta.url).pathname)};
+    import { recoverConversationDeliveries } from ${JSON.stringify(new URL("./manualSwitch.ts", import.meta.url).pathname)};
     const registry = new AgentRegistry(process.argv[1], undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: process.argv[2] });
     const mode = process.argv[3]; const ledger = process.argv[4];
     const seen = new Set(); let firstCount = 0;
@@ -246,7 +218,7 @@ test("positive discovery expiry resumes unchanged work and dispatches original a
     const provider = { async create() { throw new Error("unexpected successor"); }, async verify() {} };
     for (let pass = 0; pass < (mode === "observe" ? 64 : 256); pass++) {
       console.log("START " + pass);
-      await reconcileMigrations(provider, port, registry, { passBudgetMs: 160 });
+      await recoverConversationDeliveries(provider, port, registry, { passBudgetMs: 160 });
       console.log("END " + pass);
       if (!pass) firstCount = seen.size;
       if (mode === "observe" && seen.size === 128) break;

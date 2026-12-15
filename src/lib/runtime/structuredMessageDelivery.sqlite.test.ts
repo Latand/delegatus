@@ -17,7 +17,7 @@ import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { roleMemoryCollection, roleMemoryRevisionToken } from "@/lib/memory/roleStore";
 import { blockingWaitDiagnostics, resetBlockingWaitsForTests } from "@/lib/blockingWaits";
 import type { RuntimeHostClient } from "./client";
-import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
+import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/manualSwitch";
 import { whileRegistryWriterHeld, registryLockHolder, sqliteRegistryFixture } from "@/lib/agent/registryLockHolderFixture";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { runtimeImageCapability } from "./runtimeImageStore";
