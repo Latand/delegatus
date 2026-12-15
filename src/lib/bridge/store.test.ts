@@ -336,17 +336,20 @@ test("a report dismissal retains its note through reads, fences the project, and
 });
 
 test("a picture a bridge report names is kept after its temp directory is swept", async () => {
-  const { keptReportPicture } = await import("@/lib/reportMedia/lookup");
+  const { reportRecord, reportMediaRoot } = await import("@/lib/reportMedia/lookup");
+  const { preparePictureEvent } = await import("@/lib/reportMedia/event");
+  const { createHash } = await import("node:crypto");
   const dir = sandbox();
-  const shot = path.join(dir, "tmp-run", "after.png");
   const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const shot = path.join(dir, "tmp-run", createHash("sha256").update(bytes).digest("hex") + "-0-after.png");
   fs.mkdirSync(path.dirname(shot), { recursive: true });
   fs.writeFileSync(shot, bytes);
-  expect(appendBridgeReports([report("with-picture", { body: `Shipped. Screenshot: ${shot}` })]).appended).toHaveLength(1);
-  /* The copy is made beside the write and never holds the report. */
-  for (let waited = 0; waited < 200 && !keptReportPicture(shot); waited++) await new Promise((resolve) => setTimeout(resolve, 10));
+  const input = report("with-picture", { body: shot });
+  const materialMention = await preparePictureEvent([shot], performance.timeOrigin + performance.now(),
+    { project: input.project ?? null, conversation: null });
+  const written = appendBridgeReports([{ ...input, materialMention }]);
+  expect(written.appended[0]?.materialMention).toMatch(/^[a-f0-9]{64}$/);
   fs.rmSync(path.dirname(shot), { recursive: true, force: true });
-  const kept = keptReportPicture(shot);
-  expect(kept).not.toBeNull();
-  expect(fs.readFileSync(kept!).equals(bytes)).toBeTrue();
+  const kept = reportRecord(shot, written.appended[0]?.materialMention);
+  expect(fs.readFileSync(path.join(reportMediaRoot(), kept!.file))).toEqual(bytes);
 });

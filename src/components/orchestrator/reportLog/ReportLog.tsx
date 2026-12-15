@@ -1,5 +1,7 @@
 "use client";
 
+import { ReportPictures } from "@/components/feed/markdown";
+import { pictureSelector, bridgeMention } from "@/lib/reportMedia/mention";
 import { Check, ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -375,6 +377,7 @@ function ReportEntry({ project, entry, question, current, touch, onResolve, refu
           {t("render.openSenderConversation")}
         </a>
       ) : null}
+      {entry.body.includes("![") ? <ReportPictures text={entry.body} mention={entry.materialMention ? pictureSelector(entry.materialMention) : bridgeMention(entry.seq)} /> : null}
       {refusal ? <p role="alert" data-report-resolve-error={entry.seq} className="m-0 text-label font-semibold text-danger [overflow-wrap:anywhere]">{refusal}</p> : null}
     </li>
   );

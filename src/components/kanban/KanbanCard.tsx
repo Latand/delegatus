@@ -1,5 +1,7 @@
 "use client";
 
+import { taskPictureLinks } from "@/lib/reportMedia/taskLink";
+import { MdImageRow } from "@/components/feed/markdown";
 import { CardStatusBadge } from "@/components/CardStatusBadge";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 
@@ -843,6 +845,10 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             </button>
           ) : null}
         </div>
+      ) : null}
+
+      {!collapsed && card.task?.materialPictures && !editingDetails ? (
+        <MdImageRow routed images={taskPictureLinks(card.task, detailsShown)} />
       ) : null}
 
       {!collapsed && failedEdit ? (

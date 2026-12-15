@@ -5,7 +5,8 @@ import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
-import { chromium, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
+import { evidenceChromium as chromium, driverServer } from "@/lib/artifact/driverCapture";
+import { type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
 import postcss from "postcss";
 import sharp from "sharp";
 
@@ -847,9 +848,10 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1" } = {},
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; pinBundle?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
+  const bundle = options.pinBundle || process.env.LLV_RENDER_BUILD ? await Bun.file(entry).arrayBuffer() : undefined;
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
     port: 0,
@@ -870,7 +872,7 @@ export async function serveEvidenceFixture(
       /* The memory window asks for the profile kept on this machine; a case about something else has none. */
       if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
-      if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
+      if (pathname === "/app.js") return new Response(bundle ?? Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
       return new Response(
         evidenceHtml,
@@ -878,9 +880,16 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  adopt(() => server.stop(true));
   const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  return { base: `http://${hostname}:${server.port}/`, stop: () => server.stop(true) };
+  const base = `http://${hostname}:${server.port}/`;
+  const release = driverServer(base, () => {
+    if (!bundle || ["/app.js", "/style.css", "/"].some(name => Object.hasOwn(responses, name)))
+      throw new Error("evidence fixture assets must be pinned");
+    return [evidenceHtml, new Uint8Array(bundle), css];
+  });
+  const stop = () => { release(); server.stop(true); };
+  adopt(stop);
+  return { base, stop };
 }
 
 export async function openFixture(
@@ -3769,9 +3778,12 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
 /* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
 const REMOTE_ORIGIN = "https://delegatus.example.net";
 
+
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
   only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
-  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
+  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"],
+) {
+  const captureSettingsPicture = (page: Page, file: string) => page.screenshot({ path: file });
   fs.mkdirSync(out, { recursive: true });
   const jobs: { frame: SettingsFrame; device: keyof typeof SETTINGS_DEVICES; lang: "en" | "uk"; theme: "light" | "dark"; key: string }[] = [];
   for (const device of devices) for (const { lang, theme } of SETTINGS_COMBOS) for (const frame of frames) {
@@ -3825,12 +3837,12 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
         reading.failures.push(...read.failures);
         reading.end = read.end;
         reading.scrolls = read.scrolls;
-        await page.screenshot({ path: path.join(out, `${key}.png`) });
+        await captureSettingsPicture(page, path.join(out, `${key}.png`));
         reading.frames.push(`${key}.png`);
         /* Scrolled to its end, the page's last screen. */
         if (read.scrolls && !frame.details && !page.isClosed()) {
           await page.evaluate(() => { const scroller = document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]"); if (scroller) scroller.scrollTop = scroller.scrollHeight; });
-          await page.screenshot({ path: path.join(out, `${key}-end.png`) });
+          await captureSettingsPicture(page, path.join(out, `${key}-end.png`));
           reading.frames.push(`${key}-end.png`);
         }
       } catch (error) {
@@ -3858,7 +3870,7 @@ export async function captureChatGPTPlanFrames(phone: boolean) {
   const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
   fs.mkdirSync(out, { recursive: true });
-  const server = await serveEvidenceFixture(out);
+  const server = await serveEvidenceFixture(out, undefined, {}, { pinBundle: true });
   const sockets = ownedBrowserSocketEnvironment();
   try {
     const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env,

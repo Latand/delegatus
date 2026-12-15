@@ -1,3 +1,4 @@
+import { pinChatEvent } from "@/lib/reportMedia/intake";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -2538,6 +2539,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
     this.cursor = nextCursor;
     const sequenced = { ...event, seq: nextCursor } as RuntimeEvent;
+    pinChatEvent(sequenced, this);
     try { this.eventStore.append(this.identity.sessionId, (durableTail ? { ...durableTail, seq: nextCursor } : this.projectLedgerEvent(sequenced))); }
     catch (error) {
       this.cursor = this.events.at(-1)?.seq ?? Math.max(0, this.cursor - 1);

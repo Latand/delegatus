@@ -4,6 +4,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { LimitSample } from "@/lib/types";
 
+import { albumPass, DONE_FRAME_LIMIT, type AlbumPass } from "./albumPass";
 import { doneCandidates, type DoneCandidate, type DoneDeployment } from "./candidates";
 import { lookupDoneFrame, type DoneFramePorts } from "./frames";
 import { doneActivation, doneDatabase, doneFloor, readDoneMemory, readDoneRowsReadonly, writeDoneProjection } from "./store";
@@ -20,11 +21,9 @@ import type { DoneItemV1 } from "./types";
 
 /** A projection runs at most this often per process. */
 export const DONE_PROJECTION_THROTTLE_MS = 30_000;
-/** Album lookups one projection may run; the rest wait for the next one. */
-const ALBUM_LOOKUPS_PER_PROJECTION = 4;
 
 export interface DoneWorld extends DoneFramePorts {
-  preserveFrame?(key: string, frame: NonNullable<DoneItemV1["frame"]>, refs: DoneItemV1["refs"], replaceProvisional?: boolean, observedAt?: number, expectedPreviousSrc?: string): Promise<{ frame: NonNullable<DoneItemV1["frame"]>; settled: boolean }>;
+  preserveFrame?(key: string, frame: NonNullable<DoneItemV1["frame"]>, refs: DoneItemV1["refs"], replaceProvisional?: boolean, observedAt?: number, expectedPreviousSrc?: string, pass?: AlbumPass): Promise<{ frame: NonNullable<DoneItemV1["frame"]>; settled: boolean }>;
   removeFrames?(keys: readonly string[]): Promise<void>;
   now(): number;
   forge(): ForgeCacheFile;
@@ -85,56 +84,59 @@ export async function projectDoneItems(world: DoneWorld, options: { force?: bool
   const held = new Map(readDoneRowsReadonly().map((row) => [row.key, row] as const));
   const at = new Date(now).toISOString();
   const upserts: DoneItemV1[] = [];
-  let albumLookups = 0;
+  const cursors = memory.progress?.cursors ?? {};
+  const pass = albumPass(cursors);
   let copies = 0;
-  const migrated = new Set<string>();
-  // Migrate persisted frames even when their PR/lane source has left the
-  // current candidate window. Four owners per pass bound cold album indexing.
-  for (const row of held.values()) {
-    if (!row.frame || row.frame.unavailable || row.frame.src.startsWith("/api/image?done=") || row.acknowledgedAt || !world.preserveFrame || copies >= ALBUM_LOOKUPS_PER_PROJECTION) continue;
-    copies += 1;
-    migrated.add(row.key);
-    const saved = await world.preserveFrame(row.key, structuredClone(row.frame), structuredClone(row.refs));
-    const updated = { ...row, frame: saved.frame, frameCheckedAt: row.frameCheckedAt && saved.settled ? at : null };
-    held.set(row.key, updated);
-    upserts.push(updated);
-  }
-  for (const candidate of candidates) {
-    const row = held.get(candidate.key);
+  let after: string | undefined;
+  const active = new Map(candidates.map(candidate => [candidate.key, candidate]));
+  // One rotation covers both migrations and current candidates. A run of
+  // unfinished albums cannot reserve the next pass, even across a restart.
+  const order = [...new Set([...held.keys(), ...active.keys()])].sort();
+  const start = memory.progress?.after ? order.indexOf(memory.progress.after) + 1 : 0;
+  for (const key of [...order.slice(start), ...order.slice(0, start)]) {
+    const row = held.get(key);
+    const candidate = active.get(key);
     if (row?.acknowledgedAt) continue;
-    if (!row && (memory.settled.has(candidate.key) || !(Date.parse(candidate.at) >= floor))) continue;
+    if (!row && (!candidate || memory.settled.has(key) || !(Date.parse(candidate.at) >= floor))) continue;
     let frame = row?.frame ?? null;
-    let frameCheckedAt = row?.frameCheckedAt ?? null;
-    if (candidate.subject && !frameCheckedAt && !migrated.has(candidate.key)) {
-      // Wait to record a new framed outcome until it can own its bytes.
-      // Never persist a fresh lane URL merely because this pass spent its cap.
-      if (world.preserveFrame && copies >= ALBUM_LOOKUPS_PER_PROJECTION) continue;
-      const albumAllowed = albumLookups < ALBUM_LOOKUPS_PER_PROJECTION;
-      const answer = await lookupDoneFrame(candidate.subject, {
-        rounds: (taskId) => world.rounds(taskId),
-        album: async (taskId, pipeline) => {
-          if (!albumAllowed) return { frame: null, settled: false };
-          albumLookups += 1;
-          return world.album(taskId, pipeline);
-        },
-      });
-      // Thumbnail tiers include synchronous round and transcript-path reads.
-      // Let timers run between them even when each album promise is already settled.
+    let checked = row?.frameCheckedAt ?? null;
+    if (frame?.unavailable) {
+      checked ||= at;
+    } else if (row && frame && !frame.src.startsWith("/api/image?done=") && world.preserveFrame) {
+      if (copies >= DONE_FRAME_LIMIT) continue;
+      copies++;
+      const saved = await world.preserveFrame(key, structuredClone(frame), structuredClone(row.refs), false, now, undefined, pass);
+      frame = saved.frame;
+      checked = saved.settled && (checked || frame.unavailable) ? at : null;
+    } else if (candidate?.subject && !checked) {
+      // Never persist a fresh lane URL just because the pass spent its cap.
+      if (world.preserveFrame && copies >= DONE_FRAME_LIMIT) continue;
+      const answer = await lookupDoneFrame(candidate.subject, world, { pass, owner: key });
       await new Promise<void>(resolve => setImmediate(resolve));
-      frame = answer.frame ?? row?.frame ?? null;
-      frameCheckedAt = answer.settled ? at : null;
-      if (frame && world.preserveFrame) {
-        copies += 1;
-        const replacingProvisional = Boolean(row?.frame && !row.frame.unavailable && row.frame.src.startsWith("/api/image?done=") && !row.frameCheckedAt && answer.settled);
-        const saved = await world.preserveFrame(candidate.key, structuredClone(frame), candidate.refs, replacingProvisional, now, replacingProvisional ? row?.frame?.src : undefined);
-        frame = saved.frame;
-        frameCheckedAt = answer.settled && saved.settled ? at : null;
-      }
+      checked = answer.settled ? at : null;
+      if (!answer.settled && frame?.src.startsWith("/api/image?done=")) {
+        // The provisional copy already belongs to this owner. Wait for a
+        // settled replacement without spending another copy attempt.
+        checked = null;
+      } else if (answer.frame && world.preserveFrame) {
+        copies++;
+        const replace = Boolean(frame?.src.startsWith("/api/image?done=") && answer.settled);
+        const saved = await world.preserveFrame(key, structuredClone(answer.frame), candidate.refs,
+          replace, now, replace ? frame?.src : undefined, pass);
+        // An indexing retry must keep its place in the active search. No
+        // transient candidate URL should enter the migration queue.
+        if (saved.settled && (answer.settled || !saved.frame.unavailable)) frame = saved.frame;
+        checked = saved.settled && answer.settled ? at : null;
+      } else if (answer.frame) frame = answer.frame;
     }
-    upserts.push(itemOf(candidate, row, frame, frameCheckedAt, at));
+    // A later deferred migration cannot move past an owner that did
+    // not get a search. Resume after the first exhausted allowance.
+    if (!after && (pass.used === DONE_FRAME_LIMIT || copies === DONE_FRAME_LIMIT)) after = key;
+    if (candidate) upserts.push(itemOf(candidate, row, frame, checked, at));
+    else if (row && (frame !== row.frame || checked !== row.frameCheckedAt))
+      upserts.push({ ...row, frame, frameCheckedAt: checked });
   }
-  const unique = [...new Map(upserts.map(row => [row.key,row])).values()];
-  const { removedKeys, ...counts } = writeDoneProjection({ upserts: unique, limitEpisodes }, now);
+  const { removedKeys, ...counts } = writeDoneProjection({ upserts, limitEpisodes, progress: { after, cursors } }, now);
   if (removedKeys.length) await world.removeFrames?.(removedKeys);
   return { projected: true, ...counts };
 }

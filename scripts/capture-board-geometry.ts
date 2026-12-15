@@ -264,7 +264,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
 
-import { chromium, type Browser, type Page } from "playwright-core";
+import { evidenceChromium as chromium, driverServer } from "../src/lib/artifact/driverCapture";
+import { type Browser, type Page } from "playwright-core";
 
 import { OPEN_LINKED_SETTINGS_EVENT } from "../src/components/links/openLinkedSettings";
 import { ENGINE_MODELS } from "../src/lib/agent/models";
@@ -459,9 +460,14 @@ function buildEnvironment(port: number): NodeJS.ProcessEnv {
 const CAPTURE_BUN = process.env.BOARD_CAPTURE_BUN?.trim() || process.execPath;
 
 function startServer(port: number, probe?: { preload: string[]; env: Record<string, string> }): ChildProcess {
-  return spawn(CAPTURE_BUN, [...probe?.preload ?? [], "--bun", "node_modules/.bin/next", "start", "--hostname", "127.0.0.1", "--port", String(port)], {
+  const release = driverServer(`http://127.0.0.1:${port}`, () =>
+    ["BUILD_ID", "build-manifest.json", "routes-manifest.json"].map(file => fs.readFileSync(path.join(repoRoot, ".next", file))));
+  const child = spawn(CAPTURE_BUN, [...probe?.preload ?? [], "--bun", "node_modules/.bin/next", "start", "--hostname", "127.0.0.1", "--port", String(port)], {
     cwd: repoRoot, env: { ...buildEnvironment(port), ...probe?.env }, stdio: ["ignore", "inherit", "inherit"],
   });
+  child.once("exit", release);
+  child.once("error", release);
+  return child;
 }
 
 async function waitForServer(url: string, child: ChildProcess): Promise<void> {

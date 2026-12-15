@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { reportCacheRoots } from "@/lib/reportMedia/cacheFence";
+import { exportedDigest } from "@/lib/artifact/materialReceipts";
 import { codePointText } from "@/lib/textLimitSchema";
 import { homeRoot, evidenceRoots, fencedStores, inFencedStore, resolveLocal, underRoot, realAllowedRoots } from "@/lib/artifact/localFile";
 import type { PublishPrototypeInput } from "./types";
@@ -63,9 +65,14 @@ export function unreadableSource(raw: string): PrototypeError {
 export async function admittedSource(raw: string): Promise<string> {
   const abs = resolveLocal(raw);
   const fromHome = underRoot(abs, homeRoot());
-  if ((!fromHome && !evidenceRoots().some(root => underRoot(abs, root))) || inFencedStore(abs, fencedStores())) throw unreadableSource(raw);
+  // Publication has no authority for a report selector. Keep this exclusion
+  // local to intake so an authorized historical read can still use its copy.
+  if ((!fromHome && !evidenceRoots().some(root => underRoot(abs, root)))
+    || inFencedStore(abs, fencedStores())) throw unreadableSource(raw);
   try {
     const real = await fs.realpath(abs);
+    const caches = await reportCacheRoots();
+    if (inFencedStore(abs, caches) || inFencedStore(real, caches)) throw unreadableSource(raw);
     const roots = await realAllowedRoots();
     const inEvidence = roots.evidence.some(root => underRoot(real, root));
     // A stored copy belongs to its task's review; it is never the source of another.
@@ -79,27 +86,36 @@ export async function expandPrototypeInput(input: PublishPrototypeInput): Promis
   let entries;
   try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { throw unreadableSource(input.dir); }
   const variants = (input.variants ?? []).map(v => ({ ...v, frames: [...v.frames ?? []], videos: [...v.videos ?? []] }));
-  const names = new Set(entries.filter(file => !file.isDirectory()).map(file => file.name));
-  for (const file of entries.sort((a,b) => a.name.localeCompare(b.name, "en", { numeric: true }))) {
-    if (file.isDirectory() || !/\.(png|jpe?g|webp|mp4|webm)$/i.test(file.name)) continue;
-    if (/[-_]original\.(png|jpe?g|webp)$/i.test(file.name)) {
-      if (!names.has(file.name.replace(/([-_])original(?=\.)/i,"$1changed"))) throw new PrototypeError("an original filename needs its matching changed picture");
+  // Address and ordinal belong to storage. Pair, label and sort by the
+  // logical name, then resolve each side back to its own exact address.
+  const names = new Map<string, string>();
+  const lane = path.basename(path.dirname(dir));
+  for (const entry of entries) {
+    if (entry.isDirectory() || !/\.(png|jpe?g|webp|mp4|webm)$/i.test(entry.name)) continue;
+    const physical = path.join(dir, entry.name);
+    const logical = exportedDigest(lane, physical) ? entry.name.replace(/^[a-f0-9]{64}-[0-9]+-/, "") : entry.name;
+    if (names.has(logical)) throw new PrototypeError("duplicate logical material name");
+    names.set(logical, physical);
+  }
+  for (const name of [...names.keys()].sort((a,b) => a.localeCompare(b, "en", { numeric: true }) || (a < b ? -1 : a > b ? 1 : 0))) {
+    if (/[-_]original\.(png|jpe?g|webp)$/i.test(name)) {
+      if (!names.has(name.replace(/([-_])original(?=\.)/i,"$1changed"))) throw new PrototypeError("an original filename needs its matching changed picture");
       continue;
     }
-    const words = path.parse(file.name).name.split(/[-_]/);
-    const match = path.parse(file.name).name.match(/(?:^|[-_])(?:variant[-_]|v)([1-9])(?:[-_]|$)/i);
+    const words = path.parse(name).name.split(/[-_]/);
+    const match = path.parse(name).name.match(/(?:^|[-_])(?:variant[-_]|v)([1-9])(?:[-_]|$)/i);
     const variant = variants.find(v => v.number === Number(match?.[1]));
     if (!variant) throw new PrototypeError("every media filename must name a declared variant (variant-N or vN)");
     const variantEnd = match!.index! + match![0].length - 1;
-    const tail = path.parse(file.name).name.slice(variantEnd).split(/[-_]/);
+    const tail = path.parse(name).name.slice(variantEnd).split(/[-_]/);
     const widthWord = tail.find(word => /^\d+(?:x\d+)?$/.test(word) && Number(word.split("x")[0]) >= 240 && Number(word.split("x")[0]) <= 3840);
     const lang = words.find(word => word === "en" || word === "uk") as "en" | "uk" | undefined;
     const caption = words.filter(word => word !== "variant" && word !== `v${variant.number}` && word !== String(variant.number) && word !== widthWord && word !== lang).join(" ").slice(0,200);
-    const entry = { path: path.join(dir, file.name), caption };
-    if (/\.(mp4|webm)$/i.test(file.name)) variant.videos.push(entry);
+    const entry = { path: names.get(name)!, caption };
+    if (/\.(mp4|webm)$/i.test(name)) variant.videos.push(entry);
     else {
-      const originalName = file.name.replace(/([-_])changed(?=\.)/i,"$1original");
-      const originalPath = originalName !== file.name && names.has(originalName) ? path.join(dir,originalName) : undefined;
+      const originalName = name.replace(/([-_])changed(?=\.)/i,"$1original");
+      const originalPath = originalName !== name ? names.get(originalName) : undefined;
       variant.frames.push({ ...entry, ...(originalPath ? { originalPath } : {}), ...(widthWord ? { width: Number(widthWord.split("x")[0]) } : {}), ...(lang ? { lang } : {}) });
     }
   }

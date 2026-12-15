@@ -1,4 +1,4 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -24,6 +24,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Rec
   const ids = [...new Set((req.nextUrl.searchParams.get("ids") ?? "").split(",").map((id) => id.trim()).filter(Boolean))].slice(0, MAX_TASKS);
   const deps = productionAlbumDeps();
   const known = ids.filter((id) => deps.world.task(id));
+  const workspace = requestWorkspaceScope(req);
+  if (workspace) deps.canReadFile = project => workspace.canReadFile(project);
   const tasks = await taskAlbumSummaries(known, deps);
   return NextResponse.json({ tasks }, { headers: { "cache-control": "private, no-store" } });
 }

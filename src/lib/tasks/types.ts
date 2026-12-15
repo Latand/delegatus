@@ -246,6 +246,8 @@ export interface BoardTask {
       view show it behind one collapsed «Details» row, never as the
       description. */
   details?: string;
+  /** Local to the server. Missing copies never reopen a submitted path. */
+  materialPictures?: Record<string, { mention?: string; fallback: "unavailable-missing" | "unavailable-unprepared" }>;
   /** Placement state (issue #17 owns `auto`): `pinned` ⇔ a human chose this exact
       spot (`pos` present), and the board's collision pass treats it as law —
       never nudged, even atop a pane. `auto` cards (curator/inbox lattice) also

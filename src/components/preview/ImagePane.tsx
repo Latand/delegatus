@@ -3,6 +3,8 @@
 import { Maximize2, Minus, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { confirmedPicture, MATERIAL_HEADER, type MaterialReading } from "@/lib/artifact/materialSource";
+import { boundPicture, MaterialSourceLine, pictureResponse } from "./MaterialSourceLine";
 import { useImageGesture } from "@/hooks/useImageGesture";
 import { useLocale } from "@/lib/i18n";
 
@@ -35,7 +37,10 @@ export function ImagePane({
   contentUrl?: string;
 }) {
   const { t } = useLocale();
-  const [src, setSrc] = useState<string | null>(null);
+  const [picture, setPicture] = useState<{ resource: string; tag: string; url: string; reading?: MaterialReading }>();
+  const active = picture?.resource === contentUrl && picture.tag === meta.etag ? picture : undefined;
+  const src = active?.url;
+  const reading = active?.reading;
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const { frameRef, imageRef, bind, fit, view, moving, measured, zoomBy, reset } = useImageGesture({
     natural: dims ? { width: dims.w, height: dims.h } : null,
@@ -54,19 +59,26 @@ export function ImagePane({
   useEffect(() => {
     const controller = new AbortController();
     let url: string | null = null;
-    void fetch(contentUrl, {
+    void pictureResponse(contentUrl, {
       signal: controller.signal,
-      headers: { "if-match": meta.etag },
-    })
+      headers: { "if-match": meta.etag, ...(contentUrl.startsWith("/api/artifact?") ? { [MATERIAL_HEADER]: "1" } : {}) },
+    }, true)
       .then(async (response) => {
+        if (controller.signal.aborted) return;
         if (!response.ok) {
           onFailure(failureFromStatus(response.status));
           return;
         }
         const blob = await response.blob();
         if (controller.signal.aborted) return;
+        const material = await confirmedPicture(response, blob);
+        if (controller.signal.aborted) return;
+        if (!material && (boundPicture(contentUrl) || response.headers.has(MATERIAL_HEADER))) {
+          onFailure("changed");
+          return;
+        }
         url = URL.createObjectURL(blob);
-        setSrc(url);
+        setPicture({ resource: contentUrl, tag: meta.etag, url, reading: material });
       })
       .catch(() => {
         if (!controller.signal.aborted) onFailure("error");
@@ -83,6 +95,7 @@ export function ImagePane({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {!meta.revision && <div className="px-3 pt-1.5 text-muted"><MaterialSourceLine {...reading} /></div>}
       <div className="flex shrink-0 items-center gap-1.5 border-b border-border px-3 py-1.5 text-[11.5px] text-muted">
         {dims ? (
           <span data-image-dimensions className="tabular-nums">

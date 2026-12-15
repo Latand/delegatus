@@ -5,6 +5,7 @@ import { staleWorkingFixture, staleWorkingResponse } from "@/lib/agent/spawnProj
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { NATIVE_ASSOCIATION_AUTHORIZATION_ERROR } from "@/lib/attention/nativeAssociationForm";
 import { describe, expect, spyOn, test } from "bun:test";
+import { encodeEvidenceCast } from "@/lib/artifact/driverCapture";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -18908,7 +18909,7 @@ describe("the agent window: a click on the board opens the agent in one window, 
               frames.forEach((frame, index) => fs.writeFileSync(path.join(frameDir, `${index}.jpg`), Buffer.from(frame.data, "base64")));
               const manifest = frames.map((frame, index) => `file '${index}.jpg'\noption framerate 1000\nduration ${Math.max(0.001, ((frames[index + 1]?.time ?? frame.time + 40) - frame.time) / 1000)}`).join("\n");
               fs.writeFileSync(path.join(frameDir, "frames.txt"), `${manifest}\n`);
-              if (frames.length) execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", path.join(frameDir, "frames.txt"), "-fps_mode", "passthrough", "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", path.join(pngDir, `${label}.webm`)]);
+              if (frames.length) await encodeEvidenceCast(cdp, frameDir, path.join(pngDir, `${label}.webm`));
             } finally {
               await context.close();
             }
@@ -21917,7 +21918,7 @@ describe("column dwell smooth", () => {
             frames.forEach((frame, i) => fs.writeFileSync(path.join(frameDir, `${i}.jpg`), Buffer.from(frame.data, "base64")));
             const manifest = frames.map((frame, i) => `file '${i}.jpg'\noption framerate 1000\nduration ${Math.max(0.001, ((frames[i + 1]?.time ?? frame.time + 40) - frame.time) / 1000)}`).join("\n");
             fs.writeFileSync(path.join(frameDir, "frames.txt"), manifest + "\n");
-            execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", path.join(frameDir, "frames.txt"), "-fps_mode", "passthrough", "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", path.resolve(videoPath)]);
+            await encodeEvidenceCast(cdp, frameDir, path.resolve(videoPath));
             const starts = measurement.samples.filter((sample, i) => sample.active && !measurement.samples[i - 1]?.active);
             const ends = measurement.samples.filter((sample, i) => !sample.active && !measurement.samples[i - 1]?.active && measurement.samples[i - 2]?.active);
             const transitions = starts.map((sample, i) => ({ name: i === 0 ? "hover-widen" : "button-narrow", start: sample.at - sample.gap, end: ends[i]!.at }));

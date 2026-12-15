@@ -3,7 +3,9 @@
 import { Check, CheckCheck, ChevronDown, ChevronRight, ChevronUp, CircleCheck, Expand, Gauge, GitMerge, Globe, Rocket, TriangleAlert, type LucideIcon } from "lucide-react";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 
-import { ImageGalleryProvider, Lightbox, type GalleryImage } from "@/components/feed/Lightbox";
+import { unboundHistory } from "@/lib/reportMedia/address";
+import { MaterialSourceLine, PicturePending, type PictureObject } from "@/components/preview/MaterialSourceLine";
+import { ImageGalleryProvider, Lightbox, useThumbnail, type GalleryImage } from "@/components/feed/Lightbox";
 import { TaskIcon } from "@/components/tasks/TaskIcon";
 import { projectTitle } from "@/lib/displayNames";
 import type { DoneItemV1 } from "@/lib/done/types";
@@ -193,7 +195,7 @@ export function DoneSection({ items, current, projectNames, surface, place, band
   const [held, setHeld] = useState<ReadonlyMap<string, DoneItemV1>>(() => new Map());
   const [open, setOpen] = useState<ReadonlySet<GroupId>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
-  const [viewer, setViewer] = useState<DoneItemV1 | null>(null);
+  const [viewer, setViewer] = useState<(DoneItemV1 & { thumbnail?: PictureObject; originalThumbnail?: PictureObject }) | null>(null);
   const [broken, setBroken] = useState<ReadonlySet<string>>(() => new Set());
 
   const all = useMemo(() => {
@@ -285,21 +287,13 @@ export function DoneSection({ items, current, projectNames, surface, place, band
     if (accepted(item)) return receipt(item.key, receiptName(doneSentence(t, item)), () => run([item], true), { "data-done-receipt": item.key }, receiptPr(t, item));
     const sentence = doneSentence(t, item);
     if (item.look === "visible" && item.frame) {
-      const missing = item.frame.unavailable || broken.has(item.frame.src);
+      const missing = unboundHistory(item.frame.src) || item.frame.unavailable || broken.has(item.frame.src);
       const thumbClass = `relative shrink-0 overflow-hidden rounded-[6px] border border-border bg-canvas ${phone ? "h-[96px] w-[128px]" : "h-[68px] w-[104px]"}`;
       return (
         <div key={item.key} className={`flex min-w-0 items-start gap-3 ${rowPad}`} data-done-row={item.key} data-done-look={item.look}>
-          {missing ? <div data-done-frame-missing={item.key} className={`${thumbClass} flex items-center justify-center px-2 text-center text-xs leading-4 text-muted`}>{t("done.framesMissing")}</div> : <button
-            type="button"
-            className={`${thumbClass} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
-            data-done-thumb={item.key}
-            aria-label={t("done.thumbOpen", { title: sentence })}
-            onClick={() => setViewer(item)}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element -- a same-origin route serves the frame; the image optimizer has nothing to add. */}
-            <img src={item.frame.src} alt="" loading="lazy" className="h-full w-full object-cover object-top" onError={() => setBroken(held => new Set([...held, item.frame!.src]))} />
-            <span aria-hidden className="absolute bottom-1 right-1 inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-black/65 text-white"><Expand className="h-3 w-3" /></span>
-          </button>}
+          {missing ? <div data-done-frame-missing={item.key} className={`${thumbClass} flex items-center justify-center px-2 text-center text-xs leading-4 text-muted`}>{t("done.framesMissing")}</div> : <DoneThumbnail item={item} title={sentence} thumbClass={thumbClass}
+            open={(thumbnail, originalThumbnail) => setViewer({ ...item, thumbnail, originalThumbnail })}
+            fail={() => setBroken(held => new Set([...held, item.frame!.src]))} />}
           <div className="flex min-w-0 flex-1 flex-col items-start gap-1">
             <span className={`line-clamp-3 ${sentenceClass}`} data-done-sentence="">{sentence}</span>
             <span className={metaClass} data-done-meta="">{meta(item)}</span>
@@ -456,10 +450,10 @@ export function DoneSection({ items, current, projectNames, surface, place, band
 
   const lightbox = viewer?.frame ? (() => {
     const sentence = doneSentence(t, viewer);
-    const image: GalleryImage = { src: viewer.frame.src, alt: sentence, caption: sentence, detail: viewer.frame.caption || undefined, ...(viewer.frame.before ? { before: { src: viewer.frame.before, alt: sentence, caption: sentence } } : {}) };
+    const image: GalleryImage = { src: viewer.frame.src, alt: sentence, caption: sentence, detail: viewer.frame.caption || undefined, ...(viewer.frame.before && !unboundHistory(viewer.frame.before) ? { before: { src: viewer.frame.before, alt: sentence, caption: sentence } } : {}) };
     return (
       <ImageGalleryProvider value={() => [image]}>
-        <Lightbox src={image.src} alt={image.alt} caption={image.caption} detail={image.detail} onClose={() => setViewer(null)} />
+        <Lightbox thumbnail={viewer.thumbnail} originalThumbnail={viewer.originalThumbnail} src={image.src} alt={image.alt} caption={image.caption} detail={image.detail} onClose={() => setViewer(null)} />
       </ImageGalleryProvider>
     );
   })() : null;
@@ -482,4 +476,26 @@ export function DoneSection({ items, current, projectNames, surface, place, band
       {lightbox}
     </section>
   );
+}
+
+function DoneThumbnail({ item, title, thumbClass, open, fail }: {
+  item: DoneItemV1; title: string; thumbClass: string; open: (picture?: PictureObject, original?: PictureObject) => void; fail: () => void;
+}) {
+  const { t } = useLocale();
+  const frame = item.frame!;
+  const thumbnail = useThumbnail(frame.src);
+  const original = useThumbnail(frame.before && !unboundHistory(frame.before) ? frame.before : "");
+  return <div className="flex min-w-0 max-w-[42%] flex-col gap-1">
+    <button type="button" className={`${thumbClass} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+      data-done-thumb={item.key} aria-label={t("done.thumbOpen", { title })} disabled={!thumbnail.url}
+      onClick={() => open(thumbnail.inspected, original.inspected)}>
+      {thumbnail.pending ?? <>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={thumbnail.url} alt="" loading="lazy" className="h-full w-full object-cover object-top" onError={fail} />
+        <span aria-hidden className="absolute bottom-1 right-1 inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-black/65 text-white"><Expand className="h-3 w-3" /></span>
+      </>}
+    </button>
+    {!thumbnail.pending && <MaterialSourceLine label={frame.before ? t("proto.pair.changed") : undefined} {...thumbnail.reading} />}
+    {frame.before && (unboundHistory(frame.before) ? <PicturePending failed /> : original.pending ?? <MaterialSourceLine label={t("proto.pair.original")} {...original.reading} />)}
+  </div>;
 }

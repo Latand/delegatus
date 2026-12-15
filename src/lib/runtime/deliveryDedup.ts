@@ -42,7 +42,19 @@ function rotr(value: number, bits: number): number {
 
 /** Lowercase hex SHA-256 of a string's UTF-8 bytes. */
 export function sha256Hex(value: string): string {
-  const bytes = new TextEncoder().encode(value);
+  return sha256Bytes(new TextEncoder().encode(value));
+}
+
+export function sha256Bytes(bytes: Uint8Array): string {
+  const digest = sha256Blocks(bytes);
+  for (;;) {
+    const next = digest.next();
+    if (next.done) return next.value;
+  }
+}
+
+/** Yield between 256 KiB slices when the browser hashes a large picture. */
+export function* sha256Blocks(bytes: Uint8Array): Generator<void, string> {
   const blocks = Math.ceil((bytes.length + 9) / 64);
   const padded = new Uint8Array(blocks * 64);
   padded.set(bytes);
@@ -56,6 +68,7 @@ export function sha256Hex(value: string): string {
   const h = new Uint32Array(INITIAL);
   const w = new Uint32Array(64);
   for (let block = 0; block < blocks; block += 1) {
+    if (block && block % 4096 === 0) yield;
     const offset = block * 64;
     for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);
     for (let i = 16; i < 64; i += 1) {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -24,10 +25,11 @@ afterEach(async () => {
   await fs.rm(root,{ recursive:true,force:true });
 });
 const request = (src: string, headers: Record<string,string> = {}) => new NextRequest(`http://localhost${src}`, { headers: { host:"localhost",...headers } });
+const addressed = (bytes: Buffer, name: string) => createHash("sha256").update(bytes).digest("hex") + "-0-" + name;
 async function source(bytes = PNG) {
   // Source admission uses the isolated HOME, exactly as a lane capture does.
   const dir = await fs.mkdtemp(path.join(process.env.HOME!,"done-lane-"));
-  const file = path.join(dir,"after.png"); await fs.writeFile(file,bytes);
+  const file = path.join(dir,addressed(bytes,"after.png")); await fs.writeFile(file,bytes);
   return { dir,file,frame: { src:`/api/artifact?${new URLSearchParams({ path:file })}`,caption:"Result" } };
 }
 async function child(...args: string[]) {
@@ -40,7 +42,7 @@ async function manifest() { return JSON.parse(await fs.readFile(path.join(doneMe
 test("a closed lane's pair still serves through the image route after its worktree is swept and the process restarts",async () => {
   const lane = await source();
   try {
-    const before = path.join(lane.dir,"before.png"); await fs.writeFile(before,PNG);
+    const before = path.join(lane.dir,addressed(PNG,"before.png")); await fs.writeFile(before,PNG);
     const saved = await preserveDoneFrame("task:closed",{...lane.frame,before:`/api/artifact?${new URLSearchParams({path:before})}`},copyDoneFrameSource,1);
     await fs.rm(lane.dir,{recursive:true,force:true});
     for (const url of [saved.src,saved.before!]) {
@@ -58,7 +60,7 @@ test("a closed lane's pair still serves through the image route after its worktr
 
 test("a raster GIF copied from a lane path remains served after its source is removed",async () => {
   const lane = await source(GIF);
-  const gifPath = path.join(lane.dir,"after.gif");
+  const gifPath = path.join(lane.dir,addressed(GIF,"after.gif"));
   try {
     await fs.rename(lane.file,gifPath);
     const frame = {src:`/api/artifact?${new URLSearchParams({path:gifPath})}`,caption:"GIF result"};
@@ -75,7 +77,7 @@ test("a raster GIF copied from a lane path remains served after its source is re
 test("a newer settled frame replaces a provisional copy and a stale writer cannot roll it back",async () => {
   const first=await source(PNG),second=await source(GIF);
   try {
-    const gifPath=path.join(second.dir,"after.gif"); await fs.rename(second.file,gifPath);
+    const gifPath=path.join(second.dir,addressed(GIF,"after.gif")); await fs.rename(second.file,gifPath);
     const gifFrame={src:`/api/artifact?${new URLSearchParams({path:gifPath})}`,caption:"Settled"};
     const provisional=await preserveDoneFrame("task:promote",first.frame,copyDoneFrameSource,100);
     const settled=await preserveDoneFrame("task:promote",gifFrame,copyDoneFrameSource,200,true);
@@ -141,7 +143,7 @@ test("missing, malformed, over-size and remote sources produce a missing-frame s
     expect((await preserveDoneFrame("task:missing",{src,caption:"Missing"},copyDoneFrameSource,4)).unavailable).toBe(true);
   }
   const malformedGif=await source(Buffer.from("not a GIF"));
-  const malformedGifPath=path.join(malformedGif.dir,"invalid.gif");
+  const malformedGifPath=path.join(malformedGif.dir,addressed(Buffer.from("not a GIF"),"invalid.gif"));
   try {
     await fs.rename(malformedGif.file,malformedGifPath);
     const frame={src:`/api/artifact?${new URLSearchParams({path:malformedGifPath})}`,caption:"Malformed GIF"};
@@ -166,4 +168,31 @@ test("the manifest and same-origin operator gate fence copies from path routes, 
     await fs.unlink(file); await fs.symlink(lane.file,file);
     expect((await imageGET(request(saved.src))).status).toBe(404);
   } finally { await fs.rm(lane.dir,{recursive:true,force:true}); }
+});
+
+test.each([5, 6])("Done ignores %i-field checkout labels and refuses duplicate media selectors", async fields => {
+  const lane = await source();
+  const id = createHash("sha256").update(PNG).digest("hex");
+  const label = { kind: "checkout" as const, lane: "ab12cd34", branch: "pipeline/layout-ab12cd34", revision: "a".repeat(40),
+    digest: id, tree: "clean" as const };
+  try {
+    const frame = await preserveDoneFrame("task:legacy", { ...lane.frame, source: label }, copyDoneFrameSource, 100);
+    expect(frame.source?.kind).not.toBe("checkout");
+    expect((await imageGET(request(frame.src))).status).toBe(200);
+    for (const suffix of ["&media=" + id, "&taskId=x", "&live=1", "&prototype=p", "&done=other"]) {
+      expect((await imageGET(request(frame.src + suffix))).status).toBe(404);
+    }
+    const rows = await manifest();
+    if (fields === 5) Reflect.deleteProperty(label, "digest");
+    const binding = createHash("sha256").update(JSON.stringify(label)).digest("hex");
+    const legacy = "/api/image?done=task%3Alegacy&media=" + id + "&side=after&binding=" + binding;
+    rows[0].frame = { ...frame, src: legacy, source: label };
+    await fs.writeFile(path.join(doneMediaRoot(), "index.json"), JSON.stringify(rows));
+    const { MATERIAL_HEADER, confirmedPicture } = await import("@/lib/artifact/materialSource");
+    const cached = await preserveDoneFrame("task:legacy", lane.frame, copyDoneFrameSource, 101);
+    expect(cached.source?.kind).not.toBe("checkout");
+    const response = await imageGET(request(legacy, { [MATERIAL_HEADER]: "1" }));
+    expect(response.status).toBe(200);
+    expect((await confirmedPicture(response, await response.blob(), null))?.source).toEqual({ kind: "unknown" });
+  } finally { await fs.rm(lane.dir, { recursive: true, force: true }); }
 });

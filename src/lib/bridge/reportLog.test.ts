@@ -1,3 +1,5 @@
+import { fixtureUuid } from "@/lib/testing/fixtureUuid";
+import { createHash } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -49,6 +51,62 @@ function report(index: number, overrides: Partial<BridgeReportInput> = {}): Brid
 
 const NO_CARDS = { knownCards: () => new Map<string, ReportLogCard["kind"]>() };
 const inProjectA = (project: string) => project === SCOPE.project;
+
+test("bridge append, replay and project page keep the event's original picture selector", async () => {
+  sandbox();
+  const { withMaterialFixture } = await import("@/lib/artifact/materialFixture");
+  const { preparePictureEvent } = await import("@/lib/reportMedia/event");
+  const { reportRecord } = await import("@/lib/reportMedia/lookup");
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = path.join(process.env.LLV_STATE_DIR!, "cache");
+  try {
+    await withMaterialFixture(async ({ lane, render, evidence, git }) => {
+      const dir = path.join(path.dirname(evidence), "render-" + fixtureUuid(2));
+      fs.mkdirSync(dir);
+      const bytes = Buffer.from([137,80,78,71,13,10,26,10]);
+      const file = path.join(dir, createHash("sha256").update(bytes).digest("hex") + "-0-panel.png");
+      const next = Buffer.concat([bytes, Buffer.from("next")]);
+      const later = path.join(dir, createHash("sha256").update(next).digest("hex") + "-1-panel.png");
+      const publish = async (index: number, file: string) => {
+        const mention = await preparePictureEvent([file], performance.timeOrigin + performance.now(), { project: lane.project, conversation: null });
+        if (!mention) throw new Error("missing material selector");
+        return appendBridgeReports([report(index, { project: lane.project, body: file, materialMention: mention })]);
+      };
+      await render(file, bytes);
+      const foreign = await preparePictureEvent([file], performance.timeOrigin + performance.now(), { project: SCOPE.project, conversation: null });
+      expect(reportRecord(file, foreign)).toBeUndefined();
+      expect((await publish(1, file)).appended).toHaveLength(1);
+      git(lane.worktreeDir, "commit", "-q", "--allow-empty", "-m", "next");
+      await render(later, next);
+      expect((await publish(1, later)).skipped).toBe(1);
+      expect((await publish(2, later)).appended).toHaveLength(1);
+      fs.rmSync(dir, { recursive: true });
+      const page = readProjectReportLog({ project: lane.project }, NO_CARDS);
+      const bySeq = new Map(page.entries.map(row => [row.seq, row.materialMention]));
+      expect(bySeq.size).toBe(2);
+      // The manager relays byte addresses, without an independent capture key.
+      for (const [seq, name] of [[1, file], [2, later]] as const) {
+        expect(reportRecord(name, bySeq.get(seq))).toMatchObject({ identity: "addressed", source: { kind: "unknown" } });
+      }
+      expect(readProjectReportLog({ project: SCOPE.project }, NO_CARDS).entries).toEqual([]);
+    });
+  } finally {
+    if (cache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = cache;
+  }
+});
+
+test("unprepared and unbound reports preserve their terminal outcome across log replay", async () => {
+  sandbox();
+  const { preparePictureEvent } = await import("@/lib/reportMedia/event");
+  const file = path.join(process.env.LLV_STATE_DIR!, "legacy.png");
+  const unbound = await preparePictureEvent([file], 0, { project: SCOPE.project, conversation: null });
+  expect(unbound).toBe("unavailable-unbound");
+  const inputs = [report(1, { body: file }), report(2, { body: file, materialMention: unbound })];
+  expect(appendBridgeReports(inputs).appended).toHaveLength(2);
+  expect(appendBridgeReports(inputs).skipped).toBe(2);
+  const rows = readProjectReportLog({ project: SCOPE.project }, NO_CARDS).entries;
+  expect(rows.map(row => row.materialMention).sort()).toEqual(["unavailable-unbound", "unavailable-unprepared"]);
+});
 
 test("report authors come from recorded origin, including the actual deputy writer and legacy absence", () => {
   sandbox();
@@ -207,4 +265,38 @@ test("stored card references link title-only reports while older bodies keep the
   expect(page.entries[0]!.cards).toEqual([{ id: "task-b", kind: "task" }]);
   expect(page.entries[1]!.cards).toEqual([{ id: "task-a", kind: "task" }]);
   expect(page.entries[1]!.body).toBe("Finished the export");
+});
+
+test("bridge replay retains the first ordinary side and its missing sibling", async () => {
+  sandbox();
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = path.join(process.env.LLV_STATE_DIR!, "cache");
+  try {
+    const { preparePictureEvent } = await import("@/lib/reportMedia/event");
+    const { sideOutcome } = await import("@/lib/reportMedia/mention");
+    const { keptReportRow } = await import("@/lib/reportMedia/lookup");
+    const dir = path.join(process.env.LLV_STATE_DIR!, "scratch", "bridge-side");
+    fs.mkdirSync(dir, { recursive: true });
+    const a = path.join(dir, "a.png"), b = path.join(dir, "b.png");
+    const bytes = Buffer.from([137,80,78,71,13,10,26,10]);
+    fs.writeFileSync(a, bytes);
+    const body = a + " " + b;
+    const materialMention = await preparePictureEvent(body, Number.MAX_SAFE_INTEGER, { project: SCOPE.project, conversation: null });
+    const input = report(1, { body, materialMention });
+    const event = appendBridgeReports([input]).appended[0]!.materialMention!;
+    fs.writeFileSync(b, bytes);
+    expect(appendBridgeReports([input]).skipped).toBe(1);
+    expect(sideOutcome(event, 1)).toBe("unavailable-missing");
+    expect(fs.readFileSync(keptReportRow(a, sideOutcome(event, 0))!.copy)).toEqual(bytes);
+    const { pictureRaces } = await import("@/lib/reportMedia/pictureRace.fixture");
+    await pictureRaces(path.join(dir, "race"), async text => {
+      const prepared = await preparePictureEvent(text, Number.MAX_SAFE_INTEGER, { project: SCOPE.project, conversation: null });
+      const second = report(2, { body: text, materialMention: prepared });
+      expect(appendBridgeReports([second]).appended).toHaveLength(1);
+      expect(appendBridgeReports([second]).skipped).toBe(1);
+      return readProjectReportLog({ project: SCOPE.project }, NO_CARDS).entries.find(row => row.seq === 2)!.materialMention!;
+    });
+  } finally {
+    if (cache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = cache;
+  }
 });

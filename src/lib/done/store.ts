@@ -34,7 +34,23 @@ export const DONE_LIMIT_EPISODE_MEMORY_MS = 30 * 24 * 60 * 60 * 1000;
     this that no projection saw in all that time is no longer inserted. */
 export const DONE_SETTLED_RETENTION_MS = 400 * 24 * 60 * 60 * 1000;
 
+/** Opaque ordered task-list fingerprints. Never exposed on DoneItemV1. */
+export interface FrameProgress {
+  after?: string;
+  cursors: Record<string, number>;
+}
+
+function decodeProgress(value?: FrameProgress): FrameProgress | undefined {
+  if (!value || !value.cursors || typeof value.cursors !== "object") return;
+  const cursors = Object.fromEntries(Object.entries(value.cursors)
+    .filter(([key, n]) => /^[a-f0-9]{64}$/.test(key) && Number.isSafeInteger(n) && n > 0)
+    .slice(-DONE_MAX_ROWS));
+  const after = typeof value.after === "string" ? value.after : undefined;
+  return after || Object.keys(cursors).length ? { after, cursors } : undefined;
+}
+
 interface DoneMetaV1 {
+  progress?: FrameProgress;
   key: typeof DONE_META_KEY;
   activation: string;
   /** The newest event time of a retired settled row. */
@@ -78,7 +94,7 @@ function decode(value: unknown): DoneRow | null {
   const row = value as Omit<Partial<DoneItemV1> & Partial<DoneMetaV1> & Partial<DoneEpisodesV1>, "key"> & { key?: unknown };
   if (row.key === DONE_META_KEY) {
     if (typeof row.activation !== "string") return null;
-    return { key: DONE_META_KEY, activation: row.activation, retiredThrough: typeof row.retiredThrough === "string" ? row.retiredThrough : null };
+    return { key: DONE_META_KEY, activation: row.activation, progress: decodeProgress(row.progress), retiredThrough: typeof row.retiredThrough === "string" ? row.retiredThrough : null };
   }
   if (row.key === DONE_LIMIT_EPISODES_KEY) return { key: DONE_LIMIT_EPISODES_KEY, series: episodesOf(row.series) };
   if (typeof row.key === "string" && row.key.startsWith(SETTLED_PREFIX)) {
@@ -86,6 +102,14 @@ function decode(value: unknown): DoneRow | null {
   }
   if (typeof row.key !== "string" || typeof row.kind !== "string" || typeof row.look !== "string" || typeof row.at !== "string"
     || typeof row.createdAt !== "string" || typeof row.title !== "string" || !row.refs || typeof row.refs !== "object") return null;
+  // The public row owns no witness. The exact Done media URL is the
+  // only reader that can verify its side against the private manifest.
+  if (row.frame?.source?.kind === "checkout" || row.frame?.beforeSource?.kind === "checkout") {
+    const frame = { ...row.frame };
+    if (frame.source?.kind === "checkout") delete frame.source;
+    if (frame.beforeSource?.kind === "checkout") delete frame.beforeSource;
+    return { ...row, frame } as DoneItemV1;
+  }
   return row as DoneItemV1;
 }
 
@@ -141,6 +165,12 @@ export function doneRevision(): number {
   return collection("read")?.revision() ?? 0;
 }
 
+/** Scope a media request to just its own result, including retained undo. */
+export function doneItem(key: string): DoneItemV1 | undefined {
+  const row = collection("read")?.get(key);
+  return row && isItem(row) ? row : undefined;
+}
+
 /** Every item row, acknowledged or not. */
 export function readDoneRows(): DoneItemV1[] {
   return (collection("read")?.snapshot() ?? []).filter(isItem);
@@ -153,14 +183,16 @@ export function readDoneRowsReadonly(): readonly DoneItemV1[] {
 
 /** What the projector needs besides the item rows: the keys retention
     settled and the limit episodes it remembers. */
-export function readDoneMemory(): { settled: Set<string>; limitEpisodes: DoneLimitEpisodes } {
+export function readDoneMemory(): { settled: Set<string>; limitEpisodes: DoneLimitEpisodes; progress?: FrameProgress } {
   const settled = new Set<string>();
   let limitEpisodes: DoneLimitEpisodes = {};
+  let progress: FrameProgress | undefined;
   for (const row of collection("read")?.loadReadonly() ?? []) {
+    if (isMeta(row)) progress = structuredClone(row.progress);
     if (isSettled(row)) settled.add(row.key.slice(SETTLED_PREFIX.length));
     else if (isEpisodes(row)) limitEpisodes = structuredClone(row.series);
   }
-  return { settled, limitEpisodes };
+  return { settled, limitEpisodes, progress };
 }
 
 /** The items still waiting on the operator, newest event first. */
@@ -206,6 +238,7 @@ export interface DoneWrite {
   upserts: readonly DoneItemV1[];
   /** The limit episodes with this projection's samples folded in. */
   limitEpisodes?: DoneLimitEpisodes;
+  progress?: FrameProgress;
 }
 
 /**
@@ -250,7 +283,10 @@ export function writeDoneProjection(write: DoneWrite, now: number): { inserted: 
         look: next.look,
         refs: next.refs,
         frame: retainedFrame ? held.frame : next.frame,
-        frameCheckedAt: retainedFrame ? held.frameCheckedAt : next.frameCheckedAt,
+        // Old terminal refusals can lack a check time. Complete only that
+        // timestamp, without letting a stale refresh replace the refusal.
+        frameCheckedAt: held.frame?.unavailable ? held.frameCheckedAt ?? new Date(now).toISOString()
+          : retainedFrame ? held.frameCheckedAt : next.frameCheckedAt,
       };
       if (JSON.stringify(refreshed) === JSON.stringify(held)) continue;
       records.push(refreshed);
@@ -273,11 +309,17 @@ export function writeDoneProjection(write: DoneWrite, now: number): { inserted: 
     /* A settled row retires once its event is 400 days old; the floor moves
        up to it, so the key still cannot come back. */
     const old = [...settled.values()].filter((row) => now - Date.parse(row.at) > DONE_SETTLED_RETENTION_MS);
+    let updated = current;
     if (old.length) {
       const through = Math.max(Number.isFinite(retired) ? retired : Number.NEGATIVE_INFINITY, ...old.map((row) => Date.parse(row.at)));
-      if (current && Number.isFinite(through) && through !== retired) records.push({ ...current, retiredThrough: new Date(through).toISOString() });
+      if (current && Number.isFinite(through) && through !== retired) updated = { ...current, retiredThrough: new Date(through).toISOString() };
       deleteKeys.push(...old.map((row) => row.key));
     }
+    if (updated && write.progress) {
+      const progress = decodeProgress(write.progress);
+      if (JSON.stringify(progress) !== JSON.stringify(updated.progress)) updated = { ...updated, progress };
+    }
+    if (updated && updated !== current) records.push(updated);
     return { records, deleteKeys };
   });
   return { ...counts, removedKeys };

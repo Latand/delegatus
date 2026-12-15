@@ -1,3 +1,4 @@
+import { pictureItemId } from "@/lib/reportMedia/paths";
 import crypto from "node:crypto";
 
 import { IMAGE_MIME_EXT, MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
@@ -26,13 +27,14 @@ export type AlbumVia = "read" | "pasted" | "named";
 /** One picture a line carries: a file on disk, bytes inside the transcript,
     or both (a Read whose file may be gone by the time the album is opened). */
 export interface LineImage {
-  /** Stable identity inside a task: `f:<path>` or `i:<digest of the bytes>`. */
+  itemId?: string;
+  /** Inline reads also include the content fingerprint. Other identities: `f:<path>` or `i:<digest of the bytes>`. */
   key: string;
   via: AlbumVia;
   path?: string;
   /** The ordinal of the inline picture inside its line, the handle the image
       route reads the bytes back by. */
-  inline?: { ordinal: number; media: string; bytes: number };
+  inline?: { ordinal: number; media: string; bytes: number; sha256: string };
 }
 
 /** A Read call's id and the image file it opened, carried from the call's
@@ -102,7 +104,7 @@ class LineCollector {
   readonly images: LineImage[] = [];
   private ordinal = 0;
   /** The bytes of the inline picture at `capture`, for the image route. */
-  captured: { media: string; data: string } | null = null;
+  captured: { media: string; data: string; sha256: string } | null = null;
 
   constructor(private readonly capture: number | null = null) {}
 
@@ -122,8 +124,14 @@ class LineCollector {
     if (!IMAGE_MIME_EXT[type] || !BASE64_BODY_RE.test(data)) return;
     const bytes = decodedLength(data);
     if (bytes <= 0 || bytes > MAX_INBOX_IMAGE_BYTES) return;
-    if (ordinal === this.capture) this.captured = { media: type, data };
-    this.images.push({ key: path ? `f:${path}` : `i:${digest(data)}`, via, ...(path ? { path } : {}), inline: { ordinal, media: type, bytes } });
+    if (this.capture !== null && this.capture !== ordinal) return;
+    const sha256 = crypto.createHash("sha256").update(type).update("\0").update(data).digest("hex");
+    if (this.capture !== null) {
+      this.captured = { media: type, data, sha256 };
+      return;
+    }
+    const key = path ? JSON.stringify([path, sha256]) : "i:" + digest(data);
+    this.images.push({ key, via, ...(path ? { path } : {}), inline: { ordinal, media: type, bytes, sha256 } });
   }
 
   /** A Claude image block or a Codex data-URL part; true when it was one. */
@@ -208,6 +216,24 @@ function codexParts(content: unknown, collect: LineCollector, via: AlbumVia): vo
 
 function codexRecord(line: Rec, collect: LineCollector): void {
   const payload = rec(line.payload);
+  const wrapped = rec(payload.item ?? line.item);
+  const item = typeof wrapped.type === "string" ? wrapped : Object.keys(payload).length ? payload : line;
+  if (item.type === "imageView" || item.type === "agentMessage") {
+    const id = str(item.id);
+    if (!id || id.length > 512 || item.role === "user") return;
+    if (item.type === "imageView") {
+      const file = rasterPath(str(item.path));
+      if (file) collect.file(file, "read");
+    } else {
+      collect.named(str(item.text));
+      codexParts(item.content, collect, "read");
+    }
+    for (const image of collect.images) if (image.path && !image.inline) {
+      image.itemId = id;
+      image.key = JSON.stringify([id, image.path]);
+    }
+    return;
+  }
   const type = str(payload.type) || str(line.type);
   const body = Object.keys(payload).length ? payload : line;
   if (type === "message") {
@@ -252,7 +278,17 @@ function codexRecord(line: Rec, collect: LineCollector): void {
 }
 
 function walkLine(record: Rec, collect: LineCollector, reads: PendingReads): void {
-  if (record.message !== undefined && (record.type === "user" || record.type === "assistant")) claudeContent(record, collect, reads);
+  if (record.type === "assistant.message" || record.type === "assistant") {
+    const data = rec(record.data);
+    const acp = record.type === "assistant.message";
+    if (acp) collect.named(str(data.content));
+    else claudeContent(record, collect, reads);
+    const id = pictureItemId(acp ? { type: "acpPictures", messageId: data.messageId } : record);
+    if (id) for (const image of collect.images) if (image.path && !image.inline && image.via === "named") {
+      image.itemId = id;
+      image.key = JSON.stringify([id, image.path]);
+    }
+  } else if (record.message !== undefined && record.type === "user") claudeContent(record, collect, reads);
   else if (record.payload !== undefined || typeof record.type === "string") codexRecord(record, collect);
 }
 
@@ -282,7 +318,7 @@ export function extractLineImages(line: unknown, reads: PendingReads): LineImage
 
 /** The bytes of the `ordinal`-th inline picture of a line, found by the same
     walk that indexed it. */
-export function inlineImageAt(line: unknown, ordinal: number): { media: string; data: string } | null {
+export function inlineImageAt(line: unknown, ordinal: number): { media: string; data: string; sha256: string } | null {
   const collect = new LineCollector(ordinal);
   walkLine(rec(line), collect, new Map());
   return collect.captured;

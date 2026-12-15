@@ -1,3 +1,5 @@
+import { publicationSides } from "./side";
+import { reachForMaterials } from "@/lib/artifact/materialGit";
 import { nativeFormMediaUrl } from "./mediaGrant";
 import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
@@ -219,7 +221,24 @@ export async function reviewGET(request: NextRequest,taskId: string,world: Proto
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
   try {
-    return NextResponse.json(readPrototypeReviews(taskForPrototype(taskId,world.caller(request))),{ headers: { "cache-control": "private, no-store" } });
+    if (request.nextUrl.searchParams.getAll("materialReach").length > 1) throw new PrototypeError("ambiguous review", 400);
+    const task = taskForPrototype(taskId, world.caller(request));
+    const selected = request.nextUrl.searchParams.get("materialReach");
+    if (selected !== null) {
+      // Only a stored round on this installation can ask Git a question.
+      const round = task.prototypeReviews?.find(item => item.id === selected);
+      if (!round || runsElsewhere(task)) throw new PrototypeError("review not found", 404);
+      const sources = (value: NonNullable<typeof round>) => [...publicationSides(value).values()].map(side => side.source);
+      const before = sources(round);
+      const reach = await reachForMaterials(before, task.project, request.signal);
+      const current = taskForPrototype(taskId, world.caller(request));
+      const latest = current.prototypeReviews?.find(item => item.id === selected);
+      if (current.project !== task.project || runsElsewhere(current) || !latest || latest.inputDigest !== round.inputDigest
+        || JSON.stringify(sources(latest)) !== JSON.stringify(before))
+        throw new PrototypeError("review changed", 409);
+      return NextResponse.json({ reach }, { headers: { "cache-control": "private, no-store" } });
+    }
+    return NextResponse.json(readPrototypeReviews(task),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "GET /api/tasks/[id]/prototypes"); }
 }
 export async function reviewPOST(request: NextRequest,taskId: string,world: PrototypeWorld = prototypeWorld,delivery: PrototypeDelivery = prototypeDelivery,now: () => number = Date.now): Promise<NextResponse> {

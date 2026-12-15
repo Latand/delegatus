@@ -4,6 +4,9 @@ import { Minus, Plus } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import type { MaterialReach, MaterialReading } from "@/lib/artifact/materialSource";
+import { chatMention } from "@/lib/reportMedia/mention";
+import { boundPicture, externalPicture, MaterialSourceLine, PicturePending, type PictureObject, usePictureSource } from "@/components/preview/MaterialSourceLine";
 import { ChevronLeft, ChevronRight, X } from "@/components/icons";
 import { useImageGesture } from "@/hooks/useImageGesture";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
@@ -11,6 +14,9 @@ import { useLocale } from "@/lib/i18n";
 import { Z } from "@/components/layers";
 
 interface Props {
+  thumbnail?: PictureObject;
+  originalThumbnail?: PictureObject;
+  materialReach?: Readonly<Record<string, MaterialReach>>;
   src: string;
   alt: string;
   caption?: string;
@@ -26,6 +32,7 @@ interface Props {
 /** A picture the viewer can step to: where its bytes load from, the words it
     shows for it, the feed row that draws it and its place in that row. */
 export interface GalleryImage {
+  material?: MaterialReading;
   src: string;
   alt: string;
   caption?: string;
@@ -36,7 +43,7 @@ export interface GalleryImage {
   place?: string;
   /** The same picture before a change. A press swaps the two in place, at the
       zoom and the pan the operator is at, so one region is compared exactly. */
-  before?: { src: string; alt: string; caption?: string };
+  before?: { src: string; alt: string; caption?: string; material?: MaterialReading };
 }
 
 /* The pictures of the conversation a viewer was opened from, in feed order.
@@ -51,6 +58,48 @@ export const ImageGalleryProvider = GalleryContext.Provider;
 const OwnerContext = createContext<unknown>(null);
 export const GalleryOwnerProvider = OwnerContext.Provider;
 
+export const PictureConversation = createContext<string | null | undefined>(undefined);
+export const ReportMention = createContext<string | null>(null);
+
+function pictureUrl(src: string, owner: unknown, conversation: string | null | undefined, report: string | null) {
+  if (!/^\/api\/(?:image|artifact)\?path=/.test(src)) return src;
+  if (boundPicture(src)) return src;
+  if (report) return src + "&mention=" + report;
+  if (!owner || typeof owner !== "object") return src;
+  if (conversation === undefined) return src;
+  if (!conversation) return src + "&live=1";
+  if (conversation === "unavailable") return src + "&mention=unavailable";
+  const item = owner as { kind?: string; sourceId?: string; id?: string };
+  const id = item.kind === "prose" ? item.sourceId : item.kind === "tool" ? item.id : undefined;
+  if (item.kind !== "prose" && item.kind !== "tool") return src;
+  return src + "&mention=" + (id && id.length <= 512 && !/^plain-\d+-/.test(id) ? chatMention(conversation, id) : "unavailable");
+}
+
+export function usePictureUrl(src: string) {
+  return pictureUrl(src, useContext(OwnerContext), useContext(PictureConversation), useContext(ReportMention));
+}
+
+/** A placeholder is the lazy-loading target until the verified blob exists. */
+export function useThumbnail(src: string) {
+  const request = usePictureUrl(src);
+  const marker = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState("");
+  const lazy = typeof IntersectionObserver !== "undefined";
+  useEffect(() => {
+    if (!lazy || !marker.current || !boundPicture(request)) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) { observer.disconnect(); setVisible(request); }
+    }, { rootMargin: "320px" });
+    observer.observe(marker.current);
+    return () => observer.disconnect();
+  }, [request, lazy]);
+  const { inspected, failed } = usePictureSource(!lazy || visible === request ? request : "");
+  const reading: MaterialReading = inspected?.reading ?? (externalPicture(src) ? { source: { kind: "external" } } : {});
+  const url = boundPicture(request) ? inspected?.url : request;
+  return { request, url, reading, inspected, pending: url ? null :
+    <span ref={marker} data-picture-request={request}><PicturePending failed={failed} /></span> };
+}
+
 const MAX_SCALE = 8;
 /** Pointer travel, in px, past which a press is a pan rather than a click. */
 const CLICK_SLOP = 6;
@@ -62,6 +111,10 @@ const CLICK_SLOP = 6;
 function openAt(images: readonly GalleryImage[], opened: GalleryImage, owner: unknown) {
   const inRow = (image: GalleryImage) => image.owner === owner && image.src === opened.src;
   let start = opened.at === undefined ? -1 : images.findIndex((image) => inRow(image) && image.at === opened.at);
+  if (start < 0 && opened.at !== undefined) {
+    const pair = images.findIndex(image => image.owner === owner && image.at === opened.at && image.before?.src === opened.src);
+    if (pair >= 0) return { images, start: pair, before: true };
+  }
   if (start < 0) start = images.findIndex(inRow);
   if (start < 0) start = images.findIndex((image) => image.src === opened.src);
   /* The original of a pair opens on its pair, showing the original. */
@@ -86,7 +139,7 @@ function openAt(images: readonly GalleryImage[], opened: GalleryImage, owner: un
  * A picture with an original carries a two-way switch at the bottom of the
  * screen: the original takes the picture's place at the same zoom and pan.
  */
-export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Props) {
+export function Lightbox({ src, alt, caption, detail, at, onShow, onClose, materialReach, thumbnail, originalThumbnail }: Props) {
   const { t } = useLocale();
   const gallery = useContext(GalleryContext);
   const owner = useContext(OwnerContext);
@@ -146,6 +199,18 @@ export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Pro
 
   const image = images[index]!;
   const showing = before && image.before ? { ...image, ...image.before } : image;
+  const conversation = useContext(PictureConversation);
+  const report = useContext(ReportMention);
+  const request = pictureUrl(showing.src, image.owner ?? owner, conversation, report);
+  const shared = before && image.before ? originalThumbnail : thumbnail;
+  const opened = index === start && shared?.src === request ? shared : undefined;
+  const loaded = usePictureSource(opened ? "" : request);
+  const inspected = opened ?? loaded.inspected;
+  const external = externalPicture(showing.src);
+  const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
+  const material: MaterialReading = inspected?.reading ?? showing.material ?? (external ? { source: { kind: "external" as const } } : {});
+  const ancestry = materialReach && material.source?.kind === "checkout"
+    ? materialReach[material.source.revision] : material.reach;
   const first = Math.max(0, reach.from - 1);
   const mounted = Array.from({ length: Math.min(images.length - 1, reach.to + 1) - first + 1 }, (_, at) => first + at);
   /* A phone's toolbar buttons keep a whole finger's target. */
@@ -223,6 +288,9 @@ export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Pro
           </button>
         </span>
       </div>
+      <div className="px-4 pb-2 text-white/80">{boundPicture(request) && !inspected
+        ? <PicturePending failed={loaded.failed} />
+        : <MaterialSourceLine source={failed.has(inspected?.url ?? request) ? undefined : material.source} reach={ancestry} />}</div>
       {/* The hand is read here rather than on the frame, so a finger that
           lands on an edge button still pinches with one on the picture. */}
       <div className="relative min-h-0 flex-1 touch-none" {...bind}>
@@ -234,12 +302,15 @@ export function Lightbox({ src, alt, caption, detail, at, onShow, onClose }: Pro
               const sides = entry.before ? [{ side: "before" as const, ...entry.before }, { side: "after" as const, ...entry }] : [{ side: "after" as const, ...entry }];
               return sides.map((picture) => {
                 const current = at === index && (picture.side === "before") === (before && Boolean(entry.before));
+                const url = current && inspected ? inspected.url : pictureUrl(picture.src, entry.owner ?? owner, conversation, report);
+                if (boundPicture(url)) return null;
                 return (
                   /* eslint-disable-next-line @next/next/no-img-element */
                   <img
-                    key={`${at}:${picture.side}`}
+                    key={`${at}:${picture.side}:${current && inspected ? inspected.url : ""}`}
                     ref={current ? imageRef : undefined}
-                    src={picture.src}
+                    src={url}
+                    onError={() => setFailed(old => new Set(old).add(url))}
                     alt={picture.alt}
                     hidden={!current}
                     data-lightbox-side={entry.before ? picture.side : undefined}

@@ -8,6 +8,7 @@
 import { boundedRepository, MAX_WORK_LINKS, type StoredWorkLink } from "@/lib/forge/workLinks";
 import { readTaskIconInput } from "@/lib/tasks/taskIcon";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
+import { normalizeReplicaSources } from "@/lib/prototypeReview/replicaSources";
 import { isPrototypeReplica } from "@/lib/prototypeReview/replica";
 import type { PrototypeReviewReplica } from "@/lib/prototypeReview/types";
 import { TASK_COLORS, TASK_DETAILS_LIMIT, TASK_SYNC_GROUPS, TASK_TEXT_LIMIT, type BoardTask, type TaskBoardVisibility, type TaskColor, type TaskPlacement, type TaskStatus, type TaskSyncGroup } from "@/lib/tasks/types";
@@ -33,7 +34,22 @@ export const TASK_PROTOTYPE_WIRE_VERSION = 5;
 export const TASK_QUESTIONS_WIRE_VERSION = 6;
 /** v7 adds per-question skipped; a v6 peer's strict schema fails the exchange. */
 export const TASK_QUESTION_SKIP_WIRE_VERSION = 7;
-export const TASK_WIRE_VERSION = TASK_QUESTION_SKIP_WIRE_VERSION;
+/** The two v8 readers disagree about checkout.digest. Both accept the
+ * source-free v7 projection. Only a v9 peer can receive bound sources. */
+export const TASK_MATERIAL_WIRE_VERSION = 9;
+export const TASK_WIRE_VERSION = 9;
+
+export function withoutMaterialSources(replica: PrototypeReviewReplica): PrototypeReviewReplica {
+  const legacy = structuredClone(replica);
+  for (const round of legacy.rounds) for (const variant of round.variants) {
+    for (const frame of variant.frames) {
+      delete frame.image.source;
+      if (frame.original) delete frame.original.source;
+    }
+    for (const video of variant.videos) delete video.media.source;
+  }
+  return legacy;
+}
 
 export const isWireGone = (row: WireRow): row is WireGone => "gone" in row;
 export const isWireStub = (row: WireRow): row is WireStub => "withheld" in row;
@@ -56,7 +72,8 @@ export function encodeTask(task: BoardTask, self: { id: string; prefix: string }
     || candidate?.rounds.some(round => round.questions?.length);
   const skipsQuestions = candidate?.rounds.some(round => round.decision?.answers?.some(answer => answer.skipped));
   const peer = options.peerTaskWireVersion ?? TASK_WIRE_VERSION;
-  const replica = (peer < TASK_QUESTIONS_WIRE_VERSION && hasQuestions) || (peer < TASK_QUESTION_SKIP_WIRE_VERSION && skipsQuestions) ? undefined : candidate;
+  const replica = (peer < TASK_QUESTIONS_WIRE_VERSION && hasQuestions) || (peer < TASK_QUESTION_SKIP_WIRE_VERSION && skipsQuestions) ? undefined
+    : candidate && peer < TASK_MATERIAL_WIRE_VERSION ? withoutMaterialSources(candidate) : candidate;
   const row: WireTask = {
     id: task.id, project: task.project, text: task.text,
     ...(options.includeBoard !== false && task.board !== undefined ? { board: task.board } : {}),
@@ -70,6 +87,12 @@ export function encodeTask(task: BoardTask, self: { id: string; prefix: string }
     ...(replica ? { prototypeReviewReplica: replica } : {}),
   };
   let bytes = Buffer.byteLength(JSON.stringify(row));
+  // Preserve exactly the rounds a v7 peer could receive. Only fall back
+  // to history truncation if the original projection itself exceeds the cap.
+  if (row.prototypeReviewReplica && peer >= TASK_MATERIAL_WIRE_VERSION && bytes > MAX_WIRE_ROW_BYTES) {
+    row.prototypeReviewReplica = withoutMaterialSources(row.prototypeReviewReplica);
+    bytes = Buffer.byteLength(JSON.stringify(row));
+  }
   // Keep task sync available as review history grows. Prefer the waiting round,
   // then recent history; the summary survives even an oversized media manifest.
   if (row.prototypeReviewReplica && bytes > MAX_WIRE_ROW_BYTES) {
@@ -136,6 +159,15 @@ export function decodeWireRow(value: unknown): WireRow {
     const stamp = "gone" in value ? value.gone : value.withheld;
     if (Object.keys(value).length !== 3 || typeof value.id !== "string" || !UUID.test(value.id) || typeof value.project !== "string" || !PROJECT.test(value.project) || !isStamp(stamp)) throw new MalformedRow("row");
     return value as WireRow;
+  }
+  if (value.prototypeReviewReplica !== undefined) {
+    // Normalize only the historical, exact five-field checkout shape.
+    // Unknown fields, malformed values and wrong digests still fail the page.
+    const row: Record<string, unknown> = { ...value };
+    try { row.prototypeReviewReplica = normalizeReplicaSources(value.prototypeReviewReplica as PrototypeReviewReplica); }
+    catch { throw new MalformedRow("prototypeReviewReplica"); }
+    validateWireTask(row);
+    return row;
   }
   validateWireTask(value);
   return value;

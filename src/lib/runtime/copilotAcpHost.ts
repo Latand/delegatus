@@ -1,3 +1,5 @@
+import { writtenPicturePaths } from "@/lib/reportMedia/paths";
+import { pinChatEvent } from "@/lib/reportMedia/intake";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { readNativePromptAnchor } from "@/lib/agentState/transcript";
@@ -874,7 +876,25 @@ export class CopilotAcpHost implements EngineHost {
     }
   }
 
+  // ACP supplies no message identity in these deltas. Keep one bounded
+  // lookbehind for a split path and persist the refusal at turn completion.
+  private pictureTail = "";
+  private pictureSeen = false;
+
   private emit(event: UnsequencedEvent): void {
+    if (event.kind === "turn-started") { this.pictureTail = ""; this.pictureSeen = false; }
+    if (event.kind === "delta" && !this.pictureSeen) {
+      const text = this.pictureTail + event.text;
+      // An extension at the boundary can still continue in the next chunk.
+      this.pictureSeen = writtenPicturePaths([text + "x"]).length > 0;
+      this.pictureTail = this.pictureSeen ? "" : text.slice(-1040);
+    }
+    if (event.kind === "turn-ended") {
+      const seen = this.pictureSeen || writtenPicturePaths([this.pictureTail]).length > 0;
+      this.pictureTail = "";
+      this.pictureSeen = false;
+      if (seen) this.emit({ kind: "item", turnId: event.turnId, phase: "completed", item: { type: "acpPictureUnavailable" } });
+    }
     this.turnSilence?.observe(event);
     if (this.ledgerFailed || this.identity.sessionId === "pending") return;
     let nextCursor: number;
@@ -887,6 +907,7 @@ export class CopilotAcpHost implements EngineHost {
     }
     this.cursor = nextCursor;
     const sequenced = { ...event, seq: nextCursor } as RuntimeEvent;
+    pinChatEvent(sequenced, this);
     try { this.eventStore.append(this.identity.sessionId, sequenced); }
     catch (error) {
       this.cursor = this.events.at(-1)?.seq ?? Math.max(0, this.cursor - 1);

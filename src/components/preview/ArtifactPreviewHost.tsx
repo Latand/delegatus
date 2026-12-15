@@ -4,6 +4,7 @@ import { Download, ExternalLink, FileWarning, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { boundPicture, pictureResponse } from "./MaterialSourceLine";
 import { classifyArtifact, type ArtifactKind } from "@/lib/artifact/classify";
 import { parseArtifactFragment } from "@/lib/artifact/fragment";
 import { parseFileSpelling, resolveLink, type FileLinkTarget } from "@/lib/artifact/linkTarget";
@@ -272,7 +273,7 @@ function PreviewSheet({
     const settle = (meta: ArtifactMeta | null, failure: ArtifactFailure | null) => {
       if (!controller.signal.aborted) setLoaded({ request: open, meta, failure });
     };
-    void fetch(open.source?.metaUrl ?? artifactMetaUrl(open.target.path), { signal: controller.signal })
+    void pictureResponse(open.source?.metaUrl ?? artifactMetaUrl(open.target.path), { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) {
           settle(null, failureFromStatus(response.status));
@@ -345,7 +346,7 @@ function PreviewSheet({
         {target.path}
       </code>
       {meta ? <div className="text-[12px] text-muted">{formatBytes(meta.size)}</div> : null}
-      {failure === "changed" || failure === "error" || failure === "aborted" ? (
+      {failure === "changed" || failure === "error" || failure === "aborted" || boundPicture(open.source?.contentUrl ?? "") ? (
         <button
           type="button"
           className="rounded-[8px] border border-border bg-card px-3 py-1.5 text-[12.5px] font-semibold text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"

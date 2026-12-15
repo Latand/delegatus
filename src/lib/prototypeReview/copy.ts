@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { Capture } from "@/lib/artifact/materialGit";
+import { pictureAddress } from "@/lib/reportMedia/address";
 import { openedAt } from "@/lib/artifact/localFile";
 import { sniffAgrees } from "@/lib/artifact/serve";
 import { admittedSource, PrototypeError, PROTOTYPE_LIMITS, unreadableSource } from "./input";
@@ -22,7 +24,8 @@ export function sniffPrototype(mime: PrototypeMedia["mime"], head: Buffer): bool
     && head.includes(Buffer.from("webm"));
   return sniffAgrees(mime, head);
 }
-export async function copyMedia(raw: string, staging: string, admit: (raw: string) => Promise<string> = admittedSource): Promise<PrototypeMedia> {
+export async function copyMedia(raw: string, staging: string, admit: (raw: string) => Promise<string> = admittedSource, capture?: Capture,
+  bind?: (expectedKey: string, digest: string) => void): Promise<PrototypeMedia> {
   const mime = MIME[path.extname(raw).toLowerCase()];
   if (!mime) throw new PrototypeError("media must be PNG, JPEG, WebP, MP4 or WebM");
   const max = mime.startsWith("video/") ? PROTOTYPE_LIMITS.videoBytes : PROTOTYPE_LIMITS.imageBytes;
@@ -43,8 +46,14 @@ export async function copyMedia(raw: string, staging: string, admit: (raw: strin
       if (!read.bytesRead) break;
       size += read.bytesRead;
     }
-    if (size !== pinned.size || (await handle.stat()).size !== pinned.size || size > max) throw new PrototypeError("media changed while publishing; nothing was published");
-    return await writeMediaCopy(buffer.subarray(0,size), mime, staging);
+    const after = await handle.stat();
+    if (size !== pinned.size || after.size !== pinned.size || after.ctimeMs !== pinned.ctimeMs || after.mtimeMs !== pinned.mtimeMs || size > max) throw new PrototypeError("media changed while publishing; nothing was published");
+    const media = await writeMediaCopy(buffer.subarray(0,size), mime, staging);
+    const address = pictureAddress(raw);
+    if (address && (real !== raw || address !== media.id)) throw new PrototypeError("exported media changed");
+    if (capture) media.source = await capture(real, pinned, media.id, receipt => { media.witness = receipt; },
+      key => { bind?.(key, media.id); return true; });
+    return media;
   } catch (error) {
     if (error instanceof PrototypeError) throw error;
     throw unreadableSource(raw);

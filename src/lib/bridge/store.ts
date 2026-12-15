@@ -1,4 +1,5 @@
-import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
+import { recordTexts, writtenPicturePaths } from "@/lib/reportMedia/paths";
+import { materialOutcome } from "@/lib/reportMedia/mention";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -264,6 +265,7 @@ function normalizeReport(value: unknown): BridgeReportV1 | null {
   return {
     id: candidate.id,
     seq: candidate.seq as number,
+    ...(typeof candidate.materialMention === "string" && materialOutcome.test(candidate.materialMention) ? { materialMention: candidate.materialMention } : {}),
     at: candidate.at,
     class: candidate.class,
     ...(typeof candidate.key === "string" && candidate.key ? { key: candidate.key } : {}),
@@ -902,6 +904,12 @@ export function appendBridgeReports(
       const report: BridgeReportV1 = {
         id,
         seq: file.lastSeq,
+        // This synchronous path cannot wait for intake. A report without
+        // a prepared selector must never trigger a later pathname lookup.
+        ...(input.materialMention && materialOutcome.test(input.materialMention)
+          ? { materialMention: input.materialMention }
+          : writtenPicturePaths(recordTexts([input.body, input.complete, input.cards])).length
+            ? { materialMention: "unavailable-unprepared" } : {}),
         at: input.at,
         class: input.class,
         /* The verbatim key is kept for the classes that become an attention
@@ -936,7 +944,6 @@ export function appendBridgeReports(
     trimToCapacity(file, readBridgeChannel()?.managerReportCursor ?? 0);
     return { result: { appended, skipped }, changed: true };
   });
-  keepReportPicturesSoon(written.appended.map((report) => [report.body, report.complete, report.cards]));
   return written;
 }
 

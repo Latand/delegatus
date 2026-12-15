@@ -16,7 +16,9 @@ import { boundedStageExecution } from "@/lib/pipelines/listProjection";
 import { textLengthError } from "@/lib/textLimits";
 import { controlFetch } from "./controlTransport";
 import { CONTROL_REQUEST_HEADER, CONTROL_RECOVERY_PATH, controlRequestId, type ControlEvidence } from "./controlEvidence";
-import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
+import { pinPictures } from "@/lib/reportMedia/intake";
+import { taskPictures } from "@/lib/reportMedia/task";
+import { recordTexts, writtenPicturePaths } from "@/lib/reportMedia/paths";
 import { AsyncResource } from "node:async_hooks";
 import { z } from "zod";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
@@ -2624,6 +2626,8 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   let prior: BoardTask | undefined;
   let matchedFields: string[] | undefined;
   const reach = workspaceExecutionImages();
+  assertWorkspaceMcpCall(typeof input.project === "string" ? input.project : undefined);
+  const pictures = await taskPictures(input);
   const result = await withTaskPreparation(() => waitForStateLock("mcp.tasks.create", () => mutateTasksFile((state) => {
     assertWorkspaceMcpCall(typeof input.project === "string" ? input.project : undefined);
     /* A task owns its images' bytes for every later send, so a restricted call
@@ -2646,6 +2650,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
       matchedFields = changedFieldNames(fieldValues(prior), outcome.task);
     }
     if (outcome.ok) assertWorkspaceMcpCall(outcome.task.project);
+    if (outcome.ok && !outcome.replay && !outcome.matched) pictures.bind(outcome.task);
     return {
       state: outcome.ok && !outcome.replay ? { tasks: outcome.tasks, recentCreates: outcome.recentCreates } : undefined,
       result: outcome,
@@ -2654,7 +2659,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
-  if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
+  if (!result.replay && !result.matched) await pictures.finish();
   return { ...taskAcknowledgement(result.task, args, fields), replay: result.replay, ...(result.matched !== undefined ? { matched: result.matched } : {}), ...(result.notes ? { notes: result.notes } : {}), ...taskTextLanguageWarnings(args.text, dependencies) };
 }
 
@@ -2673,6 +2678,7 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new McpToolRefusal("refine needs an identified calling conversation; the Viewer MCP session carries it", { code: "TASK_INVALID_FIELD", field: "refine", status: 403 });
   }
   const taskId = typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null;
+  const pictures = await taskPictures({ text });
   const changes: Record<string, string[]> = {};
   const result = await mutateTasksAsync((tasks) => {
     assertWorkspaceMcpCall();
@@ -2681,11 +2687,13 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (outcome.ok) for (const entry of outcome.refined) {
       const task = outcome.tasks.find(task => task.id === entry.taskId)!;
       assertWorkspaceMcpCall(task.project);
+      if (entry.result === "applied") pictures.bind(task, readMutationTask(tasks, task.id));
       changes[entry.taskId] = changedFieldNames(before.get(entry.taskId) ?? new Map(), task);
     }
     return { tasks: outcome.ok && outcome.refined.some((entry) => entry.result === "applied") ? outcome.tasks : undefined, result: outcome };
   });
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD", field: "refine", status: result.status });
+  await pictures.finish();
   const byId = new Map(result.tasks.map((task) => [task.id, task] as const));
   return { ...taskTextLanguageWarnings(text, dependencies), refined: result.refined, changedFields: [...new Set(Object.values(changes).flat())], changedFieldsByTask: changes, tasks: result.refined.map((entry) => {
     const task = byId.get(entry.taskId)!;
@@ -2730,6 +2738,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   let prior: BoardTask | undefined;
   let updated: BoardTask | undefined;
   let liveAgent: string | undefined;
+  const pictures = await taskPictures(patch);
   const checkedAssignments = new Set<string>();
   const assignmentKey = (a: BoardTask["assignments"][number]) => JSON.stringify([a.conversationId, a.launchId, a.path, a.state]);
   const closingOrHiding = args.status === "done" || args.hide === true || args.board === "hidden";
@@ -2768,6 +2777,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
+      pictures.bind(outcome.task, prior);
       changedFields = changedFieldNames(before, outcome.task);
       updated = outcome.task;
     }
@@ -2789,7 +2799,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   }
   if (updated) {
     logMaintenanceWrite(maintainer, "update_task", prior, updated, changedFields);
-    if (changedFields.includes("text") || changedFields.includes("details")) keepReportPicturesSoon([updated.text, updated.details]);
+    await pictures.finish();
   }
   return result.payload;
 }
@@ -4618,6 +4628,7 @@ async function bridgeReport(
   dependencies: ViewerMcpDomainDependencies,
   control: ViewerControlDependencies | null,
 ): Promise<McpToolPayload> {
+  const receivedAt = performance.timeOrigin + performance.now();
   const key = required(args, "key");
   const reportClass = text(args.class);
   if (!isBridgeReportClass(reportClass)) throw new Error("class must be one of the bridge report classes");
@@ -4693,6 +4704,8 @@ async function bridgeReport(
     return { recorded: false, replayed: false, bridgeReports: false, message: "bridge reports are off for this project" };
   }
 
+  const named = writtenPicturePaths(recordTexts([body, summary, sections]));
+  const admission = pinPictures(named, receivedAt);
   const locale = dependencies.operatorLocale ? dependencies.operatorLocale() : operatorLocale();
   const warnings: string[] = [];
   let storedBody: string;
@@ -4762,7 +4775,11 @@ async function bridgeReport(
 
   let appended: ReturnType<typeof recordManagerReport>;
   try {
+    const materialMention = writtenPicturePaths(recordTexts([storedBody, complete])).length
+      ? await (await import("@/lib/reportMedia/event")).preparePictureEvent([storedBody, complete], receivedAt,
+        { project, conversation: origin.via?.deputy ?? origin.conversationId }, await admission) : undefined;
     appended = recordManagerReport({
+      ...(materialMention ? { materialMention } : {}),
       key,
       class: reportClass,
       at: new Date().toISOString(),
@@ -7321,7 +7338,7 @@ function taskWithLinks(task: import("@/lib/tasks/types").BoardTask, dependencies
 /** Prototype contents have their own project-scoped read capability. */
 function taskWithoutPrototypeDetails(task: import("@/lib/tasks/types").BoardTask) {
   const { prototypeReviews: _rounds, prototypeReviewReplica: _replica, prototypeReview: _summary,
-    prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
+    prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, materialPictures: _pictures, ...publicTask } = task;
   return publicTask;
 }
 

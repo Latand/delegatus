@@ -1,3 +1,5 @@
+import { writtenPicturePaths } from "@/lib/reportMedia/paths";
+import { pinChatEvent } from "@/lib/reportMedia/intake";
 import type { Database } from "bun:sqlite";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
@@ -1613,13 +1615,17 @@ export class AntigravityAcpHost implements EngineHost {
     if (!this.pendingAssistantText) return;
     const content = this.pendingAssistantText;
     this.pendingAssistantText = "";
-    this.appendTranscriptRecord("assistant.message", {
+    const messageId = crypto.randomUUID();
+    const recorded = this.appendTranscriptRecord("assistant.message", {
       ...(turnId ? { turnId } : {}),
-      messageId: crypto.randomUUID(),
+      messageId,
       content,
       model: this.currentModel,
       effort: this.currentEffort,
     });
+    const paths = writtenPicturePaths([content]).slice(0, 64);
+    if (paths.length) this.emit({ kind: "item", turnId, phase: "completed", item: recorded
+      ? { type: "acpPictures", messageId, paths } : { type: "acpPictureUnavailable" } });
   }
 
   attach(afterSeq: number): AsyncIterable<RuntimeEvent> {
@@ -2313,6 +2319,7 @@ export class AntigravityAcpHost implements EngineHost {
     }
     this.cursor = nextCursor;
     const sequenced = { ...event, seq: nextCursor } as RuntimeEvent;
+    pinChatEvent(sequenced, this);
     try {
       this.eventStore.append(this.identity.sessionId, sequenced);
     } catch (error) {

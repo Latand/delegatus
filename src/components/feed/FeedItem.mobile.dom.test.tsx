@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import type { ReactElement } from "react";
+import { useEffect, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import { MOBILE_LAYOUT_QUERY, mobileLayoutViewport } from "@/lib/attention/eligibility";
 import { en } from "@/lib/i18n/en";
 import { setLocale, translate } from "@/lib/i18n";
+import { GalleryOwnerProvider, PictureConversation } from "./Lightbox";
 
 import { FeedItem } from "./FeedItem";
 import { buildFeed, type Item, type ToolEvent } from "./parse";
@@ -533,4 +534,162 @@ test("an agent's picture keeps its compact card; the phone drops only the avatar
     root = null;
     dom.document.body.replaceChildren();
   }
+});
+
+test("a completed chat picture shows its stored checkout before opening, then keeps it in the viewer", async () => {
+  const { withMaterialFixture } = await import("@/lib/artifact/materialFixture");
+  const { projectEngineHostEvent, createEngineHostLedgerProjection } = await import("@/lib/runtime/engineHostEvents");
+  const { keepChatPictures } = await import("@/lib/reportMedia/chat");
+  const { chatMention } = await import("@/lib/reportMedia/mention");
+  const { GET } = await import("@/app/api/image/route");
+  const { NextRequest } = await import("next/server");
+  await withMaterialFixture(async ({ lane, revision, render, evidence }) => {
+    const conversation = "conversation_bound" as const;
+    const { createHash } = await import("node:crypto");
+    const bytes = Buffer.from(PNG, "base64");
+    const file = evidence + "/" + createHash("sha256").update(bytes).digest("hex") + "-0-chat.png";
+    await render(file, bytes);
+    const item = { type: "agentMessage", id: "displayed", text: "![board](" + file + ")" };
+    const event = projectEngineHostEvent(conversation, "codex:thread", createEngineHostLedgerProjection()({
+      kind: "item", turnId: "turn", seq: 1, phase: "completed", item,
+    }));
+    if (event?.kind !== "item") throw new Error("expected projected message");
+    const publish = () => keepChatPictures(conversation, event.payload, { conversationMemberships: () => [{
+      conversationId: conversation, kind: "pipeline", containerId: lane.id, role: "builder", slot: "design",
+      stageId: "design", stageOrder: 1, round: 1, parentConversationId: null, createdAt: lane.createdAt,
+    }] }, () => lane, () => true);
+    const line = JSON.stringify({ type: "response_item", timestamp: lane.createdAt, payload: { item } });
+    const row = buildFeed(codexFile, [line], false, "").items.find(entry => entry.kind === "prose");
+    if (!row) throw new Error("expected a transcript row");
+    const expected = "/api/image?path=" + encodeURIComponent(file) + "&mention=" + chatMention(conversation, item.id);
+    const original = globalThis.fetch;
+    const requests: string[] = [];
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      requests.push(String(input));
+      // Hold the first real route request until after mount and intake.
+      await ready;
+      const headers = new Headers(init?.headers);
+      headers.set("host", "localhost");
+      headers.set("sec-fetch-site", "same-origin");
+      return GET(new NextRequest("http://localhost" + String(input), { headers }));
+    }) as unknown as typeof fetch;
+    let observer: InstanceType<typeof dom.MutationObserver> | undefined;
+    try {
+      const host = mount(<PictureConversation.Provider value={conversation}>
+        <GalleryOwnerProvider value={row}><FeedItem item={row} /></GalleryOwnerProvider>
+      </PictureConversation.Provider>);
+      expect(host.querySelector('img[alt="board"]')).toBeNull();
+      expect(host.querySelector("[data-material-pending]")).toBeTruthy();
+      const rendered = new Promise<void>((resolve, reject) => {
+        observer = new dom.MutationObserver(() => {
+          const first = host.querySelector('img[alt="board"]');
+          if (!first) return;
+          if (!first.getAttribute("src")?.startsWith("blob:") || !host.querySelector("[data-material-source]")?.textContent?.includes(revision.slice(0, 12)))
+            reject(new Error("first visible frame has no matching verified source"));
+          else resolve();
+        });
+        observer.observe(host as unknown as Parameters<typeof observer.observe>[0], { subtree: true, childList: true, characterData: true });
+      });
+      expect(await publish()).toEqual([file]);
+      release();
+      await rendered;
+      const verified = host.querySelector('img[alt="board"]')!;
+      expect(verified.getAttribute("src")).toStartWith("blob:");
+      expect(host.querySelector("[data-material-source]")?.textContent).toContain(lane.branch);
+      flushSync(() => (verified as HTMLElement).click());
+      const viewer = dom.document.querySelector('[role="dialog"]')!;
+      expect(viewer.querySelector("[data-material-source]")?.textContent).toContain(revision.slice(0, 12));
+      expect(viewer.querySelector("img")?.getAttribute("src")).toBe(verified.getAttribute("src"));
+      expect(requests).toEqual([expected]);
+    } finally {
+      release();
+      observer?.disconnect();
+      globalThis.fetch = original;
+    }
+  });
+});
+
+test("bound picture retries keep one selector through late readiness, denial, exhaustion and cancellation", async () => {
+  const { pictureResponse } = await import("@/components/preview/MaterialSourceLine");
+  const { MATERIAL_HEADER } = await import("@/lib/artifact/materialSource");
+  const src = "/api/image?path=panel.png&mention=" + "a".repeat(64);
+  const original = globalThis.fetch;
+  try {
+    for (const status of [403, 404, 200]) {
+      let elapsed = 0;
+      let calls = 0;
+      let readyAt = Infinity;
+      const controller = new AbortController();
+      const request = () => pictureResponse(src, { signal: controller.signal }, true, async ms => { elapsed += ms; });
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        expect(input).toBe(src);
+        expect(init?.cache).toBe("no-store");
+        calls++;
+        return elapsed >= readyAt ? new Response(null, { headers: { [MATERIAL_HEADER]: "present" } }) : new Response(null, { status });
+      }) as unknown as typeof fetch;
+      const denied = await request();
+      expect(denied.status).toBe(status);
+      expect(denied.headers.has(MATERIAL_HEADER)).toBe(false);
+      expect([calls, elapsed]).toEqual([8, 23200]);
+      elapsed = calls = 0;
+      readyAt = 16000;
+      expect((await request()).headers.has(MATERIAL_HEADER)).toBe(true);
+      expect([calls, elapsed]).toEqual([8, 23200]);
+      elapsed = calls = 0;
+      await expect(pictureResponse(src, { signal: controller.signal }, true, async () => {
+        controller.abort(new Error("left picture"));
+      })).rejects.toThrow("left picture");
+      expect(calls).toBe(1);
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test("ordinary chat uses the admitted current image without inventing a historical mention", () => {
+  const row = { ...prose(), sourceId: "ordinary", text: "![board](/tmp/board.png)" } as Item;
+  const host = mount(<PictureConversation.Provider value={null}>
+    <GalleryOwnerProvider value={row}><FeedItem item={row} /></GalleryOwnerProvider>
+  </PictureConversation.Provider>);
+  expect(host.querySelector('img[alt="board"]')?.getAttribute("src")).toBe("/api/image?path=%2Ftmp%2Fboard.png&live=1");
+});
+
+test("a mounted bound picture can recover on focus after the last early denial", async () => {
+  const { usePictureSource } = await import("@/components/preview/MaterialSourceLine");
+  const { MATERIAL_HEADER } = await import("@/lib/artifact/materialSource");
+  const { createHash } = await import("node:crypto");
+  const bytes = Buffer.from(PNG, "base64");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const src = "/api/image?path=panel.png&mention=" + "a".repeat(64);
+  let calls = 0, elapsed = 0;
+  let ready = false;
+  const wait = async (ms: number) => { elapsed += ms; };
+  let fail!: () => void, show!: () => void;
+  const denied = new Promise<void>(resolve => { fail = resolve; });
+  const visible = new Promise<void>(resolve => { show = resolve; });
+  function Probe() {
+    const { failed, inspected } = usePictureSource(src, wait);
+    useEffect(() => {
+      if (failed) fail();
+      if (inspected) show();
+    }, [failed, inspected]);
+    return <span>{inspected?.reading.source?.kind ?? (failed ? "unavailable" : "pending")}</span>;
+  }
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    expect(input).toBe(src);
+    calls++;
+    return ready ? new Response(Uint8Array.from(bytes), { headers: {
+      [MATERIAL_HEADER]: JSON.stringify({ sha256, source: { kind: "unknown" } }),
+    } }) : new Response(null, { status: 403 });
+  }) as unknown as typeof fetch;
+  try {
+    const host = mount(<Probe />);
+    await denied;
+    expect([calls, elapsed, host.textContent]).toEqual([8, 23200, "unavailable"]);
+    ready = true;
+    dom.dispatchEvent(new dom.Event("focus"));
+    await visible;
+    expect([calls, elapsed, host.textContent]).toEqual([9, 23200, "unknown"]);
+  } finally { globalThis.fetch = original; }
 });

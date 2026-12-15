@@ -55,6 +55,13 @@ export function cacheEntryPath(name: string): string {
   return resolveWithFallback(cacheRoot(), name);
 }
 
+/** A source exclusion must cover every spelling, even if an older cache
+ * stopped winning the read fallback. Enumerating names requires no IO. */
+export function cacheEntryLocations(name: string): string[] {
+  const root = cacheRoot();
+  return APP_DIR_NAMES.map(dir => path.resolve(root, dir, name));
+}
+
 function resolveWithFallback(root: string, name: string): string {
   const preferred = path.join(appDirIn(root), name);
   if (fs.existsSync(preferred)) return preferred;

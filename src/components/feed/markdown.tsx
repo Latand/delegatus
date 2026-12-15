@@ -6,13 +6,14 @@ import type { ReactNode } from "react";
 
 import { classifyArtifact } from "@/lib/artifact/classify";
 
-import { artifactContentUrl } from "@/components/preview/artifactResource";
+import { artifactContentUrl, artifactMetaUrl } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
 import { CopyButton, copyText } from "./CopyButton";
 import { useHighlighted } from "./highlight";
-import { Lightbox } from "./Lightbox";
+import { MaterialSourceLine } from "@/components/preview/MaterialSourceLine";
+import { Lightbox, ReportMention, usePictureUrl, useThumbnail } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
 import { tr } from "./parse";
 
@@ -145,16 +146,21 @@ function viewerHosts(): string[] {
     travels to the preview with the spelling, so the preview never re-reads
     the link without the host context it was resolved with. */
 function FileAnchor({ spelled, target, title, label }: { spelled: string; target: FileLinkTarget; title: string; label: ReactNode }) {
+  const local = artifactContentUrl(target.path);
+  const scoped = usePictureUrl(local);
+  const kind = classifyArtifact(target.path);
+  const contentUrl = kind?.kind === "image" && kind.mime !== "image/svg+xml" ? scoped : local;
+  const source = contentUrl === local ? undefined : { contentUrl, metaUrl: artifactMetaUrl(target.path) + contentUrl.slice(local.length) };
   return (
     <a
-      href={artifactContentUrl(target.path)}
+      href={contentUrl}
       title={title}
       data-file-link
       className={ANCHOR_CLASS}
       onClick={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault();
-        openArtifactPreview(spelled, target);
+        openArtifactPreview(spelled, target, { source });
       }}
     >
       {label}
@@ -251,26 +257,41 @@ function MissingPicture({ alt, src }: { alt: string; src: string }) {
 /* Inline embedded image: a capped thumbnail that opens the full-size lightbox
    on click. When the bytes never load it becomes a frame that says the picture
    is not available. `at` is its place among the pictures its feed row draws. */
-function MdImage({ alt, src, at }: { alt: string; src: string; at?: number }) {
+function MdImage({ alt, src, at, routed }: { alt: string; src: string; at?: number; routed?: boolean }) {
   const [full, setFull] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const resolved = imageSrc(src, useContext(MdDocumentContext));
-  if (failed) return <MissingPicture alt={alt} src={src} />;
+  const [failed, setFailed] = useState<string>();
+  const scope = useContext(MdDocumentContext);
+  const resolved = routed ? src : imageSrc(src, scope);
+  const thumbnail = useThumbnail(resolved);
+  if (thumbnail.pending) return thumbnail.pending;
+  if (failed === thumbnail.request) return <MissingPicture alt={alt} src={src} />;
   return (
-    <>
+    <span className="inline-flex max-w-full flex-col align-top">
       {/* eslint-disable-next-line @next/next/no-img-element -- arbitrary local/remote src, next/image cannot serve it */}
       <img
-        src={resolved}
+        key={thumbnail.url}
+        src={thumbnail.url}
         alt={alt}
         title={alt || undefined}
         loading="lazy"
         onClick={() => setFull(true)}
-        onError={() => setFailed(true)}
+        onError={() => setFailed(thumbnail.request)}
         className="my-1 max-h-[240px] max-w-full cursor-zoom-in rounded-[10px] border border-border align-top"
       />
-      {full ? <Lightbox src={resolved} alt={alt} caption={alt || undefined} at={at} onClose={() => setFull(false)} /> : null}
-    </>
+      <MaterialSourceLine {...thumbnail.reading} />
+      {full ? <Lightbox thumbnail={thumbnail.inspected} src={resolved} alt={alt} caption={alt || undefined} at={at} onClose={() => setFull(false)} /> : null}
+    </span>
   );
+}
+
+/** Report summaries can contain local image markup. Keep text and links
+ * in their existing renderer, and request only the record's admitted copies. */
+export function ReportPictures({ text, mention }: { text: string; mention: string }) {
+  const images = mdImages(text).filter(image => image.src.startsWith("/api/image?path=")).slice(0, 64);
+  if (!images.length) return null;
+  return <ReportMention.Provider value={mention}>
+    <MdImageRow images={images} routed />
+  </ReportMention.Provider>;
 }
 
 /* Counts the pictures a text draws as it draws them, so each one knows its
@@ -312,11 +333,11 @@ export function mdImageStarts(texts: readonly string[]): number[] {
 
 /* A run of image-only lines flows as a wrapping thumbnail row (a contact sheet
    of screenshots reads far better side by side than stacked). */
-export function MdImageRow({ images }: { images: { alt: string; src: string; at?: number }[] }) {
+export function MdImageRow({ images, routed }: { images: { alt: string; src: string; at?: number }[]; routed?: boolean }) {
   return (
     <div className="my-1.5 flex flex-wrap items-start gap-2">
       {images.map((image, i) => (
-        <MdImage key={i} alt={image.alt} src={image.src} at={image.at} />
+        <MdImage key={i} routed={routed} alt={image.alt} src={image.src} at={image.at} />
       ))}
     </div>
   );

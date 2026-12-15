@@ -1,3 +1,4 @@
+import { materialOutcome, MATERIAL_CONFLICT, MATERIAL_EXPIRED, MATERIAL_OVERSIZE } from "@/lib/reportMedia/mention";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -197,6 +198,12 @@ type EncryptedSecret = {
 // V2 attests ordered writer observations and ACP receipt coverage from the
 // start of this scope. A predecessor array cannot establish either fact.
 type JournalSession = RuntimeSession & { handoffWriterWorkV2?: HandoffWriterWork };
+
+// Independent of the one moving producer cursor. Keep one bounded envelope
+// per picture event, never a second transcript or a terminal voice body.
+export const MATERIAL_RECEIPTS = 10_000;
+const materialCorrelation = (id: string | null | undefined) =>
+  typeof id === "string" && id.startsWith("material:") && materialOutcome.test(id.slice(9));
 
 type EngineProducerCursor = { prefix: string; sequence: number };
 
@@ -598,6 +605,10 @@ export class RuntimeJournal {
         )`,
         `CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, event_seq INTEGER NOT NULL, state TEXT NOT NULL)`,
         `CREATE TABLE IF NOT EXISTS producer_receipts (producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY(producer_kind, producer_key))`,
+        `CREATE TABLE IF NOT EXISTS material_receipts (
+          ticket INTEGER PRIMARY KEY, producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL,
+          envelope_json TEXT NOT NULL, payload_sha TEXT NOT NULL, UNIQUE(producer_kind, producer_key)
+        )`,
         `CREATE TABLE IF NOT EXISTS handoff_native_cursors (
           conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
           PRIMARY KEY(conversation_id, engine, session_id)
@@ -2794,11 +2805,52 @@ export class RuntimeJournal {
 
   close(): void { this.entityReads.clear(); this.entityReadBytes = 0; this.sessionHostMetadata.close(); this.liveTurnCompaction.close(); this.db.close(); }
 
+  /** Executed in the append transaction. Restore the original envelope by
+   * exact producer identity. The caller supplies the same normalized payload,
+   * whose digest must agree even if the outcome was lost in transit. */
+  private materialReplay(input: NormalizedRuntimeEventInput, key: string): RuntimeEvent | undefined {
+    const kind = input.producer.kind;
+    const alias = otherAntigravityProducer(kind, key);
+    const read = this.db.query<{ envelope_json: string; payload_sha: string }, [string, string]>(
+      "SELECT envelope_json, payload_sha FROM material_receipts WHERE producer_kind=? AND producer_key=?");
+    const row = read.get(kind, key) ?? (alias && read.get(alias, key));
+    if (!row) return;
+    const held = JSON.parse(row.envelope_json) as Omit<RuntimeEvent, "payload">;
+    if (held.producer.eventKey !== key || (held.producer.kind !== kind && held.producer.kind !== alias)
+      || held.kind !== input.kind || runtimeScopeKey(held.scope) !== runtimeScopeKey(input.scope)
+      || !materialCorrelation(held.correlationId)
+      || createHash("sha256").update(stableJson(input.payload)).digest("hex") !== row.payload_sha)
+      throw new Error(MATERIAL_CONFLICT);
+    return { ...held, payload: input.payload };
+  }
+
+  private retainMaterial(event: EventRow, key: string) {
+    // The payload is already canonical. Avoid parsing it again to discard it.
+    const { payload: _empty, ...envelope } = toEvent({ ...event, payload_json: "{}" });
+    const json = JSON.stringify(envelope);
+    if (Buffer.byteLength(json) > 4096) throw new Error(MATERIAL_OVERSIZE);
+    const sha = createHash("sha256").update(event.payload_json).digest("hex");
+    const ticket = this.db.query(
+      "INSERT INTO material_receipts(producer_kind, producer_key, envelope_json, payload_sha) VALUES (?,?,?,?)"
+    ).run(event.producer_kind, key, json, sha).lastInsertRowid;
+    // The integer primary key and FIFO deletion keep this an indexed
+    // one-row retirement. Rollback restores both the receipt and its slot.
+    if (Number(ticket) > MATERIAL_RECEIPTS)
+      this.db.query("DELETE FROM material_receipts WHERE ticket<=?").run(Number(ticket) - MATERIAL_RECEIPTS);
+  }
+
   private appendInTransaction(admitted: NormalizedRuntimeEventInput): RuntimeEvent {
     let input = admitted;
     const producerKey = input.producer.eventKey ?? null;
     const engineCursor = producerKey ? engineProducerCursor(input.producer.kind, producerKey) : null;
+    const item = producerKey && input.kind === "item" && input.scope.type === "session"
+      ? nativeReceipt({ producer_kind: input.producer.kind, producer_key: producerKey }) : null;
+    const material = item && materialCorrelation(input.correlationId);
     if (producerKey) {
+      if (item) {
+        const original = this.materialReplay(input, producerKey);
+        if (original) return original;
+      }
       if (engineCursor) {
         const latest = this.db.query<{ producer_key: string; event_json: string }, [string, string, string, string]>(
           "SELECT producer_key, event_json FROM producer_receipts WHERE producer_kind = ? AND producer_key >= ? AND producer_key < ? ORDER BY CAST(substr(producer_key, length(?) + 1) AS INTEGER) DESC LIMIT 1",
@@ -2806,6 +2858,17 @@ export class RuntimeJournal {
         if (latest) {
           const latestCursor = engineProducerCursor(input.producer.kind, latest.producer_key);
           if (latestCursor && latestCursor.sequence >= engineCursor.sequence) {
+            if (item && latest.producer_key !== producerKey) {
+              // Pre-upgrade material may still be in the uncompacted tail.
+              const prior = this.db.query<EventRow, [string, string]>(
+                "SELECT * FROM events WHERE producer_kind=? AND producer_key=?").get(input.producer.kind, producerKey);
+              if (prior && materialCorrelation(prior.correlation_id)) {
+                if (prior.kind !== input.kind || prior.scope !== runtimeScopeKey(input.scope) || prior.payload_json !== stableJson(input.payload))
+                  throw new Error(MATERIAL_CONFLICT);
+                return toEvent(prior);
+              }
+              if (material) throw new Error(MATERIAL_EXPIRED);
+            }
             this.db.query(
               "DELETE FROM producer_receipts WHERE producer_kind = ? AND producer_key >= ? AND producer_key < ? AND producer_key <> ?",
             ).run(input.producer.kind, engineCursor.prefix, `${engineCursor.prefix}\uffff`, latest.producer_key);
@@ -2818,6 +2881,12 @@ export class RuntimeJournal {
         const alias = otherAntigravityProducer(input.producer.kind, producerKey);
         const duplicate = receipt.get(input.producer.kind, producerKey) ?? (alias && receipt.get(alias, producerKey));
         if (duplicate) return JSON.parse(duplicate.event_json) as RuntimeEvent;
+        if (material && item && input.scope.type === "session") {
+          const prior = this.db.query<{ cursor: number }, [string, string, string]>(
+            "SELECT cursor FROM handoff_native_cursors WHERE conversation_id=? AND engine=? AND session_id=?"
+          ).get(input.scope.id, item.engine, item.sessionId);
+          if (prior && prior.cursor >= item.sequence) throw new Error(MATERIAL_EXPIRED);
+        }
       }
     }
     const now = this.now();
@@ -2866,6 +2935,7 @@ export class RuntimeJournal {
     `).run(event);
     this.db.query("INSERT INTO scope_revisions(scope, revision) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision").run(scope, revision);
     if (producerKey) {
+      if (material) this.retainMaterial(event, producerKey);
       this.db.query("INSERT INTO producer_receipts(producer_kind, producer_key, event_json) VALUES (?, ?, ?)").run(input.producer.kind, producerKey, stableJson(toEvent(event)));
       if (engineCursor) {
         this.db.query(

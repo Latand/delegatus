@@ -25,6 +25,9 @@ export function nativeFormMediaUrl(caller: string, form: Form, media: string, ki
 }
 
 export function verifyNativeFormMedia(query: URLSearchParams) {
+  if ([...fields, "proof"].some(key => query.getAll(key).length !== 1)
+    || [...query.keys()].some(key => key !== "proof" && !fields.some(field => field === key)))
+    throw new PrototypeError("form media access denied", 403);
   const kind = query.get("kind");
   const expiresAt = Number(query.get("until"));
   if ((kind !== "image" && kind !== "video") || !(expiresAt > Date.now()) || !tokensMatch(signature(query), query.get("proof") ?? ""))

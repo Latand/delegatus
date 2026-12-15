@@ -6,7 +6,8 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 
 import { GlyphIcon } from "../../icons";
 import { artifactBasename, artifactContentUrl, artifactMetaUrl } from "../../preview/artifactResource";
-import { Lightbox } from "../Lightbox";
+import { MaterialSourceLine } from "@/components/preview/MaterialSourceLine";
+import { Lightbox, useThumbnail } from "../Lightbox";
 import { ownPictureMeasure } from "../measure";
 import { tr, type ImageSource } from "../parse";
 
@@ -77,10 +78,12 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
   const isMobile = useIsMobile();
   const path = source.path;
   const { dims, size, name, caption, label, src } = imageCardText(source, natural);
+  const thumbnail = useThumbnail(src);
   /* No avatar column on the phone, and none on the operator's side. */
   const gutter = inset || own || isMobile ? "" : "ml-9 ";
   const measure = own ? ownPictureMeasure(isMobile) : null;
 
+  if (thumbnail.pending) return thumbnail.pending;
   if (failure === "outside" && quietOutsideRoots) return null;
   if (failure) {
     return (
@@ -120,7 +123,7 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
     if (naturalWidth && naturalHeight && (naturalWidth !== natural?.w || naturalHeight !== natural?.h)) setNatural({ w: naturalWidth, h: naturalHeight });
   };
   const onError = () => {
-    if (path === undefined) return setFailure("unavailable");
+    if (path === undefined || thumbnail.inspected) return setFailure("unavailable");
     void pathFailure(path).then(setFailure);
   };
   return (
@@ -128,7 +131,8 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
       {/* next/image cannot serve a base64 data URI or a fenced local file. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
-        src={src}
+        key={thumbnail.url}
+        src={thumbnail.url}
         alt={label}
         title={path}
         loading="lazy"
@@ -138,6 +142,7 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
         onClick={() => setView("full")}
         className={`block ${measure ? measure.image : "max-h-[240px]"} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
       />
+      <MaterialSourceLine {...thumbnail.reading} />
       <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-x-2 text-[12px] text-muted${own ? " justify-end" : ""}`}>
         {/* The operator knows their own picture: its pixel size and bytes are
             the agent's business, and the full-size viewer still names them. */}
@@ -147,7 +152,7 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
         </button>
       </div>
       {view === "full" ? (
-        <Lightbox src={src} alt={label} caption={caption || name} at={at} onClose={() => setView("thumb")} />
+        <Lightbox thumbnail={thumbnail.inspected} src={src} alt={label} caption={caption || name} at={at} onClose={() => setView("thumb")} />
       ) : null}
     </div>
   );

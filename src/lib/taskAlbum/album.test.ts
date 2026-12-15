@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,8 +51,10 @@ afterEach(() => {
 });
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-function png(dir: string, name: string): string {
-  const file = path.join(dir === home ? path.join(home, "project") : dir, name);
+function png(dir: string, name: string, addressed = true): string {
+  const digest = createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex");
+  const file = path.join(dir === home ? path.join(home, "project") : dir, path.dirname(name),
+    addressed ? digest + "-0-" + path.basename(name) : path.basename(name));
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, Buffer.from(PNG, "base64"));
   return file;
@@ -102,14 +105,14 @@ function deps(tasks: BoardTask[], pipelines: Pipeline[] = []): TaskAlbumDeps {
 }
 
 test("an image a task's agent Read appears in that task's album and not in another's", async () => {
-  const render = png(evidence, "lane/after.png");
+  const render = png(evidence, "lane/after.png", false);
   const mine = transcript("mine", [claudeSays("starting", 1), ...claudeRead("toolu_1", render, 2)]);
   const theirs = transcript("theirs", [claudeSays("nothing to see", 3)]);
   const world = deps([task("task-a", [mine]), task("task-b", [theirs])]);
 
   const a = await readTaskAlbum("task-a", {}, world);
   expect(a.items.map((item) => item.name)).toEqual(["after.png"]);
-  expect(a.items[0]!.src).toBe(`/api/artifact?${new URLSearchParams({ path: render })}`);
+  expect(a.items[0]!.src).toBe("/api/tasks/task-a/album/image?id=" + a.items[0]!.id);
   expect(a.items[0]!.via).toBe("read");
   expect(a.items[0]!.source.path).toBe(mine);
   expect(a.items[0]!.ts).toBe(Date.parse(at(2)));
@@ -193,7 +196,7 @@ test("a picture a report named is drawn from its kept copy once it is gone from 
 
 test("a symlink under an evidence root that leads out of the roots is left out", async () => {
   const target = png(elsewhere, "target.png");
-  const link = path.join(evidence, "link.png");
+  const link = path.join(evidence, path.basename(target));
   fs.symlinkSync(target, link);
   const page = await readTaskAlbum("task-a", {}, deps([task("task-a", [transcript("t", [claudeSays(`Look at ${link}`, 1)])])]));
   expect(page.items).toEqual([]);
@@ -202,7 +205,7 @@ test("a symlink under an evidence root that leads out of the roots is left out",
 test("a .png link in an evidence root to a home file that is no image is left out", async () => {
   const notes = path.join(home, ".env");
   fs.writeFileSync(notes, "private home notes\n");
-  const link = path.join(evidence, "leak.png");
+  const link = path.join(evidence, createHash("sha256").update("private home notes").digest("hex") + "-0-leak.png");
   fs.symlinkSync(notes, link);
   const page = await readTaskAlbum("task-a", {}, deps([task("task-a", [transcript("t", [claudeSays(`Look at ${link}`, 1)])])]));
   expect(page.items).toEqual([]);
@@ -337,7 +340,7 @@ test("two index passes at once over a Read split across a chunk index its pictur
   const sequential = await indexTranscripts([file], 64 * chunk);
   expect(sequential.complete).toBe(true);
   const once = transcriptImages(file).map((image) => image.key);
-  expect(once).toEqual([`f:${shot}`]);
+  expect(once).toEqual([JSON.stringify([shot, createHash("sha256").update("image/png\0").update(PNG).digest("hex")])]);
 
   resetTranscriptIndex();
   const both = await Promise.all([indexTranscripts([file], 64 * chunk), indexTranscripts([file], 64 * chunk)]);
@@ -407,7 +410,7 @@ test("a long index pass lets other work run and still indexes a split Read once"
     ran = 1000;
   }
   expect(ran).toBeGreaterThan(1);
-  expect(transcriptImages(file).map((image) => image.key)).toEqual([`f:${shot}`]);
+  expect(transcriptImages(file).map((image) => image.key)).toEqual([JSON.stringify([shot, createHash("sha256").update("image/png\0").update(PNG).digest("hex")])]);
 });
 
 test("the album omits legacy hidden-source copies named by deleted aliases or hash paths", async () => {
@@ -416,4 +419,195 @@ test("the album omits legacy hidden-source copies named by deleted aliases or ha
   const album = await readTaskAlbum("task-a", {}, deps([task("task-a", [file])]));
   expect(album.items).toEqual([]);
   expect(album.total).toBe(0);
+});
+
+test("album and finished copy keep distinct item bindings when an imageView reuses a reported path", async () => {
+  const { keepReportPictures } = await import("@/lib/reportMedia/store");
+  const { chatMention } = await import("@/lib/reportMedia/mention");
+  const { copyDoneFrameSource } = await import("@/lib/done/source");
+  const { preserveDoneFrame, doneMediaGET } = await import("@/lib/done/media");
+  const { NextRequest } = await import("next/server");
+  const { MATERIAL_HEADER, confirmedPicture } = await import("@/lib/artifact/materialSource");
+  const conversationId = "conversation_album";
+  const file = png(evidence, "panel.png", false);
+  const source = transcript("album-items", [
+    JSON.stringify({ type: "response_item", timestamp: at(1), payload: { item: { type: "agentMessage", id: "first", text: "![tile](" + file + ")" } } }),
+    JSON.stringify({ type: "response_item", timestamp: at(2), payload: { item: { type: "imageView", id: "second", path: file } } }),
+  ]);
+  const pipeline = { id: "ab12cd34", taskIds: ["task-a"], runs: [{ stageId: "design",
+    attempts: [{ n: 1, conversationId, agentPath: source, flowId: null }] }] } as unknown as Pipeline;
+  const world = deps([task("task-a", [])], [pipeline]);
+  const keep = (id: string, n: number) => keepReportPictures([file], { mention: chatMention(conversationId, id),
+    now: Date.parse(at(n)), laneFinishedAt: () => null, projectOf: () => "p" });
+  await keep("first", 1);
+  fs.writeFileSync(file, Buffer.from(OTHER_PNG, "base64"));
+  await keep("second", 2);
+  fs.unlinkSync(file);
+  const album = await readTaskAlbum("task-a", {}, world);
+  expect(album.items.map(item => new URL(item.src, "http://localhost").searchParams.get("mention")))
+    .toEqual(["second", "first"].map(id => chatMention(conversationId, id)));
+  expect(new Set(album.items.map(item => item.id)).size).toBe(2);
+  const frame = await preserveDoneFrame("task:album", { src: album.items[0]!.src, before: album.items[1]!.src,
+    caption: "Panel" }, copyDoneFrameSource, Date.parse(at(3)));
+  expect(frame.unavailable).toBeUndefined();
+  expect(frame.source).toEqual({ kind: "unknown" });
+  expect(frame.beforeSource).toEqual({ kind: "unknown" });
+  for (const [url, expected] of [[frame.src, OTHER_PNG], [frame.before!, PNG]] as const) {
+    const req = new NextRequest("http://localhost" + url, { headers: { host: "localhost", [MATERIAL_HEADER]: "1" } });
+    const answer = await doneMediaGET(req, "task:album", req.nextUrl.searchParams.get("media")!);
+    const blob = await answer.blob();
+    expect(Buffer.from(await blob.arrayBuffer())).toEqual(Buffer.from(expected, "base64"));
+    expect(await confirmedPicture(answer, blob)).toEqual({ source: { kind: "unknown" } });
+  }
+});
+
+test("an old path-only reference cannot take B in the album or a completed frame", async () => {
+  const { copyDoneFrameSource } = await import("@/lib/done/source");
+  const file = png(evidence, "legacy.png", false);
+  const source = transcript("old", [claudeSays("![old](" + file + ")", 1)]);
+  fs.writeFileSync(file, Buffer.from(OTHER_PNG, "base64"));
+  const album = await readTaskAlbum("task-a", {}, deps([task("task-a", [source])]));
+  expect(album.items).toEqual([]);
+  for (const route of ["image", "artifact"]) {
+    const url = "/api/" + route + "?path=" + encodeURIComponent(file);
+    expect(await copyDoneFrameSource(url, home)).toBeNull();
+    expect(await copyDoneFrameSource(url + "&live=1", home)).toBeNull();
+  }
+});
+
+test("a Read cannot be replaced at the indexed offset or by a later Read at the same path", async () => {
+  const file = png(evidence, "read.png", false);
+  const input = transcript("read", claudeRead("read", file, 1));
+  const world = deps([task("task-a", [input])]);
+  const first = (await readTaskAlbum("task-a", {}, world)).items[0]!;
+  const { albumImageId } = await import("./album");
+  expect(await readTaskAlbumImage("task-a", albumImageId("f:" + file), world)).toBeNull();
+  fs.writeFileSync(file, Buffer.from(OTHER_PNG, "base64"));
+  expect((await readTaskAlbumImage("task-a", first.id, world))?.data).toEqual(Buffer.from(PNG, "base64"));
+  fs.writeFileSync(input, fs.readFileSync(input, "utf8").replace(PNG, OTHER_PNG));
+  expect(await readTaskAlbumImage("task-a", first.id, world)).toBeNull();
+  resetTranscriptIndex();
+  const second = (await readTaskAlbum("task-a", {}, world)).items[0]!;
+  expect(second.id).not.toBe(first.id);
+  expect(await readTaskAlbumImage("task-a", first.id, world)).toBeNull();
+  expect((await readTaskAlbumImage("task-a", second.id, world))?.data).toEqual(Buffer.from(OTHER_PNG, "base64"));
+});
+
+test("album image and Done reject every extra selector before consulting the task", async () => {
+  const { spyOn } = await import("bun:test");
+  const { NextRequest } = await import("next/server");
+  const { GET } = await import("@/app/api/tasks/[id]/album/image/route");
+  const { doneFrameSource, prepareDoneFrameSource } = await import("@/lib/done/source");
+  const production = await import("./world");
+  const line = JSON.stringify({ type: "user", timestamp: at(1), message: { role: "user", content: [
+    { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } },
+  ] } });
+  const world = deps([task("task-a", [transcript("inline", [line])])]);
+  const [tile] = (await readTaskAlbum("task-a", {}, world)).items;
+  const lookup = spyOn(production, "productionAlbumDeps").mockReturnValue(world);
+  const copy = doneFrameSource(production.productionAlbumDeps);
+  const get = (src: string) => GET(new NextRequest("http://localhost" + src, { headers: { host: "localhost" } }),
+    { params: Promise.resolve({ id: "task-a" }) });
+  try {
+    for (const suffix of ["&id=" + tile!.id, "&id=", "&media=x", "&mention=x", "&live=1", "&other=x"]) {
+      expect((await get(tile!.src + suffix)).status).toBe(400);
+      expect(await copy(tile!.src + suffix, home)).toBeNull();
+    }
+    for (const bad of [tile!.src + "&id=" + tile!.id, tile!.src + "&other=x",
+      tile!.src.split("?")[0]!, tile!.src.replace("task-a", "%ZZ"), tile!.src.replace("task-a", "%E0%A4"),
+      tile!.src + " ", tile!.src.replace("?", "??"), tile!.src.replace(tile!.id, "F".repeat(20))]) {
+      expect(await prepareDoneFrameSource(bad)).toBe("invalid");
+      expect(await copy(bad, home)).toBeNull();
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    const response = await get(tile!.src);
+    expect(response.status).toBe(200);
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from(PNG, "base64"));
+    expect((await copy(tile!.src, home))?.mime).toBe("image/png");
+  } finally { lookup.mockRestore(); }
+});
+
+test("album page and summary consult the exact row before the shared file cache", async () => {
+  const { keepReportPictures } = await import("@/lib/reportMedia/store");
+  const { reportMediaRoot } = await import("@/lib/reportMedia/lookup");
+  const left = png(evidence, "left.png"), right = png(evidence, "right.png");
+  const world = deps([task("task-a", [transcript("pair", [claudeSays(left, 1), claudeSays(right, 2)])])]);
+  await keepReportPictures([left, right], { now: Date.parse(at(1)), projectOf: () => "allowed", laneFinishedAt: () => null });
+  fs.unlinkSync(left);
+  fs.unlinkSync(right);
+  expect((await readTaskAlbum("task-a", {}, world)).total).toBe(2);
+  const index = path.join(reportMediaRoot(), "index.json");
+  const rows = JSON.parse(fs.readFileSync(index, "utf8"));
+  const row = rows.find((value: { path: string }) => value.path === left);
+  row.hiddenPathPolicy = 1;
+  delete row.source;
+  fs.writeFileSync(index, JSON.stringify(rows));
+  expect((await readTaskAlbum("task-a", {}, world)).items.map(item => item.name)).toEqual(["right.png"]);
+  expect((await taskAlbumSummaries(["task-a"], world))["task-a"]?.count).toBe(1);
+  const { copyDoneFrameSource } = await import("@/lib/done/source");
+  const url = (file: string) => "/api/artifact?" + new URLSearchParams({ path: file });
+  expect(await copyDoneFrameSource(url(left), home)).toBeNull();
+  expect((await copyDoneFrameSource(url(right), home))?.mime).toBe("image/png");
+  row.hiddenPathPolicy = 2;
+  row.project = "denied";
+  fs.writeFileSync(index, JSON.stringify(rows));
+  world.canReadFile = project => project === "allowed";
+  expect((await readTaskAlbum("task-a", {}, world)).items.map(item => item.name)).toEqual(["right.png"]);
+  // Done's production projection has no member session. Its authorization
+  // is exercised through the saved queue and HTTP in taskAccess.fixture.ts.
+  delete world.canReadFile;
+  expect((await readTaskAlbum("task-a", {}, world)).total).toBe(2);
+  expect((await copyDoneFrameSource(url(left), home))?.mime).toBe("image/png");
+});
+
+test.each(["copy", "proof"])("Done revalidates the selected row after %s independently of its neighbours", async boundary => {
+  const { spyOn } = await import("bun:test");
+  const { reportMediaRoot } = await import("@/lib/reportMedia/lookup");
+  const { keepReportPictures } = await import("@/lib/reportMedia/store");
+  const { stageMention } = await import("@/lib/reportMedia/mention");
+  const { copyDoneFrameSource } = await import("@/lib/done/source");
+  const copier = await import("@/lib/prototypeReview/copy");
+  const proof = await import("@/lib/reportMedia/reading");
+  const file = png(evidence, "target.png");
+  const other = png(evidence, "neighbour.png");
+  const mention = stageMention("fixture", 1);
+  expect(await keepReportPictures([file], { mention, now: Date.parse(at(1)) })).toEqual([file]);
+  const index = path.join(reportMediaRoot(), "index.json");
+  const records = JSON.parse(fs.readFileSync(index, "utf8"));
+  const src = "/api/image?" + new URLSearchParams({ path: file, mention });
+  fs.unlinkSync(file);
+  const replace = (rows: unknown[]) => {
+    fs.writeFileSync(index + ".next", JSON.stringify(rows));
+    fs.renameSync(index + ".next", index);
+  };
+  const copy = copier.copyMedia;
+  const capture = proof.reportCapture;
+  for (const change of [null, { project: "other" }, { hiddenPathPolicy: 1, source: undefined },
+    { file: "a".repeat(64) + ".png" }, { bytes: 2 }, { stamp: "b".repeat(64) },
+    { captureBinding: "c".repeat(64) }, { mention: "d".repeat(64) }, { taskPicture: true }]) {
+    replace(records);
+    let reached = false;
+    const update = async () => {
+      reached = true;
+      if (change) replace(records.map((row: object) => ({ ...row, ...change })));
+      else expect(await keepReportPictures([other], { now: Date.parse(at(2)) })).toEqual([other]);
+    };
+    const hook = boundary === "copy"
+      ? spyOn(copier, "copyMedia").mockImplementation(async (...args) => {
+        const saved = await copy(...args);
+        await update();
+        return saved;
+      })
+      : spyOn(proof, "reportCapture").mockImplementation(async (...args) => {
+        const checked = await capture(...args);
+        await update();
+        return checked;
+      });
+    try {
+      const result = await copyDoneFrameSource(src, home);
+      expect(reached).toBe(true);
+      if (change) expect(result).toBeNull();
+      else expect(result?.mime).toBe("image/png");
+    } finally { hook.mockRestore(); }
+  }
 });
