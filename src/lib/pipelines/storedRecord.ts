@@ -348,10 +348,13 @@ function isAttempt(value: unknown, index: number): boolean {
     isPublicationRepairCheckpoint(attempt.publicationRepair) &&
     isPublicationTextRepair(attempt.publicationTextRepair) &&
     isTerminalOutputPublication(attempt.terminalOutputPublication) &&
+    (attempt.repairedHeadSha === undefined || typeof attempt.repairedHeadSha === "string" && /^[0-9a-f]{40}$/.test(attempt.repairedHeadSha)) &&
     (attempt.publicationRepairFrom === undefined || (
       attempt.publicationRepairFrom !== null && typeof attempt.publicationRepairFrom === "object"
       && !Array.isArray(attempt.publicationRepairFrom)
       && typeof (attempt.publicationRepairFrom as Record<string, unknown>).stageId === "string"
+      && (!("finalHead" in attempt.publicationRepairFrom) || typeof attempt.publicationRepairFrom.finalHead === "string"
+        && /^[0-9a-f]{40}$/.test(attempt.publicationRepairFrom.finalHead))
       && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationRepairFrom as Record<string, unknown>)[key])
         && Number((attempt.publicationRepairFrom as Record<string, unknown>)[key]) > 0)
     )) &&

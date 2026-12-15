@@ -107,3 +107,55 @@ test("a retained lane still publishes before its local review", async () => {
     expect(pushes()).toHaveLength(1);
   } finally { f.close(); }
 }, 30_000);
+
+test.each([false, true])("a final refusal repairs the accepted writer without a review round (budget spent %s)", async spent => {
+  const f = await fixture(undefined, spent ? loop(1) : stages, "new");
+  try {
+    const pushes = observePush(f, `echo 'pre-push: touched tests' >&2
+git show HEAD:file.txt | grep -q 'passing fix' && exit 0
+echo 'NEW example.test.ts: assertion failed' >&2
+exit 1`);
+    let head = await f.commit("implementation");
+    await f.finish();
+    await tickPipelines([], f.h.ports);
+    if (spent) {
+      await tickPipelines([f.h.finish("/codex/stage-2.jsonl", "fail", "review findings")], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      head = await f.commit("last review fix");
+      await f.finish(3);
+    } else await f.finish(2);
+    expect(pushes()).toEqual([`full ${head}`]);
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    expect(current().cursor, current().stateDetail ?? "").toMatchObject({ stageId: spent ? "fix" : "build", state: "running" });
+    expect(current().publicationProducerRepairs).toBe(1);
+    const fixed = await f.commit("passing fix");
+    await f.finish(spent ? 4 : 3);
+    expect(current().state, current().stateDetail ?? "").toBe("completed");
+    expect(current().runs[1]!.attempts).toHaveLength(1);
+    expect(current().publishedCommit).toBe(fixed);
+    expect(pushes()).toEqual([`full ${head}`, `full ${fixed}`]);
+    expect(mergeEligible(current())).toBeTrue();
+  } finally { f.close(); }
+}, 30_000);
+
+test("two failed final repairs exhaust the durable budget with the hook diagnostic intact", async () => {
+  const f = await reviewing();
+  try {
+    f.refuse();
+    await f.finish(2);
+    for (const n of [3, 4]) {
+      await tickPipelines([], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      await f.commit("repair " + n);
+      await f.finish(n);
+    }
+    await tickPipelines([], f.h.ports);
+    const lane = current();
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.stateDetail?.split("\n")[0]).toContain("touched tests");
+    expect(lane.stateDetail).toContain("exhausted after 2");
+    expect(lane.publicationProducerRepairs).toBe(2);
+    expect(lane.runs[1]!.attempts).toHaveLength(1);
+  } finally { f.close(); }
+}, 30_000);

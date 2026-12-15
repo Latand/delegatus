@@ -134,6 +134,26 @@ export type TaskFinishOutcome = "moved" | "already-done" | "missing" | "refused"
 
 /* ── Eligibility (§4.2) ─────────────────────────────────────────────────── */
 
+/** Follow at most the two authorized repairs back to the exact review.
+ * A light delivery or an unrelated later writer cannot supply coverage. */
+function checkedRepairOf(pipeline: Pipeline, review: PipelineStageAttempt): boolean {
+  const operation = pipeline.delivery?.operation;
+  if (!pipeline.publishAfterReview || operation?.policy !== "full" || operation.state !== "settled"
+    || !operation.result?.ok || operation.result.remote !== "published" || operation.epoch !== pipeline.delivery?.epoch
+    || operation.sha !== pipeline.lastPassedCommit || pipeline.publishedCommit !== operation.sha || operation.result.sha !== operation.sha) return false;
+  let head = operation.sha;
+  let worker = pipeline.runs.flatMap(run => run.attempts).findLast(attempt =>
+    !attempt.historical && attempt.state === "passed" && attempt.repairedHeadSha === head);
+  for (let n = 0; n < 2; n++) {
+    const from = worker?.publicationRepairFrom;
+    if (!worker || worker.state !== "passed" || worker.historical || worker.repairedHeadSha !== head || !from?.finalHead) return false;
+    head = from.finalHead;
+    worker = pipeline.runs.find(run => run.stageId === from.stageId)?.attempts.find(attempt => attempt.n === from.attempt);
+    if (worker === review) return review.reviewHeadSha === head;
+  }
+  return false;
+}
+
 /** Review loops, reviewer-role runs, read-only checks, and legacy named gates. */
 export function isReviewStage(pipeline: Pipeline, stage: PipelineStage): boolean {
   if (pipeline.proactiveTaskIds?.length) return pipeline.stages[0]?.id !== stage.id && proactiveResultReview(stage);
@@ -193,7 +213,7 @@ export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipel
       // Proactive grants never infer head coverage from completion timestamps.
       const head = latest.reviewHeadSha ?? latest.outputBaseHead ?? latest.report?.provenance.head;
       const integration = latest.publicationIntegration;
-      if (head && (head === pipeline.lastPassedCommit || head === headBeforeLocalOutput(pipeline)
+      if (head && (head === pipeline.lastPassedCommit || checkedRepairOf(pipeline, latest) || head === headBeforeLocalOutput(pipeline)
         || integration?.passedSha === head && integration.acceptedSha === pipeline.lastPassedCommit)) implementedHeadCovered = true;
       continue;
     }
@@ -249,7 +269,7 @@ function gitOnlyReviewBindsHead(pipeline: Pipeline): boolean {
     if (latest.state === "passed" && captured) {
       const integration = latest.publicationIntegration;
       if (captured !== head && !(integration?.passedSha === captured && integration.acceptedSha === head)
-        && !terminalFixCoversHead) return false;
+        && !terminalFixCoversHead && !checkedRepairOf(pipeline, latest)) return false;
       evidence = true;
       continue;
     }
@@ -291,7 +311,8 @@ function hasExplicitReviewHeadMismatch(pipeline: Pipeline): boolean {
   const latest = latestPassedReview(pipeline);
   if (!latest) return false;
   const captured = latest.attempt.reviewHeadSha ?? latest.attempt.outputBaseHead ?? latest.attempt.report?.provenance.head;
-  if (!captured || captured === pipeline.lastPassedCommit || captured === headBeforeLocalOutput(pipeline)) return false;
+  if (!captured || captured === pipeline.lastPassedCommit || captured === headBeforeLocalOutput(pipeline)
+    || checkedRepairOf(pipeline, latest.attempt)) return false;
   const integration = latest.attempt.publicationIntegration;
   if (integration?.passedSha === captured && integration.acceptedSha === pipeline.lastPassedCommit) return false;
   if (pipeline.reviewAcceptances?.some(row => row.stageId === latest.stageId && row.attempt === latest.attempt.n

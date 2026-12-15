@@ -799,7 +799,9 @@ export type PipelineStageAttempt = {
   publicationRepairAbandonment?: { at: string; reason: string };
   /** Fresh producer repair identity and durable lane-wide round. The original
       passed attempt remains history; controller restarts retain this budget. */
-  publicationRepairFrom?: { stageId: string; attempt: number; round: number };
+  publicationRepairFrom?: { stageId: string; attempt: number; round: number; finalHead?: string };
+  /** Accepted result of a final check repair. The review keeps its own SHA. */
+  repairedHeadSha?: string;
   /** One privacy-only metadata rewrite may replace the unpublished tip while
       retaining its verified published ancestor and a fresh commit receipt. */
   publicationMetadataRewrite?: { stageId: string; attempt: number; round: number; publishedSha: string };

@@ -5346,6 +5346,7 @@ function passSuccessor(
   stage: PipelineStage,
   attempt?: PipelineStageAttempt | null,
 ): { next: string | null; handoff: { source: PipelineStage; attempt: PipelineStageAttempt | null } | null; recheck?: boolean } {
+  if (pipeline.publishAfterReview && attempt?.publicationRepairFrom?.finalHead) return { next: null, handoff: null };
   const activation = attempt?.activatedBy;
   const source = activation?.edge === "fail" && activation.budgetSpent
     ? pipeline.stages.find((candidate) => candidate.id === activation.stageId) ?? null
@@ -6159,7 +6160,7 @@ async function retryTerminalStagePublication(
   delete attempt.publicationRetry;
   pipeline.publishedCommit = published.sha;
   attempt.error = null;
-  if (attempt.publicationRepair?.reviewRequired) {
+  if (!pipeline.publishAfterReview && attempt.publicationRepair?.reviewRequired) {
     // Keep the original exact-head approval as history. The new gate attempt
     // carries the same activation, including a terminal budget re-check.
     pipeline.cursor = { stageId: stage.id, state: "pending", input: attempt.input, activatedBy: attempt.activatedBy };
@@ -6457,6 +6458,13 @@ async function stageRepairEvidence(attempt: PipelineStageAttempt, ports: Pipelin
 
 function publicationRepairWorker(pipeline: Pipeline, attempt: PipelineStageAttempt) {
   const repair = attempt.publicationRepair;
+  if (!repair && pipeline.publishAfterReview && attempt.effectiveRole.access === "read-only") {
+    const source = pipeline.runs.find(run => run.attempts.includes(attempt));
+    if (source) for (const step of activationLineage(pipeline, source.stageId)) {
+      if (step.stage.kind === "run" && step.attempt.state === "passed" && step.attempt.effectiveRole.access === "read-write")
+        return { stage: step.stage, attempt: step.attempt };
+    }
+  }
   const stage = pipeline.stages.find((candidate) => candidate.id === repair?.stageId);
   const worker = stage && runFor(pipeline, stage.id)?.attempts.find((candidate) => candidate.n === repair?.attempt && !candidate.historical);
   return stage && worker ? { stage, attempt: worker } : null;
@@ -6688,8 +6696,10 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   recordSettledPublicationFailure(pipeline, attempt, ports);
   if (pipeline.delivery) delete pipeline.delivery.operation;
   if (!metadataRewrite) pipeline.publishedCommit = null;
-  // A repair of reviewed content re-enters the producer's normal pass edge,
-  // carrying its activation so the existing review budgets remain authoritative.
+  // Keep the original activation for custody. A final code repair has
+  // already spent the lane's reviews and returns directly to publication.
+  const finalHead = pipeline.publishAfterReview && !metadataRewrite && passPublicationPolicy(pipeline, stage, attempt) === "full"
+    ? pipeline.lastPassedCommit : undefined;
   setCursorState(pipeline, worker.stage.id, "pending");
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
   pipeline.cursor!.input = [worker.attempt.input,
@@ -6699,7 +6709,7 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   recordHandLaunch(pipeline, actor, ports.now());
   const replacement = await newAttempt(pipeline, worker.stage, ports.now(), "unknown");
   if (!replacement) return "the publication repair producer run is missing";
-  replacement.publicationRepairFrom = { stageId: stage.id, attempt: attempt.n, round };
+  replacement.publicationRepairFrom = { stageId: stage.id, attempt: attempt.n, round, ...(finalHead ? { finalHead } : {}) };
   if (metadataRewrite && metadataPublishedSha)
     replacement.publicationMetadataRewrite = { stageId: stage.id, attempt: attempt.n, round, publishedSha: metadataPublishedSha };
   pipeline.publicationProducerRepairs = round;
@@ -6759,6 +6769,9 @@ async function requestStagePublicationRepair(
 ): Promise<boolean> {
   const failure = published.failure;
   const operation = pipeline.delivery?.operation;
+  // Use only the bounded fresh-writer path for a decisive final failure.
+  // It verifies the original producer has no live work before relaunch.
+  if (pipeline.publishAfterReview && operation?.policy === "full" && publicationCodeRepairDetail(pipeline, attempt)) return false;
   // The producer judges the refusal. Custom hooks and bounded log tails can
   // omit the phase marker, so it cannot gate this repair. A head that changes
   // no files cannot have caused a refusal other than privacy's. An explicit
@@ -7053,7 +7066,7 @@ async function settlePublicationRepairWithCustody(
       return fail("The publication repair producer changed before its repaired head was accepted; preserve its work.");
     }
     repair.committedSha = result.sha;
-    repair.reviewRequired = diff.code === 1 && (worker.attempt !== attempt || attempt.effectiveRole.roleId === "reviewer");
+    repair.reviewRequired = !pipeline.publishAfterReview && diff.code === 1 && (worker.attempt !== attempt || attempt.effectiveRole.roleId === "reviewer");
     // This checkpoint consumes the commit before the accepted head is moved.
     // A restart re-adopts it instead of making another commit or repair turn.
     await persist();
@@ -7449,6 +7462,14 @@ async function commitPassedStage(
     }
   }
   const unchangedHead = result.sha === pipeline.lastPassedCommit;
+  const refusedHead = attempt.publicationRepairFrom?.finalHead;
+  if (refusedHead) {
+    if (pipeline.lastPassedCommit !== refusedHead || !allowCommit) {
+      await parkStage("final repair lost its accepted publication head");
+      return;
+    }
+    attempt.repairedHeadSha = result.sha;
+  }
   try {
     await recordProactiveScopeReview(pipeline, stage.id, attempt.n, attempt.conversationId, "pass");
   } catch (error) {
