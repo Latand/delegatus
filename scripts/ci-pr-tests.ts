@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ALWAYS_IN_SCOPE, executedPaths } from "./ci-platform-scope";
@@ -35,7 +35,8 @@ export function selectPullRequestTests(root: string, head: string, base: string)
   // Both trees are fetched by SHA. The hosted checkout can be shallow because
   // GitHub resolved their merge base against the base SHA from this event.
   const changed = git(root, "diff", "--no-renames", "--name-only", "-z", base, head, "--").split("\0").filter(Boolean);
-  const local = plan("pre-push", changed, discover(root, base, changed));
+  const scope = discover(root, base, changed);
+  const local = plan("pre-push", changed, scope);
   const filesFor = (name: string) => {
     const step = local.find(candidate => candidate.name === name);
     if (!step) return [];
@@ -45,19 +46,9 @@ export function selectPullRequestTests(root: string, head: string, base: string)
     }
     return files.map(file => file.slice(2)).sort();
   };
-  const privacyTests = (existsSync(path.join(root, "scripts")) ? readdirSync(path.join(root, "scripts")) : [])
-    .filter(file => /^privacy-.*\.test\.ts$/.test(file)).map(file => `scripts/${file}`);
-  const privacyClosure = executedPaths(root, [...privacyTests, "test-preload.ts"]);
-  const privacyWorkflowFiles = new Set([
-    ".github/workflows/privacy-publication.yml",
-    ".github/workflows/privacy-tracker-audit.yml",
-  ]);
-  const privacyRuns = changed.some(file => privacyClosure.has(file) || ALWAYS_IN_SCOPE.includes(file)
-    || file.startsWith("scripts/privacy-") || file.startsWith("scripts/generate-privacy-")
-    || file.startsWith("src/lib/privacy/") || privacyWorkflowFiles.has(file));
   // These suites already have exact-head required owners on every PR where
   // they apply. Avoid charging the scoped selection for the same coverage.
-  const touched = omitRequiredOwnerTests(filesFor("touched tests"), privacyRuns);
+  const touched = omitRequiredOwnerTests(filesFor("touched tests"), !!scope.privacySelfTests?.length);
   const browsers = browserDrivers.filter(({ file }) => {
     const owner = path.posix.dirname(file) + "/";
     const inputs = executedPaths(root, [file, "src/app/globals.css"]);

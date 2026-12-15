@@ -36,6 +36,8 @@ const workflow = Bun.YAML.parse(workflowSource) as {
   jobs: Record<string, { if?: string; needs?: string[]; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string } }; steps: WorkflowStep[] }>;
 };
 const steps = workflow.jobs["bun-runtime"].steps;
+const prSteps = workflow.jobs["pull-request-tests"].steps;
+const fetchBase = prSteps.findIndex(step => step.name === "Fetch the pull request's merge base");
 const scripts = steps.map((step) => step.run ?? "");
 
 test("dispatch preserves both runtime verification processes", () => {
@@ -48,6 +50,12 @@ test("dispatch preserves both runtime verification processes", () => {
     .toBeLessThan(scripts.indexOf("bun scripts/verify-viewer-runtime.ts --codex-socket"));
   expect(scripts).toContain("bun scripts/verify-runtime-host.ts");
   expect(scripts).toContain('npm pack --pack-destination "$RUNNER_TEMP"');
+});
+
+test("the runtime build can reuse a matching compiler cache and has no fallback across source changes", () => {
+  const cache = steps.find(step => step.with?.path === ".next/cache")?.with;
+  expect(cache?.key).toContain("hashFiles('src/**'");
+  expect(cache?.["restore-keys"]).toBeUndefined();
 });
 
 test("no step can fail without failing the job", () => {
@@ -108,12 +116,10 @@ test("the job proves its own checks can go red, and does not only report that th
 test("the job runs at the pull request's own commit", () => {
   const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@"));
   expect(checkout?.with?.ref).toContain("github.event.pull_request.head.sha");
-  const mergeBase = steps.find(step => step.name === "Fetch the pull request's merge base")?.run ?? "";
-  expect(mergeBase.indexOf('git fetch --no-tags --depth=1 origin "$merge_base"')).toBeGreaterThanOrEqual(0);
-  expect(mergeBase.indexOf('git update-ref refs/heads/pipeline-test-base "$merge_base"'))
-    .toBeGreaterThan(mergeBase.indexOf('git fetch --no-tags --depth=1 origin "$merge_base"'));
-  expect(steps.findIndex(step => step.run?.includes("bun scripts/ci-pr-tests.ts")))
-    .toBeGreaterThan(steps.findIndex(step => step.name === "Fetch the pull request's merge base"));
+  expect(prSteps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref)
+    .toContain("github.event.pull_request.head.sha");
+  expect(fetchBase).toBeGreaterThanOrEqual(0);
+  expect(prSteps.findIndex(step => step.run?.includes("bun scripts/ci-pr-tests.ts"))).toBeGreaterThan(fetchBase);
 });
 
 test("the native queue campaign is manual-only and exercises twenty cases per supported CLI", () => {
@@ -333,13 +339,20 @@ test.skipIf(process.env.LLV_PR_CI_CONTROL !== "1")("required PR selection distin
       git(checkout, "remote", "add", "origin", origin);
       git(checkout, "fetch", "--depth=1", "origin", head);
       git(checkout, "checkout", "--detach", head);
-      git(checkout, "fetch", "--depth=1", "origin", mergeBase);
+      // Run the real shallow fetch and pin. Only the comparison API is offline.
+      const githubEnv = path.join(scratch, head);
+      execFileSync("bash", ["-c", `gh() { echo "$PR_BASE_SHA"; }\n${prSteps[fetchBase]!.run!}`], {
+        cwd: checkout, stdio: "pipe",
+        env: { ...env, PR_HEAD_SHA: head, PR_BASE_SHA: mergeBase, GITHUB_REPOSITORY: "test/fixture", GITHUB_ENV: githubEnv },
+      });
+      expect(fs.readFileSync(githubEnv, "utf8").trim()).toBe(`PR_MERGE_BASE=${mergeBase}`);
+      expect(git(checkout, "rev-parse", "refs/heads/pipeline-test-base")).toBe(mergeBase);
       const exists = (file: string) => fs.existsSync(path.join(checkout, file));
       expect(git(checkout, "diff", "--name-only", mergeBase, head)).toBe(engine);
       expect(batchTests([engine], exists, false)).toEqual([exact]);
       expect(selectPullRequestTests(checkout, head, mergeBase)).toEqual({ touched: [sibling, exact], linux: [], browsers: [] });
       const result = Bun.spawnSync([process.execPath, path.join(repositoryRoot, "scripts/ci-pr-tests.ts"), head, mergeBase],
-        { cwd: checkout, env: { ...env, GITHUB_STEP_SUMMARY: undefined }, timeout: 60_000 });
+        { cwd: checkout, env: { ...env, CI: "true", GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: undefined }, timeout: 60_000 });
       const output = result.stdout.toString() + result.stderr.toString();
       expect(result.exitCode, output).toBe(expected);
       expect(output).toMatch(evidence);

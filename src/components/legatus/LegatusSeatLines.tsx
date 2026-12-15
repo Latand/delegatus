@@ -1,10 +1,9 @@
 "use client";
 
 import { useSeatLocale } from "@/hooks/useSeatLocale";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { ChevronRight } from "@/components/icons";
-import { SeatTickDot } from "@/components/orchestrator/SeatTickBody";
 import { seatTickReading } from "@/components/orchestrator/seatTickView";
 import { useSeatTickSettings } from "@/components/orchestrator/useSeatTickSettings";
 import { createResourcesLoader } from "@/components/ResourcesFooter";
@@ -13,8 +12,8 @@ import type { ResourcesSystem } from "@/lib/types";
 
 /*
  * The lines under the Legatus seat's header (docs/design/legatus/build-plan.md,
- * slice 4, with the operator's changes of 2026-12-01): the tick's state and
- * next wake, CPU and RAM meters against the 75–85 % band Legatus keeps the
+ * slice 4, with the operator's changes of 2026-12-01): the next wake and its
+ * interval in one line, CPU and RAM meters against the 75–85 % band Legatus keeps the
  * machines in, and «How far Legatus decides alone», closed. The question
  * count is not repeated here: the column's «Needs you N» says it once.
  */
@@ -100,16 +99,20 @@ function LoadMeter({ label, percent }: { label: string; percent: number | null }
   );
 }
 
-/** CPU and RAM as two identical rows on one grid, under the band's legend. */
-export function LegatusLoad({ system }: { system: ResourcesSystem | null }) {
+/** CPU and RAM as two identical rows on one grid, under the band's legend;
+    on the desktop the wake line leads the legend's row. */
+export function LegatusLoad({ system, lead = null }: { system: ResourcesSystem | null; lead?: ReactNode }) {
   const { t } = useLocale();
   const load = loadPercents(system);
   return (
     <div data-legatus-load="" className="flex min-w-0 flex-col gap-1.5">
-      <span className="flex items-center gap-1.5 text-label text-muted">
-        <span aria-hidden className="inline-block h-[4px] w-3 rounded-full" style={BAND} />
-        {t("legatus.load.band")}
-      </span>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        {lead}
+        <span className="flex items-center gap-1.5 text-label text-muted">
+          <span aria-hidden className="inline-block h-[4px] w-3 rounded-full" style={BAND} />
+          {t("legatus.load.band")}
+        </span>
+      </div>
       <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5">
         <LoadMeter label={t("legatus.load.cpu")} percent={load.cpu} />
         <LoadMeter label={t("legatus.load.ram")} percent={load.ram} />
@@ -123,7 +126,7 @@ export function LegatusAutonomy() {
   const { t } = useLocale();
   return (
     <details data-legatus-autonomy="" className="group min-w-0">
-      <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
+      <summary className="flex min-h-6 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
         <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden />
         {t("legatus.autonomy.summary")}
       </summary>
@@ -134,10 +137,9 @@ export function LegatusAutonomy() {
 
 /**
  * The section under the Legatus seat's head, one inset and one gap: on the
- * desktop, whose head already carries the state, engine, workers and tick
- * switch, it opens with the tick's last and next wake; then the machine's
- * load and the closed autonomy disclosure. An incident (slice 12a) takes its
- * own section above it when one exists.
+ * desktop it opens with the next wake; then the machine's load and the closed
+ * autonomy disclosure. An open incident takes its own section above it
+ * (`LegatusIncident`).
  */
 export function LegatusSeatLines({ project, now, initialSystem, tick = true, framed = true }: {
   project: string;
@@ -152,24 +154,19 @@ export function LegatusSeatLines({ project, now, initialSystem, tick = true, fra
 }) {
   const measured = useMachineLoad(initialSystem === undefined);
   return (
-    <div data-legatus-lines="" className={`flex shrink-0 flex-col gap-2 border-t border-border ${framed ? "px-3 py-2.5" : "pt-2"}`}>
-      {tick ? <LegatusTickLine project={project} now={now} /> : null}
-      <LegatusLoad system={initialSystem === undefined ? measured : initialSystem} />
+    <div data-legatus-lines="" className={`flex shrink-0 flex-col gap-1.5 border-border ${framed ? "border-b px-3 py-1.5" : "border-t pt-2"}`}>
+      <LegatusLoad system={initialSystem === undefined ? measured : initialSystem} lead={tick ? <LegatusTickLine project={project} now={now} /> : null} />
       <LegatusAutonomy />
     </div>
   );
 }
 
-/** The tick's state with its last and next wake, in the switch's own words. */
+/** The next wake and its interval, once; the state's dot is the facts row's. */
 function LegatusTickLine({ project, now }: { project: string; now: number }) {
   const { t } = useSeatLocale(project);
   const tick = useSeatTickSettings(project, true, "summary");
   const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
   return (
-    <p data-legatus-tick={reading.state} className="m-0 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-ui text-primary">
-      <SeatTickDot tone={reading.tone} />
-      <span className="font-semibold">{reading.status.headline}</span>
-      {reading.status.detail ? <span className="min-w-0 text-muted">{reading.status.detail}</span> : null}
-    </p>
+    <p data-legatus-tick={reading.state} title={reading.status.detail ?? undefined} className="m-0 min-w-0 text-ui text-secondary">{reading.wakeLine}</p>
   );
 }

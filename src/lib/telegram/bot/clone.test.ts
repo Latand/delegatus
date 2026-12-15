@@ -6,6 +6,7 @@ import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/cl
 import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
 import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
+import { destinationTarget } from "@/lib/externalRelay/ownerDestination.fixture";
 import { recordManagerReport } from "@/lib/bridge/service";
 import * as authority from "@/lib/orchestrator/authority";
 import { setReportTelegram } from "@/lib/projects/settings";
@@ -62,7 +63,7 @@ beforeEach(async () => {
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat), privateRefusal: () => directory.privateRefusal(),
+    privateRefusal: () => directory.privateRefusal(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -77,6 +78,27 @@ beforeEach(async () => {
   store = productionTelegramBotDependencies().openStore();
   store.recordLookedUpChat(group, "member", new Date(now)); service.setChat(String(group.id), "reports", true);
   await directory.route(String(group.id));
+});
+
+test("owner text fallback rechecks the verified clone before dispatch and refuses a changed pairing", async () => {
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  relay.targets[0] = destinationTarget("fixture-clone");
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const send = port.send;
+  let preparing = false;
+  port.send = (route, input, options) => {
+    preparing = true;
+    updateRelayStore(s => ({ ...s, relays: s.relays.map(pairing => ({ ...pairing, paused: true })) }));
+    return send(route, input, options);
+  };
+  try {
+    await expect(service.sendOwnerReview({ clientRequestId: "owner-pairing-change",
+      message: { markdown: "Decision", images: [] } })).rejects.toMatchObject({ code: "chat_not_allowed" });
+    expect(preparing).toBe(true);
+    expect(sends).toHaveLength(0);
+    expect(bot.callsOf("sendMessage")).toHaveLength(0);
+    expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+  } finally { known.mockRestore(); }
 });
 
 test.each([
@@ -162,9 +184,9 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
   } else {
     const result = await service.send(input);
     if (mode === "unused") {
-      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: expect.stringContaining("fixture-private") }]);
+      expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }]);
       expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === id)?.lastDelivery)
-        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: expect.stringContaining("fixture-private") }] });
+        .toMatchObject({ state: "sent", refusals: [{ bot: { name: "Report clone" }, reason: "Posting to the chat is not allowed" }] });
     }
     else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   }
@@ -245,7 +267,6 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, kind) => directory.invalidate(r, kind), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -273,7 +294,7 @@ test("Relay destination refusal reaches status before bot fallback", async () =>
   bot.handlers.sendMessage = () => {
     expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("chat_not_allowed");
     expect(service.listChats().chats.find(chat => chat.alias === "reports")?.lastDelivery)
-      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: expect.stringContaining("reports") }] });
+      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: "Posting to the chat is not allowed" }] });
     return ok({ message_id: 201, date: Math.floor(now / 1000) });
   };
   expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed" }] });
@@ -464,7 +485,6 @@ test.each(["document", "media"] as const)("pairing-only MCP %s reports unavailab
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
-    confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, reason) => directory.invalidate(r, reason), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };

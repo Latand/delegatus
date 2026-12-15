@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-import { writeOpenRouterApiKey } from "@/lib/asks/settings";
+import { writeOpenRouterApiKey } from "@/lib/keys/openRouter";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { configFilePath } from "@/lib/configDir";
 import { telegramBotTokenPath, withStoredBotToken } from "@/lib/telegram/bot/transport";

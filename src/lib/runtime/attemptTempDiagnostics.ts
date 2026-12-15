@@ -27,6 +27,9 @@ export function attemptTempDeferralCode(detail: string, deadline: "tick_budget" 
   return "proof_changed";
 }
 
+/** Retire and replay also report wrapped filesystem errors as diagnostics. */
+export const attemptTempPermissionRefused = (detail: string) => /\b(?:EACCES|EPERM)\b/.test(detail);
+
 /** Keep child-command failures useful even when stderr is empty (timeouts,
  * signals and output bounds). Bound each diagnostic before it reaches a log. */
 export function attemptTempFailureDetail(error: unknown, depth = 0): string {

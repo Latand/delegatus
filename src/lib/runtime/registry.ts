@@ -1,7 +1,7 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { recordHostStop, withHostStopOrigin } from "./hostExit";
+import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -1249,7 +1249,7 @@ export async function stopOrphanedStructuredHost(
     }
   }
   options.recheck?.();
-  const stopped = await endRecordedStructuredTree(registry, key, engine, "structured-orphan-owner-gone",
+  const stopped = await endRecordedStructuredTree(registry, key, engine, ORPHANED_HOST_REAP,
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
     current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null
@@ -1836,13 +1836,21 @@ export async function reconcileDeadStructuredRegistryHostsOffLoop(
   preparedSnapshot?: RegistryFile,
 ): Promise<void> {
   const reuse = preparedSnapshot && registryStartupSelectionUnchanged(preparedSnapshot) === true;
-  const prepared = reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot();
-  const rows = await startupStructuredHostEntries(prepared, assertActive);
-  for (const [index, selected] of rows.entries()) {
+  function* pagedRows() {
+    for (const key of registry.reaperKeys("structured")) {
+      const row = registry.reaperEntry(key);
+      if (row) yield row;
+    }
+  }
+  const rows = !reuse && registry.usesPagedInventory() ? pagedRows()
+    : await startupStructuredHostEntries(reuse ? preparedSnapshot : await registry.prepareReadOnlySnapshot(), assertActive);
+  let index = 0;
+  for (const selected of rows) {
+    assertActive();
     if (!selected.structuredHost?.process) continue;
     const observed = reuse ? startupHostSnapshot(registry, selected.key).entries[sessionKeyId(selected.key)] : selected;
     if (!observed?.structuredHost?.process) continue;
-    if (index > 0 && index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (++index % 16 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
     await registry.deliveryWriteOrBusy({ label: "registry.dead-hosts" }, () => {
       assertActive();
       const snapshot = startupHostSnapshot(registry, observed.key);

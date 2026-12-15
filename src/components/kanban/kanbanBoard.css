@@ -1159,7 +1159,7 @@
 .kb .seat [data-orchestrator-conversation] :is([data-feed-state], [data-agent-control-strip]),
 .kb .seat [data-orchestrator-conversation] > form { padding-left: var(--inset-seat); padding-right: var(--inset-seat); }
 .kb .seat-head [data-orchestrator-incumbent] { min-width: 0; }
-.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail) { display: none; }
+.kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail):not([data-seat-recovery-alarm]) { display: none; }
 /* Two rows when the seat is open: the title, Previous seats and the seat's own
    controls on the first, who holds it and its host control (`.seat-meta`) on
    the second. The head wraps rather than squeezing, so a row that runs out of

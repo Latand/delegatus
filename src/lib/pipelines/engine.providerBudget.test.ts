@@ -54,7 +54,7 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
       { stageId: "plan", attempt: 1, conversationId: "conversation_stage_1", launchId: "launch-1", agentPath: "/codex/stage-1.jsonl", paneId: null },
       expect.objectContaining({ onlyIfIdle: true, requireIdleEvidence: true, providerRecovery: {
         pipelineId: fixture.lane.id, stageId: "plan", attempt: 1, turnTs: fixture.f.now(), controlGeneration: null,
-      } }),
+      }, admissionGuard: expect.any(Function) }),
     ]]);
     expect(fixture.resident()).toBe(false);
     if (action === "resolve-decision") {
@@ -91,6 +91,30 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
       expect(pipelineRevision(current)).toBe(pipelineRevision(fixture.lane));
       expect(current.runs[0]!.attempts).toHaveLength(1);
       expect(current.decisionAnswers).toBeUndefined();
+    },
+  );
+
+  test.each(["new output", "new delivery", "active turn"] as const)(
+    `${action} does not dispatch after provider-cut authority changes during admission (%s)`, async change => {
+      const fixture = await parkedProviderErrorFixture(`${action}-admission-${change.replaceAll(" ", "-")}`);
+      let effects = 0;
+      fixture.f.h.ports.stopStageAgent = async (_target, options) => {
+        if (change === "new output") fs.appendFileSync(fixture.transcript, JSON.stringify({
+          type: "event_msg", timestamp: new Date(fixture.f.now() + 1).toISOString(),
+          payload: { type: "agent_message", message: "Synthetic post-refusal output" },
+        }) + "\n");
+        if (change === "new delivery") fixture.setPending();
+        if (change === "active turn") fixture.f.h.setConversationActive(true);
+        const allowed = await options?.admissionGuard?.();
+        if (allowed) effects++;
+        return allowed ? { outcome: "stopped" } : { outcome: "deferred", detail: "provider-cut authority changed" };
+      };
+      const result = await fixture.recover(action);
+      expect(result).toMatchObject({ status: 409 });
+      expect(effects).toBe(0);
+      expect(fixture.stops).toHaveLength(0);
+      expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: fixture.attempt.error,
+        runs: [{ attempts: [{ state: "needs_decision", error: fixture.attempt.error }] }] });
     },
   );
 }

@@ -79,7 +79,6 @@ snapshots load one ownership resolver for the whole batch.
 | `/team` | Any signed-in member, including one with no workspace. |
 | `/team/workspaces/[id]` | Owner or member of that workspace. |
 | `/sign-in`, `/join/[code]` | Existing read-only sign-in pages; their action endpoints retain their own checks. |
-| `/telegram-file-confirmation` | Signed-in workspace member; its installation endpoints remain owner-only. |
 | `/_next/static/*`, `/brand/*`, icons and manifest | Existing static assets; Host checks remain. |
 
 ## API route inventory
@@ -120,8 +119,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/agent/snapshot` | POST | owner |
 | `/api/artifact` | GET | project |
 | `/api/artifact/frame/[...rest]` | GET | capability |
-| `/api/asks-you` | GET, PUT | owner |
-| `/api/asks-you/key` | GET, PUT | owner |
 | `/api/attach-command` | GET | project |
 | `/api/attention` | GET, POST | owner |
 | `/api/attention/[id]` | POST | owner |
@@ -245,6 +242,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/search/transcripts` | GET | owner |
 | `/api/self-update` | GET | owner |
 | `/api/self-update/action` | POST | owner |
+| `/api/self-update/agent` | POST | owner |
 | `/api/self-update/auto` | POST | owner |
 | `/api/self-update/check` | POST | owner |
 | `/api/self-update/events` | GET | owner |
@@ -302,7 +300,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/telegram` | GET, POST | owner |
 | `/api/telegram/bot` | GET, POST | owner |
 | `/api/telegram/bot/agent` | GET, POST | owner |
-| `/api/telegram/bot/confirmation` | GET, POST | owner |
 | `/api/telegram/reports` | GET, POST | owner |
 | `/api/telemetry` | GET, PUT | owner |
 | `/api/timeline` | GET | project |

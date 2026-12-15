@@ -452,6 +452,19 @@ test("rotate_orchestrator over a STALE seat leaves the core rebuild to the route
   expect(posts[0]!.body).not.toHaveProperty("keepIncumbentMandate");
 });
 
+test("rotate_orchestrator with closeStuckIntent posts only the close to the rotate route and rotates nothing", async () => {
+  seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
+  const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true, closed: true, seat: { seatEpoch: 4 } } });
+  const closeStuckIntent = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, reason: "Its launch was never sent." };
+  const result = await bindingsWith(control).rotate_orchestrator({ clientRequestId: "close-stuck", project: "proj-a", closeStuckIntent,
+    mandate: "not part of a close" }) as Record<string, unknown>;
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ pathname: "/api/orchestrator/rotate", body: { project: "proj-a", closeStuckIntent } });
+  expect(posts[0]!.body).not.toHaveProperty("mandate");
+  expect(posts[0]!.body).not.toHaveProperty("clientRequestId");
+  expect(result).toMatchObject({ project: "proj-a", closed: true, replayed: false, seat: { seatEpoch: 4 } });
+});
+
 test("rotate_orchestrator over a current seat leaves default selection to the route (#1452)", async () => {
   seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
   const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true } });
@@ -618,6 +631,18 @@ for (const tool of ["create_orchestrator", "rotate_orchestrator", "ask_orchestra
       expect(original).toMatchObject(uncertain ? { ok: false, details: { outcome: "unknown", nextAction: "original-key-lookup" } } : { ok: true });
       if (changedName === "renamed") projects[0]!.displayName = "Renamed project";
       else projects.push({ project: "project-b", displayName: "Example project" });
+      if (tool === "rotate_orchestrator" && uncertain) {
+        // An unsettled rotation asks the Viewer again, under the canonical
+        // project and key of the first call, whatever the name means now.
+        expect(await service.callTool(tool, args)).toEqual(original);
+        expect(posts.map(post => post.body)).toEqual([
+          { project: "project-a", clientRequestId: args.clientRequestId },
+          { project: "project-a", clientRequestId: args.clientRequestId },
+        ]);
+        expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+        expect(posts).toHaveLength(2);
+        return;
+      }
       expect(await service.callTool(tool, args)).toEqual({ ...original, replayed: true });
       expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
       expect(posts).toHaveLength(1);

@@ -263,6 +263,21 @@ test("a settings read that never answered says so, and claims nothing about the 
   expect(read(null).line).toBe("Tick: reading…");
 });
 
+test("the one wake line: the next wake and the interval while healthy, what holds it while blocked, else why nothing is due", () => {
+  const healthy = answer({ state: state({ lastWakeAt: "2026-09-18T11:53:00.000Z", lastWakeReasons: ["interval"] }), effective: { ...answer().effective, wakeIntervalMinutes: 20, isDefault: false, configured: true } });
+  expect(read(healthy).wakeLine).toBe("Next wake in 13 min · every 20 min");
+  expect(read(answer({ state: state() })).wakeLine).toBe("Next wake at the next check · every 60 min");
+  const held = read(answer({ state: state({ outstandingWake: { preparedAt: "2026-09-18T10:00:00.000Z", dispatch: "refused" } }) }));
+  expect(held.wakeLine).toBe("Next wake held: unresolved wake since 2h ago (dispatch refused)");
+  const stale = read(answer({ state: state({ lastCheckAt: null }) }));
+  expect(stale.wakeLine).toBe("Wakes every 60 min · stale: no check recorded");
+  const off = read(answer({ state: state(), effective: { ...answer().effective, enabled: false } }));
+  expect(off.wakeLine).toBe(off.status.headline);
+  expect(off.wakeLine).not.toContain("Next wake");
+  expect(read(null).wakeLine).toBe("Wakes reading…");
+  expect(read(null, true).wakeLine).toBe("Wakes could not be read");
+});
+
 /* #1771: a tick whose every wake is refused reads as enabled, checking and
    recently delivering. The last DELIVERED wake beside when the next one is due
    is what makes that visible on the board instead of by asking the seat. */
