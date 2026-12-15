@@ -3,20 +3,21 @@ import { open } from "node:fs/promises";
 import path from "node:path";
 import { readWorktreeProvenance } from "@/lib/pipelines/worktreeProvenance";
 import { realExec } from "@/lib/workflows/provision";
-import { MERGE_BATCH_BRANCH_PREFIX } from "./mergeBatchTitle";
 
 export type BatchMemberLanding = { batch: number; commit: string };
+
+const BATCH_RUN_BRANCH = /^(?:batch|merge-batch)\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 /** The merger keeps its private run record beside its registered checkout.
  * Only its own checkout and a final row for this repository, PR and head
  * can supply a landing. Retention may already have removed the run. */
 export async function batchLandingRecord(repoDir: string, repository: string, number: number, head: string, base: string): Promise<BatchMemberLanding | null> {
   const listing = await realExec("git", ["for-each-ref", "--format=%(refname:lstrip=2)%00%(worktreepath)%00",
-    `refs/heads/${MERGE_BATCH_BRANCH_PREFIX}`], repoDir, undefined, { timeoutMs: 5_000 });
+    "refs/heads/batch/", "refs/heads/merge-batch/"], repoDir, undefined, { timeoutMs: 5_000 });
   if (listing.code !== 0) return null;
   for (const entry of listing.stdout.split("\0\n")) {
     const [branch, work] = entry.split("\0");
-    if (!work || path.basename(work) !== "checkout") continue;
+    if (!branch || !BATCH_RUN_BRANCH.test(branch) || !work || path.basename(work) !== "checkout") continue;
     const owner = readWorktreeProvenance(work);
     if (owner?.creator !== "merge-batch" || owner.id !== branch) continue;
     const file = path.join(path.dirname(path.dirname(work)), "merge-batch.json");

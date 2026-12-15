@@ -1463,8 +1463,40 @@ for (const kind of ["rebased", "nearby-rebase", "offset-rebase", "local-output",
   expect(loadPipelines()[0]!.taskFinishes).toHaveLength(1);
 });
 
-test.each(["record", "owner", "absent", "collaborator", "diverged", "record outside base"] as const)(
-  "a completed PR without a review stage reconciles a batch landing: %s", async source => {
+const batchRunId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
+const legacyBatchBranch = `merge-batch/${batchRunId}`;
+const currentBatchBranch = `batch/${batchRunId}`;
+const batchReceiptCases: {
+  name: string;
+  branch?: string;
+  version?: number;
+  mismatch?: "owner" | "member" | "base";
+  comment?: "owner" | "collaborator";
+  outsideBase?: boolean;
+  outcome: "record" | "comment" | "blocked";
+}[] = [
+  { name: "legacy branch and version 1 record", branch: legacyBatchBranch, version: 1, outcome: "record" },
+  { name: "legacy branch and version 3 record", branch: legacyBatchBranch, outcome: "record" },
+  { name: "new branch and version 3 record", branch: currentBatchBranch, outcome: "record" },
+  { name: "named legacy branch", branch: "merge-batch/widgets", outcome: "blocked" },
+  { name: "named batch branch", branch: "batch/widgets", outcome: "blocked" },
+  { name: "malformed run ID", branch: `batch/${"a".repeat(36)}`, outcome: "blocked" },
+  { name: "nested batch branch", branch: `batch/archive/${batchRunId}`, outcome: "blocked" },
+  { name: "lookalike namespace", branch: `merge-batches/${batchRunId}`, outcome: "blocked" },
+  { name: "record with mismatched owner ID", branch: currentBatchBranch, mismatch: "owner", outcome: "blocked" },
+  { name: "record for another member", branch: currentBatchBranch, mismatch: "member", outcome: "blocked" },
+  { name: "record for another base", branch: currentBatchBranch, mismatch: "base", outcome: "blocked" },
+  { name: "owner comment", comment: "owner", outcome: "comment" },
+  { name: "collaborator comment", comment: "collaborator", outcome: "blocked" },
+  { name: "absent receipt", outcome: "blocked" },
+  { name: "comment outside base", comment: "owner", outsideBase: true, outcome: "blocked" },
+  { name: "legacy record outside base", branch: legacyBatchBranch, outsideBase: true, outcome: "blocked" },
+  { name: "new record outside base", branch: currentBatchBranch, outsideBase: true, outcome: "blocked" },
+];
+
+test.each(batchReceiptCases)(
+  "a completed PR without a review stage reconciles a batch landing: $name",
+  async ({ branch, version = 3, mismatch, comment, outsideBase, outcome }) => {
     const graph = batchLandingFixture(sandbox, "reverted");
     const lane = completedLane("completed-batch-member");
     lane.stages = [{ ...lane.stages[0]!, next: null }];
@@ -1474,21 +1506,24 @@ test.each(["record", "owner", "absent", "collaborator", "diverged", "record outs
     Object.assign(lane, pipelineIdentity(lane.id, lane.task, lane.repoDir));
     const taskId = markedTask(lane);
     savePipelines([lane]);
-    const recorded = source === "record" || source === "record outside base";
-    if (recorded) {
-      const branch = "merge-batch/" + [8, 4, 4, 4, 12].map(length => "a".repeat(length)).join("-");
+    if (branch) {
       const directory = fs.mkdtempSync(path.join(sandbox, "batch-run-"));
       const work = path.join(directory, "merge-batch-fixture", "checkout");
       graph.git("worktree", "add", "-b", branch, work, graph.tip);
       const { recordWorktreeProvenance } = await import("@/lib/pipelines/worktreeProvenance");
-      expect(recordWorktreeProvenance(work, { creator: "merge-batch", id: branch })).toBe(true);
+      expect(recordWorktreeProvenance(work, {
+        creator: "merge-batch", id: mismatch === "owner" ? legacyBatchBranch : branch,
+      }, new Date(T0))).toBe(true);
       fs.writeFileSync(path.join(directory, "merge-batch.json"), JSON.stringify({
-        version: 3, repo: graph.directory, work, branch, landed: true, batch: { number: 9, url: `https://github.com/${REPO}/pull/9` },
-        rows: [{ number: 7, head: graph.head, commit: graph.landing, status: "merged", detail: "closed", view: { baseRefName: "main" } }],
+        version, repo: graph.directory, work, branch, landed: true, batch: { number: 9, url: `https://github.com/${REPO}/pull/9` },
+        rows: [{
+          number: mismatch === "member" ? 8 : 7, head: graph.head, commit: graph.landing, status: "merged", detail: "closed",
+          view: { baseRefName: mismatch === "base" ? "other" : "main" },
+        }],
       }));
     }
     const calls: string[][] = [];
-    const landed = source === "record" || source === "owner";
+    const landed = outcome !== "blocked";
     const ports = productionAutoMergePorts({
       now: () => T0, loadPipelines, pullRequestOf: () => ({ repository: REPO, number: 7 }), cachedState: () => "closed",
       setting: () => ({ enabled: true, changedBy: "operator", changedAt: iso(T0 - 7_200_000) }),
@@ -1496,18 +1531,19 @@ test.each(["record", "owner", "absent", "collaborator", "diverged", "record outs
       run: async args => {
         calls.push(args);
         if (args[0] === "pr" && args[2] === "7") return JSON.stringify({ state: "CLOSED", headRefOid: graph.head, baseRefName: "main" });
-        if (args[1]?.includes("/issues/7/comments")) return source === "absent" ? "" : JSON.stringify({
+        if (args[1]?.includes("/issues/7/comments")) return !comment ? "" : JSON.stringify({
           body: `Landed on main as ${graph.landing} through #9. https://github.com/${REPO}/pull/9`,
-          author: source === "collaborator" ? "another-writer" : "acme", author_association: "COLLABORATOR",
+          author: comment === "collaborator" ? "another-writer" : "acme", author_association: "COLLABORATOR",
         });
         if (args[0] === "pr" && args[2] === "9") return JSON.stringify({
           state: "MERGED", baseRefName: "main", mergeCommit: { oid: graph.tip }, mergedAt: iso(T0 - 500),
         });
-        if (args[1] === `repos/${REPO}/branches/main`) return graph.base;
-        if (args[1] === `repos/${REPO}/compare/${graph.landing}...${graph.tip}`)
-          return JSON.stringify({ status: "ahead", merge_base_commit: { sha: graph.landing } });
-        if (args[1] === `repos/${REPO}/compare/${graph.tip}...${graph.base}`)
-          return JSON.stringify({ status: landed ? "ahead" : "diverged", merge_base_commit: { sha: graph.tip } });
+        if (args[1] === `repos/${REPO}/branches/main`) return outsideBase ? graph.head : graph.base;
+        if (args[1]?.startsWith(`repos/${REPO}/compare/`)) {
+          const [ancestor, target] = args[1].split("/compare/")[1]!.split("...");
+          const sha = graph.git("merge-base", ancestor!, target!);
+          return JSON.stringify({ status: sha === ancestor ? "ahead" : "diverged", merge_base_commit: { sha } });
+        }
         throw new Error("unexpected forge read");
       },
     });
@@ -1519,8 +1555,9 @@ test.each(["record", "owner", "absent", "collaborator", "diverged", "record outs
       : { state: "blocked", reason: MERGE_REASONS.closed, mergeCommit: null });
     expect(workerAsks(stored)).toHaveLength(landed ? 0 : 1);
     expect(loadTasks().find(task => task.id === taskId)?.status).toBe(landed ? "done" : "inbox");
-    expect(calls.filter(args => args[1]?.includes("/comments"))).toHaveLength(recorded ? 0 : 1);
-    if (source === "absent" || source === "collaborator") expect(calls).toHaveLength(2);
+    const readRecord = outcome === "record" || Boolean(branch && outsideBase);
+    expect(calls.filter(args => args[1]?.includes("/comments"))).toHaveLength(readRecord ? 0 : 1);
+    if (!landed && !outsideBase) expect(calls).toHaveLength(2);
   },
 );
 
