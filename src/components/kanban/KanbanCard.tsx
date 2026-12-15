@@ -521,6 +521,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const partialRefs = Boolean(card.task?.omitted?.recorded);
   const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
   const detailsOmitted = Boolean(card.task?.omitted?.details);
+  const readingDetails = detailsOpen && detailsOmitted && editing?.field !== "details";
   const partialLanes = collapsed ? [] : card.pipelines.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
   /* A completed lane whose merge still moves or stopped on the operator is
      not folded with the finished ones (#2187 §6). */
@@ -842,12 +843,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
               onCommit={() => props.onCommitEdit(card.id)}
               onCancel={() => props.onCancelEdit(card.id)}
             />
-          ) : detailsShown && detailsOmitted ? (
-            fullTask.read === "failed"
-              ? <div className="notice error" role="alert" data-details-read="failed">
-                  <span className="msg">{t("kanban.detailsReadFailed")}</span>
-                </div>
-              : <p className="details-text" aria-busy="true" data-details-read="loading">{t("common.loadingCap")}</p>
+          ) : readingDetails ? (
+            <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
           ) : detailsShown ? (
             <button
               type="button"
@@ -958,7 +955,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
 
       {/* Attempts and review rounds are the timeline's; the section keeps the
           helper conversations and those this board did not load (§2.3). */}
-      {!collapsed && partialRefs ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+      {!collapsed && partialRefs && !readingDetails ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
       {!collapsed && (card.past.some((row) => row.kind === "helper") || (!partialRefs && card.notLoadedRefs.length)) ? (
         <PastAttempts
           rows={card.past.filter((row) => row.kind === "helper")}

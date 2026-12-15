@@ -657,6 +657,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const activeEdit = useRef<Editing | null>(null);
   activeEdit.current = editing;
   const [detailsOpen, setDetailsOpen] = useMobileScreenState({ kind: "task", id: taskId }, "details", false);
+  const readingDetails = detailsOpen && detailsOmitted && editing?.field !== "details";
   const startEdit = (field: EditField) => {
     if (!task) return;
     /* Until the full record is here the row opens and says it is loading. */
@@ -1469,12 +1470,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       <span className="min-w-0 flex-1 truncate">{t("kanban.details")}</span>
                       <ChevronRight className={`h-[18px] w-[18px] shrink-0 text-muted transition-transform motion-reduce:transition-none ${detailsOpen ? "rotate-90" : ""}`} aria-hidden />
                     </button>
-                    {detailsOpen && detailsOmitted ? (
-                      <p data-phone-task-details-read={fullTask.read === "failed" ? "failed" : "loading"} role={fullTask.read === "failed" ? "alert" : undefined}
-                        aria-busy={fullTask.read === "failed" ? undefined : true}
-                        className={`m-0 border-t border-border px-3 py-2 text-ui leading-[1.45] ${fullTask.read === "failed" ? "text-danger" : "text-secondary"}`}>
-                        {fullTask.read === "failed" ? t("kanban.detailsReadFailed") : t("common.loadingCap")}
-                      </p>
+                    {readingDetails ? (
+                      <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
                     ) : detailsOpen ? (
                       <button
                         type="button"
@@ -1521,7 +1518,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   />
                 ) : null}
                 {/* Attempts and rounds are the timeline's; the helpers and the conversations not loaded stay here. */}
-                {partialRefs ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+                {partialRefs && !readingDetails ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
                 <EarlierAttempts taskId={taskId} lanes={lanes} past={(card?.past ?? []).filter((row) => row.kind === "helper")} elsewhere={notLoadedRefs} files={files} nowMs={nowMs} onOpen={props.onOpenConversation} />
               </div>
             </div>

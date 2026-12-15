@@ -6087,7 +6087,6 @@ export const en = {
   "kanban.details": "Details",
   "kanban.detailsShow": "Show the agent context of «{title}»",
   "kanban.detailsHide": "Hide the agent context of «{title}»",
-  "kanban.detailsReadFailed": "The details could not be read. Close and open the card to try again.",
   "kanban.editDetails": "Edit the agent context",
   "kanban.editDescription": "Edit description",
   "kanban.addDescription": "Add a description",

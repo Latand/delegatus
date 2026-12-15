@@ -6021,7 +6021,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.details": "Деталі",
   "kanban.detailsShow": "Показати контекст агента «{title}»",
   "kanban.detailsHide": "Сховати контекст агента «{title}»",
-  "kanban.detailsReadFailed": "Не вдалося прочитати деталі. Закрийте й відкрийте картку, щоб спробувати ще раз.",
   "kanban.editDetails": "Змінити контекст агента",
   "kanban.editDescription": "Змінити опис",
   "kanban.addDescription": "Додати опис",

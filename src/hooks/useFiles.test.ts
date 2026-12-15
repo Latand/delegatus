@@ -1477,6 +1477,39 @@ test("a task the summary left out is carried for this document once read, and on
   } finally { cache.dispose(); }
 });
 
+test("Show counts a paged task once through overlay rollback, confirmation and a direct read", async () => {
+  const boardWindow = { retainedAt: "2030-01-02T00:00:00Z", textClip: 600, omitted: { "project-a": { tasks: 120 } } };
+  const older: import("@/lib/tasks/types").BoardTask = {
+    ...summaryTask("paged", "task-v1:paged"), status: "done", placement: "unplaced", omitted: undefined,
+  };
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], boardWindow, tasks: [], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => Response.json({ tasks: [older] }),
+  });
+  const check = (present: boolean) => {
+    expect(cache.read().tasks.map(row => row.id)).toEqual(present ? [older.id] : []);
+    expect(cache.readBoardWindow()?.omitted["project-a"]?.tasks).toBe(present ? 119 : 120);
+    expect(cache.read().boardWindow).toEqual(boardWindow);
+  };
+  try {
+    await cache.revalidate();
+    check(false);
+    cache.applyTask(older, false);
+    check(true);
+    cache.revertTask(older.id);
+    check(false);
+    cache.applyTask(older);
+    check(true);
+    await cache.revalidate();
+    check(false);
+    expect(await cache.readTaskRecord(older.id)).toBe(true);
+    cache.applyTask(older);
+    check(true);
+    await cache.revalidate();
+    check(true);
+  } finally { cache.dispose(); }
+});
+
 test("the hydrated map holds 32 records of each kind and drops the least recently read", async () => {
   const ids = Array.from({ length: 34 }, (_, index) => `task-${index}`);
   const { cache } = summaryCache({

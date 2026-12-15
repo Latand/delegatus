@@ -782,3 +782,27 @@ test("a restored task waits without a guessed column, retries a failed read and 
     expect(q(host, "[data-task-read]")).toBeNull();
   } finally { globalThis.fetch = realFetch; }
 });
+
+for (const recorded of [0, 30]) {
+  test(`omitted details with ${recorded} recorded conversations offer one retry per failed read`, async () => {
+    const realFetch = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = ((input: string) => {
+      if (String(input).startsWith("/api/tasks?id=")) reads++;
+      return Promise.resolve(new Response(null, { status: 500 }));
+    }) as typeof fetch;
+    try {
+      const { host } = mount(taskPorts([]), noPipelinePorts, {
+        ...theTask, id: `partial-${recorded}`, omitted: { details: true, recorded },
+      }, { pipelines: [] });
+      click(q(host, "[data-phone-task-details-toggle]"));
+      await sleep(20);
+      expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      click(q(host, "[data-phone-task-details] [data-task-read=failed] button"));
+      expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+      await sleep(20);
+      expect(reads).toBe(2);
+      expect(host.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
+    } finally { globalThis.fetch = realFetch; }
+  });
+}

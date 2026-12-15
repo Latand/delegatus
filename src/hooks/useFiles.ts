@@ -783,23 +783,24 @@ export function createFilesClientCache(
     return rows;
   };
 
-  // Keep the certified window intact. Recompute from that window on each
-  // summary or hydration change, including eviction and a task rejoining it.
-  let windowMemo: { source: BoardWindow; tasks: readonly BoardTask[]; version: number; value: BoardWindow } | undefined;
+  // tasksWithOverlays preserves the server rows in order, then appends
+  // each extra id once, even when both a link and Show supplied the task.
+  let windowMemo: { source: BoardWindow; tasks: readonly BoardTask[]; value: BoardWindow } | undefined;
   const readBoardWindow = () => {
-    const source = snapshot.boardWindow;
-    if (!source || !hydratedTasks.size) return source;
-    if (windowMemo?.source === source && windowMemo.tasks === serverTasks && windowMemo.version === hydratedVersion) return windowMemo.value;
+    const { boardWindow: source, tasks } = snapshot;
+    if (!source || tasks.length === serverTasks.length) return source;
+    if (windowMemo?.source === source && windowMemo.tasks === tasks) return windowMemo.value;
     let value = source;
     const before = Date.parse(source.retainedAt);
-    for (const { insert, task } of hydratedTasks.values()) {
-      if (!insert || task.status !== "done" || !(Date.parse(task.doneAt ?? task.updatedAt) < before)) continue;
+    for (let index = serverTasks.length; index < tasks.length; index++) {
+      const task = tasks[index];
+      if (task.status !== "done" || !(Date.parse(task.doneAt ?? task.updatedAt) < before)) continue;
       const count = value.omitted[task.project]?.tasks;
-      if (!count || serverTasks.some(row => row.id === task.id)) continue;
+      if (!count) continue;
       if (value === source) value = { ...source, omitted: { ...source.omitted } };
       value.omitted[task.project] = { tasks: count - 1 };
     }
-    windowMemo = { source, tasks: serverTasks, version: hydratedVersion, value };
+    windowMemo = { source, tasks, value };
     return value;
   };
 

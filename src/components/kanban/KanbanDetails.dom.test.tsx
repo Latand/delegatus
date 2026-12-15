@@ -267,7 +267,7 @@ test("a summary row's Details row waits for the full record, takes no edit meanw
     await tick();
     expect(asked).toContain("/api/tasks?id=a");
     click(toggle(view.host, "a"));
-    expect(cardEl(view.host, "a")?.querySelector("[data-details-read]")?.getAttribute("data-details-read")).toBe("loading");
+    expect(cardEl(view.host, "a")?.querySelector(".details [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
     // No edit control while the details are not here: a save could only erase them.
     expect(detailsText(view.host, "a")).toBeNull();
     expect(editor(view.host, "a")).toBeNull();
@@ -284,7 +284,7 @@ test("a summary row's Details row waits for the full record, takes no edit meanw
   } finally { globalThis.fetch = realFetch; }
 });
 
-test("a failed full read leaves the card as it is and says the details could not be read", async () => {
+test("one failed read offers one retry for details and conversations", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
   try {
@@ -296,10 +296,15 @@ test("a failed full read leaves the card as it is and says the details could not
     click(toggle(view.host, "b"));
     await tick(20);
     view.render();
-    const line = cardEl(view.host, "b")?.querySelector("[data-details-read]");
-    expect(line?.getAttribute("data-details-read")).toBe("failed");
-    expect(line?.getAttribute("role")).toBe("alert");
-    expect(cardEl(view.host, "b")?.querySelector("[data-task-read=failed]")).not.toBeNull();
+    const card = cardEl(view.host, "b")!;
+    expect(card.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(card.querySelector(".details [data-task-read=failed] button")).not.toBeNull();
+    click(toggle(view.host, "b"));
+    expect(card.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
+    click(card.querySelector("[data-task-read=failed] button"));
+    expect(card.querySelector("[data-task-read=loading]")).not.toBeNull();
+    await tick(20);
+    expect(card.querySelectorAll("[data-task-read=failed]")).toHaveLength(1);
     expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
     expect(detailsText(view.host, "b")).toBeNull();
     expect(cardEl(view.host, "b")?.querySelector(".title")?.textContent).toBe("Read fails");
