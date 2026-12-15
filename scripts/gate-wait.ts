@@ -1,3 +1,4 @@
+import { isolated, recorderEnvironment } from "./isolated-environment";
 import { retainForegroundCheckTiming } from "../src/lib/recordedChecks/timing";
 // One background recorder, any number of resumable foreground waits. Admission
 // and descendant cleanup remain with the unmodified command path in gate-slot.
@@ -99,9 +100,10 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     if (dispatch.log !== log || dispatch.root !== root || physical(dispatch.root) !== rootDirectoryIdentity)
       throw new Error("gate temporary root identity changed before dispatch");
     const recorder = process.platform === "linux" ? cpuOwnerIdentity(process.pid) : null;
-    const child = spawn("bash", [path.join(import.meta.dir, "gate-slot.sh"), ...command], {
+    const child = spawn(isolated ? "/bin/bash" : "bash", [path.join(import.meta.dir, "gate-slot.sh"),
+      ...(isolated ? ["--isolated-wrapper"] : []), ...command], {
       stdio: ["ignore", fd, "pipe"],
-      env: { ...process.env, LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
+      env: recorderEnvironment(dir, { LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
         LLV_GATE_TIMING_DIRECTORY: dir, LLV_GATE_TIMING_DIRECTORY_IDENTITY: physical(dir),
         LLV_GATE_RECORD_WAIT_REQUEST: recorder ? waitOnly : undefined,
         LLV_GATE_RECORD_WAIT_PARENT: recorder ? JSON.stringify(recorder) : undefined,
@@ -109,7 +111,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
         ...(queueTiming ? { LLV_RECORDED_CHECK_WAIT_ROOT: queueTiming } : {}), ...(descriptor ? {
         LLV_RECORDED_CHECK_DIRECTORY: dir, LLV_RECORDED_CHECK_ID: descriptor.runId,
         LLV_GATE_RUNNER: "off", LLV_OWNED_RUN_TIMEOUT_MS: String(executionAllowance),
-      } : {}) },
+      } : {}) }),
     });
     const wrapper = descriptor || recorder ? producerCommandIdentity(child.pid) : null;
     if (recorder && wrapper) {
@@ -159,7 +161,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
       });
     } finally { clearTimeout(deadlineTimer); process.off("SIGTERM", terminate); process.off("SIGINT", interrupt); }
   } catch (error) {
-    fs.writeSync(fd, `gate recorder: ${error instanceof Error ? error.message : error}\n`);
+    fs.writeSync(fd, isolated ? "isolated recorder refused\n" : `gate recorder: ${error instanceof Error ? error.message : error}\n`);
   } finally {
     invalidateWaitOnly();
     fs.fsyncSync(fd);
@@ -220,7 +222,7 @@ if (import.meta.main) {
       process.exitCode = result.code;
     } else throw new Error("invalid gate wait arguments");
   } catch (error) {
-    console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
+    console.error(isolated ? "isolated record refused" : `gate-slot: ${error instanceof Error ? error.message : error}`);
     process.exitCode = 2;
   }
 }

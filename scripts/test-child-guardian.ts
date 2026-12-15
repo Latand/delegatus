@@ -61,9 +61,15 @@ if (!Number.isSafeInteger(allowance) || allowance <= 0) throw new Error("invalid
 const expire = () => { expired = true; };
 const bound = supervisedBudget ? undefined : setTimeout(expire, allowance);
 const stopTimer = supervisedBudget ? cpuBudgetTimer(allowance, () => cpuInheritedWaitMs(), expire) : () => clearTimeout(bound);
+let ready = false;
 try {
   while (!interrupted && !expired && !recordedSupervisorRefusal(recorded) && processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid) && !fs.existsSync(`${ledger}.done`)) {
-    read(); await Bun.sleep(100);
+    read();
+    if (!ready) {
+      fs.writeSync(1, Uint8Array.of(1));
+      ready = true;
+    }
+    await Bun.sleep(100);
   }
   read();
   const survivors = [...owned.values()].filter(identity => processIdentityMayRun(identity));

@@ -538,7 +538,9 @@ def main():
                 replace(b"LLV_OWNED_TEST_RUN_CGROUP", os.fsencode(scope))
             keys = [b"LLV_CHECK_ENTRY_PID"]
             if kind == "test":
-                keys.append(b"LLV_PORTABLE_TEST_RUNNER_PID")
+                # A guarded service keeps the portable placeholder at zero.
+                if not group or "LLV_ISOLATED_PHASE" not in env:
+                    keys.append(b"LLV_PORTABLE_TEST_RUNNER_PID")
                 if "LLV_OWNED_TEST_RUNNER_PID" in env:
                     keys.append(b"LLV_OWNED_TEST_RUNNER_PID")
             for key in keys:
