@@ -45,3 +45,19 @@ export function draftDetail(reason: string | null): string | null {
   const prefix = `${MERGE_REASONS.draft}: `;
   return reason?.startsWith(prefix) ? reason.slice(prefix.length) : null;
 }
+
+export const MERGE_READINESS_CHANGED = "PR readiness changed before merge dispatch";
+
+export function pendingCheckNames(merge?: { state: string; reason: string | null } | null): string | null {
+  if (!merge?.reason) return null;
+  const prefix = `${MERGE_READINESS_CHANGED}: `;
+  const reason = merge.state === "waiting-checks" ? merge.reason
+    : merge.state === "queued" && merge.reason.startsWith(prefix) ? merge.reason.slice(prefix.length) : null;
+  if (!reason || reason === "waiting for checks to settle") return null;
+  return /^waiting for (.+)$/.exec(reason)?.[1] ?? null;
+}
+
+export function timedOutChecks(reason: string | null): string | null {
+  const prefix = `${MERGE_REASONS.checksTimeout}: waiting for `;
+  return reason?.startsWith(prefix) ? reason.slice(prefix.length) : null;
+}

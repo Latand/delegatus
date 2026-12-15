@@ -20051,12 +20051,29 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
         try {
           const waiting = page.locator(card("t-merge-wait"));
           const pending = translate(lang, "pipelineBlock.mergeReason.pending", { names: "runtime-gate" });
-          const hint = waiting.locator('[data-merge-note="waiting"]');
-          await hint.waitFor({ state: "visible", timeout: 30_000 });
-          expect(await hint.textContent()).toBe(pending);
           const status = translate(lang, "cardState.waiting.checks", { pr: 2240 });
-          expect(await waiting.locator("[data-card-state-text]").textContent()).toContain(`${status} · runtime-gate`);
+          await waiting.locator('[data-pipeline="p-merge-wait"]').waitFor({ state: "visible", timeout: 30_000 });
           await waiting.screenshot({ path: path.join(OUT, `required-checks-${label}.png`) });
+          expect(await waiting.locator("[data-card-state-text]").textContent()).toContain(`${status} · runtime-gate`);
+          expect((await waiting.innerText()).match(/runtime-gate/g)).toHaveLength(1);
+          const draft = translate(lang, "pipelineBlock.mergeReason.draft");
+          for (const [key, detail] of [
+            ["pending", pending],
+            ["failed", translate(lang, "pipelineBlock.mergeReason.check", { name: "runtime-gate" })],
+            ["unknown", translate(lang, "pipelineBlock.mergeReason.requiredUnknown")],
+            ["unconfigured", translate(lang, "pipelineBlock.mergeReason.requiredEmpty")],
+          ] as const) {
+            const stopped = page.locator(card(`t-merge-${key}`));
+            await stopped.scrollIntoViewIfNeeded();
+            await stopped.screenshot({ path: path.join(OUT, `draft-${key}-${label}.png`) });
+            const line = stopped.locator("[data-card-state-text]");
+            expect(await line.innerText()).toContain(`${draft} · ${detail}`);
+            const text = await stopped.innerText();
+            expect(text.split(detail), text).toHaveLength(2);
+            expect(await stopped.locator('[data-chronology-kind="merge-stopped"]').count()).toBe(1);
+            expect(text.match(/runtime-gate/g) ?? []).toHaveLength(detail.includes("runtime-gate") ? 1 : 0);
+            expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+          }
           const lane = page.locator('[data-pipeline="p-merge-done"]');
           const note = lane.locator('[data-merge-note="optional-failures"]');
           await note.waitFor({ state: "visible", timeout: 30_000 });

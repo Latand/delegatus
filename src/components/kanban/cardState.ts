@@ -4,6 +4,7 @@ import { clearedByText, laneStageLabel, needLabel } from "@/components/attention
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
 import { laneMergeWord, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
+import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
@@ -203,6 +204,16 @@ export function clearedWho(t: TFunction, cleared: ClearedNeed): string {
 function memberRole(t: TFunction, file: FileEntry): string {
   const role = file.durableLineage?.role?.trim();
   return role ? roleNameById(t, role) : "";
+}
+
+/** Only this lane can omit a check detail already visible in the card header. */
+export function cardCheckLane(state: CardState | null): string | null {
+  if (state?.subject.kind !== "lane") return null;
+  const { pipeline, retryAtMs, cleared, stop } = state.subject.lane;
+  if (retryAtMs !== null || cleared) return null;
+  const reason = pipeline.merge?.reason ?? null;
+  if (stop?.kind === "merge" && (draftDetail(reason) || timedOutChecks(reason))) return pipeline.id;
+  return state.owner === "waiting" && !stop && pendingCheckNames(pipeline.merge) ? pipeline.id : null;
 }
 
 /**

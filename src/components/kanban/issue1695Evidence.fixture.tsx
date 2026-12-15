@@ -5,6 +5,7 @@ import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
 import { directReviewFlows } from "@/components/flows/directReviewGroups";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
+import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import { createChecksFixtureRoute, type ChecksFixtureMode } from "@/components/pipelines/pipelineChecksFixture";
 import { RelayChatsView } from "@/components/externalRelay/RelayChats";
 import type { RelayChatsPayload } from "@/lib/externalRelay/relayChats";
@@ -1437,6 +1438,13 @@ const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   ];
 })() : [];
 
+const draftChecks = MERGE_STATES && new URLSearchParams(location.search).has("pending") ? [
+  ["pending", "waiting for runtime-gate"],
+  ["failed", 'check "runtime-gate" failed'],
+  ["unknown", MERGE_REASONS.requiredUnknown],
+  ["unconfigured", MERGE_REASONS.requiredEmpty],
+] as const : [];
+
 const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const pass = { status: "pass", findings: [] };
@@ -1463,6 +1471,8 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
       merge("blocked", 45 * MIN, { reason: 'check "privacy-publication" failed', blockedAt: iso(30 * MIN) })),
     lane("done", L("Conversation: wider agent replies", "Розмова: ширші відповіді агентів"), "t-merge-done", 90 * MIN,
       merge("merged", 90 * MIN, { by: "auto-merge", ...(new URLSearchParams(location.search).get("optional") === "1" ? { optionalFailedChecks: ["Minimum macOS SQLite", "Windows (native)", "build"] } : {}), mergedHead: HEAD, mergeCommit: "e0d1c2b3a4f5e6d7c8b9a0f1e2d3c4b5a6f7e8d9", method: "squash", mergedAt: iso(70 * MIN) })),
+    ...draftChecks.map(([key, detail]) => lane(key, L("Review draft checks", "Перевірити чернетку"), `t-merge-${key}`, 30 * MIN,
+      merge("blocked", 30 * MIN, { reason: `${MERGE_REASONS.draft}: ${detail}`, blockedAt: iso(20 * MIN) }))),
   ];
 })() : [];
 
@@ -2328,6 +2338,7 @@ const tasks: BoardTask[] = [
     task("t-merge-update", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), "", 20 * MIN),
     task("t-merge-stop", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 30 * MIN),
     task("t-merge-done", AUTO_REFRESH ? "assigned" : "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 70 * MIN),
+    ...draftChecks.map(([key]) => task(`t-merge-${key}`, "assigned", L("Review draft checks", "Перевірити чернетку"), "", 20 * MIN)),
   ] : []),
   ...(TASK_FINISH ? [
     task("t-finish-marked", "assigned", L("Pipelines that finish their task", "Пайплайни, що завершують задачу"), "", 25 * MIN),

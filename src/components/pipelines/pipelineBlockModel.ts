@@ -1,6 +1,6 @@
 import type { TFunction } from "@/lib/i18n";
 import { failEdgeBudgetSpent, failEdgeExhaustion, failEdgeRoundsUsed, pipelineReviewSummary, terminalReviewPark } from "@/lib/pipelines/failEdgeBudget";
-import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, type MergeReasonKey } from "@/lib/forge/mergeReasons";
+import { draftDetail, LEGACY_MERGE_REASONS, MERGE_REASON_PATTERNS, MERGE_REASONS, timedOutChecks, type MergeReasonKey } from "@/lib/forge/mergeReasons";
 import type { Pipeline, PipelineStage, StageFinding } from "@/lib/pipelines/types";
 
 import type { KanbanPipeline, KanbanStageChip } from "@/components/kanban/kanbanModel";
@@ -437,17 +437,14 @@ export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | 
   return word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
 }
 
-/** Only a named check wait belongs under the status. Queue positions and
- * the registration delay keep the generic hint. */
-export function pendingCheckNames(merge: Pipeline["merge"]): string | null {
-  if (merge?.state !== "waiting-checks" || !merge.reason || merge.reason === "waiting for checks to settle") return null;
-  return /^waiting for (.+)$/.exec(merge.reason)?.[1] ?? null;
-}
+export { pendingCheckNames } from "@/lib/forge/mergeReasons";
 
 /** A stopped merge's reason in the operator's words: each sentence the runner
     writes has its key, and GitHub's own words travel as they are. */
 export function mergeReasonText(t: TFunction, reason: string | null): string {
   if (!reason) return "";
+  const timedOut = timedOutChecks(reason);
+  if (timedOut) return `${t("pipelineBlock.mergeReason.checksTimeout")} · ${timedOut}`;
   const detail = draftDetail(reason);
   if (detail) {
     const names = /^waiting for (.+)$/.exec(detail)?.[1];

@@ -708,7 +708,7 @@ exec bun -e 'setInterval(() => {}, 1000)'
     h.advance(MERGE_POLL_MS);
     ports.run = original;
     await sweepAutoMerge(ports);
-    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout, readFailures: 0 });
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci`, readFailures: 0 });
     expect(h.writes).toEqual([]);
   });
 });
@@ -1699,7 +1699,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for audit" });
     h.advance(MERGE_WAIT_LIMIT_MS);
     await h.sweep();
-    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: `GitHub branch protection unreadable on this plan: ${MERGE_REASONS.checksTimeout}` });
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: `GitHub branch protection unreadable on this plan: ${MERGE_REASONS.checksTimeout}: waiting for audit` });
     expect(h.writes).toEqual([]);
   });
 
@@ -1987,6 +1987,27 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       && !write.args.includes("--undo"))).toBe(true);
   });
 
+  for (const other of [red, pending]) {
+    test.each([true, false])(`draft requires every independent ci result (${other.name}, green first %j)`, async greenFirst => {
+      const record = lane("draft");
+      record.baseBranch = "main";
+      record.delivery = completedDelivery(record);
+      record.publishedCommit = HEAD_A;
+      const checks = [green("ci"), other("ci")];
+      const pr = openPr(11, { isDraft: true, checks: greenFirst ? checks : checks.reverse() });
+      const h = harness({ required: ["ci"], lanes: [record], prs: [pr] });
+      await h.run(MERGE_SETTLE_MS);
+      expect(h.writes).toEqual([]);
+      expect(pr.isDraft).toBe(true);
+      expect(h.merge(record.id)?.reason).toBe(other === red
+        ? 'the PR is a draft: check "ci" failed' : "the PR is a draft: waiting for ci");
+      pr.checks = [green("ci"), green("ci")];
+      await h.sweep();
+      expect(pr.isDraft).toBe(false);
+      expect(h.merge(record.id)?.state).toBe("waiting-checks");
+    });
+  }
+
   test("a draft with no configured requirements names the missing policy even with optional green checks", async () => {
     const h = harness({ required: [], lanes: [lane("draft")], prs: [openPr(11, { isDraft: true })] });
     await h.sweep();
@@ -2112,7 +2133,16 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("L1")?.state).toBe("waiting-checks");
     await h.run(MERGE_POLL_MS * 2);
     expect(h.merges()).toEqual([]);
-    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for e2e` });
+  });
+
+  test("the timeout retains ordinary and publisher-bound prerequisites together", async () => {
+    const h = harness({ required: ["e2e"], rulesRead: '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"audit","integration_id":123}]}}]',
+      lanes: [lane("mixed")], prs: [openPr(11, { checks: [pending("e2e"), appCheck(green("audit"), 456)] })] });
+    await h.sweep();
+    h.advance(MERGE_WAIT_LIMIT_MS);
+    await h.sweep();
+    expect(h.merge("mixed")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for audit (GitHub App 123), e2e` });
   });
 
   test("late optional failures do not delay a settled required set", async () => {
@@ -2269,6 +2299,96 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect({ exit, out, err }).toEqual({ exit: 0, out: "", err: "" });
   });
 
+  test("a restart during author revalidation resumes one flagless retry and frees the queue", async () => {
+    const saved = process.env.MERGE_RETRY_FIXTURE;
+    if (saved) {
+      const { lanes, now } = JSON.parse(saved) as { lanes: Pipeline[]; now: number };
+      const { isPipelineMerge } = await import("../pipelines/storedRecord");
+      expect(lanes.every(row => isPipelineMerge(row.merge))).toBe(true);
+      expect(isPipelineMerge({ ...lanes[0]!.merge, authorRetry: { head: HEAD_A } })).toBe(false);
+      const h = harness({ required: ["ci"], lanes, prs: [openPr(11), openPr(22)] });
+      h.advance(now - T0 + MERGE_POLL_MS);
+      h.refuseMerges(args => args[2] === "11" ? "Invalid email address" : null);
+      await h.run(3 * MERGE_SETTLE_MS);
+      expect(h.merges().map(args => args[2])).toEqual(["11", "22"]);
+      expect(h.merges()[0]).toEqual(["pr", "merge", "11", "--repo", REPO, "--squash", "--body", DELEGATUS_COAUTHOR, "--match-head-commit", HEAD_A]);
+      expect(h.calls.slice(0, h.calls.indexOf(h.merges()[0]!)).some(args => args[1]?.includes("/11/reviews"))).toBe(true);
+      expect(h.merge("first")).toMatchObject({ state: "blocked", nextReadAt: null });
+      expect(h.merge("second")?.state).toBe("merged");
+      console.log("retry reconciled");
+      return;
+    }
+    const h = harness({ required: ["ci"], lanes: [lane("first"), lane("second", { closedAt: T0 })],
+      prs: [openPr(11), openPr(22)] });
+    h.refuseMerges("Invalid email address");
+    const run = h.ports.run;
+    let snapshot = "";
+    h.ports.run = async args => {
+      if (h.merges().length && args[1]?.includes("/11/reviews")) {
+        snapshot = JSON.stringify({ lanes: h.ports.loadPipelines(), now: h.now() });
+        throw new Error("review read interrupted");
+      }
+      return run(args);
+    };
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merges()).toHaveLength(1);
+    expect(h.merges()[0]).toContain("--author-email");
+    expect(snapshot).not.toContain(fixtureNoreply);
+    expect(JSON.parse(snapshot).lanes[0].merge).toMatchObject({ state: "queued",
+      authorRetry: { repository: REPO, prNumber: 11, head: HEAD_A, attempt: 0 } });
+    const child = Bun.spawn([process.execPath, "test", import.meta.path, "--test-name-pattern", "a restart during author revalidation"], {
+      env: { ...process.env, MERGE_RETRY_FIXTURE: snapshot }, stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(exit, out + err).toBe(0);
+    expect(out + err).toContain("retry reconciled");
+  });
+
+  test.each([{ repository: "acme/other" }, { prNumber: 22 }, { head: HEAD_B }, { attempt: 1 }])(
+    "a stored refusal with a different scope does not suppress attribution (%j)", async different => {
+      const h = harness({ lanes: [lane("first")], prs: [openPr(11)] });
+      await h.sweep();
+      h.merge("first")!.authorRetry = { repository: REPO, prNumber: 11, head: HEAD_A, attempt: 0, ...different };
+      h.advance(MERGE_SETTLE_MS);
+      await h.sweep();
+      expect(h.merges()[0]).toContain("--author-email");
+      expect(h.merge("first")?.authorRetry).toBeUndefined();
+    });
+
+  test("a peer taking the slot before the retry starts leaves it available", async () => {
+    const h = harness({ lanes: [lane("first"), lane("peer", { closedAt: T0 })], prs: [openPr(11), openPr(22)] });
+    h.refuseMerges(args => args.includes("--author-email") ? "Invalid email address" : null);
+    h.afterMutation(async record => {
+      if (record.id === "first" && record.merge?.state === "merging" && h.merges().length === 1) {
+        h.merge("peer")!.state = "merging";
+      }
+    });
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merges()).toHaveLength(1);
+    expect(h.merge("first")).toMatchObject({ state: "queued", authorRetry: { head: HEAD_A } });
+    h.afterMutation(null);
+    h.prs.get(22)!.state = "MERGED";
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merges().map(args => args.includes("--author-email"))).toEqual([true, false]);
+    expect(h.merge("first")?.state).toBe("merged");
+  });
+
+  test("an unconfirmed flagless write is reconciled only by its receipt", async () => {
+    const h = harness({ queuedMerge: "unreadable", lanes: [lane("first")], prs: [openPr(11)] });
+    h.refuseMerges(args => args.includes("--author-email") ? "Invalid email address" : null);
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("first")?.state).toBe("merging");
+    expect(h.merge("first")?.authorRetry).toBeUndefined();
+    const restarted = harness({ lanes: h.ports.loadPipelines(), prs: [openPr(11)] });
+    restarted.advance(MERGE_WAIT_LIMIT_MS);
+    await restarted.sweep();
+    expect(restarted.merge("first")?.state).toBe("merging");
+    restarted.prs.get(11)!.state = "MERGED";
+    await restarted.run(MERGE_POLL_MS);
+    expect(restarted.merge("first")?.state).toBe("merged");
+    expect(restarted.writes).toEqual([]);
+  });
+
   test.each(["head", "check", "review", "setting", "unreadable"] as const)("author retry rechecks %s after refusal", async changed => {
     const pr = openPr(11);
     const h = harness({ required: ["ci"], lanes: [lane("first")], prs: [pr] });
@@ -2287,6 +2407,15 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       setting: "authority changed", unreadable: "GitHub read failed",
     }[changed]);
     expect(h.merge("first")?.state).not.toBe("merging");
+    if (changed === "check") {
+      const { pendingCheckNames } = await import("./mergeReasons");
+      expect(h.merge("first")?.state).toBe("queued");
+      expect(pendingCheckNames(h.merge("first"))).toBe("ci");
+      pr.checks = [green("ci")];
+      await h.run(MERGE_SETTLE_MS);
+      expect(h.merges().map(args => args.includes("--author-email"))).toEqual([true, false]);
+      expect(h.merge("first")?.state).toBe("blocked");
+    }
   });
 
   test("an App merge without an author override never retries an email error", async () => {
@@ -2659,7 +2788,7 @@ describe("merge queue stall recovery", () => {
     expect(h.merge("old")?.state).toBe("waiting-checks");
     h.advance(1);
     await h.sweep();
-    expect(h.merge("old")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+    expect(h.merge("old")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
     expect(h.logs.some(line => line.includes("old:") && line.includes(MERGE_REASONS.checksTimeout))).toBe(true);
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
     expect(h.merges().map(args => args[2])).toEqual(["22"]);
