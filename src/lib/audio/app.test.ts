@@ -12,8 +12,12 @@ import type { LoopTransport, LoopVoiceHandle } from "./ambientLoop";
  */
 
 const {
+  ambientLifecycle,
   ambientLoop,
   ambientLoopAvailable,
+  configureLockScreenForTests,
+  lockScreenAudioDevice,
+  prepareCallAudio,
   configureAmbientTransportForTests,
   configureCueTransportForTests,
   playCallTones,
@@ -27,6 +31,8 @@ const { configureAudioPrefsStorage, setAudioPrefs } = await import("./prefs");
 const { FADE_OUT_SECONDS } = await import("./ambientLoop");
 const { createFakeTimers } = await import("./fakeTimers.fixture");
 const { pushSoundCaption, resetSoundCaptionsForTests, soundCaptionsSnapshot } = await import("./captions");
+const { createFakeMediaElement, fakeClock } = await import("./mediaElement.fixture");
+const { createMediaElementLoopTransport } = await import("./mediaElementLoop");
 
 afterEach(() => {
   resetSoundCaptionsForTests();
@@ -212,6 +218,63 @@ describe("ownership across conversation cards", () => {
     expect(sink.stops).toEqual([]);
     expect(ambientLoop().state().playing).toBe(true);
     expect(ambientLoop().state().resumeAt).toBe(0);
+  });
+});
+
+describe("the lock screen", () => {
+  test("a desktop is not a lock-screen device, so its bed never leaves Web Audio", () => {
+    expect(lockScreenAudioDevice()).toBe(false);
+  });
+
+  test("a connected call's bed rides the element while hidden and comes back when shown", async () => {
+    const values = new Map<string, string>();
+    configureAudioPrefsStorage({ getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value) });
+    resetAppAudioForTests();
+    const starts: (number | undefined)[] = [];
+    const front: LoopTransport = {
+      start(request) {
+        starts.push(request.offsetSeconds);
+        return { rampTo: () => undefined, pause: () => 0, resume: () => false, stop: () => undefined, position: () => 8 };
+      },
+    };
+    configureAmbientTransportForTests(front);
+    const clock = fakeClock();
+    const elements: ReturnType<typeof createFakeMediaElement>[] = [];
+    const media = createMediaElementLoopTransport({
+      createElement: () => {
+        const created = createFakeMediaElement(clock);
+        elements.push(created);
+        return created;
+      },
+      clock,
+      restingGain: () => 0.1,
+    });
+    let hidden = false;
+    configureLockScreenForTests({ element: media, hidden: () => hidden });
+    setAudioPrefs({ loopEnabled: true });
+
+    /* The Talk tap primes the element; the connection stands it by. */
+    prepareCallAudio();
+    setVoiceConnected("card", true);
+    expect(elements).toHaveLength(1);
+    const element = elements[0];
+    expect(element.paused).toBe(false);
+    expect(element.muted).toBe(true);
+
+    hidden = true;
+    ambientLifecycle();
+    expect(ambientLoop().transport()).toBe(media);
+    expect(element.seeks.at(-1)).toBe(8);
+
+    hidden = false;
+    ambientLifecycle();
+    expect(ambientLoop().transport()).toBe(front);
+    expect(starts).toEqual([0, 8]);
+
+    setVoiceConnected("card", false);
+    await Promise.resolve();
+    clock.advance(10_000);
+    expect(element.paused).toBe(true);
   });
 });
 
