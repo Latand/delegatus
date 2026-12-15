@@ -26,7 +26,7 @@ const { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } = awai
 const { emptyLaunchProfile } = await import("./contracts");
 const { INVENTORY_PAGE_SIZE, reconcileInventoryCatalogRepairs, reconcileMigrationInventory,
   reconcilePagedMigrationInventory } = await import("./coordinator");
-const { pagedInventoryPoll } = await import("./controller");
+const { pagedInventoryPoll, scheduleInventoryAfterStartup } = await import("./controller");
 const { publishInventoryCatalog } = await import("@/lib/scanner/inventoryCatalog");
 
 const sandboxes: string[] = [];
@@ -140,10 +140,9 @@ test("a cold inventory pass reads a bounded working set over retained registry h
         if (replaceDuringWrite && pending === INVENTORY_PAGE_SIZE + 1) publishInventoryCatalog([]);
       });
       await poll();
-      expect(writer.mock.calls.map(([page]) => page.length)).toEqual(
-        Array.from({ length: Math.ceil(count / INVENTORY_PAGE_SIZE) }, (_, index) =>
-          Math.min(INVENTORY_PAGE_SIZE, count - index * INVENTORY_PAGE_SIZE)),
-      );
+      expect(writer.mock.calls.flatMap(([batch]) => batch.map(row => row.path)))
+        .toEqual(files.slice(0, count).map(file => file.path));
+      expect(Math.max(...writer.mock.calls.map(([batch]) => batch.length))).toBeLessThanOrEqual(4);
       expect(snapshots).toBe(0);
       expect(largestRead).toBeLessThanOrEqual(INVENTORY_PAGE_SIZE);
       expect(rowsRead).toBeLessThan(count * 30);
@@ -157,6 +156,78 @@ test("a cold inventory pass reads a bounded working set over retained registry h
   expect(grown.slice(0, first.length)).toEqual(first);
   expect(grown.every(Boolean)).toBe(true);
 }, 60_000);
+
+test("inventory waits through startup retries and starts at the time bound if adoption stays pending", async () => {
+  const status = await import("@/lib/runtime/startupStatus");
+  const pending = status.structuredStartupStatus({ LLV_STRUCTURED_HOSTS: "1" })!;
+  const read = spyOn(status, "structuredStartupStatus").mockReturnValue({ ...pending, state: "failed", retryDisposition: "scheduled" });
+  let elapsed = 0;
+  const time = spyOn(performance, "now").mockImplementation(() => elapsed);
+  let starts = 0;
+  let wake: (() => void) | undefined;
+  try {
+    scheduleInventoryAfterStartup(() => { starts++; }, run => { wake = run; });
+    expect(starts).toBe(0);
+    elapsed = 179_999;
+    wake!();
+    expect(starts).toBe(0);
+    elapsed++;
+    wake!();
+    expect(starts).toBe(1);
+    read.mockReturnValue(null);
+    scheduleInventoryAfterStartup(() => { starts++; });
+    expect(starts).toBe(2);
+  } finally { read.mockRestore(); time.mockRestore(); }
+});
+
+test("a child keeps its lineage when its parent is first observed beyond a write boundary", async () => {
+  const { registry, transcript } = fixture();
+  const files = Array.from({ length: 6 }, (_, index) => {
+    const filename = path.join(path.dirname(transcript), `relative-${index}.jsonl`);
+    finishedRollout(filename, Date.parse("2026-09-22T10:00:04.000Z"));
+    return entry(filename, { engine: "claude", fmt: "claude" });
+  });
+  files[0]!.parent = files[5]!.path;
+  try {
+    await reconcilePagedMigrationInventory(registry, files);
+    const child = registry.inventoryPathFacts("claude", files[0]!.path, null).conversation!;
+    const parent = registry.inventoryPathFacts("claude", files[5]!.path, null).conversation!;
+    expect(registry.readOnlySnapshot().lineageEdges[child.id]?.parentConversationId).toBe(parent.id);
+  } finally { registry.close(); }
+});
+
+test("a startup writer gets a turn within an inventory page and a failed suffix remains retryable", async () => {
+  const { registry, transcript } = fixture();
+  const root = path.dirname(transcript);
+  const viewer = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "sqlite" });
+  const files = Array.from({ length: INVENTORY_PAGE_SIZE }, (_, index) => {
+    const filename = path.join(root, `independent-${index}.jsonl`);
+    finishedRollout(filename, Date.parse("2026-09-22T10:00:04.000Z"));
+    return entry(filename, { engine: "claude", fmt: "claude" });
+  });
+  const poll = pagedInventoryPoll(registry);
+  const write = registry.deliveryWriteOrBusy.bind(registry);
+  let visits = 0;
+  const checkpoint: number[] = [];
+  registry.deliveryWriteOrBusy = async (tag, operation) => {
+    if (tag.label !== "inventory.reconcile") return write(tag, operation);
+    if (++visits === 2) throw new Error("interrupted inventory");
+    const result = await write(tag, operation);
+    await viewer.deliveryWriteOrBusy({ label: "registry.host-checkpoint" }, () =>
+      viewer.ensureConversation("codex", transcript, null));
+    checkpoint.push(files.filter(file => viewer.inventoryPathFacts("claude", file.path, null).conversation).length);
+    return result;
+  };
+  try {
+    publishInventoryCatalog(files);
+    await expect(poll()).rejects.toThrow("interrupted inventory");
+    expect(checkpoint[0]).toBeGreaterThan(0);
+    expect(checkpoint[0]).toBeLessThan(INVENTORY_PAGE_SIZE);
+    await poll();
+    expect(checkpoint.at(-1)).toBe(files.length);
+    expect(new Set(files.map(file => viewer.inventoryPathFacts("claude", file.path, null).conversation!.id)).size).toBe(files.length);
+  } finally { registry.deliveryWriteOrBusy = write; viewer.close(); registry.close(); }
+});
 
 test("paged inventory produces the same observations and rows as whole-snapshot inventory", async () => {
   const { registry: whole, transcript } = fixture();
